@@ -32,7 +32,7 @@ Required directories: `specs/`, `research/`, `plans/`, `decisions/`, `lessons/`,
 
 ### 4. Vault integrity
 
-Same checks as the vault-health skill: frontmatter validation, wikilink resolution, orphan detection (files not referenced by index.md). There is no counter consistency check: numbers are computed from the filesystem.
+Same checks as the vault-health skill: frontmatter validation and wikilink resolution via `compass validate`, orphan detection via `compass graph orphans` (computed by the CLI; never crawl the vault for it). There is no counter consistency check: numbers are computed from the filesystem.
 
 ### 5. Task hygiene
 
