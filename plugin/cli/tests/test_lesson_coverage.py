@@ -22,7 +22,7 @@ from commands import lesson_coverage  # noqa: E402
 
 # tests/ -> cli/ -> plugin/ -> repo root, the directory holding .compass.
 REPO_ROOT = Path(__file__).resolve().parents[3]
-CLI_DIR = REPO_ROOT / "plugin" / "cli"
+CLI_DIR = Path(__file__).resolve().parents[1]
 
 
 def make_vault(test_case):
