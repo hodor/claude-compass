@@ -1,0 +1,915 @@
+{
+ "total": 135,
+ "sections": [
+  {
+   "name": "A. Where the clutter in plan pages comes from (axis 1, axis 4)",
+   "high": 12,
+   "medium": 2,
+   "low": 0,
+   "other": 0,
+   "total": 14
+  },
+  {
+   "name": "B. Plant names: common, Latin and local (axis 1, axis 5)",
+   "high": 6,
+   "medium": 5,
+   "low": 1,
+   "other": 0,
+   "total": 12
+  },
+  {
+   "name": "C. Keeping reminders short (axis 5)",
+   "high": 1,
+   "medium": 4,
+   "low": 0,
+   "other": 0,
+   "total": 5
+  },
+  {
+   "name": "D. Measuring how fast gardeners find a bed (axis 5)",
+   "high": 2,
+   "medium": 4,
+   "low": 0,
+   "other": 0,
+   "total": 6
+  },
+  {
+   "name": "E. Do pictures help (axis 5)",
+   "high": 1,
+   "medium": 2,
+   "low": 0,
+   "other": 0,
+   "total": 3
+  },
+  {
+   "name": "F. What the phone app can show (axis 2, axis 3)",
+   "high": 21,
+   "medium": 2,
+   "low": 1,
+   "other": 0,
+   "total": 24
+  },
+  {
+   "name": "G. Printed garden sheets (axis 3, axis 4)",
+   "high": 7,
+   "medium": 2,
+   "low": 0,
+   "other": 0,
+   "total": 9
+  },
+  {
+   "name": "H. Web pages inside the app (axis 3)",
+   "high": 11,
+   "medium": 6,
+   "low": 0,
+   "other": 0,
+   "total": 17
+  },
+  {
+   "name": "I. What reminders can show (axis 4)",
+   "high": 10,
+   "medium": 4,
+   "low": 0,
+   "other": 0,
+   "total": 14
+  },
+  {
+   "name": "J. What the plan panel can draw (axis 6, axis 7)",
+   "high": 23,
+   "medium": 7,
+   "low": 1,
+   "other": 0,
+   "total": 31
+  }
+ ],
+ "rows": [
+  {
+   "n": 1,
+   "conf": "high",
+   "line": 82,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 2,
+   "conf": "high",
+   "line": 83,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 3,
+   "conf": "high",
+   "line": 84,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 4,
+   "conf": "high",
+   "line": 85,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 5,
+   "conf": "high",
+   "line": 86,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 6,
+   "conf": "high",
+   "line": 87,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 7,
+   "conf": "high",
+   "line": 88,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 8,
+   "conf": "medium",
+   "line": 89,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 9,
+   "conf": "high",
+   "line": 90,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 10,
+   "conf": "high",
+   "line": 91,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 11,
+   "conf": "high",
+   "line": 92,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 12,
+   "conf": "high",
+   "line": 93,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 13,
+   "conf": "high",
+   "line": 94,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 14,
+   "conf": "medium",
+   "line": 95,
+   "section": "A. Where the clutter in plan pages comes from (axis 1, axis 4)"
+  },
+  {
+   "n": 16,
+   "conf": "medium",
+   "line": 112,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 17,
+   "conf": "high",
+   "line": 113,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 18,
+   "conf": "high",
+   "line": 114,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 19,
+   "conf": "medium",
+   "line": 115,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 20,
+   "conf": "high",
+   "line": 116,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 21,
+   "conf": "high",
+   "line": 117,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 22,
+   "conf": "high",
+   "line": 118,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 23,
+   "conf": "high",
+   "line": 119,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 24,
+   "conf": "medium",
+   "line": 120,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 25,
+   "conf": "low",
+   "line": 121,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 26,
+   "conf": "medium",
+   "line": 122,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 27,
+   "conf": "medium",
+   "line": 123,
+   "section": "B. Plant names: common, Latin and local (axis 1, axis 5)"
+  },
+  {
+   "n": 28,
+   "conf": "high",
+   "line": 129,
+   "section": "C. Keeping reminders short (axis 5)"
+  },
+  {
+   "n": 29,
+   "conf": "medium",
+   "line": 130,
+   "section": "C. Keeping reminders short (axis 5)"
+  },
+  {
+   "n": 30,
+   "conf": "medium",
+   "line": 131,
+   "section": "C. Keeping reminders short (axis 5)"
+  },
+  {
+   "n": 31,
+   "conf": "medium",
+   "line": 132,
+   "section": "C. Keeping reminders short (axis 5)"
+  },
+  {
+   "n": 32,
+   "conf": "medium",
+   "line": 133,
+   "section": "C. Keeping reminders short (axis 5)"
+  },
+  {
+   "n": 33,
+   "conf": "high",
+   "line": 139,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 34,
+   "conf": "medium",
+   "line": 140,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 35,
+   "conf": "medium",
+   "line": 141,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 36,
+   "conf": "high",
+   "line": 142,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 37,
+   "conf": "medium",
+   "line": 143,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 38,
+   "conf": "medium",
+   "line": 144,
+   "section": "D. Measuring how fast gardeners find a bed (axis 5)"
+  },
+  {
+   "n": 39,
+   "conf": "high",
+   "line": 150,
+   "section": "E. Do pictures help (axis 5)"
+  },
+  {
+   "n": 40,
+   "conf": "medium",
+   "line": 151,
+   "section": "E. Do pictures help (axis 5)"
+  },
+  {
+   "n": 41,
+   "conf": "medium",
+   "line": 152,
+   "section": "E. Do pictures help (axis 5)"
+  },
+  {
+   "n": 42,
+   "conf": "high",
+   "line": 158,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 43,
+   "conf": "high",
+   "line": 159,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 44,
+   "conf": "high",
+   "line": 160,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 45,
+   "conf": "high",
+   "line": 161,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 46,
+   "conf": "high",
+   "line": 162,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 47,
+   "conf": "high",
+   "line": 163,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 48,
+   "conf": "medium",
+   "line": 164,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 49,
+   "conf": "low",
+   "line": 165,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 50,
+   "conf": "high",
+   "line": 166,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 51,
+   "conf": "high",
+   "line": 167,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 52,
+   "conf": "high",
+   "line": 168,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 53,
+   "conf": "high",
+   "line": 169,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 54,
+   "conf": "high",
+   "line": 170,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 55,
+   "conf": "high",
+   "line": 171,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 56,
+   "conf": "high",
+   "line": 172,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 57,
+   "conf": "high",
+   "line": 173,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 58,
+   "conf": "medium",
+   "line": 174,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 59,
+   "conf": "high",
+   "line": 175,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 60,
+   "conf": "high",
+   "line": 176,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 61,
+   "conf": "high",
+   "line": 177,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 62,
+   "conf": "high",
+   "line": 178,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 63,
+   "conf": "high",
+   "line": 179,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 64,
+   "conf": "high",
+   "line": 180,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 65,
+   "conf": "high",
+   "line": 181,
+   "section": "F. What the phone app can show (axis 2, axis 3)"
+  },
+  {
+   "n": 67,
+   "conf": "high",
+   "line": 202,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 68,
+   "conf": "high",
+   "line": 203,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 69,
+   "conf": "high",
+   "line": 204,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 70,
+   "conf": "high",
+   "line": 205,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 71,
+   "conf": "high",
+   "line": 206,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 72,
+   "conf": "high",
+   "line": 207,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 73,
+   "conf": "medium",
+   "line": 208,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 74,
+   "conf": "high",
+   "line": 209,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 75,
+   "conf": "medium",
+   "line": 210,
+   "section": "G. Printed garden sheets (axis 3, axis 4)"
+  },
+  {
+   "n": 76,
+   "conf": "high",
+   "line": 216,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 77,
+   "conf": "medium",
+   "line": 217,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 78,
+   "conf": "medium",
+   "line": 218,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 79,
+   "conf": "high",
+   "line": 219,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 80,
+   "conf": "high",
+   "line": 220,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 81,
+   "conf": "high",
+   "line": 221,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 82,
+   "conf": "high",
+   "line": 222,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 83,
+   "conf": "medium",
+   "line": 223,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 84,
+   "conf": "medium",
+   "line": 224,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 85,
+   "conf": "high",
+   "line": 225,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 86,
+   "conf": "high",
+   "line": 226,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 87,
+   "conf": "high",
+   "line": 227,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 88,
+   "conf": "high",
+   "line": 228,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 89,
+   "conf": "high",
+   "line": 229,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 90,
+   "conf": "medium",
+   "line": 230,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 91,
+   "conf": "medium",
+   "line": 231,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 92,
+   "conf": "high",
+   "line": 232,
+   "section": "H. Web pages inside the app (axis 3)"
+  },
+  {
+   "n": 93,
+   "conf": "medium",
+   "line": 248,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 94,
+   "conf": "medium",
+   "line": 249,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 95,
+   "conf": "high",
+   "line": 250,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 96,
+   "conf": "high",
+   "line": 251,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 97,
+   "conf": "high",
+   "line": 252,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 98,
+   "conf": "high",
+   "line": 253,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 99,
+   "conf": "high",
+   "line": 254,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 100,
+   "conf": "medium",
+   "line": 255,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 101,
+   "conf": "high",
+   "line": 256,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 102,
+   "conf": "high",
+   "line": 257,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 103,
+   "conf": "medium",
+   "line": 258,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 104,
+   "conf": "high",
+   "line": 259,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 105,
+   "conf": "high",
+   "line": 260,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 106,
+   "conf": "high",
+   "line": 261,
+   "section": "I. What reminders can show (axis 4)"
+  },
+  {
+   "n": 107,
+   "conf": "high",
+   "line": 279,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 108,
+   "conf": "high",
+   "line": 280,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 109,
+   "conf": "high",
+   "line": 281,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 110,
+   "conf": "high",
+   "line": 282,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 111,
+   "conf": "high",
+   "line": 283,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 112,
+   "conf": "high",
+   "line": 284,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 113,
+   "conf": "high",
+   "line": 285,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 114,
+   "conf": "medium",
+   "line": 286,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 115,
+   "conf": "medium",
+   "line": 287,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 116,
+   "conf": "high",
+   "line": 288,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 117,
+   "conf": "high",
+   "line": 289,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 118,
+   "conf": "high",
+   "line": 295,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 119,
+   "conf": "medium",
+   "line": 296,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 121,
+   "conf": "high",
+   "line": 312,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 122,
+   "conf": "high",
+   "line": 313,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 123,
+   "conf": "high",
+   "line": 314,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 124,
+   "conf": "high",
+   "line": 315,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 125,
+   "conf": "high",
+   "line": 316,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 126,
+   "conf": "high",
+   "line": 317,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 127,
+   "conf": "high",
+   "line": 318,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 128,
+   "conf": "high",
+   "line": 319,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 129,
+   "conf": "medium",
+   "line": 320,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 130,
+   "conf": "medium",
+   "line": 321,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 131,
+   "conf": "medium",
+   "line": 322,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 132,
+   "conf": "medium",
+   "line": 323,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 133,
+   "conf": "high",
+   "line": 324,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 134,
+   "conf": "high",
+   "line": 325,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 135,
+   "conf": "high",
+   "line": 326,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 136,
+   "conf": "high",
+   "line": 327,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 137,
+   "conf": "high",
+   "line": 328,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  },
+  {
+   "n": 138,
+   "conf": "low",
+   "line": 329,
+   "section": "J. What the plan panel can draw (axis 6, axis 7)"
+  }
+ ],
+ "spot": {
+  "1": {
+   "confNote": "high",
+   "evidence": "18 screens measured on both phones; axis 4 measured the reminders the same"
+  },
+  "26": {
+   "confNote": "medium",
+   "evidence": "allotment survey 2025, n=412; gardening forum threads (no statistics)"
+  },
+  "46": {
+   "confNote": "high (Android), medium (iOS)",
+   "evidence": "platform docs; trial build on both phones"
+  },
+  "53": {
+   "confNote": "high",
+   "evidence": "`app/rules/RuleReader.kt:50-76`; `app/plan/JobParser.kt:53`; probe run"
+  }
+ }
+}

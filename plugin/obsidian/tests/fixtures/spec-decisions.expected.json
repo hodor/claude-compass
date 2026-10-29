@@ -1,0 +1,203 @@
+{
+ "SPEC-007-plan-decisions-survive-into-the-schedule.md": {
+  "outcome": "parsed",
+  "decisions": [
+   {
+    "id": "D-01",
+    "text": "Bed notes are rule sources. Each rule inside a bed's note becomes a separate named unit, not only text; a schedule that names the bed does not cover the bed's individual rules.",
+    "tags": [],
+    "trackable": true,
+    "line": 44
+   },
+   {
+    "id": "D-02",
+    "text": "The fail-loud reading contract is required: \"rules present but unreadable\" must be told apart from \"no rules present\" and must never pass silently.",
+    "tags": [],
+    "trackable": true,
+    "line": 45
+   },
+   {
+    "id": "D-03",
+    "text": "The blocking check runs when a schedule is saved: a schedule is not saved while a tracked rule is unhonoured.",
+    "tags": [],
+    "trackable": true,
+    "line": 46
+   },
+   {
+    "id": "D-04",
+    "text": "Coverage reaches each watering slot as a reference and an audit, not as a gate: each slot names the rules it follows, and the season report audits them; no slot is blocked on its own.",
+    "tags": [],
+    "trackable": true,
+    "line": 47
+   },
+   {
+    "id": "D-05",
+    "text": "Because seasons and zones are set by the gardener ([[SPEC-009-gardener-defined-seasons]]), a season must say which change of state carries the check; the check is bound to that change, not to one season name.",
+    "tags": [],
+    "trackable": true,
+    "line": 48
+   },
+   {
+    "id": "D-06",
+    "text": "The source and the target of coverage are roles a garden declares, not fixed page types: a garden names which pages hold rules and which pages must honour them. The default is plans and bed notes honoured by schedules; a garden with no plan page, or with its own design page, binds the same check to its own pages.",
+    "tags": [],
+    "trackable": true,
+    "line": 49
+   }
+  ]
+ },
+ "SPEC-023-seed-catalogue-covers-every-region.md": {
+  "outcome": "parsed",
+  "decisions": [
+   {
+    "id": "D-01",
+    "text": "The catalogue covers every growing region, always. Several importers. The region field on a supplier sheet is only a hint; it never limits which regions get a sowing window.",
+    "tags": [],
+    "trackable": true,
+    "line": 25
+   },
+   {
+    "id": "D-02",
+    "text": "Missing windows are fine to show, and there is no need to hide the variety. They must not become the default view. If a gardener asks about a variety, that variety comes first; otherwise the plan's beds come first.",
+    "tags": [],
+    "trackable": true,
+    "line": 26
+   },
+   {
+    "id": "D-03",
+    "text": "Every variety comes from a checked supplier: a seed bank, a university trial or a grower with published trial records. Never a pile of shop listings only. A specialist grower's notes are fine for understanding a variety.",
+    "tags": [],
+    "trackable": true,
+    "line": 27
+   },
+   {
+    "id": "D-04",
+    "text": "Trial records beat packet text. Where a trial exists for a region, its dates win over the dates printed on the packet.",
+    "tags": [],
+    "trackable": true,
+    "line": 28
+   },
+   {
+    "id": "D-05",
+    "text": "The catalogue grows until every bed in a plan has a sowing date; a gap found while planning opens a new import, as [[SPEC-012-imports-report-their-gaps]] describes.",
+    "tags": [],
+    "trackable": true,
+    "line": 29
+   },
+   {
+    "id": "D-06",
+    "text": "Each import follows a method chosen for its source, and the import record names the method used.",
+    "tags": [],
+    "trackable": true,
+    "line": 30
+   },
+   {
+    "id": "D-07",
+    "text": "Some gardeners connect a weather station. The catalogue uses its frost dates when one is connected.",
+    "tags": [],
+    "trackable": true,
+    "line": 31
+   },
+   {
+    "id": "D-08",
+    "text": "Community-submitted varieties are parked until moderation exists: profiled in [[research/catalogue/RESEARCH-community-varieties]], not in the shipped catalogue.",
+    "tags": [
+     "deferred"
+    ],
+    "trackable": false,
+    "line": 32
+   },
+   {
+    "id": "D-09",
+    "text": "A variety with no checked source is never dropped; it is marked unchecked and shown last.",
+    "tags": [],
+    "trackable": true,
+    "line": 33
+   }
+  ]
+ },
+ "SPEC-031-garden-plans-are-visual.md": {
+  "outcome": "parsed",
+  "decisions": [
+   {
+    "id": "D-01",
+    "text": "Plan pages use every one of these: drawings (the bed layout, the sowing order, the harvest over the season as a chart), coloured boxes for frost warnings, pests and open questions, a bed's notes shown in place on the plot page, links that jump from a reminder to its bed, a table of the season's jobs inside the plan, a footnote for each seed source, and a map of the plot the gardener rearranges.",
+    "tags": [],
+    "trackable": true,
+    "line": 30
+   },
+   {
+    "id": "D-02",
+    "text": "Plan pages stay as light as their text-only version.",
+    "tags": [],
+    "trackable": true,
+    "line": 31
+   }
+  ]
+ },
+ "SPEC-callout-decisions.md": {
+  "outcome": "parsed",
+  "decisions": [
+   {
+    "id": "D-01",
+    "text": "First ruling, in a callout.",
+    "tags": [],
+    "trackable": true,
+    "line": 34
+   },
+   {
+    "id": "D-02",
+    "text": "Second ruling, tagged deferred. continued on an indented line.",
+    "tags": [
+     "deferred"
+    ],
+    "trackable": false,
+    "line": 35
+   },
+   {
+    "id": "D-03",
+    "text": "Third ruling with a block id.",
+    "tags": [],
+    "trackable": true,
+    "line": 37
+   },
+   {
+    "id": "D-04",
+    "text": "Fourth ruling, nested one level deeper.",
+    "tags": [],
+    "trackable": true,
+    "line": 39
+   },
+   {
+    "id": "D-05",
+    "text": "Fifth ruling, a plain bullet after the callout.",
+    "tags": [],
+    "trackable": true,
+    "line": 41
+   },
+   {
+    "id": "D-06",
+    "text": "Sixth ruling, in a discretion group.",
+    "tags": [],
+    "trackable": false,
+    "line": 45
+   }
+  ]
+ },
+ "SPEC-malformed-decision.md": {
+  "outcome": "could-not-parse",
+  "decisions": [
+   {
+    "id": "D-01",
+    "text": "A well-formed ruling.",
+    "tags": [],
+    "trackable": true,
+    "line": 19
+   }
+  ]
+ },
+ "inline-none-present": {
+  "outcome": "none-present",
+  "decisions": []
+ }
+}
