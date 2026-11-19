@@ -1,0 +1,9 @@
+{
+  "session_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0009",
+  "transcript_path": "<HOME>\\.claude\\projects\\<PROJECT_SLUG>\\<SESSION_ID>.jsonl",
+  "cwd": "<PROJECT_DIR>",
+  "prompt_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0107",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "<task-notification>\n<task-id>b1x2y3z4q</task-id>\n<tool-use-id>toolu_01ExampleCommandToolUseX</tool-use-id>\n<output-file><TEMP>\\claude\\<RUN>\\tasks\\b1x2y3z4q.output</output-file>\n<status>completed</status>\n<summary>Background command \"Sleep 25 seconds in background\" completed (exit code 0)</summary>\n</task-notification>"
+}

@@ -1,0 +1,9 @@
+{
+  "session_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0013",
+  "transcript_path": "<HOME>\\.claude\\projects\\<PROJECT_SLUG>\\<SESSION_ID>.jsonl",
+  "cwd": "<PROJECT_DIR>",
+  "prompt_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0103",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "/probecmd alpha beta"
+}

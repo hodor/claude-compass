@@ -1,0 +1,9 @@
+{
+  "session_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0010",
+  "transcript_path": "<HOME>\\.claude\\projects\\<PROJECT_SLUG>\\<SESSION_ID>.jsonl",
+  "cwd": "<PROJECT_DIR>",
+  "prompt_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0113",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "<task-notification>\n<task-id>a3c5e7f9b1d2e4f60</task-id>\n<tool-use-id>toolu_01ExampleSubagentToolUse</tool-use-id>\n<output-file><TEMP>\\claude\\<RUN>\\tasks\\a3c5e7f9b1d2e4f60.output</output-file>\n<status>completed</status>\n<summary>Agent \"Sleep then report done\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>SUBAGENT-DONE</result>\n<usage><subagent_tokens>12000</subagent_tokens><tool_uses>1</tool_uses><duration_ms>15000</duration_ms></usage>\n</task-notification>"
+}

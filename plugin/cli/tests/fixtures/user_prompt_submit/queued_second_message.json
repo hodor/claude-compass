@@ -1,0 +1,9 @@
+{
+  "session_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0009",
+  "transcript_path": "<HOME>\\.claude\\projects\\<PROJECT_SLUG>\\<SESSION_ID>.jsonl",
+  "cwd": "<PROJECT_DIR>",
+  "prompt_id": "0a6f3c21-7b4e-4d10-9a2c-1e5b8d7f0110",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "PROBE-QUEUE-B typed while the first is running. Reply with the word SECOND-DONE."
+}
