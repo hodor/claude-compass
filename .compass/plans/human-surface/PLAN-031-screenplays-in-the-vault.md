@@ -175,9 +175,6 @@ TASK-293 also extends the existing review-surface tests and Obsidian JavaScript 
 
 ### Wave 2 (detailed): ship the screenplay workflow
 
-> [!IMPORTANT]
-> You decide: approve these task details, including preserving a newer installed Fountain version [guess], an 800-word limit for the fountain skill [guess], and a one-use reload request handled by Compass Review [guess]? Approval binds those choices; push and installation in other projects retain their human gates.
-
 The five confirmed checks in [[research/human-surface/RESEARCH-screenplays-in-the-vault#Live check results]] establish LF scripts, extension-bearing links, edits that reload in open editors, and an app reload after adding a plugin entry. Stage 2 ends with acceptance in a second project. TASK-296 and TASK-298 must pass before release.
 
 - [ ] TASK-292: Give agents the Fountain editing rules - complexity: M, depends_on: TASK-287, TASK-288, TASK-289, TASK-291, files: [plugin/skills/fountain/SKILL.md, plugin/skills/obsidian/SKILL.md, plugin/cli/tests/test_fountain_skill_text.py], lessons: [LESSON-obsidian-bare-link-creates-stray-note]
