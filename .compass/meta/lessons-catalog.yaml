@@ -328,3 +328,10 @@ lessons:
     tags: [loops, flow-control, escalation, cost]
     score: 5
     summary: "A loop's step 7 (limits and escalation) is set when the loop runs unsupervised or each run is costly; a cheap hand-run loop keeps the defaults"
+  - file: "LESSON-codex-exec-background-needs-closed-stdin.md"
+    status: active
+    category: process
+    area: workflow
+    tags: [codex, stdin, background, headless, hang]
+    score: 5
+    summary: "codex exec run in the background hangs on 'Reading additional input from stdin' unless stdin is closed with < /dev/null"

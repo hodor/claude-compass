@@ -763,3 +763,17 @@ Plan: [[PLAN-021-control-loops]].
 - [x] TASK-160: `/compass:control-loop`: guided creation through steps 0 to 7 - complexity: M, depends_on: TASK-158, TASK-159, TASK-161
 - [x] TASK-162: The Maya recipe on the local lane, marked untested on this machine - complexity: S, depends_on: TASK-160
 - [x] TASK-163: Teach the vault conventions about loops and ship the next minor release - complexity: M, depends_on: TASK-158, TASK-159, TASK-160, TASK-161, TASK-162, TASK-236
+
+## 2026-11-28
+
+### PLAN-018 Wave 3: how a run detects its own gap
+
+Plan: [[PLAN-018-research-covers-the-whole-spec]].
+
+- [x] TASK-130: The reviewer's spec coverage table checks every Need and Decision against a finding; an empty row is a gap
+
+### PLAN-031 pause point: the human confirms the live checks
+
+Plan: [[PLAN-031-screenplays-in-the-vault]]. Checks 1 to 5 passed and sit in [[RESEARCH-screenplays-in-the-vault#Live check results]]; the Later tasks are detailed once the human confirms them.
+
+- [x] The human confirms the five live check results.

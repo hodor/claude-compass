@@ -25,7 +25,7 @@ Archived lessons live in `archive/lessons/`.
 - [[lessons/hooks/index|hooks]] (4 lessons) - hook registration, payloads, and firing semantics
 - [[lessons/instructions/index|instructions]] (1 lessons) - writing instructions agents follow - prose economy, thresholds that become Goodhart targets
 - [[lessons/pipeline/index|pipeline]] (8 lessons) - how work passes the human's gates - adversarial review before approval, walkthroughs in his words, verifying reversibility before acting unasked
-- [[lessons/platform/index|platform]] (2 lessons) - host and OS quirks - line endings, shells, Windows
+- [[lessons/platform/index|platform]] (3 lessons) - host and OS quirks - line endings, shells, Windows
 - [[lessons/subagents/index|subagents]] (9 lessons) - spawning, briefing, and supervising agents
 - [[lessons/test-quality/index|test-quality]] (4 lessons) - what makes tests and their evaluation mean something
 - [[lessons/vault-structure/index|vault-structure]] (9 lessons) - vault mechanics - indexes, links, discovery, placement

@@ -113,6 +113,7 @@ tags:
   axes:
   - lessons/pipeline/LESSON-stated-definitions-are-not-research-axes.md
   background:
+  - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   - lessons/subagents/LESSON-orchestrating-briefs-require-foreground-spawns.md
   background-review:
   - research/hermes/RESEARCH-hermes-launched-agent-context.md
@@ -309,6 +310,7 @@ tags:
   code-sweep:
   - lessons/distribution/LESSON-sweep-misses-config-in-skill-prose.md
   codex:
+  - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   - specs/distribution/SPEC-006-multi-host-agent-cli-support.md
   cohesion:
   - research/vault-structure/RESEARCH-decomposition-criteria-for-sizing.md
@@ -846,6 +848,8 @@ tags:
   - research/pipeline/compaction-survival/index.md
   - research/whole-overhead/agent-context/RESEARCH-agent-context-prior-art.md
   - specs/pipeline/SPEC-025-stop-and-suggest-handoff-at-80-percent-context.md
+  hang:
+  - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   harness:
   - decisions/pipeline/ADR-024-difficulty-class-is-judged-not-scored.md
   - decisions/vault-structure/ADR-011-sizing-is-a-procedure-not-a-score.md
@@ -872,6 +876,7 @@ tags:
   - specs/learning/SPEC-022-clone-old-sessions.md
   headless:
   - decisions/learning/ADR-013-detached-worker-quiet-fallback.md
+  - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   - plans/learning/PLAN-020-clone-old-sessions.md
   - plans/tooling/PLAN-010-invisible-capture.md
   - research/learning/RESEARCH-clone-old-sessions.md
@@ -2136,6 +2141,8 @@ tags:
   - plans/learning/PLAN-030-ideas-keep-their-status.md
   - research/learning/RESEARCH-ideas-keep-their-status.md
   - specs/learning/SPEC-033-ideas-keep-their-status.md
+  stdin:
+  - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   stdlib:
   - research/test-quality/RESEARCH-test-quality-tooling.md
   stop-rule:
