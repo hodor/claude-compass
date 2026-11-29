@@ -1,3 +1,17 @@
+---
+title: "Translation step researcher notes: question 3"
+type: research
+status: complete
+confidence: medium
+area: methodology
+tags: [human-surface, jargon]
+depends_on: ["[[RESEARCH-translation-step]]"]
+summary: "what a generated version for the human drops, from published studies"
+created: 2026-11-29
+updated: 2026-11-29
+author: researcher
+---
+
 # Finding 3: What a generated human version drops, from the published literature 2020-2026
 
   Research question: when a version for the human is generated from an agent document (SPEC-035, question 3), what do LLM summaries and simplifications of technical or decision documents drop, how often, and how was it measured?

@@ -1,3 +1,17 @@
+---
+title: "Translation step researcher notes: question 4"
+type: research
+status: complete
+confidence: medium
+area: methodology
+tags: [human-surface, jargon]
+depends_on: ["[[RESEARCH-translation-step]]"]
+summary: "the cheapest form for agents to save things and talk to each other"
+created: 2026-11-29
+updated: 2026-11-29
+author: researcher
+---
+
 # Q4 Findings: The Cheapest Form for Agents to Save Things and Talk to Each Other, in Tokens and in Errors
 
   Researcher pass for question 4 of RESEARCH-translation-step: cheapest form for agents, in tokens and errors. Sources: Compass's whole-overhead research summaries, a local tokenization trial of identical content in six forms (cl100k_base), and fourteen papers from 2023 to 2026.

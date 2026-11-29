@@ -1,3 +1,17 @@
+---
+title: "Translation step researcher notes: question 5"
+type: research
+status: complete
+confidence: medium
+area: methodology
+tags: [human-surface, jargon]
+depends_on: ["[[RESEARCH-translation-step]]"]
+summary: "where a translation step can run in Claude Code and in Compass"
+created: 2026-11-29
+updated: 2026-11-29
+author: researcher
+---
+
 • I'll start by reading the spec and the approved research questions.
 
 • The hooks doc is large (273K chars) and saved to a file. Let me read Compass's hooks.json and grep the hooks doc for the decision-control sections of Stop, PostToolUse, UserPromptSubmit, and MessageDisplay.

@@ -1,3 +1,17 @@
+---
+title: "Translation step researcher notes: question 2"
+type: research
+status: complete
+confidence: medium
+area: methodology
+tags: [human-surface, jargon]
+depends_on: ["[[RESEARCH-translation-step]]"]
+summary: "what Compass already translates for the human, and where nothing does"
+created: 2026-11-29
+updated: 2026-11-29
+author: researcher
+---
+
 # Existing translation and remaining exposure routes
 
 **The plugin already has broad plain-language rules and several implemented translators. Coverage is incomplete: human-facing templates sometimes prescribe the internal vocabulary those rules replace.** Confidence: **high** for the documented conflict; **medium** for the absence of a general outgoing-message translator. Sources: [word rules](plugin/skills/obsidian/documents.md:40), [build report](plugin/skills/build/SKILL.md:95), [hook configuration](plugin/hooks/hooks.json:3).

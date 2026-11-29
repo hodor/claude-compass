@@ -1,3 +1,17 @@
+---
+title: "Translation step researcher notes: questions 1 and 6"
+type: research
+status: complete
+confidence: medium
+area: methodology
+tags: [human-surface, jargon]
+depends_on: ["[[RESEARCH-translation-step]]"]
+summary: "where jargon reaches the human, and the detector that counts it"
+created: 2026-11-29
+updated: 2026-11-29
+author: researcher
+---
+
 **The detector found 22.22 leak candidates per 1,000 words in chat and 14.59 in available review documents.** These are uncorrected flags. Confidence: **high for detector counts**, lower for whether every flag is a leak.
 
 All measurement results below come from this command, run in the requested scratch directory:
