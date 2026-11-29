@@ -81,17 +81,14 @@ done
 echo "Skills copied: $(ls -d .claude/skills/*/ | wc -l) directories"
 
 # CLI (the compass binary the PostToolUse hook runs; makes the project self-contained)
-rm -rf .claude/cli
-cp -r "$PLUGIN_ROOT/cli" .claude/cli
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/cli" .claude/cli
 echo "CLI copied: $(ls .claude/cli/commands/*.py | wc -l) command modules"
 
 # The Compass Review Obsidian plugin (copied into the vault by `compass review --editor obsidian`, step 4b)
-rm -rf .claude/obsidian
-cp -r "$PLUGIN_ROOT/obsidian" .claude/obsidian
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/obsidian" .claude/obsidian
 
 # The Compass Review extension for VS Code and Cursor (its .vsix is installed into the editor by `compass review --editor`, step 4b)
-rm -rf .claude/vscode
-cp -r "$PLUGIN_ROOT/vscode" .claude/vscode
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/vscode" .claude/vscode
 
 # The PostToolUse hook runs the CLI via `python3` if present, else `python`
 # (python3 is canonical on POSIX; Windows often only has `python`). Verify one exists.

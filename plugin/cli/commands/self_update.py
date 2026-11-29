@@ -29,6 +29,12 @@ unedited.
 anything; `/compass:update` runs it before its own copy step, and it exits
 1 when `src` holds no plugin.
 
+The CLI and editor bundles install file by file: each folder's
+`.compass-shipped` lists what the install copied, the next install removes
+only listed files it no longer ships, and every other file there, such as a
+project's own tools under `.claude/cli/`, is left in place.
+`--install-tree <src> <dest>` runs that copy for the setup and update skills.
+
 Every path exits 0 and stays silent unless an update landed - SessionStart
 stdout enters model context, so the single "updated X -> Y" line reaches the
 session exactly when its tooling changed. Updates and failures append to
@@ -158,32 +164,91 @@ def _plugin_version(src):
         return None
 
 
+# Lists, one relative path per line, the files an install copied into a
+# folder; the next install retires only the listed files it no longer ships.
+SHIPPED_LIST = ".compass-shipped"
+
+
+def _shipped_paths(src):
+    """Relative POSIX paths of every file under src, `__pycache__` skipped."""
+    src = Path(src)
+    return sorted(
+        p.relative_to(src).as_posix()
+        for p in src.rglob("*")
+        if p.is_file() and "__pycache__" not in p.relative_to(src).parts
+    )
+
+
+def _read_shipped_list(dest):
+    try:
+        text = (Path(dest) / SHIPPED_LIST).read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
 def _copy_tree_best_effort(src, dest):
-    """Replace dest's contents with src's, tolerating per-file failures (a
-    transiently locked file on Windows must not abort the whole apply)."""
+    """Install src's files into dest, tolerating per-file failures (a
+    transiently locked file on Windows must not abort the whole apply).
+
+    Every shipped file is written over its installed copy. A file the
+    previous install listed in `.compass-shipped` and src no longer ships is
+    removed, with any folder that removal empties. Every other file in dest,
+    such as a project's own tools, stays as it is. Returns the relative
+    paths removed."""
+    src = Path(src)
+    dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    for entry in dest.iterdir():
+    shipped = _shipped_paths(src)
+    for rel in shipped:
+        target = dest / rel
         try:
-            if entry.is_dir():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / rel, target)
         except OSError:
             pass
-    for entry in Path(src).iterdir():
-        if entry.name == "__pycache__":
+    removed = []
+    for rel in sorted(_read_shipped_list(dest) - set(shipped)):
+        target = dest / rel
+        if ".." in Path(rel).parts or Path(rel).is_absolute():
             continue
         try:
-            if entry.is_dir():
-                shutil.copytree(
-                    entry,
-                    dest / entry.name,
-                    ignore=shutil.ignore_patterns("__pycache__"),
-                )
-            else:
-                shutil.copy2(entry, dest / entry.name)
+            if target.is_file():
+                target.unlink()
+                removed.append(rel)
         except OSError:
-            pass
+            continue
+        parent = target.parent
+        while parent != dest:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    try:
+        (dest / SHIPPED_LIST).write_text(
+            "".join(rel + "\n" for rel in shipped), encoding="utf-8", newline="\n"
+        )
+    except OSError:
+        pass
+    return removed
+
+
+def install_tree(args):
+    """`compass self-update --install-tree <src> <dest>`: the copy step the
+    setup and update skills run for the CLI and the editor bundles."""
+    i = args.index("--install-tree")
+    if len(args) < i + 3:
+        sys.stderr.write("compass self-update --install-tree: needs <src> <dest>\n")
+        return 1
+    src, dest = Path(args[i + 1]), Path(args[i + 2])
+    if not src.is_dir():
+        sys.stderr.write(f"compass self-update --install-tree: no folder at {src}\n")
+        return 1
+    removed = _copy_tree_best_effort(src, dest)
+    for rel in removed:
+        sys.stdout.write(f"removed retired Compass file: {rel}\n")
+    return 0
 
 
 # A hook command that runs Compass's CLI, installed in the project
@@ -703,6 +768,8 @@ def keep_edits(project_root, src):
 
 
 def run(args):
+    if "--install-tree" in args:
+        return install_tree(args)
     if "--keep-edits" in args:
         i = args.index("--keep-edits")
         src = Path(args[i + 1]) if i + 1 < len(args) else None
