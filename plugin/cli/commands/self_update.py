@@ -417,8 +417,8 @@ def _apply(src, project_root, apply_models):
     are saved under `meta/local/kept/` first, and the hash of each shipped
     file is recorded in `meta/installed.json`. Returns the overlay report of
     the project's local additions (see overlay.apply_overlays) with a `kept`
-    list of the saved names; a raise while applying the additions is
-    reported as a `failed` entry."""
+    list of the saved names and `review_install` lines for surface install
+    results; a raise while applying additions is reported as a `failed` entry."""
     src = Path(src)
     claude = Path(project_root) / ".claude"
     vault_root = Path(project_root) / ".compass"
@@ -458,15 +458,16 @@ def _apply(src, project_root, apply_models):
     review_assets = [name for name in ("obsidian", "vscode") if (src / name).is_dir()]
     for name in review_assets:
         _copy_tree_best_effort(src / name, claude / name)
+    review_install = []
     if review_assets:
         # Each review surface installs what it needs, from the files just
         # copied; best-effort, so an odd vault never fails the apply.
         try:
             import reviewlib
 
-            reviewlib.install(Path(project_root) / ".compass", claude, automatic=True)
-        except Exception:
-            pass
+            review_install = reviewlib.install(Path(project_root) / ".compass", claude, automatic=True)
+        except Exception as exc:
+            review_install = [f"review install failed: {exc}; run compass review --install"]
     hooks_dir = claude / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src / "hooks" / "hooks.json", hooks_dir / "hooks.json")
@@ -497,6 +498,8 @@ def _apply(src, project_root, apply_models):
     except Exception as exc:
         additions = {"failed": {"*": str(exc) or type(exc).__name__}}
     additions = dict(additions, kept=kept)
+    if review_install:
+        additions["review_install"] = review_install
     if apply_models:
         python = sys.executable or "python"
         try:
@@ -505,6 +508,7 @@ def _apply(src, project_root, apply_models):
                 capture_output=True,
                 timeout=60,
                 cwd=str(project_root),
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -523,8 +527,8 @@ def _one_line(name):
 def _additions_clause(report):
     """The `; `-prefixed notice text for an overlay report: the additions
     re-applied, those with no shipped file, a pointer to `compass doctor`
-    when any failed, and the hand-edited files saved before replacement.
-    Empty when there is nothing to say."""
+    when any failed, the hand-edited files saved before replacement and
+    surface install results. Empty when there is nothing to say."""
     report = report or {}
     clause = ""
     if report.get("applied"):
@@ -538,6 +542,8 @@ def _additions_clause(report):
     if report.get("kept"):
         names = ", ".join(map(_one_line, report["kept"]))
         clause += "; hand edits saved to meta/local/kept: " + names
+    if report.get("review_install"):
+        clause += "; " + "; ".join(map(_one_line, report["review_install"]))
     return clause
 
 
@@ -624,7 +630,7 @@ def _perform(vault_root, project_root, force, apply_models):
             additions = _apply(src_dir, project_root, apply_models)
             _normalize_flat_specs(vault_root)
             notice = None
-            if new_version == installed and additions.get("kept"):
+            if new_version == installed and (additions.get("kept") or additions.get("review_install")):
                 clause = _additions_clause(additions)
                 notice = f"Compass refreshed from local source{clause}"
                 _log(vault_root, f"refreshed-local{clause}")

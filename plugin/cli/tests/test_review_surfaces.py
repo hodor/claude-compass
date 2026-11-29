@@ -202,7 +202,7 @@ class InstallAndDoctor(SurfaceProject):
         self.register(obsidian_surface, fake_surface("vscode", "specs"))
         doctor = importlib.import_module("commands.doctor")
         rows = [c.to_dict() for c in doctor._review_surface_checks(self.vault)]
-        self.assertEqual([r["check"] for r in rows], ["obsidian review", "vscode review"])
+        self.assertEqual([r["check"] for r in rows], ["obsidian review", "vscode review", "obsidian fountain"])
         self.assertEqual(rows[1], {"check": "vscode review", "status": "WARN",
                                    "detail": "vscode is not running", "fix": "start vscode"})
 

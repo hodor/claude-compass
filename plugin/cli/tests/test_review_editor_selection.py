@@ -368,7 +368,7 @@ class EditorFlag(Selection):
             code, out, err = self.review("--editor", "obsidian")
         self.assertEqual(code, 0, out + err)
         listing = self.vault / ".obsidian" / "community-plugins.json"
-        self.assertEqual(json.loads(listing.read_text(encoding="utf-8")), ["compass-review"])
+        self.assertEqual(json.loads(listing.read_text(encoding="utf-8")), ["compass-review", "fountain"])
         for name in obsidian_surface.PLUGIN_FILES:
             self.assertTrue((self.vault / ".obsidian" / "plugins" / "compass-review" / name).is_file(), name)
         self.assertEqual(obsidian_surface.plugin_state(self.vault), "on")

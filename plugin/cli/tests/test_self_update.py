@@ -302,8 +302,7 @@ class LocalSourceTests(SelfUpdateFixture):
 
 
 class ObsidianPluginInstallTests(SelfUpdateFixture):
-    """The apply carries the Compass Review plugin into `.claude/obsidian/` and,
-    when Obsidian has opened the vault, into its `.obsidian/plugins/`."""
+    """Updates copy both bundled plugins into the assets and an existing vault."""
 
     def setUp(self):
         super().setUp()
@@ -312,17 +311,26 @@ class ObsidianPluginInstallTests(SelfUpdateFixture):
         plugin_dir.mkdir(parents=True)
         for name in ("main.js", "manifest.json", "styles.css"):
             (plugin_dir / name).write_text(f"// {name}", encoding="utf-8")
+        fountain = Path(__file__).resolve().parents[2] / "obsidian" / "fountain"
+        shutil.copytree(fountain, self.local_src / "obsidian" / "fountain")
         self.write_plugin_yaml(source=str(self.local_src))
         self.forbid_network()
 
     def test_installs_into_an_opened_vault_and_keeps_other_plugins(self):
         obsidian = self.vault / ".obsidian"
         obsidian.mkdir()
+        dataview = obsidian / "plugins" / "dataview"
+        dataview.mkdir(parents=True)
+        (dataview / "main.js").write_text("module.exports = {};", encoding="utf-8")
         (obsidian / "community-plugins.json").write_text('["dataview"]', encoding="utf-8")
-        self.perform(force=True)
+        result = self.perform(force=True)
         self.assertTrue((self.project / ".claude" / "obsidian" / "compass-review" / "main.js").is_file())
         self.assertEqual((obsidian / "plugins" / "compass-review" / "main.js").read_text(), "// main.js")
-        self.assertEqual(json.loads((obsidian / "community-plugins.json").read_text()), ["dataview", "compass-review"])
+        self.assertEqual(json.loads((obsidian / "community-plugins.json").read_text()), ["dataview", "compass-review", "fountain"])
+        self.assertIn("Reload app without saving", result["notice"])
+        for name in ("main.js", "manifest.json", "styles.css", "LICENSE"):
+            self.assertEqual((obsidian / "plugins" / "fountain" / name).read_bytes(),
+                             (self.local_src / "obsidian" / "fountain" / name).read_bytes())
 
     def test_a_vault_obsidian_never_opened_gets_no_obsidian_folder(self):
         self.perform(force=True)

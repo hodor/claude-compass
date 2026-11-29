@@ -355,14 +355,15 @@ class Install(ReviewProject):
         self.assertFalse((self.vault / ".obsidian").exists())
         self.assertFalse((self.tmp / ".obsidian").exists())
 
-    def test_a_vault_above_the_project_is_never_touched(self):
+    def test_a_vault_above_the_project_holds_its_review_plugin(self):
         outer = self.tmp / "outer"
         project = outer / "proj"
         (project / ".compass").mkdir(parents=True)
         (outer / ".obsidian").mkdir()
         msg = obsidian_surface.install_plugin(project / ".compass", self.src)
-        self.assertTrue(msg.startswith("skipped"), msg)
-        self.assertFalse((outer / ".obsidian" / "plugins").exists())
+        self.assertTrue(msg.startswith("installed"), msg)
+        self.assertTrue((outer / ".obsidian" / "plugins" / "compass-review" / "main.js").is_file())
+        self.assertFalse((project / ".obsidian").exists())
 
     def test_installs_and_keeps_other_plugins(self):
         obsidian = self.vault / ".obsidian"

@@ -76,6 +76,7 @@ global.window = globalThis;
 
 // ---- obsidian and electron stubs ----
 const notices = [];
+const noticeDetails = [];
 // `hasFocus` is what the window reports before anything raises it; raising it
 // (`focus()`) gives it focus, as Electron does.
 const win = { minimized: 0, focused: 0, hasFocus: false, onTop: [], restore() {}, isMinimized: () => false,
@@ -132,7 +133,7 @@ async function loadMermaid() {
   return mermaidStub;
 }
 const stubs = {
-  obsidian: { Plugin, ItemView, MarkdownView, loadMermaid, Notice: class { constructor(m) { notices.push(m); } } },
+  obsidian: { Plugin, ItemView, MarkdownView, loadMermaid, Notice: class { constructor(m, duration) { notices.push(m); noticeDetails.push({ message: m, duration }); } } },
   electron: { remote: { getCurrentWindow: () => win, app: { hide() { win.minimized++; } } } },
 };
 const origResolve = Module._resolveFilename;
@@ -158,6 +159,7 @@ function manifestsIn(store) {
 function makeApp(files) {
   const store = new Map(Object.entries(files));
   const leaves = [];
+  const fileLeaves = [];
   const panelLeaves = [];
   const revealed = [];
   // Vault events by name; `modify` is the file-changed event, which the plugin
@@ -192,6 +194,7 @@ function makeApp(files) {
     // model an Obsidian without it.
     plugins: {
       calls: [],
+      enabledPlugins: new Set([PLUGIN_ID]),
       instance: null,
       manifests: manifestsIn(store),
       async loadManifests() {
@@ -200,6 +203,7 @@ function makeApp(files) {
       },
       async disablePlugin(id) {
         app.plugins.calls.push(["disable", id]);
+        app.plugins.enabledPlugins.delete(id);
         const old = app.plugins.instance;
         if (old && typeof old.onunload === "function") { try { await old.onunload(); } catch (e) { /* the stub models no teardown */ } }
       },
@@ -209,13 +213,16 @@ function makeApp(files) {
         const next = new CompassReview(app, { id, version: manifest.version, dir: PLUGIN_DIR });
         app.plugins.instance = next;
         await next.onload();
+        app.plugins.enabledPlugins.add(id);
         if (app.workspace.ready) await app.workspace.ready();
       },
     },
     vault: {
+      configDir: ".obsidian",
       adapter: {
         async read(p) { if (!store.has(p)) throw new Error(`ENOENT ${p}`); return store.get(p); },
         async write(p, d) { store.set(p, d); },
+        async remove(p) { store.delete(p); },
         async exists(p) { return store.has(p) || [...store.keys()].some((k) => k.startsWith(p + "/")); },
         async list(dir) { return { files: [...store.keys()].filter((k) => path.posix.dirname(k) === dir), folders: [] }; },
       },
@@ -223,6 +230,7 @@ function makeApp(files) {
       on(name, fn) { chain(listeners, name, fn); },
     },
     workspace: {
+      iterateAllLeaves(fn) { for (const leaf of [...leaves, ...fileLeaves, ...panelLeaves]) fn(leaf); },
       getLeavesOfType: (type) => (type === "markdown" ? leaves : panelLeaves.filter((l) => l.view && l.view.getViewType() === type)),
       getLeaf() {
         const leaf = { view: new MarkdownView(null), async openFile(f, state) { this.view.file = f; app.active = f; opened.push({ path: f.path, state }); fire("file-open", f); fire("layout-change"); } };
@@ -264,6 +272,7 @@ function makeApp(files) {
     wsListeners,
     opened,
     leaves,
+    fileLeaves,
     panelLeaves,
     revealed,
   };
@@ -282,7 +291,7 @@ const req = (id, file, extra = {}) => JSON.stringify({ id, file, title: "T", ret
 const bar = (app) => app.leaves.map((l) => l.view.containerEl.querySelector(".compass-review-bar")).find(Boolean);
 const button = (root, text) => root.all().find((c) => c.tag === "button" && c.text === text);
 
-test.beforeEach(() => { notices.length = 0; win.minimized = 0; win.focused = 0; win.hasFocus = false; win.onTop = []; });
+test.beforeEach(() => { notices.length = 0; noticeDetails.length = 0; win.minimized = 0; win.focused = 0; win.hasFocus = false; win.onTop = []; });
 
 const sleep = () => new Promise((r) => setImmediate(r));
 const mdFile = (p) => ({ path: p, basename: path.posix.basename(p, ".md"), extension: "md" });
@@ -7022,4 +7031,539 @@ test("a listed file under a dot folder is never reconciled and fails as outside 
   await plugin.handler({ request: "tmp/review/1.request.json" });
   assert.deepEqual(fake.reconciled, []);
   assert.match(notices[0], /file not in this vault: \.compass\/a\.md/);
+});
+
+// ---- bundled-plugin app reload requests ----
+
+const APP_RELOAD_REQUEST = `${PLUGIN_DIR}/reload-request.json`;
+const CARRIED_REVIEWS = `${PLUGIN_DIR}/carried-reviews.json`;
+const ENABLED_LIST = ".obsidian/community-plugins.json";
+const appReloadRequest = (plugins = ["fountain"]) => JSON.stringify({ version: 1, plugins });
+const fountainInstalledFiles = () => ({
+  ".obsidian/plugins/fountain/main.js": "module.exports = class Fountain {};",
+  ".obsidian/plugins/fountain/manifest.json": JSON.stringify({ id: "fountain", version: "0.34.3" }),
+  ".obsidian/plugins/fountain/styles.css": ".fountain {}",
+  ".obsidian/plugins/fountain/LICENSE": "MIT License",
+  [`${PLUGIN_DIR}/main.js`]: "module.exports = class CompassReview {};",
+  [`${PLUGIN_DIR}/styles.css`]: ".compass-review {}",
+  [ENABLED_LIST]: JSON.stringify([PLUGIN_ID, "fountain"]),
+});
+
+async function reloadRequestApp(files = {}, { ready = true, running = [PLUGIN_ID] } = {}) {
+  const pair = await loadedAs("3.2.1", manifestJson("3.2.1"), { ...fountainInstalledFiles(), ...files });
+  const commands = [];
+  pair.app.plugins.enabledPlugins = new Set(running);
+  pair.app.commands = { executeCommandById(id) { commands.push(id); return true; } };
+  if (ready) await pair.app.workspace.ready();
+  return { ...pair, commands };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function assertReloadRecovery() {
+  const visible = noticeDetails.filter((notice) => notice.duration === 0);
+  assert.ok(visible.length > 0, "recovery remains visible until dismissed");
+  const text = visible.map((notice) => String(notice.message)).join(" ");
+  assert.match(text, /Reload app without saving/);
+  assert.match(text, /before.*(?:plugin|switch)/i);
+  assert.match(text, /(?:Settings|Community plugins)/i);
+}
+
+test("a bundled-plugin request delivered while running reloads the app once and is acknowledged", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await plugin.recheck();
+  await plugin.recheck();
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(app.store.has(APP_RELOAD_REQUEST), false, "a consumed request cannot loop after restart");
+  assert.equal(app.store.get(ENABLED_LIST), JSON.stringify([PLUGIN_ID, "fountain"]));
+});
+
+test("a request present before startup waits for layout readiness", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ [APP_RELOAD_REQUEST]: appReloadRequest() }, { ready: false });
+  await plugin.recheck();
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.has(APP_RELOAD_REQUEST), true);
+  await app.workspace.ready();
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+});
+
+test("startup acknowledges additions already enabled in memory without another app reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp(
+    { [APP_RELOAD_REQUEST]: appReloadRequest() },
+    { running: [PLUGIN_ID, "fountain"] }
+  );
+  await plugin.recheck();
+  await plugin.recheck();
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.has(APP_RELOAD_REQUEST), false);
+});
+
+test("a later Fountain disable stays disabled when its old reload request arrives", async () => {
+  const listing = JSON.stringify([PLUGIN_ID, "dataview"]);
+  const { app, plugin, commands } = await reloadRequestApp({ [ENABLED_LIST]: listing });
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await plugin.recheck();
+  await plugin.recheck();
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.get(ENABLED_LIST), listing);
+  assert.equal(app.plugins.enabledPlugins.has("fountain"), false);
+});
+
+test("reload requests reject malformed data, unknown ids and incomplete installations", async (t) => {
+  const cases = [
+    ["broken JSON", "{"], ["null", "null"], ["array", "[]"],
+    ["wrong schema", JSON.stringify({ version: 2, plugins: ["fountain"] })],
+    ["non-list plugins", JSON.stringify({ version: 1, plugins: "fountain" })],
+    ["empty plugins", appReloadRequest([])],
+    ["unknown id", appReloadRequest(["dataview"])],
+    ["mixed unknown id", appReloadRequest(["fountain", "dataview"])],
+    ["non-string id", appReloadRequest(["fountain", null])],
+    ["path traversal id", appReloadRequest(["../fountain"])],
+  ];
+  for (const [name, request] of cases) await t.test(name, async () => {
+    const { app, plugin, commands } = await reloadRequestApp();
+    app.store.set(APP_RELOAD_REQUEST, request);
+    await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+    assert.deepEqual(commands, []);
+  });
+  for (const filename of ["main.js", "manifest.json", "styles.css", "LICENSE"]) await t.test(`missing ${filename}`, async () => {
+    const { app, plugin, commands } = await reloadRequestApp();
+    app.store.delete(`.obsidian/plugins/fountain/${filename}`);
+    app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+    await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+    assert.deepEqual(commands, []);
+    assert.equal(app.store.has(APP_RELOAD_REQUEST), true, "an incomplete plugin request remains unconsumed");
+  });
+});
+
+test("an unreadable enabled listing blocks reload without changing its bytes", async (t) => {
+  for (const listing of ["{", "null", "{}", "[7]"]) await t.test(listing, async () => {
+    const { app, plugin, commands } = await reloadRequestApp({ [ENABLED_LIST]: listing });
+    app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+    await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+    assert.deepEqual(commands, []);
+    assert.equal(app.store.get(ENABLED_LIST), listing);
+  });
+});
+
+test("saveCarried reports persistence success and failure", async () => {
+  const { app, plugin } = await reloadRequestApp();
+  assert.equal(await plugin.saveCarried(), true);
+  app.vault.adapter.write = async () => { throw new Error("disk full"); };
+  await withConsoleCaptured(async () => { assert.equal(await plugin.saveCarried(), false); });
+});
+
+test("a failed carried-state write blocks app reload and keeps recovery visible", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  const write = app.vault.adapter.write;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === CARRIED_REVIEWS) throw new Error("disk full");
+    return write(file, value);
+  };
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+  assert.deepEqual(commands, []);
+  assertReloadRecovery();
+});
+
+test("an editor save failure blocks app reload and preserves the unsent review", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "original", "tmp/review/401.request.json": req("401", "a.md") });
+  plugin.pending.get("401").states.get("a.md").note = "unsent note";
+  app.fileLeaves.push({ view: { file: { path: "script.fountain" }, async save() { throw new Error("cannot save script"); } } });
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+  assert.deepEqual(commands, []);
+  assert.equal(plugin.pending.get("401").states.get("a.md").note, "unsent note");
+  assertReloadRecovery();
+});
+
+test("reload command failures keep a persistent recovery step and never loop", async (t) => {
+  for (const mode of ["false", "throw", "unavailable"]) await t.test(mode, async () => {
+    noticeDetails.length = 0;
+    const { app, plugin } = await reloadRequestApp();
+    let attempts = 0;
+    if (mode === "unavailable") delete app.commands;
+    else app.commands.executeCommandById = () => { attempts++; if (mode === "throw") throw new Error("reload failed"); return false; };
+    app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+    await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); await plugin.recheck(); });
+    assert.equal(attempts, mode === "unavailable" ? 0 : 1);
+    assertReloadRecovery();
+  });
+});
+
+test("overlapping polls save every open file view and carried state before one app reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "old", "tmp/review/402.request.json": req("402", "a.md", { revisable: true }) });
+  const entry = plugin.pending.get("402");
+  entry.states.get("a.md").note = "pending note";
+  entry.states.get("a.md").verdict = "changes";
+  entry.comments.set("outside.md", "outside comment");
+  entry.edited.add("a.md");
+  entry.choiceAnswers.set("a.md", { format: { state: "selected", note: "choice note" } });
+  entry.decisionAnswers.set("a.md", { "D-04": { state: "approved", note: "decision note" } });
+  const saveGate = deferred();
+  const saved = [];
+  const markdown = app.workspace.getLeaf(false);
+  markdown.view.file = mdFile("a.md");
+  markdown.view.save = async () => { await saveGate.promise; app.store.set("a.md", "saved markdown"); saved.push("markdown"); };
+  app.fileLeaves.push({ view: { file: { path: "script.fountain" }, async save() { await saveGate.promise; app.store.set("script.fountain", "saved script\n"); saved.push("fountain"); } } });
+  app.commands.executeCommandById = (id) => {
+    assert.deepEqual([...new Set(saved)].sort(), ["fountain", "markdown"]);
+    const carried = JSON.parse(app.store.get(CARRIED_REVIEWS))["402"];
+    assert.equal(carried.states[0][1].note, "pending note");
+    assert.equal(carried.states[0][1].verdict, "changes");
+    assert.deepEqual(carried.comments, [["outside.md", "outside comment"]]);
+    assert.deepEqual(carried.edited, ["a.md"]);
+    assert.equal(carried.choiceAnswers[0][1].format.note, "choice note");
+    assert.equal(carried.decisionAnswers[0][1]["D-04"].note, "decision note");
+    commands.push(id);
+    return true;
+  };
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const polls = [plugin.recheck(), plugin.recheck(), plugin.recheck()];
+  await sleep();
+  assert.deepEqual(commands, [], "reload waits for editor writes");
+  saveGate.resolve();
+  await Promise.all(polls);
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(app.store.get("script.fountain"), "saved script\n");
+  const restarted = new CompassReview(app, plugin.manifest);
+  app.plugins.enabledPlugins.add("fountain");
+  await restarted.onload();
+  await app.workspace.ready();
+  assert.equal(restarted.pending.get("402").states.get("a.md").note, "pending note");
+  assert.equal(restarted.pending.get("402").comments.get("outside.md"), "outside comment");
+  await restarted.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+});
+
+test("a plugin-version reload waits for the replacement instance to finish startup scanning before app reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/403.request.json": req("403", "a.md") });
+  plugin.pending.get("403").states.get("a.md").note = "carried through both reloads";
+  const scanGate = deferred();
+  const scanStarted = deferred();
+  const read = app.vault.adapter.read;
+  let holdScan = false;
+  app.vault.adapter.read = async (file) => {
+    if (holdScan && file === "tmp/review/403.request.json") { scanStarted.resolve(); await scanGate.promise; }
+    return read(file);
+  };
+  app.commands.executeCommandById = (id) => {
+    const saved = JSON.parse(app.store.get(CARRIED_REVIEWS));
+    assert.equal(saved["403"].states[0][1].note, "carried through both reloads");
+    commands.push(id);
+    return true;
+  };
+  holdScan = true;
+  app.store.set(MANIFEST_PATH, manifestJson("3.3.0"));
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const updating = plugin.recheck();
+  await scanStarted.promise;
+  const replacement = app.plugins.instance;
+  assert.notEqual(replacement, plugin);
+  const overlapping = [replacement.recheck(), replacement.recheck(), plugin.recheck()];
+  await sleep();
+  assert.deepEqual(commands, [], "startup scanning still holds the saved note");
+  scanGate.resolve();
+  await Promise.all([updating, ...overlapping]);
+  await replacement.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(replacement.pending.get("403").states.get("a.md").note, "carried through both reloads");
+});
+
+test("a failed reload remains visible on disk and is not retried by a new plugin instance", async () => {
+  const { app, plugin } = await reloadRequestApp();
+  let attempts = 0;
+  app.commands.executeCommandById = () => { attempts++; return false; };
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await withConsoleCaptured(async () => { await plugin.recheck(); });
+  const request = JSON.parse(app.store.get(APP_RELOAD_REQUEST));
+  assert.equal(typeof request.error, "string");
+  assert.ok(request.error.length > 0);
+  const next = new CompassReview(app, plugin.manifest);
+  await next.onload();
+  await app.workspace.ready();
+  await withConsoleCaptured(async () => { await next.recheck(); });
+  assert.equal(attempts, 1);
+  assertReloadRecovery();
+});
+
+test("app reload waits for an in-progress verdict write to finish", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/404.request.json": req("404", "a.md", { revisable: true }) });
+  const gate = deferred();
+  const started = deferred();
+  const write = app.vault.adapter.write;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === "tmp/review/404.verdict.json") { started.resolve(); await gate.promise; }
+    return write(file, value);
+  };
+  const sending = plugin.verdict(plugin.pending.get("404"), "approved");
+  await started.promise;
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const polling = plugin.recheck();
+  await sleep();
+  assert.deepEqual(commands, []);
+  gate.resolve();
+  await Promise.all([sending, polling]);
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(JSON.parse(app.store.get("tmp/review/404.verdict.json")).verdict, "approved");
+  assert.equal(JSON.parse(app.store.get(CARRIED_REVIEWS))["404"].states[0][1].sent, true);
+});
+
+test("reload requests follow the vault configuration folder and the plugin manifest directory", async () => {
+  const config = ".settings";
+  const dir = `${config}/plugins/${PLUGIN_ID}`;
+  const files = Object.fromEntries(Object.entries(fountainInstalledFiles()).map(([key, value]) => [key.replace(/^\.obsidian/, config), value]));
+  files[`${dir}/manifest.json`] = manifestJson("3.2.1");
+  files[`${dir}/reload-request.json`] = appReloadRequest();
+  const app = makeApp(files);
+  app.vault.configDir = config;
+  const commands = [];
+  app.commands = { executeCommandById(id) { commands.push(id); return true; } };
+  const plugin = new CompassReview(app, { id: PLUGIN_ID, version: "3.2.1", dir });
+  await plugin.onload();
+  await app.workspace.ready();
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(app.store.has(`${dir}/reload-request.json`), false);
+});
+
+test("an unreadable installed Fountain manifest prevents app reload", async (t) => {
+  for (const manifest of ["{", "null", JSON.stringify({ id: "wrong", version: "0.34.3" }), JSON.stringify({ id: "fountain" })]) await t.test(manifest, async () => {
+    const { app, plugin, commands } = await reloadRequestApp({ ".obsidian/plugins/fountain/manifest.json": manifest });
+    app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+    await withConsoleCaptured(async () => { await plugin.recheck(); });
+    assert.deepEqual(commands, []);
+    assert.equal(app.store.has(APP_RELOAD_REQUEST), true);
+  });
+});
+
+test("unreadable carried review state blocks app reload and remains available for recovery", async () => {
+  const broken = "{broken saved reviews";
+  let pair;
+  await withConsoleCaptured(async () => {
+    pair = await reloadRequestApp({ [CARRIED_REVIEWS]: broken, [APP_RELOAD_REQUEST]: appReloadRequest() });
+    await pair.plugin.recheck();
+  });
+  assert.deepEqual(pair.commands, []);
+  assert.equal(pair.app.store.get(CARRIED_REVIEWS), broken);
+  assertReloadRecovery();
+});
+
+test("failed carried persistence prevents plugin-version replacement", async () => {
+  const { app, plugin } = await reloadRequestApp();
+  const write = app.vault.adapter.write;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === CARRIED_REVIEWS) throw new Error("cannot save reviews");
+    return write(file, value);
+  };
+  app.store.set(MANIFEST_PATH, manifestJson("3.3.0"));
+  await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+  assert.deepEqual(app.plugins.calls, []);
+  assertReloadRecovery();
+});
+
+test("edits made during the final carried-state write are saved before app reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  const gate = deferred();
+  const started = deferred();
+  let buffer = "first edit\n";
+  let disk = "before edit\n";
+  app.fileLeaves.push({ view: { file: { path: "script.fountain" }, getViewData() { return buffer; }, async save() { disk = buffer; } } });
+  const write = app.vault.adapter.write;
+  let carriedWrites = 0;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === CARRIED_REVIEWS && ++carriedWrites === 2) { started.resolve(); await gate.promise; }
+    return write(file, value);
+  };
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const polling = plugin.recheck();
+  await started.promise;
+  buffer = "edit while reviews save\n";
+  gate.resolve();
+  await polling;
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(disk, buffer);
+});
+
+test("a failed startup request read preserves carried notes and blocks app reload", async () => {
+  const carried = JSON.stringify({ "405": { states: [["a.md", { note: "irreplaceable note" }]], comments: [], edited: [] } });
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/405.request.json": req("405", "a.md"), [CARRIED_REVIEWS]: carried, [APP_RELOAD_REQUEST]: appReloadRequest() }, { ready: false });
+  const read = app.vault.adapter.read;
+  app.vault.adapter.read = async (file) => {
+    if (file === "tmp/review/405.request.json") throw new Error("temporarily unreadable request");
+    return read(file);
+  };
+  await withConsoleCaptured(async () => { await app.workspace.ready(); await plugin.recheck(); });
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.get(CARRIED_REVIEWS), carried);
+  assertReloadRecovery();
+});
+
+test("manual recovery with Fountain loaded acknowledges an earlier failed reload request", async () => {
+  const request = JSON.stringify({ version: 1, plugins: ["fountain"], error: "App reload was unavailable." });
+  const { app, plugin, commands } = await reloadRequestApp({ [APP_RELOAD_REQUEST]: request }, { running: [PLUGIN_ID, "fountain"] });
+  await plugin.recheck();
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.has(APP_RELOAD_REQUEST), false);
+  assert.deepEqual(notices, []);
+});
+
+test("an unsent revision note on an answered card survives app reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/406.request.json": req("406", "a.md", { revisable: true }) });
+  const entry = plugin.pending.get("406");
+  entry.states.get("a.md").note = "sent note";
+  await plugin.verdict(entry, "approved");
+  entry.states.get("a.md").note = "new unsent revision";
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  const next = new CompassReview(app, plugin.manifest);
+  app.plugins.enabledPlugins.add("fountain");
+  await next.onload();
+  await app.workspace.ready();
+  const restored = next.pending.get("406").states.get("a.md");
+  assert.equal(restored.note, "new unsent revision");
+  assert.equal(restored.sent, true);
+  assert.equal(restored.verdict, "approved");
+});
+
+test("a manifest update cannot replace a plugin while its app reload is saving editors", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  const gate = deferred();
+  const started = deferred();
+  app.fileLeaves.push({ view: { file: { path: "script.fountain" }, async save() { started.resolve(); await gate.promise; } } });
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const consuming = plugin.recheck();
+  await started.promise;
+  app.store.set(MANIFEST_PATH, manifestJson("3.3.0"));
+  const updating = plugin.recheck();
+  await sleep();
+  assert.deepEqual(app.plugins.calls, [], "the consumer retains ownership until saving finishes");
+  gate.resolve();
+  await Promise.all([consuming, updating]);
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.deepEqual(app.plugins.calls, [], "a requested app reload loads the new plugin version");
+});
+
+test("a verdict started during carried persistence finishes before plugin-version replacement", async () => {
+  const { app, plugin } = await reloadRequestApp({ "a.md": "text", "tmp/review/407.request.json": req("407", "a.md", { revisable: true }) });
+  const carriedGate = deferred();
+  const carriedStarted = deferred();
+  const verdictGate = deferred();
+  const verdictStarted = deferred();
+  const write = app.vault.adapter.write;
+  let heldCarried = false;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === CARRIED_REVIEWS && !heldCarried) { heldCarried = true; carriedStarted.resolve(); await carriedGate.promise; }
+    if (file === "tmp/review/407.verdict.json") { verdictStarted.resolve(); await verdictGate.promise; }
+    return write(file, value);
+  };
+  app.store.set(MANIFEST_PATH, manifestJson("3.3.0"));
+  const updating = plugin.recheck();
+  await carriedStarted.promise;
+  const sending = plugin.verdict(plugin.pending.get("407"), "approved");
+  await verdictStarted.promise;
+  carriedGate.resolve();
+  await sleep();
+  const callsDuringWrite = [...app.plugins.calls];
+  verdictGate.resolve();
+  await Promise.all([updating, sending]);
+  assert.deepEqual(callsDuringWrite, []);
+  assert.deepEqual(app.plugins.calls, RELOAD);
+  assert.equal(app.plugins.instance.pending.get("407").states.get("a.md").sent, true);
+});
+
+test("a delayed manifest read cannot replace an instance whose app reload started meanwhile", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  const manifestGate = deferred();
+  const manifestStarted = deferred();
+  const editorGate = deferred();
+  const editorStarted = deferred();
+  const read = app.vault.adapter.read;
+  let firstManifest = true;
+  app.vault.adapter.read = async (file) => {
+    if (file === MANIFEST_PATH && firstManifest) { firstManifest = false; manifestStarted.resolve(); await manifestGate.promise; return manifestJson("3.3.0"); }
+    return read(file);
+  };
+  app.fileLeaves.push({ view: { file: { path: "script.fountain" }, async save() { editorStarted.resolve(); await editorGate.promise; } } });
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  const updating = plugin.recheck();
+  await manifestStarted.promise;
+  const consuming = plugin.recheck();
+  await editorStarted.promise;
+  manifestGate.resolve();
+  await sleep();
+  const callsDuringSave = [...app.plugins.calls];
+  editorGate.resolve();
+  await Promise.all([updating, consuming]);
+  assert.deepEqual(callsDuringSave, []);
+  assert.deepEqual(commands, ["app:reload"]);
+});
+
+test("startup directory and sent-verdict restoration failures retain persistent recovery", async (t) => {
+  for (const failure of ["directory", "verdict"]) await t.test(failure, async () => {
+    noticeDetails.length = 0;
+    const carried = JSON.stringify({ "408": { states: [["a.md", { note: "saved draft" }]] } });
+    const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/408.request.json": req("408", "a.md"), [CARRIED_REVIEWS]: carried, [APP_RELOAD_REQUEST]: appReloadRequest() }, { ready: false });
+    if (failure === "directory") app.vault.adapter.list = async () => { throw new Error("directory unavailable"); };
+    else plugin.restoreSent = async () => { throw new Error("verdict restoration unavailable"); };
+    await withConsoleCaptured(async () => { await app.workspace.ready(); await plugin.recheck(); });
+    assert.deepEqual(commands, []);
+    assert.equal(app.store.get(CARRIED_REVIEWS), carried);
+    assertReloadRecovery();
+  });
+});
+
+test("a successfully retried verdict write permits automatic reload", async () => {
+  const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/409.request.json": req("409", "a.md", { revisable: true }) });
+  const write = app.vault.adapter.write;
+  let reject = true;
+  app.vault.adapter.write = async (file, value) => {
+    if (file === "tmp/review/409.verdict.json" && reject) { reject = false; throw new Error("transient write failure"); }
+    return write(file, value);
+  };
+  const entry = plugin.pending.get("409");
+  await assert.rejects(plugin.verdict(entry, "approved"), /transient write failure/);
+  await plugin.verdict(entry, "approved");
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await plugin.recheck();
+  assert.deepEqual(commands, ["app:reload"]);
+  assert.equal(JSON.parse(app.store.get("tmp/review/409.verdict.json")).verdict, "approved");
+});
+
+test("a verdict failure during carried persistence blocks app and plugin-version reloads", async (t) => {
+  for (const reload of ["app", "plugin"]) await t.test(reload, async () => {
+    noticeDetails.length = 0;
+    const { app, plugin, commands } = await reloadRequestApp({ "a.md": "text", "tmp/review/410.request.json": req("410", "a.md", { revisable: true }) });
+    const gate = deferred();
+    const started = deferred();
+    const write = app.vault.adapter.write;
+    let held = false;
+    app.vault.adapter.write = async (file, value) => {
+      if (file === CARRIED_REVIEWS && !held) { held = true; started.resolve(); await gate.promise; }
+      if (file === "tmp/review/410.verdict.json") throw new Error("failed verdict while saving");
+      return write(file, value);
+    };
+    if (reload === "app") app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+    else app.store.set(MANIFEST_PATH, manifestJson("3.3.0"));
+    await withConsoleCaptured(async () => {
+      const polling = plugin.recheck();
+      await started.promise;
+      await assert.rejects(plugin.verdict(plugin.pending.get("410"), "approved"), /failed verdict while saving/);
+      gate.resolve();
+      await polling;
+    });
+    assert.deepEqual(commands, []);
+    assert.deepEqual(app.plugins.calls, []);
+    assertReloadRecovery();
+  });
 });
