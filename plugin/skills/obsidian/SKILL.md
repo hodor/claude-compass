@@ -76,6 +76,7 @@ draft → review → approved → active → done → archived
 | `[[unit/specs/SPEC-001-name]]` | Link to an artifact inside a unit folder (path-qualified) |
 | `[[filename#Section]]` | Link to a section within a document |
 | `[[filename\|Display Text]]` | Link with custom display text |
+| `[[pilot.fountain]]` | Link to a screenplay; load the `fountain` skill before reading, writing or editing scripts, which use Fountain syntax with no YAML properties block |
 
 Always wikilinks for cross-references. Never relative markdown links. See file `vault-layout.md`, section "Unit folders" for when a link must be path-qualified.
 
