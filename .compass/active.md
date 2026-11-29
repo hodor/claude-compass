@@ -31,6 +31,14 @@ Plan: [[PLAN-031-screenplays-in-the-vault]]; each task's full text, files and ch
 - [ ] TASK-299: Release the feature and refresh installed projects - complexity: S, depends_on: TASK-298
 - [ ] TASK-300: Accept the released workflow in one other project - complexity: S, depends_on: TASK-299
 
+## PLAN-037 Stage 1: measure accuracy and lost meaning
+
+Plan: [[PLAN-037-a-translation-step-between-agents-and-the-human]]; each task's full text, files and checks are there. The human approved it on 2026-11-28.
+
+- [ ] TASK-442: Measure detector accuracy on flagged and unflagged text - complexity: L
+- [ ] TASK-443: Measure what a plain version loses or changes - complexity: L
+- [ ] TASK-444: Record the measured limits and the checks delivery must pass - complexity: S, depends_on: TASK-442, TASK-443
+
 ## PLAN-033 Wave 4: the task in progress and the judge
 
 Plan: [[PLAN-033-compaction-keeps-the-session-state]]; each task's full text, files and checks are there. The human approved the subscription runs with the arm comparison.

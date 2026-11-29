@@ -1,7 +1,7 @@
 ---
 title: "A Translation Step Between Agents and the Human"
 type: plan
-status: draft
+status: approved
 confidence: medium
 area: methodology
 tags: [human-surface, documents, communication, tokens, jargon, measurement]
@@ -28,9 +28,6 @@ flowchart TD
   S2 --> S3["Stage 3: translate messages,<br/>questions, documents and displays"]
   S3 --> S4["Stage 4: verify every surface<br/>and prepare release"]
 ```
-
-> [!IMPORTANT]
-> You decide: approve the two measurements and their checks in Stage 1, followed by the later stages' intended scope? Approval binds preservation of meaning, stored information, editing and review controls, and the zero unexplained-term bar. The sample sizes marked [guess] are proposed trial sizes. Delivery mechanisms and agent formats are selected from observed results; a loss of functionality requires a separate decision naming the loss. Publishing remains a separate approval.
 
 ## Goal
 
