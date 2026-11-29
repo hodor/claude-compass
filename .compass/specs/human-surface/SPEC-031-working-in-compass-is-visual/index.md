@@ -9,6 +9,8 @@ summary: "working in Compass, in the CLI and in the documents, is visual and eas
 created: 2026-10-25
 updated: 2026-10-29
 approved: 2026-10-25
+children_count: 1
+sizing_id: sz-2026-11-28-1
 ---
 
 # Working in Compass Is Visual

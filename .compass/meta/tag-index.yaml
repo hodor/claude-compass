@@ -89,7 +89,7 @@ tags:
   - compass-cli/research/RESEARCH-cli-and-hook-command-contract.md
   artifacts:
   - research/human-surface/RESEARCH-working-in-compass-is-visual.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   askuserquestion:
   - lessons/platform/LESSON-load-deferred-ask-tool-before-asking.md
   ast:
@@ -296,7 +296,7 @@ tags:
   - research/test-quality/RESEARCH-test-quality-bar-validation.md
   - research/test-quality/RESEARCH-test-quality-empirical.md
   - research/vault-structure/RESEARCH-hybrid-hierarchy-impl.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   - specs/tooling/SPEC-017-capabilities-are-reachable-and-measured.md
   click-through:
   - lessons/vault-structure/LESSON-obsidian-bare-link-creates-stray-note.md
@@ -318,6 +318,8 @@ tags:
   - compass-cli/research/RESEARCH-cli-and-hook-command-contract.md
   commit:
   - lessons/subagents/LESSON-parallel-builders-share-one-git-index.md
+  communication:
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
   compaction:
   - plans/pipeline/PLAN-033-compaction-keeps-the-session-state.md
   - research/llm-research/RESEARCH-axis-2-host-features.md
@@ -593,7 +595,8 @@ tags:
   - research/human-surface/RESEARCH-plain-output-checks.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
   - research/human-surface/mockups/RESEARCH-visual-documents-mockup.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   domain:
   - decisions/distribution/index.md
   - decisions/learning/index.md
@@ -1040,6 +1043,7 @@ tags:
   - research/human-surface/mockups/RESEARCH-terminal-output-mockup.md
   - research/human-surface/mockups/RESEARCH-visual-documents-mockup.md
   - research/human-surface/mockups/RESEARCH-vscode-review-mockup.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
   - specs/human-surface/SPEC-032-screenplays-in-the-vault.md
   - specs/human-surface/index.md
   human-voice:
@@ -1130,7 +1134,8 @@ tags:
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
   - research/human-surface/RESEARCH-working-in-compass-is-visual.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   jit:
   - decisions/vault-structure/ADR-003-drop-counter-file-jit-compute.md
   judge:
@@ -1292,7 +1297,7 @@ tags:
   mapping-study:
   - research/pipeline/research-scope/RESEARCH-research-methodologies-catalog.md
   markdown:
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   markers:
   - lessons/test-quality/LESSON-test-delimited-blocks-with-the-delimiter-quoted.md
   - research/distribution/RESEARCH-update-safe-customization.md
@@ -1513,7 +1518,7 @@ tags:
   - research/human-surface/mockups/RESEARCH-review-mockup.md
   - research/human-surface/mockups/RESEARCH-review-panel-mockup.md
   - specs/human-surface/SPEC-030-review-documents-open-in-obsidian.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   - specs/human-surface/SPEC-032-screenplays-in-the-vault.md
   offline:
   - lessons/distribution/LESSON-self-update-silent-on-bad-repository-url.md
@@ -1915,7 +1920,8 @@ tags:
   - research/whole-overhead/prompt-cache/REVIEW-prompt-cache.md
   - research/whole-overhead/real-projects/REVIEW-whole-overhead.md
   - specs/human-surface/SPEC-030-review-documents-open-in-obsidian.md
-  - specs/human-surface/SPEC-031-working-in-compass-is-visual.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   - specs/learning/SPEC-012-learning-loop/SPEC-001-skills-created-automatically-reviewed-in-the-md-editor.md
   - specs/learning/SPEC-029-human-verdicts-reach-compass.md
   reviewer:
@@ -2359,6 +2365,7 @@ tags:
   - research/whole-overhead/real-projects/RESEARCH-whole-overhead-axes.md
   - research/whole-overhead/real-projects/REVIEW-whole-overhead.md
   - specs/distribution/SPEC-008-central-model-resolution-table.md
+  - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-032-whole-overhead-measured-on-real-projects.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-033-prompt-cache-is-a-design-input.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-034-checking-cost-follows-task-and-model.md

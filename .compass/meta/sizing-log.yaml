@@ -375,3 +375,11 @@ log:
     by: agent
     at: 2026-11-26
     volatile: []
+  - id: sz-2026-11-28-1
+    action: decision
+    shape: folder
+    subject: "specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md"
+    reason: "SPEC-035 shares its rulings and sits under it, chosen by the human 2026-11-28"
+    by: agent
+    at: 2026-11-28
+    volatile: []
