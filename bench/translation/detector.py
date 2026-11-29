@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 VAULT = ROOT / '.compass'
 WORDS = re.compile(r"\b\w+(?:['-]\w+)*\b", re.UNICODE)
 IDS = re.compile(r'\b(TASK-\d{3,}|[DO]-\d{2,}|(?:PLAN|SPEC|ADR)-\d{3,})\b')

@@ -319,6 +319,7 @@ tags:
   commit:
   - lessons/subagents/LESSON-parallel-builders-share-one-git-index.md
   communication:
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - research/human-surface/RESEARCH-translation-step.md
   - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
   compaction:
@@ -593,6 +594,7 @@ tags:
   - research/pipeline/research-scope/RESEARCH-code-as-primary-source.md
   documents:
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - research/human-surface/RESEARCH-plain-output-checks.md
   - research/human-surface/RESEARCH-translation-step.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
@@ -1031,6 +1033,7 @@ tags:
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
   - plans/human-surface/PLAN-025-review-across-files-and-sessions.md
   - plans/human-surface/PLAN-031-screenplays-in-the-vault.md
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - plans/human-surface/index.md
   - research/human-surface/RESEARCH-plain-output-checks.md
   - research/human-surface/RESEARCH-review-across-files-and-sessions.md
@@ -1140,6 +1143,7 @@ tags:
   jargon:
   - lessons/pipeline/LESSON-walkthroughs-in-the-humans-words.md
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - research/human-surface/RESEARCH-translation-step.md
   - research/human-surface/RESEARCH-working-in-compass-is-visual.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
@@ -1337,6 +1341,7 @@ tags:
   - lessons/experiments/LESSON-blind-the-author-in-self-validation.md
   - lessons/experiments/index.md
   - lessons/pipeline/LESSON-adversarial-plan-review-before-build.md
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - plans/tooling/PLAN-028-whole-overhead-on-real-projects.md
   - plans/tooling/PLAN-029-crafted-agent-context.md
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
@@ -2346,6 +2351,7 @@ tags:
   - decisions/distribution/ADR-008-model-resolution-table.md
   - decisions/pipeline/ADR-024-difficulty-class-is-judged-not-scored.md
   - handoffs/2026-06-19_10-33-39_cli-shipped-spec005-on-hold.md
+  - plans/human-surface/PLAN-037-a-translation-step-between-agents-and-the-human.md
   - plans/tooling/PLAN-028-whole-overhead-on-real-projects.md
   - plans/tooling/PLAN-029-crafted-agent-context.md
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
