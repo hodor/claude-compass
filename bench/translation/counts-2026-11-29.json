@@ -1,0 +1,5 @@
+{
+  "scope": "Snapshot before rewriting the consolidated research document",
+  "command": "python -B bench/translation/detector.py --end <UTC time> --history --audit",
+  "note": "The detector counts read local session transcripts and review files; those counts stay with the local run records, outside this repository."
+}
