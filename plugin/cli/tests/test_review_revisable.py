@@ -196,11 +196,23 @@ class CloseMarker(Revisable):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("no review with id 'nope'", err)
 
-    def test_a_closed_unanswered_review_leaves_status_and_frees_its_documents(self):
-        """Adversarial where: a closed review still locks its documents
+    def test_close_leaves_a_review_open_while_a_document_waits_on_the_human(self):
+        """Adversarial where: `--close` ends a review whose documents the
+        human has not answered, so a document he is keeping open for later
+        disappears from his panel."""
+        request = self.send(*map(str, self.trio))
+        code, out, err = self.review("--close", request["id"])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("stays open", err)
+        self.assertFalse(reviewlib.closed_path(self.request_path(request["id"])).exists())
+        self.assertIn(request["id"], self.review("--status")[1])
+        self.assertIsNotNone(reviewlib.under_review(self.vault, self.doc))
+
+    def test_a_cancelled_unanswered_review_leaves_status_and_frees_its_documents(self):
+        """Adversarial where: a withdrawn review still locks its documents
         against the agent or stays in `--status`."""
         request = self.send(*map(str, self.trio))
-        self.review("--close", request["id"])
+        self.review("--cancel", request["id"])
         self.assertEqual(self.review("--status")[1], "")
         self.assertIsNone(reviewlib.under_review(self.vault, self.doc))
 

@@ -345,14 +345,23 @@ class AnsweredRowsAreFree(PerDocument):
         self.assertTrue(self.request_path(old["id"]).exists(), "the older request stays")
         self.assertTrue(self.request_path(newer["id"]).exists())
 
-    def test_a_newer_request_for_an_open_row_withdraws_the_older_request(self):
-        """Adversarial where: the withdrawal rule for a row still open is
-        lost along with the answered-row exception."""
+    def test_a_newer_request_for_an_open_row_moves_that_row_and_keeps_the_rest_open(self):
+        """Adversarial where: a newer review of one open document withdraws
+        the whole older review, so its other open documents vanish before the
+        human answers them; or the older review still waits on the moved one."""
         old = self.send(*map(str, self.trio))
         self.write_partial(old["id"], [part(SPEC1, 1)])
         newer = self.send(str(self.plan))
-        self.assertFalse(self.request_path(old["id"]).exists())
+        path = self.request_path(old["id"])
+        self.assertTrue(path.exists())
         self.assertTrue(self.request_path(newer["id"]).exists())
+        self.assertEqual(reviewlib.moved_indexes(path, old), {0})
+        self.assertEqual(reviewlib.waiting_indexes(path, old), {2})
+        self.assertEqual(reviewlib.under_review(self.vault, self.plan)["id"], newer["id"])
+        self.assertEqual(reviewlib.under_review(self.vault, self.spec2)["id"], old["id"])
+        self.assertFalse(reviewlib.is_answered(path, old))
+        self.write_partial(old["id"], [part(SPEC2, 2)])
+        self.assertTrue(reviewlib.is_answered(path, old))
 
 
 class RenamedRow(PerDocument):

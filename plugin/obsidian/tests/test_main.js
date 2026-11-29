@@ -7023,3 +7023,40 @@ test("a listed file under a dot folder is never reconciled and fails as outside 
   assert.deepEqual(fake.reconciled, []);
   assert.match(notices[0], /file not in this vault: \.compass\/a\.md/);
 });
+
+// ---- a document a newer review took over leaves the review's other documents open ----
+
+// Adversarial where: a row a newer review took over stays answerable here, is
+// counted as waiting so the card never settles, or Approve all sends it; or
+// the other rows lock with it.
+test("a moved row is locked and marked, and the other rows stay open and answerable", async () => {
+  const { app, plugin } = await openSet({}, { "tmp/review/1.moved.1": "" });
+  await plugin.scanPending();
+  await sleep();
+  assert.equal(sentMarkOf(app, 1), "moved to a newer review");
+  assert.equal(rowButton(app, 1, "Approve").disabled, true);
+  assert.equal(rowButton(app, 0, "Approve").disabled, false);
+  assert.equal(isAnsweredCard(app), false, "rows 0, 2 and 3 still wait on the human");
+  await decide(app, 0, "Approve");
+  assert.deepEqual(partialOf(app, 0).files.map((f) => f.index), [0]);
+  await click(cardBtn(app, "1", "Approve all"));
+  await sleep();
+  const sentIndexes = [...app.store.keys()]
+    .filter((k) => /^tmp\/review\/1\.verdict\.\d+\.json$/.test(k))
+    .flatMap((k) => JSON.parse(app.store.get(k)).files.map((f) => f.index))
+    .sort();
+  assert.deepEqual(sentIndexes, [0, 2, 3], "Approve all leaves the moved row out");
+  assert.deepEqual(cardIds(app), [], "every row is sent or moved, so the review is answered");
+});
+
+// Adversarial where: one answered row of four is taken as the whole review
+// answered, so the review closes while three documents wait for days.
+test("one answered row of several leaves the review open with no time limit on the rest", async () => {
+  const { app, plugin } = await openSet({ revisable: true });
+  await decide(app, 2, "Approve");
+  app.store.set("tmp/review/1.verdict.2.json", JSON.stringify({ ...JSON.parse(app.store.get("tmp/review/1.verdict.2.json")), at: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString() }));
+  await plugin.scanPending();
+  await sleep();
+  assert.deepEqual(cardIds(app), ["1"], "the card stays a month after its one answer");
+  assert.equal(rowButton(app, 0, "Approve").disabled, false);
+});
