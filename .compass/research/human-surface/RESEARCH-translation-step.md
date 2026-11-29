@@ -21,9 +21,6 @@ flowchart LR
   L["Low confidence<br/>Detector accuracy and<br/>Compass omission rates"] --> Z["Zero leaks<br/>is not yet demonstrated"]
 ```
 
-> [!IMPORTANT]
-> You decide: are these findings enough to plan for [[SPEC-035-a-translation-step-between-agents-and-the-human|A Translation Step Between Agents and the Human (SPEC-035)]]? Approval makes this evidence and its stated gaps the basis for a plan, including checks that remain unproven.
-
 ## Question
 
 How can everything the human reads become clear while agents keep an efficient working form? The spec (what we need) requires translation, efficient agent communication and zero unexplained identifiers or house terms (words Compass gives a special meaning).
