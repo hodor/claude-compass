@@ -349,23 +349,30 @@ class SupersedeAcrossShapes(MultiFileProject):
     def pending_ids(self):
         return {r["id"] for r in self.requests()}
 
-    def test_a_new_request_withdraws_every_pending_request_it_overlaps_whatever_the_shapes(self):
+    def test_a_new_request_takes_over_only_the_documents_it_shares_whatever_the_shapes(self):
         """Adversarial where: the supersede loop looks only at a pending
         request's first file (`file`), so a new request sharing only a later
-        file of a several-file request leaves both pending; or a one-file
-        request cannot withdraw a several-file one; or a disjoint request is
-        withdrawn along with the overlapping one."""
+        file of a several-file request leaves it unmoved; or a several-file
+        request is withdrawn whole, dropping documents the new request does not
+        list; or a one-file request survives a request that lists its file."""
         rows = [
-            ("single replaces multi through its last file", [self.plan, self.doc, self.spec2], [self.spec2]),
-            ("multi replaces single", [self.doc], [self.plan, self.doc]),
-            ("multi replaces multi through a middle file", [self.plan, self.doc], [self.spec2, self.doc]),
+            ("single takes the last file of a multi", [self.plan, self.doc, self.spec2], [self.spec2], {2}),
+            ("multi replaces single", [self.doc], [self.plan, self.doc], None),
+            ("multi takes a middle file of a multi", [self.plan, self.doc], [self.spec2, self.doc], {1}),
         ]
-        for name, first, second in rows:
+        for name, first, second, moved in rows:
             with self.subTest(name):
                 old = self.send(*map(str, first))
                 new = self.send(*map(str, second))
-                self.assertEqual(self.pending_ids(), {new["id"]})
                 self.assertNotEqual(old["id"], new["id"])
+                if moved is None:
+                    self.assertEqual(self.pending_ids(), {new["id"]})
+                else:
+                    self.assertEqual(self.pending_ids(), {old["id"], new["id"]})
+                    path = next(p for p in (self.vault / "tmp" / "review").glob("*.request.json")
+                                if p.name.startswith(old["id"]))
+                    self.assertEqual(reviewlib.moved_indexes(path, old), moved)
+                    self.assertEqual(self.review("--cancel", old["id"])[0], 0)
                 self.assertEqual(self.review("--cancel", new["id"])[0], 0)
 
     def test_a_disjoint_request_leaves_the_pending_several_file_request_alone(self):

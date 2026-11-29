@@ -265,11 +265,25 @@ function electronRemote() {
 // The mark, note, own verdict (null until sent) and whether it was sent, for one
 // listed file.
 function newState() {
-  return { read: false, note: "", verdict: null, sent: false };
+  return { read: false, note: "", verdict: null, sent: false, moved: false };
 }
 
 function verdictPathFor(requestPath) {
   return requestPath.replace(/\.request\.json$/, ".verdict.json");
+}
+
+// The `<id>.moved.<i>` marker: a newer review took over document `<i>` of a
+// several-document review while it was unanswered here, and the review's
+// other documents stay open.
+function movedPathFor(requestPath, index) {
+  return requestPath.replace(/\.request\.json$/, `.moved.${index}`);
+}
+
+// The positions of a `count`-document review that a newer review took over.
+async function movedPositions(adapter, requestPath, count) {
+  const moved = new Set();
+  for (let i = 0; i < count; i++) if (await adapter.exists(movedPathFor(requestPath, i))) moved.add(i);
+  return moved;
 }
 
 // The `<id>.verdict.<n>.json` file answering the documents from position `n`.
@@ -354,7 +368,10 @@ async function answeredPositions(adapter, requestPath, count) {
 // exists, or the `<n>` files cover every document of a several-document review.
 async function isAnswered(adapter, requestPath, count) {
   if (await adapter.exists(verdictPathFor(requestPath))) return true;
-  return count > 1 && (await answeredPositions(adapter, requestPath, count)).size >= count;
+  if (count < 2) return false;
+  const settled = await answeredPositions(adapter, requestPath, count);
+  for (const i of await movedPositions(adapter, requestPath, count)) settled.add(i);
+  return settled.size >= count;
 }
 
 // The `<id>.closed` marker beside a request.
@@ -1856,6 +1873,12 @@ class CompassReview extends Plugin {
       }
     }
     for (const { answer } of await partialAnswers(adapter, entry.path)) answer.files.forEach(settle);
+    if (entry.files.length > 1) {
+      for (const i of await movedPositions(adapter, entry.path, entry.files.length)) {
+        const state = entry.states.get(entry.files[i].file);
+        if (!state.sent) state.moved = true;
+      }
+    }
     // A revision counts only for a document that has an answer.
     for (const { i, answer } of await revisionAnswers(this.app.vault.adapter, entry.path)) {
       if (!answered.has(i)) continue;
@@ -2666,7 +2689,7 @@ class CompassReview extends Plugin {
   // Whether every row of a review is sent: a revisable review then stays on
   // the panel as an answered card until it closes.
   settled(entry) {
-    return entry.files.every((f) => entry.states.get(f.file).sent);
+    return entry.files.every((f) => entry.states.get(f.file).sent || entry.states.get(f.file).moved);
   }
 
   // Whether another review held here lists `file` among its rows not yet
@@ -2683,7 +2706,8 @@ class CompassReview extends Plugin {
   approvableRows(entry) {
     const rows = [];
     entry.files.forEach((f, i) => {
-      if (!entry.states.get(f.file).sent && !this.fileHasWriting(entry, f.file)) rows.push(i);
+      const state = entry.states.get(f.file);
+      if (!state.sent && !state.moved && !this.fileHasWriting(entry, f.file)) rows.push(i);
     });
     return rows;
   }
@@ -2756,10 +2780,12 @@ class CompassReview extends Plugin {
       setClass(row, "is-current", i === entry.index);
       setClass(row, "is-sent", state.sent);
       count.setText(state.note.trim() ? "1 note" : "no note");
-      sentMark.setText(state.sent ? `sent: ${state.verdict === "approved" ? "approved" : "needs changes"}` : "");
+      sentMark.setText(
+        state.sent ? `sent: ${state.verdict === "approved" ? "approved" : "needs changes"}` : state.moved ? "moved to a newer review" : ""
+      );
       // A sent row stays live until a newer review lists its file; only then
-      // is it locked.
-      const settled = state.sent && this.heldElsewhere(entry, f.file);
+      // is it locked. A row a newer review took over is locked here.
+      const settled = state.moved || (state.sent && this.heldElsewhere(entry, f.file));
       setClass(row, "is-locked", settled);
       if (choice) {
         for (const verdict of VERDICTS) {
@@ -3605,7 +3631,7 @@ class CompassReview extends Plugin {
       return this.reviseRow(entry, rows[0], verdict);
     }
     const open = [...new Set(rows)]
-      .filter((i) => Number.isInteger(i) && i >= 0 && i < entry.files.length && !entry.states.get(entry.files[i].file).sent)
+      .filter((i) => Number.isInteger(i) && i >= 0 && i < entry.files.length && !entry.states.get(entry.files[i].file).sent && !entry.states.get(entry.files[i].file).moved)
       .sort((a, b) => a - b);
     if (open.length === 0) return;
     if (verdict === "changes" && !open.every((i) => this.fileHasFeedback(entry, entry.files[i].file))) return;
