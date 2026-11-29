@@ -62,14 +62,12 @@ for retired in bootstrap taxonomize tree; do
 done
 
 # The compass CLI the PostToolUse/Stop/SubagentStop hooks run
-rm -rf .claude/cli
-cp -r "$SRC/cli" .claude/cli
+python "$SRC/cli/compass" self-update --install-tree "$SRC/cli" .claude/cli
 
 # The Compass Review Obsidian plugin, and its copy into the project's
 # Obsidian vault when Obsidian has opened one (never creates .obsidian/); the
 # VS Code and Cursor extensions are installed only for the project's review editor
-rm -rf .claude/obsidian
-cp -r "$SRC/obsidian" .claude/obsidian
+python "$SRC/cli/compass" self-update --install-tree "$SRC/obsidian" .claude/obsidian
 if command -v python3 >/dev/null 2>&1; then
   python3 .claude/cli/compass review --install --selected
 else
