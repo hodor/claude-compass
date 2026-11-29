@@ -1,0 +1,270 @@
+{
+  "checked_at": "2026-11-29",
+  "scope": "Snapshot before rewriting the consolidated research document",
+  "command": "python -B bench/translation/detector.py --end 2026-11-29T00:17:24Z --history --audit",
+  "synthetic_checks_passed": 28,
+  "explained_task_flagged": true,
+  "explained_decision_flagged": true,
+  "counts": {
+    "window_start_utc": "2026-10-30T00:17:24+00:00",
+    "window_end_utc": "2026-11-29T00:17:24+00:00",
+    "dictionary_patterns": 65,
+    "chat_discovery": {
+      "files_discovered": 327,
+      "files_with_eligible_text": 144
+    },
+    "review_discovery": {
+      "json_files": 218,
+      "requests": 97,
+      "requested_references": 136,
+      "duplicate_references": 58,
+      "unavailable_documents": 30
+    },
+    "chat": {
+      "texts": 1075,
+      "words": 56932,
+      "flags": 1265,
+      "flags_per_1000_words": 22.219,
+      "texts_with_flags": 444,
+      "kinds": {
+        "coined_term": 261,
+        "untitled_document_id": 419,
+        "task_id": 584,
+        "decision_id": 1
+      },
+      "top_terms": [
+        [
+          "hook",
+          78
+        ],
+        [
+          "wave n",
+          78
+        ],
+        [
+          "grade",
+          21
+        ],
+        [
+          "frontmatter",
+          12
+        ],
+        [
+          "gate",
+          10
+        ],
+        [
+          "covered",
+          9
+        ],
+        [
+          "host",
+          9
+        ],
+        [
+          "files:",
+          7
+        ],
+        [
+          "domain",
+          5
+        ],
+        [
+          "marks",
+          5
+        ],
+        [
+          "promote",
+          5
+        ],
+        [
+          "ledger",
+          5
+        ]
+      ],
+      "texts_with_following_human_turn": 734,
+      "flagged_texts_with_following_human_turn": 403,
+      "following_human_turns": 73,
+      "following_turns_after_flags": 50,
+      "meaning_candidates_after_flags": 1,
+      "explicit_meaning_candidates_after_flags": 0,
+      "meaning_candidates_without_flags": 0
+    },
+    "review": {
+      "texts": 48,
+      "words": 96592,
+      "flags": 1409,
+      "flags_per_1000_words": 14.587,
+      "texts_with_flags": 41,
+      "kinds": {
+        "untitled_document_id": 350,
+        "coined_term": 708,
+        "decision_id": 91,
+        "task_id": 257,
+        "outcome_id": 3
+      },
+      "top_terms": [
+        [
+          "host",
+          132
+        ],
+        [
+          "hook",
+          108
+        ],
+        [
+          "grade",
+          53
+        ],
+        [
+          "files:",
+          34
+        ],
+        [
+          "gate",
+          29
+        ],
+        [
+          "ledger",
+          27
+        ],
+        [
+          "marks",
+          24
+        ],
+        [
+          "domain",
+          24
+        ],
+        [
+          "automated verification",
+          23
+        ],
+        [
+          "frontmatter",
+          22
+        ],
+        [
+          "overlay",
+          22
+        ],
+        [
+          "covered",
+          19
+        ]
+      ],
+      "texts_with_following_human_turn": 0,
+      "flagged_texts_with_following_human_turn": 0,
+      "following_human_turns": 0,
+      "following_turns_after_flags": 0,
+      "meaning_candidates_after_flags": 0,
+      "explicit_meaning_candidates_after_flags": 0,
+      "meaning_candidates_without_flags": 0
+    },
+    "review_history_discovery": {
+      "json_files": 218,
+      "requests": 97,
+      "requested_references": 136,
+      "unavailable_documents": 4,
+      "duplicate_references": 7,
+      "commit_versions_read": 125
+    },
+    "review_history": {
+      "texts": 125,
+      "words": 286225,
+      "flags": 7932,
+      "flags_per_1000_words": 27.712,
+      "texts_with_flags": 115,
+      "kinds": {
+        "untitled_document_id": 1246,
+        "decision_id": 637,
+        "coined_term": 4169,
+        "task_id": 1877,
+        "outcome_id": 3
+      },
+      "top_terms": [
+        [
+          "files:",
+          552
+        ],
+        [
+          "automated verification",
+          392
+        ],
+        [
+          "hook",
+          345
+        ],
+        [
+          "complexity:",
+          342
+        ],
+        [
+          "depends_on:",
+          342
+        ],
+        [
+          "manual verification",
+          340
+        ],
+        [
+          "decisions:",
+          292
+        ],
+        [
+          "wave n",
+          241
+        ],
+        [
+          "gate",
+          179
+        ],
+        [
+          "host",
+          178
+        ],
+        [
+          "ledger",
+          159
+        ],
+        [
+          "lessons:",
+          151
+        ]
+      ],
+      "texts_with_following_human_turn": 0,
+      "flagged_texts_with_following_human_turn": 0,
+      "following_human_turns": 0,
+      "following_turns_after_flags": 0,
+      "meaning_candidates_after_flags": 0,
+      "explicit_meaning_candidates_after_flags": 0,
+      "meaning_candidates_without_flags": 0
+    },
+    "sample_seed": 35,
+    "sample_population": 2674,
+    "manual_audit": {
+      "status": "graded",
+      "sample_size": 40,
+      "true_leaks": 36,
+      "false_positives": 4,
+      "false_positive_fraction_percent": 10,
+      "by_surface": {
+        "review_true": 17,
+        "chat_true": 19,
+        "review_false": 2,
+        "chat_false": 2
+      },
+      "false_positive_reasons": {
+        "executable_path": 1,
+        "directory_listing": 1,
+        "ordinary_verb": 2
+      },
+      "wilson_95_percent": [
+        4,
+        23.1
+      ],
+      "grading_basis": "manual_privacy_filtered_structural_evidence",
+      "confidence": "low"
+    }
+  }
+}
