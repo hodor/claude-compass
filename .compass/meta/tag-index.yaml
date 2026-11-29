@@ -319,6 +319,7 @@ tags:
   commit:
   - lessons/subagents/LESSON-parallel-builders-share-one-git-index.md
   communication:
+  - research/human-surface/RESEARCH-translation-step.md
   - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
   compaction:
   - plans/pipeline/PLAN-033-compaction-keeps-the-session-state.md
@@ -593,6 +594,7 @@ tags:
   documents:
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
   - research/human-surface/RESEARCH-plain-output-checks.md
+  - research/human-surface/RESEARCH-translation-step.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
   - research/human-surface/mockups/RESEARCH-visual-documents-mockup.md
   - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
@@ -1034,6 +1036,7 @@ tags:
   - research/human-surface/RESEARCH-review-across-files-and-sessions.md
   - research/human-surface/RESEARCH-review-live-checks.md
   - research/human-surface/RESEARCH-screenplays-in-the-vault.md
+  - research/human-surface/RESEARCH-translation-step.md
   - research/human-surface/RESEARCH-visual-trials-in-obsidian.md
   - research/human-surface/RESEARCH-working-in-compass-is-visual.md
   - research/human-surface/index.md
@@ -1132,6 +1135,7 @@ tags:
   jargon:
   - lessons/pipeline/LESSON-walkthroughs-in-the-humans-words.md
   - plans/human-surface/PLAN-024-working-in-compass-is-visual.md
+  - research/human-surface/RESEARCH-translation-step.md
   - research/human-surface/RESEARCH-working-in-compass-is-visual.md
   - research/human-surface/mockups/RESEARCH-plain-words-mockup.md
   - specs/human-surface/SPEC-031-working-in-compass-is-visual/SPEC-035-a-translation-step-between-agents-and-the-human.md
@@ -2337,6 +2341,7 @@ tags:
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
   - plans/tooling/PLAN-035-prompt-cache-is-a-design-input.md
   - research/distribution/RESEARCH-model-resolution-impl.md
+  - research/human-surface/RESEARCH-translation-step.md
   - research/whole-overhead/agent-context/RESEARCH-compass-context-launcher-options.md
   - research/whole-overhead/checking-cost/RESEARCH-axis-1-task-difficulty-signal.md
   - research/whole-overhead/checking-cost/RESEARCH-axis-2-checking-station-cost.md
