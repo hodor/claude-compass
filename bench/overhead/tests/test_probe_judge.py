@@ -20,7 +20,8 @@ Interface assumed:
     probe_judge.sample(*, private_root, size) -> sheet path
         <private root>/probe-judge-sample/sheet.md with `mark N:` lines and no
         arm name or judge verdict; the map in <private root>/probe-judge-sample-key.json.
-    probe_judge.agreement(*, private_root) -> {"marked", "agree", "pending", ...}
+    probe_judge.agreement(*, private_root, marks=None) -> {"marked", "agree", "pending", ...}
+        Reads the marks from the sheet, or from the file `marks` when given.
 """
 
 import json
@@ -294,6 +295,36 @@ def test_agreement_is_pending_on_an_unmarked_sheet_and_counts_marked_items(priva
     assert result["pending"] is False
     assert (result["marked"], result["agree"]) == (2, 1)
     assert result["unreadable"] == 1
+
+
+def test_agreement_reads_a_second_graders_marks_file_and_leaves_the_sheet_alone(private_root, repo, fake_reply,
+                                                                              capsys):
+    """Adversarial where: --marks is ignored and the blank sheet is read (pending), indented
+    or prose-wrapped mark lines from a model reply are dropped, a missing file passes as
+    pending, or reading the file writes marks into the sheet."""
+    seed_point(private_root, REPLIES)
+    run_judge(private_root, repo, fake_reply, {("continuation", "TASK-12"): "right"})
+    sheet = probe_judge.sample(private_root=private_root, size=2)
+    before = sheet.read_text(encoding="utf-8")
+    key = topics.read_json(private_root / "probe-judge-sample-key.json")["items"]
+    stored = topics.read_json(probe._point_dir(POINT, private_root) / "judge.json")["items"]
+    verdict = {(i["probe"], i["label"]): i["verdict"] for i in stored}
+    first = verdict[(key[0]["probe"], key[0]["label"])]
+    second = verdict[(key[1]["probe"], key[1]["label"])]
+    flipped = "wrong" if second != "wrong" else "right"
+    marks = private_root / "marks-other.txt"
+    lines = ["Here are my marks.", f"  mark 1: {first.upper()}", f"mark 2: {flipped}", ""]
+    marks.write_text("\n".join(lines), encoding="utf-8")
+    result = probe_judge.agreement(private_root=private_root, marks=marks)
+    assert (result["pending"], result["marked"], result["agree"]) == (False, 2, 1)
+    assert sheet.read_text(encoding="utf-8") == before
+    assert probe_judge.agreement(private_root=private_root)["pending"] is True
+    with pytest.raises(probe_judge.JudgeError):
+        probe_judge.agreement(private_root=private_root, marks=private_root / "absent.txt")
+    base = ["--private-root", str(private_root)]
+    assert probe_judge.main([*base, "agreement", "--marks", str(marks)]) == 0
+    assert "marked 2 of 2: judge agrees on 1" in capsys.readouterr().out
+    assert probe_judge.main([*base, "agreement", "--marks", str(private_root / "absent.txt")]) == 2
 
 
 def test_cli_judge_report_sample_agreement(private_root, repo, fake_reply, capsys):
