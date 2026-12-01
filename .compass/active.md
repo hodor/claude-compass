@@ -5,12 +5,6 @@ updated: 2026-09-13
 
 # Active Tasks
 
-## PLAN-019: stop and suggest a handoff at 80% context
-
-Plan: [[PLAN-019-stop-at-80-percent-context]]. TASK-137 and TASK-138 shipped as v0.26.0.
-
-- [ ] TASK-139: Live acceptance in an interactive Claude Code session - the human watches the stop and the handoff (`COMPASS_CONTEXT_THRESHOLD` lowers the line).
-
 ## PLAN-028 Wave 1: the pilot
 
 Plan: [[PLAN-028-whole-overhead-on-real-projects]]; each task's full text, files and checks are there.

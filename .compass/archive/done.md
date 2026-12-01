@@ -777,3 +777,11 @@ Plan: [[PLAN-018-research-covers-the-whole-spec]].
 Plan: [[PLAN-031-screenplays-in-the-vault]]. Checks 1 to 5 passed and sit in [[RESEARCH-screenplays-in-the-vault#Live check results]]; the Later tasks are detailed once the human confirms them.
 
 - [x] The human confirms the five live check results.
+
+## 2026-12-01
+
+### PLAN-019: stop and suggest a handoff at 80% context
+
+Plan: [[PLAN-019-stop-at-80-percent-context]]. TASK-137 and TASK-138 shipped as v0.26.0.
+
+- [x] TASK-139: Live acceptance in an interactive Claude Code session - the human watches the stop and the handoff (`COMPASS_CONTEXT_THRESHOLD` lowers the line). Accepted through everyday use: the human files a bug if the stop misbehaves (2026-12-01).
