@@ -785,3 +785,9 @@ Plan: [[PLAN-031-screenplays-in-the-vault]]. Checks 1 to 5 passed and sit in [[R
 Plan: [[PLAN-019-stop-at-80-percent-context]]. TASK-137 and TASK-138 shipped as v0.26.0.
 
 - [x] TASK-139: Live acceptance in an interactive Claude Code session - the human watches the stop and the handoff (`COMPASS_CONTEXT_THRESHOLD` lowers the line). Accepted through everyday use: the human files a bug if the stop misbehaves (2026-12-01).
+
+### PLAN-033 Wave 4: the task in progress and the judge
+
+Plan: [[PLAN-033-compaction-keeps-the-session-state]]; each task's full text, files and checks are there. The human approved the subscription runs with the arm comparison.
+
+- [x] The judge's 40-answer grading sheet is graded by ChatGPT and Kimi in place of the human (his choice, 2026-12-01); each agrees with the judge on 37, recorded in [[RESEARCH-probe-reference-arms]].

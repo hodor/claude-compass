@@ -19,7 +19,9 @@ point, with no arm named. It grades each answer `right` (1.0), `partly` (0.5) or
 `report` prints, per arm and probe type, the judged mean beside the script's
 mean over the same answers, the paired intervals against host-summary, and how
 often the judge and the script agree; it prints no answer, reference or path.
-`agreement` compares the marks on the sheet with the judge's verdicts.
+`agreement` compares the marks on the sheet with the judge's verdicts; with
+`--marks <file>` it reads the `mark N: <word>` lines of that file instead, so a
+second grader (another model given the sheet) is compared the same way.
 """
 
 import argparse
@@ -365,17 +367,21 @@ def sample(*, private_root=None, size=40, replace=False):
     return sheet
 
 
-def agreement(*, private_root=None):
-    """{"marked", "agree", "agree_right", "unreadable", "items", "pending"}: the sheet's
-    readable marks compared with the judge's verdicts; pending while none is marked."""
+def agreement(*, private_root=None, marks=None):
+    """{"marked", "agree", "agree_right", "unreadable", "items", "pending"}: the readable
+    marks compared with the judge's verdicts; pending while none is marked. The marks
+    are read from the sheet, or from the file `marks` when given."""
     sheet, key_path = _sample_paths(private_root)
     if not sheet.is_file() or not key_path.is_file():
         raise JudgeError("no grading sheet; run `sample` first")
+    source = Path(marks) if marks is not None else sheet
+    if not source.is_file():
+        raise JudgeError(f"no marks file at {source}")
     mapping = {entry["n"]: entry for entry in topics.read_json(key_path)["items"]}
     marked = agree = agree_right = unreadable = 0
     base = probe._probes_dir(private_root)
-    for line in sheet.read_text(encoding="utf-8").splitlines():
-        head, _, mark = line.partition(":")
+    for line in source.read_text(encoding="utf-8").splitlines():
+        head, _, mark = line.strip().partition(":")
         parts = head.split()
         if len(parts) != 2 or parts[0] != "mark" or not parts[1].isdigit():
             continue
@@ -411,7 +417,8 @@ def _parser():
     sample_parser = commands.add_parser("sample", help="write a hand-grading sheet of judged answers")
     sample_parser.add_argument("--size", type=int, default=40)
     sample_parser.add_argument("--replace", action="store_true")
-    commands.add_parser("agreement", help="compare the sheet's marks with the judge's verdicts")
+    agreement_parser = commands.add_parser("agreement", help="compare the sheet's marks with the judge's verdicts")
+    agreement_parser.add_argument("--marks", default=None, help="a file of `mark N: <word>` lines to read instead")
     return parser
 
 
@@ -429,7 +436,7 @@ def main(argv, *, claude_cmd=None, repo_root=None, parent_env=None):
             sheet = sample(private_root=args.private_root, size=args.size, replace=args.replace)
             print(sheet)
         else:
-            result = agreement(private_root=args.private_root)
+            result = agreement(private_root=args.private_root, marks=args.marks)
             if result["pending"]:
                 print(f"pending: 0 of {result['items']} items marked")
             else:

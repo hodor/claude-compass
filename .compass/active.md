@@ -33,12 +33,6 @@ Plan: [[PLAN-037-a-translation-step-between-agents-and-the-human]]; each task's 
 - [ ] TASK-443: Measure what a plain version loses or changes - complexity: L
 - [ ] TASK-444: Record the measured limits and the checks delivery must pass - complexity: S, depends_on: TASK-442, TASK-443
 
-## PLAN-033 Wave 4: the task in progress and the judge
-
-Plan: [[PLAN-033-compaction-keeps-the-session-state]]; each task's full text, files and checks are there. The human approved the subscription runs with the arm comparison.
-
-- [ ] The human marks the 40 answers of the judge's grading sheet under the probe's private root; `python bench/overhead/probe_judge.py agreement` then prints the agreement.
-
 ## PLAN-034 Wave 3: the station ablation by planted defects
 
 Plan: [[PLAN-034-checking-cost-follows-task-and-model]]; the task's full text, files and checks are there. TASK-354 ran and its candidate rubric was not kept.

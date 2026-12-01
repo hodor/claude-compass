@@ -186,7 +186,14 @@ Recall's differences, at 9 points: before 0.11, compass -0.06, handoff -0.11, me
 
 So exact matching understates the decision answers most: the judge raises every arm's decision mean except `before`'s, by 0.08 to 0.15. Recall still has 9 points, too few for a verdict with either grader.
 
-**The agreement sample.** 40 judged answers (14 continuation, 13 recall, 13 decision) are on a grading sheet in the probe's private store, each with its question, reference answer and a blank mark, showing neither the arm nor the judge's verdict. The judge's agreement with the human's marks is pending his grading.
+**The agreement sample.** 40 judged answers (14 continuation, 13 recall, 13 decision) are on a grading sheet in the probe's private store, each with its question, reference answer and a blank mark, showing neither the arm nor the judge's verdict. Two other models graded it in place of the human, each given only the sheet and its rules, and `probe_judge.py agreement --marks <file>` compared their marks with the judge's (confidence: medium, since no human graded):
+
+| grader | marked | agrees with the judge |
+|---|---|---|
+| ChatGPT (`codex exec`) | 40 | 37 |
+| Kimi (`kimi -p`) | 39 | 37 |
+
+The two models agree with each other on 38 of 39. All three disagreements are decision answers that name the right option in other words ("Under SPEC-027, as a child spec" for "Child of SPEC-027 (Recommended)"): the judge marked them wrong, both models marked two of them right and ChatGPT the third, and the judge's own rules call the same choice right. So the judge errs on the strict side for paraphrased options, and its decision means are, if anything, low.
 
 **Cost.** 20 sessions on Opus 5.5, weighing 154,312 tokens (raw: 40 input, 1,399 output, 12,980 cache read, 117,302 cache write).
 
