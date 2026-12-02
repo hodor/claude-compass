@@ -24,7 +24,7 @@ The vault can grow to hundreds of documents, so a session never reads all of it.
 
 **For example**, a session starts and reads `index.md` (a one-line map of every document), `active.md` (the open tasks) and `lessons/index.md` (what went wrong before). From those three files it knows the search feature is half built, that the plan for it was approved on Tuesday, and that the test database must be reset between runs. Then it opens only the plan.
 
-Those three files stay under 5,000 tokens together, however big the vault gets. Nothing is ever deleted to stay under it: finished work moves to `archive/`, where any session can still find it.
+Compass warns when those three files pass 5,000 tokens together, however big the vault gets. Nothing is ever deleted to get back under it: finished work moves to `archive/`, where any session can still find it.
 
 ## Work moves through approval points
 
