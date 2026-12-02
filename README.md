@@ -1,153 +1,96 @@
 # Compass
 
-A Claude Code plugin for working on a project across many sessions without context rotting over time.
+**A memory and a working method for Claude Code, so the fortieth session on a project knows what the first one decided.**
+
+![Without Compass each session starts from zero and re-asks you; with Compass every session reads the project's memory first](docs/images/hero.svg)
+
+- **Memory that lasts.** Decisions, plans and lessons live in plain markdown files in your repo, and every session reads them before it starts.
+- **You decide, agents build.** Work moves from a need to a plan to tested code, and stops for your approval at the points that matter.
+- **Upkeep stays out of the conversation.** Scripts keep the memory tidy and block lost work; a background helper records lessons. None of it spends your session's context.
 
 ## The problem
 
-Project knowledge degrades over time. A new session has to rediscover what's been decided, re-explore the codebase, and re-ask questions you already answered.
+You open a new Claude Code session on a project you have worked on for a month. It asks which database you picked. It reads the same files it read yesterday. It suggests the approach you rejected last week, because the reason you rejected it lived in a conversation that no longer exists.
 
-What you want is an agent that joins the project, finds the relevant context fast, and picks up from where things actually are.
+The code remembers *what* was built. Nothing remembers *why*, what is half done, or what went wrong last time.
 
-## How it works
+## A memory in your repo
 
-Compass stores project knowledge in a `.compass/` folder next to your code. Plain markdown with YAML frontmatter, Obsidian-compatible. The folder is the source of truth for what the project is, what has been decided, what is in progress, and what was learned.
+Compass keeps that memory in a `.compass/` folder next to your code, called the vault. It is ordinary markdown in git, so it travels with the repo, shows up in diffs, and opens in [Obsidian](https://obsidian.md) as a linked notebook.
 
-Every agent reads the hot path first (`index.md`, `active.md`, `lessons/index.md`, capped at 5,000 tokens together) so it orients in seconds, not turns.
+The vault can grow to hundreds of documents, so a session never reads all of it. It reads in layers:
 
-The vault contains:
+![The vault in three layers: three small start-here files read by every session, folder summaries read to choose where to look, and full documents read only when a task needs them](docs/images/memory.svg)
 
-- `vision.md`: the project goal and the roadmap of needs.
-- `specs/`: one spec per problem. Specs describe the need, not the solution.
-- `research/`: evidence gathered to inform a spec, from a shipped list of sources whose access was tested, with every finding marked (evidence type, retraction, preprint, citations, convergence).
-- `plans/`: ordered tasks with verification criteria, derived from approved specs.
-- `decisions/`: ADRs for choices that future-you would not be able to reconstruct from code.
-- `lessons/`: surprising discoveries, tagged so future sessions surface them.
-- `handoffs/`: session snapshots, written on request, so the next session starts oriented.
-- `loops/`: control loops that move the project toward an end state under a budget.
-- `archive/`: retired documents and `done.md`, where finished tasks are swept out of `active.md`.
-- `meta/`: generated indexes (`tag-index.yaml`, `lessons-catalog.yaml`), the install record (`plugin.yaml`), and the optional model override (`models.yaml`).
-- `.annotations/`: sidecar notes attached to specific files.
+**For example**, a session starts and reads `index.md` (a one-line map of every document), `active.md` (the open tasks) and `lessons/index.md` (what went wrong before). From those three files it knows the search feature is half built, that the plan for it was approved on Tuesday, and that the test database must be reset between runs. Then it opens only the plan.
 
-The pipeline is `vision -> spec -> research -> plan -> build -> test -> validate`. Each step has a dedicated agent or skill with one job and bounded behavior. Specs cannot make implementation decisions. Researchers cannot recommend. Validators cannot edit. The builder writes code in an isolated git worktree; tests are written and run as part of the build cycle; the validator gates the result.
+Those three files stay under 5,000 tokens together, however big the vault gets. Nothing is ever deleted to stay under it: finished work moves to `archive/`, where any session can still find it.
 
-Human approval gates the strategic transitions: specs need approval before research, plans need approval before tasks.
+## Work moves through approval points
 
-## Bookkeeping runs off the agent's budget
+Every piece of work follows the same path, and each step leaves a document in the vault for the next one:
 
-Keeping the vault consistent is mechanical: regenerating `index.md` and the tag index, validating wikilinks and frontmatter, numbering artifacts, pruning old logs. Compass does this with a small standard-library Python CLI (`compass`), not with agent tokens.
+![The pipeline: vision, spec, research, plan, build, validate. You approve the spec and the plan and review the research; agents do the rest on their own](docs/images/pipeline.svg)
 
-A `PostToolUse` hook runs `compass sync` **as a command** on every vault write, so the index and tag index stay fresh at roughly zero agent cost. The command never blocks an edit and produces no visible output on success. This is the core of the design (SPEC-004 / ADR-005): a deterministic tool owns the upkeep that an LLM should never spend tokens re-deriving. The CLI is stdlib-only (runs under `python` or `python3`), ships as part of the install, and is also runnable by hand:
+**For example**, you say "search is too slow on big projects".
 
-```
-compass                  # list every command with a one-liner
-compass sync             # regenerate index + tag index, sweep done tasks, check caps, clean logs
-compass validate         # check frontmatter, wikilinks, and the hot-path cap
-compass doctor           # diagnose install drift: hooks, CLI, agents, skills, catalog
-compass fix-frontmatter  # scaffold missing frontmatter / core fields (--apply to write)
-compass next-num         # next artifact number, computed from the filesystem
-compass tree             # every artifact with its summary, the whole vault at a glance
-compass lessons          # ranked lessons for an area, tag set, free text, or document
-compass graph            # link-graph queries: orphans, hubs, impact of a change
-compass promote | demote | move | make-domain | make-unit   # reshape the vault, rewriting wikilinks
-compass sources          # the shipped research sources; --check --live probes each by response body
-compass models           # resolved model and effort per agent
-compass usage            # which commands are used, and which never have been
-compass guard "<cmd>"    # the verdict the PreToolUse guard would give a shell command
-```
+1. `/compass:spec` writes that need down in your words: the problem and what success looks like, with no solution yet. You approve it.
+2. `/compass:research` sends researchers after the open questions (what makes search slow here? what have others done?) and marks each finding with how sure it is. You read it.
+3. `/compass:plan` turns the spec and the research into small tasks, each with the checks that prove it done. You approve it.
+4. `/compass:build` gives each task to a builder agent in its own git branch, with tests written first. A validator then checks the result against the plan.
 
-A `PreToolUse` hook runs `compass guard` before every Bash, Write, and Edit call a subagent makes, whatever its permission mode; the main agent, working with you, is never denied. Nothing in a Compass project destroys information: the guard denies a subagent's delete or git discard, a Write that empties a file or guts a vault document, and an Edit that blanks a long vault passage, and hands the agent the reason with the colder home for the text (`.compass/archive/` or a Record section). Scratch stays deletable: `.compass/tmp/`, agent worktrees, the session scratchpad.
+Each agent has one job and cannot do the others': the researcher does not recommend, the validator does not edit. The further right a step is, the less it needs you.
 
-A second `PostToolUse` hook, `compass context-check`, measures the main session's context and stops once at 80% and once more at 95% of the window, suggesting `/compass:handoff`.
+## You approve in Obsidian, not in the terminal
 
-The CLI also captures its own crashes to a local queue; `compass file-bugs` (or `/compass:report-bug`) deduplicates them against existing issues and files them on the Compass repo.
+When a step needs your approval, the document opens in front of you rather than as a wall of text in the chat. It starts with a picture and a **You decide** box naming the one question you are answering:
 
-## Lessons capture themselves
+![An approval in Obsidian: the plan opens with its picture and a You decide box, and the review panel beside it lists each document with Approve and Needs changes buttons](docs/images/review.svg)
 
-Recording a lesson is never your job. The `Stop` and `SubagentStop` hooks watch for capture opportunities (a finished build phase, a subagent report, a note an agent left with `compass capture-note`). When one is due, a headless worker runs `extract-lessons` against it, filters out the obvious and the one-off, and writes survivors through `lesson-write`, which deduplicates against the catalog and escalates recurring lessons. `compass capture-stats` reports how often this fires and writes. `/compass:clone-old` harvests lessons from sessions that ended before Compass was watching.
+You can approve, ask for changes with a note, or edit the document itself; the agent reads your edits from git.
 
-## Control loops
+A review can hold several documents, such as a plan and its detail file. Answer each one whenever you are ready: the agent acts on each answer as it arrives.
 
-A loop (`compass loop new <name>`) pairs a sensor command, a controller, and an actuator that moves the project toward a stated end state, with daily and lifetime budgets. Each run is reviewed (accept or reject, a rejection becoming feedback for the next run). `compass loop schedule` runs a loop from a GitHub workflow, with one pull request per run, or from a local scheduled task.
+The same panel works in VS Code and Cursor. Without an editor, Compass asks in the terminal.
 
-## Models per agent
+## What runs by itself
 
-Every agent has a built-in model and effort. `.compass/meta/models.yaml` or `COMPASS_MODEL_<AGENT>` / `COMPASS_EFFORT_<AGENT>` override them; `compass apply-models` writes the result into the installed agent files.
+A handful of small commands run on Claude Code's events (its hooks). Most are plain scripts that cost no tokens; recording a lesson is the one job that calls a model, in a separate background session. All of them stay out of your conversation unless something needs you:
 
-## Slash commands
+![A session timeline: Compass updates itself at the start, keeps the index fresh after every save, refuses a helper agent's delete, warns at 80% and 95% of the context, and records lessons at the end](docs/images/session.svg)
 
-**Setup and maintenance**
-
-| Command | What it does |
-|---|---|
-| `/compass:setup` | First-time setup: install agents, rules, skills, the `compass` CLI, and hooks into `.claude/`, scaffold the vault, propose CLAUDE.md additions. |
-| `/compass:update` | Refresh an existing install from GitHub (agents, skills, CLI, hooks). Never touches the vault. |
-| `/compass:guide` | Detect where you are and tell you what to do next. |
-| `/compass:checkup` | Find drift: stale handoffs, broken links, missing agents or config. |
-| `/compass:vault-health` | Validate vault integrity (frontmatter, wikilinks, orphans) via `compass validate`. |
-| `/compass:index-sync` | Run `compass sync` on demand (the hook already runs it on every vault write). |
-| `/tree` | Render the whole vault tree with each artifact's summary, at zero agent tokens. |
-| `/compass:annotate` | Manage sidecar notes on vault files. |
-| `/compass:report-bug` | Report a Compass bug as a deduplicated GitHub issue (the CLI also auto-captures its own crashes). |
-
-**Capture and design**
-
-| Command | What it does |
-|---|---|
-| `/compass:vision` | Capture the project goal and the spec roadmap. |
-| `/compass:spec` | Draft one spec from what you already said, asking only where your words read two ways. One problem per spec. |
-| `/compass:specs` | Braindump to multiple specs at once. |
-| `/compass:research` | Research a spec: derives the axes from the whole spec (never from its question list), puts your own questions first, discloses any grading of evidence for you to refuse, and spawns one researcher per axis plus a reviewer. A plainly code-shaped or paper-shaped question dispatches straight to the two skills below. |
-| `/compass:research-methods` | Catalog of research methodologies (scoping review, mapping study, DESMET, snowballing, repository mining, and more) with a chooser; agents pick one per question and say which. |
-| `/compass:research-codebase` | Document how code and prior vault knowledge cover a topic, via parallel locator/analyzer/pattern-finder agents. |
-| `/compass:research-papers` | Citation-graph triad (Current / Backward / Forward) on a paper or technique. |
-| `/compass:papers` | Fetch and search academic papers via Hugging Face. |
-| `/compass:plan` | Turn an approved spec into ordered tasks. Supports iterate mode for surgical edits. |
-
-**Execute**
-
-| Command | What it does |
-|---|---|
-| `/compass:build` | Execute tasks. Parallel when file ownership allows; merges branches back after each phase. |
-| `/compass:autopilot` | Run the full pipeline for small tasks with checkpoints. |
-| `/compass:validate` | Final gate against the plan. |
-| `/compass:diagnose` | Spawn the debug agent in an isolated context to investigate errors. |
-
-**Continuity, learning, migration**
-
-| Command | What it does |
-|---|---|
-| `/compass:handoff` | Save context at session end, restore at session start. |
-| `/compass:learned` | Record a lesson you just noticed (agents capture their own automatically). |
-| `/compass:clone-old` | Harvest lessons from past feature sessions via temporary headless copies; originals untouched. |
-| `/compass:consolidate` | On a cap warning: merge and archive lessons, and propose domain groupings for an overgrown index. |
-| `/compass:consolidate-memory` | Condense the project's file-based memory store (merge, prune, rebuild the index) to cut per-session context. |
-| `/compass:retroactive` | Document existing commits that predate the vault. |
-| `/compass:promote-spec` | Promote a flat spec into a folder spec (via `compass promote`). |
-
-Agents also load reference skills on their own: `methodology`, `obsidian`, `lessons`, `test-design`, and the internal `extract-lessons` and `lesson-write`.
-
-## Repo layout
-
-| Path | Distributed to users? | Purpose |
-|---|---|---|
-| `plugin/` | Yes - this is the install target | Agents, skills, rules, hooks, and the `compass` CLI (`plugin/cli/`). Everything `/compass:setup` and `/compass:update` copy into a project. |
-| `bench/` | No | Benchmark harness used to evaluate Compass against a plain-Claude-Code baseline. Not part of any user install. |
-| `.compass/` | No | Compass's own dogfood vault. The plugin is developed via its own methodology; its specs, plans, ADRs, and lessons live here. |
-| `README.md`, `CLAUDE.md` | No | Repo-level docs. |
-
-`claude --plugin-dir` and `/compass:setup` both target `plugin/` specifically, so siblings of `plugin/` never reach a user's project.
+- **Nothing is lost.** A helper agent that tries to delete a file, discard changes in git, or empty a document is refused, and told where the text can move instead. The main session, working with you, is never refused.
+- **Lessons record themselves.** When something surprising happens (a test that only fails on Windows, a library that ignores a setting), a background helper writes it down as a lesson, merges it with any it repeats, and flags one that keeps coming back. You never have to ask.
+- **Compaction keeps the thread.** When Claude Code compacts a long session, the open tasks, touched files and decisions are carried across.
+- **Compass keeps itself current.** At session start, at most once an hour, Compass checks this repository on GitHub and updates the installed copy if it is behind. It never touches your vault, and `.compass/meta/plugin.yaml` records the commit installed.
 
 ## Quick start
 
-Requires Claude Code, and a Python 3 interpreter (`python` or `python3`) for the bookkeeping hook.
+You need [Claude Code](https://claude.com/claude-code) and Python 3.
 
 ```bash
+git clone https://github.com/hodor/claude-compass.git
+cd your-project
 claude --plugin-dir "/path/to/claude-compass/plugin"
 ```
 
-Inside Claude Code, run `/compass:setup`. It copies agents, skills, rules, and the `compass` CLI into your project's `.claude/`, installs the hooks (vault sync, the guard, context check, lesson capture, self-update), scaffolds the vault, and runs `/compass:vision` to capture what you are building. After setup the project is self-contained: anyone who clones the repo has the same agents, skills, and CLI, no plugin install required.
+Then, inside Claude Code:
 
-An installed project refreshes itself: a `SessionStart` hook runs `compass self-update`, which pulls the latest Compass from GitHub when the recorded commit is behind, leaves the vault untouched, and stays silent otherwise. `/compass:update` does the same on demand. Restart the session after either so the refreshed hooks load.
+```text
+/compass:setup
+```
+
+Setup installs Compass into your project's `.claude/` folder, creates the vault, and asks you what you are building. After that the project carries Compass itself: anyone who clones it gets the same agents and commands, and you can start Claude Code without `--plugin-dir`.
+
+Not sure what to do next? `/compass:guide` looks at where the project stands and tells you.
+
+## There is more
+
+- **Ideas.** Say an idea in passing and Compass files it in your words; ask later what became of it.
+- **Control loops.** Point a loop at a number (test coverage, bundle size), give it a budget, and it works toward the target in reviewed steps, from your machine or a GitHub workflow.
+- **Models per agent.** Choose which Claude model and effort each agent uses.
+
+Every command, folder and automatic step is listed in the **[reference](docs/reference.md)**. This repository is itself built with Compass: its vault is [`.compass/`](.compass/index.md).
 
 ## License
 

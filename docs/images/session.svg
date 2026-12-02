@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>What runs by itself during a session: updating Compass at start, keeping the index fresh on every save, stopping risky deletes, warning before the context fills, and recording lessons at the end</title>
+  <rect x="1" y="1" width="898" height="328" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="40" y="44" font-size="15" font-weight="700" fill="#1f2328">One session, and what Compass does by itself along the way</text>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#57606a"/></marker></defs>
+  <line x1="50" y1="140" x2="860" y2="140" stroke="#57606a" stroke-width="3" marker-end="url(#a)"/>
+  <text x="50" y="128" font-size="12" fill="#57606a">start</text>
+  <text x="860" y="128" font-size="12" fill="#57606a" text-anchor="end">end</text>
+  <g font-size="12.5" fill="#1f2328">
+    <!-- events -->
+    <circle cx="110" cy="140" r="9" fill="#8250df"/>
+    <text x="110" y="176" text-anchor="middle" font-weight="700" fill="#8250df">Updates itself</text>
+    <text x="110" y="196" text-anchor="middle">pulls the newest</text>
+    <text x="110" y="212" text-anchor="middle">Compass, if behind</text>
+
+    <circle cx="275" cy="140" r="9" fill="#0969da"/>
+    <text x="275" y="176" text-anchor="middle" font-weight="700" fill="#0969da">Keeps the index fresh</text>
+    <text x="275" y="196" text-anchor="middle">after every vault save,</text>
+    <text x="275" y="212" text-anchor="middle">with a script, not tokens</text>
+
+    <circle cx="455" cy="140" r="9" fill="#cf222e"/>
+    <text x="455" y="176" text-anchor="middle" font-weight="700" fill="#cf222e">Stops lost work</text>
+    <text x="455" y="196" text-anchor="middle">a helper agent's delete is</text>
+    <text x="455" y="212" text-anchor="middle">refused, with a safer move</text>
+
+    <circle cx="630" cy="140" r="9" fill="#bf8700"/>
+    <text x="630" y="176" text-anchor="middle" font-weight="700" fill="#9a6700">Warns before it fills</text>
+    <text x="630" y="196" text-anchor="middle">at 80% and 95% of the</text>
+    <text x="630" y="212" text-anchor="middle">context: time for a handoff</text>
+
+    <circle cx="790" cy="140" r="9" fill="#1a7f37"/>
+    <text x="790" y="176" text-anchor="middle" font-weight="700" fill="#1a7f37">Records lessons</text>
+    <text x="790" y="196" text-anchor="middle">a background helper</text>
+    <text x="790" y="212" text-anchor="middle">keeps what surprised</text>
+  </g>
+  <g font-size="11" fill="#8c959f" font-family="ui-monospace, Consolas, monospace" text-anchor="middle">
+    <text x="110" y="100">SessionStart</text>
+    <text x="275" y="100">PostToolUse</text>
+    <text x="455" y="100">PreToolUse</text>
+    <text x="630" y="100">PostToolUse</text>
+    <text x="790" y="100">Stop, SubagentStop</text>
+  </g>
+  <text x="450" y="268" text-anchor="middle" font-size="12.5" fill="#57606a">These are Claude Code hooks: small commands that run on events, silent when there is nothing to say.</text>
+  <text x="450" y="290" text-anchor="middle" font-size="12.5" fill="#57606a">They run beside the agent, outside its conversation.</text>
+</svg>
