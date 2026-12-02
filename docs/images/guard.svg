@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="290" viewBox="0 0 900 290" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The guard: a helper agent's delete is refused before it runs, with the reason and a safer place for the text; scratch folders stay deletable and the main session is never refused</title>
+  <rect x="1" y="1" width="898" height="288" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/></marker></defs>
+  <rect x="30" y="50" width="250" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="46" y="74" font-size="12" fill="#57606a">a helper agent tries</text>
+  <text x="46" y="100" font-size="14" font-family="ui-monospace, Consolas, monospace" fill="#1f2328">rm -rf docs/old-design</text>
+  <line x1="280" y1="85" x2="346" y2="85" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M400 40 L450 56 V96 C450 124 428 140 400 150 C372 140 350 124 350 96 V56 Z" fill="#ffebe9" stroke="#cf222e" stroke-width="2"/>
+  <text x="400" y="104" text-anchor="middle" font-size="13" font-weight="700" fill="#cf222e">guard</text>
+  <line x1="450" y1="85" x2="496" y2="85" stroke="#cf222e" stroke-width="2" marker-end="url(#a)"/>
+  <rect x="500" y="34" width="372" height="110" rx="10" fill="#fff8f0" stroke="#f0b37e"/>
+  <text x="516" y="58" font-size="13" font-weight="700" fill="#bc4c00">Refused, before it runs</text>
+  <text x="516" y="82" font-size="12.5" fill="#1f2328">This deletes files in the project, and nothing in</text>
+  <text x="516" y="100" font-size="12.5" fill="#1f2328">Compass destroys information. Move it instead:</text>
+  <text x="516" y="122" font-size="12.5" font-family="ui-monospace, Consolas, monospace" fill="#0969da">git mv docs/old-design .compass/archive/</text>
+  <g font-size="12.5" fill="#1f2328">
+    <text x="30" y="186" font-weight="700" fill="#cf222e">Refused</text>
+    <text x="30" y="208">deleting files, discarding git changes,</text>
+    <text x="30" y="226">emptying a file, blanking a long vault passage</text>
+    <text x="360" y="186" font-weight="700" fill="#1a7f37">Allowed</text>
+    <text x="360" y="208">scratch: .compass/tmp/, agent worktrees,</text>
+    <text x="360" y="226">the session scratchpad</text>
+    <text x="660" y="186" font-weight="700" fill="#0969da">Never refused</text>
+    <text x="660" y="208">the main session, working</text>
+    <text x="660" y="226">with you</text>
+  </g>
+  <text x="450" y="266" text-anchor="middle" font-size="12" fill="#57606a">It holds in any permission mode the helper runs in. Try it: compass guard "rm -rf src/old"</text>
+</svg>

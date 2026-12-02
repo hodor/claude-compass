@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="250" viewBox="0 0 900 250" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>An idea's life: said in passing, filed in your words, then exploring, adopted into a spec and done, or parked or dropped, with a dated history you can ask about later</title>
+  <rect x="1" y="1" width="898" height="248" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/></marker></defs>
+  <rect x="30" y="40" width="250" height="70" rx="35" fill="#fff8f0" stroke="#f0b37e"/>
+  <text x="155" y="70" text-anchor="middle" font-size="12.5" font-style="italic" fill="#1f2328">"what if reviews opened</text>
+  <text x="155" y="88" text-anchor="middle" font-size="12.5" font-style="italic" fill="#1f2328">in VS Code too?"</text>
+  <line x1="280" y1="75" x2="318" y2="75" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+  <g font-size="12" text-anchor="middle" fill="#ffffff" font-weight="600">
+    <rect x="322" y="60" width="70" height="30" rx="15" fill="#6e7781"/><text x="357" y="80">new</text>
+    <rect x="412" y="60" width="90" height="30" rx="15" fill="#0969da"/><text x="457" y="80">exploring</text>
+    <rect x="522" y="60" width="86" height="30" rx="15" fill="#8250df"/><text x="565" y="80">adopted</text>
+    <rect x="628" y="60" width="70" height="30" rx="15" fill="#1a7f37"/><text x="663" y="80">done</text>
+  </g>
+  <g stroke="#8c959f" stroke-width="1.5" marker-end="url(#a)"><line x1="392" y1="75" x2="410" y2="75"/><line x1="502" y1="75" x2="520" y2="75"/><line x1="608" y1="75" x2="626" y2="75"/></g>
+  <text x="716" y="72" font-size="12" fill="#57606a">or parked,</text><text x="716" y="88" font-size="12" fill="#57606a">or dropped</text>
+  <rect x="322" y="122" width="548" height="96" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="338" y="146" font-size="12" fill="#1f2328" font-family="ui-monospace, Consolas, monospace">$ compass idea find "vs code reviews"</text>
+  <text x="338" y="172" font-size="12" fill="#1f2328">IDEA-014, adopted. Your words: "what if reviews opened in VS Code too?"</text>
+  <text x="338" y="194" font-size="12" fill="#57606a">Led to: the review panel spec. History: new Mar 3, exploring Mar 5, adopted Mar 9.</text>
+  <text x="155" y="150" text-anchor="middle" font-size="12.5" fill="#1f2328">Filed automatically, in</text>
+  <text x="155" y="168" text-anchor="middle" font-size="12.5" fill="#1f2328">your words, never reworded.</text>
+  <text x="155" y="192" text-anchor="middle" font-size="12" fill="#57606a">Ask later what became of it.</text>
+</svg>
