@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="340" viewBox="0 0 900 340" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Without Compass each session starts from zero; with Compass every session reads the same project memory first</title>
+  <rect x="1" y="1" width="898" height="338" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <!-- left -->
+  <text x="225" y="40" text-anchor="middle" font-size="18" font-weight="600" fill="#cf222e">Without Compass</text>
+  <g font-size="13" fill="#1f2328">
+    <g>
+      <rect x="40" y="70" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+      <text x="95" y="97" text-anchor="middle">Session 1</text>
+      <rect x="40" y="150" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+      <text x="95" y="177" text-anchor="middle">Session 2</text>
+      <rect x="40" y="230" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+      <text x="95" y="257" text-anchor="middle">Session 3</text>
+    </g>
+    <g fill="#57606a" font-style="italic">
+      <rect x="170" y="74" width="240" height="36" rx="18" fill="#fff8f0" stroke="#f0b37e"/>
+      <text x="290" y="97" text-anchor="middle">"What are we building?"</text>
+      <rect x="170" y="154" width="240" height="36" rx="18" fill="#fff8f0" stroke="#f0b37e"/>
+      <text x="290" y="177" text-anchor="middle">"Which database did we pick?"</text>
+      <rect x="170" y="234" width="240" height="36" rx="18" fill="#fff8f0" stroke="#f0b37e"/>
+      <text x="290" y="257" text-anchor="middle">"Why was this test removed?"</text>
+    </g>
+    <text x="225" y="310" text-anchor="middle" fill="#57606a">Each one re-explores the code and re-asks you.</text>
+  </g>
+  <line x1="450" y1="30" x2="450" y2="310" stroke="#d0d7de" stroke-dasharray="4 6"/>
+  <!-- right -->
+  <text x="675" y="40" text-anchor="middle" font-size="18" font-weight="600" fill="#1a7f37">With Compass</text>
+  <g font-size="13" fill="#1f2328">
+    <rect x="490" y="70" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="545" y="97" text-anchor="middle">Session 1</text>
+    <rect x="490" y="150" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="545" y="177" text-anchor="middle">Session 2</text>
+    <rect x="490" y="230" width="110" height="44" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="545" y="257" text-anchor="middle">Session 3</text>
+    <!-- vault notebook -->
+    <rect x="700" y="90" width="160" height="164" rx="12" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+    <rect x="700" y="90" width="18" height="164" rx="6" fill="#0969da"/>
+    <text x="789" y="118" text-anchor="middle" font-weight="600" font-family="ui-monospace, Consolas, monospace">.compass/</text>
+    <text x="789" y="146" text-anchor="middle" fill="#0550ae">what we are building</text>
+    <text x="789" y="168" text-anchor="middle" fill="#0550ae">what was decided</text>
+    <text x="789" y="190" text-anchor="middle" fill="#0550ae">what is in progress</text>
+    <text x="789" y="212" text-anchor="middle" fill="#0550ae">what we learned</text>
+    <text x="789" y="238" text-anchor="middle" fill="#57606a" font-size="11">plain markdown, in git</text>
+    <g stroke="#0969da" stroke-width="2" fill="none" marker-start="url(#a)" marker-end="url(#a)">
+      <path d="M600 92 C650 92 660 140 698 150"/>
+      <path d="M600 172 L698 172"/>
+      <path d="M600 252 C650 252 660 200 698 194"/>
+    </g>
+    <text x="675" y="310" text-anchor="middle" fill="#57606a">Each one reads the project's memory first, then works.</text>
+  </g>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0969da"/>
+    </marker>
+  </defs>
+</svg>

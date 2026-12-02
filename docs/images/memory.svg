@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>How an agent reads the vault: three small start-here files every session, then the folder summaries, then only the full documents the task needs</title>
+  <rect x="1" y="1" width="898" height="328" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <!-- funnel layers, widest at bottom = most content, least read -->
+  <g font-size="14" text-anchor="middle">
+    <path d="M300 40 H520 L545 100 H275 Z" fill="#0969da"/>
+    <text x="410" y="66" fill="#ffffff" font-weight="700">Start-here files</text>
+    <text x="410" y="86" fill="#ddf4ff" font-size="12">read by every session</text>
+    <path d="M272 108 H548 L585 178 H235 Z" fill="#54aeff"/>
+    <text x="410" y="138" fill="#0a3069" font-weight="700">Folder summaries</text>
+    <text x="410" y="158" fill="#0a3069" font-size="12">read to choose where to look</text>
+    <path d="M232 186 H588 L630 270 H190 Z" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="410" y="222" fill="#0a3069" font-weight="700">Full documents</text>
+    <text x="410" y="242" fill="#0a3069" font-size="12">only the ones the task needs</text>
+  </g>
+  <g font-size="12.5" fill="#1f2328">
+    <text x="40" y="58" font-family="ui-monospace, Consolas, monospace">index.md</text>
+    <text x="40" y="76" font-family="ui-monospace, Consolas, monospace">active.md</text>
+    <text x="40" y="94" font-family="ui-monospace, Consolas, monospace">lessons/index.md</text>
+    <text x="40" y="140" font-family="ui-monospace, Consolas, monospace">specs/&lt;topic&gt;/index.md</text>
+    <text x="40" y="158" font-family="ui-monospace, Consolas, monospace">meta/tag-index.yaml</text>
+    <text x="40" y="214" font-family="ui-monospace, Consolas, monospace">specs/ research/ plans/</text>
+    <text x="40" y="232" font-family="ui-monospace, Consolas, monospace">decisions/ lessons/</text>
+    <text x="40" y="250" font-family="ui-monospace, Consolas, monospace">archive/</text>
+  </g>
+  <g font-size="12.5" fill="#57606a">
+    <text x="650" y="62">kept under 5,000 tokens together,</text>
+    <text x="650" y="80">so a session is oriented in seconds</text>
+    <text x="650" y="140">one line per document:</text>
+    <text x="650" y="158">its title and summary</text>
+    <text x="650" y="220">any size; nothing is ever</text>
+    <text x="650" y="238">deleted, old work moves to archive/</text>
+  </g>
+  <text x="450" y="304" text-anchor="middle" font-size="12.5" fill="#57606a">The vault grows without limit; what a session loads stays small.</text>
+</svg>

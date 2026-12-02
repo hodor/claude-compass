@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The pipeline: vision, spec, research, plan, build, validate. You decide the spec and approve the plan; agents do the rest.</title>
+  <rect x="1" y="1" width="898" height="298" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/></marker>
+  </defs>
+  <g font-size="15" font-weight="600" text-anchor="middle" fill="#1f2328">
+    <!-- stages: x centers 95,245,395,545,695,825 -->
+    <rect x="35" y="70" width="120" height="56" rx="12" fill="#fbefff" stroke="#8250df"/><text x="95" y="104">Vision</text>
+    <rect x="185" y="70" width="120" height="56" rx="12" fill="#fbefff" stroke="#8250df"/><text x="245" y="104">Spec</text>
+    <rect x="335" y="70" width="120" height="56" rx="12" fill="#ddf4ff" stroke="#0969da"/><text x="395" y="104">Research</text>
+    <rect x="485" y="70" width="120" height="56" rx="12" fill="#ddf4ff" stroke="#0969da"/><text x="545" y="104">Plan</text>
+    <rect x="635" y="70" width="120" height="56" rx="12" fill="#dafbe1" stroke="#1a7f37"/><text x="695" y="104">Build</text>
+    <rect x="770" y="70" width="110" height="56" rx="12" fill="#dafbe1" stroke="#1a7f37"/><text x="825" y="104">Validate</text>
+  </g>
+  <g stroke="#8c959f" stroke-width="2" marker-end="url(#a)">
+    <line x1="155" y1="98" x2="183" y2="98"/><line x1="305" y1="98" x2="333" y2="98"/>
+    <line x1="455" y1="98" x2="483" y2="98"/><line x1="605" y1="98" x2="633" y2="98"/><line x1="755" y1="98" x2="768" y2="98"/>
+  </g>
+  <g font-size="12.5" text-anchor="middle" fill="#57606a">
+    <text x="95" y="150">the goal and</text><text x="95" y="166">the list of needs</text>
+    <text x="245" y="150">one problem,</text><text x="245" y="166">in your words</text>
+    <text x="395" y="150">evidence, each finding</text><text x="395" y="166">with a confidence</text>
+    <text x="545" y="150">small tasks, each</text><text x="545" y="166">with its checks</text>
+    <text x="695" y="150">code and tests,</text><text x="695" y="166">in a separate branch</text>
+    <text x="825" y="150">runs the checks</text><text x="825" y="166">against the plan</text>
+  </g>
+  <!-- approval points -->
+  <g font-size="13" font-weight="600">
+    <path d="M245 40 v28" stroke="#bf8700" stroke-width="2"/><circle cx="245" cy="34" r="10" fill="#fff8c5" stroke="#bf8700"/><text x="245" y="39" text-anchor="middle" fill="#7d4e00">✓</text>
+    <text x="263" y="39" fill="#7d4e00">you approve</text>
+    <path d="M395 40 v28" stroke="#bf8700" stroke-width="2" stroke-dasharray="3 3"/><circle cx="395" cy="34" r="10" fill="#ffffff" stroke="#bf8700"/><text x="395" y="39" text-anchor="middle" fill="#7d4e00">✓</text>
+    <text x="413" y="39" fill="#7d4e00" font-weight="400">you review</text>
+    <path d="M545 40 v28" stroke="#bf8700" stroke-width="2"/><circle cx="545" cy="34" r="10" fill="#fff8c5" stroke="#bf8700"/><text x="545" y="39" text-anchor="middle" fill="#7d4e00">✓</text>
+    <text x="563" y="39" fill="#7d4e00">you approve</text>
+  </g>
+  <!-- who does the work bar -->
+  <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#8250df"/><stop offset="0.45" stop-color="#0969da"/><stop offset="1" stop-color="#1a7f37"/></linearGradient></defs>
+  <rect x="35" y="205" width="845" height="10" rx="5" fill="url(#g)" opacity="0.85"/>
+  <g font-size="13" fill="#1f2328">
+    <text x="35" y="240">You decide what is needed</text>
+    <text x="458" y="240" text-anchor="middle">Agents propose, you approve</text>
+    <text x="880" y="240" text-anchor="end">Agents work on their own</text>
+  </g>
+  <text x="450" y="276" text-anchor="middle" font-size="12.5" fill="#57606a">Every step writes its result into the vault, so the next step, and the next session, starts from it.</text>
+</svg>
