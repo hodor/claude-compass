@@ -18,7 +18,7 @@ Compass is a Claude Code plugin that provides an AI-guided development workflow 
 ## Specs
 
 - [[SPEC-001-compass-vision-and-architecture]] — Core vision, principles, architecture, and resolved design decisions
-- [[specs/distribution/index|distribution]] (folder, 4 children) - how Compass reaches and stays current in projects - installs, updates, host CLIs, model resolution
+- [[specs/distribution/index|distribution]] (folder, 5 children) - how Compass reaches and stays current in projects - installs, updates, host CLIs, model resolution
 - [[specs/learning/index|learning]] (folder, 7 children) - how knowledge is captured and fed back - lessons, the capture loop, fidelity to the human's words
 - [[specs/pipeline/index|pipeline]] (folder, 11 children) - the development workflow itself - stages, their ordering, how plans elaborate, what each stage must carry forward
 - [[specs/vault-structure/index|vault-structure]] (folder, 7 children) - how the vault organizes, bounds, and retrieves its own memory - hierarchy, indexes, graph queries, active-set sweeping, sizing shapes, domain taxonomy

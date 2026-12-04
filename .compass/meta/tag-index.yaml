@@ -53,6 +53,7 @@ tags:
   - research/llm-research/RESEARCH-llm-research-for-compass.md
   - research/rolling-wave/RESEARCH-rolling-wave-agent-planning.md
   - research/whole-overhead/real-projects/RESEARCH-axis-3-simulated-human.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   agents-md:
   - research/llm-research/RESEARCH-axis-6-harness-engineering.md
   agile:
@@ -312,6 +313,7 @@ tags:
   codex:
   - lessons/platform/LESSON-codex-exec-background-needs-closed-stdin.md
   - specs/distribution/SPEC-006-multi-host-agent-cli-support.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   cohesion:
   - research/vault-structure/RESEARCH-decomposition-criteria-for-sizing.md
   command-hook:
@@ -466,6 +468,7 @@ tags:
   - research/whole-overhead/real-projects/RESEARCH-whole-overhead-axes.md
   - research/whole-overhead/real-projects/REVIEW-whole-overhead.md
   - specs/distribution/SPEC-008-central-model-resolution-table.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-032-whole-overhead-measured-on-real-projects.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-033-prompt-cache-is-a-design-input.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-034-checking-cost-follows-task-and-model.md
@@ -540,6 +543,7 @@ tags:
   - plans/distribution/PLAN-017-dsh-host-support.md
   - research/distribution/RESEARCH-deepseek-harness-fit.md
   - specs/distribution/SPEC-006-multi-host-agent-cli-support.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   defaults:
   - specs/vault-structure/SPEC-016-sizing-work-beyond-one-spec.md
   deferred-tools:
@@ -990,6 +994,7 @@ tags:
   - research/distribution/RESEARCH-deepseek-harness-fit.md
   - research/distribution/index.md
   - research/hermes/index.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   - specs/distribution/index.md
   hot-path:
   - compass-cli/specs/SPEC-004-mechanical-work-off-the-agent-budget.md
@@ -1164,6 +1169,7 @@ tags:
   - research/vault-structure/RESEARCH-active-set-prior-art.md
   kimi:
   - specs/distribution/SPEC-006-multi-host-agent-cli-support.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   kimi-code:
   - specs/distribution/SPEC-006-multi-host-agent-cli-support.md
   kiro:
@@ -1459,6 +1465,7 @@ tags:
   - plans/distribution/PLAN-005-model-table.md
   - research/distribution/RESEARCH-model-resolution-impl.md
   - specs/distribution/SPEC-008-central-model-resolution-table.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   models:
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
   - research/whole-overhead/checking-cost/RESEARCH-axis-1-task-difficulty-signal.md
@@ -1960,6 +1967,7 @@ tags:
   - specs/pipeline/SPEC-015-rolling-wave-planning.md
   routing:
   - research/whole-overhead/checking-cost/RESEARCH-axis-4-difficulty-keyed-checking-rule.md
+  - specs/distribution/SPEC-036-work-runs-on-the-cheapest-model-that-fits.md
   rule-compilation:
   - research/pipeline/control-loops/RESEARCH-control-theory-for-loops.md
   rule-synthesis:
