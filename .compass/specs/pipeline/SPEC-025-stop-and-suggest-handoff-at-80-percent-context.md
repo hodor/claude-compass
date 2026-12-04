@@ -5,9 +5,9 @@ status: approved
 confidence: low
 area: methodology
 tags: [handoff, context-window, session-continuity, hooks]
-summary: "Compass automatically stops working and suggests a handoff when the session reaches 80% of context usage"
+summary: "Compass tells the human when the session reaches 80% and 95% of context usage, naming the handoff, and work carries on"
 created: 2026-10-02
-updated: 2026-11-21
+updated: 2026-12-03
 approved: 2026-10-02
 ---
 
@@ -35,3 +35,4 @@ KPI: [guess: after a compaction or a handoff, probe questions on recall, artifac
 - **D-02:** 80% means 80% of the whole context window.
 - **D-03:** Claude Code is built first; dsh follows once dsh hooks receive a transcript path and honor a halt ([[research/pipeline/RESEARCH-context-threshold-stop]]).
 - **D-04:** The suggestion is made once. If the human declines, work continues, and the handoff is suggested one more time at 95% context usage.
+- **D-05:** The stop becomes a note: one line telling the human how full the context is, and work carries on. Claude Code compacts on its own, in the human's words: "the new claude code automatically auto compacts when idle so handoff is not a point for us to do much anymore". This replaces the stop in the Desired Outcome and D-01.

@@ -1,5 +1,5 @@
-"""Tests for `compass context-check`, the PostToolUse hook that halts the main
-agent once per crossing of the context threshold and suggests a handoff.
+"""Tests for `compass context-check`, the PostToolUse hook that shows the human
+one note per crossing of the context threshold, naming the handoff.
 Fixtures are transcripts in the shape Claude Code writes: a model
 attachment line and assistant lines carrying `message.usage`."""
 
@@ -80,21 +80,22 @@ class ContextCheckFixture(unittest.TestCase):
 
 class ThresholdTests(ContextCheckFixture):
     def test_just_under_80_percent_passes(self):
-        # Defect class: an off-by-one or rounding halts a session that has
+        # Defect class: an off-by-one or rounding notes a session that has
         # not reached the line.
         self.write(model_line(STANDARD_MODEL), assistant_line(input_tokens=10, cache_read=159_989))
         self.assertIsNone(self.hook())
 
-    def test_exactly_80_percent_halts_with_continue_false_and_handoff(self):
+    def test_exactly_80_percent_notes_handoff_and_lets_work_continue(self):
         self.write(model_line(STANDARD_MODEL), assistant_line(input_tokens=10, cache_read=159_990))
         out = self.hook()
-        self.assertIs(out["continue"], False)
-        self.assertIn("80%", out["stopReason"])
-        self.assertIn("/compass:handoff", out["stopReason"])
+        self.assertNotIn("continue", out)
+        self.assertNotIn("stopReason", out)
+        self.assertIn("80%", out["systemMessage"])
+        self.assertIn("/compass:handoff", out["systemMessage"])
 
     def test_output_tokens_do_not_count_toward_usage(self):
         # Defect class: output tokens are added, so the hook disagrees with
-        # the statusline and halts early.
+        # the statusline and notes early.
         self.write(model_line(STANDARD_MODEL), assistant_line(input_tokens=150_000, output=20_000))
         self.assertIsNone(self.hook())
 
@@ -103,11 +104,11 @@ class ThresholdTests(ContextCheckFixture):
         self.assertIsNotNone(self.hook())
 
     def test_extended_window_model_uses_one_million(self):
-        # Defect class: a 1M session is judged against 200K and halts at 16%.
+        # Defect class: a 1M session is judged against 200K and is noted at 16%.
         self.write(model_line("claude-opus-5-5[1m]"), assistant_line(cache_read=500_000))
         self.assertIsNone(self.hook())
         self.append(assistant_line(cache_read=850_000))
-        self.assertIn("85%", self.hook()["stopReason"])
+        self.assertIn("85%", self.hook()["systemMessage"])
 
     def test_latest_usage_wins_over_earlier_ones(self):
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=190_000), assistant_line(cache_read=20_000))
@@ -124,7 +125,7 @@ class ThresholdTests(ContextCheckFixture):
     def test_threshold_env_override(self):
         os.environ["COMPASS_CONTEXT_THRESHOLD"] = "10"
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=25_000))
-        self.assertIn("12%", self.hook()["stopReason"])
+        self.assertIn("12%", self.hook()["systemMessage"])
 
     def test_invalid_threshold_env_falls_back_to_80(self):
         for bad in ("abc", "0", "150", ""):
@@ -135,7 +136,7 @@ class ThresholdTests(ContextCheckFixture):
 class WindowTests(ContextCheckFixture):
     def test_native_1m_models_without_suffix_use_one_million(self):
         # Defect class: the window is read from a `[1m]` suffix only, so a
-        # native-1M model is judged against 200K and halts at 16%.
+        # native-1M model is judged against 200K and is noted at 16%.
         for model_id in ("claude-opus-5-5", "claude-opus-5", "claude-sonnet-5", "claude-sonnet-5-5",
                          "claude-fable-5-1", "claude-haiku-5-5", "claude-opus-4-7",
                          "us.anthropic.claude-opus-4-7-v1"):
@@ -159,7 +160,7 @@ class WindowTests(ContextCheckFixture):
         self.assertEqual(context_check.window_for("claude-opus-5-5"), 1_000_000)
 
     def test_unknown_model_is_never_judged_against_a_smaller_guessed_window(self):
-        # Defect class: an unrecognized id falls to 200K and halts early.
+        # Defect class: an unrecognized id falls to 200K and is noted early.
         self.assertEqual(context_check.window_for("gpt-6-sol"), 1_000_000)
         self.assertEqual(context_check.window_for(""), 1_000_000)
         self.assertEqual(context_check.window_for(None), 1_000_000)
@@ -200,24 +201,25 @@ class WindowTests(ContextCheckFixture):
 
 
 class SecondOfferTests(ContextCheckFixture):
-    """SPEC-025 D-04: suggested once at 80%; if declined, work continues and
-    the handoff is suggested one more time at 95%."""
+    """SPEC-025 D-04: noted once at 80%, work continuing, and once more at
+    95%."""
 
-    def test_declined_at_80_continues_until_95_then_offers_once_more(self):
+    def test_noted_at_80_quiet_until_95_then_noted_once_more(self):
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=161_000))
-        self.assertIn("80%", self.hook()["stopReason"])
-        for used in (165_000, 175_000, 185_000, 189_000):  # the human said no; work goes on
+        self.assertIn("80%", self.hook()["systemMessage"])
+        for used in (165_000, 175_000, 185_000, 189_000):  # work goes on
             self.append(assistant_line(cache_read=used))
             self.assertIsNone(self.hook(), used)
         self.append(assistant_line(cache_read=190_500))
         out = self.hook()
-        self.assertIs(out["continue"], False)
-        self.assertIn("95%", out["stopReason"])
-        self.assertIn("/compass:handoff", out["stopReason"])
+        self.assertNotIn("continue", out)
+        self.assertNotIn("stopReason", out)
+        self.assertIn("95%", out["systemMessage"])
+        self.assertIn("/compass:handoff", out["systemMessage"])
 
     def test_no_third_offer_after_95(self):
-        # Defect class: every call past 95% halts, so a declined session
-        # can never finish its work.
+        # Defect class: every call past 95% repeats the note, so the
+        # session fills with copies of it.
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=161_000))
         self.hook()
         self.append(assistant_line(cache_read=191_000))
@@ -244,15 +246,15 @@ class SecondOfferTests(ContextCheckFixture):
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=100_000))
         self.assertIsNone(self.hook())
         self.append(assistant_line(cache_read=192_000))
-        self.assertIn("96%", self.hook()["stopReason"])
+        self.assertIn("96%", self.hook()["systemMessage"])
         self.append(assistant_line(cache_read=193_000))
         self.assertIsNone(self.hook())
 
     def test_first_and_final_messages_differ(self):
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=161_000))
-        first = self.hook()["stopReason"]
+        first = self.hook()["systemMessage"]
         self.append(assistant_line(cache_read=191_000))
-        final = self.hook()["stopReason"]
+        final = self.hook()["systemMessage"]
         self.assertNotEqual(first.replace("80%", "N"), final.replace("95%", "N"))
 
     def test_compaction_rearms_both_levels(self):
@@ -263,7 +265,7 @@ class SecondOfferTests(ContextCheckFixture):
         self.append(assistant_line(cache_read=30_000))  # after /compact
         self.assertIsNone(self.hook())
         self.append(assistant_line(cache_read=161_000))
-        self.assertIn("80%", self.hook()["stopReason"])
+        self.assertIn("80%", self.hook()["systemMessage"])
 
     def test_usage_before_a_compaction_boundary_is_not_read_after_it(self):
         # Defect class: a hook that runs after a compaction, before the first
@@ -277,17 +279,17 @@ class SecondOfferTests(ContextCheckFixture):
         self.assertIsNone(self.hook())
         self.assertEqual(context_check.measure(self.transcript, STANDARD_MODEL), (None, STANDARD_MODEL))
         self.append(assistant_line(cache_read=44_000))
-        self.assertIn("22%", self.hook()["stopReason"])
+        self.assertIn("22%", self.hook()["systemMessage"])
 
     def test_boundary_older_than_the_latest_usage_does_not_hide_it(self):
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=190_000),
                    {"type": "system", "subtype": "compact_boundary"},
                    assistant_line(cache_read=30_000), assistant_line(cache_read=170_000))
-        self.assertIn("85%", self.hook()["stopReason"])
+        self.assertIn("85%", self.hook()["systemMessage"])
 
     def test_state_from_the_single_level_version_counts_as_offered_at_80(self):
         # Defect class: an older `halted: true` entry is read as never
-        # offered, so a session that already declined is stopped again.
+        # offered, so a session already noted is noted again.
         state_path = self.project / ".compass" / "tmp" / "context-state.json"
         state_path.write_text(json.dumps({"s1": {"model": STANDARD_MODEL, "halted": True}}), encoding="utf-8")
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=170_000))
@@ -307,9 +309,8 @@ class SecondOfferTests(ContextCheckFixture):
 
 
 class OncePerCrossingTests(ContextCheckFixture):
-    def test_second_call_after_a_halt_passes_so_the_handoff_can_run(self):
-        # Defect class: every tool call halts, so /compass:handoff is stopped
-        # at its first step and the session is stuck.
+    def test_second_call_after_a_note_passes(self):
+        # Defect class: every tool call repeats the note.
         self.write(model_line(STANDARD_MODEL), assistant_line(cache_read=170_000))
         self.assertIsNotNone(self.hook())
         self.append(assistant_line(cache_read=175_000))

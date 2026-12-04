@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 from pathlib import Path
 
 import reviewlib
@@ -69,7 +70,8 @@ def _posix(path):
 def _is_scratch(raw, project_root):
     """True when a path names a scratch area: deletable by design. Inside
     the project that is `.compass/tmp/`, `.claude/worktrees/`, and bytecode
-    caches; outside it, the system temp dirs and the session scratchpad."""
+    caches; outside it, the system temp dirs (wherever TEMP points) and the
+    session scratchpad."""
     text = _posix(raw).strip().strip("'\"")
     low = text.lower()
     if low.startswith("/tmp/") or low.startswith("/var/folders/"):
@@ -92,7 +94,17 @@ def _is_scratch(raw, project_root):
         return True
     if not inside and ("/appdata/local/temp/" in cand or "/temp/claude/" in cand or "/tmp/" in cand):
         return True
+    if not inside and cand.startswith(_system_temp() + "/"):
+        return True
     return False
+
+
+def _system_temp():
+    """The system temp dir, lowercased POSIX, wherever TEMP or TMPDIR puts it."""
+    try:
+        return _posix(Path(tempfile.gettempdir()).resolve()).lower().rstrip("/")
+    except OSError:
+        return _posix(tempfile.gettempdir()).lower().rstrip("/")
 
 
 def _in_vault(path, project_root):

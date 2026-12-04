@@ -87,7 +87,7 @@ Claude Code hooks Compass installs in `.claude/settings.json`. Each one is a `co
 | Session start, Stop | `capture-check` | Decides whether this is a moment to record a lesson and starts a background helper for it. |
 | Before compaction, after it | `session-state` | Keeps the open tasks, touched files, decisions and git state across a context compaction. |
 | Before Bash, Write, Edit | `guard` | Refuses a helper agent's delete, git discard, or a write that empties a file, and names a safer place for the text. The main session, working with you, is never refused. |
-| After every tool | `context-check` | Stops once at 80% and once at 95% of the context window and suggests a handoff. |
+| After every tool | `context-check` | Shows one note at 80% and one at 95% of the context window, naming `/compass:handoff`; work carries on. |
 | After Write, Edit | `sync` | Rebuilds the index and tag index, moves finished tasks to the done list, and checks size limits. |
 | Subagent stop | `capture-signal` | Notes a finished agent's report as a possible lesson. |
 

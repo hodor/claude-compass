@@ -56,7 +56,7 @@ COMMAND_SPECS = [
     ("capture-signal", "Record a subagent-captures file and a hint that a lesson is worth recording from SubagentStop event JSON. Automatic-step entry point."),
     ("capture-note", "Record an agent's in-flight observation as lesson evidence and a strong hint; the background helper judges it at the next Stop."),
     ("capture-check", "Bump the turn counter, evaluate due(), and emit the Stop block contract when it is a moment to record a lesson. Automatic-step entry point."),
-    ("context-check", "Automatic step after a tool runs: measure the main session's context from its transcript and halt once at 80%% and once more at 95%% of the window, suggesting /compass:handoff."),
+    ("context-check", "Automatic step after a tool runs: measure the main session's context from its transcript and show one note at 80%% and once more at 95%% of the window, naming /compass:handoff; work carries on."),
     ("capture-stats", "Report moments to record a lesson opened, fire rate, write rate, and per-trigger breakdown from the lesson recording trace log."),
     ("capture-close", "Close a moment to record a lesson with an outcome and candidate/written/recurrence/rejected/revised/archived/error counts."),
     ("capture-worker", "Run the extract-lessons pass against a moment to record a lesson in a spawned headless child; writes only worker-finished/worker-failed run log rows. Background helper entry point."),

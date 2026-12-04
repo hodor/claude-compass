@@ -1,11 +1,11 @@
-"""`compass context-check --hook` - the PostToolUse context threshold.
+"""`compass context-check --hook` - the PostToolUse context note.
 
 Runs after every main-agent tool call. It reads the session transcript,
 measures how full the context window is, and once usage reaches the
 threshold (80% of the whole window by default) prints
-`{"continue": false, "stopReason": ...}`: Claude Code lets the tool that
-just ran finish, starts no next step, and shows the human the reason, which
-suggests `/compass:handoff` (SPEC-025 D-01, D-02).
+`{"systemMessage": ...}`: Claude Code shows the human one line saying how
+full the context is and that `/compass:handoff` is there, and the work
+carries on. Claude Code compacts the context on its own as it fills.
 
 Used tokens are the statusline's own formula over the latest assistant
 message's usage: `input_tokens + cache_creation_input_tokens +
@@ -16,17 +16,16 @@ model - Fable, Opus 4.7+, Sonnet 5+, Haiku 5+ - runs 1M natively.
 `CLAUDE_CODE_DISABLE_1M_CONTEXT` holds native-1M models at 200,000, a model
 Claude Code does not recognize takes `CLAUDE_CODE_MAX_CONTEXT_TOKENS` when
 set, and `COMPASS_CONTEXT_WINDOW` overrides everything. An unrecognized model
-with neither variable is taken as 1M, so an unknown window never halts a
-session early. The transcript is read from its end in growing chunks, so a
+with neither variable is taken as 1M, so an unknown window never shows the
+note early. The transcript is read from its end in growing chunks, so a
 long session costs one bounded read; the model id is cached per session in
 `.compass/tmp/context-state.json` and the window recomputed from it on every
 call.
 
-The suggestion is made at two levels, once each: the threshold (80%) and a
+The note is shown at two levels, once each: the threshold (80%) and a
 final one (95%, SPEC-025 D-04). The state file records the highest level
-already suggested, so later calls in the same session pass - the handoff can
-run, or the human can decline and keep working - until usage reaches the
-next level. A session that jumps past both at once is told once. The record
+already shown, so later calls in the same session pass until usage reaches
+the next level. A session that jumps past both at once is told once. The record
 clears when usage falls back under the threshold (as after `/compact`), which
 arms both levels again.
 
@@ -61,13 +60,13 @@ _CLAUDE_MODEL = re.compile(r"claude-(?P<family>opus|sonnet|haiku)-(?P<major>\d+)
 _FABLE_MODEL = re.compile(r"claude-fable\b")
 # Claude 3.x and earlier name the version first: `claude-3-5-sonnet-20241022`.
 _LEGACY_MODEL = re.compile(r"claude-[1-3](?:-\d)?-(?:opus|sonnet|haiku|instant)|claude-[12](?:\.\d)?(?:$|-)")
-STOP_REASON = (
-    "Context is at {pct}% of the window. Compass stopped before the next step - "
-    "run /compass:handoff to carry this session into a fresh one, or say so to keep working."
+NOTE = (
+    "Context is at {pct}% of the window. Claude Code compacts it on its own; "
+    "/compass:handoff carries this session into a fresh one instead."
 )
-FINAL_STOP_REASON = (
-    "Context is at {pct}% of the window, close to full. Compass stopped before the next step - "
-    "run /compass:handoff now to carry this session into a fresh one."
+FINAL_NOTE = (
+    "Context is at {pct}% of the window, close to full. Claude Code compacts it on its own; "
+    "/compass:handoff carries this session into a fresh one instead."
 )
 
 
@@ -268,7 +267,7 @@ def _offered_level(entry, first_level):
 
 
 def decide(event, state):
-    """Return the stopReason to emit, or None to pass. Mutates `state`
+    """Return the note to show, or None to pass. Mutates `state`
     (keyed by session id) to record the model and the crossing."""
     if event.get("agent_id") or event.get("agent_type"):
         return None
@@ -287,7 +286,7 @@ def decide(event, state):
     reached = max((level for level in marks if pct >= level), default=0)
     reason = None
     if reached > offered:
-        reason = (FINAL_STOP_REASON if reached == marks[-1] and len(marks) > 1 else STOP_REASON).format(pct=int(pct))
+        reason = (FINAL_NOTE if reached == marks[-1] and len(marks) > 1 else NOTE).format(pct=int(pct))
     entry = {"model": model, "offered": reached if reason or reached == 0 else offered}
     state.pop(session, None)
     state[session] = entry
@@ -297,8 +296,8 @@ def decide(event, state):
 def run(args):
     if "--hook" not in args:
         sys.stdout.write(
-            "compass context-check --hook: PostToolUse hook. Reads the event on stdin and halts the "
-            f"main agent once at each of {', '.join(f'{p}%' for p in levels())} context usage.\n"
+            "compass context-check --hook: PostToolUse hook. Reads the event on stdin and notes "
+            f"the context once at each of {', '.join(f'{p}%' for p in levels())} context usage.\n"
         )
         return 0
     if os.environ.get("COMPASS_WORKER_SESSION"):
@@ -313,7 +312,7 @@ def run(args):
         reason = decide(event, state)
         _save_state(state_path, state)
         if reason:
-            sys.stdout.write(json.dumps({"continue": False, "stopReason": reason}))
+            sys.stdout.write(json.dumps({"systemMessage": reason}))
         return 0
     except Exception as exc:  # a measuring fault must not stall the session
         try:
