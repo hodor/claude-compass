@@ -1,14 +1,15 @@
 ---
 title: "Agent Work Runs on the Cheapest Model That Fits It"
 type: spec
-status: draft
+status: approved
 confidence: medium
 area: methodology
 tags: [model-policy, cost, routing, deepseek, kimi, codex, hosts, agents]
 created: 2026-12-04
 updated: 2026-12-04
+approved: 2026-12-04
 depends_on: ["[[SPEC-008-central-model-resolution-table]]", "[[SPEC-006-multi-host-agent-cli-support]]"]
-summary: "Compass agents' work runs on the cheapest model family that fits each task (DeepSeek, then Kimi, then ChatGPT, Claude last), chosen by the task's difficulty (draft)"
+summary: "Compass agents' work runs on the cheapest model family that fits each task (DeepSeek, then Kimi, then ChatGPT, Claude last), chosen by the task's difficulty (approved 2026-12-04)"
 ---
 
 # Agent Work Runs on the Cheapest Model That Fits It
@@ -21,9 +22,6 @@ flowchart LR
   J -->|what both could not do| C["ChatGPT"]
   J -->|nothing else can| CL["Claude"]
 ```
-
-> [!IMPORTANT] You decide
-> Approve this need, or say what to change. One guess is marked inline: whether a Claude-only machine is in scope.
 
 ## Problem
 
@@ -50,7 +48,7 @@ Each piece of Compass agent work runs on the cheapest model family that can do i
 - N5. The orchestrating Claude session keeps the human's gates, checks a sample of every other model's output, and stays the only party that talks to the human.
 - N6. Which model ran each task, and why, is recorded where the human can look it up.
 - N7. Work keeps the quality gates it has today: tests, validation and review pass the same checks whichever model did the work.
-- N8. *(Guess, confirm)* A machine with only Claude keeps working exactly as today.
+- N8. A machine with only Claude keeps working exactly as today.
 
 ## Hypothesis (falsifiable)
 
