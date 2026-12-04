@@ -37,7 +37,7 @@ Compass is a Claude Code plugin that provides an AI-guided development workflow 
 - [[research/human-surface/index|human-surface]] (folder, 9 children) - how Compass puts things in front of the human: the questions it asks, the documents it hands over for review, and how all of it reads
 - [[research/whole-overhead/index|whole-overhead]] (folder, 4 children) - evidence on measuring Compass's whole token overhead on projects agents build, and cutting it biggest area first
   - [[research/methodology/PROPOSAL-hot-path-consolidation-2026-11]] - topic folders for the 35 flat plan lines and the stray research lines, old notes parked out of active.md: start-here files from 6,596 to 3,926 tokens now, 3,472 after the four open plans merge
-- [[research/llm-research/index|llm-research]] (folder, 11 children) - the survey of Anthropic's engineering posts and 2025-2026 LLM agent research for changes Compass should make - its axes, gap passes, merged review and the checks of the stages it led to
+- [[research/llm-research/index|llm-research]] (folder, 12 children) - the survey of Anthropic's engineering posts and 2025-2026 LLM agent research for changes Compass should make - its axes, gap passes, merged review and the checks of the stages it led to
 
 ## Plans
 

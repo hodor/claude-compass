@@ -127,6 +127,8 @@ tags:
   - research/learning/RESEARCH-invisible-scaffolding.md
   backlinks:
   - research/vault-structure/RESEARCH-grep-vs-graph-experiment.md
+  baseline:
+  - research/llm-research/RESEARCH-paper-kpis-baseline.md
   bash-output:
   - lessons/verification/LESSON-verify-exactness-past-a-compressing-layer.md
   batch:
@@ -1194,6 +1196,7 @@ tags:
   - research/vault-structure/RESEARCH-graph-engineering-for-compass.md
   kpi:
   - research/learning/consolidation-from-sources/AXIS-5-gap-pass.md
+  - research/llm-research/RESEARCH-paper-kpis-baseline.md
   - research/pipeline/compaction-survival/RESEARCH-probe-arm-comparison.md
   - research/pipeline/compaction-survival/RESEARCH-probe-pilot.md
   - research/pipeline/compaction-survival/RESEARCH-probe-reference-arms.md
@@ -1367,6 +1370,7 @@ tags:
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
   - plans/tooling/PLAN-035-prompt-cache-is-a-design-input.md
   - plans/vault-structure/PLAN-016-domain-taxonomy.md
+  - research/llm-research/RESEARCH-paper-kpis-baseline.md
   - research/test-quality/index.md
   - research/whole-overhead/agent-context/RESEARCH-agent-context-prior-art.md
   - research/whole-overhead/agent-context/RESEARCH-compass-agent-context-measured.md
@@ -2339,6 +2343,7 @@ tags:
   - lessons/test-quality/index.md
   - plans/pipeline/PLAN-007-test-quality.md
   - plans/pipeline/PLAN-036-verification-beyond-test-pass.md
+  - research/llm-research/RESEARCH-paper-kpis-baseline.md
   - research/test-quality/RESEARCH-fleet-test-census.md
   - research/test-quality/RESEARCH-test-quality-bar-validation.md
   - research/test-quality/RESEARCH-test-quality-craft-and-practice.md
@@ -2570,6 +2575,7 @@ tags:
   - plans/pipeline/PLAN-036-verification-beyond-test-pass.md
   - plans/tooling/PLAN-034-checking-cost-follows-task-and-model.md
   - research/llm-research/RESEARCH-axis-4-multi-agent-verification.md
+  - research/llm-research/RESEARCH-paper-kpis-baseline.md
   - research/llm-research/REVIEW-llm-research-for-compass.md
   - research/test-quality/beyond-test-pass/RESEARCH-change-ablation.md
   - research/test-quality/beyond-test-pass/RESEARCH-integration-and-evidence.md
