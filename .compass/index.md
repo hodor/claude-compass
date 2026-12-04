@@ -42,7 +42,7 @@ Compass is a Claude Code plugin that provides an AI-guided development workflow 
 ## Plans
 
 - [[plans/learning/index|learning]] (folder, 6 children) - plans that implement the learning specs - lessons, the capture loop, fidelity to the human's words, ideas
-- [[plans/distribution/index|distribution]] (folder, 4 children) - plans that implement the distribution specs - model resolution, self-update, dsh host support, local additions
+- [[plans/distribution/index|distribution]] (folder, 5 children) - plans that implement the distribution specs - model resolution, self-update, dsh host support, local additions
 - [[plans/human-surface/index|human-surface]] (folder, 6 children) - plans that implement the human-surface specs - review in Obsidian, visual documents, numbered choices, screenplays
 - [[plans/pipeline/index|pipeline]] (folder, 8 children) - plans that implement the pipeline specs - decision coverage, test quality, staged plans, research scope, the context stop, control loops, compaction, verification
 - [[plans/tooling/index|tooling]] (folder, 6 children) - plans that implement the tooling specs - invisible capture, capability usage, whole token overhead, agent context, checking cost, prompt cache
