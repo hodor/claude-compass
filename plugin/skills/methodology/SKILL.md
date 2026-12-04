@@ -207,7 +207,7 @@ Setting up a new project applies the same methodology - Setup creates `SPEC-001`
 
 ## Handoffs
 
-A handoff is written when the human asks for one, via `/compass:handoff create`. Compass's context stop suggests it at 80% and 95% of the window; below that, a session continues where it is. Creating one:
+A handoff is written when the human asks for one, via `/compass:handoff create`. Compass notes the context at 80% and 95% of the window and names it there; Claude Code compacts the context on its own, so a session continues where it is. Creating one:
 - Compress session state into a portable document.
 - Capture git state (branch, commit), task progress, file references, decisions, blockers.
 - Use `file:line` references, never copy large code blocks.

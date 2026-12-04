@@ -26,7 +26,7 @@
     <circle cx="630" cy="140" r="9" fill="#bf8700"/>
     <text x="630" y="176" text-anchor="middle" font-weight="700" fill="#9a6700">Warns before it fills</text>
     <text x="630" y="196" text-anchor="middle">at 80% and 95% of the</text>
-    <text x="630" y="212" text-anchor="middle">context: time for a handoff</text>
+    <text x="630" y="212" text-anchor="middle">context; work goes on</text>
 
     <circle cx="790" cy="140" r="9" fill="#1a7f37"/>
     <text x="790" y="176" text-anchor="middle" font-weight="700" fill="#1a7f37">Records lessons</text>
