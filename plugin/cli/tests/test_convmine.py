@@ -270,6 +270,7 @@ class MineCommandTests(unittest.TestCase):
         miner that mis-counts the strength, drops the outlier, writes an
         entry without evidence links, or lands it with the wrong status
         fails one of the checks."""
+        self._plant()
         code = self._mine()
         self.assertEqual(code, 0, self.mine_err)
         drafts = self._drafts()
@@ -304,6 +305,7 @@ class MineCommandTests(unittest.TestCase):
         still yields its entry. A miner that invents a majority for the
         tied folder, stays silent about it, or drafts a rule for it anyway
         fails one direction."""
+        self._plant()
         code = self._mine()
         self.assertEqual(code, 0, self.mine_err)
         self.assertIn("no convention here", self._pack_text().lower())
@@ -322,6 +324,7 @@ class MineCommandTests(unittest.TestCase):
         human's one gate can check a draft's claim against real history.
         A miner that reads only the tree, drops one commit kind, or
         records shas without their kind fails one of the checks."""
+        self._plant()
         code = self._mine()
         self.assertEqual(code, 0, self.mine_err)
         pack = self._pack_text()
