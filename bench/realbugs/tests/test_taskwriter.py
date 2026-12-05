@@ -401,3 +401,256 @@ def test_task_without_reproduction_text_is_still_well_formed(scratch, problem):
     assert "acceptance criteria" in task["text"].lower(), (
         "the task carries no acceptance criteria:\n" + task["text"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Post-build tests (TASK-473): defect classes only the implementation reveals.
+# The heading marker order, the live-reply split, the UTF-8 write contract and
+# the raw frontmatter interpolation are all branches the builder introduced;
+# the pre-build contract above never names them.
+# ---------------------------------------------------------------------------
+
+
+def _load_taskwriter():
+    """Import bench/realbugs/taskwriter.py with its directory on sys.path.
+
+    The import sits inside the function so the file's pre-build statements
+    stay byte-identical for the checkpoint's tamper check, which only allows
+    new top-level definitions.
+    """
+    sys.path.insert(0, str(REALBUGS_DIR))
+    import taskwriter
+
+    return taskwriter
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["**Error text:**", "**Error text**:", "*Error text*:"],
+    ids=["bold-colon-inside-markers", "bold-colon-outside-markers", "italic-colon-outside-markers"],
+)
+def test_cue_removed_variant_drops_sections_under_emphasis_wrapped_headings(scratch, heading):
+    """Adversarial where: the heading recognizer strips inline emphasis only
+    when the line ends with the markers, so a bold or italic heading whose
+    colon sits outside the markers is not seen as a heading and the
+    cue-removed arm keeps the cue it must drop. Every emphasis-wrapped
+    heading, colon inside or outside, must end its section."""
+    problem = (
+        "The widget listing shows stale rows.\n"
+        "Reproduction steps:\n"
+        f"{REPRO_MARK} build the index\n"
+        "\n"
+        f"{heading}\n"
+        f"{ERROR_MARK} Traceback (most recent call last): KeyError: 'widget'\n"
+    )
+    pool = write_pool(scratch, "pool", [make_row("swelive-1", problem_statement=problem)])
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out, drop_cue="error")
+    assert proc.returncode == 0, f"write failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    tasks = read_tasks(out, "swelive-1")
+    assert len(tasks) == 1, f"expected one task for swelive-1, got {len(tasks)}"
+    text = tasks[0][1]["text"]
+    assert ERROR_MARK not in text, (
+        f"heading {heading!r} was not seen as a heading; the error cue survives:\n{text}"
+    )
+    assert REPRO_MARK in text, f"the variant arm lost the kept cue as well:\n{text}"
+
+
+@pytest.mark.parametrize(
+    "reply, expected_description, expected_criteria",
+    [
+        (
+            "Task: Fix the stale listing\n"
+            "Acceptance criteria:\n"
+            "- done when the listing refreshes\n",
+            "Fix the stale listing",
+            "- done when the listing refreshes",
+        ),
+        (
+            "Task: restate the acceptance criteria from the issue\n"
+            "Acceptance criteria:\n"
+            "- done when fixed\n",
+            "restate the acceptance criteria from the issue",
+            "- done when fixed",
+        ),
+        (
+            "Task: Fix it\n"
+            "- done when fixed\n",
+            "TEMPLATE",
+            None,
+        ),
+        (
+            "**Task:** Fix it\n"
+            "**Acceptance criteria:**\n"
+            "- done\n",
+            "TEMPLATE",
+            None,
+        ),
+    ],
+    ids=["heading-after-task-line", "marker-inside-the-task-line", "no-heading", "bold-headings"],
+)
+def test_live_reply_split_keeps_the_task_line_whole_and_the_criteria_clean(
+    reply, expected_description, expected_criteria
+):
+    """Adversarial where: the live-reply splitter cuts at the first
+    occurrence of the phrase acceptance criteria anywhere in the reply, so a
+    task line that merely mentions the phrase is shredded mid-sentence and
+    the criteria block absorbs the stump. The split must land on the
+    acceptance-criteria heading line, never inside the task line."""
+    tw = _load_taskwriter()
+    description = (
+        tw.TEMPLATE_DESCRIPTION if expected_description == "TEMPLATE" else expected_description
+    )
+    criteria = reply.strip() if expected_criteria is None else expected_criteria
+    text = tw.build_task("swelive-1", "org/repo", "issue text", MODEL_A, None, live_reply=reply)
+    task_lines = [line for line in text.splitlines() if line.startswith("- [ ] TASK-")]
+    assert len(task_lines) == 1, f"task line count {len(task_lines)}:\n{text}"
+    assert task_lines[0] == (
+        f"- [ ] TASK-swelive-1: {description} - complexity: M, depends_on: none, "
+        "files: [org/repo]"
+    ), f"task line shredded:\n{task_lines[0]!r}"
+    assert criteria in text, f"criteria {criteria!r} missing:\n{text}"
+
+
+def test_write_names_the_row_when_its_text_cannot_encode_to_utf8(scratch):
+    """Adversarial where: a pool row whose text carries a lone surrogate
+    (legal JSON, unencodable UTF-8) crashes the batch with a raw
+    UnicodeEncodeError traceback instead of the module's named WriterError
+    failure, so one poisoned row kills the whole write without naming the
+    row. The failure must be named like every other malformed row."""
+    row = make_row("swelive-1", problem_statement="fails on \ud800 a lone surrogate")
+    pool = write_pool(scratch, "pool", [row])
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out)
+    assert proc.returncode == 1, f"write should fail, rc={proc.returncode}"
+    assert "Traceback" not in proc.stderr, f"unnamed crash on stderr:\n{proc.stderr}"
+    assert proc.stderr.startswith("taskwriter:"), f"failure not named:\n{proc.stderr}"
+
+
+def test_frontmatter_holds_one_label_line_when_the_id_carries_a_newline(scratch):
+    """Adversarial where: frontmatter fields are interpolated raw, so an
+    instance id carrying a newline injects extra frontmatter lines and
+    splits the task line, corrupting the arm label the pairing reads. The
+    written file must hold exactly one label line and a one-line task
+    entry."""
+    row = make_row("swelive-1\nlabel: injected-arm")
+    pool = write_pool(scratch, "pool", [row])
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out)
+    assert proc.returncode == 0, f"write failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    files = out_files(out)
+    assert len(files) == 1, f"expected one task file, got {files}"
+    text = files[0].read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert lines[0].strip() == "---", f"no frontmatter opener:\n{text}"
+    close = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    assert close is not None, f"no frontmatter closer:\n{text}"
+    label_lines = [line for line in lines[1:close] if line.startswith("label:")]
+    assert label_lines == ["label: complete"], f"label lines: {label_lines!r}"
+    task_lines = [line for line in text.splitlines() if line.startswith("- [ ] TASK-")]
+    assert len(task_lines) == 1, f"task line count {len(task_lines)}:\n{text}"
+    assert "files: [" in task_lines[0], f"task line spilled onto more lines:\n{text}"
+
+
+def test_pool_with_bytes_that_are_not_utf8_fails_loudly(scratch):
+    """Adversarial where: the pool reader replaces bytes that are not UTF-8
+    instead of failing, so a corrupted manifest silently becomes a task full
+    of replacement characters that a replay agent would be shown. pool.py
+    fails loudly on not-UTF-8 input; the writer must too."""
+    directory = scratch / "pool"
+    directory.mkdir()
+    pool = directory / "pool.jsonl"
+    pool.write_bytes(
+        b'{"instance_id": "swelive-1", "repo": "org/repo", "base_commit": "abc", '
+        b'"patch": "p", "test_patch": "t", "problem_statement": "caf\xe9 \xff broken", '
+        b'"collection": "live", "cutoff": "included"}\n'
+    )
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out)
+    assert proc.returncode == 1, f"write should fail loudly, rc={proc.returncode}"
+    assert "taskwriter:" in proc.stderr, f"failure not named:\n{proc.stderr}"
+    assert "Traceback" not in proc.stderr, f"unnamed crash:\n{proc.stderr}"
+
+
+def test_two_ids_that_sanitize_to_one_name_write_two_distinct_tasks(scratch):
+    """Adversarial where: two instance ids that sanitize to the same file
+    name overwrite each other, silently dropping one issue from the
+    measurement. The dedupe suffix must keep both tasks on disk, each with
+    its own frontmatter."""
+    rows = [make_row("a/b"), make_row("a?b")]
+    pool = write_pool(scratch, "pool", rows)
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out)
+    assert proc.returncode == 0, f"write failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    files = out_files(out)
+    assert len(files) == 2, f"expected two task files, got {files}"
+    for instance_id in ("a/b", "a?b"):
+        tasks = read_tasks(out, instance_id)
+        assert len(tasks) == 1, f"tasks for {instance_id!r}: {len(tasks)}"
+
+
+def test_non_ascii_issue_text_survives_the_write_byte_for_byte(scratch):
+    """Adversarial where: the write path corrupts non-ASCII issue text, for
+    example by writing the platform default encoding, so a task's diagnostic
+    content is garbled before an agent sees it. The task file must carry the
+    issue text byte for byte in UTF-8."""
+    marker = "caf\u00e9 \u65e5\u672c\u8a9e \U0001f41b"
+    row = make_row(
+        "swelive-1",
+        problem_statement=f"The listing fails.\nError text:\n{marker} Traceback\n",
+    )
+    pool = write_pool(scratch, "pool", [row])
+    out = scratch / "tasks"
+    os.makedirs(out)
+    proc = run_write(pool, out)
+    assert proc.returncode == 0, f"write failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    tasks = read_tasks(out, "swelive-1")
+    assert len(tasks) == 1, f"expected one task for swelive-1, got {len(tasks)}"
+    text = tasks[0][1]["text"]
+    assert marker in text, f"non-ASCII issue text lost or garbled:\n{text}"
+    assert "\ufffd" not in text, f"replacement character in the task:\n{text}"
+
+
+@pytest.mark.parametrize(
+    "leak_field",
+    ["fix-patch", "test-patch", "later-commit-field"],
+    ids=["fix-patch", "test-patch", "later-commit-field"],
+)
+def test_writer_prompt_never_carries_the_fix_its_test_or_later_commits(leak_field):
+    """Adversarial where: the outside writer's prompt is built from a pool
+    field it must not see, the fix patch, the reproduction test or a later
+    commit, so the live writer could hand the fix back inside its acceptance
+    criteria. The prompt is built from the whitelisted fields only."""
+    if leak_field == "fix-patch":
+        row = make_row("swelive-1", patch=FIX_PATCH_WITH_SENTINEL)
+    elif leak_field == "test-patch":
+        row = make_row("swelive-1", test_patch=TEST_PATCH_WITH_SENTINEL)
+    else:
+        row = make_row("swelive-1", later_commits="later commit touching " + SENTINEL)
+    tw = _load_taskwriter()
+    prompt = tw.writer_prompt(row)
+    assert SENTINEL not in prompt, f"{leak_field} leaked into the writer prompt:\n{prompt}"
+    assert ERROR_MARK in prompt, "the prompt lost the issue text it must carry"
+
+
+@pytest.mark.parametrize(
+    "drop_cue, dropped_mark, kept_mark",
+    [("reproduction", REPRO_MARK, ERROR_MARK), ("error", ERROR_MARK, REPRO_MARK)],
+    ids=["drop-reproduction", "drop-error"],
+)
+def test_writer_prompt_of_the_variant_arm_lacks_the_dropped_cue(drop_cue, dropped_mark, kept_mark):
+    """Adversarial where: the variant arm's prompt still carries the dropped
+    cue's section, so the outside writer can hand the dropped cue back in
+    its acceptance criteria and the pair stops measuring the removal. The
+    prompt must lack the dropped cue and keep the other."""
+    tw = _load_taskwriter()
+    prompt = tw.writer_prompt(make_row("swelive-1"), drop_cue=drop_cue)
+    assert dropped_mark not in prompt, (
+        f"the {drop_cue} cue survives in the {drop_cue}-removed prompt:\n{prompt}"
+    )
+    assert kept_mark in prompt, f"the variant prompt lost the kept cue as well:\n{prompt}"
