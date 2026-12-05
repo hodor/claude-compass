@@ -225,5 +225,152 @@ class ParseEntryTests(unittest.TestCase):
         )
 
 
+class PostBuildAdversarialTests(unittest.TestCase):
+    def test_parse_entry_undecodable_file_returns_error_naming_file(self):
+        """Adversarial where: a store file that is not valid UTF-8 must come
+        back as (None, error) naming the file, the parse_entry contract for
+        every failing file. A UnicodeDecodeError is a ValueError, so it
+        escapes the OSError catch around read_vault_text and one bad entry
+        crashes every reader that walks the store instead of being named."""
+        convlib = load_convlib()
+        root = make_vault(self)
+        path = root / "conventions" / "CONV-030-bad-encoding.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"---\ntitle: Bad\n---\nbody \xff\xfe\n")
+        try:
+            entry, error = convlib.parse_entry(path)
+        except UnicodeDecodeError as exc:
+            self.fail(f"parse_entry raised instead of naming the file: {exc}")
+        self.assertIsNone(entry)
+        self.assertTrue(error)
+        self.assertIn(path.name, error)
+
+    def test_parse_entry_rejects_a_summary_that_parses_as_a_list(self):
+        """Adversarial where: the summary is the identity line, a scalar, so
+        a summary YAML reads as a non-empty list (say `summary: [sic]`) must
+        fail naming the file the way the empty list does. Only `[]` is
+        refused today; any other list sails through and list, show and
+        --json then print a Python repr where the identity line belongs."""
+        convlib = load_convlib()
+        root = make_vault(self)
+        path = write(
+            root,
+            "conventions/CONV-031-list-summary.md",
+            entry_body(id="CONV-031", summary="[sic]"),
+        )
+        entry, error = convlib.parse_entry(path)
+        self.assertIsNone(entry)
+        self.assertTrue(error)
+        self.assertIn(path.name, error)
+
+    def _check_cap_row(self, length, over):
+        convlib = load_convlib()
+        root = make_vault(self)
+        path = write(
+            root,
+            f"conventions/CONV-032-cap-{length}.md",
+            entry_body(id="CONV-032", summary='"' + ("x" * length) + '"'),
+        )
+        entry, error = convlib.parse_entry(path)
+        if over:
+            self.assertIsNone(entry)
+            self.assertTrue(error)
+            self.assertIn(path.name, error)
+            self.assertIn("120", error)
+        else:
+            self.assertIsNone(error, error)
+            self.assertEqual(len(entry["summary"]), 120)
+
+    def test_parse_entry_summary_cap_cuts_at_the_120_character_boundary(self):
+        """Adversarial where: the task's identity-line cap of 120 characters
+        must cut exactly at the boundary: 120 parses and 121 fails naming
+        the file, so an off-by-one in the > comparison cannot admit a
+        121-character summary into the read surface."""
+        cases = {
+            "summary of exactly 120 characters parses": (120, False),
+            "summary of 121 characters fails naming the file": (121, True),
+        }
+        check_rows(
+            self,
+            {
+                name: (lambda l=length, o=over: self._check_cap_row(l, o))
+                for name, (length, over) in cases.items()
+            },
+        )
+
+    def _check_id_row(self, filename, overrides, token):
+        convlib = load_convlib()
+        root = make_vault(self)
+        path = write(root, f"conventions/{filename}", entry_body(**overrides))
+        entry, error = convlib.parse_entry(path)
+        self.assertIsNone(entry)
+        self.assertTrue(error)
+        self.assertIn(path.name, error)
+        self.assertIn(token, error)
+
+    def test_parse_entry_id_derivation_branches_name_the_file(self):
+        """Adversarial where: the id derivation has three rejection branches
+        the task never enumerated (no id anywhere, a frontmatter id that
+        contradicts the filename, an id outside the CONV-NNN shape), and
+        each must name the file; a silent fallback would let one file carry
+        two identities into the store."""
+        cases = {
+            "no id in filename or frontmatter": (
+                "no-prefix.md", {"id": None}, "missing id",
+            ),
+            "frontmatter id contradicts the filename": (
+                "CONV-034-mismatch.md", {"id": "CONV-999"}, "does not match",
+            ),
+            "id outside the CONV shape": (
+                "CONV-035-weird.md", {"id": "9"}, "unknown id",
+            ),
+        }
+        check_rows(
+            self,
+            {
+                name: (lambda f=filename, o=overrides, t=token: self._check_id_row(f, o, t))
+                for name, (filename, overrides, token) in cases.items()
+            },
+        )
+
+    def _check_guard_row(self, overrides, expect_error):
+        convlib = load_convlib()
+        root = make_vault(self)
+        path = write(
+            root,
+            "conventions/CONV-036-guard.md",
+            entry_body(id="CONV-036", **overrides),
+        )
+        entry, error = convlib.parse_entry(path)
+        if expect_error:
+            self.assertIsNone(entry)
+            self.assertTrue(error)
+            self.assertIn(path.name, error)
+            self.assertIn("paths", error)
+        else:
+            self.assertIsNone(error, error)
+            self.assertEqual(entry["summary"], "[sic] rule text")
+
+    def test_parse_entry_unclosed_inline_list_guard_names_field_and_spares_prose(self):
+        """Adversarial where: the unclosed-inline-list guard the parser adds
+        must fire on a list value the lenient frontmatter reader would half
+        read (an unclosed paths list) and must spare the scalar shape the
+        vault writes (a quoted summary that starts with a bracket), so the
+        guard catches the split it exists for and nothing else."""
+        cases = {
+            "unclosed inline paths list": ({"paths": "[plugin/cli/**"}, True),
+            "quoted summary that starts with a bracket": (
+                {"summary": '"[sic] rule text"'}, False,
+            ),
+        }
+        check_rows(
+            self,
+            {
+                name: (lambda o=overrides, e=expect: self._check_guard_row(o, e))
+                for name, (overrides, expect) in cases.items()
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

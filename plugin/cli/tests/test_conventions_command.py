@@ -409,5 +409,63 @@ class ValidateTests(unittest.TestCase):
         self.assertIn("CONV-005-second.md", out + err)
 
 
+class PostBuildCommandTests(unittest.TestCase):
+    def test_list_names_an_undecodable_store_file_instead_of_a_bare_codec_error(self):
+        """Adversarial where: `list` promises to name a store file that
+        fails to parse, and a file no UTF-8 reader can decode is such a
+        file; the parse_entry OSError catch misses UnicodeDecodeError, so
+        the command exits with a bare codec message that names no file and
+        the human cannot tell which entry broke the store."""
+        root = make_vault(self)
+        with_vault_env(self, root)
+        write(root, "conventions/CONV-001-good.md", entry_body(id="CONV-001"))
+        bad = root / "conventions" / "CONV-040-bad-encoding.md"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"---\ntitle: Bad\n---\nbody \xff\xfe\n")
+        code, out, err = run_cli(["conventions", "list"])
+        self.assertEqual(code, 1, err)
+        self.assertIn(bad.name, err)
+
+    def test_validate_names_an_undecodable_convention_file(self):
+        """Adversarial where: the convention checks validate gained promise
+        to name the offending file, and an entry no UTF-8 reader can decode
+        is the sharpest unreadable entry there is; the UnicodeDecodeError
+        surfaces in the artifact scan before check_store runs, so validate
+        exits with a bare codec error and names no file."""
+        root = ValidateTests._validate_vault(self)
+        bad = root / "conventions" / "CONV-041-bad-encoding.md"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"---\ntitle: Bad\n---\nbody \xff\xfe\n")
+        code, out, err = run_cli(["validate"])
+        self.assertEqual(code, 1)
+        self.assertIn(bad.name, out + err)
+
+    def _check_flag_row(self, argv, token):
+        code, out, err = run_cli(argv)
+        self.assertEqual(code, 1)
+        self.assertIn(token, err)
+        self.assertNotIn("CONV-001", out)
+
+    def test_list_flag_typos_and_missing_values_fail_loudly(self):
+        """Adversarial where: the list flag parser must reject an unknown
+        flag and a flag missing its value with exit 1, never print the
+        unfiltered store; a parser that skips unknown tokens would turn a
+        typo like --statuz into a silent full list."""
+        root = make_vault(self)
+        with_vault_env(self, root)
+        write(root, "conventions/CONV-001-good.md", entry_body(id="CONV-001"))
+        cases = {
+            "unknown flag": (["conventions", "list", "--statuz", "active"], "unknown flag"),
+            "missing flag value": (["conventions", "list", "--status"], "expects a value"),
+        }
+        check_rows(
+            self,
+            {
+                name: (lambda a=argv, t=token: self._check_flag_row(a, t))
+                for name, (argv, token) in cases.items()
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
