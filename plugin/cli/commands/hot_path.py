@@ -4,15 +4,16 @@ Two distinct surfaces load at fixed points, and each is measured on its
 own (conflating them would hide which one grew):
 
 - The agent surface, what every spawned agent's `initialPrompt` loads:
-  the root index, the active-tasks file, and the lessons surface
-  `lessons/index.md` - the high-level index whose domain indexes agents
-  grep and descend into. The full catalog stays the machine index behind
-  `compass lessons`, off the hot path. This is the surface the 5,000-token
-  cap binds; `validate` fails on a breach.
+  `index.md`, `active.md`, `lessons/index.md` - the high-level index whose
+  domain indexes agents grep and descend into - and `conventions/index.md`,
+  the generated identity index with one line per active convention rule.
+  The full lessons catalog stays the machine index behind `compass
+  lessons`, off the hot path. This is the surface the 5,000-token cap
+  binds; `validate` fails on a breach.
 - The session-start surface, what the session-start rule tells the main
-  session to read: the root index, the active-tasks file, `vision.md`,
-  and the most recent handoff. Measured and reported so its cost is never
-  invisible; no cap binds it yet.
+  session to read: `index.md`, `active.md`, `vision.md`,
+  `conventions/index.md`, and the most recent handoff. Measured and
+  reported so its cost is never invisible; no cap binds it yet.
 
 Read-only; `validate` is what fails on a breach.
 """
@@ -21,8 +22,8 @@ import sys
 
 import vaultlib
 
-HOT_PATH_FILES = ["index.md", "active.md", "lessons/index.md"]
-SESSION_START_FILES = ["index.md", "active.md", "vision.md"]
+HOT_PATH_FILES = ["index.md", "active.md", "lessons/index.md", "conventions/index.md"]
+SESSION_START_FILES = ["index.md", "active.md", "vision.md", "conventions/index.md"]
 HOT_PATH_CAP = 5000
 
 
