@@ -6,8 +6,10 @@ schema field plus the rule body for a valid file and `error` is None; for a
 file that fails, `entry` is None and `error` is a message naming the file and
 the offending value. A malformed frontmatter, an id that is missing or does
 not match the filename, an unknown status or tier, a missing summary, a
-summary past the 120-character identity-line cap, and an empty `paths` list
-all fail here, so every reader sees the same validation.
+summary that parses as a list (the identity line is one scalar), a summary
+past the 120-character identity-line cap, an empty `paths` list, and a file
+that is not valid UTF-8 all fail here, so every reader sees the same
+validation.
 
 `load_store(vault_root)` runs `parse_entry` over every file in
 `.compass/conventions/` except the store's own `index.md` and returns
@@ -91,7 +93,7 @@ def parse_entry(path):
     path = Path(path)
     try:
         text = vaultlib.read_vault_text(path)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return None, f"{path.name}: unreadable: {exc}"
     lines = text.splitlines()
     data, error = vaultlib.parse_frontmatter_text(text)
@@ -140,6 +142,8 @@ def parse_entry(path):
     summary = data.get("summary")
     if summary in (None, "", []):
         return None, f"{path.name}: missing summary"
+    if isinstance(summary, list):
+        return None, f"{path.name}: summary must be one line, not a list"
     if len(str(summary)) > 120:
         return None, f"{path.name}: summary over 120 characters"
 

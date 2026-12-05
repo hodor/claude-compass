@@ -2,7 +2,8 @@
 
 Reports two severities. Errors are things that break machine-readability (a
 file with no frontmatter, or missing a core field title/type/status) and make
-the command exit 1. Convention entries add their own errors through
+the command exit 1. A scanned file that is not UTF-8 is such an error too,
+reported with its file. Convention entries add their own errors through
 `convlib.check_store`: an unknown status or tier, a missing summary, an empty
 paths list, or a duplicate id, each naming its file. Warnings are advisory
 (dangling wikilinks, ambiguous wikilinks, unclassified root folders, missing
@@ -154,7 +155,10 @@ def _check_sizing_id(name, path, known_ids, warnings):
     own `index.md`. A frontmatter parse error is skipped rather than
     warned on here - a broken artifact is already reported once, as
     `frontmatter_error`, by `check_vault`'s main loop."""
-    data, error = vaultlib.parse_frontmatter(path)
+    try:
+        data, error = vaultlib.parse_frontmatter(path)
+    except (OSError, UnicodeDecodeError):
+        return
     if error:
         return
     sizing_id = data.get("sizing_id")
@@ -252,7 +256,10 @@ def _taxonomy_checks(vault_root, records, warnings):
     for record in records:
         data = record.get("_v_data")
         if data is None:
-            data, error = vaultlib.parse_frontmatter(record["path"])
+            try:
+                data, error = vaultlib.parse_frontmatter(record["path"])
+            except (OSError, UnicodeDecodeError):
+                continue
             if error:
                 continue
         if data.get("type") == "domain":
@@ -313,7 +320,11 @@ def check_vault(vault_root):
     for record in records:
         path = record["path"]
         rel = str(path.relative_to(vault_root)).replace("\\", "/")
-        data, error = vaultlib.parse_frontmatter(path)
+        try:
+            data, error = vaultlib.parse_frontmatter(path)
+        except UnicodeDecodeError as exc:
+            errors.append(f"frontmatter_error: {rel}: not UTF-8: {exc}")
+            continue
         if error:
             errors.append(f"frontmatter_error: {rel}: {error}")
             continue
