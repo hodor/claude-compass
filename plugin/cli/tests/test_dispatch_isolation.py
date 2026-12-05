@@ -58,7 +58,7 @@ tags: [x]
 
 ## Wave 1
 
-- [ ] TASK-2: a medium thing - complexity: M, depends_on: none, files: [b.py]
+- [ ] TASK-2: a medium thing - complexity: M, depends_on: none, files: [b.py, child-work.txt]
 """
 
 STUB_BODY = '''import json
@@ -361,7 +361,8 @@ def test_a_run_creates_a_worktree_at_head_and_keeps_the_checkout_untouched(
         work_root, monkeypatch):
     """Adversarial where: the child works in the orchestrator's checkout, the
     worktree forks from another commit, or the child's file lands in the
-    checkout."""
+    checkout. The fixture task declares `child-work.txt`, so the run's scope
+    check passes and the isolation assertions are the thing under test."""
     root, vault, plan, envfile, head = make_project(
         work_root, monkeypatch, repo=True,
         routing=(["deepseek"], ["deepseek"]))
