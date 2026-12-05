@@ -48,6 +48,7 @@ COMMAND_SPECS = [
     ("models", "Print the full resolved model/effort roster with the winning source per agent."),
     ("apply-models", "Rewrite model:/effort: frontmatter of the installed Compass agent files from the resolved table."),
     ("dispatch", "Choose the cheapest model family that fits one task: --explain prints the size letter, the families enabled on this machine, the starting family with its resolved model, the families it may climb to and the reason, and runs nothing."),
+    ("routing", "Report what ran and what it cost: one line per family, model and agent with the task count, tokens and dollars, naming every model it cannot price; --json for programs."),
     ("decisions", "List a document's D-NN decisions with flags for which the plan must cover; exit 1 on a format mismatch."),
     ("coverage", "Check a plan carries every decision of its sources that it must cover; exit 1 on any gap."),
     ("requirements", "List a spec's numbered requirements (O-n outcomes, C-n constraints) with their tags; --for-task shows those a plan task covers; --json for programs."),
