@@ -25,16 +25,6 @@ Plan: [[PLAN-031-screenplays-in-the-vault]]; each task's full text, files and ch
 - [ ] TASK-299: Release the feature and refresh installed projects - complexity: S, depends_on: TASK-298
 - [ ] TASK-300: Accept the released workflow in one other project - complexity: S, depends_on: TASK-299
 
-## PLAN-038 Wave 1: dispatch one task to the cheapest family that fits
-
-Plan: [[PLAN-038-cheapest-model-routing]]; each task's full text, files and checks are there. The human approved it on 2026-12-04 (DeepSeek and Claude on, Kimi and ChatGPT off).
-
-- [ ] TASK-457: Routing policy and `compass dispatch --explain` - complexity: M
-- [ ] TASK-458: Headless launcher with hand-off up the cost order - complexity: L, depends_on: TASK-457
-- [ ] TASK-459: Own worktree and allowlisted keys per run - complexity: M, depends_on: TASK-458
-- [ ] TASK-460: A run stays inside its task's files - complexity: M, depends_on: TASK-459
-- [ ] TASK-461: Price each run and `compass routing` record - complexity: M, depends_on: TASK-458
-
 ## PLAN-037 Stage 1: measure accuracy and lost meaning
 
 Plan: [[PLAN-037-a-translation-step-between-agents-and-the-human]]; each task's full text, files and checks are there. The human approved it on 2026-11-28.

@@ -147,6 +147,8 @@ tags:
   - research/whole-overhead/checking-cost/RESEARCH-axis-3-part-by-part-rebaseline.md
   - research/whole-overhead/checking-cost/RESEARCH-checking-cost-pilot.md
   - research/whole-overhead/checking-cost/RESEARCH-station-ablation.md
+  benchmark:
+  - specs/pipeline/SPEC-037-compass-checks-measured-on-real-bugs.md
   benchmarks:
   - research/llm-research/RESEARCH-axis-3-agent-memory.md
   - research/pipeline/RESEARCH-evaluation-benchmarks.md
@@ -429,6 +431,8 @@ tags:
   - plans/pipeline/PLAN-021-control-loops.md
   - research/pipeline/control-loops/RESEARCH-control-theory-for-loops.md
   - specs/pipeline/SPEC-026-control-theory-for-loops.md
+  conventions:
+  - specs/learning/SPEC-038-project-conventions-grow-with-the-work.md
   converge:
   - research/test-quality/beyond-test-pass/RESEARCH-spec-conformance.md
   convergence:
@@ -532,6 +536,7 @@ tags:
   - decisions/learning/index.md
   - decisions/pipeline/index.md
   - decisions/vault-structure/index.md
+  - specs/learning/SPEC-038-project-conventions-grow-with-the-work.md
   decomposition:
   - decisions/vault-structure/ADR-011-sizing-is-a-procedure-not-a-score.md
   - plans/vault-structure/PLAN-009-sizing-mechanism.md
@@ -1024,6 +1029,9 @@ tags:
   - specs/vault-structure/SPEC-022-vault-organized-per-domain.md
   how-we-work:
   - ideas/how-we-work/IDEA-001-we-have-to-categorize-it.md
+  - ideas/how-we-work/IDEA-003-we-need-this-and-a.md
+  - ideas/how-we-work/IDEA-004-ideally-you-need-to-get.md
+  - ideas/how-we-work/IDEA-006-we-sshouled-never-have-buggy.md
   - ideas/how-we-work/index.md
   hub-ranking:
   - decisions/vault-structure/ADR-018-graph-queries-jit-over-markdown.md
@@ -1094,7 +1102,11 @@ tags:
   - compass-cli/research/RESEARCH-cli-token-reduction-measurement.md
   idea:
   - ideas/how-we-work/IDEA-001-we-have-to-categorize-it.md
+  - ideas/how-we-work/IDEA-003-we-need-this-and-a.md
+  - ideas/how-we-work/IDEA-004-ideally-you-need-to-get.md
+  - ideas/how-we-work/IDEA-006-we-sshouled-never-have-buggy.md
   - ideas/tools-and-setup/IDEA-002-ideas-are-the-only-thing.md
+  - ideas/tools-and-setup/IDEA-005-we-need-to-get-compass.md
   ideas:
   - plans/learning/PLAN-030-ideas-keep-their-status.md
   - research/learning/RESEARCH-ideas-keep-their-status.md
@@ -1200,6 +1212,7 @@ tags:
   - research/pipeline/compaction-survival/RESEARCH-probe-arm-comparison.md
   - research/pipeline/compaction-survival/RESEARCH-probe-pilot.md
   - research/pipeline/compaction-survival/RESEARCH-probe-reference-arms.md
+  - specs/pipeline/SPEC-037-compass-checks-measured-on-real-bugs.md
   kv-cache:
   - research/llm-research/RESEARCH-axis-6-harness-engineering.md
   large-vault:
@@ -1217,6 +1230,7 @@ tags:
   - research/learning/RESEARCH-ideas-keep-their-status.md
   - research/learning/index.md
   - specs/learning/SPEC-033-ideas-keep-their-status.md
+  - specs/learning/SPEC-038-project-conventions-grow-with-the-work.md
   - specs/learning/index.md
   learning-loop:
   - handoffs/2026-08-05_19-27-13_learning-loop-diagnosed-spec012-next.md
@@ -1404,6 +1418,7 @@ tags:
   - research/whole-overhead/real-projects/REVIEW-whole-overhead.md
   - specs/learning/SPEC-028-agent-memory-is-good-enough.md
   - specs/pipeline/SPEC-031-a-loop-improves-spec-quality.md
+  - specs/pipeline/SPEC-037-compass-checks-measured-on-real-bugs.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-032-whole-overhead-measured-on-real-projects.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-033-prompt-cache-is-a-design-input.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-034-checking-cost-follows-task-and-model.md
@@ -1971,6 +1986,7 @@ tags:
   - specs/human-surface/SPEC-031-working-in-compass-is-visual/index.md
   - specs/learning/SPEC-012-learning-loop/SPEC-001-skills-created-automatically-reviewed-in-the-md-editor.md
   - specs/learning/SPEC-029-human-verdicts-reach-compass.md
+  - specs/learning/SPEC-038-project-conventions-grow-with-the-work.md
   reviewer:
   - research/test-quality/beyond-test-pass/RESEARCH-integration-and-evidence.md
   ripple:
@@ -2360,6 +2376,7 @@ tags:
   - research/test-quality/index.md
   - specs/pipeline/SPEC-013-test-quality.md
   - specs/pipeline/SPEC-034-verification-beyond-test-pass.md
+  - specs/pipeline/SPEC-037-compass-checks-measured-on-real-bugs.md
   think-tool:
   - research/llm-research/RESEARCH-axis-1b-anthropic-engineering-gap.md
   thresholds:
@@ -2432,6 +2449,7 @@ tags:
   - specs/tooling/index.md
   tools-and-setup:
   - ideas/tools-and-setup/IDEA-002-ideas-are-the-only-thing.md
+  - ideas/tools-and-setup/IDEA-005-we-need-to-get-compass.md
   - ideas/tools-and-setup/index.md
   toolsearch:
   - lessons/platform/LESSON-load-deferred-ask-tool-before-asking.md
@@ -2595,6 +2613,7 @@ tags:
   - research/whole-overhead/checking-cost/index.md
   - specs/pipeline/SPEC-013-test-quality.md
   - specs/pipeline/SPEC-034-verification-beyond-test-pass.md
+  - specs/pipeline/SPEC-037-compass-checks-measured-on-real-bugs.md
   - specs/tooling/SPEC-027-compass-uses-fewer-tokens/SPEC-034-checking-cost-follows-task-and-model.md
   verify:
   - decisions/pipeline/ADR-012-test-checkpoint-py-membership-git-authoritative.md
