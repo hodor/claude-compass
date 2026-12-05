@@ -1,7 +1,7 @@
 ---
 title: "Compass's Checks Are Measured on Real Bugs, the Way Research Measures Them"
 type: spec
-status: draft
+status: approved
 confidence: medium
 area: testing
 tags: [testing, verification, measurement, kpi, benchmark]
@@ -9,6 +9,7 @@ ideas: ["[[IDEA-004-ideally-you-need-to-get]]", "[[IDEA-006-we-sshouled-never-ha
 summary: "whether a change makes Compass's tests, reviews and checks better is judged on real bugs from public projects, with each paper idea measured the way its paper measured it, and buggy code never leaking into a project"
 created: 2026-12-05
 updated: 2026-12-05
+approved: 2026-12-05
 depends_on: ["[[RESEARCH-paper-kpis-baseline]]", "[[SPEC-034-verification-beyond-test-pass]]", "[[SPEC-013-test-quality]]"]
 ---
 
@@ -18,9 +19,6 @@ depends_on: ["[[RESEARCH-paper-kpis-baseline]]", "[[SPEC-034-verification-beyond
 flowchart LR
   P["Problem: planted bugs may be too obvious,<br/>and nothing shows whether a finding is valid"] --> O["Outcome: each change is judged on real bugs,<br/>by the measure its paper used"]
 ```
-
-> [!question] You decide
-> Is this the need? Approving it lets research and a plan follow for the measurement and for all nine ideas in [[RESEARCH-paper-kpis-baseline]].
 
 ## Problem
 

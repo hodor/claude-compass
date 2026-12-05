@@ -1,7 +1,7 @@
 ---
 title: "A Project's Conventions Grow With the Work"
 type: spec
-status: draft
+status: approved
 confidence: low
 area: learning
 tags: [conventions, review, learning, decisions]
@@ -9,6 +9,7 @@ ideas: ["[[IDEA-003-we-need-this-and-a]]"]
 summary: "Compass has no place for a project's conventions; they should live in one place that grows organically with the human and the agents, and the agents' work is checked against them"
 created: 2026-12-05
 updated: 2026-12-05
+approved: 2026-12-05
 depends_on: ["[[RESEARCH-paper-kpis-baseline]]"]
 ---
 
@@ -18,9 +19,6 @@ depends_on: ["[[RESEARCH-paper-kpis-baseline]]"]
 flowchart LR
   P["Problem: no place for a project's<br/>conventions, so reviews cannot check them"] --> O["Outcome: conventions live in one place,<br/>grow with the work, and every change<br/>is checked against them"]
 ```
-
-> [!question] You decide
-> Is this the need?
 
 ## Problem
 
