@@ -20,6 +20,15 @@ reason, then the report. A child that exits 0 is measured against the task's
 names the offending path. A walk that never succeeds, and a run whose scope
 check does not pass, exits 1.
 
+`--brief <one line>` and `--files <path[,path]>` carry work that has no plan
+task: the brief is the child's instruction, the files list is what the scope
+check measures, and the task id is the run's label on every route row.
+`--brief` may be given with `--plan`, which still supplies the task's size and
+declared files, but `--files` with `--plan` is refused, because two
+declarations of what the run may write could let the scope check pass on the
+wrong one. An empty or multi-line brief is a dispatcher error, and a brief
+with neither a plan nor a files list leaves the run unmeasured.
+
 `compass dispatch --probe` prints each model family with its CLI path or
 `absent` and its version line when the CLI answers one cheaply. It asks
 nothing and writes nothing.
@@ -42,16 +51,21 @@ import routinglib
 import vaultlib
 
 USAGE = """usage: compass dispatch --explain <agent> --task TASK-NNN [--plan <plan file>] [--complexity <letter>]
-       compass dispatch <agent> --task TASK-NNN [--plan <plan file>] [--complexity <letter>]
+       compass dispatch <agent> --task TASK-NNN [--plan <plan file>] [--brief <one line>] [--complexity <letter>]
+       compass dispatch <agent> --task <label> --brief <one line> --files <path[,path]> [--complexity <letter>]
        compass dispatch --probe
 
 Choose the cheapest model family that fits one task. With --explain, print the
 choice and run nothing. Without it, run the task on the first family of the
-walk that succeeds and record every attempt. --probe prints each family, its
-CLI path or absent, and its version.
+walk that succeeds and record every attempt. --brief carries a one-line
+instruction for work with no plan task, --files declares the paths that work
+may write, and --probe prints each family, its CLI path or absent, and its
+version.
 """
 
-# Argument flag -> the option key it fills.
+# Argument flag -> the option key it fills. `--brief` and `--files` are read
+# separately, because a brief may be empty up to the point it is validated and
+# a files list may be empty.
 _FLAGS = {"--task": "task", "--plan": "plan", "--complexity": "complexity"}
 
 
@@ -60,10 +74,29 @@ def records_usage(args):
     return not any(arg in ("--explain", "-e", "--probe") for arg in args)
 
 
+def _split_files(value):
+    """The paths a `--files` value names: comma separated, trimmed, with an
+    empty value naming no path at all, so a run that may write nothing says
+    so instead of writing unmeasured."""
+    return [part.strip() for part in str(value).split(",") if part.strip()]
+
+
+def _brief_problem(brief):
+    """Why `brief` cannot be used, or None when it is one non-empty line."""
+    if brief is None:
+        return None
+    if not brief.strip():
+        return "the brief is empty; give one line of instruction"
+    if "\n" in brief or "\r" in brief:
+        return "the brief must be one line, since it travels as one argument"
+    return None
+
+
 def _parse(args):
     """`(options, error)` from the arguments, without raising."""
     options = {"explain": False, "probe": False, "agent": None, "task": None,
-               "plan": None, "complexity": None}
+               "plan": None, "complexity": None, "brief": None,
+               "files": None}
     rest = list(args)
     while rest:
         arg = rest.pop(0)
@@ -74,6 +107,28 @@ def _parse(args):
             options["probe"] = True
             continue
         name, separator, inline = arg.partition("=")
+        if name == "--brief":
+            if separator:
+                value = inline
+            elif rest:
+                value = rest.pop(0)
+            else:
+                return None, "--brief needs a value"
+            if not separator and value.startswith("-"):
+                return None, "--brief needs a value"
+            options["brief"] = value
+            continue
+        if name == "--files":
+            if separator:
+                value = inline
+            elif rest:
+                value = rest.pop(0)
+            else:
+                return None, "--files needs a value"
+            if not separator and value.startswith("-"):
+                return None, "--files needs a value"
+            options["files"] = _split_files(value)
+            continue
         if name in _FLAGS:
             if separator:
                 value = inline
@@ -234,7 +289,8 @@ def _run_path(options, choice, config, warnings):
             options["agent"], options["task"], choice["walk"],
             config=dispatchlib.load_config(vault_root),
             vault_root=vault_root, project_root=vault_root.parent,
-            plan=plan, model_config=config)
+            plan=plan, brief=options["brief"], files=options["files"],
+            model_config=config)
     except dispatchlib.DispatcherError as exc:
         sys.stderr.write(f"compass dispatch: {exc}\n")
         return 1
@@ -282,6 +338,15 @@ def run(args):
     if _has_space(options["task"]):
         sys.stderr.write(
             "compass dispatch: the task id must be one word\n")
+        return 1
+    if options["files"] is not None and options["plan"] is not None:
+        sys.stderr.write(
+            "compass dispatch: --files and --plan both declare what this run "
+            "may write, so give one of them\n")
+        return 1
+    problem = _brief_problem(options["brief"])
+    if problem:
+        sys.stderr.write(f"compass dispatch: {problem}\n")
         return 1
 
     letter, letter_source, error = _task_letter(

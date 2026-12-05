@@ -296,7 +296,7 @@ def header_fields(line):
     for token in line[len("dispatch: "):].split(" "):
         name, separator, value = token.partition("=")
         if separator and name in ("id", "agent", "task", "family", "model",
-                                  "attempts"):
+                                  "attempts", "scope"):
             fields[name] = value
     return fields, line
 
@@ -661,6 +661,138 @@ class FailureTests(RunHarness):
         for called in marker_rows(self.marker):
             with self.subTest(family=called["family"]):
                 self.assertEqual(called["stdin"], "")
+
+
+# ---------------------------------------------------------------------------
+# Brief runs: work that has no plan task
+# ---------------------------------------------------------------------------
+
+
+BRIEF = "List the files that mention route-log."
+
+
+class BriefRunTests(RunHarness):
+    def brief_dispatch(self, *extra, task="research-probe"):
+        return invoke(["builder", "--task", task, "--brief", BRIEF,
+                       "--complexity", "S"] + list(extra))
+
+    def test_a_brief_run_prompt_carries_the_brief_and_the_two_rules(self):
+        """Adversarial where: a brief run sends the task prompt instead of
+        the brief, drops a rule, or splits the prompt over several lines."""
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
+        code, out, err = self.brief_dispatch("--files", "notes/out.md")
+        self.assertEqual(code, 0, err)
+        called = marker_rows(self.marker)
+        self.assertEqual(len(called), 1)
+        prompt = called[0]["argv"][2]
+        self.assertIn(BRIEF, prompt)
+        self.assertIn("change only the files the task declares", prompt)
+        self.assertIn("report section", prompt)
+        self.assertNotIn("\n", prompt)
+        self.assertNotIn("\r", prompt)
+        self.assertNotIn("Read the Compass plan", prompt)
+        rows = route_rows(self.vault)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["task"], "research-probe")
+        fields, _line = header_fields(out.splitlines()[0])
+        self.assertEqual(fields["task"], "research-probe")
+        self.assertEqual(fields["attempts"], "1")
+
+    def test_a_brief_and_a_plan_may_be_given_together(self):
+        """Adversarial where: a plan alongside a brief is refused, or the
+        brief makes the child ignore the plan that sizes the task."""
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
+        code, out, err = invoke([
+            "builder", "--task", "TASK-2", "--plan", str(self.plan),
+            "--brief", BRIEF])
+        self.assertEqual(code, 0, err)
+        prompt = marker_rows(self.marker)[0]["argv"][2]
+        self.assertIn(BRIEF, prompt)
+        self.assertIn(str(self.plan), prompt)
+        rows = route_rows(self.vault)
+        self.assertEqual(rows[0]["task"], "TASK-2")
+
+    def test_an_empty_or_multiline_brief_is_a_dispatcher_error(self):
+        """Adversarial where: an empty brief runs a child with no work, or a
+        brief carrying a newline is passed as part of a split argument."""
+        cases = {
+            "empty inline": ["--brief="],
+            "empty separate": ["--brief", ""],
+            "whitespace only": ["--brief", "   "],
+            "newline": ["--brief", "line one\nline two"],
+            "carriage return": ["--brief", "line one\rline two"],
+        }
+        for name, brief_args in cases.items():
+            with self.subTest(name=name):
+                code, out, err = invoke([
+                    "builder", "--task", "research-probe"] + brief_args
+                    + ["--files", "notes/out.md", "--complexity", "S"])
+                self.assertEqual(code, 1, err)
+                self.assertNotEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("brief", err.lower())
+                self.assertEqual(marker_rows(self.marker), [])
+                self.assertFalse((self.vault / "meta" / "route-log.jsonl")
+                                 .exists())
+
+    def test_files_with_a_plan_exits_one_without_running(self):
+        """Adversarial where: two declarations of what a run may write are
+        accepted, so the scope check can pass on the wrong one."""
+        with_env(self, "COMPASS_STUB_STDOUT", "would hide the conflict")
+        code, out, err = invoke([
+            "builder", "--task", "TASK-2", "--plan", str(self.plan),
+            "--brief", BRIEF, "--files", "b.py"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("--files", err)
+        self.assertIn("--plan", err)
+        self.assertIn("one of them", err)
+        self.assertEqual(marker_rows(self.marker), [])
+        self.assertEqual(route_rows(self.vault), [])
+        self.assertFalse((self.vault / "tmp").exists())
+
+    def test_a_brief_with_no_plan_and_no_files_is_scope_unknown(self):
+        """Adversarial where: a brief with no declaration is passed as
+        measured, so a run nobody can measure succeeds."""
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
+        code, out, err = self.brief_dispatch()
+        self.assertEqual(code, 1)
+        fields, _line = header_fields(out.splitlines()[0])
+        self.assertEqual(fields["scope"], "unknown")
+        self.assertEqual(fields["task"], "research-probe")
+        self.assertIn("scope unknown", err)
+        self.assertIn("cannot be measured", err)
+        rows = route_rows(self.vault)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["task"], "research-probe")
+        self.assertEqual(rows[0]["scope"], "unknown")
+
+    def test_run_refuses_files_and_a_plan_at_the_library(self):
+        """Adversarial where: the library called directly accepts the two
+        declarations the command refuses."""
+        with self.assertRaises(dispatchlib.DispatcherError) as raised:
+            dispatchlib.run(
+                "builder", "TASK-2", ["deepseek"],
+                config={"timeout_seconds": 30}, vault_root=self.vault,
+                project_root=self.root, plan=str(self.plan),
+                files=["b.py"])
+        self.assertIn("one of them", str(raised.exception))
+        self.assertEqual(route_rows(self.vault), [])
+
+    def test_build_prompt_validates_the_brief_and_names_the_plan(self):
+        """Adversarial where: the prompt builder accepts a brief the command
+        refuses, or drops the plan when both are given."""
+        self.assertIn(BRIEF, dispatchlib.build_prompt(
+            "builder", "research-probe", brief=BRIEF))
+        with_plan = dispatchlib.build_prompt(
+            "builder", "TASK-2", plan="PLAN-001-fixture.md", brief=BRIEF)
+        self.assertIn(BRIEF, with_plan)
+        self.assertIn("PLAN-001-fixture.md", with_plan)
+        for brief in ("", "   ", "a\nb", "a\rb"):
+            with self.subTest(brief=brief):
+                with self.assertRaises(dispatchlib.DispatcherError):
+                    dispatchlib.build_prompt(
+                        "builder", "research-probe", brief=brief)
 
 
 # ---------------------------------------------------------------------------

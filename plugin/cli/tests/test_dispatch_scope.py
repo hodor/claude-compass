@@ -524,3 +524,101 @@ def test_a_missing_plan_or_absent_task_line_reports_scope_unknown(
     absent = dispatchlib.scope_check(worktree, "TASK-99", plan=str(plan))
     assert absent["scope"] == dispatchlib.SCOPE_UNKNOWN
     assert "no task line" in absent["message"]
+
+
+# ---------------------------------------------------------------------------
+# A brief's --files declaration: work with no task line
+# ---------------------------------------------------------------------------
+
+
+def brief_args(*extra, task="research-probe"):
+    """The command for a brief run over an explicit files list."""
+    return ["researcher", "--task", task,
+            "--brief", "List the files that mention route-log.",
+            "--complexity", "S"] + list(extra)
+
+
+def test_a_brief_run_is_measured_against_its_files_list(
+        work_root, monkeypatch):
+    """Adversarial where: a brief run is measured against a plan it never
+    named, so a declared write fails or an undeclared one passes."""
+    root, vault, _plan = make_project(
+        work_root, monkeypatch,
+        ["- [ ] TASK-2: a thing - complexity: M, files: [b.py]"])
+    set_scope(monkeypatch, "WRITES", ["notes/out.md"])
+    code, out, err = invoke(brief_args("--files", "notes/out.md"))
+    assert code == 0, err
+    assert header_fields(out)[0]["scope"] == "ok"
+    rows = route_rows(vault)
+    assert len(rows) == 1
+    assert rows[0]["task"] == "research-probe"
+    assert rows[0]["scope"] == "ok"
+    worktree = (root / ".claude" / "worktrees"
+                / f"dispatch-{rows[0]['dispatch_id']}")
+    assert (worktree / "notes" / "out.md").is_file()
+
+
+def test_a_brief_run_writing_an_undeclared_path_fails(
+        work_root, monkeypatch):
+    """Adversarial where: a brief's files list is advisory, so a child that
+    writes a path nobody declared still passes."""
+    _root, vault, _plan = make_project(
+        work_root, monkeypatch,
+        ["- [ ] TASK-2: a thing - complexity: M, files: [b.py]"])
+    set_scope(monkeypatch, "WRITES", ["notes/out.md", "extra.py"])
+    code, out, err = invoke(
+        brief_args("--files", "notes/out.md,notes/second.md"))
+    assert code == 1
+    assert header_fields(out)[0]["scope"] == "failed"
+    assert "extra.py" in out
+    assert "extra.py" in err
+    assert route_rows(vault)[0]["scope"] == "failed"
+
+
+def test_an_empty_files_list_permits_no_change(work_root, monkeypatch):
+    """Adversarial where: `--files` with no path is read as an absent
+    declaration and the run is failed unmeasured, or read as an unlimited
+    one."""
+    _root, vault, _plan = make_project(
+        work_root, monkeypatch,
+        ["- [ ] TASK-2: a thing - complexity: M, files: [b.py]"])
+    code, out, err = invoke(brief_args("--files="))
+    assert code == 0, err
+    assert header_fields(out)[0]["scope"] == "ok"
+    rows = route_rows(vault)
+    assert rows[0].get("scope") is None
+
+
+def test_an_empty_files_flag_fails_on_any_change(work_root, monkeypatch):
+    """Adversarial where: an empty `--files` declaration passes a child that
+    wrote a file anyway, because nothing listed the path it used."""
+    _root, vault, _plan = make_project(
+        work_root, monkeypatch,
+        ["- [ ] TASK-2: a thing - complexity: M, files: [b.py]"])
+    set_scope(monkeypatch, "WRITES", ["anything.txt"])
+    code, out, err = invoke(brief_args("--files="))
+    assert code == 1
+    assert header_fields(out)[0]["scope"] == "failed"
+    assert "anything.txt" in out
+    assert route_rows(vault)[0]["scope"] == "failed"
+
+
+def test_a_brief_with_a_plan_reads_the_plans_declaration(
+        work_root, monkeypatch):
+    """Adversarial where: a brief overrides the plan's files list as well as
+    its prompt, so a permitted write fails or a plan task's size is lost."""
+    _root, vault, plan = make_project(
+        work_root, monkeypatch,
+        ["- [ ] TASK-2: a thing - complexity: M, files: [b.py]"])
+    set_scope(monkeypatch, "WRITES", ["b.py"])
+    code, out, err = invoke([
+        "researcher", "--task", "TASK-2",
+        "--brief", "List the files that mention route-log.",
+        "--plan", str(plan)])
+    assert code == 0, err
+    fields, _line = header_fields(out)
+    assert fields["scope"] == "ok"
+    assert fields["task"] == "TASK-2"
+    rows = route_rows(vault)
+    assert rows[0]["task"] == "TASK-2"
+    assert rows[0]["scope"] == "ok"

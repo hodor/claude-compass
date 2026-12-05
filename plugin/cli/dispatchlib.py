@@ -22,6 +22,17 @@ exit with none of those markers is still a failed attempt and is recorded as
 bugs: the walk stops at once, because handing our own argument error to
 another model would hide it.
 
+A run may instead carry a brief for work that has no plan task: a one-line
+instruction plus an explicit `files` declaration. The brief is the prompt in
+place of the task's plan pointer, the scope check measures the run against
+the `files` list instead of a plan line, and the run's `task` label still
+names it on every route row. A brief and a plan may be given together, where
+the plan still supplies the size and the declared files; `files` together
+with a plan is refused, because two declarations of what the run may write
+could let the scope check pass on the wrong one. An empty brief, a brief
+that is not one line, and a brief given with no plan and no `files` are a
+dispatcher error or an unmeasured run, never a model failure.
+
 Each attempt appends one row to `.compass/meta/route-log.jsonl` (dispatch id,
 time, agent, task, family, model, attempt, outcome, failure code, report
 path). The last attempt's final message is written to
@@ -37,8 +48,9 @@ refuse the run with a message naming why, before any child starts. There is
 no setting that runs a dispatch in the checkout. A refused run writes no
 route row, because nothing ran.
 
-A child that exits 0 is measured against the task's own `files:` list in the
-plan. `scope_check` reads every changed, added, renamed and deleted path from
+A child that exits 0 is measured against the declaration it carries: the
+task's own `files:` list in the plan, or a brief run's explicit `files`
+list. `scope_check` reads every changed, added, renamed and deleted path from
 `git status` in the child's worktree. Any path outside the list fails the run
 and is named in the printed header; any deletion under `.compass/` fails it
 whatever the list declares; a task whose list is empty may change nothing. A
@@ -301,14 +313,28 @@ def agent_tools(agent, project_root=None):
     return value or None
 
 
-def build_prompt(agent, task, plan=None):
+def build_prompt(agent, task, plan=None, brief=None):
     """The one-line instruction handed to a dispatched child.
 
     It names the agent and the task, points at the plan when one is known,
     and states the two rules a child keeps on any family: stay inside the
     task's declared files and finish with the report section the agent
     definition requires. One line, because the prompt travels as a single
-    command-line argument on every family."""
+    command-line argument on every family.
+
+    A brief replaces the plan pointer with the caller's own instruction, so
+    work that has no plan task still gets a prompt; when a plan is given too,
+    the child reads it for the task's size and declared files as well. Raises
+    DispatcherError for an empty or multi-line brief."""
+    if brief is not None:
+        brief = _checked_brief(brief)
+        where = f"Read the plan at {plan}. " if plan else ""
+        return (
+            f"Run Compass task {task} as the {agent} agent. {where}"
+            f"Brief: {brief} "
+            f"Follow the agent definition installed in this project, change "
+            f"only the files the task declares, and end with the report "
+            f"section the agent definition requires.")
     where = (
         f"Read the plan at {plan} and its task line."
         if plan else
@@ -318,6 +344,18 @@ def build_prompt(agent, task, plan=None):
         f"Follow the agent definition installed in this project, change only "
         f"the files the task declares, and end with the report section the "
         f"agent definition requires.")
+
+
+def _checked_brief(brief):
+    """`brief` when it is one non-empty line, else DispatcherError. A brief
+    travels as one command-line argument on every family, so a newline would
+    be split by the shell and an empty one would leave the child no work."""
+    if not isinstance(brief, str) or not brief.strip():
+        raise DispatcherError("the brief is empty")
+    if "\n" in brief or "\r" in brief:
+        raise DispatcherError(
+            "the brief must be one line, since it travels as one argument")
+    return brief
 
 
 def _checked_prompt(prompt):
@@ -771,15 +809,16 @@ def _phrase(paths):
 
 
 def scope_check(worktree, task, plan=None, files=None):
-    """Measure a finished child's worktree against the task's `files:` list.
+    """Measure a finished child's worktree against its declared files.
 
     Returns `{"scope", "paths", "message"}`. `scope` is `ok` when every
     changed path is declared and no `.compass/` file was deleted, `failed`
     when a path is outside the list or a `.compass/` file was deleted, and
-    `unknown` when the task's declaration or the worktree's status cannot be
-    read. `paths` is the offending paths on a failure and every changed path
-    on a success. `files` supplies the declaration directly for a caller that
-    already read it; otherwise `plan` names the file to read. Never raises.
+    `unknown` when the declaration or the worktree's status cannot be read.
+    `paths` is the offending paths on a failure and every changed path on a
+    success. `files` supplies the declaration directly, as a brief run's
+    `--files` list does; otherwise `plan` names the file to read. Never
+    raises.
     """
     if files is None:
         if not plan:
@@ -918,7 +957,8 @@ def build_environment(family, base=None):
 
 
 def run(agent, task, walk, config=None, vault_root=None, project_root=None,
-        plan=None, which=None, environ=None, model_config=None, now=None):
+        plan=None, brief=None, files=None, which=None, environ=None,
+        model_config=None, now=None):
     """Walk `walk` (the families the routing ceiling allows, cheapest first),
     one attempt per family, recording every attempt.
 
@@ -933,10 +973,18 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
     `absent` row. A child past the timeout is killed and recorded as
     `timeout`.
 
+    `brief` replaces the plan pointer in the child's prompt with the
+    caller's own one-line instruction; `files` declares the paths the run may
+    write when there is no task line, and is measured by the scope check. A
+    brief and a plan may be given together, but `files` with a plan is
+    refused, and so is an empty or multi-line brief. `task` is the label the
+    route rows carry, so work with no plan task still has a name.
+
     Every run takes its own git worktree; there is no route to running in
     the checkout. Raises DispatcherError, naming why, when the project is
     not a git repository, when the worktree cannot be created, when there is
-    no vault to record into, or when the agent or task is missing.
+    no vault to record into, when the agent or task is missing, when the
+    brief is malformed, or when a declaration is given twice.
     """
     name = agent if isinstance(agent, str) else ""
     identifier = task if isinstance(task, str) else ""
@@ -944,6 +992,12 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
         raise DispatcherError("one agent name is required")
     if not identifier or any(char.isspace() for char in identifier):
         raise DispatcherError("one task id is required")
+    if files is not None and plan:
+        raise DispatcherError(
+            "a plan and a files list both declare what this run may write, "
+            "so give one of them")
+    if files is not None and not isinstance(files, (list, tuple)):
+        raise DispatcherError("the files declaration must be a list of paths")
     if vault_root is None:
         try:
             vault_root = vaultlib.find_vault_root()
@@ -963,7 +1017,7 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
 
     dispatch = dispatch_id(now)
     report_path = report_relpath(dispatch)
-    prompt = build_prompt(agent, task, plan)
+    prompt = build_prompt(agent, task, plan, brief=brief)
     tools = agent_tools(agent, project_root=root)
 
     families = list(walk or [])
@@ -1014,7 +1068,7 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
             argv, child_cwd, build_environment(family, environ), timeout)
         scope = None
         if result["outcome"] == OUTCOME_OK:
-            scope = scope_check(child_cwd, task, plan=plan)
+            scope = scope_check(child_cwd, task, plan=plan, files=files)
         row = _route_row(dispatch, agent, task, family, model, index,
                          result["outcome"], result["failure"], report_path,
                          now=now)
