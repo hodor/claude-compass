@@ -1,9 +1,9 @@
 ---
 title: "IDEA-006: we sshouled NEVER HAVE BUGGY CODE leaking under NO CIRCUMSTA"
 type: idea
-status: new
+status: adopted
 words: "we sshouled NEVER HAVE BUGGY CODE leaking under NO CIRCUMSTANCES"
-led_to: []
+led_to: ["[[RESEARCH-paper-kpis-baseline]]", "[[SPEC-037-compass-checks-measured-on-real-bugs]]"]
 led_to_note: ""
 raw_status: ""
 source: "compass idea add"
@@ -17,3 +17,5 @@ updated: 2026-12-04
 ## History
 
 - 2026-12-04: new (filed)
+- 2026-12-04: new -> adopted ([[RESEARCH-paper-kpis-baseline]] names it)
+- 2026-12-04: named by [[SPEC-037-compass-checks-measured-on-real-bugs]]

@@ -18,4 +18,4 @@ Class here: ideas the human filed under Tools and setup
 ## Ideas
 
 - [[IDEA-002-ideas-are-the-only-thing]] - exploring - "Ideas are the only thing that I'm adding. Everything that you I don't say I'm going to do it, it'..."
-- [[IDEA-005-we-need-to-get-compass]] - new - "we need to get compass to use other claude models OR other models like deepseek and others, shoul..."
+- [[IDEA-005-we-need-to-get-compass]] - adopted - "we need to get compass to use other claude models OR other models like deepseek and others, shoul..."

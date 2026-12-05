@@ -1,9 +1,9 @@
 ---
 title: "IDEA-005: we need to get compass to use other claude models OR other m"
 type: idea
-status: new
+status: adopted
 words: "we need to get compass to use other claude models OR other models like deepseek and others, should be something we can configure per project or for compass for all projects"
-led_to: []
+led_to: ["[[RESEARCH-paper-kpis-baseline]]"]
 led_to_note: ""
 raw_status: ""
 source: "compass idea add"
@@ -17,3 +17,4 @@ updated: 2026-12-04
 ## History
 
 - 2026-12-04: new (filed)
+- 2026-12-04: new -> adopted ([[RESEARCH-paper-kpis-baseline]] names it)

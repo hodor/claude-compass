@@ -19,8 +19,8 @@ Compass is a Claude Code plugin that provides an AI-guided development workflow 
 
 - [[SPEC-001-compass-vision-and-architecture]] — Core vision, principles, architecture, and resolved design decisions
 - [[specs/distribution/index|distribution]] (folder, 5 children) - how Compass reaches and stays current in projects - installs, updates, host CLIs, model resolution
-- [[specs/learning/index|learning]] (folder, 7 children) - how knowledge is captured and fed back - lessons, the capture loop, fidelity to the human's words
-- [[specs/pipeline/index|pipeline]] (folder, 11 children) - the development workflow itself - stages, their ordering, how plans elaborate, what each stage must carry forward
+- [[specs/learning/index|learning]] (folder, 8 children) - how knowledge is captured and fed back - lessons, the capture loop, fidelity to the human's words
+- [[specs/pipeline/index|pipeline]] (folder, 12 children) - the development workflow itself - stages, their ordering, how plans elaborate, what each stage must carry forward
 - [[specs/vault-structure/index|vault-structure]] (folder, 7 children) - how the vault organizes, bounds, and retrieves its own memory - hierarchy, indexes, graph queries, active-set sweeping, sizing shapes, domain taxonomy
 - [[specs/tooling/index|tooling]] (folder, 3 children) - Compass's own machinery as a surface - capabilities reachable and measured, scaffolding invisible to the human
 - [[specs/human-surface/index|human-surface]] (folder, 4 children) - how Compass puts things in front of the human: the questions it asks, the documents it hands over for review, and how all of it reads
@@ -87,5 +87,5 @@ See `lessons/index.md` - the grep-first surface sync keeps current; `compass les
 - [[LOOP-003-session-context]] - Shrinks the text Compass adds to every Claude Code session, as far as it goes with Compass working as well as before.
 
 ## Ideas
-- [[ideas/how-we-work/index|how-we-work]] (folder, 1 children) - ideas the human filed under How we work
-- [[ideas/tools-and-setup/index|tools-and-setup]] (folder, 1 children) - ideas the human filed under Tools and setup
+- [[ideas/how-we-work/index|how-we-work]] (folder, 4 children) - ideas the human filed under How we work
+- [[ideas/tools-and-setup/index|tools-and-setup]] (folder, 2 children) - ideas the human filed under Tools and setup

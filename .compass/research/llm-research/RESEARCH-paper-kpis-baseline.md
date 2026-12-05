@@ -5,7 +5,7 @@ status: complete
 approved: 2026-12-05
 area: methodology
 tags: [kpi, baseline, verification, testing, measurement]
-ideas: [IDEA-003, IDEA-004, IDEA-005, IDEA-006]
+ideas: ["[[IDEA-003-we-need-this-and-a]]", "[[IDEA-004-ideally-you-need-to-get]]", "[[IDEA-005-we-need-to-get-compass]]", "[[IDEA-006-we-sshouled-never-have-buggy]]"]
 created: 2026-12-04
 updated: 2026-12-05
 summary: "nine ideas for Compass from 14 papers in the knowledge home; each idea is judged by the same measure its paper used, run on Compass: most papers measured on real bugs with their fixing tests (SWE-Bench-Live, SWE-bench, Defects4J), so those sets become the yardstick; planted bugs stay a quick check, where today Compass's checks catch 82% and the tests written before the code 43%"
