@@ -33,7 +33,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 CUTOFFS_READ = "2026-12-05"
@@ -84,8 +84,10 @@ CUTOFFS = {
 }
 
 # The model a run measures when it names none: the measured checker's shipped
-# model in this harness.
-DEFAULT_MODEL = "claude-sonnet-4-5"
+# model in this harness. The measured checker is the validator; Compass's
+# model table resolves the validator's strong tier to opus, and the shipped
+# opus model id is the one below.
+DEFAULT_MODEL = "claude-opus-5-5"
 
 # Every subject must carry these fields; `test_patch` is the filter and
 # `created_at` feeds the cutoff verdict, so each has its own handling.
@@ -97,16 +99,25 @@ class PoolError(Exception):
 
 
 def _parse_created(text):
-    """The date a subject's issue was created, or None when unreadable."""
+    """The UTC date a subject's issue was created, or None when unreadable.
+
+    A timestamp is judged at its UTC instant, never by its wall-clock date,
+    so a positive offset that crosses the cutoff day cannot sneak a
+    pre-cutoff issue past the check. A timestamp with no offset is read as
+    UTC, the snapshot contract.
+    """
     if not isinstance(text, str) or not text.strip():
         return None
     normalized = text.strip()
     if normalized.endswith("Z"):
         normalized = normalized[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(normalized).date()
+        moment = datetime.fromisoformat(normalized)
     except ValueError:
         return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).date()
 
 
 def _verdict(row, model, cutoff, entry):

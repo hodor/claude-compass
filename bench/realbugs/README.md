@@ -28,7 +28,7 @@ recomputed.
 ```
 python bench/realbugs/pool.py build --snapshot bench/external/swe-bench-live \
     --verified bench/external/swe-bench-verified \
-    --model claude-sonnet-4-5 --out bench/runs/realbugs/pool.jsonl
+    --model claude-opus-5-5 --out bench/runs/realbugs/pool.jsonl
 ```
 
 - `--snapshot` and `--verified` are each optional; at least one is required.
@@ -36,7 +36,7 @@ python bench/realbugs/pool.py build --snapshot bench/external/swe-bench-live \
   rows must each carry `collection: "verified"` in the snapshot, and a
   Verified row without the marker fails the build.
 - `--model` names the model the run measures; the cutoff verdict is
-  recomputed per row for that model. The default is `claude-sonnet-4-5`,
+  recomputed per row for that model. The default is `claude-opus-5-5`,
   the measured checker's shipped model in this harness.
 - `--out` is the JSONL manifest to write; its parent folders are created.
 
