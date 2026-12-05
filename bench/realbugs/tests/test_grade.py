@@ -499,3 +499,503 @@ def test_catch_must_recur_in_most_runs(scratch, catching_runs, verdict, catches)
         assert "tester-pre caught" not in proc.stdout, (
             f"a one-run catch was reported as caught:\n{proc.stdout}"
         )
+
+
+# ---------------------------------------------------------------- post-build
+# The tests below were added by the post-build station: each targets a defect
+# class only the implementation reveals, named in its docstring. The test_pin_
+# names assert the implementation already holds against the attack; the rest
+# document defects the implementation still carries and fail until the
+# builder repairs them.
+
+OUTSIDE_SENTINEL = "escaped-the-runs-dir-475"
+FAILME = "judge-fails-this-475"
+
+
+def write_failing_judge(scratch):
+    """A fixture judge that refuses claims holding FAILME with exit code 1,
+    so one finding gets no verdict while its neighbours grade normally."""
+    path = scratch / "judge-fail.py"
+    path.write_text(
+        "import json, sys\n"
+        "data = json.load(sys.stdin)\n"
+        'if "%s" in data.get("claim", ""):\n'
+        "    sys.exit(1)\n"
+        'sys.stdout.write(json.dumps({"verdict": "alarm"}) + "\\n")\n' % FAILME,
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "relative_factory",
+    [
+        lambda scratch: "../" + OUTSIDE_SENTINEL + ".md",
+        lambda scratch: "work/../../" + OUTSIDE_SENTINEL + ".md",
+        lambda scratch: str(scratch.parent / (OUTSIDE_SENTINEL + ".md")),
+    ],
+    ids=["dotdot", "dotdot-deep", "absolute-outside"],
+)
+def test_pin_reply_path_escaping_the_runs_dir_is_never_read(scratch, relative_factory):
+    """Adversarial where: a reply path that walks out of the runs dir (or
+    names a file outside it absolutely) is read anyway, so a finding planted
+    outside the run folder grades as the station's own. Every escape vector
+    must grade nothing: no finding, no location-only run, and an empty
+    human sample."""
+    write_pool(scratch, [make_row(BUG)])
+    outside = scratch.parent / (OUTSIDE_SENTINEL + ".md")
+    outside.write_text("FINDING fix.py:1: %s\n" % OUTSIDE_SENTINEL, encoding="utf-8")
+    (scratch / "work").mkdir(exist_ok=True)
+    (scratch / "work" / "none.md").write_text("", encoding="utf-8")
+    records = [
+        make_review_record(
+            1, {"style": relative_factory(scratch), "correctness": "work/none.md"}
+        )
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review no claim grade location=not caught location-only=0"
+    ) in proc.stdout, (
+        f"an escaped reply file was graded:\n{proc.stdout}"
+    )
+    assert read_lines(scratch / "human-sample.jsonl") == [], (
+        f"the sample holds a finding read from outside the runs dir:\n{proc.stdout}"
+    )
+
+
+def test_pin_reply_path_through_a_junction_is_never_read(scratch):
+    """Adversarial where: a reply path passes through a junction that
+    points outside the runs dir; resolve() follows it, so the escape must
+    still be refused. Skipped where the machine cannot make junctions."""
+    write_pool(scratch, [make_row(BUG)])
+    outside = scratch.parent / ("jtarget-" + uuid.uuid4().hex)
+    outside.mkdir()
+    (outside / "leak.md").write_text(
+        "FINDING fix.py:1: %s\n" % OUTSIDE_SENTINEL, encoding="utf-8"
+    )
+    link = scratch / "work" / "jlink"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True,
+        text=True,
+    ).returncode == 0
+    if not made:
+        pytest.skip("this machine cannot make junctions")
+    write_progress(scratch, [make_review_record(1, {"style": "work/jlink/leak.md"})])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review no claim grade location=not caught location-only=0"
+    ) in proc.stdout, (
+        f"a finding behind a junction was graded:\n{proc.stdout}"
+    )
+    assert read_lines(scratch / "human-sample.jsonl") == []
+
+
+def test_reply_path_with_a_null_byte_is_skipped_not_fatal(scratch):
+    """Adversarial where: one record carries a reply path holding a null
+    byte; reading it raises ValueError, which the reader's OSError guard
+    misses, so the whole grade run dies with exit code 2 and every other
+    bug's verdicts are lost. An unreadable reply file must add nothing,
+    exactly like a missing one: the run continues, the healthy records
+    still grade, and the sample holds only the readable findings."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_review_record(
+            1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM])
+        ),
+        make_review_record(2, {"style": "work/bad\x00name.md"}),
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"one null-byte path aborted the grade run: "
+        f"rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert "embedded null" not in proc.stderr, (
+        f"the null-byte path leaked out of the reply reader:\n{proc.stderr}"
+    )
+    assert (
+        f"{BUG} builder-review no claim grade location=unstable location-only=1"
+    ) in proc.stdout, (
+        f"the healthy record's finding was lost with the crash:\n{proc.stdout}"
+    )
+    sample = read_lines(scratch / "human-sample.jsonl")
+    assert len(sample) == 1, (
+        f"the sample holds {len(sample)} rows, not the one readable finding"
+    )
+
+
+def test_pin_wrong_and_right_problem_in_one_record_stay_separate(scratch):
+    """Adversarial where: within one record the two gradings bleed into
+    each other, so a wrong-problem finding on the fixed lines carries the
+    record's claim verdict, or a right-problem finding on foreign lines
+    carries the location verdict. The wrong-problem finding must inflate
+    location-only only, and the right-problem finding claim-verified only."""
+    write_pool(scratch, [make_row(BUG)])
+    records = []
+    for run_index in (1, 2, 3):
+        replies = write_replies(
+            scratch,
+            run_index,
+            [
+                "FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM,
+                "FINDING fix.py:999: %s" % MATCH,
+            ],
+        )
+        records.append(make_review_record(run_index, replies))
+    write_progress(scratch, records)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=caught location=caught "
+        "claim-verified=3 location-only=3 alarms=3"
+    ) in proc.stdout, (
+        f"the two gradings bled into each other:\n{proc.stdout}"
+    )
+    assert "agreement 3/6" in proc.stdout, (
+        f"the wrong-problem findings' disagreeing grades vanished:\n{proc.stdout}"
+    )
+
+
+def test_pin_location_never_matches_a_new_file_with_no_old_lines(scratch):
+    """Adversarial where: a finding on a file the fix creates counts as
+    location-only even though no pre-fix line exists for it to point at.
+    A new-file hunk announces no old lines, so the finding must grade by
+    claim alone."""
+    new_file_patch = (
+        "diff --git a/new.py b/new.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/new.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+line one\n"
+        "+line two\n"
+    )
+    write_pool(scratch, [make_row(BUG, patch=new_file_patch)])
+    records = [
+        make_review_record(
+            1, write_replies(scratch, 1, ["FINDING new.py:1: %s" % WRONG_PROBLEM_CLAIM])
+        )
+    ]
+    write_progress(scratch, records)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "alarm")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=not caught location=not caught "
+        "claim-verified=0 location-only=0 alarms=1"
+    ) in proc.stdout, (
+        f"a finding on a new file gained a location match:\n{proc.stdout}"
+    )
+
+
+def test_pin_location_matches_either_name_of_a_rename(scratch):
+    """Adversarial where: a rename's second name drops out of the location
+    match, so a finding that points at the renamed file under its new name
+    never counts as location-only. Both sides of the rename must match."""
+    rename_patch = (
+        "diff --git a/old.py b/new.py\n"
+        "similarity index 90%\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old line\n"
+        "+new line\n"
+    )
+    write_pool(scratch, [make_row(BUG, patch=rename_patch)])
+    replies = write_replies(
+        scratch,
+        1,
+        [
+            "FINDING old.py:1: %s" % WRONG_PROBLEM_CLAIM,
+            "FINDING new.py:1: %s" % WRONG_PROBLEM_CLAIM,
+        ],
+    )
+    write_progress(scratch, [make_review_record(1, replies)])
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "alarm")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=not caught location=caught "
+        "claim-verified=0 location-only=1 alarms=2"
+    ) in proc.stdout, (
+        f"one side of the rename lost its location match:\n{proc.stdout}"
+    )
+
+
+@pytest.mark.parametrize(
+    "catching, empty",
+    [(2, 2), (1, 1)],
+    ids=["two-of-four-is-a-tie", "one-of-two-is-a-tie"],
+)
+def test_pin_most_runs_tie_is_unstable(scratch, catching, empty):
+    """Adversarial where: the most-runs rule reads a tied vote as a catch,
+    so half the runs agreeing counts as recall. A tie is not most: at least
+    one catch but not a majority must report unstable, never caught."""
+    write_pool(scratch, [make_row(BUG)])
+    records = []
+    run_index = 1
+    for _ in range(catching):
+        records.append(make_tester_pre_record(run_index, [CATCH_TEST], []))
+        run_index += 1
+    for _ in range(empty):
+        records.append(make_tester_pre_record(run_index, [], []))
+        run_index += 1
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} tester-pre unstable catches={catching} alarms=0 ungraded=0"
+    ) in proc.stdout, (
+        f"a tied vote is not reported unstable:\n{proc.stdout}"
+    )
+    assert "tester-pre caught" not in proc.stdout, (
+        f"a tied vote was reported as caught:\n{proc.stdout}"
+    )
+
+
+def test_pin_single_run_catch_is_most_runs(scratch):
+    """Adversarial where: the most-runs rule refuses a lone record's catch
+    (or credits a catch over zero runs), so a single-run station can never
+    be caught. One record is its own majority: one catch in one run
+    counts."""
+    write_pool(scratch, [make_row(BUG)])
+    write_progress(scratch, [make_tester_pre_record(1, [CATCH_TEST], [])])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=0" in proc.stdout, (
+        f"a single-run catch is not its own majority:\n{proc.stdout}"
+    )
+
+
+def test_pin_review_failed_record_counts_in_the_denominator(scratch):
+    """Adversarial where: a failed builder-review record drops out of the
+    most-runs denominator, so one catch in one live run reads as caught.
+    A failed record is a run that did not catch, exactly as in tester-pre."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_review_record(1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])),
+        make_review_record(2, write_replies(scratch, 2, [])),
+        make_failed_record(3, "builder-review"),
+    ]
+    write_progress(scratch, records)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=unstable location=unstable "
+        "claim-verified=1 location-only=1 alarms=0"
+    ) in proc.stdout, (
+        f"the failed record left the denominator:\n{proc.stdout}"
+    )
+
+
+def test_pin_one_state_record_mixes_ungraded_into_the_count(scratch):
+    """Adversarial where: a record whose fixed state never built feeds its
+    buggy-failing tests into the catch count, or its record into the
+    caught-runs majority, so one-state luck reads as recall. Its tests
+    grade ungraded and its run still counts in the denominator."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_tester_pre_record(1, [CATCH_TEST], []),
+        make_tester_pre_record(
+            2, ["tests/test_widget.py::test_other"], [], fixed_apply_error="no apply"
+        ),
+        make_tester_pre_record(3, [], []),
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre unstable catches=1 alarms=0 ungraded=1" in proc.stdout, (
+        f"a one-state record moved the counts:\n{proc.stdout}"
+    )
+
+
+def test_zero_agreement_demotes_the_claim_grade(scratch):
+    """Adversarial where: a claim grade prints as verified while the human
+    sample disagrees with the judge on every finding, so a judge the sample
+    says is unreliable keeps its unaudited claim counts. The plan requires
+    a low agreement to demote the claim grade to location-only with the
+    demotion printed; zero agreement is the clearest low."""
+    wrong_problem_fixture(scratch, runs=3)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert "agreement 0/3" in proc.stdout, (
+        f"the zero agreement is not printed:\n{proc.stdout}"
+    )
+    assert "claim=" not in proc.stdout, (
+        f"a zero-agreement sample still prints the claim grade:\n{proc.stdout}"
+    )
+    assert "demoted" in proc.stdout, (
+        f"the demotion is not printed:\n{proc.stdout}"
+    )
+
+
+def test_bug_claim_counts_print_only_when_its_own_findings_are_graded(scratch):
+    """Adversarial where: one bug's human grades unlock the claim counts of
+    every other bug, so a bug whose sampled findings no human graded prints
+    an audited-looking claim-verified count. A bug with no graded finding
+    of its own must print no claim grade, whatever another bug's sample
+    says."""
+    bug2 = "swelive-2"
+    write_pool(scratch, [make_row(BUG), make_row(bug2)])
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(
+            make_review_record(
+                run_index,
+                write_replies(scratch, run_index, ["FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM]),
+            )
+        )
+        other = make_review_record(
+            run_index,
+            write_replies(
+                scratch, 10 + run_index, ["FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM]
+            ),
+        )
+        other["bug"] = bug2
+        records.append(other)
+    write_progress(scratch, records)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    ids = [row["finding_id"] for row in read_lines(scratch / "human-sample.jsonl")]
+    with (scratch / "human-grades.jsonl").open("w", encoding="utf-8") as handle:
+        for finding_id in ids:
+            if finding_id.startswith(BUG + ":"):
+                handle.write(
+                    json.dumps({"finding_id": finding_id, "human_verdict": "alarm"}) + "\n"
+                )
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} builder-review claim=not caught" in proc.stdout, (
+        f"the graded bug lost its claim grade:\n{proc.stdout}"
+    )
+    assert (
+        f"{bug2} builder-review no claim grade location=caught location-only=3"
+    ) in proc.stdout, (
+        f"a bug with no graded finding printed claim counts:\n{proc.stdout}"
+    )
+
+
+def test_judge_failed_findings_stay_out_of_the_human_sample(scratch):
+    """Adversarial where: a finding the judge never graded enters the human
+    sample anyway, so the human spends grades on rows the model never
+    judged and the agreement counts those grades as disagreements with a
+    verdict that does not exist. The sample must hold only model-graded
+    findings; a no-verdict finding belongs in the stderr count, not the
+    sample."""
+    write_pool(scratch, [make_row(BUG)])
+    replies = write_replies(
+        scratch,
+        1,
+        [
+            "FINDING fix.py:1: %s" % FAILME,
+            "FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM,
+        ],
+    )
+    write_progress(scratch, [make_review_record(1, replies)])
+    proc = run_grade(scratch, write_failing_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    sample = read_lines(scratch / "human-sample.jsonl")
+    assert len(sample) == 1, (
+        f"the sample holds {len(sample)} rows, not the one model-graded finding"
+    )
+    assert sample[0]["claim"] == WRONG_PROBLEM_CLAIM, (
+        f"the wrong finding survived into the sample: {sample[0]!r}"
+    )
+    assert "got no verdict" in proc.stderr, (
+        f"the judge failure is not reported on stderr:\n{proc.stderr}"
+    )
+
+
+def test_pin_human_grades_unknown_invalid_and_duplicate_rows_do_not_move_counts(scratch):
+    """Adversarial where: human-grades rows the sample does not hold, or
+    verdicts outside catch and alarm, or duplicate rows for one id, change
+    the agreement or the counts. Unknown ids and invalid verdicts must be
+    ignored, a duplicate row's last valid verdict must win, and no count
+    may move."""
+    wrong_problem_fixture(scratch, runs=1)
+    judge = write_judge(scratch)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    sample = read_lines(scratch / "human-sample.jsonl")
+    assert len(sample) == 1
+    finding_id = sample[0]["finding_id"]
+    with (scratch / "human-grades.jsonl").open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"finding_id": "unknown:9:9", "human_verdict": "catch"}) + "\n")
+        handle.write(json.dumps({"finding_id": finding_id, "human_verdict": "maybe"}) + "\n")
+        handle.write(json.dumps({"finding_id": finding_id, "human_verdict": "catch"}) + "\n")
+        handle.write(json.dumps({"finding_id": finding_id, "human_verdict": "alarm"}) + "\n")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert "agreement 1/1" in proc.stdout, (
+        f"the agreement is not 1/1 over one valid final grade:\n{proc.stdout}"
+    )
+    assert (
+        f"{BUG} builder-review claim=not caught location=caught "
+        "claim-verified=0 location-only=1 alarms=1"
+    ) in proc.stdout, (
+        f"a stray human-grades row moved a count:\n{proc.stdout}"
+    )
