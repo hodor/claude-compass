@@ -974,7 +974,7 @@ def _is_idea_file(record):
     return bool(idealib.FILE_PATTERN.match(record["path"].name))
 
 
-CONVENTIONS_INDEX_TEXT = (
+CONVENTIONS_INDEX_HEAD = (
     "---\n"
     'title: "conventions"\n'
     "type: domain\n"
@@ -982,12 +982,16 @@ CONVENTIONS_INDEX_TEXT = (
     "tags: [conventions]\n"
     'summary: "project conventions - one identity line per active rule; '
     'compass conventions list reads the store"\n'
-    "created: {today}\n"
-    "updated: {today}\n"
+    "created: {created}\n"
+    "updated: {updated}\n"
     "---\n\n"
-    "# conventions\n\n"
-    "## Active\n\n"
 )
+
+# The generated file's fixed tail, shared by the template and the check that
+# recognizes the generated shape.
+CONVENTIONS_INDEX_TAIL = "# conventions\n\n## Active\n\n"
+
+CONVENTIONS_INDEX_TEXT = CONVENTIONS_INDEX_HEAD + CONVENTIONS_INDEX_TAIL
 
 
 def _convention_sort_key(entry):
@@ -1008,29 +1012,51 @@ def _sync_conventions_index(vault_root):
     per active entry (id, tier, summary), sorted by id. Draft and retired
     entries never appear. The file is generated, never hand edited: the
     whole body comes from this function, so a hand edit is replaced on the
-    next run, and the file is rewritten only when its bytes change, so a
-    sync over unchanged entries touches nothing. A vault with no
-    conventions store is left alone. Returns the number of identity lines
-    written."""
+    next run, and the file is rewritten only when its bytes change. The
+    header's `created` date survives from the existing file, and `updated`
+    keeps its value while the identity lines stay the same, so a sync on a
+    later day over unchanged entries reproduces the file byte for byte; a
+    change to the lines stamps `updated` with the day of the change. A
+    vault with no conventions store is left alone. Returns the number of
+    identity lines written."""
     store = convlib.store_dir(vault_root)
     if not store.is_dir():
         return 0
     entries, _ = convlib.load_store(vault_root)
     active = [entry for entry in entries if entry["status"] == "active"]
     active.sort(key=_convention_sort_key)
-    today = datetime.date.today().isoformat()
     lines = [_convention_identity_line(entry) for entry in active]
-    text = CONVENTIONS_INDEX_TEXT.format(today=today)
-    if lines:
-        text += "\n".join(lines) + "\n"
+    body = ("\n".join(lines) + "\n") if lines else ""
     path = store / "index.md"
+    created = ""
+    updated = ""
+    unchanged = False
     if path.is_file():
         try:
             current = path.read_text(encoding="utf-8")
         except OSError:
             current = None
-        if current == text:
-            return len(lines)
+        if current is not None:
+            data, _ = vaultlib.parse_frontmatter_text(current)
+            created = str(data.get("created") or "")
+            updated = str(data.get("updated") or "")
+            if created:
+                kept_text = CONVENTIONS_INDEX_TEXT.format(
+                    created=created, updated=updated or created
+                ) + body
+                if kept_text == current:
+                    # The entries are unchanged and the existing header
+                    # already carries its dates, so the file is byte for
+                    # byte what sync would write: touch nothing, even on a
+                    # later day.
+                    return len(lines)
+            unchanged = current.endswith(CONVENTIONS_INDEX_TAIL + body)
+    today = datetime.date.today().isoformat()
+    if not unchanged:
+        updated = today
+    text = CONVENTIONS_INDEX_TEXT.format(
+        created=created or today, updated=updated or today
+    ) + body
     vaultlib.write_text_lf(path, text)
     return len(lines)
 
