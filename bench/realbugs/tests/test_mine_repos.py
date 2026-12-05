@@ -127,6 +127,9 @@ if len(args) >= 2 and args[:2] == ["search", "prs"]:
 if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
     emit(data.get("pr", {}).get(f"{repo_of(args)}/{number_of(args)}", {}))
 if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
+    if f"{repo_of(args)}/{number_of(args)}" in data.get("issue_failures", []):
+        print("GraphQL: Could not resolve to an issue or pull request", file=sys.stderr)
+        raise SystemExit(1)
     emit(data.get("issue", {}).get(f"{repo_of(args)}/{number_of(args)}", {}))
 if args and args[0] == "api":
     for token in args[1:]:
@@ -697,4 +700,30 @@ def test_a_repository_without_an_install_command_installs_with_pip_editable_test
         mine._repository_commands({"install": [], "test": "pytest -rA"})
     assert "not a list" in str(caught.value), (
         f"a bare string where the command list belongs must fail: {caught.value!r}"
+    )
+
+
+
+def test_an_unreadable_linked_issue_skips_that_pull_request_and_the_search_goes_on(scratch, monkeypatch):
+    """Adversarial where: a pull request links an issue number the repository
+    cannot resolve (a deleted issue, or another repository's), and the failed
+    lookup ends the whole run. Pull request 1 links such an issue and pull
+    request 2 is a good candidate: the run keeps 2, records 1 as a skip naming
+    its issue, and returns normally."""
+    bad_issue = gh_issue(41, "2026-07-15T08:00:00Z", "Problem for issue 41")
+    good_issue = gh_issue(42, "2026-07-15T08:00:00Z", "Problem for issue 42")
+    repos_list = {"owner/a": {"subjects": 1, "install": [], "test": ["pytest"]}}
+    data = repos_data({
+        "owner/a": [
+            kept_pr(1, repo="owner/a", issue=bad_issue),
+            kept_pr(2, repo="owner/a", issue=good_issue),
+        ],
+    })
+    data["issue_failures"] = ["owner/a/41"]
+    rows, skips, log = run_candidates(scratch, data, monkeypatch, repos_list=repos_list)
+    assert len(rows) == 1 and "issue 42" in rows[0]["problem_statement"], (
+        f"the good pull request was not kept: {rows!r}"
+    )
+    assert len(skips) == 1 and "#41" in json.dumps(skips[0]), (
+        f"the unreadable issue was not recorded as one skip naming it: {skips!r}"
     )

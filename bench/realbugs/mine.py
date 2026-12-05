@@ -296,10 +296,19 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
                 number, repo, "closes an issue reference without a number",
             ))
             continue
-        issue = _gh_json(
-            gh_command, "issue", "view", "--repo", repo, str(issue_number),
-            "--json", "number,title,body,createdAt", default={},
-        )
+        try:
+            issue = _gh_json(
+                gh_command, "issue", "view", "--repo", repo, str(issue_number),
+                "--json", "number,title,body,createdAt", default={},
+            )
+        except RuntimeError as error:
+            if _is_rate_limit_reply(str(error)):
+                raise
+            skips.append(_skip(
+                number, repo,
+                f"its linked issue #{issue_number} cannot be read: {error}",
+            ))
+            continue
         if not isinstance(issue, dict):
             issue = {}
         issue_opened = _parse_created(issue.get("createdAt"))
