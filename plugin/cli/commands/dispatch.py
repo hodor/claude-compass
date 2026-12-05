@@ -13,8 +13,12 @@ writes nothing: no route-log row, no report, no vault file.
 ceiling allows, one headless child per family, stops at the first success,
 records one row per attempt in `.compass/meta/route-log.jsonl`, writes the
 last child's final message to `.compass/tmp/dispatch/<dispatch id>/report.md`,
-and prints one header line naming the family, model, attempt count and
-reason, then the report. A walk that never succeeds exits 1.
+and prints one header line naming the family, model, attempt count, scope and
+reason, then the report. A child that exits 0 is measured against the task's
+`files:` list in the plan; a path outside that list, a deletion under
+`.compass/`, or a worktree whose changes cannot be read fails the run and
+names the offending path. A walk that never succeeds, and a run whose scope
+check does not pass, exits 1.
 
 `compass dispatch --probe` prints each model family with its CLI path or
 `absent` and its version line when the CLI answers one cheaply. It asks
@@ -175,10 +179,12 @@ def _header(result):
     """The one line a run prints before its report."""
     family = result["family"] or "none"
     model = result["model"] or "none"
+    scope = result.get("scope") or "none"
     return (
         f"dispatch: id={result['id']} agent={result['agent']} "
         f"task={result['task']} family={family} model={model} "
-        f"attempts={len(result['attempts'])} reason={result['reason']}")
+        f"attempts={len(result['attempts'])} scope={scope} "
+        f"reason={result['reason']}")
 
 
 def _attempt_notes(result):
@@ -190,6 +196,16 @@ def _attempt_notes(result):
         sys.stderr.write(
             f"compass dispatch: attempt {row['attempt']} on {row['family']} "
             f"ended {row['outcome']}{failure}\n")
+
+
+def _scope_note(result):
+    """One stderr line when the scope check did not pass, naming the paths
+    that made the run fail."""
+    state = result.get("scope")
+    if state not in (dispatchlib.SCOPE_FAILED, dispatchlib.SCOPE_UNKNOWN):
+        return
+    message = result.get("scope_message") or "the run could not be measured"
+    sys.stderr.write(f"compass dispatch: scope {state}: {message}\n")
 
 
 def _run_path(options, choice, config, warnings):
@@ -229,9 +245,12 @@ def _run_path(options, choice, config, warnings):
         if not result["report"].endswith("\n"):
             sys.stdout.write("\n")
     _attempt_notes(result)
+    _scope_note(result)
     for warning in warnings:
         sys.stderr.write(f"compass dispatch: {warning}\n")
-    return 0 if result["outcome"] == dispatchlib.OUTCOME_OK else 1
+    succeeded = (result["outcome"] == dispatchlib.OUTCOME_OK
+                 and result.get("scope") == dispatchlib.SCOPE_OK)
+    return 0 if succeeded else 1
 
 
 def run(args):
