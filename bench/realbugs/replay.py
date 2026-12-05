@@ -20,8 +20,9 @@ pre-fix commit.
 A pool row names its project as `repo`, the remote owner/name; a row that
 carries its own `repository` field uses that local path as it is. `--repos
 DIR` maps an owner/name row to the local clone `DIR/owner__name` its copies
-are made from; a row whose clone cannot be resolved gets one failed record
-per station run naming the reason, and the batch moves on.
+are made from; a row whose clone cannot be resolved, or whose task file the
+tasks dir does not hold, gets one failed record per station run naming the
+reason, and the batch moves on.
 
 Progress is one JSON record per completed station run in
 `<pool dir>/progress.jsonl`, appended as the run finishes, so a killed batch
@@ -522,8 +523,12 @@ def _change_text(copy, row, bug):
     build would show the stations is the current (pre-fix) contents of every
     file the fix patch names, added in full. Only the copy's files enter the
     prompt; the fix patch's own lines never do, and no git-history command
-    runs. A row with no fix patch text, or whose patch names no paths,
-    refuses the run, since the blind input cannot be built without it.
+    runs. A patch path is read only when it is relative and resolves inside
+    the copy; one that is absolute, climbs out through `..`, or reaches a
+    link out of the copy is noted as absent, so the grading copy's files
+    never reach a prompt. A row with no fix patch text, or whose patch names
+    no paths, refuses the run, since the blind input cannot be built without
+    it.
     """
     fix_patch = _fix_patch_text(row)
     if fix_patch is None:
@@ -535,8 +540,16 @@ def _change_text(copy, row, bug):
         raise Refused(f"the pool row for {bug} has a fix patch that names no file paths")
     blocks = []
     missing = []
+    copy_root = Path(copy).resolve()
     for path in paths:
-        target = Path(copy) / path
+        candidate = Path(path)
+        if candidate.is_absolute():
+            missing.append(path)
+            continue
+        target = (copy_root / candidate).resolve()
+        if not target.is_relative_to(copy_root):
+            missing.append(path)
+            continue
         if target.is_file():
             blocks.append(_added_file_diff(path, target.read_text(encoding="utf-8", errors="replace")))
         else:
@@ -830,9 +843,10 @@ def _requested_model(station):
 
 
 def _fail_row(pool_path, bug, runs, done, reason):
-    """One failed record per station run for a row whose copy source cannot
-    be resolved: a missing clone, a `repo` that is not an owner/name, or no
-    --repos to map it through.
+    """One failed record per station run for a row the batch cannot run: a
+    copy source that cannot be resolved (a missing clone, a `repo` that is
+    not an owner/name, or no --repos to map it through) or a task file the
+    tasks dir does not hold.
 
     Each record names the bug and the reason and carries no result fields,
     so nothing of the row reaches the counts. The batch moves on to the next
@@ -943,7 +957,11 @@ def run(args):
             except Refused as error:
                 written += _fail_row(pool_path, bug, args.runs, done, str(error))
                 continue
-            task_text = _task_text(tasks_dir, bug)
+            try:
+                task_text = _task_text(tasks_dir, bug)
+            except Refused as error:
+                written += _fail_row(pool_path, bug, args.runs, done, str(error))
+                continue
             for run_index in range(1, args.runs + 1):
                 for station in STATIONS:
                     if (bug, station, run_index) in done:

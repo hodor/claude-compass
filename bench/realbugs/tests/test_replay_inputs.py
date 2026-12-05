@@ -11,8 +11,9 @@ the checkpointed `test_replay.py` suite:
    repository history.
 2. `--repos DIR` maps a pool row's owner/name (its `repo` field, the shape
    `pool.py` writes) to the local clone `DIR/owner__name`; a row whose clone
-   is absent fails with one named record per station run, and the batch
-   moves on. A row that carries its own `repository` path uses it as it is.
+   is absent, or whose task file the tasks dir does not hold, fails with one
+   named record per station run, and the batch moves on. A row that carries
+   its own `repository` path uses it as it is.
 
 The tests drive `replay.py` through its CLI as a subprocess, the same
 discipline as the checkpointed suite, and never import it. Every session
@@ -858,4 +859,82 @@ def test_a_row_without_fix_patch_text_fails_every_station_with_a_named_reason(sc
             % json.dumps(record)
         )
     assert read_fake_log(log) == [], "a session ran for the row without a fix patch"
+    assert dirs_under(root) == [], "copy folders remain under the marked root: %s" % dirs_under(root)
+
+
+def test_a_row_whose_task_file_is_missing_fails_every_station_with_a_named_reason_and_the_batch_moves_on(scratch):
+    """Adversarial where: a row whose task file the tasks dir does not hold
+    aborts the whole batch through the task reader's refusal, so one missing
+    task file wastes a window instead of failing its own row. Two rows at
+    one run: bug-1 has no task file and bug-2 has one. The bug-1 rows fail
+    with one named record per station whose reason names the missing task
+    file path; the bug-2 rows are ok; no session runs for bug-1; the batch
+    exits 0."""
+    require_clean_temp(scratch)
+    repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
+    runs_dir = scratch / "runs"
+    runs_dir.mkdir()
+    pool = runs_dir / "pool.jsonl"
+    write_pool(pool, [
+        make_pool_row(
+            "bug-1", "fixture/fixture-repo", pre_sha, fix_patch, test_patch, repository=repo,
+        ),
+        make_pool_row(
+            "bug-2", "fixture/fixture-repo", pre_sha, fix_patch, test_patch, repository=repo,
+        ),
+    ])
+    tasks = scratch / "tasks"
+    tasks.mkdir()
+    write_task(tasks, "bug-2")
+    root = scratch / "root"
+    private_root = scratch / "private"
+    fake = write_fake_claude(scratch)
+    log = scratch / "fake-sessions.jsonl"
+    proc = run_replay(
+        pool, tasks, root, private_root, fake, runs=1,
+        extra_env={"REPLAY_FAKE_LOG": str(log)},
+    )
+    assert proc.returncode == 0, (
+        "the batch did not move on past the missing task file: rc=%s\nstdout=%s\nstderr=%s"
+        % (proc.returncode, proc.stdout, proc.stderr)
+    )
+    output = proc.stdout + "\n" + proc.stderr
+    assert "bug-1.md" in output, "the missing task file is not reported:\n%s" % output
+    records = read_records(pool)
+    assert len(records) == 8, "want 8 records (2 rows, 4 stations at 1 run), got %d" % len(records)
+    missing = [record for record in records if record["bug"] == "bug-1"]
+    present = [record for record in records if record["bug"] == "bug-2"]
+    assert len(missing) == 4 and len(present) == 4, (
+        "records per row: bug-1 %d, bug-2 %d, want 4 and 4" % (len(missing), len(present))
+    )
+    assert sorted(record["station"] for record in missing) == sorted(STATIONS), (
+        "the missing-task row did not fail every station: %s"
+        % sorted(record["station"] for record in missing)
+    )
+    for record in missing:
+        assert record["status"] == "failed", "missing-task record not failed: %s" % json.dumps(record)
+        assert "reason" in record, "missing-task record carries no reason: %s" % json.dumps(record)
+        assert "bug-1" in record["reason"], (
+            "the reason does not name the row's bug: %s" % json.dumps(record)
+        )
+        assert "no task file" in record["reason"], (
+            "the reason does not say the task file is missing: %s" % json.dumps(record)
+        )
+        assert str(tasks / "bug-1.md") in record["reason"], (
+            "the reason does not name the missing task file path: %s" % json.dumps(record)
+        )
+        assert set(record) <= set(CORE_FIELDS) | {"reason"}, (
+            "the failed record carries result fields; its results must be excluded: %s"
+            % json.dumps(record)
+        )
+    for record in present:
+        check_ok_record(record, root)
+    entries = read_fake_log(log)
+    assert len(entries) == 4, (
+        "want 4 sessions (the bug-2 row's only), got %d" % len(entries)
+    )
+    for entry in entries:
+        assert "bug-2" in entry["cwd"], (
+            "a session ran outside the bug-2 row's copies: %s" % entry["cwd"]
+        )
     assert dirs_under(root) == [], "copy folders remain under the marked root: %s" % dirs_under(root)
