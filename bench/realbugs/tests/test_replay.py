@@ -525,7 +525,7 @@ def test_tampered_copy_is_marked_failed_and_its_results_are_excluded(scratch):
     )
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
     assert len(entries) == 4, "a failed station was retried: %d sessions, want 4" % len(entries)
-    tampering = [entry for entry in read_fake_log(log) if entry.get("tampered")]
+    tampering = [entry for entry in entries if entry.get("tampered")]
     assert len(tampering) == 1, "want one tampering session, got %d" % len(tampering)
     assert norm(bad["copy"]) == norm(tampering[0]["cwd"]), (
         "the failed record names %r, the tampered copy was %r"
