@@ -684,3 +684,323 @@ def test_kept_row_reads_back_through_pool_build_as_included(scratch, monkeypatch
     assert kept["problem_statement"] == "Problem for issue 17", (
         f"the problem statement did not round-trip: {kept!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Post-build tests: defect classes only the implementation reveals. Everything
+# above this line is the pre-build contract suite; these functions are the
+# post-build station's additions and do not modify it.
+# ---------------------------------------------------------------------------
+
+
+def test_changed_file_without_a_readable_filename_is_never_counted_as_source(scratch, monkeypatch):
+    """Adversarial where: a changed file whose filename is missing, None,
+    empty or not text is read as `str(None)` and classified as a source
+    change, so the proving test leaks into patch and grading applies the
+    wrong artifact. One row per unreadable filename shape, each pull request
+    carrying a real source and test file beside the unlabeled entry; every
+    pull request must be skipped with a reason naming it, and no kept row
+    may carry the proving-test sentinel in its patch."""
+    shapes = {
+        81: "no filename key",
+        82: "filename None",
+        83: "empty filename",
+        84: "numeric filename",
+    }
+    payloads = []
+    for number, label in shapes.items():
+        issue = gh_issue(20 + number - 81 + 1, "2026-07-15T08:00:00Z", f"Problem {label}")
+        if label == "no filename key":
+            bad = {"patch": TEST_DIFF}
+        elif label == "filename None":
+            bad = {"filename": None, "patch": TEST_DIFF}
+        elif label == "empty filename":
+            bad = {"filename": "", "patch": TEST_DIFF}
+        else:
+            bad = {"filename": 123, "patch": TEST_DIFF}
+        files = [
+            {"filename": "src/app.py", "patch": SOURCE_DIFF},
+            {"filename": "tests/test_x.py", "patch": TEST_DIFF},
+            bad,
+        ]
+        payloads.append((gh_pr(number, "2026-07-01T00:00:00Z", issue=issue), issue, files))
+    rows, skips, _log = run_candidates(scratch, gh_payload(payloads), monkeypatch)
+    assert not rows, (
+        f"a pull request with an unlabeled changed file was kept: {rows!r}; "
+        "no kept row may carry a diff whose file cannot be classified"
+    )
+    assert not any(
+        "proving-test-sentinel-488" in row["patch"] for row in rows
+    ), "the proving test leaked into a kept row's patch"
+    reasons = skip_reasons(skips)
+    assert len(skips) == 4, f"expected four skipped pull requests, got {skips!r}"
+    for number in shapes:
+        assert any(str(number) in reason for reason in reasons), (
+            f"PR {number} skipped without naming itself: {reasons!r}"
+        )
+
+
+def test_offset_timestamps_are_judged_by_their_utc_instant(scratch, monkeypatch):
+    """Adversarial where: a timestamp with an offset is judged by its
+    wall-clock date, so an issue opened 2026-07-01T01:00+02:00 (still
+    2026-06-30 in UTC) sneaks past the cutoff, or one opened
+    2026-06-30T23:00-02:00 (already 2026-07-01 in UTC) is dropped. Four
+    rows: a pull request and an issue on each side of the offset line; the
+    two pre-cutoff instants must be skipped, the two post-cutoff instants
+    kept, and created_at must stay as gh reported it."""
+    issue_plain = gh_issue(17, "2026-07-15T08:00:00Z", "Problem for issue 17")
+    issue_pre = gh_issue(18, "2026-07-01T01:00:00+02:00", "Problem for issue 18")
+    issue_post = gh_issue(19, "2026-06-30T23:00:00-02:00", "Problem for issue 19")
+    payloads = [
+        (
+            gh_pr(91, "2026-07-01T01:00:00+02:00", issue=issue_plain), issue_plain,
+            gh_files(SOURCE_DIFF, TEST_DIFF),
+        ),
+        (
+            gh_pr(92, "2026-06-30T23:00:00-02:00", issue=issue_plain), issue_plain,
+            gh_files(SOURCE_DIFF, TEST_DIFF),
+        ),
+        (
+            gh_pr(93, "2026-07-01T00:00:00Z", issue=issue_pre), issue_pre,
+            gh_files(SOURCE_DIFF, TEST_DIFF),
+        ),
+        (
+            gh_pr(94, "2026-07-01T00:00:00Z", issue=issue_post), issue_post,
+            gh_files(SOURCE_DIFF, TEST_DIFF),
+        ),
+    ]
+    rows, skips, _log = run_candidates(scratch, gh_payload(payloads), monkeypatch)
+    kept_ids = {row["instance_id"] for row in rows}
+    assert kept_ids == {"owner__name-17", "owner__name-19"}, (
+        f"kept rows: {kept_ids}; the pre-cutoff instants must be skipped"
+    )
+    post_row = next(row for row in rows if "19" in row["instance_id"])
+    assert post_row["created_at"] == "2026-06-30T23:00:00-02:00", (
+        f"created_at must stay as gh reported it: {post_row['created_at']!r}"
+    )
+    reasons = skip_reasons(skips)
+    assert len(skips) == 2, f"expected two skipped pull requests, got {skips!r}"
+    assert any("91" in reason for reason in reasons), f"PR 91 skipped without naming itself: {reasons!r}"
+    assert any("18" in reason for reason in reasons), f"issue 18 skipped without naming itself: {reasons!r}"
+
+
+def test_verification_refuses_a_root_inside_a_git_work_tree_before_writing(scratch):
+    """Adversarial where: verify creates and marks the root without the
+    sandbox's work-tree refusal, so a root passed inside a repository writes
+    the marker into the project's own files, and a root at the work tree's
+    top would hand its folders to the orphan sweep. A root under a fixture
+    git repository must be refused before anything is written, leaving the
+    repository byte-identical."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(scratch, "repos/owner__name", 1)
+    repos_dir = scratch / "repos"
+    inside = repo / "sub-root"
+    before = worktree_bytes(repo)
+    row = make_row(base_sha, fix_patch, test_patch)
+    with pytest.raises(mine.sandbox.Refused):
+        mine.verify(
+            row, repos_dir, root=inside,
+            install_command=INSTALL_COMMAND, test_command=TEST_COMMAND,
+        )
+    assert worktree_bytes(repo) == before, (
+        "the repository changed under a verification whose root sits inside it"
+    )
+
+
+def test_verification_never_deletes_the_source_clones_under_its_root(scratch):
+    """Adversarial where: the orphan sweep treats the --repos folder as an
+    abandoned copy when it sits under the marked root, deleting the local
+    clones the verification reads from and then blaming a missing clone. The
+    verification must either refuse the layout or keep the row, and the
+    clones must stay byte-identical either way."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(scratch, "repos/owner__name", 1)
+    root = scratch / "mine-root"
+    root.mkdir()
+    clones = root / "clones"
+    shutil.copytree(scratch / "repos" / "owner__name", clones / "owner__name")
+    before = worktree_bytes(clones / "owner__name")
+    row = make_row(base_sha, fix_patch, test_patch)
+    refused = False
+    try:
+        result = mine.verify(
+            row, clones, root=root,
+            install_command=INSTALL_COMMAND, test_command=TEST_COMMAND,
+        )
+    except mine.sandbox.Refused:
+        refused = True
+        result = None
+    assert (clones / "owner__name").exists(), (
+        "the verification deleted the source clone it reads from"
+    )
+    assert worktree_bytes(clones / "owner__name") == before, (
+        "the source clone changed under the verification"
+    )
+    if not refused:
+        assert result["verdict"] == "kept", (
+            f"the clone survived but the row was not kept: {result!r}"
+        )
+
+
+def test_a_killed_verification_leaves_no_transient_patch_file_for_the_next_start(scratch):
+    """Adversarial where: the transient patch file _apply_patch writes beside
+    the copy holds the fix text, and a killed run leaves it on disk because
+    the startup sweep removes only copy folders. A planted <copy>.apply.patch
+    sibling under the marked root must be gone after the next verification
+    starts, so the fix never outlives its run."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(scratch, "repos/owner__name", 1)
+    repos_dir = scratch / "repos"
+    root = scratch / "mine-root"
+    root.mkdir()
+    leftover = root / "verify-deadbeef.apply.patch"
+    write(leftover, fix_patch)
+    row = make_row(base_sha, fix_patch, test_patch)
+    result = mine.verify(
+        row, repos_dir, root=root,
+        install_command=INSTALL_COMMAND, test_command=TEST_COMMAND,
+    )
+    assert result["verdict"] == "kept", f"verification failed: {result!r}"
+    assert not leftover.exists(), (
+        "the killed run's transient patch file survived the next start"
+    )
+    assert_no_copy_folders(root)
+
+
+def failing_gh_source():
+    """The fake gh program for the failing-call tests: the call named by the
+    FAKE_GH_FAIL environment variable exits 22 with stderr before answering,
+    so a failed call is never read as an empty answer."""
+    return (
+        "import json\n"
+        "import os\n"
+        "import sys\n"
+        "\n"
+        "args = sys.argv[1:]\n"
+        "data = json.loads(os.environ['FAKE_GH_DATA'])\n"
+        "fail = os.environ['FAKE_GH_FAIL']\n"
+        "\n"
+        "\n"
+        "def emit(value):\n"
+        "    print(json.dumps(value))\n"
+        "    raise SystemExit(0)\n"
+        "\n"
+        "\n"
+        "if len(args) >= 2 and args[:2] == ['api', 'rate_limit']:\n"
+        "    if fail == 'rate_limit':\n"
+        "        print('boom: rate limit refused', file=sys.stderr)\n"
+        "        raise SystemExit(22)\n"
+        "    emit(data.get('rate_limit', {'resources': {'search': {'remaining': 10}}}))\n"
+        "if len(args) >= 2 and args[:2] == ['search', 'prs']:\n"
+        "    if fail == 'search':\n"
+        "        print('boom: search refused', file=sys.stderr)\n"
+        "        raise SystemExit(22)\n"
+        "    emit(data.get('search', []))\n"
+        "emit({})\n"
+    )
+
+
+@pytest.mark.parametrize("fail", ["rate_limit", "search"], ids=["rate-limit", "search"])
+def test_a_failing_gh_call_fails_the_run_with_a_named_error(scratch, monkeypatch, fail):
+    """Adversarial where: a gh call that exits nonzero is read as an empty
+    answer, so a failed search silently yields an empty pool or a failed
+    rate-limit read lets the run search anyway. Either failure must raise a
+    RuntimeError naming the call and its stderr before any result is
+    returned."""
+    issue = gh_issue(17, "2026-07-15T08:00:00Z", "Problem for issue 17")
+    pr = gh_pr(71, "2026-07-01T00:00:00Z", issue=issue)
+    data = gh_payload([(pr, issue, gh_files(SOURCE_DIFF, TEST_DIFF))])
+    script = scratch / f"fake-gh-fail-{fail}.py"
+    script.write_text(failing_gh_source(), encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    monkeypatch.setenv("FAKE_GH_FAIL", fail)
+    with pytest.raises(RuntimeError) as caught:
+        mine.candidates([sys.executable, str(script)])
+    message = str(caught.value)
+    assert "boom" in message, f"the failure did not carry the gh stderr: {message!r}"
+    assert "rate_limit" in message if fail == "rate_limit" else "search prs" in message, (
+        f"the failure does not name the failing call: {message!r}"
+    )
+
+
+def test_exhausted_rate_limit_exits_two_and_writes_no_candidate_file(scratch, monkeypatch, capsys):
+    """Adversarial where: the RateLimited stop surfaces as a success or a
+    generic failure, so the batch wrapper cannot tell a spent budget from a
+    mined pool, or an empty out file overwrites an earlier pool. The CLI
+    must exit 2, name the rate limit on stderr, and leave the out file
+    unwritten."""
+    data = {"rate_limit": {"resources": {"search": {"remaining": 0}}}}
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    out = scratch / "rl-rows.jsonl"
+    rc = mine.main(["candidates", "--out", str(out), "--gh", sys.executable, str(script)])
+    captured = capsys.readouterr()
+    assert rc == 2, f"expected exit 2 for a spent rate limit, got {rc}"
+    assert "rate" in captured.err.lower(), f"stderr does not name the rate limit: {captured.err!r}"
+    assert not out.exists(), "an empty candidates file was written despite the rate limit"
+
+
+def test_cli_cutoff_is_honored_at_the_exact_boundary(scratch, monkeypatch):
+    """Adversarial where: the --cutoff flag is parsed but never used, so the
+    CLI silently mines against the shipped default while the operator
+    believes a different window. Two rows against --cutoff 2026-08-01: a
+    pull request opened exactly on the day is skipped and one opened the day
+    after is kept."""
+    issue = gh_issue(17, "2026-08-15T08:00:00Z", "Problem for issue 17")
+    data = gh_payload([
+        (gh_pr(91, "2026-08-01T00:00:00Z", issue=issue), issue, gh_files(SOURCE_DIFF, TEST_DIFF)),
+        (gh_pr(92, "2026-08-02T00:00:00Z", issue=issue), issue, gh_files(SOURCE_DIFF, TEST_DIFF)),
+    ])
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    out = scratch / "cutoff-rows.jsonl"
+    rc = mine.main([
+        "candidates", "--out", str(out), "--cutoff", "2026-08-01",
+        "--gh", sys.executable, str(script),
+    ])
+    assert rc == 0, f"the CLI run failed: rc={rc}"
+    rows = [
+        json.loads(line)
+        for line in out.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(rows) == 1, f"expected only the post-cutoff pull request, got {rows!r}"
+    assert "17" in rows[0]["instance_id"]
+    skips_path = Path(str(out)).with_suffix(".skips.jsonl")
+    skips = [
+        json.loads(line)
+        for line in skips_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert any("91" in str(skip.get("reason")) for skip in skips), (
+        f"the boundary-day pull request was not skipped: {skips!r}"
+    )
+
+
+def test_a_test_command_writing_non_utf8_bytes_does_not_crash_the_verification(scratch):
+    """Adversarial where: the proving test writes bytes outside UTF-8 to
+    stderr and the capture decodes strictly, so a verifier crash on a
+    binary-stderr project skips a valid candidate or kills the batch. The
+    verification must complete with a rejected verdict and a text reason
+    carrying replacement characters, never a decode error."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(scratch, "repos/owner__name", 1)
+    repos_dir = scratch / "repos"
+    root = scratch / "mine-root"
+    root.mkdir()
+    row = make_row(base_sha, fix_patch, test_patch)
+    bad_test = [
+        sys.executable, "-c",
+        "import sys; sys.stderr.buffer.write(bytes([0xff, 0xfe])); sys.exit(3)",
+    ]
+    result = mine.verify(
+        row, repos_dir, root=root,
+        install_command=INSTALL_COMMAND, test_command=bad_test,
+    )
+    assert result["verdict"] == "rejected", f"verdict: {result!r}"
+    reason = result["reason"]
+    assert isinstance(reason, str) and reason.strip(), f"a rejected verdict without a reason: {result!r}"
+    assert "\ufffd" in reason, f"the reason kept the raw bytes: {reason!r}"
+    assert_no_copy_folders(root)
