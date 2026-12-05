@@ -133,8 +133,9 @@ def candidates(gh_command, *, cutoff=CUTOFF):
     issue's opening date as gh reported it). Each skip is a dict whose
     non-empty reason names the pull request and why it was skipped: opened
     on or before the cutoff, closing no issue, closing an issue opened on or
-    before the cutoff, changing no test file or no source file, or an issue
-    an earlier pull request in the same search already mined.
+    before the cutoff, changing no test file or no source file, carrying a
+    changed file whose diff has no readable filename, or an issue an earlier
+    pull request in the same search already mined.
     """
     rows = []
     skips = []
@@ -230,6 +231,7 @@ def candidates(gh_command, *, cutoff=CUTOFF):
             files = []
         source_patches = []
         test_patches = []
+        unreadable_filename = False
         for changed in files:
             if not isinstance(changed, dict):
                 continue
@@ -238,10 +240,25 @@ def candidates(gh_command, *, cutoff=CUTOFF):
             patch_text = changed.get("patch")
             if not isinstance(patch_text, str) or not patch_text:
                 continue
-            if _is_test_file(changed.get("filename")):
+            filename = changed.get("filename")
+            # A diff whose file has no readable filename cannot be put on
+            # the source or the test side; a proving test misfiled as source
+            # would reach grading as the fix. The pull request is skipped.
+            if not isinstance(filename, str) or not filename:
+                unreadable_filename = True
+                break
+            if _is_test_file(filename):
                 test_patches.append(patch_text)
             else:
                 source_patches.append(patch_text)
+        if unreadable_filename:
+            skips.append(_skip(
+                number, repo,
+                f"carries a changed file whose diff has no readable "
+                f"filename ({filename!r}), so it cannot be classified as a "
+                f"source or test change",
+            ))
+            continue
         if not source_patches:
             skips.append(_skip(number, repo, "changes no source file"))
             continue
@@ -296,10 +313,11 @@ def _run(command, cwd):
 def _apply_patch(copy, patch_text):
     """Apply one patch to the copy's worktree with git apply.
 
-    The patch text sits in a transient file beside the copy, the same shape
-    the replay driver uses, and the file is gone before the call returns.
+    The patch text sits in a transient file inside the copy's own folder,
+    so a killed run leaves it where the startup sweep removes it with the
+    copy, and the file is gone before the call returns.
     """
-    patch_path = copy.parent / (copy.name + ".apply.patch")
+    patch_path = copy / (copy.name + ".apply.patch")
     try:
         patch_path.write_text(str(patch_text), encoding="utf-8")
     except OSError as error:
@@ -313,26 +331,58 @@ def _apply_patch(copy, patch_text):
             pass
 
 
+def _sweep_patch_files(root):
+    """Delete stray transient patch files directly under `root`.
+
+    The patch file lives inside its copy, so the orphan sweep removes it
+    with the copy; a stray patch file directly under `root` is removed here
+    too, so the fix text never outlives its run. Refuses a root without the
+    marker before touching anything.
+    """
+    root = Path(root)
+    if not (root / sandbox.MARKER).is_file():
+        raise sandbox.Refused(f"{root} is not a marked root")
+    for stray in root.glob("*.apply.patch"):
+        if not stray.is_file():
+            continue
+        try:
+            stray.unlink()
+        except OSError:
+            pass
+
+
 def verify(row, repos_dir, *, root, install_command, test_command):
     """Verify one candidate's proving test in a throwaway copy.
 
     At the start, every direct-child copy folder under `root` with no live
-    progress entry is deleted, so a killed run leaves nothing for the next;
+    progress entry is deleted, so a killed run leaves nothing for the next,
+    and stray transient patch files beside the copies are removed too;
     `root` is a marked root, created and marked here when it does not exist.
-    Then the row's repository is cloned from `repos_dir`, the row's `repo`
-    with "/" mapped to "__", at `base_commit`, the test patch is applied,
-    `install_command` and `test_command` run with the copy as the working
-    directory, and the fix patch is applied before the second test run. A
-    test that passes on the base commit is rejected as not proving the fix;
-    a test that still fails with the fix applied is rejected; an environment
-    that cannot be built is skipped with its reason; a test that fails
-    before and passes after is kept. The copy is removed before returning
-    and the source repository is never modified.
+    Refuses, before anything is written, a root inside a git work tree and a
+    clones folder inside the root, which the startup sweep would delete.
+    Then the row's repository is cloned from `repos_dir`, the row's
+    `repo` with "/" mapped to "__", at `base_commit`, the test patch is
+    applied, `install_command` and `test_command` run with the copy as the
+    working directory, and the fix patch is applied before the second test
+    run. A test that passes on the base commit is rejected as not proving
+    the fix; a test that still fails with the fix applied is rejected; an
+    environment that cannot be built is skipped with its reason; a test that
+    fails before and passes after is kept. The copy is removed before
+    returning and the source repository is never modified.
 
     Returns {"verdict": "kept" | "rejected" | "skipped", "reason": str or
     None}.
     """
     root = Path(os.path.abspath(root))
+    if sandbox._inside_git_work_tree(root):
+        raise sandbox.Refused(f"{root} is inside a git work tree")
+    root_real = Path(os.path.normcase(os.path.realpath(str(root))))
+    clones_real = Path(os.path.normcase(os.path.realpath(os.path.abspath(repos_dir))))
+    if root_real == clones_real or root_real in clones_real.parents:
+        raise sandbox.Refused(
+            f"the clones folder {repos_dir} sits inside the marked root "
+            f"{root}, where the startup sweep would delete it"
+        )
     root.mkdir(parents=True, exist_ok=True)
     if not (root / sandbox.MARKER).is_file():
         (root / sandbox.MARKER).write_text(
@@ -340,6 +390,7 @@ def verify(row, repos_dir, *, root, install_command, test_command):
             encoding="utf-8",
         )
     sandbox.cleanup_orphans(root)
+    _sweep_patch_files(root)
     copy = root / (
         f"verify-{sandbox._safe_name(str(row.get('instance_id', 'bug')))}"
         f"-{secrets.token_hex(4)}"
