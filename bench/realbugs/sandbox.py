@@ -18,18 +18,23 @@ refusing anything but a direct child of a marked root.
 Two rules keep the proof workable and are stated here for readers of this
 file:
 
-- The repository's own `.git` directory is excluded from the manifest. Git
-  rewrites its index on ordinary status calls, so hashing `.git` would fail
-  every run, and git's change listing would miss bytes changed inside ignored
-  paths and bytes changed and restored. The manifest therefore hashes the
-  worktree itself, byte for byte, and never trusts `git status`.
+- Only the copy's own top-level `.git` directory is excluded from the
+  manifest. Git rewrites its index on ordinary status calls, so hashing
+  `.git` would fail every run, and git's change listing would miss bytes
+  changed inside ignored paths and bytes changed and restored. The manifest
+  therefore hashes the worktree itself, byte for byte, and never trusts
+  `git status`; a `.git` folder nested anywhere else is project content and
+  is hashed, and directory links are walked through, so a write that escapes
+  the copy through a planted link fails the proof under the link's name.
 - The per-copy progress file is excluded from the manifest. It is harness
   state, like `.git`, not project state: replay appends progress entries to
   it while the project's files must stay untouched.
 
 `prepare` refuses a root inside any git work tree, a root with a `CLAUDE.md`
-or `CLAUDE.local.md` in it or any folder above it, and a bug id the pool does
-not carry. Every refusal happens before anything is written.
+or `CLAUDE.local.md` in it or any folder above it, a bug id the pool does
+not carry, a repository or patch field that is not text, and a pre-fix
+commit that is not a full commit hash. These refusals happen before anything
+is written.
 """
 
 import argparse
@@ -58,6 +63,7 @@ DEFAULT_ROOT = (
     Path("C:/compass-realbugs") if sys.platform == "win32" else Path("/var/tmp/compass-realbugs")
 )
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
+FULL_COMMIT_HASH = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _HASH_BLOCK = 64 * 1024
 
 
@@ -224,8 +230,9 @@ def prepare(pool_path, bug_id, root):
     Returns the agent-facing copy, a repository whose history ends at the
     pre-fix commit, and the grading copy holding the row's fix and test
     patches. Refuses, before touching the disk, a root inside any git work
-    tree, a root with a memory file in or above it, and a bug id the pool does
-    not carry.
+    tree, a root with a memory file in or above it, a bug id the pool does
+    not carry, a repository or patch field that is not text, and a pre-fix
+    commit that is not a full commit hash.
     """
     root = Path(os.path.abspath(root))
     if _inside_git_work_tree(root):
@@ -243,9 +250,13 @@ def prepare(pool_path, bug_id, root):
     pre_fix_commit = row.get("pre_fix_commit")
     if not repository or not pre_fix_commit:
         raise Refused(f"the pool row for {bug_id} lacks its repository or pre-fix commit")
+    if not isinstance(repository, str):
+        raise Refused(f"the pool row for {bug_id} carries a repository that is not a text path")
+    if not isinstance(pre_fix_commit, str) or FULL_COMMIT_HASH.fullmatch(pre_fix_commit) is None:
+        raise Refused(f"the pool row for {bug_id} carries a pre-fix commit that is not a full hash")
     for name in ("fix_patch", "test_patch"):
-        if row.get(name) is None:
-            raise Refused(f"the pool row for {bug_id} lacks {name}")
+        if not isinstance(row.get(name), str):
+            raise Refused(f"the pool row for {bug_id} lacks a text {name}")
     source = Path(repository)
     if not source.is_absolute():
         source = Path(pool_path).resolve().parent / source
@@ -285,18 +296,38 @@ def _sha256_file(path):
 def _worktree_hashes(copy):
     """{relative posix path: sha256 hex} for every worktree file, `.git` excluded.
 
-    Ignored paths are covered, because the walk reads the folder directly and
-    never asks git which files it tracks. The per-copy progress file is
-    excluded too: it is harness state that grows during a run while the
-    project's files must stay untouched.
+    The walk reads the folder directly and never asks git which files it
+    tracks, so ignored paths are covered. Only the copy's own top-level
+    `.git` is excluded; the per-copy progress file is excluded too, as
+    harness state. Directory links are walked through under a visited set of
+    real paths, so a write that escapes the copy through a planted link still
+    fails the proof, named under the link's own path.
     """
+    copy = Path(copy)
     hashes = {}
-    for path in sorted(Path(copy).rglob("*")):
-        relative = path.relative_to(copy)
-        if ".git" in relative.parts or relative.as_posix() == PROGRESS_FILE:
-            continue
-        if path.is_file():
-            hashes[relative.as_posix()] = _sha256_file(path)
+    visited = set()
+
+    def walk(folder, top):
+        real = os.path.normcase(os.path.realpath(str(folder)))
+        if real in visited:
+            return
+        visited.add(real)
+        try:
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            if top and entry.name == ".git":
+                continue
+            relative = Path(entry.path).relative_to(copy)
+            if relative.as_posix() == PROGRESS_FILE:
+                continue
+            if entry.is_file():
+                hashes[relative.as_posix()] = _sha256_file(entry.path)
+            elif entry.is_dir():
+                walk(entry.path, False)
+
+    walk(copy, True)
     return hashes
 
 
@@ -349,10 +380,15 @@ def prove_untouched(copy, manifest):
 def cleanup_orphans(root):
     """Delete every direct-child copy under `root` with no live progress entry.
 
-    A copy is a folder with its own `.git` directory; a live progress entry is
-    at least one non-blank line in the per-copy progress file. Folders that
-    are not copies and copies with a live entry are kept. Refuses a root
-    without the marker before touching anything.
+    A copy is a folder with its own `.git` directory, a `.git` file (a gitdir
+    pointer), or the nested worktree a killed copy leaves behind once its
+    `.git` directory is gone: a folder holding at least one subfolder. A flat
+    folder with no `.git` is not provably a copy and is kept, which keeps a
+    stray folder safe and leaves a flat killed copy in place, since without
+    git metadata nothing separates the two. Grading copies, named with the
+    `-grading` suffix, are never swept. A live progress entry is at least one
+    non-blank line in the per-copy progress file. Refuses a root without the
+    marker before touching anything.
     """
     root = Path(os.path.abspath(root))
     if not (root / MARKER).is_file():
@@ -360,7 +396,11 @@ def cleanup_orphans(root):
     for child in root.iterdir():
         if not child.is_dir() or _is_link(child):
             continue
-        if not (child / ".git").is_dir():
+        if child.name.endswith("-grading"):
+            continue
+        if not (child / ".git").exists() and not any(
+            entry.is_dir() for entry in child.iterdir()
+        ):
             continue
         progress = child / PROGRESS_FILE
         if progress.is_file() and any(
@@ -398,19 +438,24 @@ def _build_parser():
     parser = argparse.ArgumentParser(
         prog="sandbox.py", description="Blind throwaway real-bug copies and their untouched proof.",
     )
-    parser.add_argument("--root", default=str(DEFAULT_ROOT), help="marked root holding the copies")
+    root_default = str(DEFAULT_ROOT)
+    root_help = "marked root holding the copies"
+    parser.add_argument("--root", default=root_default, help=root_help)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    prepare = verbs.add_parser("prepare", help="clone a bug at its pre-fix commit and write the grading copy")
-    prepare.add_argument("--pool", required=True, help="pool JSONL written by pool.py")
-    prepare.add_argument("--bug", required=True, help="issue id of the row to prepare")
+    prepare_parser = verbs.add_parser("prepare", help="clone a bug at its pre-fix commit and write the grading copy")
+    prepare_parser.add_argument("--pool", required=True, help="pool JSONL written by pool.py")
+    prepare_parser.add_argument("--bug", required=True, help="issue id of the row to prepare")
+    prepare_parser.add_argument("--root", default=root_default, help=root_help)
     manifest = verbs.add_parser("manifest", help="record the per-file hash manifest of a copy")
     manifest.add_argument("--copy", required=True, help="the copy to hash")
     prove = verbs.add_parser("prove", help="verify a copy against its recorded manifest")
     prove.add_argument("--copy", required=True, help="the copy to verify")
     prove.add_argument("--manifest", default=None, help="manifest file (default: the sibling of the copy)")
-    verbs.add_parser("cleanup", help="delete copies with no live progress entry")
-    discard = verbs.add_parser("discard", help="delete one copy inside the marked root")
-    discard.add_argument("path", help="the copy to delete")
+    cleanup = verbs.add_parser("cleanup", help="delete copies with no live progress entry")
+    cleanup.add_argument("--root", default=root_default, help=root_help)
+    discard_parser = verbs.add_parser("discard", help="delete one copy inside the marked root")
+    discard_parser.add_argument("path", help="the copy to delete")
+    discard_parser.add_argument("--root", default=root_default, help=root_help)
     return parser
 
 
