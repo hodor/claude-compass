@@ -117,14 +117,25 @@ class WriterError(Exception):
 
 
 def _read_pool(pool_path):
-    """The pool rows, one JSON object per line; blank lines are skipped."""
+    """The pool rows, one JSON object per line; blank lines are skipped.
+
+    The manifest is decoded strictly: bytes that are not UTF-8 fail the
+    write with a named WriterError, never a silent U+FFFD replacement, so a
+    corrupted manifest cannot become tasks full of replacement characters.
+    """
     path = Path(pool_path)
     if not path.is_file():
         raise WriterError(f"the pool {path} cannot be read")
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise WriterError(f"the pool {path} cannot be read: {error}") from error
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise WriterError(f"the pool {path} is not UTF-8: {error}") from error
     rows = []
-    for number, line in enumerate(
-        path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
-    ):
+    for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         try:
@@ -175,14 +186,16 @@ def _safe_name(name):
 def _heading_cue(line):
     """The cue class a line names, or None when it is not a section heading.
 
-    A heading is a line whose text, after leading markdown heading markers, a
-    trailing colon and inline emphasis are stripped, equals one of the known
-    heading phrases. The whole line must match, so a paragraph that begins
-    with the word is not mistaken for the start of a section.
+    A heading is a line whose text, after leading markdown heading markers,
+    a trailing colon and inline emphasis are stripped, equals one of the
+    known heading phrases. The colon may sit inside or outside the emphasis
+    markers, so each is stripped in either order. The whole line must match,
+    so a paragraph that begins with the word is not mistaken for the start
+    of a section.
     """
-    text = line.strip()
-    text = re.sub(r"^(?:#{1,6}\s+)?", "", text)
-    text = text.strip()
+    text = re.sub(r"^(?:#{1,6}\s+)?", "", line.strip()).strip()
+    if text.endswith(":"):
+        text = text[:-1].strip()
     if text.startswith("**") and text.endswith("**") and len(text) > 4:
         text = text[2:-2].strip()
     elif text.startswith("*") and text.endswith("*") and len(text) > 2:
@@ -281,31 +294,51 @@ def writer_prompt(row, drop_cue=None):
     )
 
 
+def _plain_heading(text, phrase):
+    """True when `text` is the phrase alone, case-insensitive, an optional
+    trailing colon allowed. Emphasis-wrapped headings do not match: the
+    prompt asked for plain headings, and a decorated reply's parts are not
+    reliably nameable."""
+    return re.fullmatch(re.escape(phrase) + r"\s*:?", text, flags=re.IGNORECASE) is not None
+
+
 def _split_live_reply(reply):
     """(description, criteria) parsed from a live writer's reply.
 
     The prompt asks for a `Task:` line and an `Acceptance criteria:` block.
-    When the reply does not carry both parts, the whole reply becomes the
-    criteria section and the template description stays, so a live run is
-    never blocked by a writer that reworded its headings.
+    The split lands on the first line that is a plain acceptance-criteria
+    heading, so a task line that merely mentions the phrase keeps its whole
+    text and the criteria start under the heading. When the reply carries no
+    such heading, or the heading carries no criteria under it, the whole
+    reply becomes the criteria section and the template description stays,
+    so a live run is never blocked by a writer that reworded or decorated
+    its headings.
     """
     text = reply.strip()
-    lower = text.lower()
-    marker = "acceptance criteria"
-    index = lower.find(marker)
     description = TEMPLATE_DESCRIPTION
     criteria = text
-    if index >= 0:
-        head, tail = text[:index].strip(), text[index:].strip()
-        if head.lower().startswith("task:"):
-            first = head.splitlines()[0][len("task:"):].strip()
-            if first:
-                description = first
-        if tail.lower().startswith(marker):
-            rest = tail[len(marker):].lstrip(": -").strip()
-            if rest:
-                criteria = rest
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not _plain_heading(line.strip(), "acceptance criteria"):
+            continue
+        tail = "\n".join(lines[index + 1 :]).strip()
+        if not tail:
+            break
+        head = "\n".join(lines[:index]).strip()
+        first = head.splitlines()[0] if head else ""
+        if first.lower().startswith("task:"):
+            value = first[len("task:"):].strip()
+            if value:
+                description = value
+        criteria = tail
+        break
     return description, criteria
+
+
+def _one_line(value):
+    """The value with every whitespace run replaced by one hyphen, so a
+    frontmatter field or task line built from it stays on one line."""
+    return re.sub(r"\s+", "-", str(value))
 
 
 def build_task(instance_id, repo, issue_text, writer_model, drop_cue=None, live_reply=None):
@@ -313,11 +346,15 @@ def build_task(instance_id, repo, issue_text, writer_model, drop_cue=None, live_
 
     Frontmatter names the issue, the arm label fixed at construction, the
     writer model and whether a live writer or the template wrote the body.
-    The body carries the task line in the planner's format, the issue's own
-    text, acceptance criteria and verification bullets. The pool fields
-    carrying the fix, its test or later commits never reach this function.
+    Every row field interpolated into the file is flattened to one line
+    first, so no field can inject extra frontmatter or task lines. The body
+    carries the task line in the planner's format, the issue's own text,
+    acceptance criteria and verification bullets. The pool fields carrying
+    the fix, its test or later commits never reach this function.
     """
-    repo = str(repo or "")
+    instance_id = _one_line(instance_id)
+    repo = _one_line(repo or "")
+    writer_model = _one_line(writer_model)
     label = _arm_label(drop_cue)
     if live_reply is None:
         kind = "template"
@@ -403,18 +440,20 @@ def write(pool_path, out_dir, writer_model, drop_cue=None, live=False):
             name = f"{_safe_name(instance_id)}-{counter}"
         used.add(name)
         path = out / (name + ".md")
-        path.write_text(
-            build_task(
-                instance_id,
-                repo,
-                remove_cue(problem, drop_cue) if drop_cue is not None else problem,
-                writer_model,
-                drop_cue,
-                live_reply,
-            ),
-            encoding="utf-8",
-            newline="\n",
+        text = build_task(
+            instance_id,
+            repo,
+            remove_cue(problem, drop_cue) if drop_cue is not None else problem,
+            writer_model,
+            drop_cue,
+            live_reply,
         )
+        try:
+            path.write_text(text, encoding="utf-8", newline="\n")
+        except UnicodeEncodeError as error:
+            raise WriterError(
+                f"the pool row {number} cannot be written as UTF-8: {error}"
+            ) from error
         written += 1
     return {"read": len(rows), "written": written, "out": str(out)}
 
