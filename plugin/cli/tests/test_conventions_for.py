@@ -16,7 +16,8 @@ repository's own store.
 Adversarial themes: the answer is the union of every active entry whose
 globs cover a path, each entry once, with the rule text; draft and
 retired entries never load even when their globs match; a path nothing
-covers is an empty answer that exits 0.
+covers is an empty answer that exits 0; the fetch answers the absolute,
+backslash and dot-prefixed spellings tools report for one file alike.
 """
 
 import io
@@ -247,6 +248,34 @@ class ForTests(unittest.TestCase):
             self.assertIn(f"CONV-92{n}", out)
             self.assertEqual(out.count(f"CONV-92{n}"), 1)
             self.assertIn(f"Rule number {n} holds its own sentence.", out)
+
+    def test_for_answers_absolute_backslash_and_dot_prefixed_spellings_the_same(self):
+        """Adversarial where: `--for` takes paths the way tools report
+        them. The absolute Windows spelling, the forward-slash spelling
+        and a `./` relative of one file must each return the same union;
+        an implementation that matches only one form silently drops the
+        governed rules for the others."""
+        root = self._store_vault(FOR_STORE)
+        governed = root.parent / "src" / "main.py"
+        spellings = {
+            "backslash absolute": str(governed).replace("/", "\\"),
+            "forward-slash absolute": governed.as_posix(),
+            "dot-prefixed relative": "./src/main.py",
+        }
+        for name, spelling in spellings.items():
+            with self.subTest(name=name):
+                code, out, err = run_cli(["conventions", "--for", spelling])
+                self.assertEqual(code, 0, err)
+                for conv_id in ("CONV-901", "CONV-903"):
+                    self.assertIn(conv_id, out)
+                    self.assertEqual(out.count(conv_id), 1)
+                for conv_id in ("CONV-902", "CONV-904", "CONV-905", "CONV-906"):
+                    self.assertNotIn(conv_id, out)
+                for body in (
+                    "Local variable names use snake_case.",
+                    "Every source file ends with one newline.",
+                ):
+                    self.assertIn(body, out)
 
 
 if __name__ == "__main__":

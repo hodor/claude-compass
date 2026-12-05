@@ -20,7 +20,10 @@ session per agent; draft, retired, unmatched and malformed input prints
 nothing and exits 0; a compaction clears the memory and its state block
 names the ids it forgets; the injected block is capped and names its
 overflow by id with the fetch command; the manifest registers the hook
-for Read, Edit, Write and MultiEdit.
+for Read, Edit, Write and MultiEdit; the once-per-session promise holds
+through the cap, the memory keeps the recently written sessions, a
+corrupted memory file reinjects instead of blocking, and the host's path
+spelling never changes what fetches.
 """
 
 import contextlib
@@ -428,6 +431,198 @@ class HookCapTests(unittest.TestCase):
         self.assertIn("conventions --for", out)
         self.assertGreaterEqual(present, 1)
         self.assertLess(present, len(markers))
+
+    def _boundary_entry(self, n, marker, cost_tokens):
+        """One active entry whose printed block costs exactly `cost_tokens`
+        of the len//4 token counter, with `marker` inside its body."""
+        conv_id = f"CONV-93{n}"
+        summary = f"rule number {n}"
+        head = f"{conv_id} (mechanical): {summary}\n"
+        body_len = max(cost_tokens * 4 - len(head) - 1, len(marker))
+        body = marker + "x" * (body_len - len(marker))
+        return entry_text(conv_id, "active", "mechanical", '[src/**]', summary, body)
+
+    def _check_boundary_row(self, first_cost, second_cost):
+        root = make_vault(self)
+        with_vault_env(self, root)
+        write(root, "conventions/CONV-931-one.md",
+              self._boundary_entry(1, "boundary-1", first_cost))
+        write(root, "conventions/CONV-932-two.md",
+              self._boundary_entry(2, "boundary-2", second_cost))
+        governed = write(root.parent, "src/main.py", "# main\n")
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(governed))
+        )
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_the_cap_boundary_injects_at_the_budget_and_names_past_it(self):
+        """Adversarial where: the 600-token cap is a boundary. An entry
+        whose cost lands exactly on the remaining budget injects, and the
+        first entry that would pass it is named by id instead; a one-off
+        comparison at the line drops an entry that fits or injects one
+        that does not."""
+        cases = {
+            "the second entry lands exactly on the budget": (
+                lambda: self._assert_both_injected(579, 12)
+            ),
+            "the second entry is one token past the budget": (
+                lambda: self._assert_second_named(580, 12)
+            ),
+            "the second entry fits with one token of room": (
+                lambda: self._assert_both_injected(578, 12)
+            ),
+        }
+        check_rows(self, cases)
+
+    def _assert_both_injected(self, first_cost, second_cost):
+        out = self._check_boundary_row(first_cost, second_cost)
+        self.assertIn("boundary-1", out)
+        self.assertIn("boundary-2", out)
+        self.assertNotIn("More matching conventions", out)
+
+    def _assert_second_named(self, first_cost, second_cost):
+        out = self._check_boundary_row(first_cost, second_cost)
+        self.assertIn("boundary-1", out)
+        self.assertNotIn("boundary-2", out)
+        self.assertIn("CONV-932", out)
+        self.assertIn("More matching conventions", out)
+
+
+class HookMemoryEdgeTests(unittest.TestCase):
+    """The fetch's own memory branches: the cap and memory interaction,
+    the state-file trim, the corrupted-file path and the touched path's
+    spelling, each pinned against the behavior the plan promises."""
+
+    def _project(self, entries):
+        root = make_vault(self)
+        with_vault_env(self, root)
+        for name, text in entries.items():
+            write(root, f"conventions/{name}", text)
+        governed = write(root.parent, "src/main.py", "# main\n")
+        return root, governed
+
+    def test_a_repeat_touch_after_a_capped_injection_injects_nothing(self):
+        """Adversarial where: the once-per-session promise holds through
+        the cap. The first touch injects what fits and names the rest by
+        id; a second touch of the same file must inject nothing. An
+        implementation that records only the injected ids as seen
+        re-injects the named rules on the next touch, so a repeat touch
+        floods the context with text the cap already deferred."""
+        store = {}
+        for n in range(1, 9):
+            conv_id = f"CONV-92{n}"
+            body = f"cap-marker-{n} " + "rule sentence " * 40 + f"closing-{n}"
+            store[f"{conv_id}-rule-{n}.md"] = entry_text(
+                conv_id, "active", "mechanical", '[src/**]',
+                f"rule number {n}", body,
+            )
+        root, governed = self._project(store)
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(governed))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("More matching conventions", out)
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(governed))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+
+    def test_writing_the_oldest_session_again_keeps_it_when_a_new_one_arrives(self):
+        """Adversarial where: the memory file keeps the most recently
+        written sessions. After fifty sessions fill the memory, writing
+        the first one again and then adding a fifty-first must evict the
+        second session, never the one just written; an implementation
+        that trims by insertion order drops an active session and its
+        next touch re-injects rules that session already saw."""
+        import convlib
+        root, _ = self._project(HOOK_STORE)
+        for n in range(50):
+            convlib.remember_injected(root, f"session-{n:02d}", None, [f"CONV-9{n:02d}"])
+        convlib.remember_injected(root, "session-00", None, ["CONV-900"])
+        convlib.remember_injected(root, "session-50", None, ["CONV-950"])
+        self.assertEqual(convlib.injected_ids(root, "session-00", None), {"CONV-900"})
+        self.assertEqual(convlib.injected_ids(root, "session-01", None), set())
+
+    def _event_with_path(self, path_text):
+        event = hook_event(self.governed)
+        event["tool_input"]["file_path"] = path_text
+        return json.dumps(event)
+
+    def test_backslash_absolute_and_dot_prefixed_spellings_fetch_the_same_rules(self):
+        """Adversarial where: the event's path spelling is the host's, not
+        the store's. A Windows backslash path, a forward-slash absolute
+        path and a `./`-prefixed relative one are one file and must fetch
+        the same rules. An implementation that matches only the spelling
+        its fixtures use leaves every other host's touches blind."""
+        root, governed = self._project(HOOK_STORE)
+        self.governed = governed
+        cases = {
+            "backslash absolute": (
+                lambda: str(governed).replace("/", "\\")
+            ),
+            "forward-slash absolute": (
+                lambda: governed.as_posix()
+            ),
+            "dot-prefixed relative": (
+                lambda: "./" + governed.relative_to(root.parent).as_posix()
+            ),
+        }
+        for name, spelling in cases.items():
+            with self.subTest(name=name):
+                event = hook_event(self.governed, session=f"s-{name}")
+                event["tool_input"]["file_path"] = spelling()
+                code, out, err = run_hook(
+                    ["conventions", "--hook"], json.dumps(event)
+                )
+                self.assertEqual(code, 0, err)
+                self.assertIn("CONV-911", out)
+                for conv_id in ("CONV-912", "CONV-913", "CONV-914"):
+                    self.assertNotIn(conv_id, out)
+
+    def test_a_global_rule_covers_a_touch_outside_the_project(self):
+        """Adversarial where: a `**` rule governs every file, so a touched
+        file outside the project root still fetches it, and a folder rule
+        does not ride along. An implementation that drops outside paths
+        as unmatchable breaks the global rule's own promise on tools that
+        touch scratch or temp files."""
+        store = dict(HOOK_STORE)
+        store["CONV-915-global.md"] = entry_text(
+            "CONV-915", "active", "mechanical", '["**"]',
+            "global newline rule", "Every source file ends with one newline.",
+        )
+        root, _ = self._project(store)
+        outside = root.parent.parent / f"outside-{uuid.uuid4().hex}"
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, True)
+        scratch = write(outside, "scratch.txt", "# scratch\n")
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(scratch))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("CONV-915", out)
+        self.assertNotIn("CONV-911", out)
+
+    def test_a_corrupted_memory_file_injects_again_instead_of_blocking(self):
+        """Adversarial where: the injected-set state file is garbage (a
+        killed write, a hand edit). The next touch must treat the memory
+        as empty, inject once and record; an implementation that crashes
+        on an unparseable state file breaks every later tool call for the
+        session."""
+        root, governed = self._project(HOOK_STORE)
+        (root / "tmp").mkdir(exist_ok=True)
+        (root / "tmp" / "conventions-injected.json").write_text("{broken", encoding="utf-8")
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(governed))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("CONV-911", out)
+        code, out, err = run_hook(
+            ["conventions", "--hook"], json.dumps(hook_event(governed))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
 
 
 class ManifestTests(unittest.TestCase):
