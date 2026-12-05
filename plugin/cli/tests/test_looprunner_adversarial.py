@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -48,9 +49,18 @@ CODE_STUB_BODY = textwrap.dedent(
     n = 0
     while True:
         n += 1
+        final = os.path.join(calls, "call-%03d.json" % n)
+        # Reserve the call number with a partial file, then publish the complete
+        # record by renaming it into place. A reader globbing call-*.json never
+        # sees an empty or partial record, however slowly the disk writes. A
+        # number already published is skipped, so a later call never overwrites
+        # an earlier record.
+        if os.path.exists(final):
+            continue
+        partial = final + ".partial"
         try:
             fd = os.open(
-                os.path.join(calls, "call-%03d.json" % n),
+                partial,
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
             )
             break
@@ -67,6 +77,7 @@ CODE_STUB_BODY = textwrap.dedent(
             },
             fh,
         )
+    os.replace(partial, final)
     if plan.get("set_reading") is not None:
         with open(plan["reading_file"], "w", encoding="utf-8", newline="") as fh:
             fh.write(plan["set_reading"])
@@ -416,6 +427,41 @@ class ConcurrencyTests(AdvHarness):
         self.assertEqual(self.state(), "idle")
         self.assertNotIn("error", [r.get("type") for r in self.ledger()])
         self.assert_no_lock()
+
+    def test_a_call_record_is_never_visible_while_it_is_being_written(self):
+        """Adversarial where: the actuator stub publishes its call record by
+        creating call-NNN.json and filling it in place, so a reader that polls
+        the calls directory, as wait_for_call does, parses an empty or partial
+        file and dies with JSONDecodeError. The record must appear whole or not
+        at all, however large it is. The prompt is made megabytes wide so the
+        in-place write spans many polls, which makes the race reliable instead
+        of load-dependent."""
+        self.new_loop()
+        (self.loop_dir / "golden" / "big.md").write_text(
+            "x" * (4 * 1024 * 1024), encoding="utf-8"
+        )
+        self.set_code_stub("sys.stdout.buffer.write(envelope)")
+        errors = []
+        deadline = time.monotonic() + 60
+
+        def poll():
+            while time.monotonic() < deadline:
+                try:
+                    if len(self.calls()) >= 1:
+                        return
+                except ValueError as exc:
+                    errors.append(exc)
+                    return
+
+        reader = threading.Thread(target=poll, daemon=True)
+        reader.start()
+        try:
+            code, _out, err = self.iterate()
+        finally:
+            reader.join(timeout=60)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self.calls()), 1)
 
 
 class UtcDayLineTests(AdvHarness):

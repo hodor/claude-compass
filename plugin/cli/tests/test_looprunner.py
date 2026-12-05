@@ -138,9 +138,18 @@ STUB_BODY = textwrap.dedent(
     n = len(os.listdir(calls))
     while True:
         n += 1
+        final = os.path.join(calls, "call-%03d.json" % n)
+        # Reserve the call number with a partial file, then publish the complete
+        # record by renaming it into place. A reader globbing call-*.json never
+        # sees an empty or partial record, however slowly the disk writes. A
+        # number already published is skipped, so a later call never overwrites
+        # an earlier record.
+        if os.path.exists(final):
+            continue
+        partial = final + ".partial"
         try:
             fd = os.open(
-                os.path.join(calls, "call-%03d.json" % n),
+                partial,
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
             )
             break
@@ -157,6 +166,7 @@ STUB_BODY = textwrap.dedent(
             },
             fh,
         )
+    os.replace(partial, final)
 
     spec = dict(plan.get("default", {}))
     scripted = plan.get("calls", [])
