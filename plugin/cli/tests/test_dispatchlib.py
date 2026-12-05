@@ -20,6 +20,7 @@ plus `read_route_rows`, `run(...)` returning the attempts and the report, and
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,8 +55,12 @@ ROUTE_KEYS = {
     "outcome", "failure", "report",
 }
 
+# The real git, resolved before a test replaces PATH with its fixture bin.
+GIT = shutil.which("git") or "git"
+
 # The fixture CLI body. Behavior is environment driven so one body serves
-# every scenario: STUB_<FAMILY>_<SETTING> wins over STUB_<SETTING>, and the
+# every scenario: COMPASS_STUB_<FAMILY>_<SETTING> wins over
+# COMPASS_STUB_<SETTING>, and the
 # family is the body file's second name segment.
 STUB_BODY = '''import json
 import os
@@ -63,18 +68,18 @@ import sys
 import time
 
 FAMILY = os.path.basename(__file__).split("_")[1]
-PREFIX = "STUB_" + FAMILY.upper() + "_"
+PREFIX = "COMPASS_STUB_" + FAMILY.upper() + "_"
 
 
 def setting(name):
     value = os.environ.get(PREFIX + name)
     if value is None:
-        value = os.environ.get("STUB_" + name)
+        value = os.environ.get("COMPASS_STUB_" + name)
     return value
 
 
 def record():
-    marker = os.environ.get("STUB_MARKER")
+    marker = os.environ.get("COMPASS_STUB_MARKER")
     if not marker:
         return
     try:
@@ -130,6 +135,29 @@ def tree_root(test_case, prefix):
     return root
 
 
+def init_repo(root):
+    """Make `root` a git repository with one commit, so every run has a
+    worktree to give its child. A dispatch refuses a project outside git."""
+    commands = (
+        ("init", "-q"),
+        ("config", "user.email", "fixture@example.invalid"),
+        ("config", "user.name", "Fixture"),
+        ("add", "-A"),
+        ("commit", "-q", "-m", "initial"),
+    )
+    for args in commands:
+        proc = subprocess.run(
+            [GIT, "-C", str(root), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.returncode == 0, (args, proc.stderr)
+
+
 def make_bin(test_case, *families):
     """A bin directory holding one fixture CLI per requested family."""
     root = tree_root(test_case, "dispatch-bin")
@@ -167,21 +195,39 @@ def clear_model_env(test_case):
 
 def clear_stub_env(test_case):
     saved = {key: value for key, value in os.environ.items()
-             if key.startswith("STUB_")}
+             if key.startswith("COMPASS_STUB_")}
     for key in saved:
         os.environ.pop(key)
 
     def restore():
-        for key in [key for key in os.environ if key.startswith("STUB_")]:
+        for key in [key for key in os.environ if key.startswith("COMPASS_STUB_")]:
             os.environ.pop(key)
         os.environ.update(saved)
 
     test_case.addCleanup(restore)
 
 
+def add_git_shim(bin_dir):
+    """Put the real git on the fixture PATH, which otherwise holds only the
+    fixture CLIs, so the dispatcher can create its own worktree."""
+    found = GIT
+    if not found or found == "git":
+        return
+    if os.name == "nt":
+        launcher = bin_dir / "git.bat"
+        launcher.write_text(
+            '@echo off\r\n"' + found + '" %*\r\n', encoding="utf-8")
+    else:
+        launcher = bin_dir / "git"
+        launcher.write_text(
+            '#!/bin/sh\nexec "' + found + '" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+
+
 def make_project(test_case, clis=("dsh", "claude"), tools="Read, Write, Edit"):
-    """A temp project with a plan, a fixture CLI per family on PATH, an empty
-    harness home, and no ambient model overrides."""
+    """A temp git project with one commit, a plan, a fixture CLI per family
+    on PATH, an empty harness home, and no ambient model overrides. Every
+    run takes a worktree of this repository, so the project must be one."""
     root = tree_root(test_case, "dispatch-project")
     vault = root / ".compass"
     (vault / "meta").mkdir(parents=True)
@@ -194,7 +240,9 @@ def make_project(test_case, clis=("dsh", "claude"), tools="Read, Write, Edit"):
         (agents / "builder.md").write_text(
             "---\nname: builder\ntools: " + tools + "\n---\n\nBuilder body.\n",
             encoding="utf-8")
+    init_repo(root)
     bin_dir = make_bin(test_case, *clis)
+    add_git_shim(bin_dir)
     set_env(test_case, "CLAUDE_PROJECT_DIR", str(root))
     set_env(test_case, "DSH_HOME", str(root / "harness-home-without-entry"))
     set_env(test_case, "PATH", str(bin_dir))
@@ -642,7 +690,7 @@ class RunTests(unittest.TestCase):
     def setUp(self):
         self.root, self.vault, self.plan, self.bin = make_project(self)
         self.marker = self.root / "marker.jsonl"
-        with_env(self, "STUB_MARKER", str(self.marker))
+        with_env(self, "COMPASS_STUB_MARKER", str(self.marker))
 
     def run_dispatch(self, walk=("deepseek", "claude"), **kwargs):
         options = dict(config=config(), vault_root=self.vault,
@@ -653,7 +701,7 @@ class RunTests(unittest.TestCase):
     def test_a_success_stops_the_walk_and_records_one_row(self):
         """Adversarial where: the walk keeps spending families after a
         success, so a completed task is paid for twice."""
-        with_env(self, "STUB_STDOUT", "the built thing")
+        with_env(self, "COMPASS_STUB_STDOUT", "the built thing")
         result = self.run_dispatch()
         self.assertEqual(result["outcome"], dispatchlib.OUTCOME_OK)
         self.assertEqual(len(result["attempts"]), 1)
@@ -673,9 +721,9 @@ class RunTests(unittest.TestCase):
         """Adversarial where: a family that ran out of quota ends the run, or
         the report keeps the failed attempt's output instead of the last
         child's message."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_CLAUDE_STDOUT",
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT",
                  json.dumps({"type": "result", "result": "the built thing"}))
         result = self.run_dispatch()
         self.assertEqual(result["outcome"], dispatchlib.OUTCOME_OK)
@@ -725,7 +773,7 @@ class RunTests(unittest.TestCase):
     def test_every_child_receives_a_closed_stdin(self):
         """Adversarial where: a child inherits the parent's stdin, so a CLI
         that waits for pipe input hangs until the timeout."""
-        with_env(self, "STUB_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
         self.run_dispatch()
         called = marker_rows(self.marker)
         self.assertEqual(len(called), 1)
@@ -763,7 +811,7 @@ class ProbeTests(unittest.TestCase):
         """Adversarial where: a family whose CLI is absent is hidden from
         the probe, or its line claims a path that does not exist."""
         root, _vault, _plan, _bin = make_project(self, clis=("dsh",))
-        with_env(self, "STUB_DSH_STDOUT", "dsh 9.9.9")
+        with_env(self, "COMPASS_STUB_DSH_STDOUT", "dsh 9.9.9")
         rows = {row["family"]: row for row in dispatchlib.probe()}
         self.assertEqual(set(rows), set(routinglib.SHIPPED_ORDER))
         self.assertTrue(rows["deepseek"]["present"])

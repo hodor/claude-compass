@@ -27,6 +27,23 @@ time, agent, task, family, model, attempt, outcome, failure code, report
 path). The last attempt's final message is written to
 `.compass/tmp/dispatch/<dispatch id>/report.md`.
 
+A run always gives its child a worktree of its own:
+`<repo>/.claude/worktrees/dispatch-<id>` at the commit HEAD named when the
+run started. The child's working directory is that worktree, never the
+checkout the orchestrator is reading, so a dispatched run cannot half-apply
+work the human has not seen. A project that is not a git repository has no
+worktree to give, and a worktree that cannot be created is no better: both
+refuse the run with a message naming why, before any child starts. There is
+no setting that runs a dispatch in the checkout. A refused run writes no
+route row, because nothing ran.
+
+An isolated child gets an allowlisted environment rather than the whole
+process environment: the variables an interpreter and a shell need to start,
+the chosen family's own credential variable, and every `COMPASS_*` value.
+A variable whose name carries `KEY`, `TOKEN`, `SECRET` or `PASSWORD` and is
+not that family's credential is dropped, so one family's key never reaches
+another family's child.
+
 The timeout is a project setting in `.compass/meta/dispatch.json` under
 `timeout_seconds`; a missing, corrupt or partial file falls back to
 `DEFAULT_CONFIG` in memory and never raises.
@@ -49,7 +66,8 @@ import stationlib
 import vaultlib
 
 # Tunables. `timeout_seconds` bounds one child; a dispatch that outlives it is
-# killed and recorded as a `timeout` attempt.
+# killed and recorded as a `timeout` attempt. A run always takes a worktree
+# of its own, so there is no setting that runs a dispatch in the checkout.
 DEFAULT_CONFIG = {"timeout_seconds": 1800}
 
 CONFIG_PARTS = ("meta", "dispatch.json")
@@ -58,8 +76,42 @@ LOCK_PARTS = ("tmp", "route-log.lock")
 REPORT_DIR_PARTS = ("tmp", "dispatch")
 REPORT_NAME = "report.md"
 
-# How long `probe` may spend on one `--version` inquiry.
+# Where a dispatch's worktree sits under the repository root, and the prefix
+# of its folder name.
+DISPATCH_WORKTREE_DIR_PARTS = (".claude", "worktrees")
+DISPATCH_WORKTREE_PREFIX = "dispatch-"
+
+# The environment an isolated child gets: what an interpreter and a shell
+# need to start. Everything else is dropped except the selected family's own
+# credential variable and the `COMPASS_*` values the child needs.
+ENV_ALLOWLIST = (
+    "PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "COMSPEC", "WINDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP", "TMPDIR",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+    "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "PROGRAMW6432",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "LC_ALL",
+    "LC_CTYPE", "PYTHONIOENCODING", "PYTHONUTF8", "PYTHONPATH", "PYTHONHOME",
+    "VIRTUAL_ENV", "NODE_PATH", "NODE_OPTIONS", "TERM", "SHELL",
+)
+
+# The environment variable a family's CLI reads its own credential from.
+# Claude, Kimi and ChatGPT keep their credential in a login or config store
+# of their own, so they name no variable here.
+FAMILY_CREDENTIAL_ENV = {
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "claude": (),
+    "kimi": (),
+    "chatgpt": (),
+}
+
+# The name parts that mark a value as a secret, so an unrelated key exported
+# in the orchestrating process never reaches a child.
+SENSITIVE_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+
+# How long `probe` may spend on one `--version` inquiry, and how long a git
+# command that writes a worktree may take.
 PROBE_TIMEOUT_SECONDS = 10
+GIT_TIMEOUT_SECONDS = 120
 
 # The longest version line kept, so one chatty CLI cannot flood the probe.
 VERSION_MAX_CHARS = 120
@@ -567,6 +619,114 @@ def _reason(attempts, outcome, dispatcher_error=None):
     return f"no family succeeded: {trail}"
 
 
+def _git(project_root, *args, timeout=None):
+    """One git command started in `project_root`, or None when git cannot be
+    run at all. The command is resolved through PATH and PATHEXT first, so a
+    `git` launcher that is not an `.exe` is still found. Never raises."""
+    command = shutil.which("git") or "git"
+    try:
+        return subprocess.run(
+            [command, "-C", str(project_root), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout or PROBE_TIMEOUT_SECONDS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def git_toplevel(project_root):
+    """The working tree root that holds `project_root`, or None when the
+    folder is not inside a git repository or git cannot answer."""
+    proc = _git(project_root, "rev-parse", "--show-toplevel")
+    if proc is None or proc.returncode != 0:
+        return None
+    text = _text(proc.stdout).strip()
+    return Path(text) if text else None
+
+
+def git_head(project_root):
+    """The commit HEAD names in `project_root`, or None when git cannot
+    answer it."""
+    proc = _git(project_root, "rev-parse", "HEAD")
+    if proc is None or proc.returncode != 0:
+        return None
+    return _text(proc.stdout).strip() or None
+
+
+def prepare_worktree(project_root, dispatch, head=None):
+    """Create `<repo>/.claude/worktrees/dispatch-<id>` at `head` (HEAD when
+    omitted) and return `{"path", "repo", "head"}`.
+
+    Raises DispatcherError, naming the reason, when the project is not a git
+    repository, when HEAD cannot be read, when the folder already exists, or
+    when `git worktree add` fails. A run that cannot get a worktree refuses
+    rather than writing into the checkout."""
+    root = Path(project_root)
+    top = git_toplevel(root)
+    if top is None:
+        raise DispatcherError(
+            f"{root} is not inside a git repository, so a dispatch has no "
+            f"place to put its own worktree; refusing to run in the checkout")
+    target = top.joinpath(*DISPATCH_WORKTREE_DIR_PARTS,
+                          f"{DISPATCH_WORKTREE_PREFIX}{dispatch}")
+    commit = head if head else git_head(top)
+    if not commit:
+        raise DispatcherError(
+            f"the git repository at {top} has no readable HEAD, so the "
+            f"dispatch cannot start its worktree at a commit")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DispatcherError(
+            f"the dispatch worktree folder {target.parent} cannot be "
+            f"created: {exc}")
+    if target.exists():
+        raise DispatcherError(
+            f"the dispatch worktree {target} already exists, so this run "
+            f"would reuse another run's files")
+    proc = _git(top, "worktree", "add", "--detach", str(target), commit,
+                timeout=GIT_TIMEOUT_SECONDS)
+    if proc is None:
+        raise DispatcherError(
+            f"git could not be run to create the worktree {target}")
+    if proc.returncode != 0:
+        reason = _text(proc.stderr).strip() or _text(proc.stdout).strip()
+        raise DispatcherError(
+            f"git worktree add failed for {target}: "
+            f"{reason or 'no reason was printed'}")
+    return {"path": target, "repo": top, "head": commit}
+
+
+def build_environment(family, base=None):
+    """The environment an isolated child of `family` gets.
+
+    An allowlisted name is kept, the family's own credential variable is
+    kept, and every `COMPASS_*` value is kept. A name matching KEY, TOKEN,
+    SECRET or PASSWORD is dropped unless it is the family's own credential,
+    so a key another family needs never reaches this child. Never raises."""
+    source = base if isinstance(base, dict) else os.environ
+    allowed = {name.upper() for name in ENV_ALLOWLIST}
+    credential = {name.upper()
+                  for name in FAMILY_CREDENTIAL_ENV.get(family, ())}
+    environment = {}
+    for name, value in source.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        upper = name.upper()
+        if SENSITIVE_NAME.search(upper) and upper not in credential:
+            continue
+        if (upper in allowed or upper in credential
+                or upper.startswith("COMPASS_")):
+            environment[name] = value
+    return environment
+
+
 def run(agent, task, walk, config=None, vault_root=None, project_root=None,
         plan=None, which=None, environ=None, model_config=None, now=None):
     """Walk `walk` (the families the routing ceiling allows, cheapest first),
@@ -575,11 +735,16 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
     Returns a result dict: `id`, `agent`, `task`, `attempts` (route rows),
     `outcome` and `failure` of the last attempt, `family` and `model` of the
     last attempt, `report_path` (project relative) and `report` text,
-    `reason`, `warnings`, and `dispatcher_error` when the walk stopped on a
-    dispatcher bug. A success stops the walk. An absent family is skipped
-    with an `absent` row. A child past the timeout is killed and recorded as
-    `timeout`. Raises DispatcherError only when there is no vault to record
-    into or the agent or task is missing.
+    `reason`, `warnings`, `worktree` (the folder the child ran in),
+    `worktree_head`, `isolated`, and `dispatcher_error` when the walk
+    stopped on a dispatcher bug. A success stops the walk. An absent family
+    is skipped with an `absent` row. A child past the timeout is killed and
+    recorded as `timeout`.
+
+    Every run takes its own git worktree; there is no route to running in
+    the checkout. Raises DispatcherError, naming why, when the project is
+    not a git repository, when the worktree cannot be created, when there is
+    no vault to record into, or when the agent or task is missing.
     """
     name = agent if isinstance(agent, str) else ""
     identifier = task if isinstance(task, str) else ""
@@ -609,10 +774,16 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
     prompt = build_prompt(agent, task, plan)
     tools = agent_tools(agent, project_root=root)
 
+    families = list(walk or [])
+    isolation = None
+    if families:
+        isolation = prepare_worktree(root, dispatch)
+    child_cwd = isolation["path"] if isolation is not None else root
+
     attempts = []
     dispatcher_error = None
     last = None
-    for index, family in enumerate(list(walk or []), start=1):
+    for index, family in enumerate(families, start=1):
         launch = None
         try:
             launch = _resolved_launch(
@@ -646,7 +817,8 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
             attempts.append({**row, "stdout": "", "stderr": "", "seconds": 0})
             last = attempts[-1]
             break
-        result = launch_once(argv, root, environ, timeout)
+        result = launch_once(
+            argv, child_cwd, build_environment(family, environ), timeout)
         row = _route_row(dispatch, agent, task, family, model, index,
                          result["outcome"], result["failure"], report_path,
                          now=now)
@@ -669,11 +841,14 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
 
     outcome = last["outcome"] if last is not None else OUTCOME_ABSENT
     failure = last["failure"] if last is not None else FAILURE_ABSENT
+    reason = _reason(attempts, outcome, dispatcher_error)
+    if isolation is not None:
+        reason = f"{reason} It ran in the worktree {isolation['path']}."
     return {
         "id": dispatch,
         "agent": agent,
         "task": task,
-        "families": list(walk or []),
+        "families": families,
         "attempts": attempts,
         "outcome": outcome,
         "failure": failure,
@@ -681,9 +856,12 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
         "model": last["model"] if last is not None else None,
         "report_path": report_path if last is not None else None,
         "report": report,
-        "reason": _reason(attempts, outcome, dispatcher_error),
+        "reason": reason,
         "warnings": warnings,
         "dispatcher_error": dispatcher_error,
+        "worktree": str(isolation["path"]) if isolation is not None else None,
+        "worktree_head": isolation["head"] if isolation is not None else None,
+        "isolated": isolation is not None,
     }
 
 
