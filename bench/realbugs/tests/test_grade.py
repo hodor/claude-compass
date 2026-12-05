@@ -184,8 +184,8 @@ def write_replies(scratch, run_index, style_lines, correctness_lines=("FINDING n
     work.mkdir(exist_ok=True)
     style = "work/swelive-1-style-%d.md" % run_index
     correctness = "work/swelive-1-correct-%d.md" % run_index
-    (work / style).write_text("\n".join(style_lines) + "\n", encoding="utf-8")
-    (work / correctness).write_text("\n".join(correctness_lines) + "\n", encoding="utf-8")
+    (scratch / style).write_text("\n".join(style_lines) + "\n", encoding="utf-8")
+    (scratch / correctness).write_text("\n".join(correctness_lines) + "\n", encoding="utf-8")
     return {"review-style": style, "review-correctness": correctness}
 
 
