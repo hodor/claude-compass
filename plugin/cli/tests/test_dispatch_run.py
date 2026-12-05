@@ -18,6 +18,7 @@ reason) and for its report on stdout after that line.
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,24 +53,27 @@ ROUTE_KEYS = {
     "outcome", "failure", "report",
 }
 
+# The real git, resolved before a test replaces PATH with its fixture bin.
+GIT = shutil.which("git") or "git"
+
 STUB_BODY = '''import json
 import os
 import sys
 import time
 
 FAMILY = os.path.basename(__file__).split("_")[1]
-PREFIX = "STUB_" + FAMILY.upper() + "_"
+PREFIX = "COMPASS_STUB_" + FAMILY.upper() + "_"
 
 
 def setting(name):
     value = os.environ.get(PREFIX + name)
     if value is None:
-        value = os.environ.get("STUB_" + name)
+        value = os.environ.get("COMPASS_STUB_" + name)
     return value
 
 
 def record():
-    marker = os.environ.get("STUB_MARKER")
+    marker = os.environ.get("COMPASS_STUB_MARKER")
     if not marker:
         return
     try:
@@ -125,6 +129,29 @@ def tree_root(test_case, prefix):
     return root
 
 
+def init_repo(root):
+    """Make `root` a git repository with one commit, so every run has a
+    worktree to give its child. A dispatch refuses a project outside git."""
+    commands = (
+        ("init", "-q"),
+        ("config", "user.email", "fixture@example.invalid"),
+        ("config", "user.name", "Fixture"),
+        ("add", "-A"),
+        ("commit", "-q", "-m", "initial"),
+    )
+    for args in commands:
+        proc = subprocess.run(
+            [GIT, "-C", str(root), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.returncode == 0, (args, proc.stderr)
+
+
 def make_bin(test_case, *families):
     """A bin directory holding one fixture CLI per requested family."""
     root = tree_root(test_case, "dispatch-bin")
@@ -162,23 +189,41 @@ def clear_model_env(test_case):
 
 def clear_stub_env(test_case):
     saved = {key: value for key, value in os.environ.items()
-             if key.startswith("STUB_")}
+             if key.startswith("COMPASS_STUB_")}
     for key in saved:
         os.environ.pop(key)
 
     def restore():
-        for key in [key for key in os.environ if key.startswith("STUB_")]:
+        for key in [key for key in os.environ if key.startswith("COMPASS_STUB_")]:
             os.environ.pop(key)
         os.environ.update(saved)
 
     test_case.addCleanup(restore)
 
 
+def add_git_shim(bin_dir):
+    """Put the real git on the fixture PATH, which otherwise holds only the
+    fixture CLIs, so the dispatcher can create its own worktree."""
+    found = GIT
+    if not found or found == "git":
+        return
+    if os.name == "nt":
+        launcher = bin_dir / "git.bat"
+        launcher.write_text(
+            '@echo off\r\n"' + found + '" %*\r\n', encoding="utf-8")
+    else:
+        launcher = bin_dir / "git"
+        launcher.write_text(
+            '#!/bin/sh\nexec "' + found + '" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+
+
 def make_project(test_case, clis=("dsh", "claude"), tools="Read, Write, Edit"):
-    """A temp project with a plan, a fixture CLI per family on PATH, an empty
-    harness home, and no ambient model overrides. The invocation marker sits
-    inside the project so a run's child is recorded with its argv and its
-    stdin."""
+    """A temp git project with one commit, a plan, a fixture CLI per family
+    on PATH, an empty harness home, and no ambient model overrides. Every
+    run takes a worktree of this repository, so the project must be one. The
+    invocation marker sits inside the project so a run's child is recorded
+    with its argv and its stdin."""
     root = tree_root(test_case, "dispatch-project")
     vault = root / ".compass"
     (vault / "meta").mkdir(parents=True)
@@ -191,7 +236,9 @@ def make_project(test_case, clis=("dsh", "claude"), tools="Read, Write, Edit"):
         (agents / "builder.md").write_text(
             "---\nname: builder\ntools: " + tools + "\n---\n\nBuilder body.\n",
             encoding="utf-8")
+    init_repo(root)
     bin_dir = make_bin(test_case, *clis)
+    add_git_shim(bin_dir)
     set_env(test_case, "CLAUDE_PROJECT_DIR", str(root))
     set_env(test_case, "DSH_HOME", str(root / "harness-home-without-entry"))
     set_env(test_case, "PATH", str(bin_dir))
@@ -261,7 +308,7 @@ class RunHarness(unittest.TestCase):
         self.root, self.vault, self.plan, self.bin = make_project(
             self, clis=self.clis)
         self.marker = self.root / "marker.jsonl"
-        with_env(self, "STUB_MARKER", str(self.marker))
+        with_env(self, "COMPASS_STUB_MARKER", str(self.marker))
 
     def dispatch(self, task="TASK-2", extra=()):
         return invoke(["builder", "--task", task, "--plan", str(self.plan)]
@@ -273,7 +320,7 @@ class RunHarness(unittest.TestCase):
         root, vault, plan, _bin = make_project(
             self, clis=("dsh", "kimi", "codex", "claude"))
         marker = root / "marker.jsonl"
-        with_env(self, "STUB_MARKER", str(marker))
+        with_env(self, "COMPASS_STUB_MARKER", str(marker))
         return root, vault, plan, marker
 
 
@@ -288,7 +335,7 @@ class SuccessTests(RunHarness):
         from the family choice and again from the launcher's own resolve."""
         (self.vault / "meta" / "models.yaml").write_text(
             "agents:\n  builder:\n    effort: no-such-effort\n", encoding="utf-8")
-        with_env(self, "STUB_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
         code, out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         lines = [line for line in err.splitlines() if "no-such-effort" in line]
@@ -298,7 +345,7 @@ class SuccessTests(RunHarness):
     def test_a_successful_run_prints_the_header_the_report_and_stops(self):
         """Adversarial where: a finished run keeps spending families, prints
         the report before the header, or leaves no route row."""
-        with_env(self, "STUB_STDOUT", "the built thing")
+        with_env(self, "COMPASS_STUB_STDOUT", "the built thing")
         code, out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         lines = [line for line in out.splitlines() if line.strip()]
@@ -322,8 +369,8 @@ class SuccessTests(RunHarness):
         """Adversarial where: the DeepSeek argv loses `--profile headless`,
         so the child answers interactively or reads another profile."""
         root, vault, plan, _bin = make_project(self, clis=("dsh",))
-        with_env(self, "STUB_MARKER", str(root / "marker.jsonl"))
-        with_env(self, "STUB_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
         code, out, err = invoke(
             ["builder", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -341,8 +388,8 @@ class ClaudeArgvTests(unittest.TestCase):
         several arguments."""
         root, vault, plan, _bin = make_project(self, clis=("claude",))
         marker = root / "marker.jsonl"
-        with_env(self, "STUB_MARKER", str(marker))
-        with_env(self, "STUB_STDOUT", json.dumps(
+        with_env(self, "COMPASS_STUB_MARKER", str(marker))
+        with_env(self, "COMPASS_STUB_STDOUT", json.dumps(
             {"type": "result", "result": "the built thing"}))
         code, out, err = invoke(
             ["builder", "--task", "TASK-2", "--plan", str(plan)])
@@ -359,8 +406,14 @@ class ClaudeArgvTests(unittest.TestCase):
         self.assertEqual(argv[2:], [
             "--output-format", "json", "--strict-mcp-config",
             "--model", "sonnet", "--allowedTools", "Read, Write, Edit"])
+        rows = route_rows(vault)
+        self.assertEqual(len(rows), 1)
+        worktree = (root / ".claude" / "worktrees"
+                    / f"dispatch-{rows[0]['dispatch_id']}")
         self.assertEqual(os.path.realpath(called[0]["cwd"]),
-                         os.path.realpath(str(root)))
+                         os.path.realpath(str(worktree)))
+        self.assertNotEqual(os.path.realpath(called[0]["cwd"]),
+                            os.path.realpath(str(root)))
         self.assertEqual(out.splitlines()[-1], "the built thing")
 
     def test_an_agent_with_no_definition_anywhere_omits_the_tools_flag(self):
@@ -370,8 +423,8 @@ class ClaudeArgvTests(unittest.TestCase):
         root, vault, plan, _bin = make_project(self, clis=("claude",),
                                                tools=None)
         marker = root / "marker.jsonl"
-        with_env(self, "STUB_MARKER", str(marker))
-        with_env(self, "STUB_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_MARKER", str(marker))
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
         code, out, err = invoke(
             ["mystery-agent", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -389,9 +442,9 @@ class HandOffTests(RunHarness):
     def test_a_dsh_quota_failure_walks_to_the_next_enabled_family(self):
         """Adversarial where: a family out of quota ends the run instead of
         handing the task on without a question."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_CLAUDE_STDOUT", "the built thing")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "the built thing")
         code, out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         fields, _header = header_fields(out.splitlines()[0])
@@ -408,9 +461,9 @@ class HandOffTests(RunHarness):
     def test_a_dsh_auth_failure_records_its_code(self):
         """Adversarial where: a refused key is recorded as a generic exit,
         so the reader cannot tell a credential problem from a crash."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: AUTH: key rejected")
-        with_env(self, "STUB_CLAUDE_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: AUTH: key rejected")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done")
         code, _out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         self.assertEqual(route_rows(self.vault)[0]["failure"], "AUTH")
@@ -420,10 +473,10 @@ class HandOffTests(RunHarness):
         ends the run, though the title names a hand-off."""
         root, vault, plan, marker = self.all_families()
         write_routing(vault, ["kimi", "claude"], ["kimi", "claude"])
-        with_env(self, "STUB_KIMI_EXIT", "1")
-        with_env(self, "STUB_KIMI_STDERR",
+        with_env(self, "COMPASS_STUB_KIMI_EXIT", "1")
+        with_env(self, "COMPASS_STUB_KIMI_STDERR",
                  "error: failed to run prompt: Login required. See log: x")
-        with_env(self, "STUB_CLAUDE_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done")
         code, out, err = invoke(
             ["builder", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -439,11 +492,11 @@ class HandOffTests(RunHarness):
         slips past the detector, ending the run."""
         root, vault, plan, marker = self.all_families()
         write_routing(vault, ["chatgpt", "claude"], ["chatgpt", "claude"])
-        with_env(self, "STUB_CODEX_EXIT", "1")
-        with_env(self, "STUB_CODEX_STDERR",
+        with_env(self, "COMPASS_STUB_CODEX_EXIT", "1")
+        with_env(self, "COMPASS_STUB_CODEX_STDERR",
                  "ERROR: You\u2019ve hit your usage limit. Visit the usage "
                  "page to purchase more credits.")
-        with_env(self, "STUB_CLAUDE_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done")
         code, out, err = invoke(
             ["builder", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -460,12 +513,12 @@ class HandOffTests(RunHarness):
         root, vault, plan, marker = self.all_families()
         write_routing(vault, ["deepseek", "kimi", "chatgpt", "claude"],
                       ["deepseek", "kimi", "chatgpt", "claude"])
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_KIMI_EXIT", "1")
-        with_env(self, "STUB_KIMI_STDERR",
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_KIMI_EXIT", "1")
+        with_env(self, "COMPASS_STUB_KIMI_STDERR",
                  "error: failed to run prompt: Provider rate limit.")
-        with_env(self, "STUB_CODEX_STDOUT", "done on chatgpt")
+        with_env(self, "COMPASS_STUB_CODEX_STDOUT", "done on chatgpt")
         code, out, err = invoke(
             ["builder", "--task", "TASK-3", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -480,9 +533,9 @@ class HandOffTests(RunHarness):
     def test_a_small_task_spends_one_attempt_and_goes_to_the_human(self):
         """Adversarial where: a small task is walked up to a dearer family
         after its attempt is spent instead of being reported to the reader."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_CLAUDE_STDOUT", "never reached")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "never reached")
         code, _out, _err = self.dispatch(task="TASK-1")
         self.assertEqual(code, 1)
         self.assertEqual([row["family"] for row in marker_rows(self.marker)],
@@ -495,10 +548,10 @@ class HandOffTests(RunHarness):
     def test_a_walk_that_never_succeeds_exits_one_and_names_each_failure(self):
         """Adversarial where: a run where every family failed exits 0, or
         hides which family failed for what reason."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_CLAUDE_EXIT", "1")
-        with_env(self, "STUB_CLAUDE_STDERR", "Error: authentication failed")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_EXIT", "1")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDERR", "Error: authentication failed")
         code, out, _err = self.dispatch()
         self.assertEqual(code, 1)
         fields, header = header_fields(out.splitlines()[0])
@@ -519,9 +572,9 @@ class FailureTests(RunHarness):
     def test_an_exit_two_stops_the_walk_as_a_dispatcher_bug(self):
         """Adversarial where: our own argument error is handed to another
         model, hiding it, or the command exits 2 and blocks a write."""
-        with_env(self, "STUB_DSH_EXIT", "2")
-        with_env(self, "STUB_DSH_STDERR", "error: unexpected argument found")
-        with_env(self, "STUB_CLAUDE_STDOUT", "would hide the bug")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "2")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "error: unexpected argument found")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "would hide the bug")
         code, out, err = self.dispatch()
         self.assertEqual(code, 1)
         self.assertNotEqual(code, 2)
@@ -537,8 +590,8 @@ class FailureTests(RunHarness):
         """Adversarial where: a hung family blocks the dispatch forever, or
         its timeout is recorded as a plain failure without the code."""
         write_timeout(self.vault, 1)
-        with_env(self, "STUB_DSH_SLEEP", "10")
-        with_env(self, "STUB_CLAUDE_STDOUT", "done after the timeout")
+        with_env(self, "COMPASS_STUB_DSH_SLEEP", "10")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done after the timeout")
         started = time.monotonic()
         code, out, err = self.dispatch()
         elapsed = time.monotonic() - started
@@ -554,8 +607,8 @@ class FailureTests(RunHarness):
         """Adversarial where: a family with no command on this machine is
         attempted or turns into an error instead of being skipped."""
         root, vault, plan, _bin = make_project(self, clis=("claude",))
-        with_env(self, "STUB_MARKER", str(root / "marker.jsonl"))
-        with_env(self, "STUB_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
         code, out, err = invoke(
             ["builder", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
@@ -583,10 +636,10 @@ class FailureTests(RunHarness):
         """Adversarial where: an attempt leaves no row or two, or the report
         holds the failed attempt's output instead of the last child's
         message."""
-        with_env(self, "STUB_DSH_EXIT", "1")
-        with_env(self, "STUB_DSH_STDOUT", "partial output from the failed run")
-        with_env(self, "STUB_DSH_STDERR", "dsh: QUOTA: no balance")
-        with_env(self, "STUB_CLAUDE_STDOUT", "the final answer")
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDOUT", "partial output from the failed run")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "the final answer")
         code, out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         rows = route_rows(self.vault)
@@ -602,7 +655,7 @@ class FailureTests(RunHarness):
     def test_every_child_sees_its_stdin_at_end_of_file(self):
         """Adversarial where: a child inherits an open stdin, so a CLI that
         waits for pipe input hangs until the timeout."""
-        with_env(self, "STUB_CLAUDE_STDOUT", "done")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", "done")
         code, _out, err = self.dispatch()
         self.assertEqual(code, 0, err)
         for called in marker_rows(self.marker):
@@ -620,7 +673,7 @@ class ProbeTests(unittest.TestCase):
         """Adversarial where: a family with no CLI on PATH is hidden from
         the probe or reported with a path that does not exist."""
         root, vault, plan, _bin = make_project(self, clis=("dsh",))
-        with_env(self, "STUB_DSH_STDOUT", "dsh 9.9.9")
+        with_env(self, "COMPASS_STUB_DSH_STDOUT", "dsh 9.9.9")
         code, out, err = invoke(["--probe"])
         self.assertEqual(code, 0, err)
         lines = [line for line in out.splitlines() if line.strip()]
@@ -687,7 +740,7 @@ class CommandUsageTests(unittest.TestCase):
         """Adversarial where: building the run path turned the read-only
         surface into a run that spawns a child."""
         root, vault, plan, _bin = make_project(self, clis=("dsh", "claude"))
-        with_env(self, "STUB_MARKER", str(root / "marker.jsonl"))
+        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
         code, out, err = invoke(
             ["--explain", "builder", "--task", "TASK-2", "--plan", str(plan)])
         self.assertEqual(code, 0, err)
