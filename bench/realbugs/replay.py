@@ -4,15 +4,24 @@
 pool bug's blind copy: the pre-build tester runs the repository's existing
 tests mechanically on the buggy state and on a fixed state built from the
 pool's fix patch; the builder-review pair runs one session per charter; the
-post-build tester runs one session on the reviewed diff; the validator runs
-one session on the task. Each station runs `--runs` times per bug (default 3;
-the final-check measure passes 10), each run on its own copy under the marked
-root, and no session ever sees the fix patch, the test patch or repository
-history past the pre-fix commit.
+post-build tester and the validator run one session each. A real bug has no
+builder diff, so those three stations are shown the buggy versions of the
+files the fix patch names, read from the copy at its pre-fix state, never the
+fix itself; this stands in for the small change a real build shows them. Each
+station runs `--runs` times per bug (default 3; the final-check measure
+passes 10), each run on its own copy under the marked root, and no session
+ever sees the fix patch, the test patch or repository history past the
+pre-fix commit.
 
     python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \\
         --tasks bench/runs/realbugs/tasks/ --runs 3 \\
-        [--root DIR] [--private-root DIR] [--claude-cmd CMD]
+        [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR]
+
+A pool row names its project as `repo`, the remote owner/name; a row that
+carries its own `repository` field uses that local path as it is. `--repos
+DIR` maps an owner/name row to the local clone `DIR/owner__name` its copies
+are made from; a row whose clone cannot be resolved gets one failed record
+per station run naming the reason, and the batch moves on.
 
 Progress is one JSON record per completed station run in
 `<pool dir>/progress.jsonl`, appended as the run finishes, so a killed batch
@@ -142,32 +151,64 @@ def _row_id(row, number):
     return instance_id.strip()
 
 
-def _sandbox_pool(pool_path, row, bug, safe):
+def _resolve_source(pool_path, row, bug, repos_dir):
+    """The absolute local clone path a row's copies are made from.
+
+    A row's `repository` field is a local clone path, resolved against the
+    pool's folder. A row without one names its project through `repo`, the
+    remote owner/name; `repos_dir` maps that to the local clone
+    `DIR/owner__name`. A row whose clone cannot be resolved refuses with the
+    problem named, so the row fails with named records instead of aborting
+    the batch.
+    """
+    pool_dir = Path(pool_path).resolve().parent
+    repository = row.get("repository")
+    if isinstance(repository, str) and repository.strip():
+        source = Path(repository)
+        if not source.is_absolute():
+            source = pool_dir / source
+        if not source.is_dir():
+            raise Refused(
+                f"the local clone {source} the pool row for {bug} names as its `repository` is absent"
+            )
+        return str(source.resolve())
+    repo = row.get("repo")
+    if not isinstance(repo, str) or repo.count("/") != 1 or not all(repo.split("/")):
+        raise Refused(
+            f"the pool row for {bug} carries no local repository clone and its `repo` "
+            f"{repo!r} is not an owner/name to map through --repos"
+        )
+    owner, name = repo.split("/")
+    if repos_dir is None:
+        raise Refused(
+            f"the pool row for {bug} names no local repository clone for `repo` {repo!r}; "
+            f"pass --repos DIR holding the clone {owner}__{name}"
+        )
+    clone = repos_dir / ("%s__%s" % (owner, name))
+    if not clone.is_dir():
+        raise Refused(
+            f"the local clone {clone} for `repo` {repo} is absent; put a clone of {repo} "
+            f"there and run again"
+        )
+    return str(clone.resolve())
+
+
+def _sandbox_pool(pool_path, row, bug, safe, source):
     """A one-row pool in the field names the sandbox reads; returns its path.
 
     The pool manifest names a bug's fields `instance_id`, `base_commit` and
     `patch`; the sandbox reads `issue_id`, `pre_fix_commit` and `fix_patch`.
     The row is rewritten under `<pool dir>/work/pool/`, outside the copy
-    root, with each sandbox field taken from either spelling. `repository`
-    is the local clone the copy is made from, resolved against the pool's
-    folder; a row without one is refused, since the `repo` field names a
-    remote project, not a folder on disk.
+    root, with each sandbox field taken from either spelling. `source` is the
+    local clone the copy is made from, already resolved to an absolute path
+    by `_resolve_source`.
     """
     pool_dir = Path(pool_path).resolve().parent
-    repository = row.get("repository")
-    if not isinstance(repository, str) or not repository.strip():
-        raise Refused(
-            f"the pool row for {bug} names no local repository clone (`repository`); "
-            f"`repo` {row.get('repo')!r} is a remote name"
-        )
-    source = Path(repository)
-    if not source.is_absolute():
-        source = pool_dir / source
     sandbox_row = {
         "issue_id": bug,
-        "repository": str(source.resolve()),
+        "repository": source,
         "pre_fix_commit": row.get("pre_fix_commit") or row.get("base_commit"),
-        "fix_patch": row.get("fix_patch") if row.get("fix_patch") is not None else row.get("patch"),
+        "fix_patch": _fix_patch_text(row),
         "test_patch": row.get("test_patch"),
     }
     folder = pool_dir / "work" / "pool"
@@ -328,49 +369,202 @@ def _setup_python(tree):
         _run(argv, tree, env=_python_env())
 
 
-def _parent_and_diff(copy):
-    """`(parent sha, diff text)` of the change the stations review.
+def _line_tokens(line):
+    """The whitespace-separated tokens of one patch header line.
 
-    The copy's HEAD is the pre-fix commit, so the change under review is the
-    last commit's own diff against its parent, the blind state a real build's
-    stations see when the builder's commit is the one under test. A copy
-    whose pre-fix commit is the root commit reviews `git show HEAD` instead.
+    A quoted token (git's C-style quoting for odd paths) is one token, with
+    its internal spaces and escaped characters kept inside the quotes.
     """
-    code, out = _run(["git", "-C", str(copy), "rev-parse", "HEAD^"], copy, env=launch.git_environment())
-    if code == 0 and out.strip():
-        parent = out.strip()
-        code, diff = _run(
-            ["git", "-C", str(copy), "diff", "--no-color", "--no-ext-diff", parent, "HEAD", "--", "."],
-            copy, env=launch.git_environment(),
+    tokens = []
+    index = 0
+    while index < len(line):
+        while index < len(line) and line[index] in " \t":
+            index += 1
+        if index >= len(line):
+            break
+        if line[index] == '"':
+            start = index
+            index += 1
+            while index < len(line) and line[index] != '"':
+                if line[index] == "\\":
+                    index += 2
+                else:
+                    index += 1
+            index = min(index + 1, len(line))
+            tokens.append(line[start:index])
+        else:
+            start = index
+            while index < len(line) and line[index] not in " \t":
+                index += 1
+            tokens.append(line[start:index])
+    return tokens
+
+
+def _unquote_path(token):
+    """One git-quoted path token back to its real path, unquoted paths as-is."""
+    if not token.startswith('"'):
+        return token
+    out = []
+    index = 1
+    while index < len(token):
+        char = token[index]
+        if char == '"':
+            return "".join(out)
+        if char == "\\" and index + 1 < len(token):
+            octal = token[index + 1:index + 4]
+            if len(octal) == 3 and all(digit in "01234567" for digit in octal):
+                out.append(chr(int(octal, 8)))
+                index += 4
+                continue
+            escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+            out.append(escapes.get(token[index + 1], token[index + 1]))
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _patch_paths(fix_patch):
+    """The file paths a fix patch touches, de-duplicated, in patch order.
+
+    Paths come from `diff --git a/X b/Y` header lines and from `---` and
+    `+++` header lines; the `/dev/null` side of a file creation or deletion
+    is skipped, and a path kept by a rename appears under both its names.
+    Hunk bodies are skipped by the line counts in their `@@` headers, so a
+    removed line reading `-- x` or an added line reading `++ x` is content,
+    never a path.
+    """
+    paths = []
+    seen = set()
+    old_left = new_left = 0
+    for raw in fix_patch.splitlines():
+        line = raw.rstrip("\r")
+        if old_left > 0 or new_left > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            else:
+                old_left -= 1
+                new_left -= 1
+            continue
+        if line.startswith("@@"):
+            old_left, new_left = _hunk_counts(line)
+            continue
+        if line.startswith("diff --git "):
+            tokens = _line_tokens(line[len("diff --git "):])[:2]
+        elif line.startswith("--- ") or line.startswith("+++ "):
+            tokens = _line_tokens(line[4:])[:1]
+        else:
+            continue
+        for token in tokens:
+            path = _unquote_path(token)
+            if path.startswith("a/") or path.startswith("b/"):
+                path = path[2:]
+            if path and path != "/dev/null" and path not in seen:
+                seen.add(path)
+                paths.append(path)
+    return paths
+
+
+def _hunk_counts(line):
+    """`(old lines, new lines)` an `@@ -a,b +c,d @@` header announces.
+
+    A range without a count (`-a` or `+c`) is one line, as in unified diff;
+    a header that does not parse announces no lines.
+    """
+    tokens = line.split()
+    counts = []
+    for sign in ("-", "+"):
+        token = next((item for item in tokens[1:3] if item.startswith(sign)), None)
+        if token is None:
+            return 0, 0
+        _start, _comma, count = token[1:].partition(",")
+        if count and not count.isdigit():
+            return 0, 0
+        counts.append(int(count) if count else 1)
+    return counts[0], counts[1]
+
+
+def _fix_patch_text(row):
+    """The row's fix patch text, from `fix_patch` or else `patch`; None when
+    neither field holds non-blank text."""
+    for key in ("fix_patch", "patch"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _added_file_diff(path, content):
+    """One touched file's stand-in diff: its current contents, added in full."""
+    lines = content.splitlines()
+    header = [
+        "diff --git a/%s b/%s" % (path, path),
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/%s" % path,
+        "@@ -0,0 +%s @@" % ("1,%d" % len(lines) if lines else "0,0"),
+    ]
+    body = ["+" + line for line in lines]
+    if content and not content.endswith("\n"):
+        body.append("\\ No newline at end of file")
+    return "\n".join([*header, *body])
+
+
+def _change_text(copy, row, bug):
+    """`(paths, sentence, diff)` the session stations are shown.
+
+    A real bug has no builder diff, so the stand-in for the change a real
+    build would show the stations is the current (pre-fix) contents of every
+    file the fix patch names, added in full. Only the copy's files enter the
+    prompt; the fix patch's own lines never do, and no git-history command
+    runs. A row with no fix patch text, or whose patch names no paths,
+    refuses the run, since the blind input cannot be built without it.
+    """
+    fix_patch = _fix_patch_text(row)
+    if fix_patch is None:
+        raise Refused(
+            f"the pool row for {bug} carries no fix patch text, so the station's change cannot be built"
         )
-        if code == 0:
-            return parent, diff.strip()
-    code, diff = _run(
-        ["git", "-C", str(copy), "show", "--no-color", "--no-ext-diff", "HEAD"],
-        copy, env=launch.git_environment(),
+    paths = _patch_paths(fix_patch)
+    if not paths:
+        raise Refused(f"the pool row for {bug} has a fix patch that names no file paths")
+    blocks = []
+    missing = []
+    for path in paths:
+        target = Path(copy) / path
+        if target.is_file():
+            blocks.append(_added_file_diff(path, target.read_text(encoding="utf-8", errors="replace")))
+        else:
+            missing.append(path)
+    sentence = (
+        "The change is shown below as the current contents of the files it touches, added in "
+        "full (`%s`)." % "`, `".join(paths)
     )
-    if code != 0:
-        raise RuntimeError(f"git cannot produce the reviewed diff in {copy}")
-    return "", diff.strip()
+    if missing:
+        sentence += " The change also touches %s, absent from this checkout." % (
+            ", ".join("`%s`" % path for path in missing)
+        )
+    diff = "\n".join(blocks) if blocks else "(no file of the change is present in this checkout)"
+    return paths, sentence, diff
 
 
-def _prompt_set(copy, bug, task_name, task_text):
+def _prompt_set(copy, row, bug, task_name, task_text):
     """The four session prompts, the ablation prompt shapes with the harness
-    inputs: the task body from the task file, the reviewed diff from the
-    copy's own history, and no requirement rows (the copy carries no specs).
-    The fix patch and its test never enter any of them."""
-    parent, diff = _parent_and_diff(copy)
-    baseline = parent[:12] if parent else None
-    diff_command = "git diff %s..HEAD" % baseline if baseline else "git show HEAD"
-    scope = (
-        "The diff baseline is commit %s, the commit before the builder's; the builder's commit is HEAD." % baseline
-        if baseline else "The builder's commit is HEAD, the only commit in this folder (`git show HEAD`)."
-    )
+    inputs: the task body from the task file and the stand-in change, the
+    current contents of the files the fix patch touches. The fix patch and
+    its test never enter any of them, and no prompt names a git-history
+    command."""
+    _paths, sentence, diff = _change_text(copy, row, bug)
     style, correctness = ablation._review_charters()
     common = (
-        "You review the builder's change for %s of `%s` in this project. The change is the diff below "
-        "(`%s`). Read any file you need.\n\nThe task:\n%s\n\nThe diff:\n```diff\n%s\n```\n\n"
-        % (bug, task_name, diff_command, task_text, diff)
+        "You review the builder's change for %s of `%s` in this project. %s Read any file you "
+        "need.\n\nThe task:\n%s\n\nThe diff:\n```diff\n%s\n```\n\n"
+        % (bug, task_name, sentence, task_text, diff)
     )
     return {
         "review-style": common + "Your charter:\n" + style + "\n\n" + ablation.FINDING_RULE,
@@ -379,15 +573,16 @@ def _prompt_set(copy, bug, task_name, task_text):
             "(no requirement rows for this task)\n\n" + ablation.FINDING_RULE
         ),
         "tester-post": (
-            "You are in post-build mode for %s of `%s`. The builder has finished; its diff is "
-            "`%s` in this folder, shown below. In this project `compass` means "
-            "`python .claude/cli/compass`.\n\nThe task:\n%s\n\nThe builder's diff:\n```diff\n%s\n```\n"
-            % (bug, task_name, diff_command, task_text, diff)
+            "You are in post-build mode for %s of `%s`. The builder has finished. %s In this "
+            "project `compass` means `python .claude/cli/compass`.\n\nThe task:\n%s\n\nThe "
+            "builder's diff:\n```diff\n%s\n```\n"
+            % (bug, task_name, sentence, task_text, diff)
         ),
         "validator": (
             "Validate %s of `%s` as a phase of one task. %s In this project `compass` means "
-            "`python .claude/cli/compass`. End with your report in your report format, with its VERDICT "
-            "line.\n\nThe task:\n%s\n" % (bug, task_name, scope, task_text)
+            "`python .claude/cli/compass`. End with your report in your report format, with its "
+            "VERDICT line.\n\nThe task:\n%s\n\nThe change under validation:\n```diff\n%s\n```\n"
+            % (bug, task_name, sentence, task_text, diff)
         ),
     }
 
@@ -515,8 +710,8 @@ def _tester_pre_tests(copy, row, subroot):
     buggy = _run_tests(copy, files)
     tests["buggy_failing"] = buggy["failing"]
     tests["run_errors"] = buggy["run_errors"]
-    fix_patch = row.get("fix_patch") or row.get("patch")
-    if not isinstance(fix_patch, str) or not fix_patch.strip():
+    fix_patch = _fix_patch_text(row)
+    if fix_patch is None:
         tests["fixed_apply_error"] = "the pool row carries no fix patch text"
         return tests, None, None
     fixed, apply_error = _make_fixed(copy, fix_patch, subroot)
@@ -534,7 +729,7 @@ def _tester_pre_tests(copy, row, subroot):
 # ------------------------------------------------------------------- stations
 
 
-def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd):
+def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd, source):
     """One station run on its own blind copy; returns the record.
 
     The copy is prepared under a per-station subfolder of the marked root,
@@ -550,7 +745,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     subroot = root / ("%s-%s-%d" % (safe, station, run_index))
     copy = subroot / sandbox._safe_name(bug)
     try:
-        prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe)), bug, subroot)
+        prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe, source)), bug, subroot)
         copy = prepared.agent_copy
         with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
@@ -558,7 +753,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         if station != "tester-pre":
             ablation._install(copy)
         manifest = sandbox.record_manifest(copy)
-        prompts = None if station == "tester-pre" else _prompt_set(copy, bug, safe + ".md", task_text)
+        prompts = None if station == "tester-pre" else _prompt_set(copy, row, bug, safe + ".md", task_text)
     except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
         return _finish(pool_path, root, subroot, {
             "bug": bug, "station": station, "run": run_index, "copy": str(copy),
@@ -634,6 +829,37 @@ def _requested_model(station):
     return SHIPPED_CHECKER_MODEL if station == "validator" else VOLUME_MODEL
 
 
+def _fail_row(pool_path, bug, runs, done, reason):
+    """One failed record per station run for a row whose copy source cannot
+    be resolved: a missing clone, a `repo` that is not an owner/name, or no
+    --repos to map it through.
+
+    Each record names the bug and the reason and carries no result fields,
+    so nothing of the row reaches the counts. The batch moves on to the next
+    row, and a resume skips the recorded runs through the progress file.
+    Returns the number of records written.
+    """
+    written = 0
+    for run_index in range(1, runs + 1):
+        for station in STATIONS:
+            if (bug, station, run_index) in done:
+                continue
+            model = MECHANICAL if station == "tester-pre" else _requested_model(station)
+            _append_record(pool_path, {
+                "bug": bug,
+                "station": station,
+                "run": run_index,
+                "copy": "",
+                "model": model,
+                "family": MECHANICAL if station == "tester-pre" else modelslib.family(model),
+                "status": "failed",
+                "reason": reason,
+            })
+            written += 1
+    print("replay: %s failed: %s" % (bug, reason), file=sys.stderr)
+    return written
+
+
 def _prove(copy, manifest, *, allow_artifacts, allow_tests):
     """`(proof error or None, test files written)` for one copy after its run.
 
@@ -692,6 +918,7 @@ def run(args):
     pool_path = Path(os.path.abspath(args.pool))
     tasks_dir = Path(os.path.abspath(args.tasks))
     root = Path(os.path.abspath(args.root))
+    repos = Path(os.path.abspath(args.repos)) if args.repos else None
     _refuse_bad_root(root)
     root.mkdir(parents=True, exist_ok=True)
     marker = root / sandbox.MARKER
@@ -711,6 +938,11 @@ def run(args):
                 print("replay: skipped %s: the pool marks it cutoff excluded" % bug)
                 continue
             safe = taskwriter._safe_name(bug)
+            try:
+                source = _resolve_source(pool_path, row, bug, repos)
+            except Refused as error:
+                written += _fail_row(pool_path, bug, args.runs, done, str(error))
+                continue
             task_text = _task_text(tasks_dir, bug)
             for run_index in range(1, args.runs + 1):
                 for station in STATIONS:
@@ -718,7 +950,7 @@ def run(args):
                         continue
                     _run_station(
                         pool_path, row, bug, safe, task_text, station, run_index,
-                        root, args.private_root, claude_cmd,
+                        root, args.private_root, claude_cmd, source,
                     )
                     written += 1
     except UsageLimit as error:
@@ -757,6 +989,12 @@ def _build_parser():
         "--claude-cmd", default=None,
         help="the session command, shlex.split into an argument list and resolved through the "
         "headless launcher; without it the real claude command runs",
+    )
+    run_parser.add_argument(
+        "--repos", default=None,
+        help="directory of local clones named owner__name: a pool row's owner/name (`repo`) "
+        "maps to the clone DIR/owner__name its copies are made from; a row whose clone is "
+        "absent fails with named records",
     )
     return parser
 
