@@ -1,4 +1,4 @@
-"""`compass conventions` - the convention store's read and fetch surface.
+"""`compass conventions` - the convention store's read and fetch surface and its miner.
 
 `list [--status s] [--tier t] [--json]` prints one line per entry carrying
 its id, tier, status and summary; retired entries print only when asked, and
@@ -16,8 +16,22 @@ tokens with the overflow named by id and the fetch command; a malformed
 event, a missing store or an unmatched path exits 0 with no output, and the
 hook never exits 2.
 
+`mine [repository]` builds an evidence pack for a repository (the project
+root when none is named): per folder, the dominant identifier case and the
+verb-first rate of function names with their measured strengths, plus the
+rename and style-fix commits from git history with their shas. The pack is
+printed and written under the vault's scratch; the findings that clear the
+consistency threshold are drafted as entries under the store with evidence
+links and status draft, and a folder under the threshold is recorded as "no
+convention here". A repository with no commit history completes with no
+drafts. The subcommand records no usage invocation: it promises its writes
+stay inside the store and the scratch, and the harness usage row under
+`.compass/meta/` would break that promise.
+
 Exit 1 on a store file that fails to parse, on an id `show` does not know,
-or on an unknown flag.
+on an unknown flag, on a repository path `mine` cannot read as a git
+repository, and when the pack or a draft entry cannot be written. Never
+exits 2.
 """
 
 import json
@@ -25,18 +39,28 @@ import sys
 from pathlib import Path
 
 import convlib
+import convmine
 import vaultlib
 
 USAGE = (
     "compass conventions list [--status s] [--tier t] [--json]\n"
     "compass conventions show CONV-NNN\n"
     "compass conventions --for PATH...\n"
-    "compass conventions --hook"
+    "compass conventions --hook\n"
+    "compass conventions mine [repository]"
 )
 
 EMPTY_LINE = "compass conventions: no conventions in store"
 
 INJECTION_TOKEN_CAP = 600
+
+
+def records_usage(args):
+    """`mine` records no invocation: its writes are confined to the
+    store and the scratch, and the harness usage row under
+    `.compass/meta/` would sit outside that promise. `list` and `show`
+    record as before."""
+    return not args or args[0] != "mine"
 
 
 def _error(message):
@@ -283,9 +307,28 @@ def _run_hook(args):
     return 0
 
 
+def _mine_error(message):
+    """A mine error on stderr, under the same prefix `convmine` uses, so
+    one subcommand speaks with one voice whatever module fails."""
+    sys.stderr.write(f"compass conventions mine: {message}\n")
+    return 1
+
+
+def _run_mine(args):
+    if len(args) > 1:
+        return _mine_error("mine takes at most one repository path")
+    try:
+        vault_root = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        return _mine_error("no .compass vault found to write the pack and "
+                           "the drafts into")
+    repo = args[0] if args else str(Path(vault_root).parent)
+    return convmine.mine(repo, vault_root, sys.stdout, sys.stderr)
+
+
 def run(args):
     if not args:
-        return _error("expected 'list', 'show', '--for' or '--hook'")
+        return _error("expected 'list', 'show', 'mine', '--for' or '--hook'")
     if args[0] == "--for":
         return _run_for(args[1:])
     if args[0] == "--hook":
@@ -295,4 +338,6 @@ def run(args):
         return _run_list(rest)
     if subcommand == "show":
         return _run_show(rest)
+    if subcommand == "mine":
+        return _run_mine(rest)
     return _error(f"unknown subcommand {subcommand!r}")
