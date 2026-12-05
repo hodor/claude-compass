@@ -57,7 +57,7 @@ Never put several questions in one message or one call.
 
 ### 4. Build
 
-Delegate to `/compass:build`. It spawns one builder per task, each with the Agent tool's `isolation: "worktree"` parameter so it works in its own worktree, runs the fix loop, then merges task branches back in `depends_on` order with the tester re-spawned after each merge to catch integration issues. Builders never run tests; the tester does. Halts and escalates if a merge conflicts (would only happen if `files:` ownership was wrong).
+Delegate to `/compass:build`. It sends each builder through `compass dispatch` when the routing policy starts that task on a family below Claude, and every checker runs on Claude: the pre-build tester, the post-build tester, the fix-loop tester and the validator keep their Claude spawns. A start on Claude keeps the Agent tool's `isolation: "worktree"` spawn, so the builder works in its own worktree. The build reads each dispatched run's printed header and report before any merge; a run whose exit is nonzero, or whose header prints `scope=failed` or `scope=unknown`, goes to the human and is never merged. Build runs the fix loop, then merges task branches back in `depends_on` order with the tester re-spawned after each merge to catch integration issues. Builders never run tests; the tester does. Halts and escalates if a merge conflicts (would only happen if `files:` ownership was wrong).
 
 ### 5. Validate
 
