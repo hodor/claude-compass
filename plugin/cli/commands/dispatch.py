@@ -8,26 +8,43 @@ resolved model from the model policy, the families the task may climb to,
 and the reason. It reads the plan file and the project's model policy and
 writes nothing: no route-log row, no report, no vault file.
 
+`compass dispatch <agent> --task TASK-NNN [--plan <plan file>]
+[--complexity <letter>]` runs the task: it walks the families the task's
+ceiling allows, one headless child per family, stops at the first success,
+records one row per attempt in `.compass/meta/route-log.jsonl`, writes the
+last child's final message to `.compass/tmp/dispatch/<dispatch id>/report.md`,
+and prints one header line naming the family, model, attempt count and
+reason, then the report. A walk that never succeeds exits 1.
+
+`compass dispatch --probe` prints each model family with its CLI path or
+`absent` and its version line when the CLI answers one cheaply. It asks
+nothing and writes nothing.
+
 The size letter comes from the task line of the plan named by `--plan`, or
 from `--complexity` when that is given, which overrides the plan read for
 ad-hoc work. A task whose letter is found nowhere is treated as medium with
 a warning. The letter sets a ceiling on how far up the cost order a task may
 climb, never where it starts: every task starts on the cheapest enabled
 family present on this machine.
-
-A dispatch without `--explain` writes that requirement to stderr and exits 1.
 """
 
 import sys
 from pathlib import Path
 
+import dispatchlib
 import modelslib
 import planlib
 import routinglib
+import vaultlib
 
 USAGE = """usage: compass dispatch --explain <agent> --task TASK-NNN [--plan <plan file>] [--complexity <letter>]
+       compass dispatch <agent> --task TASK-NNN [--plan <plan file>] [--complexity <letter>]
+       compass dispatch --probe
 
-Print the routing choice for one task without running anything.
+Choose the cheapest model family that fits one task. With --explain, print the
+choice and run nothing. Without it, run the task on the first family of the
+walk that succeeds and record every attempt. --probe prints each family, its
+CLI path or absent, and its version.
 """
 
 # Argument flag -> the option key it fills.
@@ -35,19 +52,22 @@ _FLAGS = {"--task": "task", "--plan": "plan", "--complexity": "complexity"}
 
 
 def records_usage(args):
-    """`--explain` only reads, so it records no invocation."""
-    return "--explain" not in args and "-e" not in args
+    """`--explain` and `--probe` only read, so they record no invocation."""
+    return not any(arg in ("--explain", "-e", "--probe") for arg in args)
 
 
 def _parse(args):
     """`(options, error)` from the arguments, without raising."""
-    options = {"explain": False, "agent": None, "task": None, "plan": None,
-               "complexity": None}
+    options = {"explain": False, "probe": False, "agent": None, "task": None,
+               "plan": None, "complexity": None}
     rest = list(args)
     while rest:
         arg = rest.pop(0)
         if arg in ("--explain", "-e"):
             options["explain"] = True
+            continue
+        if arg == "--probe":
+            options["probe"] = True
             continue
         name, separator, inline = arg.partition("=")
         if name in _FLAGS:
@@ -141,12 +161,90 @@ def _render(choice):
         f"reason={choice['reason']}")
 
 
+def _probe_rows():
+    """Print one line per family and return 0. Read-only."""
+    for row in dispatchlib.probe():
+        cli = row["cli"] if row["present"] and row["cli"] else "absent"
+        version = row["version"] or "none"
+        sys.stdout.write(
+            f"probe: family={row['family']} cli={cli} version={version}\n")
+    return 0
+
+
+def _header(result):
+    """The one line a run prints before its report."""
+    family = result["family"] or "none"
+    model = result["model"] or "none"
+    return (
+        f"dispatch: id={result['id']} agent={result['agent']} "
+        f"task={result['task']} family={family} model={model} "
+        f"attempts={len(result['attempts'])} reason={result['reason']}")
+
+
+def _attempt_notes(result):
+    """One stderr line per attempt that did not start a model run cleanly."""
+    for row in result["attempts"]:
+        if row["outcome"] == dispatchlib.OUTCOME_OK:
+            continue
+        failure = f" ({row['failure']})" if row.get("failure") else ""
+        sys.stderr.write(
+            f"compass dispatch: attempt {row['attempt']} on {row['family']} "
+            f"ended {row['outcome']}{failure}\n")
+
+
+def _run_path(options, choice, config, warnings):
+    """Run the chosen walk, print the header and report, and return the exit
+    code: 0 only when an attempt succeeded."""
+    if not choice["walk"]:
+        sys.stderr.write(
+            f"compass dispatch: no enabled family's command is present on "
+            f"this machine, so nothing can run {options['task']}; --probe "
+            f"names what is missing\n")
+        for warning in warnings:
+            sys.stderr.write(f"compass dispatch: {warning}\n")
+        return 1
+    try:
+        vault_root = vaultlib.find_vault_root()
+    except Exception as exc:
+        sys.stderr.write(
+            f"compass dispatch: no .compass vault to record the dispatch "
+            f"into: {exc}\n")
+        return 1
+    plan = None
+    if options["plan"] is not None:
+        plan = str(Path(options["plan"]).resolve())
+    try:
+        result = dispatchlib.run(
+            options["agent"], options["task"], choice["walk"],
+            config=dispatchlib.load_config(vault_root),
+            vault_root=vault_root, project_root=vault_root.parent,
+            plan=plan, model_config=config)
+    except dispatchlib.DispatcherError as exc:
+        sys.stderr.write(f"compass dispatch: {exc}\n")
+        return 1
+    warnings.extend(w for w in result["warnings"] if w not in warnings)
+    sys.stdout.write(_header(result) + "\n")
+    if result["report"]:
+        sys.stdout.write(result["report"])
+        if not result["report"].endswith("\n"):
+            sys.stdout.write("\n")
+    _attempt_notes(result)
+    for warning in warnings:
+        sys.stderr.write(f"compass dispatch: {warning}\n")
+    return 0 if result["outcome"] == dispatchlib.OUTCOME_OK else 1
+
+
 def run(args):
     options, error = _parse(args)
     if error:
         sys.stderr.write(f"compass dispatch: {error}\n{USAGE}")
         return 1
     agent = options["agent"]
+    warnings = []
+    if options["probe"]:
+        return _probe_rows()
+    policy, policy_warnings = routinglib.load_policy()
+    warnings.extend(policy_warnings)
     if not agent:
         sys.stderr.write(f"compass dispatch: name one agent\n{USAGE}")
         return 1
@@ -154,33 +252,31 @@ def run(args):
         sys.stderr.write(
             "compass dispatch: the agent name must be one word\n")
         return 1
-    if not options["explain"]:
-        sys.stderr.write(
-            "compass dispatch: the run path is not built yet; --explain "
-            "prints the routing choice for one task and runs nothing\n")
-        return 1
     if not options["task"]:
-        sys.stderr.write(
-            f"compass dispatch: --explain needs --task TASK-NNN\n{USAGE}")
+        if options["explain"]:
+            sys.stderr.write(
+                f"compass dispatch: --explain needs --task TASK-NNN\n{USAGE}")
+        else:
+            sys.stderr.write(
+                f"compass dispatch: needs --task TASK-NNN\n{USAGE}")
         return 1
     if _has_space(options["task"]):
         sys.stderr.write(
             "compass dispatch: the task id must be one word\n")
         return 1
 
-    warnings = []
     letter, letter_source, error = _task_letter(
         options["task"], options["plan"], options["complexity"], warnings)
     if error:
         sys.stderr.write(f"compass dispatch: {error}\n")
         return 1
-    policy, policy_warnings = routinglib.load_policy()
-    warnings.extend(policy_warnings)
     config, config_warnings = modelslib.load_project_config()
     warnings.extend(config_warnings)
     choice = routinglib.choose(
         agent, options["task"], letter, policy, config=config,
         letter_source=letter_source, warnings=warnings)
+    if not options["explain"]:
+        return _run_path(options, choice, config, warnings)
     sys.stdout.write(_render(choice) + "\n")
     for warning in warnings:
         sys.stderr.write(f"compass dispatch: {warning}\n")

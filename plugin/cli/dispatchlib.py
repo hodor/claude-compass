@@ -1,0 +1,731 @@
+"""Headless dispatch: one agent task on the cheapest model family that fits.
+
+`run` walks the families the routing policy allows, one child process per
+attempt, and stops at the first success. Each family has its own argv shape,
+built by `build_argv`: DeepSeek is `dsh --profile headless <prompt>`, Claude
+is `claude -p <prompt> --output-format json --strict-mcp-config` with the
+agent's own installed `tools:` line passed as `--allowedTools`, Kimi is
+`kimi -p <prompt> --output-format stream-json`, and ChatGPT is
+`codex exec --json -s workspace-write <prompt>`. A family whose command
+`routinglib.launch_command` cannot find is skipped. Every child gets the
+whole prompt as one argument, `stdin=DEVNULL` so a CLI that waits on a pipe
+sees end of file at once, a hidden console on Windows, and the timeout from
+`load_config`.
+
+Failure is a code, never a message. A nonzero exit whose stderr carries
+`dsh: <CODE>:` hands the task on with that code, as does a codex run printing
+the usage-limit line or a `codex_error_info` field, a Kimi error title
+(`Login required`, `No model configured`, `Provider rate limit`, `Provider
+authentication error`), and a run past its timeout (`timeout`). A nonzero
+exit with none of those markers is still a failed attempt and is recorded as
+`exit`. Exit code 2, and an argv this module refuses to build, are dispatcher
+bugs: the walk stops at once, because handing our own argument error to
+another model would hide it.
+
+Each attempt appends one row to `.compass/meta/route-log.jsonl` (dispatch id,
+time, agent, task, family, model, attempt, outcome, failure code, report
+path). The last attempt's final message is written to
+`.compass/tmp/dispatch/<dispatch id>/report.md`.
+
+The timeout is a project setting in `.compass/meta/dispatch.json` under
+`timeout_seconds`; a missing, corrupt or partial file falls back to
+`DEFAULT_CONFIG` in memory and never raises.
+"""
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import modelslib
+import proctree
+import routinglib
+import stationlib
+import vaultlib
+
+# Tunables. `timeout_seconds` bounds one child; a dispatch that outlives it is
+# killed and recorded as a `timeout` attempt.
+DEFAULT_CONFIG = {"timeout_seconds": 1800}
+
+CONFIG_PARTS = ("meta", "dispatch.json")
+LOG_PARTS = ("meta", "route-log.jsonl")
+LOCK_PARTS = ("tmp", "route-log.lock")
+REPORT_DIR_PARTS = ("tmp", "dispatch")
+REPORT_NAME = "report.md"
+
+# How long `probe` may spend on one `--version` inquiry.
+PROBE_TIMEOUT_SECONDS = 10
+
+# The longest version line kept, so one chatty CLI cannot flood the probe.
+VERSION_MAX_CHARS = 120
+
+# The line a dsh child writes for a failure: `dsh: <CODE>: <message>`. dsh
+# documents `code` as the machine-routable class to switch on, never the
+# message; the terminal codes are QUOTA, AUTH, MISSING_CREDENTIAL,
+# INVALID_CREDENTIAL, NO_ADAPTER and CONTEXT_WINDOW_EXCEEDED, and a code dsh
+# retried in process (RATE_LIMIT, SERVER, TIMEOUT) that still ended the run
+# reaches here too.
+DSH_CODE_LINE = re.compile(r"^\s*dsh:\s*([A-Z][A-Z0-9_]*):", re.MULTILINE)
+
+# codex's quota failure, read from the printed line (the apostrophe is a
+# straight or a curly one depending on the CLI build) or from the run record
+# field.
+CODEX_USAGE_LIMIT_CODE = "usage_limit_exceeded"
+CODEX_USAGE_LINE = re.compile(
+    r"ERROR:\s*You.{0,2}ve hit your usage limit", re.IGNORECASE)
+CODEX_ERROR_INFO = re.compile(r'"codex_error_info"\s*:\s*"([A-Za-z0-9_]+)"')
+
+# Kimi's error titles, in the order the failure is looked for. Kimi prints a
+# human title and no machine code, so the title is the recorded code.
+KIMI_TITLES = (
+    "Login required",
+    "No model configured",
+    "Provider rate limit",
+    "Provider authentication error",
+)
+
+# Attempt outcomes on a route row.
+OUTCOME_OK = "ok"
+OUTCOME_FAILED = "failed"
+OUTCOME_TIMEOUT = "timeout"
+OUTCOME_ABSENT = "absent"
+OUTCOME_DISPATCHER = "dispatcher"
+
+# The failure codes that belong to the dispatcher rather than a model.
+FAILURE_TIMEOUT = "timeout"
+FAILURE_EXIT = "exit"
+FAILURE_ABSENT = "absent"
+FAILURE_DISPATCHER = "dispatcher"
+
+# The frontmatter line naming an agent's tools.
+_AGENT_TOOLS = re.compile(r"^tools:\s*(.+)$", re.MULTILINE)
+
+
+class DispatcherError(Exception):
+    """An attempt this build cannot make: an argv it refuses to build, a
+    missing agent, task or vault. A dispatcher bug, never a model
+    failure."""
+
+
+def _config_path(vault_root):
+    return Path(vault_root).joinpath(*CONFIG_PARTS)
+
+
+def load_config(vault_root=None):
+    """The dispatch config: `DEFAULT_CONFIG` overlaid with
+    `.compass/meta/dispatch.json`. A missing vault, missing file, corrupt
+    JSON or non-object value falls back to the shipped defaults. Never
+    raises and never writes."""
+    config = dict(DEFAULT_CONFIG)
+    try:
+        root = Path(vault_root) if vault_root else vaultlib.find_vault_root()
+    except Exception:
+        return config
+    path = _config_path(root)
+    if not path.is_file():
+        return config
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return config
+    if not isinstance(raw, dict):
+        return config
+    config.update(raw)
+    return config
+
+
+def timeout_seconds(config=None):
+    """The positive timeout a child gets: `timeout_seconds` from the config,
+    else the shipped default. A zero, negative, boolean or non-numeric value
+    is refused in favor of the default."""
+    value = None
+    if isinstance(config, dict):
+        value = config.get("timeout_seconds")
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or value <= 0):
+        return float(DEFAULT_CONFIG["timeout_seconds"])
+    return float(value)
+
+
+def _now(now=None):
+    return now or datetime.datetime.now(datetime.timezone.utc)
+
+
+def now_iso(now=None):
+    """An ISO timestamp with a `Z` suffix, the shape the route log uses."""
+    return _now(now).isoformat().replace("+00:00", "Z")
+
+
+def dispatch_id(now=None):
+    """One dispatch's id: its UTC start second plus a short random tail, so
+    two dispatches started in the same second stay two records."""
+    stamp = _now(now).strftime("%Y%m%dT%H%M%SZ")
+    return f"d-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def report_parts(dispatch):
+    """The vault-relative parts of a dispatch's report path."""
+    return (*REPORT_DIR_PARTS, dispatch, REPORT_NAME)
+
+
+def report_relpath(dispatch):
+    """The project-relative report path recorded on every route row."""
+    return Path(".compass").joinpath(*report_parts(dispatch)).as_posix()
+
+
+def agent_definition(agent, project_root=None):
+    """The installed agent definition's text, or None.
+
+    The project's `.claude/agents/<agent>.md` is the installed copy a user
+    runs. The templates directory beside this CLI serves a checkout where
+    the install has not materialized yet."""
+    name = agent if isinstance(agent, str) else ""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    candidates = []
+    if project_root:
+        candidates.append(
+            Path(project_root) / ".claude" / "agents" / f"{name}.md")
+    candidates.append(
+        Path(__file__).resolve().parent.parent / "templates" / "agents"
+        / f"{name}.md")
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def agent_tools(agent, project_root=None):
+    """The `tools:` value of the agent's installed definition, or None when
+    the definition or the line is absent. Only the frontmatter block is
+    read, so a `tools:` mention in the body is never mistaken for it."""
+    text = agent_definition(agent, project_root=project_root)
+    if not text:
+        return None
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    end = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
+        return None
+    match = _AGENT_TOOLS.search("\n".join(lines[1:end]))
+    if not match:
+        return None
+    value = match.group(1).strip()
+    return value or None
+
+
+def build_prompt(agent, task, plan=None):
+    """The one-line instruction handed to a dispatched child.
+
+    It names the agent and the task, points at the plan when one is known,
+    and states the two rules a child keeps on any family: stay inside the
+    task's declared files and finish with the report section the agent
+    definition requires. One line, because the prompt travels as a single
+    command-line argument on every family."""
+    where = (
+        f"Read the plan at {plan} and its task line."
+        if plan else
+        "Read the Compass plan that carries this task.")
+    return (
+        f"Run Compass task {task} as the {agent} agent. {where} "
+        f"Follow the agent definition installed in this project, change only "
+        f"the files the task declares, and end with the report section the "
+        f"agent definition requires.")
+
+
+def _checked_prompt(prompt):
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise DispatcherError("the prompt is empty")
+    if "\n" in prompt or "\r" in prompt:
+        raise DispatcherError(
+            "the prompt must be one line, since it travels as one argument")
+    return prompt
+
+
+def _model_flag(model):
+    """True when the resolved model should be passed to the CLI. `inherit`
+    means the model policy named no model for the family, which is the CLI's
+    own default; passing the word `inherit` as a model name would not be."""
+    return isinstance(model, str) and bool(model.strip()) and model != "inherit"
+
+
+def _resolved_launch(launch, which=None):
+    """`launch` with its command resolved to the path `which` found.
+
+    `routinglib.launch_command` names the command (`dsh`, `node`, a family's
+    CLI), which the shell resolves through PATH and PATHEXT. A child started
+    without a shell needs the path itself, so the head is replaced by the
+    resolved one when there is one; an unresolvable head is left as it was,
+    so the launch failure is recorded as an absent family rather than
+    raising."""
+    command = list(launch or [])
+    if not command:
+        return command
+    head = command[0]
+    try:
+        if Path(head).is_file():
+            return command
+    except (OSError, ValueError):
+        return command
+    finder = which or shutil.which
+    try:
+        resolved = finder(head)
+    except Exception:
+        resolved = None
+    if resolved:
+        command[0] = resolved
+    return command
+
+
+def build_argv(family, model, prompt, launch=None, tools=None, which=None):
+    """The full argv for one attempt at `family`.
+
+    `launch` is the prefix `routinglib.launch_command` returned; when it is
+    None it is resolved for `family` on this machine. Raises DispatcherError
+    for a family this build does not know, a family that cannot be launched,
+    and a prompt that is not one non-empty line.
+    """
+    prompt = _checked_prompt(prompt)
+    if family not in routinglib.FAMILIES:
+        raise DispatcherError(f"unknown model family '{family}'")
+    prefix = list(launch if launch is not None
+                  else (routinglib.launch_command(family, which) or []))
+    if not prefix:
+        raise DispatcherError(f"no command is present to launch {family}")
+    if not all(isinstance(part, str) and part for part in prefix):
+        raise DispatcherError(f"the launch command for {family} is malformed")
+    if tools is not None and not isinstance(tools, str):
+        raise DispatcherError("the agent's tools must be a string")
+
+    if family == "deepseek":
+        return prefix + ["--profile", "headless", prompt]
+    if family == "claude":
+        argv = prefix + ["-p", prompt, "--output-format", "json",
+                         "--strict-mcp-config"]
+        if _model_flag(model):
+            argv += ["--model", model]
+        if tools:
+            argv += ["--allowedTools", tools]
+        return argv
+    if family == "kimi":
+        argv = prefix + ["-p", prompt, "--output-format", "stream-json"]
+        if _model_flag(model):
+            argv += ["--model", model]
+        return argv
+    if family == "chatgpt":
+        argv = prefix + ["exec", "--json", "-s", "workspace-write"]
+        if _model_flag(model):
+            argv += ["-m", model]
+        return argv + [prompt]
+    raise DispatcherError(f"no argv shape exists for '{family}'")
+
+
+def _text(value):
+    """A captured stream as text: bytes decoded, None as the empty string."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def classify(returncode, stdout="", stderr="", timed_out=False):
+    """`(outcome, failure)` for one finished attempt.
+
+    A timeout is `timeout`; exit 0 is `ok`; exit 2 is `dispatcher`, since our
+    own argv shape is the only thing a correct child could reject that way;
+    the dsh code line, the codex usage-limit markers and the Kimi titles are
+    model failures carrying their code; any other nonzero exit is `failed`
+    with the code `exit`. Never raises.
+    """
+    if timed_out:
+        return OUTCOME_TIMEOUT, FAILURE_TIMEOUT
+    if returncode == 0:
+        return OUTCOME_OK, None
+    if returncode == 2:
+        return OUTCOME_DISPATCHER, FAILURE_DISPATCHER
+    stderr_text = _text(stderr)
+    stdout_text = _text(stdout)
+    combined = stderr_text + "\n" + stdout_text
+    match = DSH_CODE_LINE.search(combined)
+    if match:
+        return OUTCOME_FAILED, match.group(1)
+    if CODEX_USAGE_LINE.search(combined):
+        return OUTCOME_FAILED, CODEX_USAGE_LIMIT_CODE
+    info = CODEX_ERROR_INFO.search(combined)
+    if info:
+        return OUTCOME_FAILED, info.group(1)
+    for title in KIMI_TITLES:
+        if title in combined:
+            return OUTCOME_FAILED, title
+    return OUTCOME_FAILED, FAILURE_EXIT
+
+
+def final_message(family, stdout="", stderr=""):
+    """The child's final message: a Claude result envelope's `result` when
+    the output is one, else the raw stdout. A failed child that printed
+    nothing yields the empty string. The other families' structured output
+    is passed through verbatim by this stage."""
+    text = _text(stdout).strip()
+    if family == "claude" and text:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("result"), str):
+            return parsed["result"]
+    return text
+
+
+def launch_once(argv, cwd, environ, timeout):
+    """Run one child and classify its result.
+
+    The child is the root of its own process tree, gets `stdin=DEVNULL` (a
+    CLI that waits on a pipe sees end of file), a pipe for each output, no
+    console window on Windows, and `timeout` seconds. A run past the timeout
+    is killed with its descendants and recorded as `timeout`. Returns a dict
+    with `outcome`, `failure`, `returncode`, `stdout`, `stderr` and
+    `seconds`. A launch that cannot start is `absent`; never raises."""
+    started = time.monotonic()
+    env = dict(environ) if isinstance(environ, dict) else dict(os.environ)
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **proctree.popen_kwargs(),
+        )
+    except OSError as exc:
+        return {
+            "outcome": OUTCOME_ABSENT,
+            "failure": FAILURE_ABSENT,
+            "returncode": None,
+            "stdout": "",
+            "stderr": str(exc),
+            "seconds": round(time.monotonic() - started, 3),
+        }
+    job = None
+    try:
+        job = proctree.assign(proc)
+    except Exception:
+        job = None
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proctree.kill(proc, job)
+            try:
+                stdout, stderr = proc.communicate(
+                    timeout=proctree.KILL_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            return {
+                "outcome": OUTCOME_TIMEOUT,
+                "failure": FAILURE_TIMEOUT,
+                "returncode": None,
+                "stdout": _text(stdout),
+                "stderr": _text(stderr),
+                "seconds": round(time.monotonic() - started, 3),
+            }
+    finally:
+        proctree.release(job)
+    outcome, failure = classify(proc.returncode, stdout, stderr)
+    return {
+        "outcome": outcome,
+        "failure": failure,
+        "returncode": proc.returncode,
+        "stdout": _text(stdout),
+        "stderr": _text(stderr),
+        "seconds": round(time.monotonic() - started, 3),
+    }
+
+
+def _ends_with_newline(path):
+    """True for a missing or empty log, or one whose last byte is a
+    newline."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                return True
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) == b"\n"
+    except FileNotFoundError:
+        return True
+
+
+def append_route_row(vault_root, row):
+    """Append `row` as one JSON line to the vault's route log, creating the
+    meta folder when absent. The tail check and the write run under the
+    station log's sidecar lock, so concurrent dispatch runs never interleave
+    their rows."""
+    path = Path(vault_root).joinpath(*LOG_PARTS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(row) + "\n").encode("utf-8")
+    lock_path = Path(vault_root).joinpath(*LOCK_PARTS)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with stationlib.file_lock(lock_path):
+        if not _ends_with_newline(path):
+            line = b"\n" + line
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | getattr(os, "O_BINARY", 0))
+        handle = os.open(path, flags, 0o644)
+        try:
+            os.write(handle, line)
+        finally:
+            os.close(handle)
+
+
+def read_route_rows(vault_root):
+    """Every route-log row this vault holds; a malformed line is skipped."""
+    path = Path(vault_root).joinpath(*LOG_PARTS)
+    rows = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return rows
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def write_report(vault_root, dispatch, text):
+    """Write one dispatch's report and return its absolute path."""
+    path = Path(vault_root).joinpath(*report_parts(dispatch))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    vaultlib.write_text_lf(path, _text(text))
+    return path
+
+
+def _route_row(dispatch, agent, task, family, model, attempt, outcome,
+               failure, report_path, now=None):
+    """One route-log row, carrying exactly the fields the record promises."""
+    return {
+        "dispatch_id": dispatch,
+        "ts": now_iso(now),
+        "agent": agent,
+        "task": task,
+        "family": family,
+        "model": model,
+        "attempt": attempt,
+        "outcome": outcome,
+        "failure": failure,
+        "report": report_path,
+    }
+
+
+def _reason(attempts, outcome, dispatcher_error=None):
+    """The one-sentence reason the printed header carries: which attempt
+    succeeded, or why the walk stopped."""
+    if dispatcher_error:
+        attempt = attempts[-1]["attempt"] if attempts else 0
+        return (f"stopped at attempt {attempt}: {dispatcher_error}; this is a "
+                f"dispatcher bug and is never handed to another model")
+    if outcome == OUTCOME_OK and attempts:
+        final = attempts[-1]
+        head = f"{final['family']} exited 0 on attempt {final['attempt']}"
+        failed = [row for row in attempts[:-1] if row.get("failure")]
+        if not failed:
+            return head
+        trail = " then ".join(
+            f"{row['family']} failed ({row['failure']})" for row in failed)
+        return f"{head} after {trail}"
+    if not attempts:
+        return ("no enabled family inside the task's ceiling can run this "
+                "task here")
+    trail = ", ".join(
+        f"{row['family']} {row['outcome']}"
+        + (f" ({row['failure']})"
+           if row.get("failure") and row["failure"] != row["outcome"] else "")
+        for row in attempts)
+    return f"no family succeeded: {trail}"
+
+
+def run(agent, task, walk, config=None, vault_root=None, project_root=None,
+        plan=None, which=None, environ=None, model_config=None, now=None):
+    """Walk `walk` (the families the routing ceiling allows, cheapest first),
+    one attempt per family, recording every attempt.
+
+    Returns a result dict: `id`, `agent`, `task`, `attempts` (route rows),
+    `outcome` and `failure` of the last attempt, `family` and `model` of the
+    last attempt, `report_path` (project relative) and `report` text,
+    `reason`, `warnings`, and `dispatcher_error` when the walk stopped on a
+    dispatcher bug. A success stops the walk. An absent family is skipped
+    with an `absent` row. A child past the timeout is killed and recorded as
+    `timeout`. Raises DispatcherError only when there is no vault to record
+    into or the agent or task is missing.
+    """
+    name = agent if isinstance(agent, str) else ""
+    identifier = task if isinstance(task, str) else ""
+    if not name or any(char.isspace() for char in name):
+        raise DispatcherError("one agent name is required")
+    if not identifier or any(char.isspace() for char in identifier):
+        raise DispatcherError("one task id is required")
+    if vault_root is None:
+        try:
+            vault_root = vaultlib.find_vault_root()
+        except Exception as exc:
+            raise DispatcherError(
+                f"no .compass vault to record the dispatch into: {exc}")
+    vault_root = Path(vault_root)
+    root = Path(project_root) if project_root else vault_root.parent
+    config = config if isinstance(config, dict) else load_config(vault_root)
+    timeout = timeout_seconds(config)
+    environ = environ if isinstance(environ, dict) else os.environ
+
+    warnings = []
+    if model_config is None:
+        model_config, config_warnings = modelslib.load_project_config(vault_root)
+        warnings.extend(config_warnings)
+
+    dispatch = dispatch_id(now)
+    report_path = report_relpath(dispatch)
+    prompt = build_prompt(agent, task, plan)
+    tools = agent_tools(agent, project_root=root)
+
+    attempts = []
+    dispatcher_error = None
+    last = None
+    for index, family in enumerate(list(walk or []), start=1):
+        launch = None
+        try:
+            launch = _resolved_launch(
+                routinglib.launch_command(family, which), which)
+        except Exception:
+            launch = None
+        model, _host = None, None
+        if family in routinglib.FAMILIES:
+            try:
+                model, _host = routinglib.resolve_model(
+                    agent, family, config=model_config, environ=environ,
+                    warnings=warnings)
+            except Exception:
+                model = None
+        if not launch:
+            row = _route_row(dispatch, agent, task, family, model, index,
+                             OUTCOME_ABSENT, FAILURE_ABSENT, report_path,
+                             now=now)
+            append_route_row(vault_root, row)
+            attempts.append({**row, "stdout": "", "stderr": "", "seconds": 0})
+            last = attempts[-1]
+            continue
+        try:
+            argv = build_argv(family, model, prompt, launch=launch, tools=tools)
+        except DispatcherError as exc:
+            dispatcher_error = str(exc)
+            row = _route_row(dispatch, agent, task, family, model, index,
+                             OUTCOME_DISPATCHER, FAILURE_DISPATCHER,
+                             report_path, now=now)
+            append_route_row(vault_root, row)
+            attempts.append({**row, "stdout": "", "stderr": "", "seconds": 0})
+            last = attempts[-1]
+            break
+        result = launch_once(argv, root, environ, timeout)
+        row = _route_row(dispatch, agent, task, family, model, index,
+                         result["outcome"], result["failure"], report_path,
+                         now=now)
+        append_route_row(vault_root, row)
+        attempts.append({**row, **result})
+        last = attempts[-1]
+        if result["outcome"] == OUTCOME_DISPATCHER:
+            dispatcher_error = (
+                f"{family} exited 2, which a correct child only does for a bad "
+                f"command line")
+            break
+        if result["outcome"] == OUTCOME_OK:
+            break
+
+    report = ""
+    if last is not None:
+        report = final_message(last["family"], last.get("stdout", ""),
+                               last.get("stderr", ""))
+        write_report(vault_root, dispatch, report)
+
+    outcome = last["outcome"] if last is not None else OUTCOME_ABSENT
+    failure = last["failure"] if last is not None else FAILURE_ABSENT
+    return {
+        "id": dispatch,
+        "agent": agent,
+        "task": task,
+        "families": list(walk or []),
+        "attempts": attempts,
+        "outcome": outcome,
+        "failure": failure,
+        "family": last["family"] if last is not None else None,
+        "model": last["model"] if last is not None else None,
+        "report_path": report_path if last is not None else None,
+        "report": report,
+        "reason": _reason(attempts, outcome, dispatcher_error),
+        "warnings": warnings,
+        "dispatcher_error": dispatcher_error,
+    }
+
+
+def _version_line(launch, timeout=None):
+    """The first non-empty line a CLI answers `--version` with, or None when
+    it answers nothing cheaply."""
+    try:
+        proc = subprocess.run(
+            list(launch) + ["--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout or PROBE_TIMEOUT_SECONDS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = _text(proc.stdout).strip() or _text(proc.stderr).strip()
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:VERSION_MAX_CHARS]
+    return None
+
+
+def probe(which=None, timeout=None):
+    """One row per known family, cheapest first: the family, its CLI path or
+    None, and its version line when the CLI answers one cheaply. Never asks
+    a question and writes nothing."""
+    rows = []
+    for family in routinglib.SHIPPED_ORDER:
+        launch = _resolved_launch(
+            routinglib.launch_command(family, which), which)
+        path = routinglib.cli_path(family, which)
+        rows.append({
+            "family": family,
+            "cli": path,
+            "present": bool(launch),
+            "version": _version_line(launch, timeout) if launch else None,
+        })
+    return rows
