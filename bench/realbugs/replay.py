@@ -617,40 +617,52 @@ def _session_model(events, requested):
     return model if model is not None else requested
 
 
-def _session_confinement(copy, private_root, started, events):
+def _session_confinement(copy, private_root, started, events, *, grading=None, forbidden=()):
     """`(transcripts, failure)` for one finished session.
 
     The audit reads the transcript files the session wrote under the private
     configuration root, then the stream-json events the launcher parsed, and
-    fails on the first tool call naming a path outside the copy; the failure
-    names the path and the tool. Both sources are audited because the deny
-    rules block the named places while the audit is what catches reads
-    through Bash, which stays for the stations that run tests.
+    fails on the first tool call naming a path outside the copy or the first
+    tool result carrying a line only the real fix adds; the failure names
+    the path and the tool. Both sources are audited because the deny rules
+    block the named places while the audit is what catches reads through
+    Bash, which stays for the stations that run tests. `grading` names the
+    grading copy whose fix patch supplies the fix-only lines, and `forbidden`
+    the roots a Bash line must never name.
     """
     private_root = Path(private_root) if private_root is not None else launch.default_private_root()
     transcripts = confine.transcripts_since(private_root, copy, started)
+    fix_lines = set()
+    if grading is not None:
+        try:
+            patch = (Path(grading) / "fix.patch").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            patch = ""
+        fix_lines = confine.fix_added_lines(patch)
     for transcript in transcripts:
         try:
-            confine.audit_transcript(transcript, copy)
-        except confine.Unconfined as error:
+            confine.audit_transcript(transcript, copy, forbidden=forbidden, fix_lines=fix_lines)
+        except (confine.Unconfined, confine.FixLineLeak) as error:
             return transcripts, "confinement failed: %s" % error
         except RuntimeError as error:
             return transcripts, "confinement audit failed: %s" % error
     try:
-        confine.audit_events(events, copy)
-    except confine.Unconfined as error:
+        confine.audit_events(events, copy, forbidden=forbidden, fix_lines=fix_lines)
+    except (confine.Unconfined, confine.FixLineLeak) as error:
         return transcripts, "confinement failed: %s" % error
     return transcripts, None
 
 
-def _run_session(copy, prompt, charter, private_root, claude_cmd):
+def _run_session(copy, prompt, charter, private_root, claude_cmd, *, grading=None, forbidden=()):
     """One station session; `(reply, model, returncode, transcripts, confinement)`.
 
     `transcripts` lists the transcript files the confinement audit read and
     `confinement` is the first failure's text, or None: the deny rules in the
     copy's settings block the named places and the audit catches every other
     path a tool call named outside the copy, so a session that read outside
-    its copy fails its run. The extra arguments are the ablation harness's
+    its copy fails its run. `grading` and `forbidden` feed the audit the
+    grading copy's fix-only lines and the roots a Bash line must never name.
+    The extra arguments are the ablation harness's
     per-station grants with the model pinned: the measured validator on its
     shipped model, the volume stations on the shipped balanced tier. A usage
     limit or an unreachable model aborts the whole batch through the named
@@ -665,7 +677,9 @@ def _run_session(copy, prompt, charter, private_root, claude_cmd):
         copy, prompt, repo_root=REPO_ROOT, private_root=private_root,
         claude_cmd=claude_cmd, extra_args=extra, timeout=SESSION_TIMEOUT,
     )
-    transcripts, confinement = _session_confinement(copy, private_root, started, result.events)
+    transcripts, confinement = _session_confinement(
+        copy, private_root, started, result.events, grading=grading, forbidden=forbidden,
+    )
     if result.status == launch.USAGE_LIMIT:
         tail = " (resets at %s)" % result.resets_at if result.resets_at else ""
         raise UsageLimit("usage limit reached%s" % tail)
@@ -792,7 +806,8 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     stations are confined to the copy: deny rules land in the copy's own
     settings naming the grading copy and the repos clone, and each finished
     session's transcript is audited, so a tool call naming a path outside the
-    copy fails the record the way a failed proof does. After the station's
+    copy or a tool result carrying a line only the real fix adds fails the
+    record the way a failed proof does. After the station's
     work the proof is recomputed; a difference marks the record failed with
     its reason and drops the run's results. The subfolder is then discarded
     through the sandbox's own discipline, so a completed run leaves no copy
@@ -805,6 +820,9 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     try:
         prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe, source)), bug, subroot)
         copy = prepared.agent_copy
+        forbidden = [prepared.grading_copy, Path(source)]
+        if Path(source).parent != Path(source):
+            forbidden.append(Path(source).parent)
         with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
         _setup_python(copy)
@@ -837,6 +855,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
             for charter in REVIEW_SESSIONS:
                 reply, session_model, code, transcripts, confinement = _run_session(
                     copy, prompts[charter], charter, private_root, claude_cmd,
+                    grading=prepared.grading_copy, forbidden=forbidden,
                 )
                 audited.extend(str(transcript) for transcript in transcripts)
                 if session_model is not None:
@@ -858,6 +877,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
             charter = station
             reply, session_model, code, transcripts, confinement = _run_session(
                 copy, prompts[charter], charter, private_root, claude_cmd,
+                grading=prepared.grading_copy, forbidden=forbidden,
             )
             audited.extend(str(transcript) for transcript in transcripts)
             model = session_model

@@ -14,12 +14,23 @@ copy; `audit_events` does the same for the stream-json events the launcher
 parsed. A Read, Grep or Glob path is judged by resolution, never by
 existence: a relative path resolves against the copy, and a climb through
 `..` or a link resolves before the inside or outside judgment, so the
-exception carries the resolved path. A Bash line is judged by its tokens:
-each token that resolves outside the copy is a violation, so
-`cat <clone>/f` and `git -C <clone> log` name the clone while `pytest` and
-`git -C <copy> log` stay inside.
+exception carries the resolved path. A Grep or Glob pattern resolves against
+the path the call names, one level inside it where the tool matches, and a
+glob wildcard expands to its first match, so a pattern that climbs out or
+names an absolute forbidden path fails too.
+
+A Bash line is not parsed for paths: variables, quoting and sub-commands can
+build any path. The audit instead finds each forbidden folder name (the
+grading copy, the repos clones, the repos folder, and every sibling folder
+of the copy) in the raw command in any case, rebuilds the path around the
+occurrence up to the shell terminator on each side, and fails the run when
+it names a path outside the copy; an occurrence that resolves inside names
+the copy itself, whose name a clone may share. A tool result that carries a
+line only the real fix adds fails the run naming the tool, so a read is
+caught however its path was built.
 """
 
+import glob
 import json
 import os
 import sys
@@ -38,6 +49,9 @@ import launch  # noqa: E402
 
 JUDGED_TOOLS = ("Read", "Grep", "Glob", "Bash")
 SETTINGS_TOOLS = ("Read", "Grep", "Glob")
+# The characters that end a path a Bash line names: whitespace, a quote, a
+# shell metacharacter or an option value separator.
+_SHELL_END = " \t'\"`;&|()<>="
 
 
 class Unconfined(Exception):
@@ -47,6 +61,15 @@ class Unconfined(Exception):
         self.path = Path(path).resolve()
         self.tool = tool
         super().__init__("%s named %s outside its copy" % (tool, self.path))
+
+
+class FixLineLeak(Exception):
+    """A tool result in the transcript carried a line only the real fix adds."""
+
+    def __init__(self, tool, line):
+        self.tool = tool
+        self.line = line
+        super().__init__("%s carried a line only the fix adds: %r" % (tool, line))
 
 
 def _resolved(text, copy_root):
@@ -64,7 +87,7 @@ def _inside(path, copy_root):
 
 
 def _tool_calls(record):
-    """The `(name, input)` tool calls one transcript line carries.
+    """The `(name, input, call_id)` tool calls one transcript line carries.
 
     A line is either a flattened call (`name` and an `input` object) or a
     Claude Code event whose `message.content` holds `tool_use` blocks; nested
@@ -72,7 +95,7 @@ def _tool_calls(record):
     """
     calls = []
     if isinstance(record.get("name"), str) and isinstance(record.get("input"), dict):
-        calls.append((record["name"], record["input"]))
+        calls.append((record["name"], record["input"], None))
     message = record.get("message")
     pending = [message.get("content")] if isinstance(message, dict) else []
     while pending:
@@ -89,23 +112,64 @@ def _tool_calls(record):
                 and isinstance(item.get("name"), str)
                 and isinstance(item.get("input"), dict)
             ):
-                calls.append((item["name"], item["input"]))
+                calls.append((item["name"], item["input"], item.get("id")))
             if isinstance(item.get("content"), (list, dict)):
                 pending.append(item["content"])
     return calls
 
 
+def _tool_results(record):
+    """The `(tool_use_id, texts)` result blocks one transcript line carries.
+
+    A result's content is a text or a list of content blocks; nested content
+    is walked one level further for blocks that hold blocks, as tool calls
+    are.
+    """
+    results = []
+    message = record.get("message")
+    pending = [message.get("content")] if isinstance(message, dict) else []
+    while pending:
+        items = pending.pop()
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_result":
+                content = item.get("content")
+                texts = []
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(block.get("text"), str)
+                        ):
+                            texts.append(block["text"])
+                results.append((item.get("tool_use_id"), texts))
+            if isinstance(item.get("content"), (list, dict)):
+                pending.append(item["content"])
+    return results
+
+
 def _judged_path(name, input_value, copy_root):
     """The first resolved outside path a Read, Grep or Glob call names, or
-    None when the call names no text path or no path resolves outside.
+    None when the call names no text path and no path resolves outside.
 
     A Read names its file through `file_path`; Grep and Glob name their
-    folder through `path`, a text path or a list of them. The judgment is by
-    resolution, never by existence.
+    folder through `path`, a text path or a list of them; a Grep or Glob
+    pattern resolves against each such path and is judged the same way, so a
+    pattern that climbs out or names an absolute forbidden path fails too.
+    The judgment is by resolution, never by existence.
     """
     key = "file_path" if name == "Read" else "path"
     value = input_value.get(key)
     texts = value if isinstance(value, list) else [value]
+    bases = []
     for text in texts:
         if not isinstance(text, str) or not text.strip():
             continue
@@ -115,113 +179,200 @@ def _judged_path(name, input_value, copy_root):
             continue
         if not _inside(resolved, copy_root):
             return resolved
+        bases.append(resolved)
+    if name in ("Grep", "Glob"):
+        outside = _judged_pattern(input_value, copy_root, bases or [copy_root])
+        if outside is not None:
+            return outside
     return None
 
 
-def _command_tokens(command):
-    """The path-bearing tokens of one Bash command line.
+def _judged_pattern(input_value, copy_root, bases):
+    """The first resolved outside path a Grep or Glob pattern names, or None.
 
-    A double or single quote opens and closes around text so a quoted path
-    with spaces stays one token; the quote characters are stripped after.
-    Backslashes are literal, so a Windows path keeps its separators. A line
-    whose quote never closes falls back to plain whitespace splitting, so
-    the tokens after a dangling quote are still judged.
-    """
-    tokens = []
-    index = 0
-    length = len(command)
-    unclosed = False
-    while index < length:
-        while index < length and command[index] in " \t":
-            index += 1
-        if index >= length:
-            break
-        start = index
-        quote = None
-        while index < length:
-            char = command[index]
-            if quote is not None:
-                if char == quote:
-                    quote = None
-                index += 1
-                continue
-            if char in "\"'":
-                quote = char
-                index += 1
-                continue
-            if char in " \t":
-                break
-            index += 1
-        if quote is not None:
-            unclosed = True
-        token = command[start:index].strip("\"'")
-        if token:
-            tokens.append(token)
-    if not unclosed:
-        return tokens
-    return [token.strip("\"'") for token in command.split() if token.strip()]
-
-
-def _absolute_text(text):
-    """Whether `text` reads as an absolute path: a drive root, a UNC root or
-    a slash root, with no `:` list separator an environment variable carries."""
-    if len(text) >= 2 and text[0].isalpha() and text[1] == ":":
-        return text[2:3] in ("/", "\\")
-    return text.startswith(("/", "\\", "~")) and ":" not in text[1:]
-
-
-def _judged_command(command, copy_root):
-    """The first resolved outside path one Bash line's tokens name, or None.
-
-    Each token resolves against the copy, so plain words and flags stay
-    inside; a token naming a file, a folder or a `git -C` target outside the
-    copy violates. A leading shell operator is dropped, a leading `~`
-    expands to its home, and the part of a token after `=` is judged when it
-    follows an option and reads as an absolute path, so
-    `--git-dir=<outside>` names its target.
-    """
-    if not isinstance(command, str):
+    The pattern resolves against each `path` the call names, first anchored
+    one level inside it where the tool matches, then from the path itself
+    when the anchored resolution stays inside, so a climb through `..` or an
+    absolute forbidden path fails; a glob wildcard expands to its first
+    match before the judgment, so a pattern like `../../<grading>/*` names
+    the file it reads. A pattern that stays inside every base passes,
+    whatever it matches."""
+    pattern = input_value.get("pattern")
+    if not isinstance(pattern, str) or not pattern.strip():
         return None
-    for token in _command_tokens(command):
-        candidates = [token.lstrip("<>|&;")]
-        head, _eq, tail = token.partition("=")
-        if head.startswith("-") and tail and _absolute_text(tail):
-            candidates.append(tail)
-        for text in candidates:
-            if not text:
-                continue
-            if text.startswith("~") and (len(text) == 1 or text[1] in "/\\"):
-                text = os.path.expanduser(text)
-            try:
-                resolved = _resolved(text, copy_root)
-            except (OSError, ValueError):
-                continue
-            if not _inside(resolved, copy_root):
-                return resolved
+    for base in bases:
+        candidate = Path(pattern)
+        if candidate.is_absolute():
+            depths = [candidate]
+        else:
+            depths = [base / "x" / candidate, base / candidate]
+        for depth in depths:
+            outside = _judged_pattern_candidate(depth, copy_root)
+            if outside is not None:
+                return outside
     return None
 
 
-def _audit_calls(calls, copy):
-    """Raise `Unconfined` for the first call naming a path outside the copy."""
-    copy_root = Path(copy).resolve()
-    for name, input_value in calls:
+def _judged_pattern_candidate(candidate, copy_root):
+    """The resolved `candidate` when it names a path outside the copy, else
+    None; a glob wildcard expands to its first match before the judgment."""
+    try:
+        candidate = candidate.resolve()
+    except (OSError, ValueError):
+        return None
+    if glob.has_magic(str(candidate)):
+        try:
+            matches = glob.glob(str(candidate), recursive=True)
+        except (OSError, ValueError):
+            matches = []
+        if matches:
+            try:
+                candidate = Path(matches[0]).resolve()
+            except (OSError, ValueError):
+                candidate = Path(matches[0])
+    if not _inside(candidate, copy_root):
+        return candidate
+    return None
+
+
+def _forbidden_names(copy_root, forbidden):
+    """The casefolded folder name of every root a Bash line must never name,
+    mapped to its root: the roots passed in, plus every sibling folder of
+    the copy, so a copy laid beside the grading copy and the clones is
+    confined even when no root is passed in."""
+    names = {}
+    for text in forbidden or ():
+        root = Path(text)
+        name = root.name.casefold()
+        if name:
+            names[name] = root
+    try:
+        for sibling in copy_root.parent.iterdir():
+            if sibling.is_dir() and sibling != copy_root:
+                names.setdefault(sibling.name.casefold(), sibling)
+    except OSError:
+        pass
+    return names
+
+
+def _judged_command(command, copy_root, names):
+    """The first resolved outside path one Bash line names, or None.
+
+    The line is never parsed into tokens. Each forbidden folder name is
+    found in the raw text in any case; the path around the occurrence is
+    rebuilt from the characters on each side up to the shell terminator. A
+    `-C` argument names the directory the option enters, so it reports the
+    forbidden root itself. A rebuilt path that resolves inside the copy
+    names the copy itself (a copy and a clone can share a folder name) and
+    is skipped; an occurrence carrying shell variables reports the root
+    plus the tail after the name, since a variable can build the path
+    however it likes. Every other occurrence reports the root plus the tail
+    after the name, which is the path it names."""
+    if not isinstance(command, str) or not names:
+        return None
+    folded = command.casefold()
+    for folded_name, root in names.items():
+        index = folded.find(folded_name)
+        while index >= 0:
+            end = index + len(folded_name)
+            start = index
+            while start > 0 and command[start - 1] not in _SHELL_END:
+                start -= 1
+            stop = end
+            while stop < len(command) and command[stop] not in _SHELL_END:
+                stop += 1
+            text = command[start:stop].strip("\"'")
+            token_start = start
+            while token_start > 0 and command[token_start - 1] not in " \t;&|()<>":
+                token_start -= 1
+            prefix = command[token_start:start].strip("\"'")
+            if prefix == "-C" or text.startswith("-C"):
+                target = text[2:] if text.startswith("-C") else text
+                try:
+                    resolved = _resolved(target, copy_root)
+                except (OSError, ValueError):
+                    resolved = None
+                if resolved is None or not _inside(resolved, copy_root):
+                    try:
+                        return root.resolve()
+                    except (OSError, ValueError):
+                        return root
+                index = folded.find(folded_name, end)
+                continue
+            if "$" not in text and "{" not in text and "}" not in text:
+                try:
+                    resolved = _resolved(text, copy_root)
+                except (OSError, ValueError):
+                    resolved = None
+                if resolved is not None and _inside(resolved, copy_root):
+                    index = folded.find(folded_name, end)
+                    continue
+            tail = command[end:stop].lstrip("/\\").rstrip("/\\")
+            candidate = root / tail if tail else root
+            try:
+                return candidate.resolve()
+            except (OSError, ValueError):
+                return candidate
+    return None
+
+
+def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
+    """Judge one transcript line's tool calls, then its tool results; raise
+    `Unconfined` or `FixLineLeak` for the first violation.
+
+    `id_by_tool` maps a tool_use id to its tool name across the lines
+    audited so far, and `scan_state` holds the copy scan a fix-line match
+    triggers, computed once per audit."""
+    for name, input_value, call_id in _tool_calls(record):
+        if isinstance(call_id, str):
+            id_by_tool[call_id] = name
         if name not in JUDGED_TOOLS:
             continue
         if name == "Bash":
-            outside = _judged_command(input_value.get("command"), copy_root)
+            outside = _judged_command(input_value.get("command"), copy_root, names)
         else:
             outside = _judged_path(name, input_value, copy_root)
         if outside is not None:
             raise Unconfined(outside, name)
+    for call_id, texts in _tool_results(record):
+        for text in texts:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped not in fix_lines:
+                    continue
+                if scan_state["present"] is None:
+                    scan_state["present"] = lines_in_copy(copy_root, fix_lines)
+                if stripped in scan_state["present"]:
+                    continue
+                raise FixLineLeak(id_by_tool.get(call_id) or "a tool", stripped)
 
 
-def audit_transcript(transcript_path, copy):
-    """Audit one transcript; raise `Unconfined` for the first outside path.
+def _audit_records(records, copy, forbidden, fix_lines):
+    """Audit a sequence of records; raise for the first outside path or fix
+    line. The records share one tool_use id map and one copy scan, so a
+    result names the tool whose call it answers across the whole audit."""
+    copy_root = Path(copy).resolve()
+    names = _forbidden_names(copy_root, forbidden)
+    matched = set(fix_lines or ())
+    id_by_tool = {}
+    scan_state = {"present": None}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        _audit_record(record, copy_root, names, id_by_tool, matched, scan_state)
+
+
+def audit_transcript(transcript_path, copy, *, forbidden=(), fix_lines=()):
+    """Audit one transcript; raise for the first outside path or fix line.
 
     The transcript is one JSON object per line; a line that is not a JSON
-    object, and a call that names no path, is skipped. Returns None when
-    every tool call stays inside the copy. A transcript that cannot be read
-    raises RuntimeError, refusing loudly instead of auditing clean.
+    object, and a call that names no path, is skipped. `forbidden` names the
+    roots a Bash line must never name and `fix_lines` the added lines of the
+    fix patch a tool result must never carry; a line the copy's own files
+    carry is not fix-only, and the copy is scanned only when a result line
+    matches one. Returns None when every tool call stays inside the copy. A
+    transcript that cannot be read raises RuntimeError, refusing loudly
+    instead of auditing clean.
     """
     try:
         text = Path(transcript_path).read_text(encoding="utf-8", errors="replace")
@@ -229,6 +380,7 @@ def audit_transcript(transcript_path, copy):
         raise RuntimeError(
             "the transcript %s cannot be read: %s" % (transcript_path, error)
         ) from error
+    records = []
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -236,17 +388,55 @@ def audit_transcript(transcript_path, copy):
             record = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(record, dict):
+        records.append(record)
+    _audit_records(records, copy, forbidden, fix_lines)
+
+
+def audit_events(events, copy, *, forbidden=(), fix_lines=()):
+    """Audit the stream-json events a finished session reported; raise for
+    the first outside path or fix line, judged as `audit_transcript` judges."""
+    _audit_records(events or [], copy, forbidden, fix_lines)
+
+
+def fix_added_lines(fix_patch_text):
+    """The non-trivial added lines of one unified diff patch, stripped.
+
+    An added line is a `+` line that is not the `+++` file header, kept when
+    it holds more than a brace or a blank line, so a tool result quoting one
+    is a read of the fix, not of the buggy copy."""
+    lines = set()
+    for line in fix_patch_text.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
             continue
-        _audit_calls(_tool_calls(record), copy)
+        body = line[1:].strip()
+        if len(body) >= 8:
+            lines.add(body)
+    return lines
 
 
-def audit_events(events, copy):
-    """Audit the stream-json events a finished session reported; raise
-    `Unconfined` for the first tool call naming a path outside the copy."""
-    for event in events or []:
-        if isinstance(event, dict):
-            _audit_calls(_tool_calls(event), copy)
+def lines_in_copy(copy, lines):
+    """Which of `lines` occur verbatim in a text file under the copy.
+
+    The walk skips `.git` and `.claude`, and a file that cannot be read is
+    skipped; the check is by content, never by name, so a line the buggy copy
+    already carries is not read as fix-only."""
+    present = set()
+    remaining = set(lines)
+    if not remaining:
+        return present
+    for folder, dirnames, filenames in os.walk(str(copy)):
+        dirnames[:] = [name for name in dirnames if name not in (".git", ".claude")]
+        for filename in filenames:
+            if not remaining:
+                return present
+            try:
+                text = Path(folder, filename).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            found = {line for line in remaining if line in text}
+            present |= found
+            remaining -= found
+    return present
 
 
 def transcripts_since(private_root, project, started):
