@@ -64,11 +64,11 @@ Cap regeneration at three passes; past that, escalate to the human directly inst
 
 ### 8. Spawn one researcher per axis
 
-Each brief carries the axis, the sources to check first (from `plugin/cli/sources.yaml` and anything session enumeration surfaced), the `research-methods` skill to choose a methodology from, and the `grading:` field the gate settled on (`allowed` or `refused`). Spawn every axis in parallel. The rules for sourcing findings, consent to grading and follow-up passes are in `evidence-rules.md` in this skill's folder.
+Each brief carries the axis, the sources to check first (from `plugin/cli/sources.yaml` and anything session enumeration surfaced), the `research-methods` skill to choose a methodology from, and the `grading:` field the gate settled on (`allowed` or `refused`). Name the research document each axis writes, then run `compass dispatch --explain researcher --task research-<axis> --complexity M` and read `start=` from the line it prints. A start other than `claude` sends that axis through `compass dispatch researcher --task research-<axis> --brief "<the axis brief>" --files <the research path> --complexity M`: the run writes only the path named in `--files`, and a run whose exit is nonzero, or whose header prints `scope=failed` or `scope=unknown`, goes to the human with its header and report, and its path is not kept. A start on `claude` keeps the current `researcher` spawn. The brief stays one line, because it travels as one command-line argument. Spawn every axis in parallel, whichever route it takes. The rules for sourcing findings, consent to grading and follow-up passes are in `evidence-rules.md` in this skill's folder.
 
 ### 9. Consolidate with the reviewer
 
-Spawn `reviewer` with every researcher's output and the spec. It builds the convergence matrix and the spec coverage table, and writes the consolidated `REVIEW-*.md` to `.compass/research/`.
+Spawn `reviewer` with every researcher's output and the spec. The reviewer and the consolidation stay on Claude whatever family wrote an axis. It builds the convergence matrix and the spec coverage table, and writes the consolidated `REVIEW-*.md` to `.compass/research/`.
 
 ### 10. A gap becomes another research pass
 
