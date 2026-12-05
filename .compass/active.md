@@ -37,4 +37,4 @@ Plan: [[PLAN-037-a-translation-step-between-agents-and-the-human]]; each task's 
 
 Plan: [[PLAN-034-checking-cost-follows-task-and-model]]; the task's full text, files and checks are there. TASK-354 ran and its candidate rubric was not kept.
 
-- [ ] Resume the station-ablation batch after the usage limit resets on 2026-11-30 16:00: 56 of the 100 approved defects are unread; the run commands resume from their progress files
+- [x] Resume the station-ablation batch: finished 2026-12-04 with 85 defects, results in [[RESEARCH-station-ablation]]

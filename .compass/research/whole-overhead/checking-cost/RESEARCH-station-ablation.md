@@ -5,9 +5,9 @@ status: complete
 confidence: low
 area: tooling
 tags: [tokens, cost, verification, measurement, bench, tester, validator, ablation]
-summary: "planted defects with every checking station replayed on each: on 44 defects builder review is the only station that catches defects alone (1 on S, 2 on M, 1 on L, so it is not lighter-eligible on any letter); the testers and the validator caught none alone, but no cell reaches the one-in-ten bound; the run stopped at the usage limit with 56 of 100 approved defects unread"
+summary: "planted defects with every checking station replayed on each: on the full batch of 85 defects builder review is the only station that catches defects alone (4 real lone catches, so it is not lighter-eligible); the testers and the validator caught none alone, with the bound at 0.15 on S, 0.10 on M and 0.12 on L, so no checking level is lowered; the judge credited one review note on the right function but the wrong problem"
 created: 2026-11-26
-updated: 2026-11-26
+updated: 2026-12-04
 author: "build-lead"
 depends_on: ["[[PLAN-034-checking-cost-follows-task-and-model]]", "[[RESEARCH-checking-cost-pilot]]", "[[RESEARCH-letter-repeatability]]"]
 ---
@@ -16,11 +16,11 @@ depends_on: ["[[PLAN-034-checking-cost-follows-task-and-model]]", "[[RESEARCH-ch
 
 ```mermaid
 flowchart LR
-  D["11 planted defects<br/>3 S, 4 M, 4 L"] --> P["pre-build tester<br/>7 caught"]
-  D --> R["builder review<br/>9 caught"]
-  D --> T["post-build tester<br/>8 caught"]
-  D --> V["validator<br/>10 caught"]
-  D --> N["no station<br/>1 defect"]
+  D["85 planted defects<br/>23 S, 32 M, 30 L"] --> P["pre-build tester<br/>41 caught, 0 alone"]
+  D --> R["builder review<br/>71 caught, 4 alone"]
+  D --> T["post-build tester<br/>61 caught, 0 alone"]
+  D --> V["validator<br/>57 caught, 0 alone"]
+  D --> N["no station<br/>11 defects"]
 ```
 
 > [!note] Decided 2026-11-26
@@ -93,7 +93,46 @@ A station is dropped for a letter only if it almost never catches a defect alone
 - **Two defects of the first batch landed inside docstrings.** They were set aside, kept with the batch's private records, and the same two tasks were planted again with lines inside multi-line strings and comments excluded.
 - **11 defects, 10 tasks and 2 languages.** The results are indicative only.
 
-## The full batch, stopped at the usage limit
+## The full batch, finished
+
+Run 2026-11-26 to 2026-12-04 under the approval above, resumed after the usage limit on the same harness, with one more fix: a batch whose sessions reach no model (an expired sign-in) now stops with its own exit code instead of ending with every station unread. The batch holds 85 distinct defects: 8 plants that repeated a site an earlier seed had drawn are counted once, and 1 task had no site whose mutant compiled. They span 52 tasks in 14 pilot projects: 57 integer constants, 14 equality swaps, 7 `and`/`or` swaps and 7 comparison swaps; 67 in Python and 18 in Go.
+
+| Letter | Defects | Caught by a station | Pre-build tester | Builder review | Post-build tester | Validator | No station |
+|---|---|---|---|---|---|---|---|
+| S | 23 | 20 | 12 (0 alone) | 20 (1 alone) | 17 (0 alone) | 17 (0 alone) | 3 |
+| M | 32 | 29 | 14 (0 alone) | 28 (3 alone, 2 real) | 24 (0 alone) | 20 (0 alone) | 3 |
+| L | 30 | 25 | 15 (0 alone) | 23 (1 alone) | 20 (0 alone) | 20 (0 alone) | 5 |
+
+### Verdict per cell
+
+| Station | S | M | L |
+|---|---|---|---|
+| Pre-build tester | no lone catch; bound 0.15 | no lone catch; bound 0.10 | no lone catch; bound 0.12 |
+| Builder review | not eligible: 1 lone catch | not eligible: 2 lone catches | not eligible: 1 lone catch |
+| Post-build tester | no lone catch; bound 0.15 | no lone catch; bound 0.10 | no lone catch; bound 0.12 |
+| Validator | no lone catch; bound 0.15 | no lone catch; bound 0.10 | no lone catch; bound 0.12 |
+
+The bound is 3 divided by the number of defects some station caught. On M it is 3/29, just above one in ten; on S and L it stays above. No cell is below the bound the approval set, so no checking level is lowered on this evidence. Reaching it on S and L needs about 30 caught defects each, about 10 more on S and 6 more on L.
+
+### What the full batch shows
+
+- **Builder review is the one station that catches alone, and the most often.** It caught 71 of the 74 defects some station caught. Its four real lone catches are the four read by hand in the 44-defect section below; no test reached any of them.
+- **The fifth lone catch was a judging error.** A monster's stat raised from 20 to 21 counted as caught because a style note named the same file and enclosing function; the note was about that function's missing type annotations, not the value. The rule "file together with enclosing function" credits a finding on the right function for the wrong problem, so every station's catch count may be slightly high.
+- **The pre-build tester catches least:** 41 of 74, about half of what review catches on every letter.
+- **On L tasks the testers stay behind review:** 15 and 20 of 30 against review's 23.
+- **11 of 85 defects were caught by no station,** mostly constants no test or check reads.
+
+### What it cost
+
+The four replayed sessions used about 1.42 million output tokens over 85 defects, about 16,700 per defect: the validator 51%, the post-build tester 25%, the two reviews 24%. The pre-build tester's tests come from the build itself and cost the replay nothing.
+
+### Limits of the full batch
+
+- **Catches are judged by where a finding points, not by what it says,** as the 20-to-21 case shows. A catch count that reads the finding's claim against the planted change would remove such matches.
+- **Defects in one task are not independent,** and L draws up to three sites per task, so the L bound is optimistic.
+- **The defects are single-token mutations,** not the bugs builders really make; [[SPEC-037-compass-checks-measured-on-real-bugs]] moves this measurement to real reported bugs.
+
+## The full batch at the usage limit (44 defects)
 
 Run 2026-11-26 under the approval above: three more seeds of ten tasks per letter, on the harness of this page plus three fixes made during the run (git status read record by record, one station's judging error no longer stops the batch, a reply already kept is judged again rather than paid for twice). The subscription's usage limit ended the run after 44 of the planned 100 defects had every station read; the limit resets on 2026-11-30, and the same commands resume the 47 defects already planted.
 
