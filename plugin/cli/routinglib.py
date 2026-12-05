@@ -41,6 +41,12 @@ back to the shipped policy with one warning, an unknown family name in the
 order or the enabled set is skipped with a warning naming it, and an empty
 enabled set resolves to Claude alone, so a broken policy degrades to today
 rather than to nothing.
+
+A family is cleared for work that writes only when its CLI carries a Compass
+automatic step and a probe shows that the guard denies a call there. The
+clearance table below is shipped data, not a project setting: a project may
+change the order and the enabled set, and which families are cleared stays
+the same until the guard changes (ADR-026 D-01, see `CLEARANCE`).
 """
 
 import re
@@ -73,6 +79,43 @@ FAMILY_HOST = {
     "kimi": "kimi-code",
     "chatgpt": "codex",
     "claude": "claude-code",
+}
+
+# The clearance table (ADR-026 D-01): whether a family may run a task that
+# writes, behind the Data rule's guard, and the one-line reason. It is
+# shipped data, not a project setting: a project changes the order and the
+# enabled set above, never which families are cleared. Claude Code installs
+# the guard as an automatic step and judges its subagent calls. DeepSeek's
+# dsh materializes the same command, but the generated entry drops the
+# manifest's agent-identity pre-filter, so a dispatched child is bounded by
+# the dispatcher's scope check instead: after a child exits, every changed,
+# renamed and deleted path in its worktree is compared with the task's
+# declared files, and any deletion under `.compass/` fails the run. Kimi and
+# ChatGPT receive no Compass materialization, so the guard cannot deny a call
+# there and neither is cleared. A task that writes nothing may still go to an
+# uncleared family.
+CLEARANCE = {
+    "deepseek": (
+        True,
+        "the dispatcher's scope check compares every changed, renamed and "
+        "deleted path with the task's declared files, so a dispatched run is "
+        "measured even where the guard's agent identity is unproven",
+    ),
+    "kimi": (
+        False,
+        "the kimi CLI carries no Compass automatic step, so the guard cannot "
+        "deny a call there and no task that writes may be sent to it",
+    ),
+    "chatgpt": (
+        False,
+        "the codex CLI carries no Compass automatic step, so the guard cannot "
+        "deny a call there and no task that writes may be sent to it",
+    ),
+    "claude": (
+        True,
+        "Claude Code installs the guard as an automatic step and the guard "
+        "judges a subagent tool call before it runs",
+    ),
 }
 
 # How many families past the start a task of each size may reach. The size
@@ -430,6 +473,58 @@ def _need(family):
         return ("dsh on PATH, or node on PATH with the harness entry script "
                 f"at {entry}")
     return FAMILY_CLI.get(family, "its CLI")
+
+
+def cleared(family):
+    """Whether `family` may run a task that writes, per the shipped
+    clearance table. A family this build does not know, or a value no table
+    key can name, is not cleared."""
+    try:
+        entry = CLEARANCE.get(family)
+    except TypeError:
+        return False
+    return bool(entry and entry[0])
+
+
+def clearance_reason(family):
+    """The one-line reason `family` is cleared or not. A family this build
+    does not know reads as uncleared, never as an absent reason."""
+    try:
+        entry = CLEARANCE.get(family)
+    except TypeError:
+        entry = None
+    if entry is None:
+        return ("this build ships no clearance for it, so it is not cleared "
+                "for a task that writes")
+    return entry[1]
+
+
+def clearance_rows(policy=None, which=None):
+    """One row per family in `policy`'s cost order, cheapest first.
+
+    Keys: `family`, `cli` (the executable path, or None when the family
+    cannot run here), `enabled` (the project enables it), `cleared` and
+    `reason`. Read-only and never raises, whatever policy or finder it is
+    handed.
+    """
+    try:
+        order, enabled = _normalized(policy)
+    except Exception:
+        order, enabled = list(SHIPPED_ORDER), list(SHIPPED_ENABLED)
+    rows = []
+    for family in order:
+        try:
+            cli = cli_path(family, which=which)
+        except Exception:
+            cli = None
+        rows.append({
+            "family": family,
+            "cli": cli,
+            "enabled": family in enabled,
+            "cleared": cleared(family),
+            "reason": clearance_reason(family),
+        })
+    return rows
 
 
 def _normalized(policy):

@@ -40,6 +40,7 @@ import re
 import sys
 
 import capturelib
+import routinglib
 import vaultlib
 from commands import drift, retention, unit_check
 
@@ -668,6 +669,52 @@ def _review_editor_check(vault_root):
     return Check("review editor", *reviewlib.editor_report(vault_root))
 
 
+FAMILY_WARN_FIX = (
+    "install a Compass automatic step for the {family} CLI and show that the "
+    "guard denies a call there before enabling it (see the clearance table in "
+    "routinglib)"
+)
+
+
+def _family_checks(vault_root):
+    """One row per model family the routing policy orders, cheapest first:
+    the family, its CLI path or `absent`, whether the project enables it,
+    whether the shipped clearance table clears it for work that writes, and
+    the one-line reason. An enabled family whose CLI is absent is named
+    absent and is not a WARN. An enabled family the clearance table does not
+    clear is a WARN naming the missing guard, because its CLI carries no
+    Compass automatic step the guard could deny through. A disabled family is
+    OK. Read-only."""
+    try:
+        policy, warnings = routinglib.load_policy(vault_root)
+        rows = routinglib.clearance_rows(policy)
+    except Exception as exc:
+        return [Check("model families", WARN,
+                      f"routing policy scan failed: {_flatten(exc)}")]
+    checks = []
+    for index, row in enumerate(rows):
+        family = row["family"]
+        cli = row["cli"]
+        enabled = bool(row["enabled"])
+        cleared = bool(row["cleared"])
+        detail = (
+            f"{family}: CLI {cli or 'absent'}; "
+            f"{'enabled' if enabled else 'disabled'}; "
+            f"{'cleared' if cleared else 'not cleared'}; {row['reason']}")
+        if index == 0 and warnings:
+            detail += "".join(f"; {_one_line(warning)}" for warning in warnings)
+        if enabled and cli is None:
+            status, fix = OK, None
+            detail += "; not on PATH, so dispatch leaves it out of the choice"
+        elif enabled and not cleared:
+            status = WARN
+            fix = FAMILY_WARN_FIX.format(family=family)
+        else:
+            status, fix = OK, None
+        checks.append(Check(f"family {family}", status, detail, fix))
+    return checks
+
+
 def _run_checks():
     try:
         vault_root = vaultlib.find_vault_root()
@@ -696,6 +743,7 @@ def _run_checks():
     checks.extend(_review_surface_checks(vault_root))
     checks.append(_review_editor_check(vault_root))
     checks.extend(_host_checks(vault_root, project_root))
+    checks.extend(_family_checks(vault_root))
     return checks
 
 

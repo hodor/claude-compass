@@ -786,10 +786,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 17 rows: the baseline checks (session retention, the review-surface rows,
+        # 21 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 17)
+        self.assertEqual(len(payload["checks"]), 21)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -818,10 +818,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 17 rows: the baseline checks (session retention, the review-surface rows,
+        # 21 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 17)
+        self.assertEqual(len(payload["checks"]), 21)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -879,10 +879,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 17 rows: the baseline checks (session retention, the review-surface rows,
+        # 21 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 17)
+        self.assertEqual(len(payload["checks"]), 21)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1011,6 +1011,12 @@ PRE_TASK_093_CHECKS.add("session retention")
 for _surface_row in ("obsidian review", "vscode review", "cursor review", "review editor"):
     KNOWN_BASELINE_CHECKS.add(_surface_row)
     PRE_TASK_093_CHECKS.add(_surface_row)
+# The model-family clearance rows appear in every run, one per family in the
+# routing policy's cost order.
+for _family_row in ("family deepseek", "family kimi", "family chatgpt",
+                    "family claude"):
+    KNOWN_BASELINE_CHECKS.add(_family_row)
+    PRE_TASK_093_CHECKS.add(_family_row)
 
 
 def ledger_rows(payload):
@@ -1662,7 +1668,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 17)
+                self.assertEqual(len(payload["checks"]), 21)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1733,7 +1739,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 17)
+                self.assertEqual(len(payload["checks"]), 21)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1754,7 +1760,7 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 17)
+        self.assertEqual(len(checks), 21)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
@@ -1989,3 +1995,189 @@ class LocalAdditionsRowTests(unittest.TestCase):
             self.assertTrue(row["detail"].startswith("local additions scan failed"), row)
             self.assertIn("denied", row["detail"])
             self.assertEqual(code, 0)
+
+
+def pin_clis(test_case, *commands):
+    """Make `shutil.which` find exactly these CLIs, so a family row's CLI
+    path and absence are the fixture's and not the machine's."""
+    available = {Path(str(command)).stem.lower() for command in commands}
+    real_which = shutil.which
+
+    def which(name, *args, **kwargs):
+        if Path(str(name)).stem.lower() in available:
+            return f"/fake/bin/{name}"
+        return None
+
+    test_case.addCleanup(setattr, shutil, "which", real_which)
+    shutil.which = which
+
+
+def write_routing(project_root, text):
+    path = project_root / ".compass" / "meta" / "models.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def family_rows(payload):
+    return [row for row in payload["checks"]
+            if row["check"].startswith("family ")]
+
+
+class ModelFamilyClearanceTests(unittest.TestCase):
+    """The model-family rows: one per family in the routing policy's cost
+    order, naming the family, its CLI or absent, whether the project enables
+    it, whether the shipped clearance table clears it for work that writes,
+    and the reason. An enabled family without the guard is a WARN."""
+
+    def setUp(self):
+        self.project = make_project(self)
+        with_project_env(self, self.project)
+        build_complete_install(self.project)
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        with_env(self, "DSH_HOME", str(self.home))
+
+    def doctor(self):
+        code, out = run_doctor(["--json"])
+        payload = json.loads(out)
+        return code, payload, family_rows(payload)
+
+    def row(self, rows, family):
+        matches = [row for row in rows if row["check"] == f"family {family}"]
+        self.assertEqual(len(matches), 1, rows)
+        return matches[0]
+
+    def test_shipped_policy_gets_one_row_per_family_cheapest_first(self):
+        """Adversarial where: a family is missing from the rows, the rows come
+        in another order than the cost order, or a shipped family that is
+        disabled or absent is reported as a problem."""
+        pin_clis(self, "dsh", "claude")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family deepseek", "family kimi",
+                          "family chatgpt", "family claude"])
+        self.assertEqual([row["status"] for row in rows],
+                         ["OK", "OK", "OK", "OK"])
+        for row in rows:
+            self.assertNotIn("\n", row["detail"])
+
+    def test_a_present_enabled_family_names_its_cli_and_clearance(self):
+        """Adversarial where: the row names the family but not the CLI a
+        reader needs, hides whether it is enabled or cleared, or reports
+        DeepSeek as uncleared although the scope check stands in for the
+        guard there."""
+        pin_clis(self, "dsh", "claude")
+        code, payload, rows = self.doctor()
+        deepseek = self.row(rows, "deepseek")
+        self.assertEqual(deepseek["status"], "OK")
+        self.assertIn("/fake/bin/dsh", deepseek["detail"])
+        self.assertIn("enabled", deepseek["detail"])
+        self.assertIn("cleared", deepseek["detail"])
+        self.assertNotIn("not cleared", deepseek["detail"])
+        self.assertIn("scope check", deepseek["detail"])
+        claude = self.row(rows, "claude")
+        self.assertEqual(claude["status"], "OK")
+        self.assertIn("/fake/bin/claude", claude["detail"])
+        self.assertIn("automatic step", claude["detail"])
+
+    def test_an_enabled_uncleared_family_warns_and_names_the_missing_guard(self):
+        """Adversarial where: a project enables ChatGPT, whose CLI has no
+        Compass automatic step, and doctor reports OK anyway, or warns without
+        naming the guard the reader must install first."""
+        pin_clis(self, "dsh", "codex", "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        chatgpt = self.row(rows, "chatgpt")
+        self.assertEqual(chatgpt["status"], "WARN")
+        self.assertIn("not cleared", chatgpt["detail"])
+        self.assertIn("guard", chatgpt["detail"])
+        self.assertIn("automatic step", chatgpt["detail"])
+        self.assertIn("guard", chatgpt["fix"])
+        self.assertIn("automatic step", chatgpt["fix"])
+        self.assertNotIn("\n", chatgpt["detail"])
+        self.assertEqual(self.row(rows, "kimi")["status"], "OK")
+
+    def test_an_absent_family_is_named_absent_and_is_not_a_warn(self):
+        """Adversarial where: a family whose CLI is not on PATH is reported as
+        a WARN (nothing is broken on this machine) or named enabled without
+        saying it cannot run here."""
+        pin_clis(self, "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        deepseek = self.row(rows, "deepseek")
+        self.assertEqual(deepseek["status"], "OK")
+        self.assertIn("absent", deepseek["detail"])
+        chatgpt = self.row(rows, "chatgpt")
+        self.assertEqual(chatgpt["status"], "OK")
+        self.assertIn("absent", chatgpt["detail"])
+        self.assertIn("not on PATH", chatgpt["detail"])
+        self.assertNotIn("fix", chatgpt)
+
+    def test_a_projects_own_order_changes_the_row_order(self):
+        """Adversarial where: the rows always follow the shipped order, so a
+        project that writes its own routing block never sees the order it
+        set."""
+        pin_clis(self, "dsh", "kimi", "codex", "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [claude, kimi, deepseek, chatgpt]\n"
+            "  enabled: [claude, kimi, deepseek, chatgpt]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family claude", "family kimi",
+                          "family deepseek", "family chatgpt"])
+
+    def test_a_disabled_uncleared_family_is_ok(self):
+        """Adversarial where: Kimi or ChatGPT is reported as a WARN although
+        the project never enabled it, so a healthy install nags forever."""
+        pin_clis(self, "dsh", "kimi", "codex", "claude")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        for family in ("kimi", "chatgpt"):
+            with self.subTest(family=family):
+                row = self.row(rows, family)
+                self.assertEqual(row["status"], "OK")
+                self.assertIn("disabled", row["detail"])
+                self.assertIn("not cleared", row["detail"])
+                self.assertNotIn("fix", row)
+
+    def test_a_malformed_block_falls_back_to_the_shipped_order_once(self):
+        """Adversarial where: a malformed routing block crashes the rows,
+        rearranges them, or repeats its warning on every family row."""
+        pin_clis(self, "dsh", "claude")
+        write_routing(self.project,
+                      "routing:\n  order: [deepseek, kimi\n")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family deepseek", "family kimi",
+                          "family chatgpt", "family claude"])
+        details = " ".join(row["detail"] for row in rows)
+        self.assertEqual(details.count("malformed"), 1, details)
+
+    def test_the_rows_never_fail_and_write_nothing(self):
+        """Adversarial where: an enabled and uncleared family turns the run
+        red, or the rows rewrite the policy file or the vault they read."""
+        pin_clis(self, "dsh", "codex", "claude")
+        path = write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        before = path.read_bytes()
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertFalse([row for row in payload["checks"]
+                          if row["status"] == "FAIL"])
+        self.assertIn("WARN", [row["status"] for row in rows])
+        self.assertEqual(path.read_bytes(), before)
