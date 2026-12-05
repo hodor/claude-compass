@@ -727,3 +727,54 @@ def test_an_unreadable_linked_issue_skips_that_pull_request_and_the_search_goes_
     assert len(skips) == 1 and "#41" in json.dumps(skips[0]), (
         f"the unreadable issue was not recorded as one skip naming it: {skips!r}"
     )
+
+
+def test_a_network_fault_is_retried_and_a_lasting_one_skips_only_its_pull_request(scratch, monkeypatch):
+    """Adversarial where: one TLS timeout on a pull request's lookup ends the
+    whole run and loses every candidate mined so far. A gh call failing with a
+    network fault is retried; when the fault outlasts the retries, only that
+    pull request is skipped, the next one is still kept, and the progress
+    callback has saved the rows after the repository."""
+    issue_a = gh_issue(51, "2026-07-15T08:00:00Z", "Problem for issue 51")
+    issue_b = gh_issue(52, "2026-07-15T08:00:00Z", "Problem for issue 52")
+    repos_list = {"owner/a": {"subjects": 1, "install": [], "test": ["pytest"]}}
+    data = repos_data({
+        "owner/a": [
+            kept_pr(1, repo="owner/a", issue=issue_a),
+            kept_pr(2, repo="owner/a", issue=issue_b),
+        ],
+    })
+    real_run = mine.subprocess.run
+    calls = {"pr1": 0}
+
+    def flaky_run(argv, *args, **kwargs):
+        if "pr" in argv and "view" in argv and "1" in argv:
+            calls["pr1"] += 1
+            return subprocess.CompletedProcess(
+                argv, 1, "", 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout',
+            )
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(mine.subprocess, "run", flaky_run)
+    monkeypatch.setattr(mine, "NETWORK_BACKOFF_SECONDS", 0)
+    saved = []
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    monkeypatch.setenv("FAKE_GH_LOG", str(scratch / "gh.log"))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    rows, skips = mine.candidates(
+        [sys.executable, str(script)], repos_list=repos_list, pause=0.0,
+        progress=lambda r, s: saved.append((len(r), len(s))),
+    )
+    assert calls["pr1"] == mine.NETWORK_RETRIES + 1, (
+        f"the network fault was not retried: {calls['pr1']} calls"
+    )
+    assert len(rows) == 1 and "issue 52" in rows[0]["problem_statement"], (
+        f"the run did not go on past the failed pull request: {rows!r}"
+    )
+    assert any("TLS handshake" in json.dumps(skip) for skip in skips), (
+        f"the failed pull request is not a skip naming the fault: {skips!r}"
+    )
+    assert saved and saved[-1] == (1, len(skips)), (
+        f"progress did not save the rows after the repository: {saved!r}"
+    )

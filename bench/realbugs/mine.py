@@ -64,6 +64,16 @@ DEFAULT_GH_COMMAND = ["gh"]
 # gh CLI's own ceiling.
 SEARCH_LIMIT = 1000
 
+# How a gh call that fails on a network fault is retried: the number of
+# retries, and the base pause in seconds, which grows with each retry.
+NETWORK_RETRIES = 3
+NETWORK_BACKOFF_SECONDS = 15
+NETWORK_MARKERS = (
+    "timeout", "timed out", "connection reset", "connection refused",
+    "no such host", "eof", "temporary failure", "tls handshake",
+    "502 bad gateway", "503 service", "504 gateway",
+)
+
 # Seconds slept between one repository's search and the next, and the
 # backoff before the single retry of a rate-limited search.
 SEARCH_PAUSE = 10.0
@@ -81,19 +91,35 @@ class SearchRateLimited(Exception):
     """One repository's search got a 403 or secondary rate limit reply."""
 
 
-def _gh_run(gh_command, *tokens):
+def _is_network_reply(stderr):
+    """True when a failed gh call's stderr names a network fault (a timeout,
+    a reset or refused connection, a failed name lookup), which a retry can
+    clear."""
+    text = str(stderr or "").lower()
+    return any(marker in text for marker in NETWORK_MARKERS)
+
+
+def _gh_run(gh_command, *tokens, sleep=time.sleep):
     """One read-only gh call; the CompletedProcess.
 
-    RuntimeError when the command itself cannot be run. The returncode and
-    stderr stay on the result for the callers that must read them.
+    A call that fails on a network fault is retried after a growing pause, up
+    to NETWORK_RETRIES times; any other result returns at once. RuntimeError
+    when the command itself cannot be run. The returncode and stderr stay on
+    the result for the callers that must read them.
     """
-    try:
-        return subprocess.run(
-            [*gh_command, *tokens],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-    except OSError as error:
-        raise RuntimeError(f"the gh command cannot be run: {error}") from error
+    for attempt in range(NETWORK_RETRIES + 1):
+        try:
+            done = subprocess.run(
+                [*gh_command, *tokens],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+        except OSError as error:
+            raise RuntimeError(f"the gh command cannot be run: {error}") from error
+        if done.returncode == 0 or not _is_network_reply(done.stderr):
+            return done
+        if attempt < NETWORK_RETRIES:
+            sleep(NETWORK_BACKOFF_SECONDS * (attempt + 1))
+    return done
 
 
 def _gh_json(gh_command, *tokens, default):
@@ -273,10 +299,16 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
                 f"cutoff {cutoff.isoformat()}",
             ))
             continue
-        detail = _gh_json(
-            gh_command, "pr", "view", "--repo", repo, str(number),
-            "--json", "baseRefOid,closingIssuesReferences", default={},
-        )
+        try:
+            detail = _gh_json(
+                gh_command, "pr", "view", "--repo", repo, str(number),
+                "--json", "baseRefOid,closingIssuesReferences", default={},
+            )
+        except RuntimeError as error:
+            if _is_rate_limit_reply(str(error)):
+                raise
+            skips.append(_skip(number, repo, f"cannot be read: {error}"))
+            continue
         if not isinstance(detail, dict):
             detail = {}
         base_commit = detail.get("baseRefOid")
@@ -327,9 +359,15 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
                 f"cutoff {cutoff.isoformat()}",
             ))
             continue
-        files = _gh_json(
-            gh_command, "api", f"repos/{repo}/pulls/{number}/files", default=[],
-        )
+        try:
+            files = _gh_json(
+                gh_command, "api", f"repos/{repo}/pulls/{number}/files", default=[],
+            )
+        except RuntimeError as error:
+            if _is_rate_limit_reply(str(error)):
+                raise
+            skips.append(_skip(number, repo, f"its changed files cannot be read: {error}"))
+            continue
         if not isinstance(files, list):
             files = []
         source_patches = []
@@ -392,7 +430,7 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
 
 
 def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
-               pause=SEARCH_PAUSE, target=None, sleep=None):
+               pause=SEARCH_PAUSE, target=None, sleep=None, progress=None):
     """Mine merged post-cutoff pull requests that close a post-cutoff issue.
 
     Reads GitHub only through `gh_command`, a list of argv tokens naming the
@@ -405,7 +443,10 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
     time.sleep, so a test can pass its own sleeper. A 403 or secondary rate
     limit reply backs off one pause and retries the query once; a repository
     that stays rate-limited stops the search, its `kind: repository` skip
-    record names it, and the run keeps what it mined. The search stops as
+    record names it, and the run keeps what it mined. `progress`, when
+    given, is called with the rows and skips so far after each repository,
+    so a run cut short keeps what it mined. A pull request whose detail,
+    issue or files cannot be read is a skip naming the failure. The search stops as
     soon as `target` kept candidates exist. Without `repos_list` one global
     search across public Python repositories runs instead. Each pull request
     then takes `gh pr view` for the base commit and the closing issue
@@ -468,6 +509,8 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
         reached = _mine_pull_requests(
             gh_command, search, cutoff, seen_issues, rows, skips, target,
         )
+        if progress is not None:
+            progress(rows, skips)
         if reached:
             break
     return rows, skips
@@ -920,16 +963,20 @@ def main(argv=None):
             repos_list = None
             if args.repos_list:
                 repos_list = _read_json_object(args.repos_list)
-            rows, skips = candidates(
-                args.gh, cutoff=cutoff, repos_list=repos_list,
-                pause=args.pause, target=args.target,
-            )
-            _write_jsonl(args.out, rows)
             skips_path = (
                 Path(args.skips)
                 if args.skips else Path(args.out).with_suffix(".skips.jsonl")
             )
-            _write_jsonl(skips_path, skips)
+
+            def save(rows_so_far, skips_so_far):
+                _write_jsonl(args.out, rows_so_far)
+                _write_jsonl(skips_path, skips_so_far)
+
+            rows, skips = candidates(
+                args.gh, cutoff=cutoff, repos_list=repos_list,
+                pause=args.pause, target=args.target, progress=save,
+            )
+            save(rows, skips)
             pull_skips = sum(1 for skip in skips if skip.get("kind") != "repository")
             repo_stops = len(skips) - pull_skips
             print(
