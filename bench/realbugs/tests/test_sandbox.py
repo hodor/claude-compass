@@ -500,3 +500,141 @@ def test_discard_resolves_the_real_path_before_acting(tmp_path, points_inside):
         with pytest.raises(sandbox.Refused):
             sandbox.discard(link)
         assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_proof_fails_when_a_directory_link_can_carry_writes_outside_the_copy(tmp_path):
+    """Adversarial where: a directory link planted inside the copy carries a
+    write to a real project file outside the copy while the proof sees
+    neither the link nor the write, because the walk does not descend into
+    links; the proof must fail and name the link, or a touched project file
+    goes undetected."""
+    require_clean_temp(tmp_path)
+    repo, pre_sha, _ = build_source_repo(tmp_path)
+    root = marked_root(tmp_path)
+    pool = write_pool(tmp_path / "pool.jsonl", repo, pre_sha)
+    copy = sandbox.prepare(str(pool), "bug-1", root).agent_copy
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("project file\n", encoding="utf-8")
+    make_dir_link(copy / "escape-link", outside)
+    manifest = sandbox.record_manifest(copy)
+
+    (copy / "escape-link" / "keep.txt").write_text("touched through the link\n", encoding="utf-8")
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "touched through the link\n"
+
+    with pytest.raises(sandbox.Touched) as caught:
+        sandbox.prove_untouched(copy, manifest)
+    assert "escape-link" in str(caught.value)
+
+
+def test_proof_covers_files_under_nested_git_directories(tmp_path):
+    """Adversarial where: the exclusion matches any path component named
+    .git, so a write planted under a nested .git folder passes the proof
+    unseen; only the copy's own top-level .git may be excluded, and a file
+    added under a nested one must fail the proof and name the file."""
+    require_clean_temp(tmp_path)
+    repo, pre_sha, _ = build_source_repo(tmp_path)
+    root = marked_root(tmp_path)
+    pool = write_pool(tmp_path / "pool.jsonl", repo, pre_sha)
+    copy = sandbox.prepare(str(pool), "bug-1", root).agent_copy
+    manifest = sandbox.record_manifest(copy)
+
+    planted = copy / "vendor" / ".git" / "planted.txt"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("hidden write\n", encoding="utf-8")
+
+    with pytest.raises(sandbox.Touched) as caught:
+        sandbox.prove_untouched(copy, manifest)
+    assert names(str(caught.value), Path("vendor") / ".git" / "planted.txt")
+
+
+def test_prepare_refuses_a_pre_fix_commit_that_is_not_a_commit_hash(tmp_path):
+    """Adversarial where: a pre-fix commit naming a branch is fetched as the
+    branch tip, so the fix commit enters the agent copy's history and the
+    measured agent reads the answer from its own working directory; a row
+    whose pre-fix commit is not a full commit hash must be refused before
+    anything is cloned."""
+    require_clean_temp(tmp_path)
+    repo, pre_sha, _ = build_source_repo(tmp_path)
+    branch = git(repo, "symbolic-ref", "--short", "HEAD")
+    root = marked_root(tmp_path)
+    pool = tmp_path / "pool.jsonl"
+    pool.write_text(
+        json.dumps({
+            "issue_id": "bug-1",
+            "repository": str(repo),
+            "pre_fix_commit": branch,
+            "fix_patch": FIX_PATCH_TEXT + "\n",
+            "test_patch": TEST_PATCH_TEXT + "\n",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(sandbox.Refused):
+        sandbox.prepare(str(pool), "bug-1", root)
+    assert not any(p.is_dir() for p in root.iterdir())
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["git-directory-removed", "git-directory-replaced-by-a-file"],
+)
+def test_startup_deletes_a_killed_sessions_copy_whose_git_directory_is_gone(tmp_path, tamper):
+    """Adversarial where: a killed session whose copy lost its .git directory
+    survives the sweep forever, because cleanup only recognizes folders with
+    a .git directory, and the next prepare for the same bug id then refuses
+    permanently; a direct child of the marked root left by a run with no live
+    progress entry must be deleted even when its .git directory is gone."""
+    root = marked_root(tmp_path)
+    copy = make_copy(root, "bug-1")
+    import shutil
+
+    shutil.rmtree(copy / ".git")
+    if tamper == "git-directory-replaced-by-a-file":
+        (copy / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+
+    sandbox.cleanup_orphans(root)
+
+    assert not copy.exists()
+
+
+@pytest.mark.parametrize("field", ["fix_patch", "test_patch"])
+def test_prepare_refuses_a_pool_row_whose_patch_field_is_not_text(tmp_path, field):
+    """Adversarial where: the row checks ask whether the patch fields are
+    present but not whether they are text, so a row carrying a JSON object
+    for a patch crashes prepare with an uncaught TypeError instead of the
+    refusal the module contract promises; the row must be refused cleanly
+    before anything is cloned."""
+    require_clean_temp(tmp_path)
+    repo, pre_sha, _ = build_source_repo(tmp_path)
+    root = marked_root(tmp_path)
+    row = {
+        "issue_id": "bug-1",
+        "repository": str(repo),
+        "pre_fix_commit": pre_sha,
+        "fix_patch": FIX_PATCH_TEXT + "\n",
+        "test_patch": TEST_PATCH_TEXT + "\n",
+    }
+    row[field] = {"oops": "not text"}
+    pool = tmp_path / "pool.jsonl"
+    pool.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    with pytest.raises(sandbox.Refused):
+        sandbox.prepare(str(pool), "bug-1", root)
+    assert not any(p.is_dir() for p in root.iterdir())
+
+
+def test_cli_accepts_root_after_the_verb_as_the_module_documents(tmp_path):
+    """Adversarial where: the parser registers --root only on the top-level
+    parser, so the documented entry point `prepare --pool P --bug B --root
+    DIR` exits 2 with an unrecognized-arguments error; the shape the module
+    docstring documents is the one the replay driver will call."""
+    require_clean_temp(tmp_path)
+    repo, pre_sha, _ = build_source_repo(tmp_path)
+    root = marked_root(tmp_path)
+    pool = write_pool(tmp_path / "pool.jsonl", repo, pre_sha)
+
+    code = sandbox.main(["prepare", "--pool", str(pool), "--bug", "bug-1", "--root", str(root)])
+
+    assert code == 0
+    assert any(p.is_dir() for p in root.iterdir())
