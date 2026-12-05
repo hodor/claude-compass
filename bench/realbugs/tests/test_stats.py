@@ -294,3 +294,453 @@ def test_compare_prints_its_power_note_and_no_claim_when_pairs_are_too_few(scrat
                 f"a comparison with too few pairs printed a claim with an "
                 f"interval: {proc.stdout!r}"
             )
+
+
+# The tests below pin the printed numbers against hand-computed values for
+# the defect classes only the implementation can reveal: the exact paired p
+# and its corrected value, the fixed-seed bootstrap interval, the correction
+# clamp at one, empty and all-tied pairings, the acceptance gate's own
+# reproducibility, and the alarm-rate interval staying separate from the
+# caught-rate one.
+
+
+@pytest.mark.parametrize(
+    "flip_up, flip_down, count, expected_p, expected_corrected",
+    [
+        (8, 0, 20, "0.007812", "0.0703"),
+        (9, 1, 10, "0.021484", "0.1934"),
+    ],
+    ids=["eight-up-of-twenty", "nine-up-one-down-of-ten"],
+)
+def test_compare_prints_the_hand_computed_exact_p_and_corrected_value(
+    scratch, flip_up, flip_down, count, expected_p, expected_corrected
+):
+    """Adversarial where: the paired p or its corrected value differs from
+    the hand-computed binomial tail, so a comparison prints a wrong number.
+
+    The exact two-sided p is 2 * sum_{k <= min(up, down)} C(n, k) / 2^n.
+    Eight discordant pairs all one way give 2/256 = 0.0078125, corrected
+    0.0703 across nine; nine up and one down of ten give 2*(1+10)/1024 =
+    0.021484375, corrected 0.1934. Both pass uncorrected and fail corrected,
+    so the printed p, the printed corrected value and the not-significant
+    verdict must all match the hand computation, which a correction applied
+    to the verdict but not the printed value, or a wrong tail term, breaks.
+    """
+    before, after = paired_run(
+        count, station="validator", flip_up=flip_up, flip_down=flip_down, caught_both=0
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"exact paired p {expected_p}, corrected {expected_corrected} "
+        "across 9 comparisons"
+    ) in proc.stdout, (
+        f"the printed p or corrected value differs from the hand-computed "
+        f"{expected_p} / {expected_corrected}: {proc.stdout!r}"
+    )
+    assert "not significant" in proc.stdout, (
+        f"a p that passes uncorrected and fails across nine comparisons was "
+        f"not reported not significant: {proc.stdout!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "flip_up, count, expected_interval",
+    [
+        (12, 12, "[+1.0000, +1.0000]"),
+        (8, 20, "[+0.2000, +0.6000]"),
+    ],
+    ids=["all-flips-point-interval", "binomial-percentile-interval"],
+)
+def test_compare_prints_the_hand_computed_bootstrap_interval(
+    scratch, flip_up, count, expected_interval
+):
+    """Adversarial where: the bootstrap interval is computed from the wrong
+    percentiles, the wrong tail or live entropy, so the printed interval
+    differs from the hand computation.
+
+    With every pair flipping the same way each resample mean is that same
+    value, so the interval must be the point [+1.0000, +1.0000]. With eight
+    flips and twelve ties among twenty pairs a resample mean is k/20 with k
+    binomial(20, 0.4); P(k <= 4) = 0.051 and P(k <= 12) = 0.979 cross the
+    2.5th and 97.5th percentiles at 4/20 and 12/20, so the interval must
+    read [+0.2000, +0.6000].
+    """
+    before, after = paired_run(
+        count, station="validator", flip_up=flip_up, flip_down=0, caught_both=0
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"bootstrap 95% interval for the caught-rate change: {expected_interval}"
+    ) in proc.stdout, (
+        f"the caught-rate interval differs from the hand-computed "
+        f"{expected_interval}: {proc.stdout!r}"
+    )
+
+
+def test_compare_all_tied_pairs_print_p_one_and_zero_intervals(scratch):
+    """Adversarial where: a comparison with no discordant pair prints a p
+    other than one, lets the correction multiply past one, or gives a tied
+    metric a nonzero interval, so an all-tied measurement prints phantom
+    movement.
+
+    Hand-computed: no discordant pair is a paired p of 1, the corrected p
+    clamps at min(1, 9) = 1, every caught and alarm delta is zero so both
+    intervals are [+0.0000, +0.0000], and the power note must say there is
+    no flip share to power against.
+    """
+    before, after = paired_run(
+        12, station="tester-pre", flip_up=0, flip_down=0, caught_both=12
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    for artifact in (
+        "exact paired p 1.000000, corrected 1.0000 across 9 comparisons",
+        "not significant",
+        "effect size: caught-rate change +0.0000",
+        "bootstrap 95% interval for the caught-rate change: [+0.0000, +0.0000]",
+        "bootstrap 95% interval for the false-alarm-rate change: "
+        "[+0.0000, +0.0000]",
+        "power note: no discordant pairs, so there is no flip share to power "
+        "against",
+    ):
+        assert artifact in proc.stdout, (
+            f"the all-tied comparison lacks {artifact!r}: {proc.stdout!r}"
+        )
+
+
+def test_compare_empty_pairs_prints_no_comparison_and_no_interval(scratch):
+    """Adversarial where: a station whose two runs share no bug prints a
+    claim anyway, so an empty pairing reads as measurement.
+
+    Each station must print no paired bugs; no comparison, count its
+    unpaired bugs on each side, and the output must hold no interval and no
+    p value at all.
+    """
+    before, _ = paired_run(
+        12, station="tester-pre", flip_up=0, flip_down=0, caught_both=6
+    )
+    _, after = paired_run(
+        12, station="validator", flip_up=0, flip_down=0, caught_both=6
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    for artifact in (
+        "station: tester-pre: no paired bugs; no comparison",
+        "unpaired bugs: 12 graded only before, 0 graded only after",
+        "station: validator: no paired bugs; no comparison",
+        "unpaired bugs: 0 graded only before, 12 graded only after",
+    ):
+        assert artifact in proc.stdout, (
+            f"the empty comparison lacks {artifact!r}: {proc.stdout!r}"
+        )
+    lowered = proc.stdout.lower()
+    assert "interval" not in lowered, (
+        f"an empty comparison printed an interval: {proc.stdout!r}"
+    )
+    assert "exact paired p" not in lowered, (
+        f"an empty comparison printed a p value: {proc.stdout!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "count, expects_claim",
+    [(8, False), (9, True)],
+    ids=["eight-pairs-no-claim", "nine-pairs-claims"],
+)
+def test_compare_pair_count_boundary_sits_at_nine(scratch, count, expects_claim):
+    """Adversarial where: the fewest-pairs cutoff sits off the boundary the
+    correction needs, so eight pairs print a claim, or nine print none.
+
+    Nine discordant pairs all one way is the smallest outcome the nine-way
+    correction accepts (2/2^9 * 9 = 0.0352), so exactly nine pairs must
+    print a significant claim with the full effect, and eight must print
+    the too-few-pairs note with no measure.
+    """
+    before, after = paired_run(
+        count, station="validator", flip_up=count, flip_down=0, caught_both=0
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    if expects_claim:
+        assert "significant" in proc.stdout, (
+            f"nine pairs did not print a claim: {proc.stdout!r}"
+        )
+        assert "effect size: caught-rate change +1.0000" in proc.stdout, (
+            f"the nine-pair claim lacks its effect: {proc.stdout!r}"
+        )
+    else:
+        assert "too few pairs for a claim (8 pairs)" in proc.stdout, (
+            f"eight pairs did not print the too-few note: {proc.stdout!r}"
+        )
+        assert "no claim" in proc.stdout, (
+            f"eight pairs printed a claim: {proc.stdout!r}"
+        )
+        assert "significant" not in proc.stdout, (
+            f"eight pairs read as significant: {proc.stdout!r}"
+        )
+
+
+def test_accept_reports_the_hand_computed_point_interval_when_every_bug_flips(
+    scratch,
+):
+    """Adversarial where: the acceptance gate prints a wrong interval for a
+    full flip, or passes it, so a measurement that moved every bug still
+    reads as agreeing with itself.
+
+    Every between-run caught delta is +1, so every resample mean is +1 and
+    the hand-computed interval is the point [+1.0000, +1.0000], which does
+    not contain zero: the gate must fail and name the station.
+    """
+    none_before, _ = paired_run(
+        12, station="tester-post", flip_up=0, flip_down=0, caught_both=0
+    )
+    _, caught_after = paired_run(
+        12, station="tester-post", flip_up=12, flip_down=0, caught_both=0
+    )
+    runs = scratch / "runs"
+    write_run(runs / "run-a", none_before)
+    write_run(runs / "run-b", caught_after)
+    proc = run_accept(runs)
+    assert proc.returncode != 0, (
+        f"a full flip must fail the acceptance, rc={proc.returncode} "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+    assert (
+        "station: tester-post: caught-rate difference +1.0000 with bootstrap "
+        "95% interval [+1.0000, +1.0000] does not contain zero; the two runs "
+        "disagree beyond the stated interval"
+    ) in proc.stdout, (
+        f"the full-flip failure lacks the hand-computed point interval: "
+        f"{proc.stdout!r}"
+    )
+
+
+def test_compare_seed_flag_reaches_the_printed_interval_line(scratch):
+    """Adversarial where: the --seed flag is parsed but never used, so two
+    measurements that name different seeds print the default-seed line and
+    the acceptance cannot reproduce the seeded answer it compares.
+
+    The interval line must name the seed the flag carried, not the default.
+    """
+    before, after = paired_run(
+        10, station="validator", flip_up=5, flip_down=1, caught_both=2
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after", seed=7)
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert "fixed seed 7, 2000 resamples" in proc.stdout, (
+        f"the interval line does not name the seed the flag carried: "
+        f"{proc.stdout!r}"
+    )
+
+
+def test_accept_is_byte_identical_across_invocations(scratch):
+    """Adversarial where: the acceptance bootstrap draws from live entropy
+    instead of its fixed seed, so the same runs directory prints a different
+    interval on the next invocation and the same-answer-twice gate cannot
+    repeat its own answer.
+
+    Two invocations on the same runs directory must print byte-identical
+    output and the same exit code.
+    """
+    run_a, _ = paired_run(
+        12, station="validator", flip_up=0, flip_down=0, caught_both=8
+    )
+    runs = scratch / "runs"
+    write_run(runs / "run-a", run_a)
+    write_run(runs / "run-b", list(run_a))
+    first = run_accept(runs)
+    second = run_accept(runs)
+    assert first.returncode == 0, (
+        f"first accept failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    assert second.returncode == 0, (
+        f"second accept failed: rc={second.returncode} stderr={second.stderr!r}"
+    )
+    assert first.stdout == second.stdout, (
+        "the same runs directory printed different output across invocations:\n"
+        f"first={first.stdout!r}\nsecond={second.stdout!r}"
+    )
+
+
+def test_accept_refuses_when_the_two_runs_share_no_graded_bug(scratch):
+    """Adversarial where: a station whose two runs share no graded bug
+    passes the gate silently, so a run that never measured a station reads
+    as agreement.
+
+    The gate must fail and name each station it cannot compare.
+    """
+    runs = scratch / "runs"
+    write_run(runs / "run-a", [record("bug-01", "tester-post", "caught")])
+    write_run(runs / "run-b", [record("bug-01", "validator", "caught")])
+    proc = run_accept(runs)
+    assert proc.returncode != 0, (
+        f"runs that share no graded bug must fail the acceptance, "
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+    for station in ("tester-post", "validator"):
+        assert (
+            f"station: {station}: the two runs share no graded bug for this "
+            "station, so the runs cannot agree"
+        ) in proc.stdout, (
+            f"the failure does not name {station}: {proc.stdout!r}"
+        )
+
+
+def test_compare_false_alarm_flips_report_their_own_hand_computed_interval(
+    scratch,
+):
+    """Adversarial where: the false-alarm rate reuses the caught-rate deltas
+    or the caught interval, so a fix that removes false alarms prints the
+    wrong numbers.
+
+    Hand-computed: ten alarm deltas of -1 and ten of 0 give a resample mean
+    of -k/20 with k binomial(20, 0.5); P(k <= 5) = 0.0207 and P(k >= 15) =
+    0.0207 put the 2.5th and 97.5th percentiles at 14 and 6, so the alarm
+    interval must read [-0.7000, -0.3000] while the caught interval, with
+    no caught flip anywhere, stays [+0.0000, +0.0000].
+    """
+    before = []
+    after = []
+    for number in range(1, 21):
+        bug = "bug-%02d" % number
+        verdict = "false_alarm" if number <= 10 else "neither"
+        before.append(record(bug, "validator", verdict))
+        after.append(record(bug, "validator", "neither"))
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    for artifact in (
+        "false alarms: before 10/20 = 0.5000, after 0/20 = 0.0000, "
+        "change -0.5000",
+        "bootstrap 95% interval for the false-alarm-rate change: "
+        "[-0.7000, -0.3000]",
+        "bootstrap 95% interval for the caught-rate change: [+0.0000, +0.0000]",
+    ):
+        assert artifact in proc.stdout, (
+            f"the alarm comparison lacks {artifact!r}: {proc.stdout!r}"
+        )
+
+
+def test_compare_counts_bugs_graded_on_one_side_only_but_never_pairs_them(
+    scratch,
+):
+    """Adversarial where: a bug graded on one side only enters the pairing,
+    so an unpaired verdict silently moves the caught rate, or the unpaired
+    count never prints.
+
+    Ten bugs pair across the runs and two extra bugs are graded before
+    only; the comparison must pair exactly the ten, print the unpaired
+    counts, and leave the extra verdicts out of the rates.
+    """
+    before, after = paired_run(
+        10, station="validator", flip_up=5, flip_down=1, caught_both=2
+    )
+    before = before + [
+        record("bug-11", "validator", "caught"),
+        record("bug-12", "validator", "caught"),
+    ]
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode == 0, (
+        f"compare failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    for artifact in (
+        "pairs: 10, discordant: 6 (up 5, down 1)",
+        "caught rate: before 3/10 = 0.3000, after 7/10 = 0.7000",
+        "unpaired bugs: 2 graded only before, 0 graded only after",
+    ):
+        assert artifact in proc.stdout, (
+            f"the partially paired comparison lacks {artifact!r}: "
+            f"{proc.stdout!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [("not json{", "unreadable JSON"), ("[]", "row is not a JSON object")],
+    ids=["unreadable-json", "json-array-row"],
+)
+def test_compare_rejects_a_malformed_row_and_names_the_file_and_line(
+    scratch, content, expected
+):
+    """Adversarial where: a malformed row enters a statistic silently, or
+    the error names nothing to fix.
+
+    A line that is not JSON and a line that parses to a non-object must
+    each fail the command naming the file and the line, so a broken run
+    never reads as a measurement.
+    """
+    before_dir = scratch / "before"
+    before_dir.mkdir(parents=True)
+    (before_dir / "records.jsonl").write_text(content + "\n", encoding="utf-8")
+    after, _ = paired_run(
+        1, station="validator", flip_up=0, flip_down=0, caught_both=1
+    )
+    write_run(scratch / "after", after)
+    proc = run_compare(before_dir, scratch / "after")
+    assert proc.returncode != 0, (
+        f"a malformed row must fail the compare, rc={proc.returncode} "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+    assert "records.jsonl:1:" in proc.stderr, (
+        f"the error does not name the file and line: {proc.stderr!r}"
+    )
+    assert expected in proc.stderr, (
+        f"the error is not the expected {expected!r}: {proc.stderr!r}"
+    )
+
+
+def test_compare_refuses_a_bug_graded_twice_in_one_run(scratch):
+    """Adversarial where: a bug graded twice in one run enters the pairing,
+    so one verdict silently overwrites the other.
+
+    The command must fail naming the bug and the station, so a paired test
+    never sees two verdicts for the same bug and station.
+    """
+    before = [
+        record("bug-01", "validator", "neither"),
+        record("bug-01", "validator", "caught"),
+    ]
+    after, _ = paired_run(
+        1, station="validator", flip_up=0, flip_down=0, caught_both=1
+    )
+    write_run(scratch / "before", before)
+    write_run(scratch / "after", after)
+    proc = run_compare(scratch / "before", scratch / "after")
+    assert proc.returncode != 0, (
+        f"a double-graded bug must fail the compare, rc={proc.returncode} "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+    assert "bug-01" in proc.stderr and "is graded twice" in proc.stderr, (
+        f"the failure does not name the double-graded bug: {proc.stderr!r}"
+    )
