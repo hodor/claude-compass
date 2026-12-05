@@ -38,8 +38,13 @@ import sys
 from pathlib import Path
 
 _OVERHEAD_DIR = Path(__file__).resolve().parent.parent / "overhead"
-if str(_OVERHEAD_DIR) not in sys.path:
-    sys.path.insert(0, str(_OVERHEAD_DIR))
+_REALBUGS_DIR = Path(__file__).resolve().parent
+# The overhead folder holds its own `sandbox.py`; the real-bug folder goes
+# first on the path so `import sandbox` resolves to the real-bug sandbox.
+for _directory in (_OVERHEAD_DIR, _REALBUGS_DIR):
+    while str(_directory) in sys.path:
+        sys.path.remove(str(_directory))
+    sys.path.insert(0, str(_directory))
 
 import launch  # noqa: E402
 
