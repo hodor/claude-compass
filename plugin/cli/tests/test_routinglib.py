@@ -549,5 +549,112 @@ class ChooseTests(unittest.TestCase):
         self.assertEqual(tree_snapshot(vault.parent), before)
 
 
+class DeepSeekDetectionTests(unittest.TestCase):
+    """DeepSeek is present as a `dsh` binary on PATH, or as a harness home
+    (`$DSH_HOME` or `~/.dsh`) holding the entry script run by `node`
+    (SPEC-006 D-05)."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        set_env(self, "DSH_HOME", str(self.home))
+        self.entry = routinglib.dsh_harness_entry()
+        self.assertEqual(self.entry, self.home / routinglib.DSH_HARNESS_ENTRY)
+
+    def write_harness(self):
+        self.entry.parent.mkdir(parents=True, exist_ok=True)
+        self.entry.write_text("// dsh harness entry\n", encoding="utf-8")
+        return self.entry
+
+    def test_a_dsh_binary_on_path_counts_and_launches_as_dsh(self):
+        """Adversarial where: the PATH binary is ignored in favor of the
+        harness script, or the launcher is handed a path the family never
+        used."""
+        which = which_with("dsh")
+        self.assertEqual(routinglib.launch_command("deepseek", which=which),
+                         ["dsh"])
+        self.assertEqual(routinglib.cli_path("deepseek", which=which),
+                         "/fake/bin/dsh")
+        warnings = []
+        self.assertEqual(
+            routinglib.available_families(
+                full_policy(enabled=["deepseek"]), which=which,
+                warnings=warnings),
+            ["deepseek"])
+        self.assertEqual(warnings, [])
+
+    def test_the_harness_entry_script_with_node_counts(self):
+        """Adversarial where: a machine that installed dsh as a harness home
+        has no `dsh` on PATH and DeepSeek is wrongly dropped, though
+        `node <entry script>` can run it."""
+        entry = self.write_harness()
+        which = which_with("node")
+        self.assertEqual(routinglib.launch_command("deepseek", which=which),
+                         ["node", str(entry)])
+        self.assertEqual(routinglib.cli_path("deepseek", which=which),
+                         "/fake/bin/node")
+        warnings = []
+        self.assertEqual(
+            routinglib.available_families(
+                full_policy(enabled=["deepseek"]), which=which,
+                warnings=warnings),
+            ["deepseek"])
+        self.assertEqual(warnings, [])
+        choice = choose("M", policy=full_policy(enabled=["deepseek", "claude"]),
+                        which=which_with("node", "claude"))
+        self.assertEqual(choice["enabled"], ["deepseek", "claude"])
+        self.assertEqual(choice["family"], "deepseek")
+
+    def test_a_harness_home_without_the_entry_script_is_absent(self):
+        """Adversarial where: a bare `$DSH_HOME` directory is read as an
+        install, so the choice offers DeepSeek with no script to run."""
+        which = which_with("node")
+        self.assertIsNone(routinglib.launch_command("deepseek", which=which))
+        warnings = []
+        self.assertEqual(
+            routinglib.available_families(
+                full_policy(enabled=["deepseek"]), which=which,
+                warnings=warnings),
+            [])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("harness entry script", warnings[0])
+        self.assertIn("dsh", warnings[0])
+
+    def test_the_harness_script_without_node_is_absent(self):
+        """Adversarial where: the entry script exists but `node` does not, so
+        `node <entry script>` cannot run and DeepSeek is still offered."""
+        self.write_harness()
+        which = which_with()
+        self.assertIsNone(routinglib.launch_command("deepseek", which=which))
+        warnings = []
+        self.assertEqual(
+            routinglib.available_families(
+                full_policy(enabled=["deepseek"]), which=which,
+                warnings=warnings),
+            [])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("'node' on PATH", warnings[0])
+        self.assertIn("dsh", warnings[0])
+
+    def test_the_warning_names_every_missing_piece(self):
+        """Adversarial where: a machine with none of the three says only that
+        `dsh` is missing, so the reader never learns the harness script or
+        `node` could have served."""
+        warnings = []
+        self.assertEqual(
+            routinglib.available_families(
+                full_policy(enabled=["deepseek"]), which=which_with(),
+                warnings=warnings),
+            [])
+        self.assertEqual(len(warnings), 1, warnings)
+        warning = warnings[0]
+        self.assertIn("deepseek", warning)
+        self.assertIn("'dsh' on PATH", warning)
+        self.assertIn("harness entry script", warning)
+        self.assertIn(str(self.entry), warning)
+        self.assertIn("'node' on PATH", warning)
+        self.assertIn("left out", warning)
+
+
 if __name__ == "__main__":
     unittest.main()
