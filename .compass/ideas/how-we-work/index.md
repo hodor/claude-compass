@@ -18,3 +18,6 @@ Class here: ideas the human filed under How we work
 ## Ideas
 
 - [[IDEA-001-we-have-to-categorize-it]] - adopted - "we have to categorize it because I was thinking doing this for mostly world building / characters..."
+- [[IDEA-003-we-need-this-and-a]] - new - "we need this! and a way to setup the conventions of a project, we don't have this now! it's like..."
+- [[IDEA-004-ideally-you-need-to-get]] - new - "ideally you need to get bugs from software that you can really see the bugs on github issues and..."
+- [[IDEA-006-we-sshouled-never-have-buggy]] - new - "we sshouled NEVER HAVE BUGGY CODE leaking under NO CIRCUMSTANCES"

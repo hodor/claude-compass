@@ -16,5 +16,5 @@ Class here: ideas in the human's own words, one file each, listed below with the
 
 ## Ideas
 
-- [[ideas/how-we-work/index|how-we-work]] (1 ideas: 1 adopted) - ideas the human filed under How we work
-- [[ideas/tools-and-setup/index|tools-and-setup]] (1 ideas: 1 exploring) - ideas the human filed under Tools and setup
+- [[ideas/how-we-work/index|how-we-work]] (4 ideas: 3 new, 1 adopted) - ideas the human filed under How we work
+- [[ideas/tools-and-setup/index|tools-and-setup]] (2 ideas: 1 new, 1 exploring) - ideas the human filed under Tools and setup
