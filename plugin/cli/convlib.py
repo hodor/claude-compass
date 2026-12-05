@@ -15,9 +15,19 @@ all fail here, so every reader sees the same validation.
 error strings, adding the cross-file duplicate-id check that names both
 files. The `conventions` command and `validate` both read the store through
 these functions, so one parser stays the single source of truth.
+
+`fetch(vault_root, paths)` is the fetch side: every active entry whose
+`paths` globs cover a touched file, mechanical matching with no ranking or
+top-N. The injected-set memory lives here too, in one state file under
+`.compass/tmp/`, written by the hook and cleared by the session-state
+compact path, so the two surfaces stay consistent.
 """
 
+import fnmatch
+import json
+import os
 import re
+import time
 from pathlib import Path
 
 import vaultlib
@@ -193,3 +203,159 @@ def check_store(vault_root):
             names = ", ".join(sorted(Path(p).name for p in paths))
             errors.append(f"duplicate_convention_id: {conv_id}: {names}")
     return errors
+
+
+def _segments(text):
+    """The path segments a glob or a path presents to the matcher:
+    backslashes normalized to slashes, empty and `.` segments dropped."""
+    return [part for part in str(text).replace("\\", "/").split("/")
+            if part and part != "."]
+
+
+def _match_segments(pattern, parts):
+    """Whether the glob `pattern`, already split into segments, covers the
+    path `parts`: the head consumes its own segment unless it is `**`,
+    which covers zero or more whole segments."""
+    if not pattern:
+        return not parts
+    head, rest = pattern[0], pattern[1:]
+    if head == "**":
+        return any(_match_segments(rest, parts[i:]) for i in range(len(parts) + 1))
+    if not parts or not fnmatch.fnmatchcase(parts[0], head):
+        return False
+    return _match_segments(rest, parts[1:])
+
+
+def glob_covers(pattern, relpath):
+    """Whether the convention glob `pattern` covers the path `relpath`."""
+    return _match_segments(_segments(pattern), _segments(relpath))
+
+
+def normalize_path(path, root):
+    """`path` relative to `root` with forward slashes when it lies inside
+    either the root's own form or its resolved form (a symlinked checkout);
+    a path outside both, or already relative, keeps its own shape, so a
+    global `**` rule still covers it."""
+    text = str(path).replace("\\", "/")
+    if os.path.isabs(str(path)):
+        rel = None
+        for base in (str(root), str(Path(root).resolve())):
+            try:
+                rel = os.path.relpath(str(path), base).replace("\\", "/")
+            except (ValueError, OSError):
+                continue
+            if rel != ".." and not rel.startswith("../"):
+                return rel
+    return text[2:] if text.startswith("./") else text
+
+
+def fetch(vault_root, paths):
+    """`(matches, errors)` for the fetch: every active entry whose globs
+    cover any of `paths`, each once in store order, and one message per
+    store file that fails to parse. Draft and retired entries never come
+    back, and paths nothing covers are an empty answer, not an error."""
+    entries, errors = load_store(vault_root)
+    if errors:
+        return [], errors
+    relpaths = [normalize_path(path, Path(vault_root).parent) for path in paths]
+    matches = []
+    for entry in entries:
+        if entry["status"] != "active":
+            continue
+        patterns = [pattern for pattern in entry["paths"] if isinstance(pattern, str)]
+        if any(glob_covers(pattern, rel) for pattern in patterns for rel in relpaths):
+            matches.append(entry)
+    return matches, []
+
+
+# The injected-set memory: which convention ids each session and agent has
+# already seen. The hook records the ids it injects and the session-state
+# compact path clears them, through this one file.
+
+INJECTED_FILE = "conventions-injected.json"
+INJECTED_SESSIONS_KEPT = 50
+STATE_ATTEMPTS = 20
+STATE_RETRY_SECONDS = 0.01
+
+
+def injected_path(vault_root):
+    """The memory file, under the vault's tmp folder like every runtime
+    state the CLI keeps."""
+    return Path(vault_root) / "tmp" / INJECTED_FILE
+
+
+def _retrying(action):
+    """Run `action`, retrying while a parallel hook process holds the
+    state file on Windows."""
+    for attempt in range(STATE_ATTEMPTS):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == STATE_ATTEMPTS - 1:
+                raise
+            time.sleep(STATE_RETRY_SECONDS)
+
+
+def _load_injected(vault_root):
+    try:
+        state = json.loads(
+            _retrying(lambda: injected_path(vault_root).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _save_injected(vault_root, state):
+    """Write the memory through a per-process temp file and an atomic
+    replace, trimming the map to the most recently written sessions."""
+    if len(state) > INJECTED_SESSIONS_KEPT:
+        state = dict(list(state.items())[-INJECTED_SESSIONS_KEPT:])
+    path = injected_path(vault_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    try:
+        _retrying(lambda: os.replace(tmp, path))
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+
+
+def injected_ids(vault_root, session_id, agent_id):
+    """The ids this session already injected for this agent."""
+    agent_state = _load_injected(vault_root).get(session_id)
+    if not isinstance(agent_state, dict):
+        return set()
+    seen = agent_state.get(agent_id or "")
+    return {conv_id for conv_id in seen} if isinstance(seen, list) else set()
+
+
+def remember_injected(vault_root, session_id, agent_id, ids):
+    """Record `ids` as injected for the session and agent."""
+    ids = {conv_id for conv_id in ids if isinstance(conv_id, str)}
+    if not ids:
+        return
+    state = _load_injected(vault_root)
+    agent_state = state.get(session_id)
+    if not isinstance(agent_state, dict):
+        agent_state = {}
+    key = agent_id or ""
+    seen = agent_state.get(key)
+    base = set(seen) if isinstance(seen, list) else set()
+    agent_state[key] = sorted(base | ids)
+    state[session_id] = agent_state
+    _save_injected(vault_root, state)
+
+
+def clear_session_injected(vault_root, session_id):
+    """Forget one session's injected memory, returning the ids it had seen
+    so the compact path can name what it erases. A session the memory does
+    not know returns an empty list and writes nothing."""
+    state = _load_injected(vault_root)
+    agent_state = state.get(session_id)
+    if not isinstance(agent_state, dict):
+        return []
+    seen = {conv_id for ids in agent_state.values() if isinstance(ids, list)
+            for conv_id in ids if isinstance(conv_id, str)}
+    state.pop(session_id, None)
+    _save_injected(vault_root, state)
+    return sorted(seen)

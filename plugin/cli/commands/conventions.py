@@ -1,4 +1,4 @@
-"""`compass conventions` - the convention store's read surface.
+"""`compass conventions` - the convention store's read and fetch surface.
 
 `list [--status s] [--tier t] [--json]` prints one line per entry carrying
 its id, tier, status and summary; retired entries print only when asked, and
@@ -8,22 +8,35 @@ number, so `show` must still reach it). An empty or missing store prints one
 line saying so and exits 0, the way `compass lessons` treats an empty
 catalog.
 
+`--for PATH...` prints every active entry whose globs cover any path, each
+once with its rule text; a path nothing covers is an empty answer, not an
+error. `--hook` reads a PostToolUse event on stdin and returns the same
+matches as additional context, once per session per agent, capped at 600
+tokens with the overflow named by id and the fetch command; a malformed
+event, a missing store or an unmatched path exits 0 with no output, and the
+hook never exits 2.
+
 Exit 1 on a store file that fails to parse, on an id `show` does not know,
-or on an unknown flag. Never exits 2.
+or on an unknown flag.
 """
 
 import json
 import sys
+from pathlib import Path
 
 import convlib
 import vaultlib
 
 USAGE = (
     "compass conventions list [--status s] [--tier t] [--json]\n"
-    "compass conventions show CONV-NNN"
+    "compass conventions show CONV-NNN\n"
+    "compass conventions --for PATH...\n"
+    "compass conventions --hook"
 )
 
 EMPTY_LINE = "compass conventions: no conventions in store"
+
+INJECTION_TOKEN_CAP = 600
 
 
 def _error(message):
@@ -154,9 +167,129 @@ def _run_show(args):
     return _error(f"unknown convention {args[0]}")
 
 
+def _entry_block(entry):
+    """One entry the way the fetch prints it: the id, tier and summary on
+    one line, the rule text below."""
+    return f"{entry['id']} ({entry['tier']}): {entry['summary']}\n{entry['body'].strip()}\n"
+
+
+def _run_for(paths):
+    if not paths:
+        return _error("--for expects one or more paths")
+    try:
+        vault_root = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        return 0
+    matches, errors = convlib.fetch(vault_root, paths)
+    if errors:
+        for message in errors:
+            _error(message)
+        return 1
+    for entry in matches:
+        sys.stdout.write(_entry_block(entry))
+    return 0
+
+
+def _hook_event():
+    """The fetch fields of the PostToolUse event on stdin, or None when the
+    event is missing, malformed or carries no file to fetch for."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return None
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("hook_event_name") != "PostToolUse":
+        return None
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    file_path = tool_input.get("file_path")
+    if not isinstance(file_path, str) or not file_path:
+        return None
+    session_id = event.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    agent_id = event.get("agent_id")
+    if agent_id is not None and not isinstance(agent_id, str):
+        return None
+    return file_path, session_id, agent_id
+
+
+def _render_injection(rel, entries):
+    """`(text, injected_ids)` for the fresh entries: one block each in store
+    order until the 600-token cap, then the rest named by id with the fetch
+    command, never silently dropped. A first entry alone past the cap still
+    injects, so no rule's only chance is lost to the cap."""
+    lines = [f"Compass conventions for {rel}:"]
+    budget = INJECTION_TOKEN_CAP - vaultlib.count_tokens(lines[0])
+    injected = []
+    overflow = []
+    for entry in entries:
+        block = _entry_block(entry)
+        cost = vaultlib.count_tokens(block)
+        if injected and budget < cost:
+            overflow.append(entry)
+            continue
+        lines.append(block)
+        budget -= cost
+        injected.append(entry["id"])
+    if overflow:
+        ids = ", ".join(entry["id"] for entry in overflow)
+        lines.append(
+            f"More matching conventions: {ids}; fetch them with: compass conventions --for {rel}"
+        )
+    return "\n".join(lines), injected
+
+
+def _run_hook(args):
+    """The harness-fired fetch: return the matching active entries for the
+    touched file as additional context, once per session per agent. A
+    malformed event, a missing store, an unmatched path or a repeated
+    touch exits 0 with no output; nothing here may block a tool call."""
+    try:
+        event = _hook_event()
+        if event is None:
+            return 0
+        file_path, session_id, agent_id = event
+        try:
+            vault_root = vaultlib.find_vault_root()
+        except FileNotFoundError:
+            return 0
+        rel = convlib.normalize_path(file_path, Path(vault_root).parent)
+        matches, errors = convlib.fetch(vault_root, [rel])
+        if errors or not matches:
+            return 0
+        seen = convlib.injected_ids(vault_root, session_id, agent_id)
+        fresh = [entry for entry in matches if entry["id"] not in seen]
+        if not fresh:
+            return 0
+        text, injected = _render_injection(rel, fresh)
+        convlib.remember_injected(vault_root, session_id, agent_id, injected)
+        if text:
+            sys.stdout.write(json.dumps({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": text,
+                }
+            }) + "\n")
+    except Exception as exc:  # a fetch fault must not stall the session
+        try:
+            import bugs
+            bugs.capture_exception(vaultlib.find_vault_root(), "conventions", exc)
+        except Exception:
+            pass
+    return 0
+
+
 def run(args):
     if not args:
-        return _error("expected 'list' or 'show'")
+        return _error("expected 'list', 'show', '--for' or '--hook'")
+    if args[0] == "--for":
+        return _run_for(args[1:])
+    if args[0] == "--hook":
+        return _run_hook(args[1:])
     subcommand, rest = args[0], args[1:]
     if subcommand == "list":
         return _run_list(rest)
