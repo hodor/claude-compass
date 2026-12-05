@@ -6,6 +6,12 @@ verdict counts the report carries, and the model that ran. `compass test-checkpo
 cycle` appends a `fix-cycle` row to the same log. A row never holds report text,
 only the values read from it.
 
+A finished dispatch appends the same kind of row through `dispatch_row`. Its
+station and counts come from the child's report through `parse_report`, and it
+adds the route that ran: the dispatch id, family, model, outcome, scope, reason,
+dollars and the cost state. The row is written once per dispatch, not once per
+attempt; the attempts stay in the route log.
+
 Stations: a tester report's Mode section names `tester-pre` or `tester-post`;
 `validator`, `builder` and `debug` are their agent types. A report that matches
 no known form gets its agent type as the station and `verdict: unparsed`.
@@ -207,6 +213,62 @@ def fix_cycle_row(task, cycle, verdict):
         "ts": _now_iso(), "station": "fix-cycle", "task": task,
         "cycle": cycle, "verdict": verdict,
     }
+
+
+# The cost states a dispatch row may carry: the price table gave dollars, the
+# model or family has no published rate, or the run reported no usage to price.
+COST_PRICED = "priced"
+COST_UNPRICED = "unpriced"
+COST_UNKNOWN = "unknown"
+
+
+def _count_or_none(value):
+    """`value` as a non-negative number, or None. A bool, a negative and a
+    non-numeric value are not a dollar figure."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value >= 0 else None
+
+
+def dispatch_row(agent, task, dispatch, family, model, outcome, scope, reason,
+                 priced=None, report=""):
+    """One station row for a finished dispatch.
+
+    The station and the counts it carries come from the child's report through
+    `parse_report`, so a dispatched builder is a `builder` row and a
+    dispatched tester's bugs count what a hook-written row counts. The
+    dispatched task id is the row's task, because that is the task line the
+    run was measured against; a report that names another id cannot move the
+    row off its plan. `priced` is a `pricelib.price` result: its `usd` is kept
+    only when its state is `priced`, so an unpriced or unknown run never
+    records a zero dollar figure. Never raises.
+    """
+    bare = _bare_agent(agent)
+    parsed = parse_report(bare, report)
+    row = {"ts": _now_iso(), "agent_type": bare}
+    row["station"] = parsed["station"]
+    for key in ("bugs", "result", "fails", "verdict"):
+        if key in parsed:
+            row[key] = parsed[key]
+    row["task"] = task if isinstance(task, str) and task.strip() \
+        else parsed.get("task")
+    row["dispatch_id"] = dispatch
+    row["family"] = family if isinstance(family, str) else None
+    row["model"] = model if isinstance(model, str) else None
+    row["outcome"] = outcome if isinstance(outcome, str) else None
+    row["scope"] = scope if isinstance(scope, str) else None
+    row["reason"] = reason if isinstance(reason, str) else None
+    state = priced.get("state") if isinstance(priced, dict) else None
+    if state not in (COST_PRICED, COST_UNPRICED):
+        state = COST_UNKNOWN
+    dollars = None
+    if state == COST_PRICED:
+        dollars = _count_or_none(priced.get("usd"))
+        if dollars is None:
+            state = COST_UNKNOWN
+    row["usd"] = dollars
+    row["cost_state"] = state
+    return row
 
 
 @contextlib.contextmanager

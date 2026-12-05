@@ -321,5 +321,78 @@ class AppendRowTests(TranscriptFixture):
         self.assertEqual([json.loads(x)["task"] for x in lines], ["TASK-1", "TASK-2", "TASK-3"])
 
 
+class DispatchRowTests(unittest.TestCase):
+    REPORT = make_tester_report(
+        "Post-build",
+        ["**SECRETDISPATCH-alpha-91:** `src/file.py:42` - repro: `run it`",
+         "**SECRETDISPATCH-beta-92:** `src/other.py:7` - repro: `other it`"],
+        after_bugs="### Coverage\n- SECRETDISPATCH-coverage-77\n\nTASK-99\n",
+    )
+
+    def row(self, priced=None, report=None, agent="compass:tester"):
+        return stationlib.dispatch_row(
+            agent, "TASK-2", "d-20260101T000000Z-abc123", "deepseek",
+            "deepseek-flash", "ok", "ok", "deepseek exited 0 on attempt 1",
+            priced=priced, report=self.REPORT if report is None else report)
+
+    def test_a_dispatch_row_carries_the_route_and_the_report_counts(self):
+        """Adversarial where: the row loses a route field, takes a task id
+        from report prose instead of the dispatched task, or drops the counts
+        a hook-written row would carry."""
+        row = self.row(priced={"state": "priced", "usd": 0.25})
+        self.assertEqual(row["agent_type"], "tester")
+        self.assertEqual(row["station"], "tester-post")
+        self.assertEqual(row["bugs"], 2)
+        self.assertEqual(row["task"], "TASK-2")
+        self.assertEqual(row["dispatch_id"], "d-20260101T000000Z-abc123")
+        self.assertEqual(row["family"], "deepseek")
+        self.assertEqual(row["model"], "deepseek-flash")
+        self.assertEqual(row["outcome"], "ok")
+        self.assertEqual(row["scope"], "ok")
+        self.assertIn("deepseek exited 0", row["reason"])
+        self.assertEqual(row["usd"], 0.25)
+        self.assertEqual(row["cost_state"], "priced")
+
+    def test_an_unknown_or_unpriced_cost_is_never_a_zero(self):
+        """Adversarial where: a Kimi, unpriced or unmeasured run records 0.0
+        dollars, so the cheapest family looks free and the report cannot tell
+        it from a real figure."""
+        cases = {
+            "no price result": (None, None, "unknown"),
+            "unpriced with a zero": (
+                {"state": "unpriced", "usd": 0.0}, None, "unpriced"),
+            "priced with no figure": (
+                {"state": "priced", "usd": None}, None, "unknown"),
+            "priced with a negative": (
+                {"state": "priced", "usd": -1.0}, None, "unknown"),
+            "priced with a string": (
+                {"state": "priced", "usd": "1.00"}, None, "unknown"),
+            "unknown": ({"state": "unknown", "usd": None}, None, "unknown"),
+        }
+        for name, (priced, usd, state) in cases.items():
+            with self.subTest(name=name):
+                row = self.row(priced=priced)
+                self.assertIsNone(row["usd"])
+                self.assertEqual(row["cost_state"], state)
+                self.assertNotEqual(row["usd"], 0)
+
+    def test_a_dispatch_row_holds_no_report_text(self):
+        """Adversarial where: a bug description or a coverage note reaches the
+        log row, which is meant to hold counts only."""
+        row = self.row(priced={"state": "priced", "usd": 0.1})
+        dumped = json.dumps(row)
+        for marker in ("SECRETDISPATCH-alpha-91", "SECRETDISPATCH-coverage-77",
+                       "src/file.py:42"):
+            self.assertNotIn(marker, dumped)
+
+    def test_an_unmatched_report_keeps_the_agent_station_and_unparsed(self):
+        """Adversarial where: a dispatched report that matches no known form
+        is guessed into a typed station, or loses its unparsed verdict."""
+        row = self.row(report="I looked and found nothing.")
+        self.assertEqual(row["station"], "tester")
+        self.assertEqual(row["verdict"], "unparsed")
+        self.assertEqual(row["task"], "TASK-2")
+
+
 if __name__ == "__main__":
     unittest.main()
