@@ -1,7 +1,7 @@
 ---
 title: "Measuring Compass's Checks on Real Bugs: Research Axes"
 type: research
-status: draft
+status: approved
 confidence: low
 area: testing
 tags: [testing, verification, measurement, kpi, benchmark]
@@ -9,6 +9,7 @@ depends_on: ["[[SPEC-037-compass-checks-measured-on-real-bugs]]", "[[RESEARCH-pa
 summary: "the nine questions research answers before a plan for measuring Compass's tests, reviews and checks on real reported bugs, and where each answer is sought"
 created: 2026-12-05
 updated: 2026-12-05
+approved: 2026-12-05
 author: "orchestrator"
 ---
 
@@ -27,9 +28,6 @@ flowchart LR
   S --> A9["9 Same answer twice"]
   A1 & A2 & A3 & A4 & A5 & A6 & A7 & A8 & A9 --> R["Consolidated review, then a plan"]
 ```
-
-> [!question] You decide
-> Run research on these nine questions? Add your own under "Your questions"; they lead the list.
 
 ## Your questions
 

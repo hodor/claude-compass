@@ -1,7 +1,7 @@
 ---
 title: "A Project's Conventions Grow With the Work: Research Axes"
 type: research
-status: draft
+status: approved
 confidence: low
 area: learning
 tags: [conventions, review, learning, decisions]
@@ -9,6 +9,7 @@ depends_on: ["[[SPEC-038-project-conventions-grow-with-the-work]]", "[[RESEARCH-
 summary: "the seven questions research answers before a plan for keeping a project's conventions in one place that grows with the human and the agents, and where each answer is sought"
 created: 2026-12-05
 updated: 2026-12-05
+approved: 2026-12-05
 author: "orchestrator"
 ---
 
@@ -25,9 +26,6 @@ flowchart LR
   S --> A7["7 Measuring the change"]
   A1 & A2 & A3 & A4 & A5 & A6 & A7 --> R["Consolidated review, then a plan"]
 ```
-
-> [!question] You decide
-> Run research on these seven questions? Add your own under "Your questions"; they lead the list.
 
 ## Your questions
 
