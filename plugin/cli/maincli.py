@@ -64,6 +64,7 @@ COMMAND_SPECS = [
     ("capture-worker", "Run the extract-lessons pass against a moment to record a lesson in a spawned headless child; writes only worker-finished/worker-failed run log rows. Background helper entry point."),
     ("doctor", "Diagnose install drift: plugin.yaml, automatic step registration, CLI completeness, agents/skills, lessons catalog. Exit 1 on any FAIL."),
     ("lessons", "Ranked catalog rows for an area, tag set, free text, or a document. Exit 1 on a malformed catalog row or missing catalog."),
+    ("conventions", "List and show the project's conventions (one file per rule) with status and tier filters."),
     ("lesson-check", "Check an edited lesson against its committed version: body within 5 lines, no body or Record text lost, no seen, tags or score taken away."),
     ("lesson-coverage", "Report cited, relevant-but-not-cited, and unresolvable lesson citations for a plan's `lessons:` fields. Advisory: exit 1 only on an unresolvable citation."),
     ("test-checkpoint", "record | verify | open-ids | cycle for pre-build failing-test checkpoints, tamper-evident against git. Never exits 2."),
