@@ -41,6 +41,12 @@ stations are volume work and run on `VOLUME_MODEL`, the shipped sonnet tier.
 The model and family a session reports are recorded on
 its row; the mechanical tester-pre row records `mechanical` for both.
 
+A station session is confined to its copy: deny rules in the copy's own
+settings name the grading copy and the repos clones, and each finished
+session's transcript is audited for tool calls naming any path outside the
+copy; a session that read outside its copy fails its run, naming the path
+and the tool, and its results are excluded.
+
 The byte-for-byte proof: before each run the copy's manifest is recorded and
 after the run it is recomputed; a difference marks the record failed, names
 each changed file and keeps the run's results out of the counts. Two kinds
@@ -63,6 +69,7 @@ import os
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
 
 REALBUGS_DIR = Path(__file__).resolve().parent
@@ -78,6 +85,7 @@ for directory in (CLI_DIR, OVERHEAD_DIR, REALBUGS_DIR):
     sys.path.insert(0, str(directory))
 
 import ablation  # noqa: E402
+import confine  # noqa: E402
 import launch  # noqa: E402
 import modelslib  # noqa: E402
 import pool  # noqa: E402
@@ -609,22 +617,55 @@ def _session_model(events, requested):
     return model if model is not None else requested
 
 
-def _run_session(copy, prompt, charter, private_root, claude_cmd):
-    """One station session; `(reply, model, returncode)`, reply None on failure.
+def _session_confinement(copy, private_root, started, events):
+    """`(transcripts, failure)` for one finished session.
 
-    The extra arguments are the ablation harness's per-station grants with the
-    model pinned: the measured validator on its shipped model, the volume
-    stations on the shipped balanced tier. A usage limit or an unreachable
-    model aborts the whole batch through the named exceptions.
+    The audit reads the transcript files the session wrote under the private
+    configuration root, then the stream-json events the launcher parsed, and
+    fails on the first tool call naming a path outside the copy; the failure
+    names the path and the tool. Both sources are audited because the deny
+    rules block the named places while the audit is what catches reads
+    through Bash, which stays for the stations that run tests.
+    """
+    private_root = Path(private_root) if private_root is not None else launch.default_private_root()
+    transcripts = confine.transcripts_since(private_root, copy, started)
+    for transcript in transcripts:
+        try:
+            confine.audit_transcript(transcript, copy)
+        except confine.Unconfined as error:
+            return transcripts, "confinement failed: %s" % error
+        except RuntimeError as error:
+            return transcripts, "confinement audit failed: %s" % error
+    try:
+        confine.audit_events(events, copy)
+    except confine.Unconfined as error:
+        return transcripts, "confinement failed: %s" % error
+    return transcripts, None
+
+
+def _run_session(copy, prompt, charter, private_root, claude_cmd):
+    """One station session; `(reply, model, returncode, transcripts, confinement)`.
+
+    `transcripts` lists the transcript files the confinement audit read and
+    `confinement` is the first failure's text, or None: the deny rules in the
+    copy's settings block the named places and the audit catches every other
+    path a tool call named outside the copy, so a session that read outside
+    its copy fails its run. The extra arguments are the ablation harness's
+    per-station grants with the model pinned: the measured validator on its
+    shipped model, the volume stations on the shipped balanced tier. A usage
+    limit or an unreachable model aborts the whole batch through the named
+    exceptions.
     """
     extra = list(ablation.session_extra_args(charter))
     requested = SHIPPED_CHECKER_MODEL if charter == "validator" else VOLUME_MODEL
     if "--model" not in extra:
         extra += ["--model", requested]
+    started = time.time()
     result = launch.run_session(
         copy, prompt, repo_root=REPO_ROOT, private_root=private_root,
         claude_cmd=claude_cmd, extra_args=extra, timeout=SESSION_TIMEOUT,
     )
+    transcripts, confinement = _session_confinement(copy, private_root, started, result.events)
     if result.status == launch.USAGE_LIMIT:
         tail = " (resets at %s)" % result.resets_at if result.resets_at else ""
         raise UsageLimit("usage limit reached%s" % tail)
@@ -632,10 +673,10 @@ def _run_session(copy, prompt, charter, private_root, claude_cmd):
         raise ModelUnreachable("%s session reached no model" % charter)
     model = _session_model(result.events, requested)
     if result.status != launch.DONE:
-        return None, model, result.returncode
+        return None, model, result.returncode, transcripts, confinement
     finals = [event for event in result.events if event.get("type") == "result"]
     reply = finals[-1].get("result") if finals else None
-    return (reply if isinstance(reply, str) else ""), model, result.returncode
+    return (reply if isinstance(reply, str) else ""), model, result.returncode, transcripts, confinement
 
 
 # ------------------------------------------------------------ mechanical runs
@@ -747,13 +788,17 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
 
     The copy is prepared under a per-station subfolder of the marked root,
     marked live with a progress entry the sandbox recognizes, installed with
-    the station's harness files where a session will run, and hashed. After
-    the station's work the proof is recomputed; a difference marks the record
-    failed with its reason and drops the run's results. The subfolder is then
-    discarded through the sandbox's own discipline, so a completed run leaves
-    no copy behind. A usage limit or an unreachable model propagates and
-    stops the batch; the progress entry stays behind and the next start
-    deletes the leftover.
+    the station's harness files where a session will run, and hashed. Session
+    stations are confined to the copy: deny rules land in the copy's own
+    settings naming the grading copy and the repos clone, and each finished
+    session's transcript is audited, so a tool call naming a path outside the
+    copy fails the record the way a failed proof does. After the station's
+    work the proof is recomputed; a difference marks the record failed with
+    its reason and drops the run's results. The subfolder is then discarded
+    through the sandbox's own discipline, so a completed run leaves no copy
+    behind. A usage limit or an unreachable model propagates and stops the
+    batch; the progress entry stays behind and the next start deletes the
+    leftover.
     """
     subroot = root / ("%s-%s-%d" % (safe, station, run_index))
     copy = subroot / sandbox._safe_name(bug)
@@ -765,6 +810,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         _setup_python(copy)
         if station != "tester-pre":
             ablation._install(copy)
+            confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
         manifest = sandbox.record_manifest(copy)
         prompts = None if station == "tester-pre" else _prompt_set(copy, row, bug, safe + ".md", task_text)
     except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
@@ -784,27 +830,45 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         model = MECHANICAL
         extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot)
     else:
+        audited = []
         if station == "builder-review":
             replies = {}
             models = []
             for charter in REVIEW_SESSIONS:
-                reply, session_model, code = _run_session(copy, prompts[charter], charter, private_root, claude_cmd)
+                reply, session_model, code, transcripts, confinement = _run_session(
+                    copy, prompts[charter], charter, private_root, claude_cmd,
+                )
+                audited.extend(str(transcript) for transcript in transcripts)
                 if session_model is not None:
                     models.append(session_model)
+                if confinement is not None:
+                    session_error = "; ".join(
+                        part for part in (session_error, confinement) if part
+                    )
+                    continue
                 if reply is None:
-                    session_error = "%s session exited %s" % (charter, code)
+                    session_error = "; ".join(
+                        part for part in (session_error, "%s session exited %s" % (charter, code)) if part
+                    )
                     continue
                 replies[charter] = _save_reply(pool_path, safe, charter, run_index, reply)
             model = models[0] if models else VOLUME_MODEL
             extras["replies"] = replies
         else:
             charter = station
-            reply, session_model, code = _run_session(copy, prompts[charter], charter, private_root, claude_cmd)
+            reply, session_model, code, transcripts, confinement = _run_session(
+                copy, prompts[charter], charter, private_root, claude_cmd,
+            )
+            audited.extend(str(transcript) for transcript in transcripts)
             model = session_model
-            if reply is None:
+            if confinement is not None:
+                session_error = confinement
+            elif reply is None:
                 session_error = "%s session exited %s" % (charter, code)
             else:
                 extras["reply"] = _save_reply(pool_path, safe, charter, run_index, reply)
+        if audited:
+            extras["transcripts"] = list(dict.fromkeys(audited))
 
     if station == "tester-pre":
         proof_error, written = _prove(copy, manifest, allow_artifacts=False, allow_tests=False)
