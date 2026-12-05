@@ -33,8 +33,15 @@ Plan: [[PLAN-037-a-translation-step-between-agents-and-the-human]]; each task's 
 - [ ] TASK-443: Measure what a plain version loses or changes - complexity: L
 - [ ] TASK-444: Record the measured limits and the checks delivery must pass - complexity: S, depends_on: TASK-442, TASK-443
 
-## PLAN-034 Wave 3: the station ablation by planted defects
+## PLAN-038 Wave 2: the pipeline uses the dispatcher
 
-Plan: [[PLAN-034-checking-cost-follows-task-and-model]]; the task's full text, files and checks are there. TASK-354 ran and its candidate rubric was not kept.
+Plan: [[PLAN-038-cheapest-model-routing]]; each task's full text, files and checks are there. The human approved Wave 2 on 2026-12-05.
 
-- [x] Resume the station-ablation batch: finished 2026-12-04 with 85 defects, results in [[RESEARCH-station-ablation]]
+- [ ] TASK-462: Decision record: which families are cleared to run work - complexity: S
+- [ ] TASK-469: Free-form dispatch for work with no task line - complexity: M
+- [ ] TASK-463: Build and research skills dispatch through the cost order - complexity: M, depends_on: TASK-462, TASK-469
+- [ ] TASK-464: doctor and the install skills name each family - complexity: L, depends_on: TASK-462
+- [ ] TASK-465: The station row carries the route - complexity: L, depends_on: TASK-463, TASK-469
+- [ ] TASK-466: Live acceptance on one real stage - complexity: M, depends_on: TASK-463, TASK-465
+- [ ] TASK-467: A guard on Kimi and ChatGPT - complexity: L, depends_on: TASK-462, TASK-464
+- [ ] TASK-468: Calibrate the ceilings - complexity: M, depends_on: TASK-466, TASK-467

@@ -15,9 +15,6 @@ summary: "Compass gains a dispatch that runs one agent task on the cheapest mode
 
 # Work Runs on the Cheapest Model That Fits
 
-> [!NOTE]
-> **Since your last review:** Wave 1 is built and merged. TASK-457..461 are checked off, the full suite passes, and one live dispatch ran a locator on DeepSeek with its route row recorded. Wave 2 is now detailed: TASK-462..468, plus TASK-469, a free-form dispatch surface the research skill needs because a researcher brief has no plan task to declare files against. The live run, the guard and the calibration sit late in the wave because their inputs land earlier in it. Two facts from the build shape this wave. A dsh session log is zstd and no route row names one, so DeepSeek tokens are `unknown` today. The installed copy under `.claude/cli` lags `plugin/cli` until `/compass:update` runs, so every entry point below names the plugin source. The new Later line TASK-470 proposes the DeepSeek cost fix; the "You decide" callout asks whether to pull it into this wave.
-
 ```mermaid
 flowchart TB
   subgraph W1["Stage 1: the dispatch, proven on DeepSeek"]
@@ -50,13 +47,8 @@ flowchart TB
   T11 --> T13
 ```
 
-> [!IMPORTANT]
-> **You decide:** whether Wave 2 runs as written. Approving binds the build to eight tasks: the clearance record (TASK-462), a free-form dispatch surface for work with no plan task (TASK-469), the skills that send builders and researchers through it (TASK-463), doctor and the install skills naming each family (TASK-464), the station row carrying the route (TASK-465), the live acceptance (TASK-466), the guard that clears Kimi and ChatGPT (TASK-467), and the ceiling calibration (TASK-468). The last three run on the results of the first five, so they sit late in the wave.
->
-> Two calls shape the record:
->
-> 1. **DeepSeek cost.** Every DeepSeek row is `tokens: unknown` today because the route row names no session log, though `pricelib` can read one. Approve Wave 2 with TASK-470 held for Stage 3 (recommended), or add TASK-470 to this wave before the live acceptance so the record is priced from its first run.
-> 2. **Kimi and ChatGPT.** Keep them off until TASK-467 proves their guard denies (recommended), or clear them for dispatched work now on the strength of the scope check. The first keeps an unverified launcher from spending a run. The second tests that launcher sooner.
+> [!NOTE]
+> Wave 2 binds the build to eight tasks: the clearance record (TASK-462), a free-form dispatch surface for work with no plan task (TASK-469), the skills that send builders and researchers through it (TASK-463), doctor and the install skills naming each family (TASK-464), the station row carrying the route (TASK-465), the live acceptance (TASK-466), the guard that clears Kimi and ChatGPT (TASK-467), and the ceiling calibration (TASK-468). TASK-470, the DeepSeek cost read from the session log, sits in Stage 3. Kimi and ChatGPT stay off until TASK-467 proves their guard denies. Wave 2 approved 2026-12-05.
 
 > [!NOTE]
 > Shipped policy: DeepSeek and Claude switched on; Kimi and ChatGPT named in the order but switched off until a guard exists on their CLIs (TASK-467), reachable by one line in the project's model policy that prints what is missing.
