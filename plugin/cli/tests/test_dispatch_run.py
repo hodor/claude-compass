@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dispatchlib  # noqa: E402
 import maincli  # noqa: E402
+import pricelib  # noqa: E402
 
 PLAN = """---
 title: "Fixture plan"
@@ -267,6 +268,15 @@ def marker_rows(path):
 
 def route_rows(vault):
     return dispatchlib.read_route_rows(vault)
+
+
+def station_rows(vault):
+    """Every station row the dispatch log holds."""
+    path = Path(vault).joinpath("meta", "station-log.jsonl")
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in
+            path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def write_routing(vault, order, enabled):
@@ -793,6 +803,138 @@ class BriefRunTests(RunHarness):
                 with self.assertRaises(dispatchlib.DispatcherError):
                     dispatchlib.build_prompt(
                         "builder", "research-probe", brief=brief)
+
+
+# ---------------------------------------------------------------------------
+# Station rows: the route beside the task and the verdict
+# ---------------------------------------------------------------------------
+
+
+BUILD_REPORT = (
+    "## Build Report\n\n"
+    "### Task\nTASK-2 ([[PLAN-001-fixture]] Phase 1)\n\n"
+    "### Changes\n- `b.py` - the built thing\n"
+)
+
+
+def claude_envelope(result=BUILD_REPORT, cost=0.03125):
+    return json.dumps({
+        "type": "result",
+        "total_cost_usd": cost,
+        "result": result,
+        "modelUsage": {"claude-sonnet-5-5": {
+            "costUSD": cost, "inputTokens": 10, "outputTokens": 20}},
+    })
+
+
+class StationRowTests(RunHarness):
+    def claude_only(self):
+        root, vault, plan, _bin = make_project(self, clis=("claude",))
+        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
+        return root, vault, plan
+
+    def test_a_successful_dispatch_writes_one_priced_station_row(self):
+        """Adversarial where: a finished dispatch leaves no station row, or
+        its row loses the dispatch id, family, model, reason, scope or the
+        child's own dollar figure."""
+        root, vault, plan = self.claude_only()
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", claude_envelope())
+        code, out, err = invoke(
+            ["builder", "--task", "TASK-2", "--plan", str(plan)])
+        self.assertEqual(code, 0, err)
+        rows = route_rows(vault)
+        self.assertEqual(len(rows), 1)
+        station = station_rows(vault)
+        self.assertEqual(len(station), 1)
+        row = station[0]
+        self.assertEqual(row["dispatch_id"], rows[0]["dispatch_id"])
+        self.assertEqual(row["agent_type"], "builder")
+        self.assertEqual(row["station"], "builder")
+        self.assertEqual(row["task"], "TASK-2")
+        self.assertEqual(row["family"], "claude")
+        self.assertEqual(row["model"], rows[0]["model"])
+        self.assertEqual(row["outcome"], "ok")
+        self.assertEqual(row["scope"], "ok")
+        self.assertIn("claude exited 0 on attempt 1", row["reason"])
+        self.assertEqual(row["usd"], 0.03125)
+        self.assertEqual(row["cost_state"], "priced")
+        self.assertIn("family=claude", out.splitlines()[0])
+
+    def test_a_deepseek_run_with_reported_usage_is_priced_from_the_table(self):
+        """Adversarial where: a DeepSeek run whose own output carries usage is
+        left unknown, or its dollars are not the table's figure for the
+        timestamp on its route row."""
+        root, vault, plan, _bin = make_project(self, clis=("dsh",))
+        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
+        with_env(self, "COMPASS_STUB_DSH_STDOUT", (
+            '{"type": "request/context", "model": "deepseek-flash"}\n'
+            '{"type": "assistant/message", "usage": '
+            '{"inputTokens": 1000, "outputTokens": 100}}\n'))
+        code, _out, err = invoke(
+            ["builder", "--task", "TASK-2", "--plan", str(plan)])
+        self.assertEqual(code, 0, err)
+        rows = route_rows(vault)
+        station = station_rows(vault)
+        self.assertEqual(len(station), 1)
+        expected = pricelib.price(
+            rows[0]["family"], rows[0]["model"],
+            {"input": 1000, "output": 100}, rows[0]["ts"])["usd"]
+        self.assertIsNotNone(expected)
+        self.assertGreater(expected, 0)
+        self.assertAlmostEqual(station[0]["usd"], expected, places=12)
+        self.assertEqual(station[0]["cost_state"], "priced")
+
+    def test_a_walk_that_never_succeeds_writes_one_unknown_cost_row(self):
+        """Adversarial where: a failed walk leaves no station row, invents a
+        zero dollar figure, or records a scope it never measured."""
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        code, _out, _err = self.dispatch(task="TASK-1")
+        self.assertEqual(code, 1)
+        station = station_rows(self.vault)
+        self.assertEqual(len(station), 1)
+        row = station[0]
+        self.assertEqual(row["family"], "deepseek")
+        self.assertEqual(row["outcome"], "failed")
+        self.assertIsNone(row["scope"])
+        self.assertIsNone(row["usd"])
+        self.assertEqual(row["cost_state"], "unknown")
+
+    def test_one_station_row_per_dispatch_not_one_per_attempt(self):
+        """Adversarial where: every route attempt gets a station row, so the
+        same task is counted twice and the failed family looks like work."""
+        with_env(self, "COMPASS_STUB_DSH_EXIT", "1")
+        with_env(self, "COMPASS_STUB_DSH_STDERR", "dsh: QUOTA: no balance")
+        with_env(self, "COMPASS_STUB_CLAUDE_STDOUT", claude_envelope())
+        code, _out, err = self.dispatch()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(route_rows(self.vault)), 2)
+        station = station_rows(self.vault)
+        self.assertEqual(len(station), 1)
+        self.assertEqual(station[0]["family"], "claude")
+        self.assertEqual(station[0]["usd"], 0.03125)
+
+    def test_a_brief_run_with_no_plan_task_writes_no_station_row(self):
+        """Adversarial where: a brief's synthetic label is joined to a plan,
+        leaving a station row no task line owns."""
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
+        code, _out, err = invoke([
+            "builder", "--task", "research-probe", "--brief", BRIEF,
+            "--files", "notes/out.md", "--complexity", "S"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(route_rows(self.vault)), 1)
+        self.assertEqual(station_rows(self.vault), [])
+
+    def test_a_plan_that_names_no_task_line_writes_no_station_row(self):
+        """Adversarial where: a run measured against a plan it does not belong
+        to still writes a station row for a task id the plan never carries."""
+        with_env(self, "COMPASS_STUB_STDOUT", "done")
+        code, _out, err = invoke(
+            ["builder", "--task", "TASK-99", "--plan", str(self.plan)])
+        self.assertEqual(code, 1)
+        self.assertIn("scope unknown", err)
+        self.assertEqual(len(route_rows(self.vault)), 1)
+        self.assertEqual(station_rows(self.vault), [])
 
 
 # ---------------------------------------------------------------------------

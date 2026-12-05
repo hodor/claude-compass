@@ -38,6 +38,17 @@ time, agent, task, family, model, attempt, outcome, failure code, report
 path). The last attempt's final message is written to
 `.compass/tmp/dispatch/<dispatch id>/report.md`.
 
+A run whose task line is in its plan also appends one station row when it
+finishes, through `stationlib.dispatch_row`: the child's report supplies the
+station and its counts, and the row adds the dispatch id, family, model,
+outcome, scope, reason, dollars and cost state. The row is written once per
+dispatch, and the attempts stay in the route log. A brief run with no plan
+task writes no station row, because a synthetic label is not a plan task; its
+route rows still record the run. The dollars come from `pricelib.price_row` on
+the final attempt only when it succeeded, so a child's own figure or the
+vendor table prices the row and a run with no usage records `usd: null` with
+`cost_state: unknown`, never a zero.
+
 A run always gives its child a worktree of its own:
 `<repo>/.claude/worktrees/dispatch-<id>` at the commit HEAD named when the
 run started. The child's working directory is that worktree, never the
@@ -84,6 +95,7 @@ from pathlib import Path
 
 import modelslib
 import planlib
+import pricelib
 import proctree
 import routinglib
 import stationlib
@@ -502,6 +514,50 @@ def final_message(family, stdout="", stderr=""):
     return text
 
 
+def reported_claude_model(stdout=""):
+    """The actual model id a Claude result envelope names in `modelUsage`, or
+    None. The route row names the policy's tier alias (`sonnet`), which the
+    rate table does not carry, so the envelope is the machine's word for the
+    model that ran. Never raises."""
+    text = _text(stdout).strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    usage = parsed.get("modelUsage")
+    if not isinstance(usage, dict):
+        return None
+    for name in usage:
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
+def pricing_attempt(attempt):
+    """A copy of `attempt` whose model a price can be read for.
+
+    A Claude child reports its own cost and the model that ran in its result
+    envelope, while the route row names the model policy's tier alias. The
+    copy names the reported model when there is one, so the child's own
+    figure is kept instead of being lost to an unpriced alias. Every other
+    family is priced from its route row as it stands. Never raises.
+    """
+    if not isinstance(attempt, dict):
+        return attempt
+    if attempt.get("family") != "claude":
+        return attempt
+    reported = reported_claude_model(attempt.get("stdout"))
+    if reported is None or reported == attempt.get("model"):
+        return attempt
+    copy = dict(attempt)
+    copy["model"] = reported
+    return copy
+
+
 def launch_once(argv, cwd, environ, timeout):
     """Run one child and classify its result.
 
@@ -744,6 +800,23 @@ def task_files(text, task):
         names = vaultlib._split_inline_list(found[-1])
         return [name.strip() for name in names if name.strip()]
     return None
+
+
+def plan_declares_task(plan, task):
+    """Whether `plan` holds a task line for `task`.
+
+    A missing or unreadable plan, and a brief run with no plan at all, both
+    read as False. A task line with no `files:` field still counts, because
+    the line exists and the run is measured against what it declares. Never
+    raises.
+    """
+    if not plan:
+        return False
+    try:
+        text = Path(plan).read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return False
+    return task_files(text, task) is not None
 
 
 def _normalize_path(value):
@@ -1105,6 +1178,17 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
                   f"{scope['message']}.")
     if isolation is not None:
         reason = f"{reason} It ran in the worktree {isolation['path']}."
+    scope_state = scope["scope"] if scope is not None else None
+    if last is not None and plan_declares_task(plan, task):
+        priced = None
+        if outcome == OUTCOME_OK:
+            try:
+                priced = pricelib.price_row(pricing_attempt(last))
+            except Exception:
+                priced = None
+        stationlib.append_row(vault_root, stationlib.dispatch_row(
+            agent, task, dispatch, last["family"], last["model"], outcome,
+            scope_state, reason, priced=priced, report=report))
     return {
         "id": dispatch,
         "agent": agent,
@@ -1123,7 +1207,7 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
         "worktree": str(isolation["path"]) if isolation is not None else None,
         "worktree_head": isolation["head"] if isolation is not None else None,
         "isolated": isolation is not None,
-        "scope": scope["scope"] if scope is not None else None,
+        "scope": scope_state,
         "scope_paths": list(scope["paths"]) if scope is not None else [],
         "scope_message": scope["message"] if scope is not None else "",
     }

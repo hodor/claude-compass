@@ -2,14 +2,16 @@
 joins `.compass/meta/station-log.jsonl` rows to their task's complexity letter.
 Adversarial themes: a row joined to the wrong task (prefix aliasing between
 TASK-1 and TASK-10), a row with no letter or an unknown task miscounted, an
-empty or missing log failing, a malformed log line aborting the report, and
-the report writing anything.
+empty or missing log failing, a malformed log line aborting the report, a row
+whose family is missing or separates it from another family's rows, and the
+report writing anything.
 
-Report interface pinned here: one line per (letter, model, station) group; the
-line holds the letter, the model and the station as whole tokens, and after the
-station token the integers spawns, bugs found, FAIL items, fix cycles and
-unparsed rows, in that order. Rows whose task id matches no plan are reported
-on one line containing "unknown task" with their count."""
+Report interface pinned here: one line per (letter, family, model, station)
+group; the line holds the letter, the family, the model and the station as
+whole tokens, and after the station token the integers spawns, bugs found, FAIL
+items, fix cycles and unparsed rows, in that order. A row with no family prints
+`-`. Rows whose task id matches no plan are reported on one line containing
+"unknown task" with their count."""
 
 import io
 import json
@@ -283,6 +285,75 @@ class StationsReportTests(unittest.TestCase):
         code, out = run_stations()
         self.assertEqual(code, 0)
         self.assertEqual(group_counts(out, "S", "modelalpha", "tester-post"), [2, 6, 0, 0, 0])
+
+
+class StationsFamilyTests(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_vault(self)
+        write_plan(self.vault, "PLAN-001-first.md", PLAN_ONE)
+
+    def columns(self, output):
+        """The report as `(header, [cell dict per line])`. A line shorter than
+        the header is returned with the cells it holds."""
+        lines = [line for line in output.splitlines() if line.strip()]
+        header = lines[0].split()
+        rows = [dict(zip(header, line.split())) for line in lines[1:]]
+        return header, rows
+
+    def test_the_family_column_sits_between_letter_and_model(self):
+        """Adversarial where: the family is printed after the model, the
+        column is absent, or the header and the row cells disagree."""
+        write_log(self.vault, [log_row("builder", "TASK-1", family="alpha")])
+        code, out = run_stations()
+        self.assertEqual(code, 0)
+        header, rows = self.columns(out)
+        self.assertIn("family", header)
+        self.assertEqual(header.index("family"), header.index("letter") + 1)
+        self.assertEqual(header.index("model"), header.index("family") + 1)
+        self.assertEqual(rows[0]["family"], "alpha")
+        self.assertEqual(rows[0]["model"], "modelalpha")
+        self.assertEqual(rows[0]["station"], "builder")
+
+    def test_rows_of_two_families_stay_two_groups(self):
+        """Adversarial where: the family column is printed but rows still group
+        by letter, model and station only, so two families are summed into one
+        line."""
+        write_log(self.vault, [
+            log_row("builder", "TASK-1", family="alpha"),
+            log_row("builder", "TASK-1", family="beta"),
+            log_row("builder", "TASK-1", family="alpha"),
+        ])
+        code, out = run_stations()
+        self.assertEqual(code, 0)
+        _header, rows = self.columns(out)
+        matching = [row for row in rows
+                    if row.get("letter") == "S"
+                    and row.get("model") == "modelalpha"
+                    and row.get("station") == "builder"]
+        self.assertEqual(len(matching), 2)
+        by_family = {row["family"]: row for row in matching}
+        self.assertEqual(by_family["alpha"]["spawns"], "2")
+        self.assertEqual(by_family["beta"]["spawns"], "1")
+
+    def test_a_row_with_no_family_prints_a_dash_and_stays_apart(self):
+        """Adversarial where: a row with no family joins a family's group, so
+        old hook rows are counted under a family they never ran on, or the
+        column is left blank instead of the report's missing value."""
+        write_log(self.vault, [
+            log_row("builder", "TASK-1", family="alpha"),
+            log_row("builder", "TASK-1"),
+        ])
+        code, out = run_stations()
+        self.assertEqual(code, 0)
+        _header, rows = self.columns(out)
+        matching = [row for row in rows
+                    if row.get("letter") == "S"
+                    and row.get("model") == "modelalpha"
+                    and row.get("station") == "builder"]
+        self.assertEqual(len(matching), 2)
+        by_family = {row["family"]: row for row in matching}
+        self.assertEqual(by_family["-"]["spawns"], "1")
+        self.assertEqual(by_family["alpha"]["spawns"], "1")
 
 
 class StationsReadOnlyTests(unittest.TestCase):

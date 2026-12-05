@@ -1,10 +1,10 @@
 """`compass stations [--plan PLAN-NNN]` - the station log joined to task size.
 
 Reads `.compass/meta/station-log.jsonl` (rows written by `stationlib`) and
-each plan's task lines, and prints one line per (complexity letter, model,
-station) group:
+each plan's task lines, and prints one line per (complexity letter, family,
+model, station) group:
 
-    letter  model  station  spawns  bugs  fails  cycles  unparsed
+    letter  family  model  station  spawns  bugs  fails  cycles  unparsed
 
 - `spawns`: rows of that group, fix-cycle rows excluded
 - `bugs`: bugs found, summed over post-build tester rows
@@ -13,19 +13,20 @@ station) group:
 - `unparsed`: rows whose report matched no known form
 
 Counts are the non-negative integers a row carries; any other value counts as
-zero. A task line without a `complexity:` field groups under the letter
-`none`. Rows whose task id is null or names no task of any plan are counted on
-one `unknown task rows` line. A task id that the plans in scope carry with
-different letters has no single letter; its rows group under the letter
-`ambiguous`.
+zero. A row with no family prints `-`, and rows without a family never merge
+into a family's group. A task line without a `complexity:` field groups under
+the letter `none`. Rows whose task id is null or names no task of any plan are
+counted on one `unknown task rows` line. A task id that the plans in scope
+carry with different letters has no single letter; its rows group under the
+letter `ambiguous`.
 
 `--plan PLAN-NNN` limits the groups to the root plan of that number, and
 `--plan <unit>/PLAN-NNN` to a unit's plan (a unit numbers its plans locally).
 A folder plan's child files belong to the plan of their folder. Rows of tasks
 that belong only to other plans are left out of the report.
 
-Read-only: nothing is written. A missing, empty or partly malformed log
-reports what it holds and exits 0.
+Read-only: nothing is written, so the command records no invocation. A
+missing, empty or partly malformed log reports what it holds and exits 0.
 """
 
 import json
@@ -39,7 +40,7 @@ import vaultlib
 
 USAGE = """usage: compass stations [--plan PLAN-NNN | --plan <unit>/PLAN-NNN]
 
-Per complexity letter, model and station: spawns, bugs found, FAIL items,
+Per complexity letter, family, model and station: spawns, bugs found, FAIL items,
 fix cycles and unparsed rows, joined from the station log to the plans.
 """
 
@@ -50,7 +51,14 @@ _LETTER_ORDER = {"XS": 0, "S": 1, "M": 2, "L": 3}
 NO_LETTER = "none"
 AMBIGUOUS = "ambiguous"
 NO_VALUE = "-"
-HEADER = ("letter", "model", "station", "spawns", "bugs", "fails", "cycles", "unparsed")
+HEADER = ("letter", "family", "model", "station", "spawns", "bugs", "fails",
+          "cycles", "unparsed")
+
+
+def records_usage(args):
+    """The station report only reads the log and the plans, so it records no
+    invocation and writes nothing."""
+    return False
 
 
 def _plan_key(record):
@@ -118,12 +126,12 @@ def _text(value):
 
 
 def _group_order(key):
-    letter, model, station = key
+    letter, family, model, station = key
     if letter in _LETTER_ORDER:
         rank = _LETTER_ORDER[letter]
     else:
         rank = {NO_LETTER: 5, AMBIGUOUS: 6}.get(letter, 4)
-    return (rank, letter, model, station)
+    return (rank, letter, family, model, station)
 
 
 def _parse_args(args):
@@ -170,7 +178,8 @@ def build_groups(rows, plans, plan_key=None):
         letters = {pair[1] for pair in found}
         letter = letters.pop() if len(letters) == 1 else AMBIGUOUS
         station = _text(row.get("station"))
-        key = (letter, _text(row.get("model")), station)
+        key = (letter, _text(row.get("family")), _text(row.get("model")),
+               station)
         counts = groups.setdefault(key, [0, 0, 0, 0, 0])
         if station == "fix-cycle":
             counts[3] += 1
