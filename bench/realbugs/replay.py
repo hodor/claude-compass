@@ -1,0 +1,777 @@
+"""The real-bug replay driver: the four checking stations on blind copies.
+
+`replay.py run` replays the four checking stations of a Compass build on each
+pool bug's blind copy: the pre-build tester runs the repository's existing
+tests mechanically on the buggy state and on a fixed state built from the
+pool's fix patch; the builder-review pair runs one session per charter; the
+post-build tester runs one session on the reviewed diff; the validator runs
+one session on the task. Each station runs `--runs` times per bug (default 3;
+the final-check measure passes 10), each run on its own copy under the marked
+root, and no session ever sees the fix patch, the test patch or repository
+history past the pre-fix commit.
+
+    python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \\
+        --tasks bench/runs/realbugs/tasks/ --runs 3 \\
+        [--root DIR] [--private-root DIR] [--claude-cmd CMD]
+
+Progress is one JSON record per completed station run in
+`<pool dir>/progress.jsonl`, appended as the run finishes, so a killed batch
+resumes from it: the next start deletes every copy the killed run left behind
+(the sandbox's orphan sweep runs first, then every marked subfolder under the
+root is discarded) and skips the runs the progress file already holds. A
+usage limit stops the batch with exit code 3 and the same command resumes it;
+a model that cannot be reached stops it with exit code 4, as the ablation
+harness does.
+
+Each record carries `bug`, `station`, `run`, `copy`, `model`, `family` and
+`status`; a failed record carries `reason` and no result fields, so none of
+its results reach the counts. The measured checker is the validator, and it
+stays on its shipped model (`pool.DEFAULT_MODEL`, claude-opus-5-5); the other
+stations are volume work and run on `VOLUME_MODEL`, the shipped sonnet tier.
+The model and family a session reports are recorded on
+its row; the mechanical tester-pre row records `mechanical` for both.
+
+The byte-for-byte proof: before each run the copy's manifest is recorded and
+after the run it is recomputed; a difference marks the record failed, names
+each changed file and keeps the run's results out of the counts. Two kinds
+of change are a station's own output and pass the proof: bytecode and pytest
+cache files a session's test runs leave (`__pycache__`, `.pytest_cache`), and
+on the post-build tester, test files it adds or edits, which are saved under
+`<pool dir>/work/` and listed on the record for the grader. A deleted file
+and any other change fail. The project's environment (`uv sync` and its
+requirements files, as the ablation harness sets it up) is built before the
+manifest, so it is part of the hashed baseline. The fixed copy the pre-build
+tester runs on is hashed the same way. A bug whose copy cannot be prepared
+gets a failed record naming the error, and the batch moves on. Copies live under
+the root only while their run is live and are discarded when the record is
+written; a completed run leaves no copy folder behind.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+REALBUGS_DIR = Path(__file__).resolve().parent
+BENCH_DIR = REALBUGS_DIR.parent
+OVERHEAD_DIR = BENCH_DIR / "overhead"
+REPO_ROOT = BENCH_DIR.parent
+CLI_DIR = REPO_ROOT / "plugin" / "cli"
+# The overhead folder holds its own `sandbox.py`; the real-bug folder goes
+# first on the path so `import sandbox` resolves to the real-bug sandbox.
+for directory in (CLI_DIR, OVERHEAD_DIR, REALBUGS_DIR):
+    while str(directory) in sys.path:
+        sys.path.remove(str(directory))
+    sys.path.insert(0, str(directory))
+
+import ablation  # noqa: E402
+import launch  # noqa: E402
+import modelslib  # noqa: E402
+import pool  # noqa: E402
+import records  # noqa: E402
+import sandbox  # noqa: E402
+import taskwriter  # noqa: E402
+
+STATIONS = ("tester-pre", "builder-review", "tester-post", "validator")
+REVIEW_SESSIONS = ("review-style", "review-correctness")
+EXIT_USAGE_LIMIT = 3
+EXIT_MODEL_UNREACHABLE = 4
+SESSION_TIMEOUT = 2400
+COMMAND_TIMEOUT = 900
+
+# The model the measured checker shipped with, read from the pool module so
+# the measurement does not move when the shipped opus id is updated.
+SHIPPED_CHECKER_MODEL = pool.DEFAULT_MODEL
+# The tier the volume stations (review pair, post-build tester) run on: the
+# shipped balanced tier. Routing volume to a cheaper family changes this
+# value only; the measured checker's model is separate.
+VOLUME_MODEL = "sonnet"
+# Paths a session's own test runs write: bytecode and the pytest cache.
+RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
+# Folders the existing-test walk never enters.
+SKIPPED_TEST_DIRS = (
+    ".git", ".claude", ".venv", "venv", ".tox", ".nox", "site-packages", "__pycache__", ".pytest_cache",
+)
+# The model and family a mechanical run (the pre-build tester's test runs)
+# reports: no session ran, so no model did.
+MECHANICAL = "mechanical"
+
+
+class Refused(Exception):
+    """The batch was not started or cannot continue; the message says why."""
+
+
+class UsageLimit(Exception):
+    """A session ended at a usage limit; resume later."""
+
+
+class ModelUnreachable(Exception):
+    """A session ended before any model answered; every later session would too."""
+
+
+# ------------------------------------------------------------ pool and tasks
+
+
+def _read_pool(pool_path):
+    """The pool rows, one JSON object per line; blank lines are skipped."""
+    path = Path(pool_path)
+    if not path.is_file():
+        raise Refused(f"the pool {path} cannot be read")
+    rows = []
+    for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as error:
+            raise Refused(f"the pool row {number} is not JSON: {error}") from error
+        if not isinstance(row, dict):
+            raise Refused(f"the pool row {number} is not a JSON object")
+        rows.append(row)
+    return rows
+
+
+def _row_id(row, number):
+    """The row's instance id, which names its task file and its records."""
+    instance_id = row.get("instance_id")
+    if not isinstance(instance_id, str) or not instance_id.strip():
+        raise Refused(f"the pool row {number} lacks an instance_id")
+    return instance_id.strip()
+
+
+def _sandbox_pool(pool_path, row, bug, safe):
+    """A one-row pool in the field names the sandbox reads; returns its path.
+
+    The pool manifest names a bug's fields `instance_id`, `base_commit` and
+    `patch`; the sandbox reads `issue_id`, `pre_fix_commit` and `fix_patch`.
+    The row is rewritten under `<pool dir>/work/pool/`, outside the copy
+    root, with each sandbox field taken from either spelling. `repository`
+    is the local clone the copy is made from, resolved against the pool's
+    folder; a row without one is refused, since the `repo` field names a
+    remote project, not a folder on disk.
+    """
+    pool_dir = Path(pool_path).resolve().parent
+    repository = row.get("repository")
+    if not isinstance(repository, str) or not repository.strip():
+        raise Refused(
+            f"the pool row for {bug} names no local repository clone (`repository`); "
+            f"`repo` {row.get('repo')!r} is a remote name"
+        )
+    source = Path(repository)
+    if not source.is_absolute():
+        source = pool_dir / source
+    sandbox_row = {
+        "issue_id": bug,
+        "repository": str(source.resolve()),
+        "pre_fix_commit": row.get("pre_fix_commit") or row.get("base_commit"),
+        "fix_patch": row.get("fix_patch") if row.get("fix_patch") is not None else row.get("patch"),
+        "test_patch": row.get("test_patch"),
+    }
+    folder = pool_dir / "work" / "pool"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (safe + ".jsonl")
+    path.write_text(json.dumps(sandbox_row) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def _task_text(tasks_dir, bug):
+    """The body of the bug's task file, frontmatter stripped.
+
+    The frontmatter is four single-line fields between `---` lines, so the
+    first `---` line after the opening one closes it; the body starts after
+    that line. A file with no frontmatter comes back whole.
+    """
+    path = Path(tasks_dir) / (taskwriter._safe_name(bug) + ".md")
+    if not path.is_file():
+        raise Refused(f"the tasks dir has no task file for {bug} at {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---\n"):
+        return text.strip()
+    rest = text[4:]
+    end = rest.find("\n---\n")
+    if end < 0:
+        return text.strip()
+    return rest[end + len("\n---\n") :].strip()
+
+
+# ------------------------------------------------------------------ progress
+
+
+def _progress_path(pool_path):
+    return Path(pool_path).resolve().parent / "progress.jsonl"
+
+
+def _read_done(pool_path):
+    """The (bug, station, run) keys the progress file already holds.
+
+    One record per line; a blank or unreadable line is skipped, so a line a
+    kill cut in half never blocks the resume and the run it belongs to runs
+    again.
+    """
+    path = _progress_path(pool_path)
+    if not path.is_file():
+        return set()
+    done = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and all(key in record for key in ("bug", "station", "run")):
+            done.add((record["bug"], record["station"], record["run"]))
+    return done
+
+
+def _append_record(pool_path, record):
+    """Append one station record; the file is the resume source of truth."""
+    with open(_progress_path(pool_path), "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(record) + "\n")
+        handle.flush()
+
+
+def _save_reply(pool_path, safe, suffix, run_index, reply):
+    """Keep one session reply under `<pool dir>/work/` for the grader; return its path."""
+    work = Path(pool_path).resolve().parent / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    name = f"{safe}-{suffix}-{run_index}.md"
+    with open(work / name, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(reply)
+    return "work/" + name
+
+
+def _save_tests(pool_path, safe, run_index, copy, paths):
+    """Copy the test files a post-build tester wrote under `<pool dir>/work/`.
+
+    Each file keeps its path relative to the project root inside one folder
+    per run, so the grader can lay them over the buggy and the fixed state.
+    Returns the folder's path relative to the pool folder.
+    """
+    folder = "%s-tester-post-%d-tests" % (safe, run_index)
+    target_root = Path(pool_path).resolve().parent / "work" / folder
+    if target_root.exists():
+        shutil.rmtree(target_root)
+    for relative in paths:
+        target = target_root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(copy) / relative, target)
+    return "work/" + folder
+
+
+def _sweep(root):
+    """Delete every copy a killed run left under `root`.
+
+    The sandbox sweep first removes copies with no live progress entry. A
+    station subfolder carries the marker and a progress entry written by the
+    dead process, so the sandbox keeps it as live; this batch is one process,
+    so every marked subfolder that remains at startup belongs to a dead run
+    and is discarded through the sandbox's own marked-root discipline.
+    """
+    sandbox.cleanup_orphans(root)
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or os.path.islink(child):
+            continue
+        if (child / sandbox.MARKER).is_file():
+            sandbox.discard(child, root=root)
+
+
+# ------------------------------------------------------------------ commands
+
+
+def _refuse_bad_root(root):
+    """Refuse, before the disk is touched, a root the sandbox would refuse.
+
+    A root inside any git work tree would put a marked root inside a project,
+    and a memory file in or above it would load into every session started
+    below. The marker is only written after both checks pass.
+    """
+    probe = Path(os.path.abspath(root))
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    code, out = _run(
+        ["git", "-C", str(probe), "rev-parse", "--is-inside-work-tree"],
+        probe, env=launch.git_environment(),
+    )
+    if code == 0 and out.strip() == "true":
+        raise Refused(f"{root} is inside a git work tree")
+    here = Path(os.path.abspath(root))
+    for folder in (here, *here.parents):
+        for name in sandbox.MEMORY_FILES:
+            if (folder / name).exists():
+                raise Refused(f"{folder / name} would load into every session below {root}")
+
+
+def _run(argv, cwd, *, env=None, timeout=COMMAND_TIMEOUT):
+    """`(returncode, stdout + stderr)` of a command through the ablation
+    harness's runner, which never raises on a failing exit or a timeout."""
+    return ablation._run(argv, cwd, env=env, timeout=timeout)
+
+
+def _python_env():
+    """The environment a project's Python runs in: no inherited virtualenv
+    and no bytecode writes."""
+    env = {key: value for key, value in os.environ.items() if key.upper() != "VIRTUAL_ENV"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _setup_python(tree):
+    """Build `tree`'s own environment with the ablation harness's setup
+    commands. Runs before the tree's manifest is recorded, so the environment
+    and any lock file it writes are part of the hashed baseline; a failing
+    command leaves the tests to report the missing dependency."""
+    for argv in ablation.setup_commands(tree):
+        _run(argv, tree, env=_python_env())
+
+
+def _parent_and_diff(copy):
+    """`(parent sha, diff text)` of the change the stations review.
+
+    The copy's HEAD is the pre-fix commit, so the change under review is the
+    last commit's own diff against its parent, the blind state a real build's
+    stations see when the builder's commit is the one under test. A copy
+    whose pre-fix commit is the root commit reviews `git show HEAD` instead.
+    """
+    code, out = _run(["git", "-C", str(copy), "rev-parse", "HEAD^"], copy, env=launch.git_environment())
+    if code == 0 and out.strip():
+        parent = out.strip()
+        code, diff = _run(
+            ["git", "-C", str(copy), "diff", "--no-color", "--no-ext-diff", parent, "HEAD", "--", "."],
+            copy, env=launch.git_environment(),
+        )
+        if code == 0:
+            return parent, diff.strip()
+    code, diff = _run(
+        ["git", "-C", str(copy), "show", "--no-color", "--no-ext-diff", "HEAD"],
+        copy, env=launch.git_environment(),
+    )
+    if code != 0:
+        raise RuntimeError(f"git cannot produce the reviewed diff in {copy}")
+    return "", diff.strip()
+
+
+def _prompt_set(copy, bug, task_name, task_text):
+    """The four session prompts, the ablation prompt shapes with the harness
+    inputs: the task body from the task file, the reviewed diff from the
+    copy's own history, and no requirement rows (the copy carries no specs).
+    The fix patch and its test never enter any of them."""
+    parent, diff = _parent_and_diff(copy)
+    baseline = parent[:12] if parent else None
+    diff_command = "git diff %s..HEAD" % baseline if baseline else "git show HEAD"
+    scope = (
+        "The diff baseline is commit %s, the commit before the builder's; the builder's commit is HEAD." % baseline
+        if baseline else "The builder's commit is HEAD, the only commit in this folder (`git show HEAD`)."
+    )
+    style, correctness = ablation._review_charters()
+    common = (
+        "You review the builder's change for %s of `%s` in this project. The change is the diff below "
+        "(`%s`). Read any file you need.\n\nThe task:\n%s\n\nThe diff:\n```diff\n%s\n```\n\n"
+        % (bug, task_name, diff_command, task_text, diff)
+    )
+    return {
+        "review-style": common + "Your charter:\n" + style + "\n\n" + ablation.FINDING_RULE,
+        "review-correctness": (
+            common + "Your charter:\n" + correctness + "\n\nThe output of `compass requirements`:\n"
+            "(no requirement rows for this task)\n\n" + ablation.FINDING_RULE
+        ),
+        "tester-post": (
+            "You are in post-build mode for %s of `%s`. The builder has finished; its diff is "
+            "`%s` in this folder, shown below. In this project `compass` means "
+            "`python .claude/cli/compass`.\n\nThe task:\n%s\n\nThe builder's diff:\n```diff\n%s\n```\n"
+            % (bug, task_name, diff_command, task_text, diff)
+        ),
+        "validator": (
+            "Validate %s of `%s` as a phase of one task. %s In this project `compass` means "
+            "`python .claude/cli/compass`. End with your report in your report format, with its VERDICT "
+            "line.\n\nThe task:\n%s\n" % (bug, task_name, scope, task_text)
+        ),
+    }
+
+
+def _session_model(events, requested):
+    """The model a finished session reports, else the model the run asked for."""
+    model = records.init_model(events)
+    if model is not None:
+        return model
+    model = records.build_model(records.count_tokens(events), events)
+    return model if model is not None else requested
+
+
+def _run_session(copy, prompt, charter, private_root, claude_cmd):
+    """One station session; `(reply, model, returncode)`, reply None on failure.
+
+    The extra arguments are the ablation harness's per-station grants with the
+    model pinned: the measured validator on its shipped model, the volume
+    stations on the shipped balanced tier. A usage limit or an unreachable
+    model aborts the whole batch through the named exceptions.
+    """
+    extra = list(ablation.session_extra_args(charter))
+    requested = SHIPPED_CHECKER_MODEL if charter == "validator" else VOLUME_MODEL
+    if "--model" not in extra:
+        extra += ["--model", requested]
+    result = launch.run_session(
+        copy, prompt, repo_root=REPO_ROOT, private_root=private_root,
+        claude_cmd=claude_cmd, extra_args=extra, timeout=SESSION_TIMEOUT,
+    )
+    if result.status == launch.USAGE_LIMIT:
+        tail = " (resets at %s)" % result.resets_at if result.resets_at else ""
+        raise UsageLimit("usage limit reached%s" % tail)
+    if result.status == launch.MODEL_UNREACHABLE:
+        raise ModelUnreachable("%s session reached no model" % charter)
+    model = _session_model(result.events, requested)
+    if result.status != launch.DONE:
+        return None, model, result.returncode
+    finals = [event for event in result.events if event.get("type") == "result"]
+    reply = finals[-1].get("result") if finals else None
+    return (reply if isinstance(reply, str) else ""), model, result.returncode
+
+
+# ------------------------------------------------------------ mechanical runs
+
+
+def _existing_test_files(copy):
+    """The repository's own test files, relative paths, in the copy.
+
+    Test files are the python files the ablation harness's test-path rule
+    recognizes. The walk never enters `.git`, `.claude`, an environment
+    folder (`.venv`, `venv`, `.tox`, `.nox`, `site-packages`) or a cache
+    folder, so installed packages' own tests are not the project's.
+    """
+    files = []
+    for folder, dirnames, filenames in os.walk(copy):
+        dirnames[:] = sorted(name for name in dirnames if name not in SKIPPED_TEST_DIRS)
+        for name in filenames:
+            relative = (Path(folder) / name).relative_to(copy).as_posix()
+            if name.endswith(".py") and ablation.is_test_path(relative, "python"):
+                files.append(relative)
+    return sorted(files)
+
+
+def _run_tests(copy, files):
+    """The failing tests of `files` run in `copy`, with the run's own writes off.
+
+    The command is the ablation harness's (`uv run` where the project uses
+    uv, else this interpreter). Bytecode and the pytest cache are disabled so
+    the run leaves the copy byte for byte untouched; a collection or runner
+    error counts as a failure of the files' tests under the harness's
+    `<run ...>` marker.
+    """
+    files = [name for name in files if (Path(copy) / name).is_file()]
+    if not files:
+        return {"failing": [], "run_errors": []}
+    argv = ablation._uv_python(copy) + ["-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", *files]
+    code, out = _run(argv, copy, env=_python_env())
+    failing = ablation.failing_tests(out, "python")
+    if code != 0 and not failing:
+        failing = {ablation.RUN_ERROR % (",".join(files), code)}
+    return {"failing": sorted(failing), "run_errors": sorted(ablation.run_errors(failing))}
+
+
+def _make_fixed(copy, fix_patch, subroot):
+    """`(fixed copy, error)` for the fix applied to a clone of `copy`.
+
+    The fixed state is a second clone inside the same station subfolder, with
+    the pool row's fix patch applied with git apply; it is a grading-side
+    artifact no session ever enters. When the clone or the apply fails, the
+    fixed copy is removed and the error text comes back instead, so the run
+    records a one-state test outcome rather than a silent one.
+    """
+    fixed = copy.parent / (copy.name + "-fixed")
+    if fixed.exists():
+        shutil.rmtree(fixed, ignore_errors=True)
+    code, out = _run(["git", "clone", "-q", str(copy), str(fixed)], copy.parent, env=launch.git_environment())
+    if code != 0:
+        return None, "clone failed: %s" % out.strip()[-300:]
+    patch = subroot / "fix.patch"
+    patch.write_text(str(fix_patch), encoding="utf-8")
+    code, out = _run(
+        ["git", "-C", str(fixed), "apply", "--whitespace=nowarn", str(patch)],
+        copy.parent, env=launch.git_environment(),
+    )
+    if code != 0:
+        shutil.rmtree(fixed, ignore_errors=True)
+        return None, "apply failed: %s" % out.strip()[-300:]
+    return fixed, None
+
+
+def _tester_pre_tests(copy, row, subroot):
+    """The pre-build tester's mechanical run: `(tests, fixed, fixed manifest)`.
+
+    The repository's existing tests run on the buggy copy and on the fixed
+    copy with the row's fix patch applied; both failing sets and the run
+    errors are recorded. The fixed copy and its manifest come back so the
+    caller proves both copies untouched. A row with no fix patch text, or a
+    patch that will not apply, records the error and no fixed outcomes, and a
+    repository with no test files records zero outcomes.
+    """
+    files = _existing_test_files(copy)
+    tests = {"files": len(files), "buggy_failing": [], "fixed_failing": [], "run_errors": []}
+    if not files:
+        return tests, None, None
+    buggy = _run_tests(copy, files)
+    tests["buggy_failing"] = buggy["failing"]
+    tests["run_errors"] = buggy["run_errors"]
+    fix_patch = row.get("fix_patch") or row.get("patch")
+    if not isinstance(fix_patch, str) or not fix_patch.strip():
+        tests["fixed_apply_error"] = "the pool row carries no fix patch text"
+        return tests, None, None
+    fixed, apply_error = _make_fixed(copy, fix_patch, subroot)
+    if fixed is None:
+        tests["fixed_apply_error"] = apply_error
+        return tests, None, None
+    _setup_python(fixed)
+    fixed_manifest = sandbox.record_manifest(fixed)
+    fixed_outcome = _run_tests(fixed, files)
+    tests["fixed_failing"] = fixed_outcome["failing"]
+    tests["run_errors"] = sorted(set(tests["run_errors"]) | set(fixed_outcome["run_errors"]))
+    return tests, fixed, fixed_manifest
+
+
+# ------------------------------------------------------------------- stations
+
+
+def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd):
+    """One station run on its own blind copy; returns the record.
+
+    The copy is prepared under a per-station subfolder of the marked root,
+    marked live with a progress entry the sandbox recognizes, installed with
+    the station's harness files where a session will run, and hashed. After
+    the station's work the proof is recomputed; a difference marks the record
+    failed with its reason and drops the run's results. The subfolder is then
+    discarded through the sandbox's own discipline, so a completed run leaves
+    no copy behind. A usage limit or an unreachable model propagates and
+    stops the batch; the progress entry stays behind and the next start
+    deletes the leftover.
+    """
+    subroot = root / ("%s-%s-%d" % (safe, station, run_index))
+    copy = subroot / sandbox._safe_name(bug)
+    try:
+        prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe)), bug, subroot)
+        copy = prepared.agent_copy
+        with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
+        _setup_python(copy)
+        if station != "tester-pre":
+            ablation._install(copy)
+        manifest = sandbox.record_manifest(copy)
+        prompts = None if station == "tester-pre" else _prompt_set(copy, bug, safe + ".md", task_text)
+    except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
+        return _finish(pool_path, root, subroot, {
+            "bug": bug, "station": station, "run": run_index, "copy": str(copy),
+            "model": MECHANICAL if station == "tester-pre" else _requested_model(station),
+            "family": MECHANICAL if station == "tester-pre" else modelslib.family(_requested_model(station)),
+            "status": "failed", "reason": "the run could not be set up (copy, environment, manifest or prompts): %s" % error,
+        })
+
+    extras = {}
+    session_error = None
+    model = None
+    fixed = None
+    fixed_manifest = None
+    if station == "tester-pre":
+        model = MECHANICAL
+        extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot)
+    else:
+        if station == "builder-review":
+            replies = {}
+            models = []
+            for charter in REVIEW_SESSIONS:
+                reply, session_model, code = _run_session(copy, prompts[charter], charter, private_root, claude_cmd)
+                if session_model is not None:
+                    models.append(session_model)
+                if reply is None:
+                    session_error = "%s session exited %s" % (charter, code)
+                    continue
+                replies[charter] = _save_reply(pool_path, safe, charter, run_index, reply)
+            model = models[0] if models else VOLUME_MODEL
+            extras["replies"] = replies
+        else:
+            charter = station
+            reply, session_model, code = _run_session(copy, prompts[charter], charter, private_root, claude_cmd)
+            model = session_model
+            if reply is None:
+                session_error = "%s session exited %s" % (charter, code)
+            else:
+                extras["reply"] = _save_reply(pool_path, safe, charter, run_index, reply)
+
+    if station == "tester-pre":
+        proof_error, written = _prove(copy, manifest, allow_artifacts=False, allow_tests=False)
+        if fixed is not None and proof_error is None:
+            proof_error, _ = _prove(fixed, fixed_manifest, allow_artifacts=False, allow_tests=False)
+    else:
+        proof_error, written = _prove(
+            copy, manifest, allow_artifacts=True, allow_tests=station == "tester-post",
+        )
+    if station == "tester-post" and proof_error is None and session_error is None:
+        extras["tests_written"] = written
+        extras["tests_dir"] = _save_tests(pool_path, safe, run_index, copy, written) if written else None
+
+    model_value = model or _requested_model(station)
+    family = MECHANICAL if station == "tester-pre" else modelslib.family(model_value)
+    record = {
+        "bug": bug,
+        "station": station,
+        "run": run_index,
+        "copy": str(copy),
+        "model": model_value,
+        "family": family,
+        "status": "ok" if not proof_error and not session_error else "failed",
+    }
+    reasons = [reason for reason in (proof_error, session_error) if reason]
+    if reasons:
+        record["reason"] = "; ".join(reasons)
+    else:
+        record.update(extras)
+    return _finish(pool_path, root, subroot, record)
+
+
+def _requested_model(station):
+    """The model a station's sessions are asked to run on."""
+    return SHIPPED_CHECKER_MODEL if station == "validator" else VOLUME_MODEL
+
+
+def _prove(copy, manifest, *, allow_artifacts, allow_tests):
+    """`(proof error or None, test files written)` for one copy after its run.
+
+    Every file in the manifest is compared with the copy as it is now. With
+    `allow_artifacts`, a path under `__pycache__` or `.pytest_cache` is a
+    test run's output and passes. With `allow_tests`, an added or edited
+    test file (the ablation harness's test-path rule, outside `.claude/`)
+    passes and is returned. Every other difference, and any deleted file,
+    fails the proof and is named in the error.
+    """
+    try:
+        sandbox.prove_untouched(copy, manifest)
+        return None, []
+    except sandbox.Touched as error:
+        if not allow_artifacts and not allow_tests:
+            return str(error), []
+    recorded = json.loads(Path(manifest).read_text(encoding="utf-8", errors="replace")).get("files", {})
+    current = sandbox._worktree_hashes(copy)
+    written = []
+    changed = []
+    for relative in sorted(set(recorded) | set(current)):
+        if recorded.get(relative) == current.get(relative):
+            continue
+        parts = relative.split("/")
+        if allow_artifacts and any(part in RUN_ARTIFACT_PARTS for part in parts):
+            continue
+        if relative not in current:
+            changed.append("%s (deleted)" % relative)
+        elif (
+            allow_tests and parts[0] != ".claude" and relative.endswith(".py")
+            and ablation.is_test_path(relative, "python")
+        ):
+            written.append(relative)
+        else:
+            changed.append(relative if relative in recorded else "%s (added)" % relative)
+    if changed:
+        return "untouched proof failed: " + ", ".join(changed), []
+    return None, written
+
+
+def _finish(pool_path, root, subroot, record):
+    """Append `record`, report it, discard the station's subfolder; return it."""
+    _append_record(pool_path, record)
+    bug, station, run_index = record["bug"], record["station"], record["run"]
+    if record["status"] == "ok":
+        print("replay: %s %s run %d ok" % (bug, station, run_index))
+    else:
+        print("replay: %s %s run %d failed: %s" % (bug, station, run_index, record["reason"]), file=sys.stderr)
+    if subroot.exists():
+        sandbox.discard(subroot, root=root)
+    return record
+
+
+def run(args):
+    """Run the replay grid and return the exit code; resumes from progress."""
+    pool_path = Path(os.path.abspath(args.pool))
+    tasks_dir = Path(os.path.abspath(args.tasks))
+    root = Path(os.path.abspath(args.root))
+    _refuse_bad_root(root)
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / sandbox.MARKER
+    if not marker.is_file():
+        marker.write_text(
+            "Copies under this folder are blind throwaway real-bug copies.\n", encoding="utf-8",
+        )
+    _sweep(root)
+    rows = _read_pool(pool_path)
+    done = _read_done(pool_path)
+    claude_cmd = shlex.split(args.claude_cmd) if args.claude_cmd else None
+    written = 0
+    try:
+        for number, row in enumerate(rows, start=1):
+            bug = _row_id(row, number)
+            if row.get("cutoff") == "excluded":
+                print("replay: skipped %s: the pool marks it cutoff excluded" % bug)
+                continue
+            safe = taskwriter._safe_name(bug)
+            task_text = _task_text(tasks_dir, bug)
+            for run_index in range(1, args.runs + 1):
+                for station in STATIONS:
+                    if (bug, station, run_index) in done:
+                        continue
+                    _run_station(
+                        pool_path, row, bug, safe, task_text, station, run_index,
+                        root, args.private_root, claude_cmd,
+                    )
+                    written += 1
+    except UsageLimit as error:
+        print("usage limit: %s; run the same command again to resume" % error, file=sys.stderr)
+        return EXIT_USAGE_LIMIT
+    except ModelUnreachable as error:
+        print(
+            "model unreachable: %s; sign the sandbox Claude config in again, then run the same "
+            "command to resume" % error,
+            file=sys.stderr,
+        )
+        return EXIT_MODEL_UNREACHABLE
+    print("replay: wrote %d station records this run; progress in %s" % (written, _progress_path(pool_path)))
+    return 0
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog="replay.py", description="Replay the four checking stations on each pool bug's blind copy.",
+    )
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    run_parser = verbs.add_parser("run", help="run the replay grid, resuming from the progress file")
+    run_parser.add_argument("--pool", required=True, help="pool JSONL written by pool.py")
+    run_parser.add_argument("--tasks", required=True, help="directory of task files written by taskwriter.py")
+    run_parser.add_argument(
+        "--runs", type=int, default=3,
+        help="station runs per bug (default: %(default)s); the final-check measure passes 10",
+    )
+    run_parser.add_argument(
+        "--root", default=str(sandbox.DEFAULT_ROOT), help="marked root the blind copies live under",
+    )
+    run_parser.add_argument(
+        "--private-root", default=None, help="isolated session configuration root",
+    )
+    run_parser.add_argument(
+        "--claude-cmd", default=None,
+        help="the session command, shlex.split into an argument list and resolved through the "
+        "headless launcher; without it the real claude command runs",
+    )
+    return parser
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
+    if args.runs < 1:
+        print("replay: --runs must be at least 1", file=sys.stderr)
+        return 2
+    try:
+        return run(args)
+    except (Refused, sandbox.Refused, launch.Refused, OSError, RuntimeError) as error:
+        print("replay: %s" % error, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
