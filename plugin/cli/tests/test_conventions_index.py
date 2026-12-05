@@ -16,12 +16,14 @@ preserve human edits; and the cap warning must fire exactly at the
 breach, not for a store well under it.
 """
 
+import datetime
 import os
 import shutil
 import sys
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -352,6 +354,116 @@ class StartHereTemplateTests(unittest.TestCase):
             for path in others
         }
         check_rows(self, cases)
+
+
+class _LaterDay(datetime.date):
+    """A `date` whose `today()` is a fixed day far from any real run."""
+
+    @classmethod
+    def today(cls):
+        return datetime.date(2099, 1, 2)
+
+
+class ConventionsIndexImplementationTests(unittest.TestCase):
+    def test_sync_on_a_later_day_with_unchanged_entries_rewrites_nothing(self):
+        """Adversarial where: the generated header stamps today's date.
+        A sync on a later day over the same entries must leave the file
+        byte-identical, so the hook's sync never dirties the index (and
+        never resets its `created` date) just because the calendar moved."""
+        root = make_vault(self)
+        write(
+            root,
+            "conventions/CONV-001-x.md",
+            entry_body("CONV-001", "active", "mechanical", "name locals snake_case"),
+        )
+        sync.sync(root)
+        path = root / "conventions" / "index.md"
+        first = path.read_bytes()
+        with mock.patch.object(sync.datetime, "date", _LaterDay):
+            sync.sync(root)
+        self.assertEqual(first, path.read_bytes())
+
+    def test_identity_lines_order_by_number_past_three_digits(self):
+        """Adversarial where: the sort key parses the id's number. CONV-999
+        must precede CONV-1000, which a plain string sort reverses."""
+        root = make_vault(self)
+        for conv_id, summary in (("CONV-1000", "rule one thousand"), ("CONV-999", "rule nine")):
+            write(
+                root,
+                f"conventions/{conv_id}-x.md",
+                entry_body(conv_id, "active", "judgment", summary),
+            )
+        sync.sync(root)
+        ids = [line.split()[1] for line in index_text(root).splitlines() if line.startswith("- CONV-")]
+        self.assertEqual(ids, ["CONV-999", "CONV-1000"])
+
+    def test_vault_without_a_store_gains_no_conventions_folder(self):
+        """Adversarial where: the regenerator meets a vault with no store.
+        Sync must create nothing, so a project that never adopted
+        conventions gets no stray folder or empty index."""
+        root = make_vault(self)
+        report = sync.sync(root)
+        self.assertFalse((root / "conventions").exists())
+        self.assertEqual(report["conventions_index"], 0)
+
+    def test_malformed_active_entry_is_skipped_without_breaking_sync(self):
+        """Adversarial where: one entry fails to parse (unknown tier) beside
+        a valid one. Sync must still write the valid line and drop the
+        broken entry, never crash or emit a half-parsed rule."""
+        root = make_vault(self)
+        write(
+            root,
+            "conventions/CONV-001-x.md",
+            entry_body("CONV-001", "active", "sometimes", "broken tier rule"),
+        )
+        write(
+            root,
+            "conventions/CONV-002-x.md",
+            entry_body("CONV-002", "active", "judgment", "valid rule"),
+        )
+        sync.sync(root)
+        text = index_text(root)
+        self.assertNotIn("broken tier rule", text)
+        self.assertIn("- CONV-002 judgment - valid rule", text)
+
+    def test_entries_stay_out_of_the_root_index(self):
+        """Adversarial where: the root index heal lists every artifact. A
+        convention entry must not be appended to the root index, so its
+        summary does not load on the hot path twice."""
+        root = make_vault(self)
+        write(
+            root,
+            "conventions/CONV-001-x.md",
+            entry_body("CONV-001", "active", "mechanical", "name locals snake_case"),
+        )
+        sync.sync(root)
+        self.assertNotIn("CONV-001", (root / "index.md").read_text(encoding="utf-8"))
+
+    def test_generated_output_covers_the_index_but_not_entries(self):
+        """Adversarial where: the hook classifies a written path as sync's
+        own output. The conventions index (either slash style) is
+        generated; an entry file is a real edit that records a signal."""
+        cases = {
+            "index forward": lambda: self.assertTrue(
+                sync._is_generated_output("C:/p/.compass/conventions/index.md")
+            ),
+            "index backslash": lambda: self.assertTrue(
+                sync._is_generated_output("C:\\p\\.compass\\conventions\\index.md")
+            ),
+            "entry": lambda: self.assertFalse(
+                sync._is_generated_output("C:/p/.compass/conventions/CONV-001-x.md")
+            ),
+        }
+        check_rows(self, cases)
+
+    def test_breakdown_names_a_missing_capped_file_at_zero(self):
+        """Adversarial where: a capped file does not exist yet. The marker's
+        per-file breakdown must still list it at 0, so every member of the
+        capped set is named and none is silently omitted."""
+        root = make_vault(self)
+        breakdown = dict(sync._hot_path_breakdown(root, "# Index\n"))
+        self.assertEqual(breakdown.get("conventions/index.md"), 0)
+        self.assertEqual(list(breakdown), hot_path.HOT_PATH_FILES)
 
 
 if __name__ == "__main__":
