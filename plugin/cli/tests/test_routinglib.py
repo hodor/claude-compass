@@ -656,5 +656,158 @@ class DeepSeekDetectionTests(unittest.TestCase):
         self.assertIn("left out", warning)
 
 
+class ClearanceTests(unittest.TestCase):
+    """The clearance table is the shipped reading of ADR-026 D-01: Claude and
+    DeepSeek may run a task that writes, Kimi and ChatGPT may not, and the
+    table is shipped data a project cannot change."""
+
+    def test_the_table_clears_exactly_claude_and_deepseek(self):
+        """Adversarial where: a family gains or loses clearance in code while
+        the decision record still says two families are cleared, or a family
+        in the order has no table entry, so a missing key silently reads as
+        clearance."""
+        self.assertEqual(set(routinglib.CLEARANCE),
+                         set(routinglib.FAMILIES))
+        cleared = {family for family in routinglib.FAMILIES
+                   if routinglib.cleared(family)}
+        self.assertEqual(cleared, {"claude", "deepseek"})
+        for family in routinglib.FAMILIES:
+            with self.subTest(family=family):
+                entry = routinglib.CLEARANCE[family]
+                self.assertIsInstance(entry, tuple)
+                self.assertEqual(len(entry), 2)
+                self.assertIsInstance(entry[0], bool)
+                self.assertIsInstance(entry[1], str)
+                self.assertEqual(routinglib.cleared(family), entry[0])
+                self.assertEqual(routinglib.clearance_reason(family), entry[1])
+
+    def test_every_reason_is_one_non_empty_line(self):
+        """Adversarial where: a clearance row prints a blank reason, a reason
+        that carries a newline (breaking the one-row table), or a reason an
+        enabled-but-uncleared reader cannot act on because it never names the
+        guard."""
+        for family in routinglib.FAMILIES:
+            with self.subTest(family=family):
+                reason = routinglib.clearance_reason(family)
+                self.assertTrue(reason)
+                self.assertNotIn("\n", reason)
+                self.assertNotIn("\r", reason)
+                self.assertEqual(reason, reason.strip())
+        for family in ("kimi", "chatgpt"):
+            with self.subTest(family=family):
+                reason = routinglib.clearance_reason(family)
+                self.assertIn("automatic step", reason)
+                self.assertIn("guard", reason)
+                self.assertIn("no task that writes", reason)
+
+    def test_an_unknown_or_unhashable_family_is_not_cleared(self):
+        """Adversarial where: a misspelled family or a wrongly typed caller
+        value reads as cleared, or raises out of a command that promised not
+        to."""
+        for value in ("gemini", "", None, 3, ["deepseek"],
+                      {"family": "kimi"}):
+            with self.subTest(value=value):
+                self.assertFalse(routinglib.cleared(value))
+                reason = routinglib.clearance_reason(value)
+                self.assertTrue(reason)
+                self.assertNotIn("\n", reason)
+
+    def test_clearance_is_shipped_data_not_a_project_setting(self):
+        """Adversarial where: a project that enables Kimi or ChatGPT also
+        clears it, so one line in models.yaml lowers the vault's protection."""
+        policy = full_policy(enabled=list(routinglib.SHIPPED_ORDER))
+        rows = {row["family"]: row
+                for row in routinglib.clearance_rows(
+                    policy, which=all_present())}
+        for family in ("kimi", "chatgpt"):
+            with self.subTest(family=family):
+                self.assertTrue(rows[family]["enabled"])
+                self.assertFalse(rows[family]["cleared"])
+        for family in ("deepseek", "claude"):
+            with self.subTest(family=family):
+                self.assertTrue(rows[family]["cleared"])
+
+    def test_rows_follow_the_policy_order_cheapest_first(self):
+        """Adversarial where: the rows use the shipped order even though the
+        project reordered it, or drop a family the project's order names."""
+        shipped = routinglib.clearance_rows(
+            routinglib.shipped_policy(), which=all_present())
+        self.assertEqual([row["family"] for row in shipped],
+                         list(routinglib.SHIPPED_ORDER))
+        policy = {
+            "order": ["claude", "deepseek", "kimi"],
+            "enabled": ["claude", "deepseek"],
+            "source": "project",
+        }
+        rows = routinglib.clearance_rows(policy, which=all_present())
+        self.assertEqual([row["family"] for row in rows],
+                         ["claude", "deepseek", "kimi"])
+        self.assertEqual([row["enabled"] for row in rows],
+                         [True, True, False])
+
+    def test_rows_name_the_cli_path_or_none_and_the_enabled_flag(self):
+        """Adversarial where: an absent family names a path it does not
+        have, the row confuses an enabled family with a present one, or the
+        row omits a key a reader needs."""
+        policy = full_policy(enabled=["deepseek", "kimi", "claude"])
+        rows = {row["family"]: row
+                for row in routinglib.clearance_rows(
+                    policy, which=which_with("dsh", "claude"))}
+        self.assertEqual(rows["deepseek"]["cli"], "/fake/bin/dsh")
+        self.assertEqual(rows["claude"]["cli"], "/fake/bin/claude")
+        self.assertIsNone(rows["kimi"]["cli"])
+        self.assertIsNone(rows["chatgpt"]["cli"])
+        self.assertEqual(
+            [rows[family]["enabled"]
+             for family in ("deepseek", "kimi", "chatgpt", "claude")],
+            [True, True, False, True])
+        for row in rows.values():
+            self.assertEqual(set(row),
+                             {"family", "cli", "enabled", "cleared", "reason"})
+
+    def test_clearance_rows_never_raise_on_odd_input(self):
+        """Adversarial where: a caller hands no policy, a wrongly shaped
+        policy, or a finder that raises, and the read-only surface crashes
+        instead of printing the table."""
+        cases = [
+            None,
+            {},
+            {"order": None, "enabled": None},
+            {"order": "deepseek", "enabled": 1},
+            {"order": [], "enabled": []},
+            {"order": [["deepseek"]], "enabled": ["deepseek"]},
+            {"order": [None], "enabled": []},
+        ]
+        for policy in cases:
+            with self.subTest(policy=policy):
+                rows = routinglib.clearance_rows(
+                    policy, which=all_present())
+                self.assertEqual(len(rows), len(routinglib.SHIPPED_ORDER))
+                self.assertTrue(all(row["family"] in routinglib.FAMILIES
+                                    for row in rows))
+
+        def boom(name):
+            raise RuntimeError("finder failed")
+
+        rows = routinglib.clearance_rows(None, which=boom)
+        self.assertEqual(len(rows), len(routinglib.SHIPPED_ORDER))
+        self.assertTrue(all(row["cli"] is None for row in rows))
+
+    def test_reading_the_clearance_table_writes_nothing(self):
+        """Adversarial where: reporting the table caches a result beside
+        models.yaml or overwrites the policy it read."""
+        vault = make_vault(self)
+        (vault / "meta" / "models.yaml").write_text(
+            "routing:\n  order: [claude, deepseek]\n"
+            "  enabled: [claude, deepseek]\n", encoding="utf-8")
+        before = tree_snapshot(vault.parent)
+        policy, warnings = routinglib.load_policy()
+        self.assertEqual(warnings, [])
+        routinglib.clearance_rows(policy, which=all_present())
+        routinglib.cleared("kimi")
+        routinglib.clearance_reason("kimi")
+        self.assertEqual(tree_snapshot(vault.parent), before)
+
+
 if __name__ == "__main__":
     unittest.main()

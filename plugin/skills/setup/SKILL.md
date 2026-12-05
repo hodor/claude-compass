@@ -114,6 +114,18 @@ After this, the project is self-contained - anyone who clones gets agents, skill
 
 `compass apply-models` writes the model policy (which model and effort each agent runs on) into the copied agent frontmatter. The defaults ship in the CLI; a project retunes them via `.compass/meta/models.yaml` (remap a tier or pin a single agent), then re-runs `compass apply-models`. Claude Code hot-reloads `.claude/agents/`, so a re-apply takes effect without restarting the session. Inspect the resolved roster with `compass models`. The host env var `CLAUDE_CODE_SUBAGENT_MODEL`, when set, overrides all subagent frontmatter and masks the table.
 
+#### The cost order across model families
+
+`.compass/meta/models.yaml` also carries an optional `routing:` block, which sets the order `compass dispatch` walks when it runs one agent task on the cheapest model family that fits:
+
+```yaml
+routing:
+  order: [deepseek, kimi, chatgpt, claude]
+  enabled: [deepseek, claude]
+```
+
+`order` is the cost order, cheapest first, and `enabled` is the set this project lets dispatch run. Omit the block to keep the shipped policy shown above. `compass dispatch --explain <agent> --task TASK-NNN --plan <plan file>` prints the starting family, its resolved model and the reason, and runs nothing. `compass doctor` prints one row per family naming its CLI path or `absent`, whether the project enables it, whether it is cleared for work that writes, and the reason. Kimi and ChatGPT ship named in the order but switched off: neither CLI carries a Compass automatic step, so the guard cannot deny a call there, and `doctor` warns when a project enables one without that guard. A malformed `routing:` block falls back to the shipped policy with one warning.
+
 **Record the plugin source.** After the copy succeeds, write `.compass/meta/plugin.yaml`:
 
 ```yaml
