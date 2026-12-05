@@ -103,6 +103,10 @@ def parse_models_yaml(text):
             tier: balanced
             effort: medium
 
+    A top-level `routing:` block belongs to `routinglib`, which reads the
+    policy from it, so this parser treats it as known and skips its indented
+    lines silently.
+
     Unparseable or unknown lines are skipped with a warning; the function
     never raises.
     """
@@ -115,6 +119,8 @@ def parse_models_yaml(text):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
+        if section == "routing" and indent > 0:
+            continue
         match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", raw.strip())
         if not match:
             warnings.append(f"models.yaml:{lineno}: unparseable line skipped")
@@ -123,7 +129,7 @@ def parse_models_yaml(text):
         if indent == 0:
             agent = None
             agent_indent = None
-            if key in ("tiers", "agents"):
+            if key in ("tiers", "agents", "routing"):
                 section = key
             else:
                 section = None
