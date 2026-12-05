@@ -8,6 +8,11 @@ Claude config, reads its `stream-json` output and classifies how it ended:
                  whose `api_error` is `usage_limit_reached`, or exit 1 with
                  nothing on stdout while the newest transcript of the project
                  ends in an entry marked `isApiErrorMessage`
+    model-unreachable
+                 the last `result` event is an error that names no model in
+                 `modelUsage` and carries no `api_error_status`: no request
+                 got an HTTP answer (a sign-in that expired or was refused);
+                 a 429 or 500 carries its status and stays `failed`
     failed       anything else
 
 The classification never reads `subtype` and never searches text for limit
@@ -40,6 +45,7 @@ CREDENTIAL_VARS = (
 DONE = "done"
 FAILED = "failed"
 USAGE_LIMIT = "usage-limit"
+MODEL_UNREACHABLE = "model-unreachable"
 
 LIMIT_API_ERROR = "usage_limit_reached"
 REJECTED = "rejected"
@@ -298,6 +304,15 @@ def _last_result_succeeded(events):
     return bool(results) and results[-1].get("is_error") is False
 
 
+def _model_unreachable(events):
+    results = [event for event in events if event.get("type") == "result"]
+    if not results:
+        return False
+    last = results[-1]
+    return (last.get("is_error") is True and not last.get("modelUsage")
+            and last.get("api_error_status") is None)
+
+
 def classify(events, returncode, stdout_empty, tail_is_api_error):
     """(status, resets_at) for a finished session.
 
@@ -311,6 +326,8 @@ def classify(events, returncode, stdout_empty, tail_is_api_error):
         return USAGE_LIMIT, None
     if returncode == 0 and _last_result_succeeded(events):
         return DONE, None
+    if _model_unreachable(events):
+        return MODEL_UNREACHABLE, None
     return FAILED, None
 
 
