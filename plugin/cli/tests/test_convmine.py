@@ -23,7 +23,15 @@ recorded as "no convention here" and never drafted; rename and style-fix
 commits reach the pack with their shas; the mined repository stays
 hash-identical and every write lands inside the vault; a repository with
 no commits reports itself and drafts nothing; and a mined draft never
-loads through `--for`.
+loads through `--for`. The implementation-revealed themes add: a git
+environment pointing elsewhere must not make the history pass read
+another repository; a tracked symlink must not make the tree pass read
+outside the named repository; a missing vault must make the run write
+nothing anywhere; files the tree pass cannot read or parse are skipped
+without failing the run; the consistency threshold and the minimum
+sample are judged exactly on their boundaries; a subject naming both
+rename and style classifies as rename; and allocated ids never reuse or
+renumber an existing entry.
 """
 
 import hashlib
@@ -33,10 +41,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -398,6 +408,262 @@ class MineCommandTests(unittest.TestCase):
         for summary in summaries:
             with self.subTest(what=f"summary {summary}"):
                 self.assertNotIn(summary, out)
+
+
+    def test_mine_reads_only_the_named_repository_when_git_env_points_elsewhere(self):
+        """Adversarial where: the process environment carries GIT_DIR and
+        GIT_WORK_TREE for some other repository, the way a harness running
+        the miner inside a shared worktree can, and the miner's git child
+        inherits both. The history pass then reads that other repository's
+        commits and the pack for the named repository carries a foreign
+        subject, while the named repository's own history never appears.
+        A miner that scrubs the git environment or scopes git at the named
+        path keeps both out; the leak shows the named repository was not
+        the one read."""
+        foreign = self.project.parent / "foreign"
+        inner = foreign / "inner"
+        write(foreign, "mod_b/b.py", "def FirstHalf():\n    return 1\n")
+        git_quiet(foreign, "init", "-q")
+        git_quiet(foreign, "add", "-A")
+        git_quiet(
+            foreign, *GIT_ID, "commit", "-q", "-m", "style: FOREIGN_SECRET_MARKER"
+        )
+        write(inner, "src/a.py", A_BODY)
+        git_quiet(inner, "init", "-q")
+        git_quiet(inner, "add", "-A")
+        git_quiet(inner, *GIT_ID, "commit", "-q", "-m", "rename inner_helper to inner_util")
+        inner_sha = git_text(inner, "rev-parse", "HEAD")
+        env = {
+            "GIT_DIR": (foreign / ".git").resolve().as_posix(),
+            "GIT_WORK_TREE": foreign.resolve().as_posix(),
+        }
+        with mock.patch.dict(os.environ, env):
+            code, out, err = run_cli(["conventions", "mine", str(inner)])
+        self.mine_code = code
+        self.mine_out = out
+        self.mine_err = err
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        with self.subTest(what="the foreign repository's history"):
+            self.assertNotIn("FOREIGN_SECRET_MARKER", pack)
+        with self.subTest(what="the named repository's history"):
+            self.assertIn(inner_sha[:7], pack)
+
+    def test_mine_never_reads_a_tracked_symlink_out_of_the_repository(self):
+        """Adversarial where: the named repository tracks a symlink whose
+        target sits outside it, and the tree pass follows the link and
+        parses the outside file, so the measured counts include a file
+        the named repository does not hold and its evidence cites the
+        outside content. A miner that skips symlinked files or refuses to
+        read through them keeps the outside markers out of the pack and
+        every draft entry."""
+        outside = self.project.parent / "outside"
+        secret = write(
+            outside,
+            "secret.py",
+            "# OUTSIDE_SECRET_MARKER\ndef secretOutsideLeak():\n    return 1\n",
+        )
+        write(self.repo, "src/a.py", A_BODY)
+        try:
+            os.symlink(str(secret.resolve()), str(self.repo / "src" / "leak.py"))
+        except OSError:
+            self.skipTest("symlinks cannot be created on this host")
+        git_quiet(self.repo, "init", "-q")
+        git_quiet(self.repo, "add", "-A")
+        git_quiet(self.repo, *GIT_ID, "commit", "-q", "-m", "add identifier sample files")
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        with self.subTest(what="the pack"):
+            self.assertNotIn("OUTSIDE_SECRET_MARKER", pack)
+            self.assertNotIn("secretOutsideLeak", pack)
+        for path in self._drafts():
+            with self.subTest(entry=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("OUTSIDE_SECRET_MARKER", text)
+                self.assertNotIn("secretOutsideLeak", text)
+                self.assertNotIn("leak.py", text)
+
+    def test_mine_with_no_vault_anywhere_writes_nothing_and_exits_one(self):
+        """Adversarial where: the run starts in a directory whose ancestry
+        holds no .compass vault and the environment names no project, so
+        the miner has nowhere to put the pack or the drafts. It must say
+        so and exit 1 without falling back to writing beside the mined
+        repository or under the current directory; a miner that creates a
+        vault out of thin air or writes the pack next to the repo fails
+        the hash or the folder checks."""
+        self._plant()
+        before_repo = tree_hash(self.repo)
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": ""}):
+            os.chdir(tempfile.gettempdir())
+            code, out, err = run_cli(["conventions", "mine", str(self.repo)])
+        self.assertEqual(code, 1, "a run with no vault must refuse")
+        self.assertIn("no .compass vault", err)
+        self.assertEqual(tree_hash(self.repo), before_repo, "the fixture tree changed")
+        self.assertFalse(
+            (self.vault / "tmp").exists(), "a pack landed with no vault to hold it"
+        )
+        self.assertFalse(
+            (self.vault / "conventions").exists(),
+            "a draft landed with no vault to hold it",
+        )
+
+    def test_mine_skips_files_the_tree_pass_cannot_read_or_parse(self):
+        """Adversarial where: the repository holds a Python file in a
+        non-utf-8 encoding and one whose syntax does not parse. The tree
+        pass must skip both and mine the files it can read; a miner that
+        crashes on either, or lets their bytes reach the pack or a draft
+        entry, fails one of the checks."""
+        write(self.repo, "src/a.py", A_BODY)
+        (self.repo / "bad_encoding.py").write_bytes(
+            "# UNREADABLE_SECRET\ndef badEncodingName():\n    return 1\n".encode("utf-16")
+        )
+        write(self.repo, "broken_syntax.py", "# PARSE_SECRET\ndef broken(:\n")
+        git_quiet(self.repo, "init", "-q")
+        git_quiet(self.repo, "add", "-A")
+        git_quiet(self.repo, *GIT_ID, "commit", "-q", "-m", "add sample files")
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        self.assertIn("Tree pass over 1 tracked Python files", pack)
+        self.assertNotIn("UNREADABLE_SECRET", pack)
+        self.assertNotIn("PARSE_SECRET", pack)
+        for path in self._drafts():
+            with self.subTest(entry=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("badEncodingName", text)
+                self.assertNotIn("broken_syntax", text)
+
+    def test_mine_drafts_exactly_at_the_consistency_threshold_boundary(self):
+        """Adversarial where: one folder's verb-first rate sits exactly on
+        the consistency threshold and another's one step below it. The
+        boundary value must draft and the step below must not, so an
+        off-by-one in the comparison flips a call and fails a line."""
+        threshold_body = (
+            "def fetch_rows():\n"
+            "    return 1\n"
+            "\n"
+            "def load_rows():\n"
+            "    return 2\n"
+            "\n"
+            "def count_rows():\n"
+            "    return 3\n"
+            "\n"
+            "def row_total():\n"
+            "    return 4\n"
+        )
+        below_body = threshold_body.replace("count_rows", "page_anchor")
+        write(self.repo, "t1/m.py", threshold_body)
+        write(self.repo, "t2/m.py", below_body)
+        git_quiet(self.repo, "init", "-q")
+        git_quiet(self.repo, "add", "-A")
+        git_quiet(self.repo, *GIT_ID, "commit", "-q", "-m", "add sample files")
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        self.assertIn("t1: verb-first (3 of 4, 0.750) - drafted", pack)
+        self.assertIn(
+            "t2: no convention here (2 of 4 function names start with a verb)", pack
+        )
+
+    def test_mine_judges_a_folder_at_the_minimum_sample_boundary(self):
+        """Adversarial where: one folder holds exactly the minimum sample
+        of three names and another holds two. The three-name folder must
+        be judged and the two-name folder recorded as too small, so an
+        off-by-one at the sample size drops or invents one side."""
+        write(
+            self.repo,
+            "min3/m.py",
+            "def first():\n    return 1\n\ndef second():\n    return 2\n"
+            "\ndef third():\n    return 3\n",
+        )
+        write(
+            self.repo,
+            "min2/m.py",
+            "def first():\n    return 1\n\ndef second():\n    return 2\n",
+        )
+        git_quiet(self.repo, "init", "-q")
+        git_quiet(self.repo, "add", "-A")
+        git_quiet(self.repo, *GIT_ID, "commit", "-q", "-m", "add sample files")
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        self.assertIn("min3: snake_case (3 of 3, 1.000) - drafted", pack)
+        self.assertIn("min2: no convention here (only 2 names)", pack)
+
+    def test_mine_classifies_a_subject_naming_both_rename_and_style_as_rename(self):
+        """Adversarial where: one commit subject carries both the rename
+        word and the style word. The classification must settle on rename,
+        so the sha lands in the rename section and never opens a style
+        section of its own; a classifier that lets the style word win, or
+        that drops the commit entirely, fails one direction."""
+        write(self.repo, "src/a.py", A_BODY)
+        git_quiet(self.repo, "init", "-q")
+        git_quiet(self.repo, "add", "-A")
+        git_quiet(
+            self.repo,
+            *GIT_ID,
+            "commit",
+            "-q",
+            "-m",
+            "rename helper and style the call site",
+        )
+        sha = git_text(self.repo, "rev-parse", "HEAD")
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        pack = self._pack_text()
+        self.assertIn("## Rename commits", pack)
+        self.assertIn(f"- {sha[:7]} rename helper and style the call site", pack)
+        self.assertNotIn("## Style-fix commits", pack)
+
+    def test_mine_allocates_fresh_ids_above_existing_store_entries(self):
+        """Adversarial where: the store already holds a retired entry with
+        a number, and a fresh mine must allocate ids past it. The retired
+        file must keep its id and its bytes, and no new draft may reuse
+        the number; an allocator that renumbers or reuses existing ids
+        fails one of the checks."""
+        store = self.vault / "conventions"
+        store.mkdir(parents=True)
+        retired = store / "CONV-007-retired-style.md"
+        retired_text = (
+            "---\n"
+            "title: retired style rule\n"
+            "type: convention\n"
+            "status: retired\n"
+            "tier: mechanical\n"
+            'paths: ["**"]\n'
+            "area: code-style\n"
+            "tags: [naming]\n"
+            "summary: retired entry\n"
+            "id: CONV-007\n"
+            "created: 2026-01-01\n"
+            "updated: 2026-01-01\n"
+            "retired_reason: superseded\n"
+            "---\n"
+            "\n"
+            "old rule\n"
+        )
+        retired.write_text(retired_text, encoding="utf-8")
+        self._plant()
+        code = self._mine()
+        self.assertEqual(code, 0, self.mine_err)
+        mined = [path for path in self._drafts() if path != retired]
+        self.assertTrue(mined, "the run drafted nothing past the retired entry")
+        for path in mined:
+            with self.subTest(entry=path.name):
+                fields = frontmatter(path)
+                conv_id = fields.get("id", "")
+                self.assertRegex(conv_id, r"^CONV-\d+$")
+                self.assertGreater(
+                    int(conv_id.split("-")[1]), 7, "an existing number was reused"
+                )
+        self.assertEqual(
+            retired.read_text(encoding="utf-8"),
+            retired_text,
+            "the retired entry was rewritten",
+        )
 
 
 if __name__ == "__main__":

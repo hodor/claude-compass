@@ -15,8 +15,9 @@ to active, edits them, or leaves them draft.
 Adversarial themes: a skill rewrite that drops the draft status or the
 evidence links, one that stops naming the no-convention case, one that
 lets the mining agent write beside the vault, one that loses the cheap
-dispatch form or its fallback, one that drops the single review gate, and
-one that slips dash characters into the shipped prose.
+dispatch form or its fallback, one that drops the single review gate, one
+that slips dash characters into the shipped prose, and one that drops the
+ban on writing files of the mined project itself.
 """
 
 import re
@@ -79,6 +80,13 @@ class ConventionsSkillTests(unittest.TestCase):
         self.assertIn("review", body)
         self.assertIn("active", body)
         self.assertIn("draft", body)
+
+    def test_skill_forbids_the_mining_agent_from_writing_into_the_mined_project(self):
+        """Adversarial where: the skill drops the ban on writing files of
+        the mined project, so a dispatched mining agent edits the very
+        repository it mines instead of only the vault's drafts and
+        scratch, the leak the fixture-hash tests exist to catch."""
+        self.assertIn("never a file of the mined project", squash(self.text))
 
     def test_skill_text_carries_no_dash_characters(self):
         """Adversarial where: the skill's prose introduces an em-dash or
