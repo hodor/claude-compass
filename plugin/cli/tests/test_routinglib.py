@@ -1,0 +1,553 @@
+"""Tests for `routinglib`, the routing policy behind `compass dispatch`.
+
+Adversarial themes: the shipped order or enabled set drifting from the
+approved policy, a project `routing:` block that raises instead of falling
+back, an unknown family name reaching the walk, an empty enabled set
+resolving to nothing instead of Claude, a task's size letter acting as a
+starting point instead of a ceiling, a family's absence from `PATH` being
+ignored, a model-policy host misspelled so the model silently resolves to
+`inherit`, and the policy writing anything.
+
+The policy interface pinned here: `SHIPPED_ORDER` is deepseek, kimi, chatgpt,
+claude; `SHIPPED_ENABLED` is deepseek and claude; `parse_routing` returns
+`(policy, warnings)` where a policy is `{"order", "enabled", "source"}` and a
+malformed block returns the shipped policy with exactly one warning;
+`choose` returns the start family, the walk the ceiling allows, and the
+reason.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import modelslib  # noqa: E402
+import routinglib  # noqa: E402
+
+ALL_COMMANDS = ("dsh", "kimi", "codex", "claude")
+
+
+def which_with(*commands):
+    """A `shutil.which` stand-in that finds exactly `commands`."""
+    available = set(commands)
+
+    def which(name):
+        return f"/fake/bin/{name}" if name in available else None
+    return which
+
+
+def all_present():
+    return which_with(*ALL_COMMANDS)
+
+
+def empty_config():
+    return modelslib.empty_config()
+
+
+def full_policy(order=None, enabled=None):
+    """A project policy with every family enabled, the boundary the shipped
+    default cannot show (it has only two enabled families)."""
+    return {
+        "order": list(order or routinglib.SHIPPED_ORDER),
+        "enabled": list(enabled or routinglib.SHIPPED_ORDER),
+        "source": "project",
+    }
+
+
+def choose(letter="M", policy=None, which=None, task="TASK-457", agent="builder"):
+    return routinglib.choose(
+        agent, task, letter, policy if policy is not None else full_policy(),
+        config=empty_config(), environ={},
+        which=which if which is not None else all_present())
+
+
+def set_env(test_case, name, value):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    test_case.addCleanup(
+        lambda: os.environ.__setitem__(name, old) if old is not None
+        else os.environ.pop(name, None))
+
+
+def make_vault(test_case):
+    tmp = Path(tempfile.mkdtemp())
+    test_case.addCleanup(shutil.rmtree, tmp, True)
+    vault = tmp / ".compass"
+    (vault / "meta").mkdir(parents=True)
+    set_env(test_case, "CLAUDE_PROJECT_DIR", str(tmp))
+    return vault
+
+
+def tree_snapshot(root):
+    snapshot = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        snapshot[rel] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+class ShippedPolicyTests(unittest.TestCase):
+    def test_shipped_order_and_enabled_are_the_approved_policy(self):
+        """Adversarial where: the cost order drifts back to Claude first, a
+        family is dropped from the order, or Kimi and ChatGPT ship switched
+        on before either CLI carries a Compass automatic step."""
+        self.assertEqual(list(routinglib.SHIPPED_ORDER),
+                         ["deepseek", "kimi", "chatgpt", "claude"])
+        self.assertEqual(list(routinglib.SHIPPED_ENABLED),
+                         ["deepseek", "claude"])
+        self.assertNotIn("kimi", routinglib.SHIPPED_ENABLED)
+        self.assertNotIn("chatgpt", routinglib.SHIPPED_ENABLED)
+        for family in routinglib.SHIPPED_ENABLED:
+            with self.subTest(family=family):
+                self.assertIn(family, routinglib.SHIPPED_ORDER)
+
+    def test_every_family_names_a_cli_and_a_model_policy_host(self):
+        """Adversarial where: a family in the order names no CLI (so it is
+        never present and silently skipped) or no model-policy host (so the
+        resolved model is the wrong family's)."""
+        self.assertEqual(set(routinglib.FAMILY_CLI), set(routinglib.FAMILIES))
+        self.assertEqual(set(routinglib.FAMILY_HOST), set(routinglib.FAMILIES))
+        self.assertEqual(routinglib.FAMILY_HOST["claude"], modelslib.DEFAULT_HOST)
+        self.assertIn(routinglib.FAMILY_HOST["deepseek"], modelslib.HOST_CATALOGS)
+
+    def test_the_constants_describe_one_policy(self):
+        """Adversarial where: the family list and the shipped order drift,
+        so a name in the order is not a family the parser knows."""
+        self.assertEqual(set(routinglib.FAMILIES),
+                         set(routinglib.SHIPPED_ORDER))
+        self.assertEqual(len(set(routinglib.SHIPPED_ORDER)),
+                         len(routinglib.SHIPPED_ORDER))
+        self.assertTrue(set(routinglib.SHIPPED_ENABLED)
+                        <= set(routinglib.SHIPPED_ORDER))
+
+
+class ParseRoutingTests(unittest.TestCase):
+    def assert_shipped(self, text):
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER), text)
+        self.assertEqual(policy["enabled"], list(routinglib.SHIPPED_ENABLED), text)
+        return warnings
+
+    def test_inline_lists_and_block_lists_parse_to_one_policy(self):
+        """Adversarial where: only one of the two list shapes a `routing:`
+        block accepts is read, so a project writing the other silently keeps
+        the shipped policy."""
+        inline = (
+            "tiers:\n  cheap: haiku\n"
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, kimi, chatgpt]\n"
+            "agents:\n  builder: opus\n")
+        block = (
+            "routing:\n"
+            "  order:\n"
+            "    - deepseek\n"
+            "    - kimi\n"
+            "    - chatgpt\n"
+            "    - claude\n"
+            "  enabled:\n"
+            "    - deepseek\n"
+            "    - kimi\n"
+            "    - chatgpt\n")
+        for name, text in (("inline", inline), ("block", block)):
+            with self.subTest(shape=name):
+                policy, warnings = routinglib.parse_routing(text)
+                self.assertEqual(warnings, [])
+                self.assertEqual(policy["order"],
+                                 ["deepseek", "kimi", "chatgpt", "claude"])
+                self.assertEqual(policy["enabled"],
+                                 ["deepseek", "kimi", "chatgpt"])
+                self.assertEqual(policy["source"], "project")
+
+    def test_quotes_comments_blank_lines_and_bare_comma_lists_are_read(self):
+        """Adversarial where: a YAML comment after a list turns the block
+        malformed, a quoted name never matches a family, or a bare
+        comma-separated value is refused."""
+        text = (
+            "routing:\n"
+            "  # cheapest first\n"
+            "  order: [\"deepseek\", 'kimi', claude]  # only three here\n"
+            "  enabled: deepseek, kimi\n"
+            "\n"
+            "# trailing comment\n")
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(warnings, [])
+        self.assertEqual(policy["order"], ["deepseek", "kimi", "claude"])
+        self.assertEqual(policy["enabled"], ["deepseek", "kimi"])
+
+    def test_a_malformed_block_falls_back_with_exactly_one_warning(self):
+        """Adversarial where: a malformed `routing:` block raises, keeps part
+        of the bad policy, or warns once per bad line instead of once for the
+        block."""
+        malformed = {
+            "unclosed list": "routing:\n  order: [deepseek, kimi\n",
+            "unclosed enabled list": "routing:\n  enabled: [\n",
+            "stray bracket": "routing:\n  order: deepseek]\n",
+            "unknown field": "routing:\n  schedule: [deepseek]\n",
+            "repeated field": (
+                "routing:\n  order: [deepseek]\n  order: [kimi]\n"),
+            "line with no pair": "routing:\n  order [deepseek]\n",
+            "item outside a field": "routing:\n  - deepseek\n",
+            "empty item": "routing:\n  order:\n    - \n",
+            "inline value on the routing line": "routing: [deepseek]\n",
+        }
+        for name, text in malformed.items():
+            with self.subTest(name=name):
+                warnings = self.assert_shipped(text)
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn("routing", warnings[0])
+
+    def test_an_unknown_family_is_named_and_skipped(self):
+        """Adversarial where: an unknown family is silently dropped, kept in
+        the walk (where it names no CLI), or takes the whole block down with
+        it."""
+        text = (
+            "routing:\n"
+            "  order: [deepseek, gemini, claude]\n"
+            "  enabled: [deepseek, gemini, claude]\n")
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(policy["order"], ["deepseek", "claude"])
+        self.assertEqual(policy["enabled"], ["deepseek", "claude"])
+        self.assertEqual(len(warnings), 2, warnings)
+        for warning in warnings:
+            self.assertIn("gemini", warning)
+
+    def test_an_empty_enabled_set_resolves_to_claude_alone(self):
+        """Adversarial where: an empty enabled set leaves nothing to run, so
+        a broken policy degrades to nothing instead of to today."""
+        policy, warnings = routinglib.parse_routing(
+            "routing:\n  order: [deepseek, claude]\n  enabled: []\n")
+        self.assertEqual(policy["enabled"], ["claude"])
+        self.assertEqual(policy["order"], ["deepseek", "claude"])
+        self.assertTrue(any("claude" in warning for warning in warnings), warnings)
+
+    def test_an_empty_order_falls_back_to_the_shipped_order(self):
+        """Adversarial where: an order naming no known family leaves the
+        walk empty instead of applying the shipped order."""
+        policy, warnings = routinglib.parse_routing(
+            "routing:\n  order: []\n  enabled: [claude]\n")
+        self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER))
+        self.assertEqual(policy["enabled"], ["claude"])
+        self.assertTrue(warnings)
+
+    def test_an_enabled_family_missing_from_the_order_is_skipped(self):
+        """Adversarial where: an enabled family the order does not name stays
+        in the enabled set, so the printed choice offers a family the walk
+        can never reach."""
+        policy, warnings = routinglib.parse_routing(
+            "routing:\n  order: [deepseek, claude]\n"
+            "  enabled: [deepseek, kimi]\n")
+        self.assertEqual(policy["enabled"], ["deepseek"])
+        self.assertTrue(any("kimi" in warning for warning in warnings), warnings)
+
+    def test_claude_is_appended_when_the_fallback_is_not_in_the_order(self):
+        """Adversarial where: the Claude fallback is enabled but absent from
+        the order, leaving the walk empty and the machine unable to run
+        anything at all."""
+        policy, warnings = routinglib.parse_routing(
+            "routing:\n  order: [deepseek]\n  enabled: [kimi]\n")
+        self.assertEqual(policy["enabled"], ["claude"])
+        self.assertIn("claude", policy["order"])
+        self.assertTrue(warnings)
+
+    def test_adversarial_text_never_raises(self):
+        """Adversarial where: odd text (empty, a bare heading, tabs, control
+        characters, a very long line, a nested block) raises out of the
+        parser or returns a policy whose enabled set is outside its order."""
+        texts = [
+            "", "\n\n", "routing:", "routing:   ", "routing:\n\torder: [a]",
+            "routing:\n  order:\n", "routing:\n   \n  enabled: [claude]\n",
+            "routing:\r\n  order: [deepseek]\r\n  enabled: [deepseek]\r\n",
+            "x" * 5000,
+            "routing:\n  order: [[[[\n",
+            "routing:\n  enabled: [\"\u00e9\"]\n",
+            "  routing:\n    order: [kimi]\n",
+            "routing:\n  order: [deepseek]\n  enabled: [deepseek]\ngarbage\n",
+        ]
+        for text in texts:
+            with self.subTest(text=repr(text[:40])):
+                policy, warnings = routinglib.parse_routing(text)
+                self.assertIsInstance(policy, dict)
+                self.assertIsInstance(warnings, list)
+                self.assertIsInstance(policy["order"], list)
+                self.assertTrue(all(f in routinglib.FAMILIES
+                                    for f in policy["order"]))
+                self.assertTrue(all(f in policy["order"]
+                                    for f in policy["enabled"]))
+
+    def test_a_comment_after_the_routing_key_does_not_hide_the_block(self):
+        """Adversarial where: the comment after `routing:` is read as an
+        inline value, so a valid project block is reported malformed and the
+        shipped policy silently applies."""
+        text = (
+            "routing:  # cheapest first\n"
+            "  order: [deepseek, claude]\n"
+            "  enabled: [claude]\n")
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(warnings, [])
+        self.assertEqual(policy["order"], ["deepseek", "claude"])
+        self.assertEqual(policy["enabled"], ["claude"])
+
+    def test_a_comment_after_a_field_name_does_not_invent_a_family(self):
+        """Adversarial where: the comment after a field name is read as the
+        field's value, so the block-list items are appended to a bogus name
+        or the field reads as the family `# note`."""
+        text = (
+            "routing:\n"
+            "  order:  # only these\n"
+            "    - deepseek\n"
+            "    - claude\n"
+            "  enabled: [deepseek]\n")
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(warnings, [])
+        self.assertEqual(policy["order"], ["deepseek", "claude"])
+        self.assertEqual(policy["enabled"], ["deepseek"])
+        empty, warnings = routinglib.parse_routing(
+            "routing:\n  order:  # nothing named\n")
+        self.assertEqual(empty["order"], list(routinglib.SHIPPED_ORDER))
+        self.assertTrue(warnings)
+
+    def test_an_indented_routing_block_is_reported_not_half_read(self):
+        """Adversarial where: a block indented under another key is either
+        half-read or silently ignored, so a project believes it configured
+        routing while the shipped policy runs."""
+        text = "  routing:\n    order: [kimi]\n    enabled: [kimi]\n"
+        policy, warnings = routinglib.parse_routing(text)
+        self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER))
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("first column", warnings[0])
+
+    def test_a_non_string_text_does_not_raise(self):
+        """Adversarial where: a caller hands the parser bytes or None and the
+        command crashes instead of falling back."""
+        for value in (None, b"routing:\n", 3):
+            with self.subTest(value=value):
+                policy, warnings = routinglib.parse_routing(value)
+                self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER))
+                self.assertEqual(warnings, [])
+
+
+class PolicyFileTests(unittest.TestCase):
+    def test_no_vault_and_no_file_yield_the_shipped_policy(self):
+        """Adversarial where: a project with no vault or no models.yaml
+        raises, warns, or resolves to something other than the shipped
+        policy. The project is pinned, so an ambient models.yaml in the
+        caller's own vault cannot change the answer."""
+        vault = make_vault(self)
+        cases = [
+            ("pinned project with no file", {}),
+            ("absent vault", {"vault_root": vault.parent / "absent"}),
+            ("empty text", {"text": ""}),
+            ("comment-only text", {"text": "# nothing here\n"}),
+        ]
+        for name, kwargs in cases:
+            with self.subTest(name=name):
+                policy, warnings = routinglib.load_policy(**kwargs)
+                self.assertEqual(warnings, [])
+                self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER))
+                self.assertEqual(policy["enabled"],
+                                 list(routinglib.SHIPPED_ENABLED))
+
+    def test_the_project_block_is_read_from_the_vault(self):
+        """Adversarial where: the block is looked for outside the vault, or
+        the file is read only when the command is already inside it."""
+        vault = make_vault(self)
+        (vault / "meta" / "models.yaml").write_text(
+            "routing:\n  order: [claude, deepseek]\n  enabled: [claude]\n",
+            encoding="utf-8")
+        policy, warnings = routinglib.load_policy()
+        self.assertEqual(warnings, [])
+        self.assertEqual(policy["order"], ["claude", "deepseek"])
+        self.assertEqual(policy["enabled"], ["claude"])
+
+    def test_an_unreadable_models_file_falls_back_with_a_warning(self):
+        """Adversarial where: a binary or misspelled models.yaml crashes the
+        command instead of degrading to the shipped policy."""
+        vault = make_vault(self)
+        (vault / "meta" / "models.yaml").write_bytes(b"\xff\xfe\x00 broken")
+        policy, warnings = routinglib.load_policy()
+        self.assertEqual(policy["order"], list(routinglib.SHIPPED_ORDER))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("models.yaml", warnings[0])
+
+    def test_loading_the_policy_writes_nothing(self):
+        """Adversarial where: reading the policy rewrites models.yaml, adds a
+        cache beside it, or touches the vault."""
+        vault = make_vault(self)
+        (vault / "meta" / "models.yaml").write_text(
+            "routing:\n  order: [deepseek, kimi]\n  enabled: [deepseek]\n",
+            encoding="utf-8")
+        before = tree_snapshot(vault.parent)
+        routinglib.load_policy()
+        routinglib.load_policy()
+        self.assertEqual(tree_snapshot(vault.parent), before)
+
+
+class CeilingTests(unittest.TestCase):
+    def test_size_letters_map_to_climb_counts(self):
+        """Adversarial where: the letters are swapped (a small task climbs
+        the furthest), a lowercase or padded letter reads as unknown, or a
+        missing letter reads as no climb instead of medium."""
+        rows = {
+            "XS": 0, "S": 0, "M": 1, "L": 2,
+            "xs": 0, " s ": 0, "m": 1, "L": 2,
+            "XL": 1, "": 1, None: 1, 3: 1,
+        }
+        for letter, expected in rows.items():
+            with self.subTest(letter=letter):
+                self.assertEqual(routinglib.climb_ceiling(letter), expected)
+
+    def test_a_small_task_never_climbs_and_a_spent_attempt_goes_to_the_human(self):
+        """Adversarial where: the size letter picks a dearer start, or a
+        small task is walked up the order after its attempts are spent
+        instead of being handed to the reader who decides whether the letter
+        was wrong."""
+        choice = choose("S")
+        self.assertEqual(choice["family"], "deepseek")
+        self.assertEqual(choice["walk"], ["deepseek"])
+        self.assertIn("goes to you", choice["reason"])
+        self.assertNotIn("kimi", choice["walk"])
+
+    def test_a_medium_task_climbs_one_family(self):
+        """Adversarial where: a medium task climbs none (so it is treated as
+        small) or walks the whole order (so it is treated as large)."""
+        choice = choose("M")
+        self.assertEqual(choice["walk"], ["deepseek", "kimi"])
+        self.assertEqual(choice["family"], "deepseek")
+        self.assertIn("may climb one family to kimi", choice["reason"])
+
+    def test_a_large_task_climbs_two_and_never_past_the_last(self):
+        """Adversarial where: a large task reaches Claude while a cheaper
+        family is still unused, or walks off the end of the order when fewer
+        families are enabled."""
+        choice = choose("L")
+        self.assertEqual(choice["walk"], ["deepseek", "kimi", "chatgpt"])
+        self.assertEqual(choice["family"], "deepseek")
+        self.assertIn("may climb two families to kimi then chatgpt",
+                      choice["reason"])
+        narrow = choose("L", policy=full_policy(enabled=["deepseek", "claude"]))
+        self.assertEqual(narrow["walk"], ["deepseek", "claude"])
+        only_one = choose("L", policy=full_policy(enabled=["deepseek"]))
+        self.assertEqual(only_one["walk"], ["deepseek"])
+        self.assertIn("goes to you", only_one["reason"])
+
+
+class ChooseTests(unittest.TestCase):
+    def test_every_size_starts_on_the_cheapest_enabled_family(self):
+        """Adversarial where: a size letter raises the start family instead
+        of only capping the climb."""
+        for letter in ("XS", "S", "M", "L"):
+            with self.subTest(letter=letter):
+                self.assertEqual(choose(letter)["family"], "deepseek")
+        no_deepseek = choose(
+            "L", policy=full_policy(enabled=["kimi", "chatgpt", "claude"]))
+        self.assertEqual(no_deepseek["family"], "kimi")
+        self.assertEqual(no_deepseek["walk"], ["kimi", "chatgpt", "claude"])
+
+    def test_an_absent_family_is_left_out_and_named(self):
+        """Adversarial where: an enabled family whose CLI is absent stays in
+        the choice, so the command offers a route this machine cannot run."""
+        warnings = []
+        choice = routinglib.choose(
+            "builder", "TASK-457", "M",
+            full_policy(enabled=["deepseek", "claude"]),
+            config=empty_config(), environ={},
+            which=which_with("claude"), warnings=warnings)
+        self.assertEqual(choice["enabled"], ["claude"])
+        self.assertEqual(choice["walk"], ["claude"])
+        self.assertEqual(choice["family"], "claude")
+        self.assertTrue(any("dsh" in warning for warning in warnings), warnings)
+
+    def test_a_machine_with_nothing_present_names_no_family(self):
+        """Adversarial where: the choice invents a start family when no
+        enabled CLI is on PATH, or crashes resolving its model."""
+        choice = choose("M", which=lambda name: None)
+        self.assertEqual(choice["enabled"], [])
+        self.assertEqual(choice["walk"], [])
+        self.assertIsNone(choice["family"])
+        self.assertIsNone(choice["model"])
+        self.assertIn("nothing can run", choice["reason"])
+
+    def test_the_model_comes_from_the_policy_table_for_the_family_host(self):
+        """Adversarial where: the model is read from the wrong host, so a
+        DeepSeek run is reported with a Claude model, or a family the table
+        does not name is reported as a model instead of `inherit`."""
+        rows = {
+            "builder on deepseek": ("deepseek", "builder",
+                                    "deepseek-official/deepseek-v4-flash"),
+            "planner on deepseek": ("deepseek", "planner",
+                                    "deepseek-official/deepseek-v4-pro"),
+            "builder on claude": ("claude", "builder", "sonnet"),
+            "planner on claude": ("claude", "planner", "opus"),
+            "builder on kimi": ("kimi", "builder", "inherit"),
+        }
+        for name, (family, agent, expected) in rows.items():
+            with self.subTest(name=name):
+                model, host = routinglib.resolve_model(
+                    agent, family, config=empty_config(), environ={})
+                self.assertEqual(model, expected)
+                self.assertEqual(host, routinglib.FAMILY_HOST[family])
+
+    def test_an_unreadable_size_reads_as_medium_with_a_warning(self):
+        """Adversarial where: a size the policy does not know is accepted as
+        written (climbing an arbitrary count) or silently counts as no climb
+        instead of medium."""
+        for letter in ("XL", "enormous", "Q"):
+            with self.subTest(letter=letter):
+                warnings = []
+                choice = routinglib.choose(
+                    "builder", "TASK-457", letter, full_policy(),
+                    config=empty_config(), environ={}, which=all_present(),
+                    warnings=warnings)
+                self.assertEqual(choice["letter"], "M")
+                self.assertEqual(choice["walk"], ["deepseek", "kimi"])
+                self.assertTrue(any(letter in warning for warning in warnings),
+                                warnings)
+
+    def test_choose_never_raises_on_odd_input(self):
+        """Adversarial where: a caller hands no policy, a wrongly shaped
+        policy, no agent or no task and the command crashes instead of
+        printing a choice."""
+        cases = [
+            {"policy": None},
+            {"policy": {}},
+            {"policy": {"order": None, "enabled": None}},
+            {"policy": {"order": "deepseek", "enabled": 1}},
+            {"agent": None, "task": None},
+            {},
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                kwargs = {"agent": "builder", "task": "TASK-457",
+                          "policy": full_policy(), "config": empty_config(),
+                          "environ": {}, "which": all_present()}
+                kwargs.update(extra)
+                choice = routinglib.choose(
+                    kwargs["agent"], kwargs["task"], "M",
+                    kwargs["policy"], config=kwargs["config"],
+                    environ=kwargs["environ"], which=kwargs["which"])
+                self.assertIsInstance(choice["reason"], str)
+                self.assertTrue(choice["reason"])
+
+    def test_choosing_a_route_writes_nothing(self):
+        """Adversarial where: the decision records itself in the vault or the
+        route log, though the read-only surface promises it writes
+        nothing."""
+        vault = make_vault(self)
+        (vault / "meta" / "models.yaml").write_text(
+            "routing:\n  order: [deepseek, claude]\n  enabled: [deepseek, claude]\n",
+            encoding="utf-8")
+        before = tree_snapshot(vault.parent)
+        routinglib.choose("builder", "TASK-457", "M", None, environ={},
+                          which=all_present())
+        routinglib.choose("builder", "TASK-457", "L", None, environ={},
+                          which=which_with("claude"))
+        self.assertEqual(tree_snapshot(vault.parent), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
