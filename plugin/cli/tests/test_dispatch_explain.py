@@ -427,15 +427,16 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(out, "")
                 self.assertIn("compass dispatch", err)
 
-    def test_the_run_path_is_not_built_yet_and_says_so(self):
-        """Adversarial where: a dispatch with no `--explain` looks like a
-        run that succeeded, crashes the CLI, or leaves a route row or a
-        report behind."""
+    def test_a_run_with_no_family_present_exits_one_and_writes_nothing(self):
+        """Adversarial where: the run path, with no enabled family's command
+        on this machine, spawns something, records a route row or leaves a
+        report behind instead of refusing."""
+        pin_clis(self)
         code, out, err = run_explain(["builder", "--task", "TASK-1",
                                       "--plan", plan_path(self.vault)])
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
-        self.assertIn("--explain", err)
+        self.assertIn("nothing can run", err)
         self.assertFalse((self.vault / "meta" / "route-log.jsonl").exists())
         self.assertFalse((self.vault / "tmp").exists())
 
