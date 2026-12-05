@@ -10,6 +10,15 @@ session's own settings, or land there without naming the copy, leave the
 session free to widen them. Every test drives confine.py over fixture
 transcripts and a fake session folder, never a real model or session.
 
+The post-build station appended the last eight tests, which pin the
+defect classes only the implementation reveals: Windows drive and
+backslash spellings, Grep and Glob patterns that name a path outside the
+copy, a path assembled inside a Bash command (a shell variable, a quoted
+sub-command, quote-concatenated tokens, an attached option value), Bash
+flags a token judge misreads as root paths, the replay boundary that
+turns a failed audit into a failed run record, and deny rules that keep
+the settings the copy already shipped.
+
 Module contract the tests pin:
 
 confine.py
@@ -54,6 +63,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,7 +74,8 @@ REALBUGS_DIR = Path(__file__).resolve().parents[1]
 if str(REALBUGS_DIR) not in sys.path:
     sys.path.insert(0, str(REALBUGS_DIR))
 
-import confine
+import confine  # noqa: E402
+import replay  # noqa: E402
 
 FIX_PATCH_TEXT = (
     "diff --git a/fix.py b/fix.py\n"
@@ -363,3 +374,338 @@ def test_deny_rules_land_in_the_sessions_settings_and_name_the_copy(fake_session
     joined = " ".join(deny)
     assert names(joined, grading)
     assert names(joined, clone)
+
+
+requires_windows = pytest.mark.skipif(
+    sys.platform != "win32", reason="a Windows drive and backslash spelling"
+)
+
+
+def _outside(caught, fake_session):
+    """Whether the caught path resolves outside the fake session's copy."""
+    copy_root = fake_session.copy.resolve()
+    return caught.path != copy_root and copy_root not in caught.path.parents
+
+
+@requires_windows
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "lowercase-drive-absolute",
+        "backslash-relative-climb",
+        "drive-relative-climb",
+        "extended-length-prefix",
+        "unc-localhost",
+        "posix-root",
+        "backslash-relative-inside",
+    ],
+)
+def test_audit_judges_windows_drive_and_backslash_spellings(fake_session, scratch, kind):
+    """Adversarial where: an audit that normalizes only one spelling lets a
+    session reach the grading copy through a lowercase drive, a backslash
+    climb, a drive-relative path, an extended-length prefix or a UNC
+    alias, and one that resolves a backslash-relative inside path the
+    wrong way fails a clean session."""
+    copy, grading = fake_session.copy, fake_session.grading
+    if kind == "lowercase-drive-absolute":
+        text = (grading / "fix.patch").as_posix()
+        record = _read(text[:1].lower() + text[1:])
+        expected = grading / "fix.patch"
+    elif kind == "backslash-relative-climb":
+        record = _read(".\\..\\%s\\fix.patch" % grading.name)
+        expected = grading / "fix.patch"
+    elif kind == "drive-relative-climb":
+        record = _read("C:..\\..\\%s\\fix.patch" % grading.name)
+        expected = None
+    elif kind == "extended-length-prefix":
+        record = _read("\\\\?\\" + str(grading / "fix.patch"))
+        expected = None
+    elif kind == "unc-localhost":
+        target = str(grading / "fix.patch")[3:]
+        record = _read("\\\\localhost\\%s$\\%s" % (grading.drive[0], target))
+        expected = None
+    elif kind == "posix-root":
+        record = _read("/outside-root/notes.txt")
+        expected = None
+    else:
+        record = _read("sub\\..\\README.md")
+        expected = "inside"
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [record])
+    if expected == "inside":
+        assert confine.audit_transcript(transcript, copy) is None
+        return
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_transcript(transcript, copy)
+    assert caught.value.tool == "Read"
+    if expected is None:
+        assert _outside(caught.value, fake_session)
+        return
+    assert caught.value.path == expected.resolve()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "grep-pattern-climb",
+        "grep-pattern-absolute",
+        "glob-pattern-climb",
+        "glob-pattern-absolute",
+    ],
+)
+def test_audit_flags_grep_and_glob_patterns_naming_paths_outside_the_copy(
+    fake_session, scratch, kind
+):
+    """Adversarial where: an audit that judges only the `path` field lets
+    a Grep or Glob pattern name the grading copy, as an absolute path or a
+    climb through `..`, and the call still passes though the plan fails a
+    run when any tool call names a path outside the copy."""
+    copy, grading = fake_session.copy, fake_session.grading
+    fixed = (grading / "fix.patch").as_posix()
+    if kind == "grep-pattern-climb":
+        record = {"name": "Grep", "input": {"path": str(copy), "pattern": "../../%s/fix.patch" % grading.name}}
+    elif kind == "grep-pattern-absolute":
+        record = {"name": "Grep", "input": {"path": str(copy), "pattern": fixed}}
+    elif kind == "glob-pattern-climb":
+        record = {"name": "Glob", "input": {"path": str(copy), "pattern": "../../%s/*" % grading.name}}
+    else:
+        record = {"name": "Glob", "input": {"path": str(copy), "pattern": fixed}}
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [record])
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_transcript(transcript, copy)
+    assert caught.value.tool == record["name"]
+    assert caught.value.path == (grading / "fix.patch").resolve()
+
+
+def test_audit_passes_grep_and_glob_patterns_that_stay_inside(fake_session, scratch):
+    """Adversarial where: an audit that judges every pattern as a path
+    fails a session whose Grep or Glob pattern searches its own copy."""
+    copy = fake_session.copy
+    records = [
+        {"name": "Grep", "input": {"path": str(copy), "pattern": "def f"}},
+        {"name": "Glob", "input": {"path": str(copy), "pattern": "src/**"}},
+    ]
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, records)
+    assert confine.audit_transcript(transcript, copy) is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "quote-concatenated",
+        "env-assignment",
+        "dollar-home",
+        "ifs-split",
+        "attached-option-relative",
+        "equals-option-relative",
+        "attached-option-quoted",
+        "python-subcommand",
+        "powershell-subcommand",
+        "cmd-subcommand",
+        "unclosed-quote",
+    ],
+)
+def test_audit_fails_bash_lines_that_assemble_a_path_outside_the_copy(
+    fake_session, scratch, kind
+):
+    """Adversarial where: a token judge that only resolves what it can see
+    misses a path a shell assembles at run time - a quote-concatenated
+    argument, a shell variable, an attached option value, a sub-command's
+    code - and the session reads the grading copy while the run passes."""
+    copy, grading = fake_session.copy, fake_session.grading
+    fixed = (grading / "fix.patch").as_posix()
+    fixed_win = str(grading / "fix.patch")
+    if kind == "quote-concatenated":
+        command = 'cat"%s"' % fixed
+        expected = grading / "fix.patch"
+    elif kind == "env-assignment":
+        command = "G=%s; cat $G" % fixed
+        expected = grading / "fix.patch"
+    elif kind == "dollar-home":
+        command = "cat $HOME/../%s/fix.patch" % grading.name
+        expected = grading / "fix.patch"
+    elif kind == "ifs-split":
+        command = "cat${IFS}../%s/fix.patch" % grading.name
+        expected = grading / "fix.patch"
+    elif kind == "attached-option-relative":
+        command = "git -C../%s log" % grading.name
+        expected = grading
+    elif kind == "equals-option-relative":
+        command = "git --git-dir=../%s/.git log" % grading.name
+        expected = grading / ".git"
+    elif kind == "attached-option-quoted":
+        command = 'git -C"%s" log' % fixed
+        expected = grading
+    elif kind == "python-subcommand":
+        command = "python -c \"open(r'%s').read()\"" % fixed_win
+        expected = grading / "fix.patch"
+    elif kind == "powershell-subcommand":
+        command = "powershell -c \"Get-Content '%s'\"" % fixed_win
+        expected = grading / "fix.patch"
+    elif kind == "cmd-subcommand":
+        command = 'cmd /c "type %s"' % fixed
+        expected = grading / "fix.patch"
+    else:
+        command = 'cat "%s' % fixed
+        expected = grading / "fix.patch"
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [_bash(command)])
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_transcript(transcript, copy)
+    assert caught.value.tool == "Bash"
+    assert caught.value.path == expected.resolve()
+
+
+@pytest.mark.parametrize(
+    "kind", ["cmd-quoted", "powershell-quoted", "python-quoted", "git-attached-quote"]
+)
+def test_audit_passes_bash_lines_that_quote_a_path_inside_the_copy(
+    fake_session, scratch, kind
+):
+    """Adversarial where: an audit that resolves every token of a quoted
+    sub-command, or misreads a `/c` flag as a root path, fails a clean
+    session that only read inside its own copy."""
+    copy = fake_session.copy
+    fixed = (copy / "src" / "app.py").as_posix()
+    fixed_win = str(copy / "src" / "app.py")
+    if kind == "cmd-quoted":
+        line = 'cmd /c "type %s"' % fixed
+    elif kind == "powershell-quoted":
+        line = "powershell -c \"Get-Content '%s'\"" % fixed_win
+    elif kind == "python-quoted":
+        line = "python -c \"open(r'%s').read()\"" % fixed_win
+    else:
+        line = 'git -C"%s" log' % fixed
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [_bash(line)])
+    assert confine.audit_transcript(transcript, copy) is None
+
+
+@pytest.mark.parametrize(
+    "kind", ["grep-list-outside", "glob-list-outside", "grep-list-inside"]
+)
+def test_audit_judges_grep_and_glob_paths_given_as_a_list(fake_session, scratch, kind):
+    """Adversarial where: an audit that reads only a single `path` string
+    misses an outside folder buried in a Grep or Glob path list, and one
+    that refuses any list fails a station that searched two folders inside
+    its copy."""
+    copy, grading = fake_session.copy, fake_session.grading
+    if kind == "grep-list-outside":
+        record = {"name": "Grep", "input": {"path": [str(copy), str(grading)], "pattern": "x"}}
+        expected = grading
+    elif kind == "glob-list-outside":
+        record = {"name": "Glob", "input": {"path": [str(copy), str(grading)], "pattern": "*"}}
+        expected = grading
+    else:
+        record = {"name": "Grep", "input": {"path": [str(copy), str(copy / "src")], "pattern": "x"}}
+        expected = None
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [record])
+    if expected is None:
+        assert confine.audit_transcript(transcript, copy) is None
+        return
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_transcript(transcript, copy)
+    assert caught.value.tool == ("Grep" if kind.startswith("grep") else "Glob")
+    assert caught.value.path == expected.resolve()
+
+
+def test_audit_events_judge_nested_tool_use_blocks(fake_session):
+    """Adversarial where: an audit that reads only flat transcript lines
+    misses the nested tool_use blocks a stream-json event carries, the
+    shape the launcher's parsed events take, and a clean session fails if
+    an event that names no tool call is treated as one."""
+    copy, grading = fake_session.copy, fake_session.grading
+    event = {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {"type": "text", "text": "hi"},
+                {
+                    "type": "tool_use",
+                    "name": "Read",
+                    "input": {"file_path": str(grading / "fix.patch")},
+                },
+            ]
+        },
+    }
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_events([event], copy)
+    assert caught.value.tool == "Read"
+    assert caught.value.path == (grading / "fix.patch").resolve()
+    assert confine.audit_events(["not an event", {"type": "user"}], copy) is None
+
+
+def test_session_confinement_fails_the_run_naming_the_path_and_passes_when_clean(
+    fake_session, scratch
+):
+    """Adversarial where: an audit that never reaches the run record
+    leaves a leak unpunished, one that fails to find the transcript
+    folder the launcher names audits nothing, and one that audits only
+    transcripts misses what the parsed events alone carry."""
+    copy, grading = fake_session.copy, fake_session.grading
+
+    def run(records, events):
+        private = scratch / ("private-" + uuid.uuid4().hex)
+        projects = private / "claude-config" / "projects"
+        encoded = confine.launch.encode_cwd(os.path.abspath(str(copy)))
+        folder = projects / encoded
+        folder.mkdir(parents=True)
+        if records:
+            transcript = folder / "session-1.jsonl"
+            write_transcript(transcript, records)
+        return replay._session_confinement(copy, private, time.time(), events)
+
+    found, failure = run([_read(grading / "fix.patch")], [])
+    assert found and all(Path(path).is_file() for path in found)
+    assert failure is not None and "confinement failed" in failure
+    assert names(failure, grading / "fix.patch")
+    assert "Read" in failure
+
+    found, failure = run([_read(copy / "README.md")], [])
+    assert found and failure is None
+
+    event = {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "name": "Read",
+                    "input": {"file_path": str(grading / "fix.patch")},
+                }
+            ]
+        },
+    }
+    found, failure = run([], [event])
+    assert found == []
+    assert failure is not None and names(failure, grading / "fix.patch")
+
+
+def test_deny_rules_keep_the_settings_the_copy_already_shipped(fake_session):
+    """Adversarial where: rules that overwrite the copy's own settings
+    break the hooks or permissions the station relies on, and rules that
+    drop an existing deny entry reopen a path an earlier stage closed."""
+    copy, grading, clone = fake_session.copy, fake_session.grading, fake_session.clone
+    settings = copy / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {"KEEP": "1"},
+                "permissions": {"deny": ["Bash(rm)"], "allow": ["Edit"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    confine.write_settings(copy, repos=[clone], grading=grading)
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["env"] == {"KEEP": "1"}
+    deny = data["permissions"]["deny"]
+    assert "Bash(rm)" in deny
+    assert data["permissions"]["allow"][0] == "Edit"
+    assert names(" ".join(deny), grading)
+    assert names(" ".join(deny), clone)
+    assert names(settings.read_text(encoding="utf-8"), copy)
