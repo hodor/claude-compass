@@ -1,7 +1,8 @@
 ---
 title: "Ideas from 14 papers, and how we will know each one made Compass better"
 type: research
-status: draft
+status: complete
+approved: 2026-12-05
 area: methodology
 tags: [kpi, baseline, verification, testing, measurement]
 ideas: [IDEA-003, IDEA-004, IDEA-005, IDEA-006]
@@ -20,12 +21,7 @@ flowchart LR
   B & A --> D["Difference on the same<br/>bugs or tasks"]
 ```
 
-> [!info] Since your last review
-> Every idea now says how its paper measured the improvement and how the same measure runs on Compass. Most papers measured on public sets of real bugs with their fixing tests, which gives the real-bug yardstick of the last version a concrete source: **SWE-Bench-Live** (Python bugs reported on GitHub after January 2024, used by *Less Is More*) and **SWE-bench Verified** (used by *Confidence vs. Competence*).
-
-> [!question] You decide
-> 1. Build the paper measures for the ideas you pick, starting with the shared real-bug set (sections 1, 2, 3 and 5 use it)?
-> 2. Which ideas are worth trying?
+> [!success] Approved 2026-12-05: every idea is tried, each judged by the measure its paper used, with the human's concerns below handled in each measure.
 
 ## The shared yardstick: real bugs with their fixing tests
 
@@ -112,6 +108,34 @@ The agents see the code before the fix and never the issue or the fix. A test **
 - **How the paper measured it:** 567 Claude Code pull requests against 567 matched human ones in 157 projects: share merged, share merged with no revision (55%), and the kind of each revision, classified by hand; style, refactoring and missing docs led.
 - **Same measure on Compass:** the share of tasks finished with no follow-up commit, and the kind of each follow-up; conventions should cut the style and docs follow-ups.
 - **Missing today:** a place for a project's conventions, a living rule that grows with you and the agents (IDEA-003); it needs its own spec.
+
+## What the papers do that Compass's own measurement adopts
+
+These are measurement practices, separate from the nine ideas: they make every Compass measurement trustworthy, whatever it measures.
+
+| Practice | Paper that does it | Compass today | Adopted as |
+|---|---|---|---|
+| Real bugs with their fixing tests, filed after the models' training | *Less Is More*, *Mutation Testing* | planted bugs only | the shared yardstick above |
+| Recall and precision together: a test that fails on correct code is a false alarm | *Less Is More*, *Hallucination to Consensus* | catches only | every check reports both |
+| Repeated runs, and a fixed rule for a stable answer (right in at least 8 of 10 runs) | *Arash*, *Less Is More* (4 repeats), *Hallucination to Consensus* (3) | one run per bug | every bug run at least 3 times; a check counts as catching it only when it does so in most runs |
+| Paired tests on the same items, corrected for many comparisons, with an effect size | *Arash*, *A-ProS*, *RAG Design Decisions*, *Hallucination to Consensus* | bootstrap intervals, one comparison at a time | yes/no outcomes compared bug by bug; with nine ideas tested, each result corrected for the number of comparisons, so one lucky result is not taken as real |
+| One part removed at a time to see what each contributes | *Arash*, *Hallucination to Consensus*, *A-ProS* | done for one part (the post-build tester) | each idea with several parts is measured part by part |
+| People check a sample of what a model graded, and agreement is reported | *Agent READMEs* (80%), *ELISA* (0.78), *RAG Design Decisions* (100 samples) | done once, for compaction answers | every model-graded measure carries a checked sample and its agreement |
+| Does an agent's confidence track how well it does | *Confidence vs. Competence*, *A-ProS* | not measured | the validator's and reviewers' confidence compared with whether they were right |
+| Extra cost per extra success | *Automated Prompt Engineering* | tokens compared only after results hold | every change reports extra tokens per extra bug caught |
+| Success within 1, 2, 3 and 4 tries, and failures repeated from the try before | *A-ProS* | not measured | the fix-loop measures of section 8 |
+
+## Your concerns, and where each is handled
+
+| Your concern | Where it is handled |
+|---|---|
+| Planted bugs may be too obvious to show anything | real bugs from GitHub issues are the yardstick; planted bugs are only a quick check |
+| How do we know a finding is valid? | each finding is graded against the real fix, with no one judging; false alarms are counted |
+| Which "cheap" models, set per project or for all projects | [[PLAN-038-cheapest-model-routing]] picks the cheapest model per task; the model table with a per-project setting is [[SPEC-008-central-model-resolution-table]]; a setting for all projects at once is IDEA-005 |
+| Buggy code must never leak, whatever happens to the session | section 3: bugs only in a throwaway copy outside the project, a byte-for-byte check of the project after every run |
+| Agents asking needless questions | section 7: every spec is also tested complete, and a question about a complete spec counts against the change |
+| Project conventions do not exist yet | section 9 and IDEA-003, which needs its own spec |
+| A deeper review of Compass against the cost paper | section 6: a separate research task |
 
 ## Guards on every change
 
