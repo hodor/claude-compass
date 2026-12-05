@@ -25,6 +25,7 @@ file under `.compass/tmp/` and the draft entries under
 
 import ast
 import datetime
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -81,11 +82,21 @@ VERBS = frozenset(
 
 
 def _git(repo, *args):
-    """One git call started in `repo`, or None when git cannot be run at
-    all. Never raises."""
+    """One git call started in `repo` with the repository-locating
+    variables removed from the inherited environment, or None when git
+    cannot be run at all. Never raises.
+
+    `GIT_DIR` and `GIT_WORK_TREE` name a repository and a work tree of
+    their own, and git obeys them over the working directory, so a
+    caller whose environment carries them would make the call read that
+    other repository's history. Both are dropped before the call and the
+    working directory is the named repository, which pins the call to
+    the repository it was asked to read."""
+    env = {key: value for key, value in os.environ.items()
+           if key not in ('GIT_DIR', 'GIT_WORK_TREE')}
     try:
         return subprocess.run(
-            ['git', '-C', str(repo), *args],
+            ['git', *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -93,6 +104,8 @@ def _git(repo, *args):
             encoding='utf-8',
             errors='replace',
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            cwd=str(repo),
+            env=env,
         )
     except OSError:
         return None
@@ -165,6 +178,21 @@ def _tracked_python(repo):
     return _rglob_python(repo)
 
 
+def _outside_repo(root, rel, resolved_root):
+    """Whether the tracked path `rel` resolves to a target outside the
+    repository, the case of a tracked symlink pointing at a file the
+    repository does not hold. The tree pass must not read through it."""
+    try:
+        target = (root / rel).resolve()
+    except (OSError, RuntimeError):
+        return True
+    try:
+        target.relative_to(resolved_root)
+    except ValueError:
+        return True
+    return False
+
+
 def _shape_of(name):
     """The identifier shape of one name: snake, camel, pascal or other.
 
@@ -232,11 +260,16 @@ def _record_name(stats, rel, name, lineno, verb):
 def _analyze_files(repo, names):
     """`(folders, parsed)` for the tracked Python files: per folder the
     name counts by shape, the verb-first count and one evidence sample
-    per name; `parsed` is the number of files the tree pass read."""
+    per name, skipping any tracked path whose resolved target sits
+    outside the repository; `parsed` is the number of files the tree
+    pass read."""
     root = Path(repo)
+    resolved_root = root.resolve()
     folders = {}
     parsed = 0
     for rel in sorted(names):
+        if _outside_repo(root, rel, resolved_root):
+            continue
         try:
             source = (root / rel).read_text(encoding='utf-8-sig')
         except (OSError, ValueError):
