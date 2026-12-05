@@ -26,7 +26,12 @@ than to a dearer family.
 Family detection is the machine's truth, never a question. A family is
 present when its CLI is on `PATH`; an enabled family whose CLI is absent is
 left out of the choice with a warning, so the printed choice never offers a
-family this machine cannot run. Only the model policy's own table names a
+family this machine cannot run. DeepSeek is the one family with two ways to
+be present: a `dsh` binary on `PATH`, or a harness home at `$DSH_HOME` (or
+`~/.dsh`) holding the harness entry script, run as `node <entry script>`
+(SPEC-006 D-05, see `hostlib.dsh_home`). `launch_command` returns the argv
+prefix a launcher uses for the family, so the two ways stay one answer. Only
+the model policy's own table names a
 model: `resolve_model` calls the same resolver that names every agent's
 model today, on the host the family stands for, and a family the table does
 not name resolves to `inherit`, the CLI's own default.
@@ -42,6 +47,7 @@ import re
 import shutil
 from pathlib import Path
 
+import hostlib
 import modelslib
 import vaultlib
 
@@ -72,6 +78,13 @@ FAMILY_HOST = {
 # How many families past the start a task of each size may reach. The size
 # letter caps the walk; it never moves the start.
 CLIMB_CEILING = {"XS": 0, "S": 0, "M": 1, "L": 2}
+
+# The dsh harness entry script, relative to the harness home. A machine that
+# installed dsh as a harness home rather than a binary on PATH runs this with
+# `node` (SPEC-006 D-05).
+DSH_HARNESS_ENTRY = (
+    Path("profiles") / "node_modules" / "@deepseek-ai" / "dsh" / "lib"
+    / "bin.js")
 
 # The letter a task with no readable size is treated as.
 MEDIUM_LETTER = "M"
@@ -307,17 +320,116 @@ def load_policy(vault_root=None, text=None):
     return parse_routing(text)
 
 
-def cli_path(family, which=None):
-    """The path of the family's CLI, or None when the family names no CLI or
-    the CLI is not on `PATH`."""
+def dsh_harness_entry():
+    """The dsh harness entry script under `hostlib.dsh_home()`, whether or
+    not this machine holds it."""
+    return hostlib.dsh_home() / DSH_HARNESS_ENTRY
+
+
+def _found(finder, name):
+    """Whether `finder` finds `name`, a broken finder reading as absent."""
+    try:
+        return finder(name) is not None
+    except Exception:
+        return False
+
+
+def _harness_entry_if_present():
+    """The harness entry script when it exists, else None."""
+    try:
+        entry = dsh_harness_entry()
+        return entry if entry.is_file() else None
+    except Exception:
+        return None
+
+
+def launch_command(family, which=None):
+    """The argv prefix that launches `family` on this machine, or None when
+    the family cannot run here.
+
+    DeepSeek is present when `dsh` is on `PATH` (`["dsh"]`), or when `node`
+    is on `PATH` and the harness entry script exists under the harness home
+    (`["node", "<entry script>"]`). Every other family is present when its
+    CLI is on `PATH` (`["<cli>"]`)."""
+    finder = which or shutil.which
+    if family == "deepseek":
+        if _found(finder, "dsh"):
+            return ["dsh"]
+        entry = _harness_entry_if_present()
+        if entry is not None and _found(finder, "node"):
+            return ["node", str(entry)]
+        return None
     command = FAMILY_CLI.get(family)
     if not command:
         return None
-    finder = which or shutil.which
+    return [command] if _found(finder, command) else None
+
+
+def cli_path(family, which=None):
+    """The path of the executable that launches the family, or None when the
+    family names no CLI or cannot run here."""
+    command = launch_command(family, which)
+    if not command:
+        return None
     try:
-        return finder(command)
+        return (which or shutil.which)(command[0])
     except Exception:
         return None
+
+
+def _missing_for_deepseek(which=None):
+    """What this machine lacks for an absent DeepSeek: the binary, the
+    harness entry script, or the `node` that runs it."""
+    finder = which or shutil.which
+    missing = []
+    if not _found(finder, "dsh"):
+        missing.append("'dsh' on PATH")
+    entry = _harness_entry_if_present()
+    if entry is None:
+        try:
+            missing.append(f"the harness entry script at {dsh_harness_entry()}")
+        except Exception:
+            missing.append("the harness entry script")
+    if not _found(finder, "node"):
+        missing.append("'node' on PATH")
+    return missing
+
+
+def _english(items):
+    """`items` joined the way a sentence joins them."""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + f", and {items[-1]}"
+
+
+def _absent_warning(family, which=None):
+    """The warning naming what is missing for an enabled, absent family."""
+    if family != "deepseek":
+        return (
+            f"{family} is enabled but "
+            f"'{FAMILY_CLI.get(family, 'its CLI')}' is not on PATH; it is "
+            f"left out of this machine's choice")
+    missing = _missing_for_deepseek(which)
+    if not missing:
+        missing = ["its command"]
+    verb = "is" if len(missing) == 1 else "are"
+    return (
+        f"deepseek is enabled but {_english(missing)} {verb} missing; it is "
+        f"left out of this machine's choice")
+
+
+def _need(family):
+    """What a family needs to run here, for the printed reason."""
+    if family == "deepseek":
+        try:
+            entry = dsh_harness_entry()
+        except Exception:
+            entry = DSH_HARNESS_ENTRY
+        return ("dsh on PATH, or node on PATH with the harness entry script "
+                f"at {entry}")
+    return FAMILY_CLI.get(family, "its CLI")
 
 
 def _normalized(policy):
@@ -345,7 +457,7 @@ def _normalized(policy):
 
 
 def available_families(policy, which=None, warnings=None):
-    """The enabled families whose CLI is on `PATH`, cheapest first. An
+    """The enabled families that can run on this machine, cheapest first. An
     enabled family that is absent is left out and named in `warnings` when a
     list is given."""
     order, enabled = _normalized(policy)
@@ -353,11 +465,9 @@ def available_families(policy, which=None, warnings=None):
     for family in order:
         if family not in enabled:
             continue
-        if cli_path(family, which) is None:
+        if launch_command(family, which) is None:
             if warnings is not None:
-                warnings.append(
-                    f"{family} is enabled but '{FAMILY_CLI.get(family, 'its CLI')}' "
-                    f"is not on PATH; it is left out of this machine's choice")
+                warnings.append(_absent_warning(family, which))
             continue
         present.append(family)
     return present
@@ -388,10 +498,9 @@ def _reason(task, letter, letter_source, enabled, walk):
     exactly what a spent attempt may climb to."""
     if not walk:
         needs = ", ".join(
-            f"{family} needs {FAMILY_CLI.get(family, 'its CLI')}"
-            for family in enabled)
+            f"{family} needs {_need(family)}" for family in enabled)
         return (
-            f"no enabled family's command is on PATH on this machine "
+            f"no enabled family's command is present on this machine "
             f"({needs}), so nothing can run this task.")
     if letter_source:
         sized = f"{task} is sized {letter} ({letter_source})"
