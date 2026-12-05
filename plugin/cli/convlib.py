@@ -342,6 +342,10 @@ def remember_injected(vault_root, session_id, agent_id, ids):
     seen = agent_state.get(key)
     base = set(seen) if isinstance(seen, list) else set()
     agent_state[key] = sorted(base | ids)
+    # Reinsert the session so the map's order is write order:
+    # `_save_injected` trims to the last entries, and a rewritten session
+    # must count as written now, not when it first appeared.
+    state.pop(session_id, None)
     state[session_id] = agent_state
     _save_injected(vault_root, state)
 

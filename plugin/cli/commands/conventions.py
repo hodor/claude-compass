@@ -242,29 +242,35 @@ def _hook_event():
 
 
 def _render_injection(rel, entries):
-    """`(text, injected_ids)` for the fresh entries: one block each in store
+    """`(text, seen_ids)` for the fresh entries: one block each in store
     order until the 600-token cap, then the rest named by id with the fetch
-    command, never silently dropped. A first entry alone past the cap still
-    injects, so no rule's only chance is lost to the cap."""
+    command, never silently dropped. Every id the touch handled comes back
+    as seen, the named overflow included, so the once-per-session promise
+    holds through the cap and a repeat touch injects nothing. A first entry
+    alone past the cap still injects, so no rule's only chance is lost to
+    the cap."""
     lines = [f"Compass conventions for {rel}:"]
     budget = INJECTION_TOKEN_CAP - vaultlib.count_tokens(lines[0])
-    injected = []
+    seen = []
     overflow = []
+    first = True
     for entry in entries:
         block = _entry_block(entry)
         cost = vaultlib.count_tokens(block)
-        if injected and budget < cost:
+        if not first and budget < cost:
             overflow.append(entry)
             continue
+        first = False
         lines.append(block)
         budget -= cost
-        injected.append(entry["id"])
+        seen.append(entry["id"])
     if overflow:
         ids = ", ".join(entry["id"] for entry in overflow)
         lines.append(
             f"More matching conventions: {ids}; fetch them with: compass conventions --for {rel}"
         )
-    return "\n".join(lines), injected
+        seen.extend(entry["id"] for entry in overflow)
+    return "\n".join(lines), seen
 
 
 def _run_hook(args):
@@ -289,8 +295,8 @@ def _run_hook(args):
         fresh = [entry for entry in matches if entry["id"] not in seen]
         if not fresh:
             return 0
-        text, injected = _render_injection(rel, fresh)
-        convlib.remember_injected(vault_root, session_id, agent_id, injected)
+        text, handled = _render_injection(rel, fresh)
+        convlib.remember_injected(vault_root, session_id, agent_id, handled)
         if text:
             sys.stdout.write(json.dumps({
                 "hookSpecificOutput": {
