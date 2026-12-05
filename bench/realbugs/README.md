@@ -115,23 +115,36 @@ set.
 ### Usage
 
 ```
-python bench/realbugs/mine.py candidates --out bench/runs/realbugs/mined-rows.jsonl
+python bench/realbugs/mine.py candidates --repos-list bench/runs/realbugs/live-repos.json \
+    --out bench/runs/realbugs/mined-rows.jsonl
 python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl \
-    --repos bench/external/clones --commands bench/runs/realbugs/mine-commands.json \
+    --repos bench/external/clones --commands-from bench/runs/realbugs/live-repos.json \
     --out bench/runs/realbugs/mining/
 ```
 
 - `candidates` reads GitHub through the `gh` CLI only: `gh api rate_limit`
   first (a spent search budget stops the run before any search call, with a
-  named exit code), then `gh search prs` for merged Python pull requests,
-  `gh pr view` for the base commit and the closing issue references,
-  `gh issue view` for the issue text and opening date, and the pull request
-  files API for the changed files. Nothing is ever written to GitHub.
-  Candidate rows land in `--out` as one JSON object per line; every skipped
-  pull request lands in `<out>.skips.jsonl` with a reason naming the pull
-  request and why it was skipped. A pull request opened on or before the
-  cutoff, one closing no issue or a pre-cutoff issue, and one changing no
-  test file or no source file are all skipped.
+  named exit code), then the pull request search, `gh pr view` for the base
+  commit and the closing issue references, `gh issue view` for the issue
+  text and opening date, and the pull request files API for the changed
+  files. Nothing is ever written to GitHub. Candidate rows land in `--out`
+  as one JSON object per line; every skipped pull request lands in
+  `<out>.skips.jsonl` with a reason naming the pull request and why it was
+  skipped. A pull request opened on or before the cutoff, one closing no
+  issue or a pre-cutoff issue, and one changing no test file or no source
+  file are all skipped.
+- `--repos-list` names a JSON object keyed by `owner/name`, the
+  `bench/runs/realbugs/live-repos.json` shape: SWE-bench-Live's 223
+  repositories, each with its subject count and its test command. With it,
+  the miner runs `gh search prs --repo owner/name --merged --created
+  >cutoff` once per repository, largest repositories first, sleeping
+  `--pause` seconds (default 10) between queries. A 403 or secondary rate
+  limit reply backs off one pause and retries the query once; a repository
+  that stays rate-limited stops the search, the run keeps the candidates
+  already mined, and the stop lands in the skips file. `--target N` stops
+  the search once N candidates are kept. Without `--repos-list` one global
+  search across public Python repositories runs instead, the mode the paced
+  search replaces.
 - A changed file under a `tests/` folder is a test file; every other changed
   file is a source file. The source-file changes become `patch` and the
   test-file changes become `test_patch`, so the fix and its proving test
@@ -146,11 +159,18 @@ python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl
   skipped with its reason; a row is never kept unverified. The copy is
   deleted before the run moves on, and at startup every copy a killed run
   left under the root is deleted first.
-- `--commands` is a JSON file mapping each `owner/name` to its own
-  `{"install": [...], "test": [...]}` argv lists.
+- `--commands-from` names the same live-repos list file: each repository's
+  `install` and `test` entries are shell command strings, split into argv
+  lists and run in order with the copy as the working directory. A
+  repository the list gives no install command installs with
+  `pip install -e .[test]`, its test extras.
 - Kept rows are written by `write_snapshot` as `--out/mined.jsonl`, one
   JSON object per line in the pool's snapshot format: `instance_id`
   (owner__name-issue), `repo`, `base_commit`, `patch`, `test_patch`,
   `problem_statement` and `created_at`. `pool.py build --snapshot --out`
   reads them as the Live collection. The non-kept verdicts land in
   `--out/verify-log.jsonl`, one record per row with its reason.
+
+`tests/test_mine_repos.py` pins the paced per-repository search, its pause,
+backoff and target stop, and the live-repos command mapping, beside the
+checkpointed `tests/test_mine.py` suite.

@@ -1,0 +1,700 @@
+"""Decision tests for the paced repository search of bench/realbugs/mine.py (TASK-488).
+
+The miner's paced search follows one decision, pinned here beside the
+checkpointed `test_mine.py` suite: a search across all public Python
+repositories hit GitHub's secondary rate limit and its scraping warning on
+the first run, so the miner searches a named list of repositories instead:
+
+- `--repos-list FILE` names a JSON object keyed by owner/name, the
+  bench/runs/realbugs/live-repos.json shape, and the search runs
+  `gh search prs --repo owner/name --merged --created >cutoff` once per
+  repository, largest subjects first.
+- The pause between queries is `--pause` seconds, default 10; a 403 or
+  secondary rate limit reply backs off one pause and retries the query once,
+  and a repository that stays rate-limited stops the search, which returns
+  what it mined.
+- `--target N` stops the search once N candidates are kept.
+- `verify --commands-from FILE` reads each repository's install and test
+  command strings from the same live-repos.json shape, and a repository with
+  no install command installs with `pip install -e .[test]`.
+
+Every test runs against a fake gh script and fixture git repositories under
+a temporary folder, never the network.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+import pytest
+
+REALBUGS_DIR = Path(__file__).resolve().parents[1]
+if str(REALBUGS_DIR) not in sys.path:
+    sys.path.insert(0, str(REALBUGS_DIR))
+
+import mine  # noqa: E402
+
+# Canned diffs for the candidate row tests. Each carries its own sentinel so
+# a swap between patch and test_patch is caught even when both are diff text.
+SOURCE_DIFF = (
+    "diff --git a/src/app.py b/src/app.py\n"
+    "--- a/src/app.py\n"
+    "+++ b/src/app.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def f():\n"
+    "-    return 0\n"
+    "+    return 1  # source-fix-sentinel-repos\n"
+)
+TEST_DIFF = (
+    "diff --git a/tests/test_fix.py b/tests/test_fix.py\n"
+    "new file mode 100644\n"
+    "--- /dev/null\n"
+    "+++ b/tests/test_fix.py\n"
+    "@@ -0,0 +1,2 @@\n"
+    "+# proving-test-sentinel-repos\n"
+    "+assert f() == 1\n"
+)
+
+# The fake gh: a Python program the tests install as the gh command. It logs
+# every invocation to FAKE_GH_LOG and answers from FAKE_GH_DATA, so the tests
+# read GitHub only through this script and never the network. The search
+# handler answers per repository from search_by_repo and fails the first
+# search_failures[repo] calls with a secondary rate limit reply; the pr,
+# issue and files maps are keyed repo/number, so two repositories may carry
+# the same pull request number.
+FAKE_GH = r'''import json
+import os
+import sys
+
+args = sys.argv[1:]
+log_path = os.environ["FAKE_GH_LOG"]
+with open(log_path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": args}) + "\n")
+data = json.loads(os.environ["FAKE_GH_DATA"])
+
+
+def emit(value):
+    print(json.dumps(value))
+    raise SystemExit(0)
+
+
+def repo_of(argv):
+    for index, token in enumerate(argv):
+        if token == "--repo" and index + 1 < len(argv):
+            return argv[index + 1]
+    return None
+
+
+def number_of(argv):
+    for token in argv:
+        if token.lstrip("#").isdigit():
+            return token.lstrip("#")
+    return None
+
+
+def search_calls_for(repo):
+    """Search calls already answered for `repo`, the current call included.
+
+    The log line for the call being answered lands before the check, so a
+    repository whose search_failures count is N fails its first N calls.
+    """
+    calls = 0
+    with open(log_path, encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                argv = json.loads(line).get("argv") or []
+            except ValueError:
+                continue
+            if len(argv) >= 2 and argv[:2] == ["search", "prs"] and repo_of(argv) == repo:
+                calls += 1
+    return calls
+
+
+if len(args) >= 2 and args[:2] == ["api", "rate_limit"]:
+    emit(data.get("rate_limit", {"resources": {"search": {"remaining": 10}}}))
+if len(args) >= 2 and args[:2] == ["search", "prs"]:
+    repo = repo_of(args)
+    failures = data.get("search_failures", {}).get(repo, 0)
+    if search_calls_for(repo) <= failures:
+        print("HTTP 403: you have exceeded a secondary rate limit", file=sys.stderr)
+        raise SystemExit(1)
+    emit(data.get("search_by_repo", {}).get(repo, []))
+if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
+    emit(data.get("pr", {}).get(f"{repo_of(args)}/{number_of(args)}", {}))
+if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
+    emit(data.get("issue", {}).get(f"{repo_of(args)}/{number_of(args)}", {}))
+if args and args[0] == "api":
+    for token in args[1:]:
+        if token.startswith("repos/") and token.endswith("/files"):
+            parts = token.rstrip("/").split("/")
+            emit(data.get("files", {}).get(f"{parts[1]}/{parts[2]}/{parts[-2]}", []))
+emit({})
+'''
+
+
+@pytest.fixture
+def scratch():
+    """A unique writable directory, removed after the test.
+
+    Plain default-mode directories, never pytest's 0o700 tmpdir machinery:
+    the sandbox this suite can run under denies access to 0o700 dirs.
+    """
+    base = Path(tempfile.gettempdir()) / "mine488-repos-tests"
+    os.makedirs(base, exist_ok=True)
+    path = base / ("t-" + uuid.uuid4().hex)
+    os.makedirs(path)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def write(path, text):
+    """Write `text` with LF line endings, creating parent folders."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def write_jsonl(path, rows):
+    """Write `rows` as one JSON object per line."""
+    write(path, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+
+
+def git(cwd, *args):
+    """Run git in `cwd` with a fixed identity; return stripped stdout."""
+    command = [
+        "git", "-c", "user.name=tester", "-c", "user.email=tester@example.invalid",
+        "-c", "commit.gpgsign=false", *args,
+    ]
+    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
+
+
+def git_diff(cwd, base_sha, fix_sha, pathspec):
+    """The diff between two commits as git printed it, trailing newline kept.
+
+    A patch text stripped of its final newline is a corrupt patch to
+    `git apply`, so this helper never strips.
+    """
+    command = [
+        "git", "-c", "user.name=tester", "-c", "user.email=tester@example.invalid",
+        "-c", "commit.gpgsign=false", "diff", base_sha, fix_sha, "--", pathspec,
+    ]
+    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout
+
+
+def proving_script(expected):
+    """The fixture project's proving test: a script asserting f() == expected."""
+    return (
+        "import os\n"
+        "import sys\n"
+        "\n"
+        "sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+        "from src.app import f\n"
+        "\n"
+        f"assert f() == {expected}, f\"proving test: f() == {{f()!r}}, expected {expected}\"\n"
+    )
+
+
+def build_fixture_repo(root, name, expected):
+    """A committed repository whose pre-fix commit carries the bug and whose
+    fix commit repairs it and adds the proving test.
+
+    src/app.py returns 1 on the initial commit, then 0 on the pre-fix commit,
+    and 1 again on the fix commit, which also adds tests/test_fix.py, a
+    proving script that asserts f() == `expected`. Returns (repo, base_sha,
+    fix_patch, test_patch), the patches as real `git diff` texts with LF line
+    endings, so they apply cleanly on every platform.
+    """
+    repo = root / name
+    write(repo / "src" / "__init__.py", "")
+    write(repo / "src" / "app.py", "def f():\n    return 1\n")
+    write(repo / "tests" / "__init__.py", "")
+    write(repo / "README.md", "fixture\n")
+    git(repo, "init", "-q")
+    git(repo, "config", "core.autocrlf", "false")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "initial")
+    write(repo / "src" / "app.py", "def f():\n    return 0\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "pre-fix: the bug lives here")
+    base_sha = git(repo, "rev-parse", "HEAD")
+    write(repo / "src" / "app.py", "def f():\n    return 1\n")
+    write(repo / "tests" / "test_fix.py", proving_script(expected))
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "fix: repair the bug and add the proving test")
+    fix_sha = git(repo, "rev-parse", "HEAD")
+    fix_patch = git_diff(repo, base_sha, fix_sha, "src")
+    test_patch = git_diff(repo, base_sha, fix_sha, "tests")
+    return repo, base_sha, fix_patch, test_patch
+
+
+def gh_issue(number, created_at, body):
+    """One linked issue as the fake gh reports it."""
+    return {
+        "number": number, "title": f"Issue {number}",
+        "body": body, "createdAt": created_at,
+    }
+
+
+def search_pr(number, created_at, *, repo, issue=None, files=None):
+    """One search row plus its pr-view, issue and files payloads."""
+    return {
+        "number": number,
+        "title": f"PR {number}",
+        "repository": {"nameWithOwner": repo},
+        "createdAt": created_at,
+        "baseRefOid": "b" * 40,
+        "closingIssuesReferences": [issue] if issue is not None else [],
+        "issue": issue,
+        "files": files if files is not None else [],
+    }
+
+
+def kept_pr(number, repo="owner/name", *, issue=None):
+    """One pull request that passes every candidate filter."""
+    if issue is None:
+        issue = gh_issue(
+            20 + number, "2026-07-15T08:00:00Z", f"Problem for issue {20 + number}",
+        )
+    return search_pr(
+        number, "2026-07-01T00:00:00Z", repo=repo, issue=issue,
+        files=[
+            {"filename": "src/app.py", "patch": SOURCE_DIFF},
+            {"filename": "tests/test_fix.py", "patch": TEST_DIFF},
+        ],
+    )
+
+
+def repos_data(prs_by_repo, *, failures=None, rate_limit=None):
+    """The fake gh data for the paced search.
+
+    search_by_repo answers each repository's search with its rows; the pr,
+    issue and files maps are keyed repo/number, so two repositories may
+    carry the same pull request number.
+    """
+    data = {
+        "rate_limit": {"resources": {"search": {"remaining": 10}}},
+        "search_by_repo": {},
+        "search_failures": {},
+        "pr": {},
+        "issue": {},
+        "files": {},
+    }
+    for repo, prs in prs_by_repo.items():
+        data["search_by_repo"][repo] = prs
+        for pr in prs:
+            number = str(pr["number"])
+            data["pr"][f"{repo}/{number}"] = {
+                "baseRefOid": pr["baseRefOid"],
+                "closingIssuesReferences": pr["closingIssuesReferences"],
+            }
+            if pr["issue"] is not None:
+                issue = pr["issue"]
+                data["issue"][f"{repo}/{issue['number']}"] = issue
+            data["files"][f"{repo}/{number}"] = pr["files"]
+    if failures is not None:
+        data["search_failures"].update(failures)
+    if rate_limit is not None:
+        data["rate_limit"] = rate_limit
+    return data
+
+
+def run_candidates(scratch, data, monkeypatch, *, repos_list=None, pause=0.0,
+                   target=None, sleeps=None):
+    """Run mine.candidates against the fake gh; returns (rows, skips, log)."""
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    kwargs = {"repos_list": repos_list, "pause": pause, "target": target}
+    if sleeps is not None:
+        kwargs["sleep"] = sleeps
+    rows, skips = mine.candidates([sys.executable, str(script)], **kwargs)
+    log = []
+    if log_path.exists():
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                log.append(json.loads(line))
+    return rows, skips, log
+
+
+def searches(log):
+    """The search call argvs, in the order the fake gh answered them."""
+    return [
+        entry["argv"] for entry in log
+        if len(entry["argv"]) >= 2 and entry["argv"][:2] == ["search", "prs"]
+    ]
+
+
+def assert_no_copy_folders(root):
+    """Assert that no copy folder remains under the marked root."""
+    leftovers = [entry for entry in os.listdir(root) if (root / entry).is_dir()]
+    assert not leftovers, f"copy folders left under the marked root: {leftovers}"
+
+
+def test_the_repos_list_search_runs_one_query_per_repository_largest_first(scratch, monkeypatch):
+    """Adversarial where: the paced search still runs one global query, or
+    searches the named repositories in file order instead of largest first,
+    so the richest sources are mined last and the target stop starves the
+    pool. Three repositories with subjects 1, 9 and 5: the search order must
+    be 9, 5, 1, one gh search prs --repo call per repository, no global
+    --language python query, and each call carries --merged and the
+    --created >cutoff filter."""
+    repos_list = {
+        "owner/small": {"subjects": 1, "install": [], "test": ["pytest -rA"]},
+        "owner/big": {"subjects": 9, "install": [], "test": ["pytest -rA"]},
+        "owner/mid": {"subjects": 5, "install": [], "test": ["pytest -rA"]},
+    }
+    rows, skips, log = run_candidates(
+        scratch, repos_data({repo: [] for repo in repos_list}), monkeypatch,
+        repos_list=repos_list,
+    )
+    assert not rows and not skips, (
+        f"an empty search mined something: rows={rows!r} skips={skips!r}"
+    )
+    calls = searches(log)
+    order = ["owner/big", "owner/mid", "owner/small"]
+    assert [call[call.index("--repo") + 1] for call in calls] == order, (
+        f"repositories searched out of largest-first order: "
+        f"{[call[call.index('--repo') + 1] for call in calls]!r}"
+    )
+    for call, repo in zip(calls, order):
+        assert call == [
+            "search", "prs", "--repo", repo, "--merged",
+            "--created", ">2026-06-30",
+            "--json", "number,title,repository,createdAt", "--limit", "1000",
+        ], f"the paced query for {repo} is not the decided search: {call!r}"
+    assert not any("--language" in call for call in calls), (
+        "a global language-filtered search reached GitHub from the paced mode"
+    )
+    assert len(log) >= 1 and log[0]["argv"][:2] == ["api", "rate_limit"], (
+        "the rate limit pre-check must run before the first search"
+    )
+
+
+def test_the_pause_sleeps_once_between_repository_queries(scratch, monkeypatch):
+    """Adversarial where: the pause never sleeps, sleeps before the first
+    query, or sleeps after the last, so queries bunch and the secondary rate
+    limit returns. Three repositories, pause 0.5: the sleeper must record
+    exactly [0.5, 0.5], one pause between each neighbouring pair, and the
+    default pause must stay the decided 10 seconds."""
+    assert mine.SEARCH_PAUSE == 10.0, "the decided default pause moved"
+    repos_list = {
+        "owner/a": {"subjects": 3, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/c": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }
+    sleeps = []
+    rows, skips, _log = run_candidates(
+        scratch, repos_data({repo: [] for repo in repos_list}), monkeypatch,
+        repos_list=repos_list, pause=0.5,
+        sleeps=lambda seconds: sleeps.append(seconds),
+    )
+    assert not rows and not skips
+    assert sleeps == [0.5, 0.5], f"the pause slept the wrong number of times: {sleeps!r}"
+
+
+def test_a_rate_limited_search_backs_off_retries_once_then_stops_cleanly(scratch, monkeypatch):
+    """Adversarial where: a 403 or secondary rate limit reply is retried
+    forever, or treated as a hard failure that throws away the candidates
+    already mined. Three repositories: a's first search fails once and its
+    retry succeeds with a kept candidate; b's search fails twice and stops
+    the run; c is never searched. The run must keep a's row, record b's stop
+    naming the rate limit, and return instead of raising; the backoff sleeps
+    one pause before each retry."""
+    issue_a = gh_issue(21, "2026-07-15T08:00:00Z", "Problem for issue 21")
+    repos_list = {
+        "owner/a": {"subjects": 3, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/c": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }
+    data = repos_data(
+        {
+            "owner/a": [kept_pr(1, repo="owner/a", issue=issue_a)],
+            "owner/b": [],
+            "owner/c": [],
+        },
+        failures={"owner/a": 1, "owner/b": 2},
+    )
+    sleeps = []
+    rows, skips, log = run_candidates(
+        scratch, data, monkeypatch, repos_list=repos_list,
+        pause=1.0, sleeps=lambda seconds: sleeps.append(seconds),
+    )
+    assert [row["instance_id"] for row in rows] == ["owner__a-21"], (
+        f"the run threw away the candidates mined before the stop: {rows!r}"
+    )
+    stops = [skip for skip in skips if skip.get("kind") == "repository"]
+    assert len(stops) == 1 and stops[0]["repo"] == "owner/b", f"stops: {stops!r}"
+    assert "rate" in str(stops[0]["reason"]).lower(), (
+        f"the stop record does not name the rate limit: {stops[0]!r}"
+    )
+    repos_searched = [call[call.index("--repo") + 1] for call in searches(log)]
+    assert repos_searched == ["owner/a", "owner/a", "owner/b", "owner/b"], (
+        f"each rate-limited repository gets exactly one retry: {repos_searched!r}"
+    )
+    assert sleeps == [1.0, 1.0, 1.0], f"the backoff slept the wrong pattern: {sleeps!r}"
+
+
+def test_the_run_stops_at_the_target_count_of_kept_candidates(scratch, monkeypatch):
+    """Adversarial where: the target stop counts searched pull requests
+    instead of kept candidates, or is never checked, so the run mines far
+    past the number the operator asked for. Two repositories, two kept
+    candidates between them, target 1: only the first repository may be
+    searched and exactly one row comes back."""
+    issue_a = gh_issue(31, "2026-07-15T08:00:00Z", "Problem for issue 31")
+    issue_b = gh_issue(32, "2026-07-15T08:00:00Z", "Problem for issue 32")
+    repos_list = {
+        "owner/a": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }
+    data = repos_data({
+        "owner/a": [kept_pr(1, repo="owner/a", issue=issue_a)],
+        "owner/b": [kept_pr(2, repo="owner/b", issue=issue_b)],
+    })
+    rows, skips, log = run_candidates(
+        scratch, data, monkeypatch, repos_list=repos_list, target=1,
+    )
+    assert len(rows) == 1, f"the run mined past its target: {rows!r}"
+    assert rows[0]["repo"] == "owner/a", (
+        f"the kept row is not the first repository's: {rows!r}"
+    )
+    assert not skips, f"the target stop left skip records: {skips!r}"
+    repos_searched = [call[call.index("--repo") + 1] for call in searches(log)]
+    assert repos_searched == ["owner/a"], (
+        f"the search kept going after the target: {repos_searched!r}"
+    )
+
+
+def test_a_spent_search_budget_stops_the_paced_search_before_any_query(scratch, monkeypatch):
+    """Adversarial where: the paced mode skips the rate limit pre-check and
+    searches against a spent budget. The fake gh reports zero search
+    remaining: the run must raise RateLimited naming the rate limit, and no
+    search call may reach the gh command."""
+    repos_list = {"owner/a": {"subjects": 1, "install": [], "test": ["pytest"]}}
+    data = repos_data(
+        {"owner/a": []},
+        rate_limit={"resources": {"search": {"remaining": 0}}},
+    )
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    with pytest.raises(mine.RateLimited) as caught:
+        mine.candidates([sys.executable, str(script)], repos_list=repos_list)
+    assert "rate" in str(caught.value).lower()
+    log = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert not any(
+        len(entry["argv"]) >= 2 and entry["argv"][:2] == ["search", "prs"]
+        for entry in log
+    ), f"a search ran against a spent budget: {[entry['argv'] for entry in log]!r}"
+
+
+def test_a_repos_list_that_is_not_an_object_or_holds_a_bad_key_fails_the_run():
+    """Adversarial where: a repos-list holding a JSON list reads as no
+    repositories, an empty list mines nothing without a word, or a key
+    without a slash is searched as a repository name GitHub cannot resolve,
+    so the run silently mines nothing. All three shapes must raise a
+    RuntimeError naming the problem."""
+    with pytest.raises(RuntimeError) as caught:
+        mine._ordered_repositories(["owner/name"])
+    assert "JSON object" in str(caught.value)
+    with pytest.raises(RuntimeError) as caught:
+        mine._ordered_repositories({})
+    assert "no repositories" in str(caught.value)
+    with pytest.raises(RuntimeError) as caught:
+        mine._ordered_repositories({"no-slash": {"subjects": 1}})
+    assert "owner/name" in str(caught.value)
+
+
+def test_the_candidates_cli_reads_the_repos_list_file(scratch, monkeypatch, capsys):
+    """Adversarial where: --repos-list parses but never reaches the search,
+    so the CLI silently mines nothing while the operator believes the paced
+    search ran. One repository with one kept pull request: the CLI must exit
+    0, write the row, and log exactly the paced per-repository search."""
+    issue = gh_issue(41, "2026-07-15T08:00:00Z", "Problem for issue 41")
+    repos_file = scratch / "live-repos.json"
+    write(repos_file, json.dumps({
+        "owner/a": {"subjects": 1, "install": [], "test": ["pytest -rA"]},
+    }, ensure_ascii=False))
+    data = repos_data({"owner/a": [kept_pr(1, repo="owner/a", issue=issue)]})
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    out = scratch / "mined-rows.jsonl"
+    rc = mine.main([
+        "candidates", "--out", str(out), "--repos-list", str(repos_file),
+        "--pause", "0", "--gh", sys.executable, str(script),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0, f"the CLI run failed: rc={rc} stderr={captured.err!r}"
+    rows = [
+        json.loads(line)
+        for line in out.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(rows) == 1 and rows[0]["repo"] == "owner/a", (
+        f"the written rows: {rows!r}"
+    )
+    log = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    calls = [
+        entry["argv"] for entry in log
+        if len(entry["argv"]) >= 2 and entry["argv"][:2] == ["search", "prs"]
+    ]
+    assert len(calls) == 1, f"the paced search did not run once: {calls!r}"
+    assert calls[0][:6] == [
+        "search", "prs", "--repo", "owner/a", "--merged", "--created",
+    ]
+
+
+def test_verify_reads_the_repository_test_command_from_commands_from(scratch):
+    """Adversarial where: --commands-from parses but the repository's test
+    command never runs, so a row whose proving test would not pass is kept,
+    or the command is read from a different file than the repos list. One
+    fixture row whose proving test fails on the base commit and passes with
+    the fix: the CLI must exit 0, write exactly the kept row, and run the
+    install and test strings the commands-from file names."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(
+        scratch, "repos/owner__name", 1,
+    )
+    repos_dir = scratch / "repos"
+    row = {
+        "instance_id": "owner__name-17",
+        "repo": "owner/name",
+        "base_commit": base_sha,
+        "patch": fix_patch,
+        "test_patch": test_patch,
+        "problem_statement": "Problem for issue 17",
+        "created_at": "2026-07-15T08:00:00Z",
+    }
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, [row])
+    commands_file = scratch / "live-repos.json"
+    write(commands_file, json.dumps({
+        "owner/name": {
+            "subjects": 1,
+            "install": [f'"{sys.executable}" -m compileall -q src'],
+            "test": [f'"{sys.executable}" tests/test_fix.py'],
+        },
+    }, ensure_ascii=False))
+    out_dir = scratch / "mining"
+    root = scratch / "mine-root"
+    root.mkdir()
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(repos_dir),
+        "--commands-from", str(commands_file), "--out", str(out_dir),
+        "--root", str(root),
+    ])
+    assert rc == 0, f"the verify run failed: rc={rc}"
+    snapshot = [
+        json.loads(line)
+        for line in (out_dir / "mined.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(snapshot) == 1, f"the kept snapshot: {snapshot!r}"
+    assert snapshot[0]["instance_id"] == "owner__name-17", (
+        f"the kept row: {snapshot[0]!r}"
+    )
+    assert not (out_dir / "verify-log.jsonl").read_text(encoding="utf-8").strip(), (
+        "a kept row still logged a verdict"
+    )
+    assert_no_copy_folders(root)
+
+
+def test_verify_skips_a_repository_with_no_test_command_in_the_commands_file(scratch):
+    """Adversarial where: a repository with no test command in the
+    commands-from file is verified with a guessed command, so a row the file
+    never proved enters the pool. The row's repository must be skipped with
+    a reason naming the file, and no kept row may be written."""
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, [{
+        "instance_id": "owner__name-17",
+        "repo": "owner/name",
+        "base_commit": "b" * 40,
+        "patch": SOURCE_DIFF,
+        "test_patch": TEST_DIFF,
+        "problem_statement": "Problem for issue 17",
+        "created_at": "2026-07-15T08:00:00Z",
+    }])
+    commands_file = scratch / "live-repos.json"
+    write(commands_file, json.dumps({
+        "owner/name": {"subjects": 1, "install": [], "test": []},
+    }, ensure_ascii=False))
+    out_dir = scratch / "mining"
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(scratch / "repos"),
+        "--commands-from", str(commands_file), "--out", str(out_dir),
+        "--root", str(scratch / "mine-root"),
+    ])
+    assert rc == 0, f"the verify run failed: rc={rc}"
+    assert not (out_dir / "mined.jsonl").read_text(encoding="utf-8").strip(), (
+        "a row without a test command was kept"
+    )
+    verdicts = [
+        json.loads(line)
+        for line in (out_dir / "verify-log.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(verdicts) == 1, f"the verdict log: {verdicts!r}"
+    assert verdicts[0]["verdict"] == "skipped", f"the verdict: {verdicts[0]!r}"
+    assert "owner/name" in str(verdicts[0]["reason"]), (
+        f"the skip does not name the repository: {verdicts[0]!r}"
+    )
+    assert str(commands_file) in str(verdicts[0]["reason"]), (
+        f"the skip does not name the commands file: {verdicts[0]!r}"
+    )
+
+
+def test_a_repository_without_an_install_command_installs_with_pip_editable_test_extras():
+    """Adversarial where: a repository with no install command in the
+    live-repos list is verified without installing, or installs without its
+    test extras, so the proving test fails for a missing dependency and a
+    valid row is silently rejected. The default install must be
+    pip install -e .[test], a missing install key must default the same way,
+    and each shell command string must split into its argv list."""
+    install, test = mine._repository_commands(
+        {"install": [], "test": ["pytest -rA"]},
+    )
+    assert install == [["pip", "install", "-e", ".[test]"]], (
+        f"the default install: {install!r}"
+    )
+    assert test == [["pytest", "-rA"]], f"the test command split: {test!r}"
+    install, test = mine._repository_commands(
+        {"test": ["pytest -q", 'pytest -m "not slow"']},
+    )
+    assert install == [["pip", "install", "-e", ".[test]"]], (
+        f"a missing install key must default the same way: {install!r}"
+    )
+    assert test == [["pytest", "-q"], ["pytest", "-m", "not slow"]], (
+        f"the split: {test!r}"
+    )
+    assert mine._repository_commands({"test": []}) is None, "an empty test list must skip"
+    assert mine._repository_commands(None) is None, "a missing repository must skip"
+    assert mine._repository_commands("not a record") is None, "a non-record must skip"
+    with pytest.raises(RuntimeError) as caught:
+        mine._repository_commands({"install": [[sys.executable]], "test": ["pytest"]})
+    assert "not a command string" in str(caught.value), (
+        f"an argv list where a command string belongs must fail: {caught.value!r}"
+    )
+    with pytest.raises(RuntimeError) as caught:
+        mine._repository_commands({"install": [], "test": "pytest -rA"})
+    assert "not a list" in str(caught.value), (
+        f"a bare string where the command list belongs must fail: {caught.value!r}"
+    )

@@ -9,12 +9,20 @@ files, verifies each candidate's proving test in a throwaway copy (the test
 fails on the base commit and passes with the fix applied), and writes the
 survivors in the pool's snapshot format. Nothing is ever written to GitHub.
 
+The search runs one repository at a time, `gh search prs --repo owner/name
+--merged --created >cutoff`, largest repositories first, with a pause
+between queries and one backoff and retry on a 403 or secondary rate limit
+reply; a repository that stays rate-limited stops the search and the run
+keeps what it mined. Without a repository list the miner falls back to one
+global search across public Python repositories.
+
     python bench/realbugs/mine.py candidates \\
+        --repos-list bench/runs/realbugs/live-repos.json \\
         --out bench/runs/realbugs/mined-rows.jsonl
     python bench/realbugs/mine.py verify \\
         --rows bench/runs/realbugs/mined-rows.jsonl \\
         --repos bench/external/clones \\
-        --commands bench/runs/realbugs/mine-commands.json \\
+        --commands-from bench/runs/realbugs/live-repos.json \\
         --out bench/runs/realbugs/mining/
 
 The verification copy lives under a marked root and is deleted before the
@@ -27,8 +35,11 @@ import argparse
 import json
 import os
 import secrets
+import shlex
+import shutil
 import subprocess
 import sys
+import time
 from datetime import date
 from pathlib import Path, PurePosixPath
 
@@ -53,20 +64,41 @@ DEFAULT_GH_COMMAND = ["gh"]
 # gh CLI's own ceiling.
 SEARCH_LIMIT = 1000
 
+# Seconds slept between one repository's search and the next, and the
+# backoff before the single retry of a rate-limited search.
+SEARCH_PAUSE = 10.0
+
+# The install commands a repository with no install command in the
+# live-repos list runs: an editable install with the package's test extras.
+DEFAULT_INSTALL_COMMANDS = [["pip", "install", "-e", ".[test]"]]
+
 
 class RateLimited(Exception):
     """GitHub's search budget is spent; the run stopped before searching."""
 
 
-def _gh_json(gh_command, *tokens, default):
-    """One read-only gh call's output as JSON; RuntimeError on any failure."""
+class SearchRateLimited(Exception):
+    """One repository's search got a 403 or secondary rate limit reply."""
+
+
+def _gh_run(gh_command, *tokens):
+    """One read-only gh call; the CompletedProcess.
+
+    RuntimeError when the command itself cannot be run. The returncode and
+    stderr stay on the result for the callers that must read them.
+    """
     try:
-        done = subprocess.run(
+        return subprocess.run(
             [*gh_command, *tokens],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     except OSError as error:
         raise RuntimeError(f"the gh command cannot be run: {error}") from error
+
+
+def _gh_json(gh_command, *tokens, default):
+    """One read-only gh call's output as JSON; RuntimeError on any failure."""
+    done = _gh_run(gh_command, *tokens)
     if done.returncode != 0:
         raise RuntimeError(
             f"gh {' '.join(str(token) for token in tokens)} failed: "
@@ -82,6 +114,52 @@ def _gh_json(gh_command, *tokens, default):
             f"gh {' '.join(str(token) for token in tokens)} returned "
             f"unreadable JSON: {error}"
         ) from error
+
+
+def _is_rate_limit_reply(stderr):
+    """True when a failed gh call's stderr is a 403 or secondary limit reply."""
+    text = str(stderr or "").lower()
+    return "403" in text or "secondary rate limit" in text
+
+
+def _search_repository(gh_command, repo, cutoff):
+    """The merged post-cutoff pull requests of one repository.
+
+    Runs `gh search prs --repo REPO --merged --created >CUTOFF`, the paced
+    query the miner runs once per repository. A 403 or secondary rate limit
+    reply raises SearchRateLimited; any other failure raises RuntimeError
+    naming the call; an empty reply reads as no pull requests.
+    """
+    tokens = (
+        "search", "prs", "--repo", repo, "--merged",
+        "--created", f">{cutoff.isoformat()}",
+        "--json", "number,title,repository,createdAt",
+        "--limit", str(SEARCH_LIMIT),
+    )
+    done = _gh_run(gh_command, *tokens)
+    if done.returncode != 0:
+        if _is_rate_limit_reply(done.stderr):
+            raise SearchRateLimited(
+                f"the search of repository {repo} got a 403 or secondary "
+                f"rate limit reply: {done.stderr.strip()}"
+            )
+        raise RuntimeError(
+            f"gh search prs --repo {repo} failed: {done.stderr.strip()}"
+        )
+    text = done.stdout.strip()
+    if not text:
+        return []
+    try:
+        payload = json.loads(text)
+    except ValueError as error:
+        raise RuntimeError(
+            f"gh search prs --repo {repo} returned unreadable JSON: {error}"
+        ) from error
+    if not isinstance(payload, list):
+        raise RuntimeError(
+            f"gh search prs --repo {repo} returned no pull request list"
+        )
+    return payload
 
 
 def _search_exhausted(gh_command):
@@ -114,48 +192,64 @@ def _skip(pr_number, repo, reason):
     }
 
 
-def candidates(gh_command, *, cutoff=CUTOFF):
-    """Mine merged post-cutoff pull requests that close a post-cutoff issue.
+def _ordered_repositories(repos_list):
+    """Repository names ordered largest first: most subjects, then name.
 
-    Reads GitHub only through `gh_command`, a list of argv tokens naming the
-    gh CLI: `gh api rate_limit` is checked before anything else (a spent
-    search budget raises RateLimited before any search call), then
-    `gh search prs` for merged Python pull requests, `gh pr view` for the
-    base commit and the closing issue references, `gh issue view` for the
-    issue text and opening date, and the pull request files API for the
-    changed files. Nothing is ever written to GitHub.
-
-    Returns `(rows, skips)`. Each row is one merged pull request that passed
-    every filter: `instance_id` (owner__name-issue, naming the linked issue
-    gh reported), `repo` (the owner/name), `base_commit`, `patch` (only the
-    source-file changes), `test_patch` (only the test-file changes),
-    `problem_statement` (the linked issue's text) and `created_at` (the
-    issue's opening date as gh reported it). Each skip is a dict whose
-    non-empty reason names the pull request and why it was skipped: opened
-    on or before the cutoff, closing no issue, closing an issue opened on or
-    before the cutoff, changing no test file or no source file, carrying a
-    changed file whose diff has no readable filename, or an issue an earlier
-    pull request in the same search already mined.
+    The live-repos list carries each repository's subject count from
+    SWE-bench-Live's rows; the miner searches the repositories that gave the
+    most subjects first, so the target count fills from the richest sources.
+    A key that is not an owner/name fails the run instead of searching a
+    repository GitHub cannot resolve.
     """
-    rows = []
-    skips = []
-    if _search_exhausted(gh_command):
-        raise RateLimited(
-            "GitHub search rate limit exhausted: gh api rate_limit reports "
-            "no search budget left, so no search ran; wait for the limit to "
-            "reset and run the miner again"
-        )
-    search = _gh_json(
-        gh_command, "search", "prs", "is:public", "--merged",
-        "--language", "python", "--sort", "created", "--order", "desc",
-        "--json", "number,title,repository,createdAt",
-        "--limit", str(SEARCH_LIMIT),
-        default=[],
-    )
-    if not isinstance(search, list):
-        raise RuntimeError("gh search prs returned no pull request list")
-    seen_issues = set()
+    if not isinstance(repos_list, dict):
+        raise RuntimeError("the repository list does not hold a JSON object")
+    if not repos_list:
+        raise RuntimeError("the repository list holds no repositories")
+    entries = []
+    for repo, record in repos_list.items():
+        if not isinstance(repo, str) or "/" not in repo:
+            raise RuntimeError(
+                f"the repository list holds a key {repo!r} that is not an "
+                f"owner/name"
+            )
+        subjects = record.get("subjects") if isinstance(record, dict) else None
+        size = subjects if isinstance(subjects, int) else 0
+        entries.append((size, repo))
+    entries.sort(key=lambda pair: (-pair[0], pair[1]))
+    return [repo for _size, repo in entries]
+
+
+def _pause_between_queries(sleep, pause):
+    """Sleep `pause` seconds when a positive pause is configured."""
+    if pause is not None and pause > 0:
+        sleep(pause)
+
+
+def _repository_stop(repo, error):
+    """One stop record for a repository whose search stayed rate-limited."""
+    return {
+        "kind": "repository",
+        "repo": repo,
+        "reason": f"repository {repo}: the search stayed rate-limited after "
+                  f"one backoff and retry ({error}), so the miner stopped "
+                  f"and kept the candidates already mined",
+    }
+
+
+def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, target):
+    """Mine the pull requests of one search into rows and skips.
+
+    Runs the per-pull-request filters: a pull request opened on or before
+    the cutoff, one closing no issue or a pre-cutoff issue, one changing no
+    test file or no source file, one carrying a changed file whose diff has
+    no readable filename, and an issue an earlier pull request already mined
+    are each skipped with a reason naming the pull request; every survivor
+    becomes one row. Returns True when `target` names a count and the kept
+    rows reached it, so the caller stops before its next query.
+    """
     for pr in search:
+        if target is not None and len(rows) >= target:
+            return True
         if not isinstance(pr, dict):
             continue
         number = pr.get("number")
@@ -285,6 +379,88 @@ def candidates(gh_command, *, cutoff=CUTOFF):
             "problem_statement": issue.get("body") or "",
             "created_at": issue.get("createdAt"),
         })
+    return False
+
+
+def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
+               pause=SEARCH_PAUSE, target=None, sleep=None):
+    """Mine merged post-cutoff pull requests that close a post-cutoff issue.
+
+    Reads GitHub only through `gh_command`, a list of argv tokens naming the
+    gh CLI: `gh api rate_limit` is checked before anything else (a spent
+    search budget raises RateLimited before any search call). With
+    `repos_list`, a mapping of owner/name to repository records in the
+    live-repos.json shape, the miner runs `gh search prs --repo owner/name
+    --merged --created >cutoff` once per repository, largest repositories
+    first, sleeping `pause` seconds between queries; `sleep` replaces
+    time.sleep, so a test can pass its own sleeper. A 403 or secondary rate
+    limit reply backs off one pause and retries the query once; a repository
+    that stays rate-limited stops the search, its `kind: repository` skip
+    record names it, and the run keeps what it mined. The search stops as
+    soon as `target` kept candidates exist. Without `repos_list` one global
+    search across public Python repositories runs instead. Each pull request
+    then takes `gh pr view` for the base commit and the closing issue
+    references, `gh issue view` for the issue text and opening date, and the
+    pull request files API for the changed files. Nothing is ever written to
+    GitHub.
+
+    Returns `(rows, skips)`. Each row is one merged pull request that passed
+    every filter: `instance_id` (owner__name-issue, naming the linked issue
+    gh reported), `repo` (the owner/name), `base_commit`, `patch` (only the
+    source-file changes), `test_patch` (only the test-file changes),
+    `problem_statement` (the linked issue's text) and `created_at` (the
+    issue's opening date as gh reported it). Each skip is a dict whose
+    non-empty reason names what was skipped and why: a pull request opened
+    on or before the cutoff, closing no issue, closing an issue opened on or
+    before the cutoff, changing no test file or no source file, carrying a
+    changed file whose diff has no readable filename, or an issue an earlier
+    pull request already mined; a repository stop record carries
+    `kind: repository`.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    rows = []
+    skips = []
+    if _search_exhausted(gh_command):
+        raise RateLimited(
+            "GitHub search rate limit exhausted: gh api rate_limit reports "
+            "no search budget left, so no search ran; wait for the limit to "
+            "reset and run the miner again"
+        )
+    seen_issues = set()
+    if repos_list is None:
+        search = _gh_json(
+            gh_command, "search", "prs", "is:public", "--merged",
+            "--language", "python", "--sort", "created", "--order", "desc",
+            "--json", "number,title,repository,createdAt",
+            "--limit", str(SEARCH_LIMIT),
+            default=[],
+        )
+        if not isinstance(search, list):
+            raise RuntimeError("gh search prs returned no pull request list")
+        _mine_pull_requests(
+            gh_command, search, cutoff, seen_issues, rows, skips, target,
+        )
+        return rows, skips
+    for index, repo in enumerate(_ordered_repositories(repos_list)):
+        if target is not None and len(rows) >= target:
+            break
+        if index:
+            _pause_between_queries(sleep, pause)
+        try:
+            search = _search_repository(gh_command, repo, cutoff)
+        except SearchRateLimited as error:
+            _pause_between_queries(sleep, pause)
+            try:
+                search = _search_repository(gh_command, repo, cutoff)
+            except SearchRateLimited:
+                skips.append(_repository_stop(repo, error))
+                break
+        reached = _mine_pull_requests(
+            gh_command, search, cutoff, seen_issues, rows, skips, target,
+        )
+        if reached:
+            break
     return rows, skips
 
 
@@ -308,6 +484,17 @@ def _run(command, cwd):
         )
     except OSError as error:
         raise RuntimeError(f"{command!r} cannot be run: {error}") from error
+
+
+def _clear_bytecode(copy):
+    """Remove compiled caches from the copy so the next test run reads the
+    patched sources. Python and pytest reuse a cached module when the
+    source's size and modification second match the cache, which a same-size
+    fix applied within the same second does."""
+    for name in ("__pycache__", ".pytest_cache"):
+        for cache in Path(copy).rglob(name):
+            if cache.is_dir() and not cache.is_symlink():
+                shutil.rmtree(cache, ignore_errors=True)
 
 
 def _apply_patch(copy, patch_text):
@@ -351,8 +538,15 @@ def _sweep_patch_files(root):
             pass
 
 
-def verify(row, repos_dir, *, root, install_command, test_command):
-    """Verify one candidate's proving test in a throwaway copy.
+def _command_label(total, index, name):
+    """`the install command` for one command, `install command i of n` for many."""
+    if total == 1:
+        return f"the {name} command"
+    return f"{name} command {index + 1} of {total}"
+
+
+def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
+    """Run one candidate's verification with each repository command list.
 
     At the start, every direct-child copy folder under `root` with no live
     progress entry is deleted, so a killed run leaves nothing for the next,
@@ -360,15 +554,16 @@ def verify(row, repos_dir, *, root, install_command, test_command):
     `root` is a marked root, created and marked here when it does not exist.
     Refuses, before anything is written, a root inside a git work tree and a
     clones folder inside the root, which the startup sweep would delete.
-    Then the row's repository is cloned from `repos_dir`, the row's
-    `repo` with "/" mapped to "__", at `base_commit`, the test patch is
-    applied, `install_command` and `test_command` run with the copy as the
-    working directory, and the fix patch is applied before the second test
-    run. A test that passes on the base commit is rejected as not proving
-    the fix; a test that still fails with the fix applied is rejected; an
-    environment that cannot be built is skipped with its reason; a test that
-    fails before and passes after is kept. The copy is removed before
-    returning and the source repository is never modified.
+    Then the row's repository is cloned from `repos_dir` (the row's `repo`
+    with "/" mapped to "__") at `base_commit`, the test patch is applied,
+    every install command must pass, the test commands run with the copy as
+    the working directory (any failing command is the bug showing), the fix
+    patch is applied, and every test command must pass after it. A test that
+    passes on the base commit is rejected as not proving the fix; a test
+    that still fails with the fix applied is rejected; an environment that
+    cannot be built is skipped with its reason; a test that fails before and
+    passes after is kept. The copy is removed before returning and the
+    source repository is never modified.
 
     Returns {"verdict": "kept" | "rejected" | "skipped", "reason": str or
     None}.
@@ -420,21 +615,28 @@ def verify(row, repos_dir, *, root, install_command, test_command):
                 "skipped",
                 f"the proving test patch does not apply on the base commit: {error}",
             )
-        try:
-            installed = _run(install_command, copy)
-        except RuntimeError as error:
-            return _verdict("skipped", f"the install command cannot run: {error}")
-        if installed.returncode != 0:
-            return _verdict(
-                "skipped",
-                f"the install command failed with exit code "
-                f"{installed.returncode}: {_tail(installed.stderr)}",
-            )
-        try:
-            before = _run(test_command, copy)
-        except RuntimeError as error:
-            return _verdict("skipped", f"the proving test cannot run: {error}")
-        if before.returncode == 0:
+        for index, install_command in enumerate(install_commands):
+            label = _command_label(len(install_commands), index, "install")
+            try:
+                installed = _run(install_command, copy)
+            except RuntimeError as error:
+                return _verdict("skipped", f"{label} cannot run: {error}")
+            if installed.returncode != 0:
+                return _verdict(
+                    "skipped",
+                    f"{label} failed with exit code "
+                    f"{installed.returncode}: {_tail(installed.stderr)}",
+                )
+        before_failed = False
+        for test_command in test_commands:
+            try:
+                before = _run(test_command, copy)
+            except RuntimeError as error:
+                return _verdict("skipped", f"the proving test cannot run: {error}")
+            if before.returncode != 0:
+                before_failed = True
+                break
+        if not before_failed:
             return _verdict(
                 "rejected",
                 "the proving test passes on the base commit before the fix, "
@@ -446,25 +648,43 @@ def verify(row, repos_dir, *, root, install_command, test_command):
             return _verdict(
                 "skipped", f"the fix patch does not apply on the base commit: {error}",
             )
-        try:
-            after = _run(test_command, copy)
-        except RuntimeError as error:
-            return _verdict(
-                "skipped", f"the proving test cannot run after the fix: {error}",
-            )
-        if after.returncode == 0:
-            return _verdict("kept", None)
-        return _verdict(
-            "rejected",
-            f"the proving test still fails after the fix applies (exit code "
-            f"{after.returncode}): {_tail(after.stderr)}",
-        )
+        _clear_bytecode(copy)
+        for test_command in test_commands:
+            try:
+                after = _run(test_command, copy)
+            except RuntimeError as error:
+                return _verdict(
+                    "skipped", f"the proving test cannot run after the fix: {error}",
+                )
+            if after.returncode != 0:
+                return _verdict(
+                    "rejected",
+                    f"the proving test still fails after the fix applies (exit code "
+                    f"{after.returncode}): {_tail(after.stderr)}",
+                )
+        return _verdict("kept", None)
     finally:
         if copy.exists():
             try:
                 sandbox.discard(copy, root=root)
             except (OSError, sandbox.Refused):
                 sandbox._remove_tree(copy)
+
+
+def verify(row, repos_dir, *, root, install_command, test_command):
+    """Verify one candidate's proving test in a throwaway copy.
+
+    `install_command` and `test_command` are single argv token lists, run
+    with the copy as the working directory. The root discipline, the verdict
+    rules and the cleanup are `_verify_procedure`'s; the CLI calls it with
+    every install and test command the repository's live-repos entry names.
+    Returns {"verdict": "kept" | "rejected" | "skipped", "reason": str or
+    None}.
+    """
+    return _verify_procedure(
+        row, repos_dir, root=root,
+        install_commands=[install_command], test_commands=[test_command],
+    )
 
 
 def write_snapshot(rows, out_dir):
@@ -509,43 +729,95 @@ def _write_jsonl(path, rows):
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def _is_argv_list(value):
-    """True when `value` is a non-empty list of strings: a command argv."""
-    return isinstance(value, list) and bool(value) and all(
-        isinstance(token, str) for token in value
-    )
+def _read_json_object(path):
+    """One JSON object file; RuntimeError when it is unreadable or not an object."""
+    with open(path, encoding="utf-8") as handle:
+        try:
+            payload = json.load(handle)
+        except ValueError as error:
+            raise RuntimeError(f"{path}: unreadable JSON: {error}") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{path} does not hold a JSON object")
+    return payload
+
+
+def _split_commands(commands):
+    """One argv list per shell command string.
+
+    `commands` is a live-repos list's `install` or `test` entry: a list of
+    shell command strings. A missing entry reads as no commands; a blank
+    string drops; any other shape fails the run naming the entry, so a
+    command the file never meant is never run and one the file did mean is
+    never silently dropped.
+    """
+    if commands is None:
+        return []
+    if not isinstance(commands, list):
+        raise RuntimeError(
+            f"the command list {commands!r} is not a list of command strings"
+        )
+    argv_lists = []
+    for command in commands:
+        if not isinstance(command, str):
+            raise RuntimeError(
+                f"the command entry {command!r} is not a command string"
+            )
+        if not command.strip():
+            continue
+        try:
+            argv_lists.append(shlex.split(command))
+        except ValueError as error:
+            raise RuntimeError(
+                f"the command {command!r} is not splittable: {error}"
+            ) from error
+    return argv_lists
+
+
+def _repository_commands(record):
+    """One repository's argv command lists, or None when it names no test command.
+
+    The live-repos list carries `install` and `test` as lists of shell
+    command strings; each is split into an argv list. A repository with no
+    install command installs with `pip install -e .[test]`, its test extras.
+    """
+    if not isinstance(record, dict):
+        return None
+    install = _split_commands(record.get("install"))
+    if not install:
+        install = list(DEFAULT_INSTALL_COMMANDS)
+    test = _split_commands(record.get("test"))
+    if not test:
+        return None
+    return install, test
 
 
 def _verify_rows(rows_path, repos_dir, commands_path, root):
-    """Verify every candidate row; returns (kept rows, non-kept verdict records)."""
-    with open(commands_path, encoding="utf-8") as handle:
-        commands = json.load(handle)
-    if not isinstance(commands, dict):
-        raise RuntimeError(f"{commands_path} does not hold a JSON object")
+    """Verify every candidate row; returns (kept rows, non-kept verdict records).
+
+    `commands_path` is the live-repos list, read through `--commands-from`:
+    each repository's `install` and `test` command strings become argv lists
+    by `_repository_commands`, every install command must pass and every
+    test command runs in order, and a row whose repository names no test
+    command is skipped with its reason.
+    """
+    commands = _read_json_object(commands_path)
     kept = []
     verdicts = []
     for row in _read_jsonl(rows_path):
         instance_id = row.get("instance_id")
         repo = row.get("repo")
-        mapped = commands.get(repo)
-        if not isinstance(mapped, dict):
+        resolved = _repository_commands(commands.get(repo))
+        if resolved is None:
             verdicts.append({
                 "instance_id": instance_id, "repo": repo, "verdict": "skipped",
-                "reason": f"no install or test command is mapped for "
-                          f"{repo!r} in {commands_path}",
+                "reason": f"no test command is mapped for {repo!r} in "
+                          f"{commands_path}",
             })
             continue
-        install = mapped.get("install")
-        test = mapped.get("test")
-        if not _is_argv_list(install) or not _is_argv_list(test):
-            verdicts.append({
-                "instance_id": instance_id, "repo": repo, "verdict": "skipped",
-                "reason": f"the commands for {repo!r} lack argv lists for "
-                          f"install and test",
-            })
-            continue
-        result = verify(
-            row, repos_dir, root=root, install_command=install, test_command=test,
+        install_commands, test_commands = resolved
+        result = _verify_procedure(
+            row, repos_dir, root=root,
+            install_commands=install_commands, test_commands=test_commands,
         )
         if result["verdict"] == "kept":
             kept.append(row)
@@ -580,6 +852,21 @@ def _build_parser():
         "--cutoff", default=CUTOFF.isoformat(),
         help="mining cutoff, YYYY-MM-DD (default: %(default)s)",
     )
+    candidates_parser.add_argument(
+        "--repos-list", default=None,
+        help="JSON file keyed by owner/name with each repository's subjects "
+             "count, the live-repos.json shape; when given, the miner "
+             "searches one repository at a time, largest first, with "
+             "--pause seconds between queries (default: one global search)",
+    )
+    candidates_parser.add_argument(
+        "--pause", type=float, default=SEARCH_PAUSE,
+        help="seconds slept between repository queries (default: %(default)s)",
+    )
+    candidates_parser.add_argument(
+        "--target", type=int, default=None,
+        help="stop after keeping this many candidates (default: no limit)",
+    )
     verify_parser = verbs.add_parser(
         "verify",
         help="verify candidate rows in throwaway copies and write the kept snapshot",
@@ -592,9 +879,11 @@ def _build_parser():
         help="folder of local clones; owner/name lives at DIR/owner__name",
     )
     verify_parser.add_argument(
-        "--commands", required=True,
-        help="JSON file mapping owner/name to "
-             '{"install": [...], "test": [...]} argv lists',
+        "--commands-from", required=True,
+        help="JSON file keyed by owner/name with each repository's install "
+             "and test command strings, the live-repos.json shape; a "
+             "repository with no install command installs with "
+             "pip install -e .[test]",
     )
     verify_parser.add_argument(
         "--out", required=True,
@@ -617,19 +906,35 @@ def main(argv=None):
     try:
         if args.verb == "candidates":
             cutoff = date.fromisoformat(args.cutoff)
-            rows, skips = candidates(args.gh, cutoff=cutoff)
+            if args.target is not None and args.target < 1:
+                raise ValueError("--target must be at least 1 when given")
+            repos_list = None
+            if args.repos_list:
+                repos_list = _read_json_object(args.repos_list)
+            rows, skips = candidates(
+                args.gh, cutoff=cutoff, repos_list=repos_list,
+                pause=args.pause, target=args.target,
+            )
             _write_jsonl(args.out, rows)
             skips_path = (
                 Path(args.skips)
                 if args.skips else Path(args.out).with_suffix(".skips.jsonl")
             )
             _write_jsonl(skips_path, skips)
+            pull_skips = sum(1 for skip in skips if skip.get("kind") != "repository")
+            repo_stops = len(skips) - pull_skips
             print(
-                f"mine: {len(rows)} candidates kept, {len(skips)} pull "
-                f"requests skipped; rows in {args.out}, skips in {skips_path}"
+                f"mine: {len(rows)} candidates kept, {pull_skips} pull "
+                f"requests skipped, {repo_stops} repository searches stopped; "
+                f"rows in {args.out}, skips in {skips_path}"
             )
+            for skip in skips:
+                if skip.get("kind") == "repository":
+                    print(f"mine: {skip['reason']}", file=sys.stderr)
             return 0
-        kept, verdicts = _verify_rows(args.rows, args.repos, args.commands, args.root)
+        kept, verdicts = _verify_rows(
+            args.rows, args.repos, args.commands_from, args.root,
+        )
         written = write_snapshot(kept, args.out)
         verdicts_path = (
             Path(args.verdicts)
