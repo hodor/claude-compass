@@ -49,6 +49,7 @@ A session starts only when `git status` reports `plugin/` clean (and, with `plug
 | Status | Evidence |
 |---|---|
 | `usage-limit` | a `rate_limit_event` with status `rejected`; or a `result` event with `api_error` `usage_limit_reached`; or exit 1 with empty stdout and a newest project transcript, written since the session started, whose last entry has `isApiErrorMessage` true |
+| `model-unreachable` | the last `result` event is an error with an empty `modelUsage` and no `api_error_status`: no request got an HTTP answer, as when the sandbox sign-in has expired. `ablation.py run` stops on it with exit 4; sign the sandbox config in again (`CLAUDE_CONFIG_DIR=~/.compass/overhead/claude-config claude auth login`) and run the same command to resume |
 | `done` | exit 0 and the last `result` event is not an error |
 | `failed` | anything else |
 

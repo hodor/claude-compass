@@ -59,6 +59,8 @@ def _events(reply, mode, cwd):
     totals = (10, 5, 100, 20)
     if mode == "limit":
         return fake_claude.events_for("limit_api_error", cwd), 1
+    if mode == "signed_out":
+        return fake_claude.events_for("signed_out", cwd), 1
     if mode == "error":
         return fake_claude.events_for("error_result_other", cwd), 1
     if mode == "crash":

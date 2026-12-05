@@ -68,6 +68,7 @@ SESSIONS = ("review-style", "review-correctness", "tester-post", "validator")
 LANGS = ("python", "go")
 
 EXIT_USAGE_LIMIT = 3
+EXIT_MODEL_UNREACHABLE = 4
 SESSION_TIMEOUT = 2400
 COMMAND_TIMEOUT = 900
 LINE_WINDOW = 3
@@ -85,6 +86,10 @@ class Refused(Exception):
 
 class UsageLimit(Exception):
     """A session ended at the subscription's usage limit."""
+
+
+class ModelUnreachable(Exception):
+    """A session ended before any model answered; every later session would too."""
 
 
 class SessionFailed(Exception):
@@ -741,6 +746,8 @@ def run_station_session(station, folder, prompt, *, private_root=None, claude_cm
     )
     if result.status == launch.USAGE_LIMIT:
         raise UsageLimit("usage limit reached%s" % (" (resets at %s)" % result.resets_at if result.resets_at else ""))
+    if result.status == launch.MODEL_UNREACHABLE:
+        raise ModelUnreachable("%s session reached no model" % station)
     if result.status != launch.DONE:
         raise SessionFailed("%s session exited %s" % (station, result.returncode))
     if tokens is not None:
@@ -1054,6 +1061,7 @@ def run(args, *, claude_cmd=None):
         print("%s %s %s caught=%s" % (task.key, task.letter, station, result["caught"]), file=sys.stderr)
 
     halted = None
+    unreachable = None
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = [pool.submit(one, item) for item in jobs]
         for future in futures:
@@ -1061,6 +1069,8 @@ def run(args, *, claude_cmd=None):
                 future.result()
             except UsageLimit as error:
                 halted = error
+            except ModelUnreachable as error:
+                unreachable = error
             except SessionFailed as error:
                 print("session failed: %s" % error, file=sys.stderr)
             except Exception as error:  # one station's judging error leaves the rest of the batch running
@@ -1068,6 +1078,10 @@ def run(args, *, claude_cmd=None):
     if halted is not None:
         print("usage limit: %s; run the same command again to resume" % halted, file=sys.stderr)
         return EXIT_USAGE_LIMIT
+    if unreachable is not None:
+        print("model unreachable: %s; sign the sandbox Claude config in again, then run the same command "
+              "to resume" % unreachable, file=sys.stderr)
+        return EXIT_MODEL_UNREACHABLE
     print(render_report(data))
     return 0
 

@@ -582,6 +582,27 @@ def test_a_usage_limit_raises_usage_limit(fake_reply, tmp_path):
                                      claude_cmd=fake_reply.command)
 
 
+def test_a_session_that_reaches_no_model_raises_model_unreachable_not_session_failed(fake_reply, tmp_path):
+    """Adversarial where: an expired sign-in fails every session in a fraction
+    of a second; counted as one station's failure, a whole batch would exit 0
+    with every station left pending."""
+    fake_reply.mode("signed_out")
+    folder = tmp_path / "work"
+    folder.mkdir()
+    with pytest.raises(ablation.ModelUnreachable):
+        ablation.run_station_session("validator", folder, "x", private_root=tmp_path / "private",
+                                     claude_cmd=fake_reply.command)
+
+
+def test_a_server_error_stays_a_session_failure(fake_reply, tmp_path):
+    fake_reply.mode("error")
+    folder = tmp_path / "work"
+    folder.mkdir()
+    with pytest.raises(ablation.SessionFailed):
+        ablation.run_station_session("validator", folder, "x", private_root=tmp_path / "private",
+                                     claude_cmd=fake_reply.command)
+
+
 def test_out_inside_a_git_work_tree_is_refused(project, capsys):
     repo, _pre, _build = project
     code = ablation.main(["run", "--projects-root", str(repo.parent), "--out", str(repo / "out"),

@@ -228,6 +228,8 @@ CLASSIFICATION = [
     ("limit_api_error_other_subtype", "usage-limit"),
     ("limit_silent", "usage-limit"),
     ("transient_429", "failed"),
+    ("signed_out", "model-unreachable"),
+    ("server_error_before_any_token", "failed"),
     ("error_result_other", "failed"),
     ("subtype_lookalike", "failed"),
     ("crash", "failed"),
