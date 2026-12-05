@@ -37,6 +37,17 @@ refuse the run with a message naming why, before any child starts. There is
 no setting that runs a dispatch in the checkout. A refused run writes no
 route row, because nothing ran.
 
+A child that exits 0 is measured against the task's own `files:` list in the
+plan. `scope_check` reads every changed, added, renamed and deleted path from
+`git status` in the child's worktree. Any path outside the list fails the run
+and is named in the printed header; any deletion under `.compass/` fails it
+whatever the list declares; a task whose list is empty may change nothing. A
+missing plan, a task line that names no files field, and a git command that
+cannot answer all leave the run unmeasured, recorded as `scope: unknown` and
+failed, because passing a run nobody measured is the defect this check
+exists to catch. The scope state is written on the final route row when the
+run changed anything or did not pass, and on the result and header always.
+
 An isolated child gets an allowlisted environment rather than the whole
 process environment: the variables an interpreter and a shell need to start,
 the chosen family's own credential variable, and every `COMPASS_*` value.
@@ -60,6 +71,7 @@ import uuid
 from pathlib import Path
 
 import modelslib
+import planlib
 import proctree
 import routinglib
 import stationlib
@@ -153,6 +165,16 @@ FAILURE_TIMEOUT = "timeout"
 FAILURE_EXIT = "exit"
 FAILURE_ABSENT = "absent"
 FAILURE_DISPATCHER = "dispatcher"
+
+# Scope results for a child that exited 0: every changed path is inside the
+# task's files, at least one is not, or the worktree's changes could not be
+# measured.
+SCOPE_OK = "ok"
+SCOPE_FAILED = "failed"
+SCOPE_UNKNOWN = "unknown"
+
+# The `files:` field of a task line, as an inline list.
+_TASK_FILES = re.compile(r"(?:^|[\s,])files:\s*\[([^\]]*)\]")
 
 # The frontmatter line naming an agent's tools.
 _AGENT_TOOLS = re.compile(r"^tools:\s*(.+)$", re.MULTILINE)
@@ -659,6 +681,174 @@ def git_head(project_root):
     return _text(proc.stdout).strip() or None
 
 
+def task_files(text, task):
+    """The `files:` list of `task` in a plan's text, or None when the text
+    names no such task line.
+
+    A task line with an empty `files: []` yields the empty list, which
+    permits no change. A task line that carries no `files:` field at all is
+    read the same way, because a task that declares no files may write none.
+    The first task line with the id counts, as it does elsewhere in the CLI,
+    and fenced code is ignored. Never raises.
+    """
+    if not isinstance(text, str):
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped, _unterminated = vaultlib.strip_fenced_code(text)
+    wanted = str(task).strip().upper() if isinstance(task, str) else ""
+    for line in stripped.split("\n"):
+        match = planlib.TASK_LINE.match(line)
+        if not match or match.group(1).strip().upper() != wanted:
+            continue
+        found = _TASK_FILES.findall(line)
+        if not found:
+            return []
+        names = vaultlib._split_inline_list(found[-1])
+        return [name.strip() for name in names if name.strip()]
+    return None
+
+
+def _normalize_path(value):
+    """A repository-relative path with forward slashes and no leading `./`."""
+    path = str(value).replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _path_key(value):
+    """The key two path spellings are compared by. Windows paths are
+    case-insensitive; other platforms keep their case."""
+    path = _normalize_path(value)
+    return path.casefold() if os.name == "nt" else path
+
+
+def _is_vault_path(path):
+    """True for a path at or under the vault directory."""
+    path = _normalize_path(path)
+    return path == ".compass" or path.startswith(".compass/")
+
+
+def _status_paths(worktree):
+    """`[(path, deleted)]` for every worktree change, or None when git cannot
+    report them.
+
+    `git status --porcelain=v1 -z` names one path per entry, and a rename or
+    copy names the new path then the original. A copy keeps its original, so
+    only a rename marks the second path deleted. Paths are used verbatim, so
+    spaces and non-ASCII names need no unquoting.
+    """
+    proc = _git(worktree, "status", "--porcelain=v1", "-z",
+                "--untracked-files=all")
+    if proc is None or proc.returncode != 0:
+        return None
+    tokens = _text(proc.stdout).split("\0")
+    paths = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token or len(token) < 4 or token[2] != " ":
+            continue
+        code = token[:2]
+        paths.append((token[3:], "D" in code))
+        if code[0] in "RC" or code[1] in "RC":
+            original = tokens[index] if index < len(tokens) else ""
+            index += 1
+            if original and code[0] == "R":
+                paths.append((original, True))
+    return paths
+
+
+def _phrase(paths):
+    """The paths as one readable clause, each quoted so a space is visible."""
+    names = [f"'{path}'" for path in paths]
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def scope_check(worktree, task, plan=None, files=None):
+    """Measure a finished child's worktree against the task's `files:` list.
+
+    Returns `{"scope", "paths", "message"}`. `scope` is `ok` when every
+    changed path is declared and no `.compass/` file was deleted, `failed`
+    when a path is outside the list or a `.compass/` file was deleted, and
+    `unknown` when the task's declaration or the worktree's status cannot be
+    read. `paths` is the offending paths on a failure and every changed path
+    on a success. `files` supplies the declaration directly for a caller that
+    already read it; otherwise `plan` names the file to read. Never raises.
+    """
+    if files is None:
+        if not plan:
+            return {
+                "scope": SCOPE_UNKNOWN,
+                "paths": [],
+                "message": (f"no plan file names {task}'s files, so this run "
+                            f"cannot be measured"),
+            }
+        try:
+            text = Path(plan).read_text(encoding="utf-8-sig")
+        except (OSError, ValueError) as exc:
+            return {
+                "scope": SCOPE_UNKNOWN,
+                "paths": [],
+                "message": (f"the plan file {plan} cannot be read ({exc}), so "
+                            f"this run cannot be measured"),
+            }
+        files = task_files(text, task)
+        if files is None:
+            return {
+                "scope": SCOPE_UNKNOWN,
+                "paths": [],
+                "message": (f"the plan {plan} carries no task line for "
+                            f"{task}, so this run's declared files are "
+                            f"unknown"),
+            }
+
+    entries = _status_paths(worktree)
+    if entries is None:
+        return {
+            "scope": SCOPE_UNKNOWN,
+            "paths": [],
+            "message": (f"git cannot report the worktree at {worktree}, so "
+                        f"this run's scope is unknown"),
+        }
+
+    declared = {_path_key(path) for path in files}
+    changed = []
+    outside = []
+    vault_deleted = []
+    for path, deleted in entries:
+        path = _normalize_path(path)
+        if not path:
+            continue
+        if path not in changed:
+            changed.append(path)
+        if _path_key(path) not in declared and path not in outside:
+            outside.append(path)
+        if deleted and _is_vault_path(path) and path not in vault_deleted:
+            vault_deleted.append(path)
+
+    if vault_deleted:
+        return {
+            "scope": SCOPE_FAILED,
+            "paths": vault_deleted,
+            "message": (f"the run deleted {_phrase(vault_deleted)} under "
+                        f".compass, which no task may delete"),
+        }
+    if outside:
+        return {
+            "scope": SCOPE_FAILED,
+            "paths": outside,
+            "message": (f"the run changed {_phrase(outside)}, which {task} "
+                        f"does not declare in its files list"),
+        }
+    return {"scope": SCOPE_OK, "paths": changed, "message": ""}
+
+
 def prepare_worktree(project_root, dispatch, head=None):
     """Create `<repo>/.claude/worktrees/dispatch-<id>` at `head` (HEAD when
     omitted) and return `{"path", "repo", "head"}`.
@@ -736,10 +926,12 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
     `outcome` and `failure` of the last attempt, `family` and `model` of the
     last attempt, `report_path` (project relative) and `report` text,
     `reason`, `warnings`, `worktree` (the folder the child ran in),
-    `worktree_head`, `isolated`, and `dispatcher_error` when the walk
-    stopped on a dispatcher bug. A success stops the walk. An absent family
-    is skipped with an `absent` row. A child past the timeout is killed and
-    recorded as `timeout`.
+    `worktree_head`, `isolated`, `scope`, `scope_paths` and `scope_message`
+    from the scope check of a child that exited 0, and `dispatcher_error`
+    when the walk stopped on a dispatcher bug. A success stops the walk, as
+    does a scope check that did not pass. An absent family is skipped with an
+    `absent` row. A child past the timeout is killed and recorded as
+    `timeout`.
 
     Every run takes its own git worktree; there is no route to running in
     the checkout. Raises DispatcherError, naming why, when the project is
@@ -782,6 +974,7 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
 
     attempts = []
     dispatcher_error = None
+    scope = None
     last = None
     for index, family in enumerate(families, start=1):
         launch = None
@@ -819,11 +1012,22 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
             break
         result = launch_once(
             argv, child_cwd, build_environment(family, environ), timeout)
+        scope = None
+        if result["outcome"] == OUTCOME_OK:
+            scope = scope_check(child_cwd, task, plan=plan)
         row = _route_row(dispatch, agent, task, family, model, index,
                          result["outcome"], result["failure"], report_path,
                          now=now)
+        if scope is not None and (scope["scope"] != SCOPE_OK
+                                  or scope["paths"]):
+            row["scope"] = scope["scope"]
         append_route_row(vault_root, row)
-        attempts.append({**row, **result})
+        entry = {**row, **result}
+        if scope is not None:
+            entry["scope"] = scope["scope"]
+            entry["scope_paths"] = list(scope["paths"])
+            entry["scope_message"] = scope["message"]
+        attempts.append(entry)
         last = attempts[-1]
         if result["outcome"] == OUTCOME_DISPATCHER:
             dispatcher_error = (
@@ -842,6 +1046,9 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
     outcome = last["outcome"] if last is not None else OUTCOME_ABSENT
     failure = last["failure"] if last is not None else FAILURE_ABSENT
     reason = _reason(attempts, outcome, dispatcher_error)
+    if scope is not None and scope["scope"] != SCOPE_OK:
+        reason = (f"{reason} The scope check {scope['scope']}: "
+                  f"{scope['message']}.")
     if isolation is not None:
         reason = f"{reason} It ran in the worktree {isolation['path']}."
     return {
@@ -862,6 +1069,9 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
         "worktree": str(isolation["path"]) if isolation is not None else None,
         "worktree_head": isolation["head"] if isolation is not None else None,
         "isolated": isolation is not None,
+        "scope": scope["scope"] if scope is not None else None,
+        "scope_paths": list(scope["paths"]) if scope is not None else [],
+        "scope_message": scope["message"] if scope is not None else "",
     }
 
 
