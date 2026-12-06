@@ -778,3 +778,42 @@ def test_a_network_fault_is_retried_and_a_lasting_one_skips_only_its_pull_reques
     assert saved and saved[-1] == (1, len(skips)), (
         f"progress did not save the rows after the repository: {saved!r}"
     )
+
+
+def test_install_and_test_commands_run_inside_the_copys_own_virtual_environment(scratch):
+    """Adversarial where: verify runs `pip install` with whatever Python is on
+    PATH, installing the bug's project into the machine's own Python. The
+    install command records which interpreter ran it; that interpreter must
+    sit in a virtual environment inside the copy, never be sys.executable."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(
+        scratch, "repos/owner__name", 1,
+    )
+    record = scratch / "which-python.txt"
+    row = {
+        "instance_id": "owner__name-18", "repo": "owner/name",
+        "base_commit": base_sha, "patch": fix_patch, "test_patch": test_patch,
+        "problem_statement": "Problem for issue 18",
+        "created_at": "2026-07-15T08:00:00Z",
+    }
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, [row])
+    commands_file = scratch / "live-repos.json"
+    install = "python -c \"import sys,pathlib; pathlib.Path(r'%s').write_text(sys.executable)\"" % record
+    write(commands_file, json.dumps({
+        "owner/name": {"subjects": 1, "install": [install], "test": ["python tests/test_fix.py"]},
+    }))
+    root = scratch / "mine-root"
+    root.mkdir()
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(scratch / "repos"),
+        "--commands-from", str(commands_file), "--out", str(scratch / "mining"),
+        "--root", str(root),
+    ])
+    assert rc == 0, f"the verify run failed: rc={rc}"
+    used = Path(record.read_text(encoding="utf-8").strip())
+    assert used.resolve() != Path(sys.executable).resolve(), (
+        f"the install ran in the machine's own Python: {used}"
+    )
+    assert ".venv" in used.parts, f"the install ran outside the copy's environment: {used}"
+    kept = (scratch / "mining" / "mined.jsonl").read_text(encoding="utf-8").strip()
+    assert "owner__name-18" in kept, "the row was not kept when its test ran in the environment"

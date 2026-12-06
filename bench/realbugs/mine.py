@@ -527,24 +527,82 @@ def _verdict(verdict, reason):
     return {"verdict": verdict, "reason": reason}
 
 
-def _run(command, cwd):
-    """Run `command` with `cwd` as the working directory; the CompletedProcess."""
+def _run(command, cwd, venv=None):
+    """Run `command` with `cwd` as the working directory; the CompletedProcess.
+
+    With `venv`, the copy's own virtual environment, a leading `python`,
+    `pip` or `pytest` runs from that environment and the environment's
+    scripts folder leads PATH, so nothing installs into the Python that runs
+    this file.
+    """
+    env = None
+    if venv is not None:
+        command = _in_venv(command, venv)
+        env = dict(os.environ)
+        env["VIRTUAL_ENV"] = str(venv)
+        env["PATH"] = str(_venv_scripts(venv)) + os.pathsep + env.get("PATH", "")
+        env.pop("PYTHONHOME", None)
     try:
         return subprocess.run(
             command, cwd=str(cwd), capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", env=env,
         )
     except OSError as error:
         raise RuntimeError(f"{command!r} cannot be run: {error}") from error
+
+
+def _venv_scripts(venv):
+    """The folder holding a virtual environment's executables."""
+    return Path(venv) / ("Scripts" if os.name == "nt" else "bin")
+
+
+def _venv_python(venv):
+    """A virtual environment's own interpreter."""
+    return _venv_scripts(venv) / ("python.exe" if os.name == "nt" else "python")
+
+
+def _in_venv(command, venv):
+    """`command` with a leading python, pip or pytest pointed at `venv`."""
+    if not command:
+        return command
+    head = Path(str(command[0])).name.lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    python = str(_venv_python(venv))
+    if head in ("python", "python3"):
+        return [python, *command[1:]]
+    if head in ("pip", "pip3"):
+        return [python, "-m", "pip", *command[1:]]
+    if head == "pytest":
+        return [python, "-m", "pytest", *command[1:]]
+    return list(command)
+
+
+def _make_venv(copy):
+    """A fresh virtual environment inside the copy, removed with it."""
+    venv = Path(copy) / ".venv"
+    done = subprocess.run(
+        [sys.executable, "-m", "venv", str(venv)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if done.returncode != 0 or not _venv_python(venv).is_file():
+        raise RuntimeError(
+            f"the virtual environment cannot be made: {_tail(done.stderr)}"
+        )
+    return venv
 
 
 def _clear_bytecode(copy):
     """Remove compiled caches from the copy so the next test run reads the
     patched sources. Python and pytest reuse a cached module when the
     source's size and modification second match the cache, which a same-size
-    fix applied within the same second does."""
+    fix applied within the same second does. The copy's own virtual
+    environment is left alone: its caches belong to installed packages."""
+    venv = (Path(copy) / ".venv").resolve()
     for name in ("__pycache__", ".pytest_cache"):
         for cache in Path(copy).rglob(name):
+            if venv in cache.resolve().parents:
+                continue
             if cache.is_dir() and not cache.is_symlink():
                 shutil.rmtree(cache, ignore_errors=True)
 
@@ -667,10 +725,14 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
                 "skipped",
                 f"the proving test patch does not apply on the base commit: {error}",
             )
+        try:
+            venv = _make_venv(copy)
+        except RuntimeError as error:
+            return _verdict("skipped", str(error))
         for index, install_command in enumerate(install_commands):
             label = _command_label(len(install_commands), index, "install")
             try:
-                installed = _run(install_command, copy)
+                installed = _run(install_command, copy, venv)
             except RuntimeError as error:
                 return _verdict("skipped", f"{label} cannot run: {error}")
             if installed.returncode != 0:
@@ -682,7 +744,7 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
         before_failed = False
         for test_command in test_commands:
             try:
-                before = _run(test_command, copy)
+                before = _run(test_command, copy, venv)
             except RuntimeError as error:
                 return _verdict("skipped", f"the proving test cannot run: {error}")
             if before.returncode != 0:
@@ -703,7 +765,7 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
         _clear_bytecode(copy)
         for test_command in test_commands:
             try:
-                after = _run(test_command, copy)
+                after = _run(test_command, copy, venv)
             except RuntimeError as error:
                 return _verdict(
                     "skipped", f"the proving test cannot run after the fix: {error}",
