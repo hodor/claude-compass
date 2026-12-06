@@ -741,15 +741,23 @@ def _command_label(total, index, name):
     return f"{name} command {index + 1} of {total}"
 
 
-PYTEST_NO_TESTS_COLLECTED = 5
+PYTEST_NOT_RUN = {
+    3: "pytest failed internally",
+    4: "pytest could not start, a usage or conftest import error",
+    5: "the test command collected no tests",
+}
 
 
-def _collected_nothing(command, done):
-    """True when a pytest command exited with pytest's "no tests collected"
-    code, so it ran no test and its exit says nothing about the bug."""
-    return done.returncode == PYTEST_NO_TESTS_COLLECTED and any(
-        "pytest" in str(part) for part in command
-    )
+def _not_run(command, done):
+    """The reason a pytest command ran no test, or None when it did.
+
+    Exit codes 3, 4 and 5 are pytest's internal error, usage error (a
+    conftest that fails to import lands here) and no tests collected: the
+    run tested nothing, so its exit says nothing about the bug.
+    """
+    if not any("pytest" in str(part) for part in command):
+        return None
+    return PYTEST_NOT_RUN.get(done.returncode)
 
 
 def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
@@ -863,10 +871,12 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
                 before = _run(test_command, copy, venv)
             except RuntimeError as error:
                 return _verdict("skipped", f"the proving test cannot run: {error}")
-            if _collected_nothing(test_command, before):
+            not_run = _not_run(test_command, before)
+            if not_run:
                 return _verdict(
                     "skipped",
-                    f"the test command collected no tests: {' '.join(test_command)}",
+                    f"{not_run}: {' '.join(test_command)}: "
+                    f"{_tail((before.stdout or '') + (before.stderr or ''))}",
                 )
             if before.returncode != 0:
                 before_failed = True
@@ -891,11 +901,12 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
                 return _verdict(
                     "skipped", f"the proving test cannot run after the fix: {error}",
                 )
-            if _collected_nothing(test_command, after):
+            not_run = _not_run(test_command, after)
+            if not_run:
                 return _verdict(
                     "skipped",
-                    "the test command collected no tests after the fix: "
-                    f"{' '.join(test_command)}",
+                    f"{not_run} after the fix: {' '.join(test_command)}: "
+                    f"{_tail((after.stdout or '') + (after.stderr or ''))}",
                 )
             if after.returncode != 0:
                 return _verdict(

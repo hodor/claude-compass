@@ -1056,10 +1056,12 @@ def test_a_repository_s_own_test_file_globs_decide_what_tests_passes(scratch, mo
     )
 
 
+@pytest.mark.parametrize("code", [3, 4, 5])
 @pytest.mark.parametrize("stage", ["before", "after"])
-def test_a_pytest_run_that_collects_no_tests_is_skipped_not_graded(scratch, monkeypatch, stage):
-    """Adversarial where: pytest's exit code 5, no tests collected, counts as
-    a failing proving test, so a run that tested nothing marks the bug as
+def test_a_pytest_run_that_tests_nothing_is_skipped_not_graded(scratch, monkeypatch, stage, code):
+    """Adversarial where: pytest's exit codes 3, 4 and 5 (internal error,
+    usage error such as a conftest import failure, no tests collected) count
+    as a failing proving test, so a run that tested nothing marks the bug as
     shown before the fix or as unfixed after it. Either way the row must be
     skipped with a reason naming the command."""
     repo, base_sha, fix_patch, test_patch = build_fixture_repo(
@@ -1074,7 +1076,7 @@ def test_a_pytest_run_that_collects_no_tests_is_skipped_not_graded(scratch, monk
     def run(command, copy, venv):
         calls.append(command)
         if stage == "before" or len(calls) > 1:
-            return subprocess.CompletedProcess(command, 5, "no tests ran", "")
+            return subprocess.CompletedProcess(command, code, "no tests ran", "")
         return subprocess.CompletedProcess(command, 1, "1 failed", "")
 
     monkeypatch.setattr(mine, "_run", run)
@@ -1085,5 +1087,6 @@ def test_a_pytest_run_that_collects_no_tests_is_skipped_not_graded(scratch, monk
         install_commands=[], test_commands=[["pytest", "{tests}"]],
     )
     assert result["verdict"] == "skipped", f"the verdict: {result!r}"
-    assert "collected no tests" in result["reason"], result
+    assert mine.PYTEST_NOT_RUN[code] in result["reason"], result
     assert "pytest" in result["reason"], result
+    assert ("after the fix" in result["reason"]) == (stage == "after"), result
