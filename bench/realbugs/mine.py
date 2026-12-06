@@ -960,8 +960,15 @@ def _repository_commands(record):
     return install, test
 
 
-def _verify_rows(rows_path, repos_dir, commands_path, root):
+def _verify_rows(rows_path, repos_dir, commands_path, root,
+                 kept_path=None, verdicts_path=None):
     """Verify every candidate row; returns (kept rows, non-kept verdict records).
+
+    With `kept_path` and `verdicts_path` given, each outcome is appended to
+    its file the moment it is decided, and a row whose instance id already
+    appears in either file is not verified again: its earlier outcome is
+    read back into the returned lists. A run stopped partway keeps every
+    outcome decided so far, and the next run carries on from there.
 
     `commands_path` is the live-repos list, read through `--commands-from`:
     each repository's `install` and `test` command strings become argv lists
@@ -972,16 +979,33 @@ def _verify_rows(rows_path, repos_dir, commands_path, root):
     commands = _read_json_object(commands_path)
     kept = []
     verdicts = []
+    if kept_path is not None and Path(kept_path).is_file():
+        kept = _read_jsonl(kept_path)
+    if verdicts_path is not None and Path(verdicts_path).is_file():
+        verdicts = _read_jsonl(verdicts_path)
+    decided = {entry.get("instance_id") for entry in kept + verdicts}
+
+    def record(path, entry):
+        if path is None:
+            return
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     for row in _read_jsonl(rows_path):
         instance_id = row.get("instance_id")
         repo = row.get("repo")
+        if instance_id in decided:
+            continue
         resolved = _repository_commands(commands.get(repo))
         if resolved is None:
-            verdicts.append({
+            entry = {
                 "instance_id": instance_id, "repo": repo, "verdict": "skipped",
                 "reason": f"no test command is mapped for {repo!r} in "
                           f"{commands_path}",
-            })
+            }
+            verdicts.append(entry)
+            record(verdicts_path, entry)
             continue
         install_commands, test_commands = resolved
         result = _verify_procedure(
@@ -990,10 +1014,11 @@ def _verify_rows(rows_path, repos_dir, commands_path, root):
         )
         if result["verdict"] == "kept":
             kept.append(row)
+            record(kept_path, row)
         else:
-            verdicts.append({
-                "instance_id": instance_id, "repo": repo, **result,
-            })
+            entry = {"instance_id": instance_id, "repo": repo, **result}
+            verdicts.append(entry)
+            record(verdicts_path, entry)
     return kept, verdicts
 
 
@@ -1056,7 +1081,9 @@ def _build_parser():
     )
     verify_parser.add_argument(
         "--out", required=True,
-        help="snapshot directory; kept rows are written to out/mined.jsonl",
+        help="snapshot directory; kept rows are written to out/mined.jsonl, "
+             "each as soon as it is decided; a row already in out/mined.jsonl "
+             "or the verdicts file is not verified again",
     )
     verify_parser.add_argument(
         "--verdicts", default=None,
@@ -1105,14 +1132,16 @@ def main(argv=None):
                 if skip.get("kind") == "repository":
                     print(f"mine: {skip['reason']}", file=sys.stderr)
             return 0
-        kept, verdicts = _verify_rows(
-            args.rows, args.repos, args.commands_from, args.root,
-        )
-        written = write_snapshot(kept, args.out)
         verdicts_path = (
             Path(args.verdicts)
             if args.verdicts else Path(args.out) / "verify-log.jsonl"
         )
+        kept, verdicts = _verify_rows(
+            args.rows, args.repos, args.commands_from, args.root,
+            kept_path=Path(args.out) / "mined.jsonl",
+            verdicts_path=verdicts_path,
+        )
+        written = write_snapshot(kept, args.out)
         _write_jsonl(verdicts_path, verdicts)
         for record in verdicts:
             print(

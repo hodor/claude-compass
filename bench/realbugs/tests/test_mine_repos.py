@@ -865,3 +865,95 @@ def test_hunk_only_diffs_as_github_sends_them_gain_file_headers_git_apply_accept
     assert mine._file_diff({"status": "modified"}, "x.py", "diff --git a/x.py b/x.py\n@@") == (
         "diff --git a/x.py b/x.py\n@@\n"
     ), "a diff that already carries its header was rewritten"
+
+
+def test_verify_keeps_each_outcome_when_a_later_row_stops_the_run(scratch, monkeypatch):
+    """Adversarial where: outcomes are held in memory until the run ends,
+    so a run stopped partway loses every row it had already decided. The
+    first row is kept and the second rejected; the third row's verification
+    raises. Both earlier outcomes must already be on disk when it does."""
+    rows = [
+        {"instance_id": f"owner__name-{n}", "repo": "owner/name"}
+        for n in (1, 2, 3)
+    ]
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, rows)
+    commands_file = scratch / "live-repos.json"
+    write(commands_file, json.dumps({
+        "owner/name": {"subjects": 3, "install": [], "test": ["pytest"]},
+    }, ensure_ascii=False))
+
+    def procedure(row, repos_dir, **kwargs):
+        if row["instance_id"].endswith("-3"):
+            raise RuntimeError("stopped partway")
+        if row["instance_id"].endswith("-1"):
+            return {"verdict": "kept"}
+        return {"verdict": "rejected", "reason": "proving test passes on base"}
+
+    monkeypatch.setattr(mine, "_verify_procedure", procedure)
+    out_dir = scratch / "mining"
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(scratch / "repos"),
+        "--commands-from", str(commands_file), "--out", str(out_dir),
+        "--root", str(scratch / "mine-root"),
+    ])
+    assert rc == 1, f"the stopped run did not report failure: rc={rc}"
+    kept = (out_dir / "mined.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["instance_id"] for line in kept] == ["owner__name-1"], (
+        f"the kept row was not saved before the stop: {kept!r}"
+    )
+    logged = (out_dir / "verify-log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["instance_id"] for line in logged] == ["owner__name-2"], (
+        f"the rejected verdict was not saved before the stop: {logged!r}"
+    )
+
+
+def test_verify_carries_on_from_outcomes_already_on_disk(scratch, monkeypatch):
+    """Adversarial where: a restarted run verifies every row again, or drops
+    the earlier outcomes from the snapshot it rewrites at the end. Rows 1
+    and 2 already have outcomes on disk; only row 3 may be verified, and the
+    final files must hold all three outcomes exactly once."""
+    rows = [
+        {"instance_id": f"owner__name-{n}", "repo": "owner/name"}
+        for n in (1, 2, 3)
+    ]
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, rows)
+    commands_file = scratch / "live-repos.json"
+    write(commands_file, json.dumps({
+        "owner/name": {"subjects": 3, "install": [], "test": ["pytest"]},
+    }, ensure_ascii=False))
+    out_dir = scratch / "mining"
+    out_dir.mkdir()
+    write_jsonl(out_dir / "mined.jsonl", [rows[0]])
+    write_jsonl(out_dir / "verify-log.jsonl", [{
+        "instance_id": "owner__name-2", "repo": "owner/name",
+        "verdict": "rejected", "reason": "earlier run",
+    }])
+    verified = []
+
+    def procedure(row, repos_dir, **kwargs):
+        verified.append(row["instance_id"])
+        return {"verdict": "kept"}
+
+    monkeypatch.setattr(mine, "_verify_procedure", procedure)
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(scratch / "repos"),
+        "--commands-from", str(commands_file), "--out", str(out_dir),
+        "--root", str(scratch / "mine-root"),
+    ])
+    assert rc == 0, f"the resumed run failed: rc={rc}"
+    assert verified == ["owner__name-3"], f"rows verified again: {verified!r}"
+    kept = [
+        json.loads(line)["instance_id"]
+        for line in (out_dir / "mined.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert kept == ["owner__name-1", "owner__name-3"], f"the kept rows: {kept!r}"
+    logged = [
+        json.loads(line)
+        for line in (out_dir / "verify-log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["instance_id"] for entry in logged] == ["owner__name-2"], (
+        f"the verdict log: {logged!r}"
+    )
+    assert logged[0]["reason"] == "earlier run", f"the earlier verdict changed: {logged!r}"
