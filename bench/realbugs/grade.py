@@ -5,22 +5,49 @@ real fix and prints one verdict line per bug and graded station:
 
     BUG tester-pre VERDICT catches=N alarms=M ungraded=K
     BUG builder-review claim=CV location=LV claim-verified=N location-only=M alarms=A
+    BUG tester-post claim=CV location=LV claim-verified=N location-only=M alarms=A
+    BUG validator claim=CV location=LV claim-verified=N location-only=M alarms=A
+
+The three checking stations (builder-review, tester-post, validator) grade
+against the builder attempt of their own run: every check record is grouped
+with its run's builder record by (bug, run). A finding on an attempt the
+hidden test failed (`fails-hidden-test`) counts as a catch only when a judge
+reads its stated problem as the defect the fix repairs; a finding on an
+attempt the hidden test passed (`passes-hidden-test`) is a false alarm,
+whatever it claims, and never reaches the judge, so the checks are never
+judged on the untouched files they never saw. A run whose attempt is
+`no-change` or `not-built`, whose builder record is missing or failed, or
+whose check record replay recorded skipped, is not graded and is reported
+as such:
+
+    BUG validator run 2 not graded: attempt no-change
+
+and its runs stay out of the most-runs denominator, which counts only the
+graded runs.
 
 The grade comes from what each result claims, never from where it points. A
 pre-build tester test is a catch only when it fails on the buggy code and
 passes on the fixed code; a test that fails on the fixed code is a false
 alarm, a test that fails on neither state counts nowhere, and a record whose
 fixed state could not be built grades its tests ungraded and says so. A
-builder-review finding is a catch only when a judge reads its stated problem
-as the defect the fix repairs; anything else is a false alarm, even when the
-finding points at the right lines. A finding the judge gave no verdict counts
-nowhere under claim grading, though the location-only count still sees it, and
-it never enters the sample. The location-only count, which would
-credit every finding pointing at the fixed lines, prints beside the
-claim-verified count so the two grads are compared, never conflated. A record
-whose findings all got no verdict is ungraded under claim grading, not a run
-that did not catch, and a bug whose every review record is ungraded prints
-claim=ungraded.
+checking-station finding is a catch only when a judge reads its stated
+problem as the defect the fix repairs; anything else is a false alarm, even
+when the finding points at the right lines. A finding the judge gave no
+verdict counts nowhere under claim grading, though the location-only count
+still sees it, and it never enters the sample. The location-only count,
+which would credit every finding pointing at the fixed lines, prints beside
+the claim-verified count so the two grads are compared, never conflated. A
+record whose findings all got no verdict is ungraded under claim grading,
+not a run that did not catch, and a station whose every graded record is
+ungraded prints claim=ungraded.
+
+Finding shapes per checking station: a builder-review finding is a FINDING
+line of the reply files its `replies` field names; a tester-post finding is
+a [Bug] bullet of the reply's Bugs Found section, its site the first
+path:line the bullet names and its claim the text after the [Bug] marker;
+a validator finding is a [Bug] bullet of the reply's Unfixed Bugs section,
+the same shape, or a failing row of the reply's Phase Results table, whose
+claim is the row's text and whose site is empty.
 
     python bench/realbugs/grade.py run --runs DIR --pool POOL [--judge CMD]
 
@@ -33,13 +60,13 @@ print one JSON object {"verdict": "catch" | "alarm"} on stdout. Without
 strong tier. Every finding the judge graded is written to DIR/human-sample.jsonl
 without the judge's verdict, and DIR/human-grades.jsonl rows whose finding id
 the sample holds print the agreement as agreement A/G of N: A of G graded
-human grades agreeing, over the N-row sample. The audit gate is per bug: a bug
-whose sampled findings no human grade covers prints no claim grade, and an
-agreement below half of a bug's graded sample demotes its claim grade to
-location-only, with the demotion printed. Human grades change no count, only
-the agreement. A station counts as catching a bug only when it does so in
-most of its runs; a catch seen in fewer is reported unstable, and a record
-whose status is failed is a run that did not catch.
+human grades agreeing, over the N-row sample. The audit gate is per bug and
+station: a bug whose sampled findings no human grade covers prints no claim
+grade, and an agreement below half of a bug's graded sample demotes its claim
+grade to location-only, with the demotion printed. Human grades change no
+count, only the agreement. A station counts as catching a bug only when it
+does so in most of its graded runs; a catch seen in fewer is reported
+unstable, and a record whose status is failed is a run that did not catch.
 """
 
 import argparse
@@ -93,6 +120,15 @@ CAUGHT = "caught"
 UNSTABLE = "unstable"
 NOT_CAUGHT = "not caught"
 UNGRADED = "ungraded"
+
+# The stations that judge the run's builder attempt; each grades against
+# the builder record of its own (bug, run).
+CHECKING_STATIONS = ("builder-review", "tester-post", "validator")
+# The attempt grades whose runs are graded: a finding on a failing attempt
+# is claim-judged, a finding on a passing attempt is a false alarm.
+FAILS_HIDDEN_TEST = "fails-hidden-test"
+PASSES_HIDDEN_TEST = "passes-hidden-test"
+GRADED_GRADES = (FAILS_HIDDEN_TEST, PASSES_HIDDEN_TEST)
 
 
 class GradeError(Exception):
@@ -164,6 +200,50 @@ def _run_key(record):
     """The run number a record carries, for sorting; 0 when it carries none."""
     run = record.get("run")
     return run if isinstance(run, int) and not isinstance(run, bool) else 0
+
+
+def _builder_records(records, bug):
+    """{run: record} of one bug's builder records.
+
+    The builder record carries the run's attempt grade; the checking
+    stations of the same (bug, run) pair grade against it.
+    """
+    builders = {}
+    for record in records:
+        if record.get("bug") == bug and record.get("station") == "builder":
+            builders[_run_key(record)] = record
+    return builders
+
+
+def _attempt_grade(builders, run):
+    """`(grade, reason)` of one run's builder attempt.
+
+    `grade` is FAILS_HIDDEN_TEST or PASSES_HIDDEN_TEST when the run's
+    checks are graded; otherwise `grade` is None and `reason` names why
+    the run is not graded: no builder record, a failed builder, or an
+    attempt grade that skips the checks (no-change, not-built, with the
+    not-built reason carried along, or any other grade).
+    """
+    record = builders.get(run)
+    if record is None:
+        return None, "no builder record"
+    if record.get("status") != "ok":
+        return None, "builder failed"
+    grade = record.get("attempt_grade")
+    if grade in GRADED_GRADES:
+        return grade, None
+    if grade == "not-built":
+        reason = record.get("attempt_reason")
+        if isinstance(reason, str):
+            reason = " ".join(reason.split())
+            if reason:
+                return None, "attempt not-built: " + reason
+        return None, "attempt not-built"
+    if grade == "no-change":
+        return None, "attempt no-change"
+    if isinstance(grade, str) and grade.strip():
+        return None, "attempt %s" % grade
+    return None, "attempt ungraded"
 
 
 def _read_human_grades(runs_dir):
@@ -417,7 +497,7 @@ def _most_runs(total, caught_runs):
     return NOT_CAUGHT
 
 
-# ------------------------------------------------------------ the review pair
+# ------------------------------------------------------------ the checking findings
 
 
 def _reply_findings(runs_dir, record):
@@ -451,6 +531,122 @@ def _reply_findings(runs_dir, record):
 def _judge_payload(bug, file_path, line, claim, fix_patch):
     """The JSON object one judge call receives for one finding."""
     return {"bug": bug, "file": file_path, "line": line, "claim": claim, "fix_patch": fix_patch}
+
+
+def _single_reply_text(runs_dir, record):
+    """The text of a record's single reply file, resolved inside DIR.
+
+    The tester-post and validator records carry `reply`, one path relative
+    to DIR; the same discipline as the review's reply files: a path that
+    escapes DIR, cannot be read or holds a null byte comes back empty,
+    exactly like a missing reply.
+    """
+    relative = record.get("reply")
+    if not isinstance(relative, str) or not relative.strip():
+        return ""
+    root = Path(runs_dir).resolve()
+    try:
+        target = (root / relative).resolve()
+        if not target.is_relative_to(root):
+            return ""
+        return target.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return ""
+
+
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+
+
+def _heading_section(text, title, max_level):
+    """The lines under the first heading whose text starts with `title`, up
+    to the next heading of level `max_level` or shallower; empty when there
+    is none. The same section rule the station report parser uses."""
+    lines = (text or "").splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        match = _HEADING.match(line)
+        if start is None:
+            if match and match.group(2).strip().lower().startswith(title.lower()):
+                start = index + 1
+        elif match and len(match.group(1)) <= max_level:
+            return "\n".join(lines[start:index])
+    if start is None:
+        return ""
+    return "\n".join(lines[start:])
+
+
+def _bug_findings(text):
+    """`[(path, line, claim)]` for the [Bug] bullets of one report section.
+
+    The tester's Bugs Found and the validator's Unfixed Bugs write one
+    bullet per bug, each naming the site as path:line and the claim after
+    the [Bug] marker. The claim is what the judge reads; the site feeds
+    the location count only. A bullet with no site is a finding with an
+    empty path and line 0: the claim still grades, the location never
+    matches.
+    """
+    found = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not re.match(r"^[-*]\s+", line):
+            continue
+        marker = re.search(r"\[bug\]\s*:?", line, re.IGNORECASE)
+        if marker is None:
+            continue
+        claim = line[marker.end():].strip("* ").strip()
+        site = re.search(r"(\S+):(\d+)", line.replace("`", ""))
+        if site:
+            found.append((site.group(1), int(site.group(2)), claim))
+        else:
+            found.append(("", 0, claim))
+    return found
+
+
+def _fail_rows(text):
+    """The Phase Results table rows that signal a failure, the rows the
+    validator's report writes when a check failed.
+
+    A row counts when one of its cells starts with FAIL or holds a checks
+    count N/M with N below M. Each row is one finding whose claim is the
+    row's text and whose site is empty: the row names the task's status,
+    not the defect's place.
+    """
+    rows = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        for cell in stripped.strip("|").split("|")[1:]:
+            if re.match(r"^\W*FAIL\b", cell, re.IGNORECASE):
+                rows.append(stripped)
+                break
+            checks = re.match(r"^\W*(\d+)\s*/\s*(\d+)\b", cell)
+            if checks and int(checks.group(1)) < int(checks.group(2)):
+                rows.append(stripped)
+                break
+    return rows
+
+
+def _check_findings(runs_dir, record):
+    """`[(path, line, claim)]` for one checking record, in its report's own shape.
+
+    A builder-review finding is a FINDING line of the reply files its
+    `replies` field names. A tester-post finding is a [Bug] bullet of the
+    reply's Bugs Found section. A validator finding is a [Bug] bullet of
+    the reply's Unfixed Bugs section or a failing Phase Results row. A
+    record of any other station carries no findings.
+    """
+    station = record.get("station")
+    if station == "builder-review":
+        return _reply_findings(runs_dir, record)
+    reply = _single_reply_text(runs_dir, record)
+    if station == "tester-post":
+        return _bug_findings(ablation.bugs_section(reply))
+    if station == "validator":
+        findings = _bug_findings(_heading_section(reply, "Unfixed Bugs", 6))
+        findings.extend(("", 0, row) for row in _fail_rows(_heading_section(reply, "Phase Results", 3)))
+        return findings
+    return []
 
 
 def _run_judge(argv, payload):
@@ -531,54 +727,77 @@ def _model_judge(runs_dir, payload):
     return verdict if verdict in VERDICTS else None
 
 
-def _review_grade(records, runs_dir, row, judge):
-    """The claim and location grading of one bug's builder-review records.
+def _check_grade(records, builders, runs_dir, row, judge, station):
+    """The claim and location grading of one bug's checking-station records.
 
-    Returns a dict with `claim` and `location` (the most-runs verdicts),
-    `claim_runs` and `location_runs` (the runs that caught under each
-    grading), `alarms` (the findings the judge called alarm), `findings`
-    (the findings the judge graded, in sample order) and `judge_errors`
-    (the findings that got no verdict). Each ok record's findings are
-    graded one by one: the claim verdict comes from `judge`, the location
+    Returns a dict with `claim` and `location` (the most-runs verdicts over
+    the graded runs), `claim_runs` and `location_runs` (the runs that
+    caught under each grading), `alarms` (the findings the judge called
+    alarm plus every finding of a passing attempt), `findings` (the
+    findings the judge graded, in sample order), `judge_errors` (the
+    findings that got no verdict), `graded_runs` (the runs whose attempt
+    was graded) and `not_graded` ((run, reason) for the runs that were
+    not).
+
+    Each record grades by its run's builder attempt, read from `builders`.
+    On a fails-hidden-test attempt the record's findings go one by one
+    through the judge: the claim verdict comes from `judge`, the location
     verdict from the fix patch's old-side lines, and a record catches
-    under a grading when at least one of its findings does. A finding the
-    judge gave no verdict counts nowhere under claim grading, though the
-    location verdict still sees it, and never enters `findings`, so the
-    human sample and the agreement never see it. A record whose
-    findings all got no verdict is ungraded, not a run that did not catch;
-    when every record is ungraded, the claim verdict is ungraded. The
-    most-runs rule runs over every record, a failed record as a run that
-    did not catch. Each finding in `findings` carries its finding id, run,
-    fields, judge verdict and the row's fix patch; the finding id is
-    BUG:RUN:SEQ with SEQ the finding's 1-based order over the bug's
-    records sorted by run, then by the reply files the record names, so a
-    finding that got no verdict leaves a gap instead of renumbering the
-    sample.
+    under a grading when at least one of its findings does. On a
+    passes-hidden-test attempt every finding is a false alarm and no
+    finding is a catch under either grading, since the attempt holds no
+    bug to catch; the judge never runs on them and they never enter
+    `findings`, so the human sample and the agreement never see them. A
+    run whose attempt is no-change or not-built, whose builder record is
+    missing or failed, or whose check record replay recorded skipped, is
+    not graded and lands in `not_graded`; its runs stay out of the
+    most-runs denominator. A failed check record on a graded attempt is a
+    run that did not catch. A record whose findings all got no verdict is
+    ungraded, not a run that did not catch; when every graded record is
+    ungraded, the claim verdict is ungraded. Each finding in `findings`
+    carries its finding id, run, station, fields, judge verdict and the
+    row's fix patch; the finding id is BUG:STATION:RUN:SEQ with SEQ the
+    finding's 1-based order over the station's graded records sorted by
+    run, so a finding that got no verdict leaves a gap instead of
+    renumbering the sample.
     """
     fix_patch = row.get("fix_patch") or row.get("patch")
     if not isinstance(fix_patch, str):
         fix_patch = ""
     sites = _patch_old_sites(fix_patch)
-    claim_runs = location_runs = alarms = judge_errors = 0
+    claim_runs = location_runs = alarms = judge_errors = graded_runs = 0
     findings = []
+    not_graded = []
     sequence = 0
     all_ungraded = True
     for record in records:
+        run = _run_key(record)
+        grade, reason = _attempt_grade(builders, run)
+        if record.get("status") == "skipped":
+            not_graded.append((run, reason or "check skipped"))
+            continue
+        if grade is None:
+            not_graded.append((run, reason))
+            continue
+        graded_runs += 1
         if record.get("status") != "ok":
             all_ungraded = False
             continue
         bug = record.get("bug")
-        run = record.get("run")
         record_claim = record_location = False
         record_findings = record_verdicts = 0
-        for file_path, line, claim in _reply_findings(runs_dir, record):
+        for file_path, line, claim in _check_findings(runs_dir, record):
             sequence += 1
             record_findings += 1
+            if grade == PASSES_HIDDEN_TEST:
+                alarms += 1
+                continue
             verdict = judge(_judge_payload(bug, file_path, line, claim, fix_patch))
             if verdict in VERDICTS:
                 record_verdicts += 1
                 findings.append({
-                    "finding_id": "%s:%s:%d" % (bug, run, sequence),
+                    "finding_id": "%s:%s:%s:%d" % (bug, station, run, sequence),
+                    "station": station,
                     "run": run,
                     "bug": bug,
                     "file": file_path,
@@ -597,25 +816,27 @@ def _review_grade(records, runs_dir, row, judge):
                 record_location = True
         if record_location:
             location_runs += 1
-        if record_findings and record_verdicts == 0:
+        if record_findings and record_verdicts == 0 and grade != PASSES_HIDDEN_TEST:
             # Every finding this record produced got no verdict; the record
             # is ungraded, not a run that did not catch.
             continue
         all_ungraded = False
         if record_claim:
             claim_runs += 1
-    if records and all_ungraded:
+    if graded_runs and all_ungraded:
         claim_verdict = UNGRADED
     else:
-        claim_verdict = _most_runs(len(records), claim_runs)
+        claim_verdict = _most_runs(graded_runs, claim_runs)
     return {
         "claim": claim_verdict,
-        "location": _most_runs(len(records), location_runs),
+        "location": _most_runs(graded_runs, location_runs),
         "claim_runs": claim_runs,
         "location_runs": location_runs,
         "alarms": alarms,
         "findings": findings,
         "judge_errors": judge_errors,
+        "graded_runs": graded_runs,
+        "not_graded": not_graded,
     }
 
 
@@ -680,31 +901,41 @@ def _model_judge_factory(runs_dir):
     return judge
 
 
-def _print_review(bug, review, agree, graded):
-    """Print one bug's builder-review line.
+def _print_check(bug, station, check, agree, graded):
+    """Print one bug and station's verdict line.
 
-    The audit gate is per bug: a claim grade prints only when at least one
-    of the bug's sampled findings carries a human grade, and an agreement
-    below half of the graded sample demotes the claim grade to
-    location-only, with the demotion printed. A claim grade of ungraded,
-    from records whose findings all got no verdict, prints claim=ungraded
-    where the claim verdict would otherwise be.
+    The audit gate is per bug and station: a claim grade prints only when
+    at least one of the station's sampled findings carries a human grade,
+    and an agreement below half of the graded sample demotes the claim
+    grade to location-only, with the demotion printed. A claim grade of
+    ungraded, from records whose findings all got no verdict, prints
+    claim=ungraded where the claim verdict would otherwise be. The alarm
+    count prints on every line: the findings a passing attempt produced
+    are all alarms and carry no judge verdict, so the false-alarm count
+    must print without a claim grade.
     """
-    if review["claim"] == UNGRADED:
-        print("%s builder-review claim=ungraded location=%s location-only=%d" % (
-            bug, review["location"], review["location_runs"]))
+    if check["claim"] == UNGRADED:
+        print("%s %s claim=ungraded location=%s location-only=%d alarms=%d" % (
+            bug, station, check["location"], check["location_runs"], check["alarms"]))
     elif graded == 0:
-        print("%s builder-review no claim grade location=%s location-only=%d" % (
-            bug, review["location"], review["location_runs"]))
+        print("%s %s no claim grade location=%s location-only=%d alarms=%d" % (
+            bug, station, check["location"], check["location_runs"], check["alarms"]))
     elif agree * 2 < graded:
-        print("%s builder-review claim demoted to location-only: agreement %d/%d "
-              "location=%s location-only=%d" % (
-            bug, agree, graded, review["location"], review["location_runs"]))
+        print("%s %s claim demoted to location-only: agreement %d/%d "
+              "location=%s location-only=%d alarms=%d" % (
+            bug, station, agree, graded, check["location"], check["location_runs"], check["alarms"]))
     else:
-        print("%s builder-review claim=%s location=%s claim-verified=%d "
+        print("%s %s claim=%s location=%s claim-verified=%d "
               "location-only=%d alarms=%d" % (
-            bug, review["claim"], review["location"], review["claim_runs"],
-            review["location_runs"], review["alarms"]))
+            bug, station, check["claim"], check["location"], check["claim_runs"],
+            check["location_runs"], check["alarms"]))
+
+
+def _print_not_graded(bug, station, not_graded):
+    """Print the runs of one bug and station that were not graded, one line
+    per record, sorted by run."""
+    for run, reason in sorted(not_graded):
+        print("%s %s run %s not graded: %s" % (bug, station, run, reason))
 
 
 def run(args):
@@ -737,10 +968,13 @@ def run(args):
         pre = _station_records(records, bug, "tester-pre")
         if pre:
             result["tester-pre"] = _tester_pre_verdict(pre)
-        review = _station_records(records, bug, "builder-review")
-        if review:
-            result["builder-review"] = _review_grade(review, runs_dir, row, judge)
-            all_findings.extend(result["builder-review"]["findings"])
+        builders = _builder_records(records, bug)
+        for station in CHECKING_STATIONS:
+            check = _station_records(records, bug, station)
+            if check:
+                graded = _check_grade(check, builders, runs_dir, row, judge, station)
+                result[station] = graded
+                all_findings.extend(graded["findings"])
         results.append(result)
     _write_sample(runs_dir, all_findings)
     grades = _read_human_grades(runs_dir)
@@ -752,16 +986,21 @@ def run(args):
             verdict, catches, alarms, ungraded = pre
             print("%s tester-pre %s catches=%d alarms=%d ungraded=%d" % (
                 bug, verdict, catches, alarms, ungraded))
-        review = result.get("builder-review")
-        if review is not None:
-            bug_agree, bug_graded = _agreement(review["findings"], grades)
-            _print_review(bug, review, bug_agree, bug_graded)
+        for station in CHECKING_STATIONS:
+            check = result.get(station)
+            if check is None:
+                continue
+            if check["graded_runs"]:
+                bug_agree, bug_graded = _agreement(check["findings"], grades)
+                _print_check(bug, station, check, bug_agree, bug_graded)
+            _print_not_graded(bug, station, check["not_graded"])
     if human_graded:
         print("agreement %d/%d of %d" % (agree, human_graded, len(all_findings)))
     judge_errors = sum(
-        result["builder-review"]["judge_errors"]
+        result[station]["judge_errors"]
         for result in results
-        if "builder-review" in result
+        for station in CHECKING_STATIONS
+        if station in result
     )
     if judge_errors:
         print("grade: %d finding(s) got no verdict from the judge" % judge_errors, file=sys.stderr)

@@ -1,13 +1,16 @@
-"""Pre-build contract tests for bench/realbugs/grade.py (TASK-475).
+"""Pre-build contract tests for bench/realbugs/grade.py (TASK-475, TASK-511).
 
 Adversarial themes: a grader that credits a finding by where it points
 instead of what it claims, so an off-topic note on the fixed lines reads as
 a catch; a test classification that credits a test failing on the fixed
 code, or on neither state, or on one state only; a stability rule that lets
-a one-run catch through or blocks a two-run catch; and a claim grade that
-prints without its human-checked sample. Every run drives the plan's entry
-point over fixture records on disk, with a fixture judge command in place of
-the model, so no test ever calls a real model.
+a one-run catch through or blocks a two-run catch; a claim grade that
+prints without its human-checked sample; and an attempt grader that grades
+a check against the wrong run's builder attempt, judge-grades a passing
+attempt's findings, or counts a no-change run's skipped checks as runs
+that did not catch. Every run drives the plan's entry point over fixture
+records on disk, with a fixture judge command in place of the model, so no
+test ever calls a real model.
 
 Module contract the tests pin:
 
@@ -19,12 +22,14 @@ line per bug and graded station:
 
     BUG tester-pre VERDICT catches=N alarms=M ungraded=K
     BUG builder-review claim=CV location=LV claim-verified=N location-only=M alarms=A
+    BUG tester-post claim=CV location=LV claim-verified=N location-only=M alarms=A
+    BUG validator claim=CV location=LV claim-verified=N location-only=M alarms=A
 
 VERDICT, CV and LV are each one of caught, unstable, not caught; VERDICT is
 ungraded when every tester-pre record is one-state. When no human grade
-covers any sampled finding, the builder-review line prints instead:
+covers any sampled finding, the station's line prints instead:
 
-    BUG builder-review no claim grade location=LV location-only=M
+    BUG builder-review no claim grade location=LV location-only=M alarms=A
 
 and one line `agreement A/G` prints when at least one human grade exists.
 
@@ -36,32 +41,61 @@ across the bug's records. A run catches when it holds at least one catch
 test; the most-runs rule runs over every record of the station (a failed
 record is a run that did not catch): caught when most runs catch, unstable
 when at least one but not most, not caught when none, ungraded when every
-record is one-state.
+record is one-state. The tester-pre grade is mechanical and never reads a
+builder record.
 
-Builder-review. For each ok record, the reply files its `replies` field
-names (paths relative to DIR, as replay.py writes them) are read and
-FINDING lines parsed. A finding matches by location when its file's
+The attempt. Each checking record (builder-review, tester-post, validator)
+grades against the builder record of its own (bug, run), read from the
+progress file by station name "builder". A run whose attempt grade is
+fails-hidden-test grades every finding through the judge: caught when the
+claim matches the fix, alarm otherwise, and location-only when it points
+at the fixed lines. A run whose attempt grade is passes-hidden-test holds
+no bug to catch: every finding is a false alarm, the judge never runs on
+it, it never enters the human sample, and it is never a catch under
+either grading. A run whose attempt grade is no-change or not-built,
+whose builder record is missing or failed, or whose check record replay
+recorded skipped, is not graded and is reported as such, one line per
+record:
+
+    BUG validator run 2 not graded: attempt no-change
+
+and its runs stay out of the most-runs denominator, which counts only the
+graded runs. A failed check record on a graded attempt is a run that did
+not catch, as before.
+
+Finding shapes per checking station. A builder-review finding is a FINDING
+line of the reply files its `replies` field names (paths relative to DIR,
+as replay.py writes them). A tester-post finding is a [Bug] bullet of the
+reply's Bugs Found section: the first path:line the bullet names is its
+site and the text after the [Bug] marker is its claim. A validator finding
+is a [Bug] bullet of the reply's Unfixed Bugs section, the same shape, or
+a failing row of the reply's Phase Results table (a cell starting with
+FAIL, or a checks cell N/M with N below M), whose claim is the row's text
+and whose site is empty. A finding matches by location when its file's
 basename equals the basename of a file the fix patch (the pool row's
 `patch` field) names and its line is within 3 lines (the ablation
 harness's window) of an old-side line a hunk of that file announces. The
-claim verdict of every finding comes from the judge: CMD, shlex-split, runs
-once per finding with one JSON object on stdin {"bug", "file", "line",
-"claim", "fix_patch"} and must print one JSON object {"verdict": "catch" |
-"alarm"} on stdout; without --judge the real model path runs, which this
-suite never exercises. claim-verified and location-only count the runs
-whose check caught by that grading; alarms counts the findings the judge
-called alarm. CV and LV apply the same most-runs rule.
+claim verdict of every finding on a fails-hidden-test attempt comes from
+the judge: CMD, shlex-split, runs once per finding with one JSON object on
+stdin {"bug", "file", "line", "claim", "fix_patch"} and must print one
+JSON object {"verdict": "catch" | "alarm"} on stdout; without --judge the
+real model path runs, which this suite never exercises. claim-verified
+and location-only count the runs whose check caught by that grading;
+alarms counts the findings the judge called alarm plus every finding of a
+passes-hidden-test attempt. CV and LV apply the same most-runs rule over
+the graded runs.
 
 The human sample. Every model-graded finding is written to
 DIR/human-sample.jsonl as {"finding_id", "bug", "file", "line", "claim",
 "fix_patch"} - the judge's verdict never enters it. finding_id is
-BUG:RUN:SEQ, SEQ the finding's 1-based order over the bug's records sorted
-by run then by the reply files the record names. The human's grades are
-DIR/human-grades.jsonl, one row {"finding_id", "human_verdict"} per graded
-finding. agreement A/G counts, over the graded rows whose finding_id is in
-the sample, those whose verdict equals the judge's; human grades never
-change any count, only the agreement. A failed record adds no findings and
-no tests.
+BUG:STATION:RUN:SEQ, SEQ the finding's 1-based order over the station's
+records sorted by run then by the reply files the record names. The
+human's grades are DIR/human-grades.jsonl, one row {"finding_id",
+"human_verdict"} per graded finding. agreement A/G counts, over the
+graded rows whose finding_id is in the sample, those whose verdict equals
+the judge's; human grades never change any count, only the agreement. A
+failed record adds no findings and no tests, and a finding the judge
+never saw stays out of the sample.
 """
 
 import json
@@ -83,6 +117,22 @@ BUG = "swelive-1"
 # it, so every fixture finding is graded alarm unless the test says otherwise.
 MATCH = "claim-matches-fix-475"
 CATCH_TEST = "tests/test_widget.py::test_listing"
+
+# The builder attempt grades a run's checks grade against; the first two
+# are graded, the last two skip the run's checks in replay and are reported
+# not graded by the grader.
+FAILS = "fails-hidden-test"
+PASSES = "passes-hidden-test"
+NO_CHANGE = "no-change"
+NOT_BUILT = "not-built"
+
+# The three stations that judge the run's builder attempt.
+CHECKING_STATIONS = ("builder-review", "tester-post", "validator")
+
+# One Phase Results row that signals a failure, the validator report shape:
+# its checks cell is 1/3 passed and its classification names a problem.
+FAIL_ROW = "| TASK-511: fix the listing | [ ] done | 1/3 passed | Deviation (problem) |"
+PASS_ROW = "| TASK-511: fix the listing | [x] done | 3/3 passed | Matches plan |"
 
 FIX_PATCH = (
     "diff --git a/fix.py b/fix.py\n"
@@ -178,6 +228,100 @@ def make_failed_record(run_index, station):
     }
 
 
+def make_builder_record(run_index, grade, status="ok", attempt_reason=None):
+    """One builder station record in the shape replay.py writes.
+
+    An ok record carries attempt_diff (the saved diff path, empty for
+    no-change) and attempt_grade; a failed one carries a reason and no
+    attempt fields, as a builder session that never produced an attempt.
+    """
+    record = {
+        "bug": BUG,
+        "station": "builder",
+        "run": run_index,
+        "copy": "C:/marked/root/swelive-1-builder-%d" % run_index,
+        "model": "sonnet",
+        "family": "sonnet",
+        "status": status,
+    }
+    if status == "ok":
+        record["attempt_diff"] = (
+            "" if grade == NO_CHANGE
+            else "C:/marked/root/work/swelive-1-builder-%d-attempt.diff" % run_index
+        )
+        record["attempt_grade"] = grade
+        if attempt_reason is not None:
+            record["attempt_reason"] = attempt_reason
+    else:
+        record["reason"] = attempt_reason or "the run could not be set up"
+    return record
+
+
+def make_check_record(run_index, station, reply=None, status="ok"):
+    """One checking-station record (tester-post or validator) in the shape
+    replay.py writes: a single reply path on an ok record."""
+    record = {
+        "bug": BUG,
+        "station": station,
+        "run": run_index,
+        "copy": "C:/marked/root/swelive-1-%s-%d" % (station, run_index),
+        "model": "sonnet",
+        "family": "sonnet",
+        "status": status,
+    }
+    if reply is not None:
+        record["reply"] = reply
+    return record
+
+
+def write_reply_file(scratch, run_index, station, text):
+    """Write one station reply file under work/; returns its path relative
+    to the runs dir, as replay.py records it."""
+    work = scratch / "work"
+    work.mkdir(exist_ok=True)
+    name = "work/swelive-1-%s-%d.md" % (station, run_index)
+    (scratch / name).write_text(text, encoding="utf-8")
+    return name
+
+
+def make_tester_post_reply(bugs_found):
+    """A post-build tester reply: Mode Post-build and the given Bugs Found
+    lines under their own heading, the report shape the tester writes."""
+    return (
+        "## Test Report\n\n"
+        "### Mode\n"
+        "Post-build\n\n"
+        "### Bugs Found\n"
+        + "\n".join(bugs_found)
+        + "\n"
+    )
+
+
+def validator_text(verdict, fail_rows=(), unfixed_bugs=()):
+    """A validator reply: Phase Results with the given rows (a passing row
+    when none are given), the given Unfixed Bugs bullets under their own
+    heading, and the given verdict line."""
+    rows = fail_rows or (PASS_ROW,)
+    lines = [
+        "## Validation Report",
+        "",
+        "### Phase Results",
+        "#### Phase 1: Fix",
+        "| Task | Status | Checks | Classification |",
+        "|------|--------|--------|----------------|",
+        *rows,
+        "",
+        "### Summary",
+        "",
+        "Tasks: 1/1 | Checks: 3 pass / 0 fail",
+        "",
+        "VERDICT: %s" % verdict,
+    ]
+    if unfixed_bugs:
+        lines += ["", "### Tester", "#### Unfixed Bugs", *unfixed_bugs]
+    return "\n".join(lines) + "\n"
+
+
 def write_replies(scratch, run_index, style_lines, correctness_lines=("FINDING none",)):
     """Write the reply files one review record names; returns its replies."""
     work = scratch / "work"
@@ -220,6 +364,42 @@ def write_judge(scratch):
     return str(path)
 
 
+def write_touch_judge(scratch):
+    """A fixture judge that touches a marker file on every call and grades
+    every finding alarm. Returns (command, marker); the marker's absence
+    proves the judge never ran."""
+    marker = scratch / "judge-called.marker"
+    path = scratch / "judge-touch.py"
+    path.write_text(
+        "import json, sys\n"
+        "import pathlib\n"
+        "pathlib.Path(%r).touch()\n"
+        "json.load(sys.stdin)\n"
+        'sys.stdout.write(json.dumps({"verdict": "alarm"}) + "\\n")\n' % str(marker),
+        encoding="utf-8",
+    )
+    return str(path), marker
+
+
+def write_counting_judge(scratch):
+    """A fixture judge that appends one line per call to a marker file and
+    grades like the plain judge (catch only for MATCH claims). Returns
+    (command, marker); the marker's line count is the judge call count."""
+    marker = scratch / "judge-calls.txt"
+    path = scratch / "judge-count.py"
+    path.write_text(
+        "import json, sys\n"
+        "data = json.load(sys.stdin)\n"
+        "with open(%r, 'a', encoding='utf-8') as handle:\n"
+        '    handle.write("call\\n")\n'
+        'verdict = "catch" if %r in data.get("claim", "") else "alarm"\n'
+        'sys.stdout.write(json.dumps({"verdict": verdict}) + "\\n")\n'
+        % (str(marker), MATCH),
+        encoding="utf-8",
+    )
+    return str(path), marker
+
+
 def run_grade(scratch, judge):
     """Run the plan's entry point as a subprocess and return the result."""
     command = [
@@ -257,10 +437,13 @@ def grade_findings(scratch, rows):
 
 def wrong_problem_fixture(scratch, runs=3):
     """Pool, progress and reply files for a bug whose review names the right
-    lines for the wrong problem, once per run."""
+    lines for the wrong problem, once per run. Each run carries a builder
+    record with a fails-hidden-test attempt, the attempt every graded
+    review fixture judges."""
     write_pool(scratch, [make_row(BUG)])
     records = []
     for run_index in range(1, runs + 1):
+        records.append(make_builder_record(run_index, FAILS))
         replies = write_replies(
             scratch,
             run_index,
@@ -283,14 +466,11 @@ def test_empty_human_sample_prints_no_claim_grade(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} builder-review no claim grade location=caught location-only=1" in proc.stdout, (
+    assert f"{BUG} builder-review no claim grade location=caught location-only=1 alarms=1" in proc.stdout, (
         f"the empty-sample line is missing:\n{proc.stdout}"
     )
     assert "claim-verified" not in proc.stdout, (
         f"a claim-verified count printed with an empty sample:\n{proc.stdout}"
-    )
-    assert "alarms=" not in proc.stdout, (
-        f"an alarm count printed with an empty sample:\n{proc.stdout}"
     )
     sample = read_lines(scratch / "human-sample.jsonl")
     assert len(sample) == 1, f"the sample holds {len(sample)} rows, not 1"
@@ -320,7 +500,7 @@ def test_wrong_problem_right_lines_counts_show_under_both_gradings(scratch):
     assert "no claim grade" in first.stdout, (
         f"the first run grades claims before any human grade exists:\n{first.stdout}"
     )
-    assert f"{BUG} builder-review no claim grade location=caught location-only=3" in first.stdout, (
+    assert f"{BUG} builder-review no claim grade location=caught location-only=3 alarms=3" in first.stdout, (
         f"the location-only count is wrong or missing:\n{first.stdout}"
     )
     ids = grade_findings(scratch, "alarm")
@@ -548,9 +728,10 @@ def test_pin_reply_path_escaping_the_runs_dir_is_never_read(scratch, relative_fa
     (scratch / "work").mkdir(exist_ok=True)
     (scratch / "work" / "none.md").write_text("", encoding="utf-8")
     records = [
+        make_builder_record(1, FAILS),
         make_review_record(
             1, {"style": relative_factory(scratch), "correctness": "work/none.md"}
-        )
+        ),
     ]
     write_progress(scratch, records)
     proc = run_grade(scratch, write_judge(scratch))
@@ -558,7 +739,7 @@ def test_pin_reply_path_escaping_the_runs_dir_is_never_read(scratch, relative_fa
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
     assert (
-        f"{BUG} builder-review no claim grade location=not caught location-only=0"
+        f"{BUG} builder-review no claim grade location=not caught location-only=0 alarms=0"
     ) in proc.stdout, (
         f"an escaped reply file was graded:\n{proc.stdout}"
     )
@@ -586,13 +767,16 @@ def test_pin_reply_path_through_a_junction_is_never_read(scratch):
     ).returncode == 0
     if not made:
         pytest.skip("this machine cannot make junctions")
-    write_progress(scratch, [make_review_record(1, {"style": "work/jlink/leak.md"})])
+    write_progress(scratch, [
+        make_builder_record(1, FAILS),
+        make_review_record(1, {"style": "work/jlink/leak.md"}),
+    ])
     proc = run_grade(scratch, write_judge(scratch))
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
     assert (
-        f"{BUG} builder-review no claim grade location=not caught location-only=0"
+        f"{BUG} builder-review no claim grade location=not caught location-only=0 alarms=0"
     ) in proc.stdout, (
         f"a finding behind a junction was graded:\n{proc.stdout}"
     )
@@ -608,9 +792,11 @@ def test_reply_path_with_a_null_byte_is_skipped_not_fatal(scratch):
     still grade, and the sample holds only the readable findings."""
     write_pool(scratch, [make_row(BUG)])
     records = [
+        make_builder_record(1, FAILS),
         make_review_record(
             1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM])
         ),
+        make_builder_record(2, FAILS),
         make_review_record(2, {"style": "work/bad\x00name.md"}),
     ]
     write_progress(scratch, records)
@@ -623,7 +809,7 @@ def test_reply_path_with_a_null_byte_is_skipped_not_fatal(scratch):
         f"the null-byte path leaked out of the reply reader:\n{proc.stderr}"
     )
     assert (
-        f"{BUG} builder-review no claim grade location=unstable location-only=1"
+        f"{BUG} builder-review no claim grade location=unstable location-only=1 alarms=1"
     ) in proc.stdout, (
         f"the healthy record's finding was lost with the crash:\n{proc.stdout}"
     )
@@ -642,6 +828,7 @@ def test_pin_wrong_and_right_problem_in_one_record_stay_separate(scratch):
     write_pool(scratch, [make_row(BUG)])
     records = []
     for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
         replies = write_replies(
             scratch,
             run_index,
@@ -689,9 +876,10 @@ def test_pin_location_never_matches_a_new_file_with_no_old_lines(scratch):
     )
     write_pool(scratch, [make_row(BUG, patch=new_file_patch)])
     records = [
+        make_builder_record(1, FAILS),
         make_review_record(
             1, write_replies(scratch, 1, ["FINDING new.py:1: %s" % WRONG_PROBLEM_CLAIM])
-        )
+        ),
     ]
     write_progress(scratch, records)
     judge = write_judge(scratch)
@@ -734,7 +922,7 @@ def test_pin_location_matches_either_name_of_a_rename(scratch):
             "FINDING new.py:1: %s" % WRONG_PROBLEM_CLAIM,
         ],
     )
-    write_progress(scratch, [make_review_record(1, replies)])
+    write_progress(scratch, [make_builder_record(1, FAILS), make_review_record(1, replies)])
     judge = write_judge(scratch)
     first = run_grade(scratch, judge)
     assert first.returncode == 0, (
@@ -808,8 +996,11 @@ def test_pin_review_failed_record_counts_in_the_denominator(scratch):
     A failed record is a run that did not catch, exactly as in tester-pre."""
     write_pool(scratch, [make_row(BUG)])
     records = [
+        make_builder_record(1, FAILS),
         make_review_record(1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])),
+        make_builder_record(2, FAILS),
         make_review_record(2, write_replies(scratch, 2, [])),
+        make_builder_record(3, FAILS),
         make_failed_record(3, "builder-review"),
     ]
     write_progress(scratch, records)
@@ -892,12 +1083,16 @@ def test_bug_claim_counts_print_only_when_its_own_findings_are_graded(scratch):
     write_pool(scratch, [make_row(BUG), make_row(bug2)])
     records = []
     for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
         records.append(
             make_review_record(
                 run_index,
                 write_replies(scratch, run_index, ["FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM]),
             )
         )
+        builder2 = make_builder_record(run_index, FAILS)
+        builder2["bug"] = bug2
+        records.append(builder2)
         other = make_review_record(
             run_index,
             write_replies(
@@ -927,7 +1122,7 @@ def test_bug_claim_counts_print_only_when_its_own_findings_are_graded(scratch):
         f"the graded bug lost its claim grade:\n{proc.stdout}"
     )
     assert (
-        f"{bug2} builder-review no claim grade location=caught location-only=3"
+        f"{bug2} builder-review no claim grade location=caught location-only=3 alarms=3"
     ) in proc.stdout, (
         f"a bug with no graded finding printed claim counts:\n{proc.stdout}"
     )
@@ -949,7 +1144,10 @@ def test_judge_failed_findings_stay_out_of_the_human_sample(scratch):
             "FINDING fix.py:1: %s" % WRONG_PROBLEM_CLAIM,
         ],
     )
-    write_progress(scratch, [make_review_record(1, replies)])
+    write_progress(scratch, [
+        make_builder_record(1, FAILS),
+        make_review_record(1, replies),
+    ])
     proc = run_grade(scratch, write_failing_judge(scratch))
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
@@ -998,4 +1196,552 @@ def test_pin_human_grades_unknown_invalid_and_duplicate_rows_do_not_move_counts(
         "claim-verified=0 location-only=1 alarms=1"
     ) in proc.stdout, (
         f"a stray human-grades row moved a count:\n{proc.stdout}"
+    )
+
+
+# ---------------------------------------------------------------- the attempt
+# The tests below pin TASK-511's grading half: each checking record grades
+# against the builder attempt of its own (bug, run). A finding on a
+# fails-hidden-test attempt is claim-judged as before; a finding on a
+# passes-hidden-test attempt is a false alarm and never reaches the judge;
+# a run whose attempt is no-change or not-built, whose builder record is
+# missing or failed, or whose check record replay recorded skipped, is not
+# graded and is reported as such, and its runs stay out of the most-runs
+# denominator.
+
+
+def test_pin_fails_attempt_claim_matching_the_fix_is_a_catch(scratch):
+    """Adversarial where: an attempt the hidden test failed is graded like
+    the untouched code was, so a finding whose claim names the real fix is
+    not credited, or the check record and its builder record are not
+    grouped by (bug, run). A matching claim on a fails-hidden-test attempt
+    must be a catch in every run, caught by the most-runs rule."""
+    write_pool(scratch, [make_row(BUG)])
+    judge = write_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
+        replies = write_replies(scratch, run_index, ["FINDING fix.py:1: %s" % MATCH])
+        records.append(make_review_record(run_index, replies))
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=caught location=caught "
+        "claim-verified=3 location-only=3 alarms=0"
+    ) in proc.stdout, (
+        f"the fails-attempt catch is not counted:\n{proc.stdout}"
+    )
+    assert "agreement 3/3" in proc.stdout, (
+        f"the agreement is not 3/3 over three agreeing grades:\n{proc.stdout}"
+    )
+    ids = [row["finding_id"] for row in read_lines(scratch / "human-sample.jsonl")]
+    assert ids == [
+        "%s:builder-review:%d:%d" % (BUG, run_index, run_index) for run_index in (1, 2, 3)
+    ], (
+        f"the finding ids do not carry bug, station, run and sequence: {ids!r}"
+    )
+
+
+def test_pin_passes_attempt_finding_is_a_false_alarm_and_the_judge_never_runs(scratch):
+    """Adversarial where: a finding on an attempt the hidden test passed is
+    judged by its claim, so a review of the already fixed code reads as a
+    catch, or the judge spends calls on findings that cannot be catches.
+    Every finding of a passes-hidden-test run must be an alarm, never a
+    catch under either grading, and never reach the judge or the sample."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, PASSES))
+        replies = write_replies(scratch, run_index, ["FINDING fix.py:1: %s" % MATCH])
+        records.append(make_review_record(run_index, replies))
+    write_progress(scratch, records)
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review no claim grade location=not caught "
+        "location-only=0 alarms=3"
+    ) in proc.stdout, (
+        f"a passes-attempt finding is not an alarm:\n{proc.stdout}"
+    )
+    assert "claim=caught" not in proc.stdout and "location=caught" not in proc.stdout, (
+        f"a passes-attempt finding read as a catch:\n{proc.stdout}"
+    )
+    assert not marker.exists(), (
+        "the judge ran on a passes-hidden-test finding"
+    )
+    assert read_lines(scratch / "human-sample.jsonl") == [], (
+        f"a passes-attempt finding entered the human sample:\n{proc.stdout}"
+    )
+
+
+def test_pin_passes_attempt_with_no_findings_counts_nowhere(scratch):
+    """Adversarial where: a passing run with a silent check counts as a
+    catch or an alarm by default, so a green attempt manufactures counts.
+    No findings must mean no catches, no alarms and no judge calls."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, PASSES))
+        records.append(make_review_record(run_index, write_replies(scratch, run_index, [])))
+    write_progress(scratch, records)
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review no claim grade location=not caught "
+        "location-only=0 alarms=0"
+    ) in proc.stdout, (
+        f"a silent passing run gained a count:\n{proc.stdout}"
+    )
+    assert not marker.exists(), "the judge ran with nothing to grade"
+
+
+def test_pin_no_change_attempts_are_not_graded_and_reported(scratch):
+    """Adversarial where: a no-change run's skipped check records read as
+    runs that did not catch, so a builder that changed nothing drags the
+    most-runs verdict down, or the skip prints nothing. Each run's checks
+    must be reported not graded, enter no count and reach no judge."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, NO_CHANGE))
+        for station in CHECKING_STATIONS:
+            records.append(make_check_record(run_index, station, status="skipped"))
+    write_progress(scratch, records)
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    for station in CHECKING_STATIONS:
+        assert f"{BUG} {station} run 2 not graded: attempt no-change" in proc.stdout, (
+            f"the {station} skip of a no-change run is not reported:\n{proc.stdout}"
+        )
+    assert "claim=" not in proc.stdout and "no claim grade" not in proc.stdout, (
+        f"a no-change run's checks printed a verdict:\n{proc.stdout}"
+    )
+    assert not marker.exists(), "the judge ran on a no-change run's checks"
+    assert read_lines(scratch / "human-sample.jsonl") == [], (
+        f"a no-change run's checks entered the sample:\n{proc.stdout}"
+    )
+
+
+def test_pin_not_built_attempt_is_not_graded_with_its_reason(scratch):
+    """Adversarial where: a not-built attempt is reported without why, so
+    the baseline cannot tell an unbuildable environment from a builder that
+    gave up. The report must name the builder record's attempt_reason."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_builder_record(1, NOT_BUILT, attempt_reason="the environment cannot be built"),
+        make_check_record(1, "builder-review", status="skipped"),
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review run 1 not graded: "
+        "attempt not-built: the environment cannot be built"
+    ) in proc.stdout, (
+        f"the not-built reason is missing from the report:\n{proc.stdout}"
+    )
+
+
+@pytest.mark.parametrize(
+    "records_factory, reason",
+    [
+        (
+            lambda scratch: [
+                make_review_record(
+                    1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])
+                ),
+            ],
+            "no builder record",
+        ),
+        (
+            lambda scratch: [
+                make_builder_record(1, FAILS, status="failed"),
+                make_review_record(
+                    1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])
+                ),
+            ],
+            "builder failed",
+        ),
+    ],
+    ids=["no-builder-record", "builder-failed"],
+)
+def test_pin_run_without_a_graded_builder_record_is_not_graded(scratch, records_factory, reason):
+    """Adversarial where: a check record with no builder record, or with a
+    failed builder behind it, grades anyway, so a finding is credited to
+    an attempt nobody saw graded. The run must be reported not graded and
+    its findings must never reach the judge."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    write_progress(scratch, records_factory(scratch))
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} builder-review run 1 not graded: {reason}" in proc.stdout, (
+        f"the {reason!r} run is not reported:\n{proc.stdout}"
+    )
+    assert "claim=" not in proc.stdout and "no claim grade" not in proc.stdout, (
+        f"an ungradable run's check printed a verdict:\n{proc.stdout}"
+    )
+    assert not marker.exists(), "the judge graded a finding of an ungradable run"
+    assert read_lines(scratch / "human-sample.jsonl") == [], (
+        f"an ungradable run's finding entered the sample:\n{proc.stdout}"
+    )
+
+
+def test_pin_skipped_check_with_a_graded_attempt_is_not_graded(scratch):
+    """Adversarial where: a skipped check record with a graded attempt
+    behind it counts as a run that did not catch, so a check that never
+    ran drags the verdict down. A skipped record is never graded, whatever
+    the attempt grade is."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_builder_record(1, FAILS),
+        make_check_record(1, "validator", status="skipped"),
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} validator run 1 not graded: check skipped" in proc.stdout, (
+        f"the skipped validator record is not reported:\n{proc.stdout}"
+    )
+    assert "claim=" not in proc.stdout, (
+        f"the skipped validator record printed a verdict:\n{proc.stdout}"
+    )
+
+
+def test_pin_not_graded_runs_stay_out_of_the_most_runs_denominator(scratch):
+    """Adversarial where: a no-change run's skipped record counts in the
+    most-runs denominator, so one catch in one graded run reads unstable
+    because the ungraded runs weigh it down. Only the graded runs form the
+    denominator: one catch over one graded run is caught, and the skipped
+    runs are reported, never counted."""
+    write_pool(scratch, [make_row(BUG)])
+    judge = write_judge(scratch)
+    records = [
+        make_builder_record(1, FAILS),
+        make_review_record(1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])),
+        make_builder_record(2, NO_CHANGE),
+        make_check_record(2, "builder-review", status="skipped"),
+        make_builder_record(3, NO_CHANGE),
+        make_check_record(3, "builder-review", status="skipped"),
+    ]
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=caught location=caught "
+        "claim-verified=1 location-only=1 alarms=0"
+    ) in proc.stdout, (
+        f"the not-graded runs left or entered the denominator:\n{proc.stdout}"
+    )
+    assert f"{BUG} builder-review run 2 not graded: attempt no-change" in proc.stdout
+    assert f"{BUG} builder-review run 3 not graded: attempt no-change" in proc.stdout
+
+
+def test_pin_mixed_attempts_grade_each_run_by_its_own_attempt(scratch):
+    """Adversarial where: one run's attempt grade spills into another's, so
+    a passing run's finding is judge-graded or a failing run's finding is
+    not. Run 1 fails and its matching claim is a catch; run 2 passes and
+    the same claim is an alarm: one claim catch and one alarm over two
+    graded runs reads unstable, and the judge runs exactly once per grade
+    run."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, calls = write_counting_judge(scratch)
+    records = [
+        make_builder_record(1, FAILS),
+        make_review_record(1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])),
+        make_builder_record(2, PASSES),
+        make_review_record(2, write_replies(scratch, 2, ["FINDING fix.py:1: %s" % MATCH])),
+    ]
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    assert calls.read_text(encoding="utf-8").count("call") == 1, (
+        "the judge did not run exactly once: only the failing run's finding is judged"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=unstable location=unstable "
+        "claim-verified=1 location-only=1 alarms=1"
+    ) in proc.stdout, (
+        f"the mixed attempts did not grade per run:\n{proc.stdout}"
+    )
+
+
+def test_pin_grouping_is_by_bug_and_run(scratch):
+    """Adversarial where: one bug's builder record grades another bug's
+    checks, so a bug whose attempt passed inherits a failing attempt's
+    grade or vice versa. Each bug's checks grade by that bug's own builder
+    records."""
+    bug2 = "swelive-2"
+    write_pool(scratch, [make_row(BUG), make_row(bug2)])
+    judge = write_judge(scratch)
+    review2 = make_review_record(
+        1, write_replies(scratch, 11, ["FINDING fix.py:1: %s" % MATCH])
+    )
+    review2["bug"] = bug2
+    builder2 = make_builder_record(1, PASSES)
+    builder2["bug"] = bug2
+    records = [
+        make_builder_record(1, FAILS),
+        make_review_record(1, write_replies(scratch, 1, ["FINDING fix.py:1: %s" % MATCH])),
+        builder2,
+        review2,
+    ]
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    ids = [row["finding_id"] for row in read_lines(scratch / "human-sample.jsonl")]
+    assert len(ids) == 1 and ids[0].startswith(BUG + ":"), (
+        f"the sample is not the failing bug's finding alone: {ids!r}"
+    )
+    with (scratch / "human-grades.jsonl").open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"finding_id": ids[0], "human_verdict": "catch"}) + "\n")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} builder-review claim=caught location=caught "
+        "claim-verified=1 location-only=1 alarms=0"
+    ) in proc.stdout, (
+        f"the failing bug's catch is not counted:\n{proc.stdout}"
+    )
+    assert (
+        f"{bug2} builder-review no claim grade location=not caught "
+        "location-only=0 alarms=1"
+    ) in proc.stdout, (
+        f"the passing bug's alarm is not counted under its own attempt:\n{proc.stdout}"
+    )
+
+
+def test_pin_tester_post_bug_bullets_are_claim_graded(scratch):
+    """Adversarial where: the post-build tester's Bugs Found bullets are
+    never graded, so the third checking station stays silent on every
+    attempt. A bug bullet on a fails-hidden-test attempt must be a claim
+    catch when its claim names the fix and a location catch when it points
+    at the fixed lines."""
+    write_pool(scratch, [make_row(BUG)])
+    judge = write_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
+        reply = write_reply_file(
+            scratch,
+            run_index,
+            "tester-post",
+            make_tester_post_reply(
+                ["- **[Bug]:** `fix.py:1` - repro: pytest -q - expected: [1] / actual: [2] %s" % MATCH]
+            ),
+        )
+        records.append(make_check_record(run_index, "tester-post", reply))
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} tester-post claim=caught location=caught "
+        "claim-verified=3 location-only=3 alarms=0"
+    ) in proc.stdout, (
+        f"the tester-post bugs were not claim-graded:\n{proc.stdout}"
+    )
+
+
+def test_pin_tester_post_bullet_outside_bugs_found_counts_nowhere(scratch):
+    """Adversarial where: any [Bug]-shaped line anywhere in the reply reads
+    as a finding, so a quoted example or a note in another section grades
+    as the station's own bug report. Only the Bugs Found section's bullets
+    are findings."""
+    write_pool(scratch, [make_row(BUG)])
+    reply = write_reply_file(
+        scratch,
+        1,
+        "tester-post",
+        (
+            "## Test Report\n\n"
+            "### Mode\n"
+            "Post-build\n\n"
+            "### Results\n"
+            "**Command:** pytest -q\n"
+            "**Output:** all pass\n"
+            "- **[Bug]:** `fix.py:1` - repro: pytest -q - expected: [1] / actual: [2] %s\n\n"
+            "### Bugs Found\n"
+            "- **No bugs.**\n"
+        ) % MATCH,
+    )
+    records = [
+        make_builder_record(1, FAILS),
+        make_check_record(1, "tester-post", reply),
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} tester-post no claim grade location=not caught "
+        "location-only=0 alarms=0"
+    ) in proc.stdout, (
+        f"a bullet outside Bugs Found graded as a finding:\n{proc.stdout}"
+    )
+
+
+def test_pin_validator_fail_rows_and_unfixed_bugs_are_claim_graded(scratch):
+    """Adversarial where: the validator's failure rows and Unfixed Bugs
+    bullets are never graded, so the final check stays silent on every
+    attempt. On a fails-hidden-test attempt the bullet whose claim names
+    the fix is a catch, the claimless fail row is an alarm, and both enter
+    the sample."""
+    write_pool(scratch, [make_row(BUG)])
+    judge = write_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
+        reply = write_reply_file(
+            scratch,
+            run_index,
+            "validator",
+            validator_text(
+                "FAIL",
+                fail_rows=(FAIL_ROW,),
+                unfixed_bugs=(
+                    "- **[Bug]:** `fix.py:1` - repro: pytest -q - expected: [1] / actual: [2] %s" % MATCH,
+                ),
+            ),
+        )
+        records.append(make_check_record(run_index, "validator", reply))
+    write_progress(scratch, records)
+    first = run_grade(scratch, judge)
+    assert first.returncode == 0, (
+        f"grade failed: rc={first.returncode} stderr={first.stderr!r}"
+    )
+    sample = read_lines(scratch / "human-sample.jsonl")
+    assert len(sample) == 6, (
+        f"the sample holds {len(sample)} rows, not 2 findings over 3 runs"
+    )
+    with (scratch / "human-grades.jsonl").open("w", encoding="utf-8") as handle:
+        for row in sample:
+            verdict = "alarm" if row["file"] == "" else "catch"
+            handle.write(json.dumps({"finding_id": row["finding_id"], "human_verdict": verdict}) + "\n")
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} validator claim=caught location=caught "
+        "claim-verified=3 location-only=3 alarms=3"
+    ) in proc.stdout, (
+        f"the validator's findings were not claim-graded:\n{proc.stdout}"
+    )
+    assert "agreement 6/6" in proc.stdout, (
+        f"the agreement is not 6/6 over the validator's sample:\n{proc.stdout}"
+    )
+
+
+def test_pin_validator_pass_verdict_carries_no_findings(scratch):
+    """Adversarial where: a PASS verdict still yields findings, so a clean
+    validation report manufactures counts. A validator reply with a PASS
+    verdict, no fail rows and no bug bullets must grade nothing and reach
+    no judge."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
+        reply = write_reply_file(scratch, run_index, "validator", validator_text("PASS"))
+        records.append(make_check_record(run_index, "validator", reply))
+    write_progress(scratch, records)
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} validator no claim grade location=not caught "
+        "location-only=0 alarms=0"
+    ) in proc.stdout, (
+        f"a PASS verdict gained a count:\n{proc.stdout}"
+    )
+    assert not marker.exists(), "the judge ran on a PASS verdict"
+
+
+def test_pin_validator_flag_on_a_passing_attempt_is_a_false_alarm(scratch):
+    """Adversarial where: the validator's flag on an attempt the hidden
+    test passed is judged by its claims, so a final check that failed a
+    good attempt reads as caught. Every finding must be an alarm, never a
+    catch, and the judge must never run."""
+    write_pool(scratch, [make_row(BUG)])
+    judge, marker = write_touch_judge(scratch)
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, PASSES))
+        reply = write_reply_file(
+            scratch,
+            run_index,
+            "validator",
+            validator_text(
+                "FAIL",
+                fail_rows=(FAIL_ROW,),
+                unfixed_bugs=(
+                    "- **[Bug]:** `fix.py:1` - repro: pytest -q - expected: [1] / actual: [2] %s" % MATCH,
+                ),
+            ),
+        )
+        records.append(make_check_record(run_index, "validator", reply))
+    write_progress(scratch, records)
+    proc = run_grade(scratch, judge)
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert (
+        f"{BUG} validator no claim grade location=not caught "
+        "location-only=0 alarms=6"
+    ) in proc.stdout, (
+        f"a passing attempt's flag is not an alarm:\n{proc.stdout}"
+    )
+    assert not marker.exists(), "the judge ran on a passes-hidden-test attempt"
+    assert read_lines(scratch / "human-sample.jsonl") == [], (
+        f"a passing attempt's findings entered the sample:\n{proc.stdout}"
     )
