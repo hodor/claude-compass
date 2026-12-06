@@ -436,15 +436,27 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
             continue
         instance_id = f"{repo.replace('/', '__')}-{issue_number}"
         if instance_id in seen_issues:
+            # Several merged pull requests closing one issue leave the
+            # issue's text describing more than any single fix: a follow-up
+            # fix can close the issue while solving a different problem
+            # than the one the issue reports. The issue is dropped whole.
+            for kept in [row for row in rows if row["instance_id"] == instance_id]:
+                rows.remove(kept)
+                skips.append(_skip(
+                    kept.get("pull_request"), repo,
+                    f"its linked issue #{issue_number} is also closed by pull "
+                    f"request #{number}, so no single fix answers the issue",
+                ))
             skips.append(_skip(
                 number, repo,
-                f"its linked issue #{issue_number} is already mined under "
-                f"{instance_id} by an earlier pull request",
+                f"its linked issue #{issue_number} is also closed by another "
+                f"mined pull request, so no single fix answers the issue",
             ))
             continue
         seen_issues.add(instance_id)
         rows.append({
             "instance_id": instance_id,
+            "pull_request": number,
             "repo": repo,
             "base_commit": base_commit,
             "patch": "".join(source_patches),
@@ -482,7 +494,8 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
 
     Returns `(rows, skips)`. Each row is one merged pull request that passed
     every filter: `instance_id` (owner__name-issue, naming the linked issue
-    gh reported), `repo` (the owner/name), `base_commit`, `patch` (only the
+    gh reported), `pull_request` (the fixing pull request's number), `repo`
+    (the owner/name), `base_commit`, `patch` (only the
     source-file changes), `test_patch` (only the test-file changes),
     `problem_statement` (the linked issue's text) and `created_at` (the
     issue's opening date as gh reported it). Each skip is a dict whose

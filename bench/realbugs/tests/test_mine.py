@@ -1020,3 +1020,33 @@ def test_a_patch_file_keeps_its_lf_line_endings_on_disk(tmp_path, monkeypatch):
     copy.mkdir()
     mine._apply_patch(copy, "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
     assert seen["bytes"] == b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", seen
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_an_issue_closed_by_several_pull_requests_is_dropped_whole(scratch, monkeypatch, count):
+    """Adversarial where: the first pull request seen for an issue is kept
+    and later ones skipped, so a follow-up fix solving a different problem
+    is graded against the issue's text. Every pull request closing the
+    shared issue must be skipped, naming the issue, and no row for it
+    kept, while a pull request closing a different issue is still kept."""
+    shared = gh_issue(17, "2026-07-15T08:00:00Z", "Problem for issue 17")
+    other = gh_issue(18, "2026-07-15T08:00:00Z", "Problem for issue 18")
+    entries = [
+        (gh_pr(80 + n, "2026-07-01T00:00:00Z", issue=shared), shared,
+         gh_files(SOURCE_DIFF, TEST_DIFF))
+        for n in range(count)
+    ]
+    entries.append(
+        (gh_pr(90, "2026-07-01T00:00:00Z", issue=other), other, gh_files(SOURCE_DIFF, TEST_DIFF)),
+    )
+    rows, skips, _log = run_candidates(scratch, gh_payload(entries), monkeypatch)
+    assert [row["instance_id"] for row in rows] == ["owner__name-18"], (
+        f"the shared issue was kept or the other issue lost: {rows!r}"
+    )
+    assert rows[0]["pull_request"] == 90, f"the row does not name its pull request: {rows!r}"
+    reasons = skip_reasons(skips)
+    assert len(skips) == count, f"expected one skip per pull request: {skips!r}"
+    for n in range(count):
+        assert any(str(80 + n) in reason and "#17" in reason for reason in reasons), (
+            f"PR {80 + n} skipped without naming itself and the issue: {reasons!r}"
+        )
