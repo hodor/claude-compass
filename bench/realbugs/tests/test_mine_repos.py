@@ -1013,3 +1013,77 @@ def test_a_row_whose_test_commands_all_expand_to_nothing_is_skipped(scratch, mon
     assert "docs/notes.txt" in result["reason"], f"the reason: {result!r}"
     assert not ran, f"a command ran with no test to run: {ran!r}"
     assert not (scratch / "root").exists(), "a copy was prepared for a row with no test to run"
+
+
+def test_a_repository_s_own_test_file_globs_decide_what_tests_passes(scratch, monkeypatch):
+    """Adversarial where: pytest's default file globs are applied to a
+    repository whose python_files setting is *test_*.py, so its
+    unittest_*.py modules are sent to {stems} as a -k name that selects
+    nothing and the bug is rejected. The repository's test_files globs from
+    the commands file must reach the expansion, through the verify CLI."""
+    rows_file = scratch / "rows.jsonl"
+    write_jsonl(rows_file, [{"instance_id": "owner__name-5", "repo": "owner/name"}])
+    commands_file = scratch / "live-repos.json"
+    write(commands_file, json.dumps({
+        "owner/name": {
+            "subjects": 1, "install": [], "test": ["pytest {tests}"],
+            "test_files": ["*test_*.py"],
+        },
+    }, ensure_ascii=False))
+    seen = {}
+
+    def procedure(row, repos_dir, **kwargs):
+        seen["patterns"] = kwargs.get("test_patterns")
+        return {"verdict": "kept"}
+
+    monkeypatch.setattr(mine, "_verify_procedure", procedure)
+    rc = mine.main([
+        "verify", "--rows", str(rows_file), "--repos", str(scratch / "repos"),
+        "--commands-from", str(commands_file), "--out", str(scratch / "mining"),
+        "--root", str(scratch / "mine-root"),
+    ])
+    assert rc == 0, f"the verify run failed: rc={rc}"
+    assert tuple(seen["patterns"]) == ("*test_*.py",), seen
+    files = ["tests/lint/unittest_expand_modules.py", "tests/functional/a/abc.txt"]
+    assert mine._expand_tests(["pytest", "{tests}"], files, ("*test_*.py",)) == [
+        "pytest", "tests/lint/unittest_expand_modules.py",
+    ]
+    assert mine._expand_tests(["pytest", "-k", "{stems}"], files, ("*test_*.py",)) == [
+        "pytest", "-k", "abc",
+    ]
+    assert mine._expand_tests(["pytest", "{tests}"], files) is None, (
+        "pytest's default globs must not match unittest_*.py"
+    )
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+def test_a_pytest_run_that_collects_no_tests_is_skipped_not_graded(scratch, monkeypatch, stage):
+    """Adversarial where: pytest's exit code 5, no tests collected, counts as
+    a failing proving test, so a run that tested nothing marks the bug as
+    shown before the fix or as unfixed after it. Either way the row must be
+    skipped with a reason naming the command."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(
+        scratch, "repos/owner__name", 1,
+    )
+    row = {
+        "instance_id": "owner__name-21", "repo": "owner/name",
+        "base_commit": base_sha, "patch": fix_patch, "test_patch": test_patch,
+    }
+    calls = []
+
+    def run(command, copy, venv):
+        calls.append(command)
+        if stage == "before" or len(calls) > 1:
+            return subprocess.CompletedProcess(command, 5, "no tests ran", "")
+        return subprocess.CompletedProcess(command, 1, "1 failed", "")
+
+    monkeypatch.setattr(mine, "_run", run)
+    root = scratch / "mine-root"
+    root.mkdir()
+    result = mine._verify_procedure(
+        row, scratch / "repos", root=root,
+        install_commands=[], test_commands=[["pytest", "{tests}"]],
+    )
+    assert result["verdict"] == "skipped", f"the verdict: {result!r}"
+    assert "collected no tests" in result["reason"], result
+    assert "pytest" in result["reason"], result

@@ -32,6 +32,7 @@ project's own files.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import secrets
@@ -632,29 +633,31 @@ def _patch_test_files(test_patch):
     return paths
 
 
-def _is_test_module(path):
-    """True for a file pytest collects by its default name rules:
-    test_*.py or *_test.py."""
+DEFAULT_TEST_PATTERNS = ("test_*.py", "*_test.py")
+
+
+def _is_test_module(path, patterns=DEFAULT_TEST_PATTERNS):
+    """True when the file's name matches one of `patterns`, the file-name
+    globs pytest collects; pytest's own default is test_*.py and *_test.py,
+    and a repository's python_files setting replaces it."""
     name = PurePosixPath(path).name
-    return name.endswith(".py") and (
-        name.startswith("test_") or name.endswith("_test.py")
-    )
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def _expand_tests(command, test_files):
+def _expand_tests(command, test_files, patterns=DEFAULT_TEST_PATTERNS):
     """`command` with its test tokens replaced, or None when a token it
     carries expands to nothing, so the command has no test to run.
 
-    `{tests}` becomes the touched files pytest collects by name, one
-    argument each. `{stems}` becomes one `-k` expression, the file stems of
+    `{tests}` becomes the touched files whose names match `patterns`, the
+    files pytest collects, one argument each. `{stems}` becomes one `-k` expression, the file stems of
     every other touched file joined with " or ": the data files a repository
     runs through one parametrised test module, such as a functional test's
     source and expected-output files, select their cases by name.
     """
-    modules = [path for path in test_files if _is_test_module(path)]
+    modules = [path for path in test_files if _is_test_module(path, patterns)]
     stems = []
     for path in test_files:
-        if _is_test_module(path):
+        if _is_test_module(path, patterns):
             continue
         stem = PurePosixPath(path).name.split(".")[0]
         if stem and stem not in stems:
@@ -738,7 +741,19 @@ def _command_label(total, index, name):
     return f"{name} command {index + 1} of {total}"
 
 
-def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
+PYTEST_NO_TESTS_COLLECTED = 5
+
+
+def _collected_nothing(command, done):
+    """True when a pytest command exited with pytest's "no tests collected"
+    code, so it ran no test and its exit says nothing about the bug."""
+    return done.returncode == PYTEST_NO_TESTS_COLLECTED and any(
+        "pytest" in str(part) for part in command
+    )
+
+
+def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
+                      test_patterns=DEFAULT_TEST_PATTERNS):
     """Run one candidate's verification with each repository command list.
 
     At the start, every direct-child copy folder under `root` with no live
@@ -758,13 +773,18 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
     passes after is kept. The copy is removed before returning and the
     source repository is never modified.
 
+    `test_patterns` are the file-name globs that mark a touched file as a
+    test module for the `{tests}` token; every other touched file's stem
+    goes to `{stems}`.
+
     Returns {"verdict": "kept" | "rejected" | "skipped", "reason": str or
     None}.
     """
     test_files = _patch_test_files(row.get("test_patch"))
     test_commands = [
         expanded for expanded in (
-            _expand_tests(command, test_files) for command in test_commands
+            _expand_tests(command, test_files, test_patterns)
+            for command in test_commands
         )
         if expanded is not None
     ]
@@ -843,6 +863,11 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
                 before = _run(test_command, copy, venv)
             except RuntimeError as error:
                 return _verdict("skipped", f"the proving test cannot run: {error}")
+            if _collected_nothing(test_command, before):
+                return _verdict(
+                    "skipped",
+                    f"the test command collected no tests: {' '.join(test_command)}",
+                )
             if before.returncode != 0:
                 before_failed = True
                 break
@@ -866,11 +891,18 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
                 return _verdict(
                     "skipped", f"the proving test cannot run after the fix: {error}",
                 )
+            if _collected_nothing(test_command, after):
+                return _verdict(
+                    "skipped",
+                    "the test command collected no tests after the fix: "
+                    f"{' '.join(test_command)}",
+                )
             if after.returncode != 0:
                 return _verdict(
                     "rejected",
                     f"the proving test still fails after the fix applies (exit code "
-                    f"{after.returncode}): {_tail(after.stderr)}",
+                    f"{after.returncode}): "
+                    f"{_tail((after.stdout or '') + (after.stderr or ''))}",
                 )
         return _verdict("kept", None)
     finally:
@@ -1049,9 +1081,11 @@ def _verify_rows(rows_path, repos_dir, commands_path, root,
             record(verdicts_path, entry)
             continue
         install_commands, test_commands = resolved
+        patterns = commands[repo].get("test_files") or DEFAULT_TEST_PATTERNS
         result = _verify_procedure(
             row, repos_dir, root=root,
             install_commands=install_commands, test_commands=test_commands,
+            test_patterns=tuple(patterns),
         )
         if result["verdict"] == "kept":
             kept.append(row)
@@ -1118,7 +1152,10 @@ def _build_parser():
         help="JSON file keyed by owner/name with each repository's install "
              "and test command strings, the live-repos.json shape; a "
              "repository with no install command installs with "
-             "pip install -e .[test]",
+             "pip install -e .[test]; an optional test_files list of "
+             "file-name globs, the repository's pytest python_files, names "
+             "the files {tests} passes to pytest (default: test_*.py, "
+             "*_test.py)",
     )
     verify_parser.add_argument(
         "--out", required=True,
