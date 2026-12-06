@@ -939,6 +939,8 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     the batch; the progress entry stays behind and the next start deletes the
     leftover.
     """
+    subroot = root / ("%s-%s-%d" % (safe, station, run_index))
+    copy = subroot / sandbox._safe_name(bug)
     try:
         subroot, prepared, copy, forbidden = _prepared_copy(
             pool_path, row, bug, safe, station, run_index, root, source,

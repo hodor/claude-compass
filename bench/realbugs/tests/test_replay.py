@@ -1,4 +1,4 @@
-"""Pre-build contract tests for bench/realbugs/replay.py (TASK-474).
+"""Contract tests for bench/realbugs/replay.py (TASK-474, updated by TASK-511).
 
 Adversarial themes: a driver that writes fewer station records than the runs
 it was told, drops a station or a bug, records no model or family on a row,
@@ -6,12 +6,20 @@ runs the measured validator on a cheaper model than the one it shipped with,
 lets two stations share one copy, hides a tampered copy instead of marking it
 failed, or cannot pick a killed batch back up from its progress file.
 
+TASK-511 changes what the checking stations judge: every run index starts
+with a builder session that tries to fix the bug from its task in a confined
+copy, the attempt is graded by the real fix's hidden test before any check
+sees it, and the review, the post-build tester and the validator then judge
+that attempt's diff, never the untouched files and never the attempt's
+grade.
+
 The post-build tester station added the last five tests, which pin the
 defect classes only the implementation reveals: patch-derived file names
 that escape the copy and leak the fix patch or the test patch into the
-prompts, real patch shapes the path reader must survive (mode-only changes,
-git-quoted paths, renames), the non-UTF-8 degradation of a touched file, and
-the untouched proof's allowance for the post-build tester's own test files.
+prompts, real patch shapes the fixed-state build must survive (mode-only
+changes, git-quoted paths, renames), a repository file that is not valid
+UTF-8, and the untouched proof's allowance for the post-build tester's own
+test files.
 
 Module contract the tests pin:
 
@@ -32,20 +40,30 @@ One completed run leaves `<pool dir>/progress.jsonl`, one JSON object per
 line, one station record per line, with these fields:
 
     bug      the pool row's instance id
-    station  one of tester-pre, builder-review, tester-post, validator
+    station  one of builder, tester-pre, builder-review, tester-post,
+             validator
     run      the run index within the station, 1-based
     copy     the absolute path of the copy that run used
     model    the model the session or the mechanical run reports
     family   the model family of that run
-    status   "ok", or "failed" with a "reason" field naming the problem
+    status   "ok", "skipped", or "failed" with a "reason" field naming the
+             problem
+
+The builder station runs first in its run index; its record adds
+`attempt_diff`, the absolute path of the saved attempt diff (empty for a
+no-change attempt, which saves none), and `attempt_grade`, one of
+`passes-hidden-test`, `fails-hidden-test`, `no-change` or `not-built`. A
+no-change or not-built attempt records its run's three checking stations
+skipped, never run.
 
 The measured checker is the validator and it stays on its shipped model:
 the harness's shipped measured-checker model is claude-opus-5-5 (pool.py's
-DEFAULT_MODEL). Copies live under the marked root, every station has its own
-copy (two stations never share one), a completed run leaves no copy folder
-behind, a run whose copy fails the byte-for-byte proof is marked failed with
-its results excluded and the failure reported, and a killed run resumes from
-the progress file after the next start deletes the leftovers.
+DEFAULT_MODEL); the volume stations, the builder included, run on the
+shipped sonnet tier. Copies live under the marked root, every station has
+its own copy (two stations never share one), a completed run leaves no copy
+folder behind, a run whose copy fails the byte-for-byte proof is marked
+failed with its results excluded and the failure reported, and a killed run
+resumes from the progress file after the next start deletes the leftovers.
 
 Pool row fields the tests write (the union of the names the sibling modules
 read): instance_id/issue_id, repo/repository, base_commit/pre_fix_commit,
@@ -73,8 +91,9 @@ TESTS_DIR = Path(__file__).resolve().parent
 REALBUGS_DIR = TESTS_DIR.parent
 REPLAY_PY = REALBUGS_DIR / "replay.py"
 
-STATIONS = ("tester-pre", "builder-review", "tester-post", "validator")
+STATIONS = ("builder", "tester-pre", "builder-review", "tester-post", "validator")
 SHIPPED_CHECKER_MODEL = "claude-opus-5-5"
+ATTEMPT_APP = "def f():\n    return 2\n"
 CORE_FIELDS = ("bug", "station", "run", "copy", "model", "family", "status")
 ISSUE_MARKER = "listing shows stale rows"
 MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md")
@@ -92,10 +111,13 @@ whole prompt and whether it responded.
 
 Fixture controls, all read from the environment:
 
-- REPLAY_FAKE_TAMPER_FLAG - a file path; the one invocation that creates it
-  also appends a marker line to src/app.py in its working directory, so
-  exactly one session tampers with the copy and the byte-for-byte proof can
-  catch it.
+- REPLAY_FAKE_EDIT - a JSON object mapping a 1-based invocation index to an
+  edit directive {"path": "src/app.py", "text": "..."}; the invocation whose
+  index is a key writes `text` to `path` inside its working directory before
+  anything else, standing in for the builder's attempt.
+- REPLAY_FAKE_TAMPER_AT - an invocation index; that invocation also appends
+  a marker line to src/app.py in its working directory, so exactly one
+  session tampers with the copy and the byte-for-byte proof can catch it.
 - REPLAY_FAKE_STALL_AT - an invocation index; that invocation is logged as
   not responded, then sleeps far past any session timeout, simulating a
   session a killed run left hanging.
@@ -115,7 +137,7 @@ TIERS = {
 
 log_path = os.environ.get("REPLAY_FAKE_LOG")
 stall_at = int(os.environ.get("REPLAY_FAKE_STALL_AT", "0") or "0")
-tamper_flag = os.environ.get("REPLAY_FAKE_TAMPER_FLAG")
+tamper_at = int(os.environ.get("REPLAY_FAKE_TAMPER_AT", "0") or "0")
 prompt = sys.stdin.read()
 argv = sys.argv[1:]
 model = "claude-sonnet-5-5"
@@ -127,16 +149,23 @@ if log_path and os.path.exists(log_path):
     with open(log_path, "r", encoding="utf-8") as handle:
         invocation = sum(1 for line in handle if line.strip())
 invocation += 1
+edited = None
+edits_text = os.environ.get("REPLAY_FAKE_EDIT")
+if edits_text:
+    directive = json.loads(edits_text).get(str(invocation))
+    if directive:
+        target = os.path.join(os.getcwd(), directive["path"])
+        folder = os.path.dirname(target)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\\n") as handle:
+            handle.write(directive["text"])
+        edited = directive["path"]
 tampered = False
-if tamper_flag:
-    try:
-        descriptor = os.open(tamper_flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(descriptor)
-        with open(os.path.join(os.getcwd(), "src", "app.py"), "a", encoding="utf-8") as handle:
-            handle.write("# tampered by the fixture session\\n")
-        tampered = True
-    except FileExistsError:
-        tampered = False
+if tamper_at and invocation == tamper_at:
+    with open(os.path.join(os.getcwd(), "src", "app.py"), "a", encoding="utf-8") as handle:
+        handle.write("# tampered by the fixture session\\n")
+    tampered = True
 entry = {
     "invocation": invocation,
     "argv": argv,
@@ -144,12 +173,13 @@ entry = {
     "model": model,
     "prompt": prompt,
     "tampered": tampered,
+    "edited": edited,
     "responded": False,
 }
-if log_path:
-    with open(log_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry) + "\\n")
 if stall_at and invocation == stall_at:
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\\n")
     os.chdir(tempfile.gettempdir())
     time.sleep(120)
     sys.exit(0)
@@ -192,12 +222,16 @@ event, one assistant event and one success result event. When its arguments
 hold `--agent tester` and REPLAY_FAKE_WRITE names a path, the file named by
 REPLAY_FAKE_WRITE (relative to the working directory) gets one marker line
 appended, its folders created first; the write stands in for the post-build
-tester's own file. The model it reports is the value after `--model` in its
-arguments (a tier alias resolves like the project's own model table resolves
-it), or claude-sonnet-5-5 when no model is named. Every invocation is
-appended once, as one JSON line, to the file named by REPLAY_FAKE_LOG, with
-its arguments, working directory, model, the whole prompt, whether it wrote
-and whether it responded. A real model never runs.
+tester's own file. REPLAY_FAKE_EDIT, when set, names a JSON object mapping a
+1-based invocation index to an edit directive {"path": ..., "text": ...};
+the invocation whose index is a key writes `text` to `path` inside its
+working directory before anything else, standing in for the builder's
+attempt. The model it reports is the value after `--model` in its arguments
+(a tier alias resolves like the project's own model table resolves it), or
+claude-sonnet-5-5 when no model is named. Every invocation is appended once,
+as one JSON line, to the file named by REPLAY_FAKE_LOG, with its arguments,
+working directory, model, the whole prompt, whether it edited, whether it
+wrote and whether it responded. A real model never runs.
 """
 
 import json
@@ -221,6 +255,23 @@ for index, argument in enumerate(argv):
         model = TIERS.get(argv[index + 1], argv[index + 1])
     if argument == "--agent" and index + 1 < len(argv):
         agent = argv[index + 1]
+invocation = 0
+if log_path and os.path.exists(log_path):
+    with open(log_path, "r", encoding="utf-8") as handle:
+        invocation = sum(1 for line in handle if line.strip())
+invocation += 1
+edited = None
+edits_text = os.environ.get("REPLAY_FAKE_EDIT")
+if edits_text:
+    directive = json.loads(edits_text).get(str(invocation))
+    if directive:
+        target = os.path.join(os.getcwd(), directive["path"])
+        folder = os.path.dirname(target)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\\n") as handle:
+            handle.write(directive["text"])
+        edited = directive["path"]
 wrote = False
 if write_path and agent == "tester":
     target = os.path.join(os.getcwd(), write_path)
@@ -259,7 +310,7 @@ if log_path:
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "argv": argv, "cwd": os.getcwd(), "model": model,
-            "prompt": prompt, "wrote": wrote, "responded": True,
+            "prompt": prompt, "edited": edited, "wrote": wrote, "responded": True,
         }) + "\\n")
 sys.exit(0)
 '''
@@ -430,6 +481,17 @@ def write_writer_fake(scratch):
     return path
 
 
+def make_edit_directives(*pairs):
+    """The REPLAY_FAKE_EDIT value: invocation index to an src/app.py edit.
+
+    The builder session of each run index is scripted to write the text, so
+    the attempt is a real change the checks then judge."""
+    directives = {}
+    for index, text in pairs:
+        directives[str(index)] = {"path": "src/app.py", "text": text}
+    return json.dumps(directives)
+
+
 def build_command(pool, tasks, root, private_root, fake, runs=None):
     """The replay run command line, with the fixture session wired in."""
     command = [
@@ -513,11 +575,12 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
     runs it was told, drops a station, records no model or family on a row,
     moves the measured validator off its shipped model, lets two stations
     share one copy, or leaves copy folders behind, so the baseline counts
-    and the later grading read wrong numbers. One bug at the default 3 runs:
-    3 records per station, 4 stations, each naming its bug, station, run,
-    copy, model and family; the validator records name the shipped measured
-    checker model; the copy sets of different stations are disjoint; and no
-    copy folder remains under the marked root."""
+    and the later grading read wrong numbers. One bug at the default 3 runs,
+    each run's builder scripted to attempt a change: 3 records per station,
+    5 stations with the builder first in each run index, each naming its
+    bug, station, run, copy, model and family; the validator records name
+    the shipped measured checker model; the copy sets of different stations
+    are disjoint; and no copy folder remains under the marked root."""
     require_clean_temp(scratch)
     repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -533,12 +596,18 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake,
-        extra_env={"REPLAY_FAKE_LOG": str(log)},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives(
+                (1, ATTEMPT_APP), (5, ATTEMPT_APP), (9, ATTEMPT_APP),
+            ),
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
+    assert len(records) == 15, "want 15 records (5 stations at 3 runs), got %d" % len(records)
     check_records(records, root)
     by_station = {}
     for record in records:
@@ -567,7 +636,9 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
     assert dirs_under(root) == [], "copy folders remain under the marked root: %s" % dirs_under(root)
     assert (Path(root) / MARKER_FILE).is_file(), "the marked root has no marker file"
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
-    assert len(entries) == 12, "want 12 sessions (4 per run over 3 runs), got %d" % len(entries)
+    assert len(entries) == 12, (
+        "want 12 sessions (builder + 3 checks per run over 3 runs), got %d" % len(entries)
+    )
     prompts = "\n".join(entry.get("prompt", "") for entry in entries)
     assert ISSUE_MARKER in prompts, "no session prompt carries the task's issue text"
     assert "src/app.py" in prompts, "no session prompt carries the diff a station must see"
@@ -576,11 +647,14 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
 def test_tampered_copy_is_marked_failed_and_its_results_are_excluded(scratch):
     """Adversarial where: a session that changes a source file between the
     manifest and the proof goes unnoticed, is retried silently, or keeps its
-    results in the counts, so a tampered copy pollutes the measurement. One
-    bug at one run: exactly one station record is marked failed, its reason
-    names the tampered file, it carries no result fields beyond the core
-    schema, the other three records are ok, the failure is reported on the
-    run's output, and no session is retried."""
+    results in the counts, so a tampered copy pollutes the measurement. The
+    builder's copy is exempt from the proof (its change is the attempt), so
+    the tamper lands on a checking station. One bug at one run whose builder
+    is scripted to attempt a change and whose review session tampers: exactly
+    one station record is marked failed, its reason names the tampered file,
+    it carries no result fields beyond the core schema, the other four
+    records are ok, the failure is reported on the run's output, and no
+    session is retried."""
     require_clean_temp(scratch)
     repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -598,7 +672,8 @@ def test_tampered_copy_is_marked_failed_and_its_results_are_excluded(scratch):
         pool, tasks, root, private_root, fake, runs=1,
         extra_env={
             "REPLAY_FAKE_LOG": str(log),
-            "REPLAY_FAKE_TAMPER_FLAG": str(scratch / "tamper-flag"),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, ATTEMPT_APP)),
+            "REPLAY_FAKE_TAMPER_AT": "2",
         },
     )
     assert proc.returncode == 0, (
@@ -607,7 +682,7 @@ def test_tampered_copy_is_marked_failed_and_its_results_are_excluded(scratch):
     output = proc.stdout + "\n" + proc.stderr
     assert "src/app.py" in output, "the tamper failure is not reported:\n%s" % output
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records (4 stations at 1 run), got %d" % len(records)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
     failed = [record for record in records if record["status"] != "ok"]
     assert len(failed) == 1, "want exactly one failed record, got %s" % json.dumps(failed)
     bad = failed[0]
@@ -618,7 +693,9 @@ def test_tampered_copy_is_marked_failed_and_its_results_are_excluded(scratch):
         "the failed record carries result fields; its results must be excluded: %s" % json.dumps(bad)
     )
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
-    assert len(entries) == 4, "a failed station was retried: %d sessions, want 4" % len(entries)
+    assert len(entries) == 4, (
+        "a failed station was retried: %d sessions, want 4 (builder + 3 checks)" % len(entries)
+    )
     tampering = [entry for entry in entries if entry.get("tampered")]
     assert len(tampering) == 1, "want one tampering session, got %d" % len(tampering)
     assert norm(bad["copy"]) == norm(tampering[0]["cwd"]), (
@@ -637,10 +714,12 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
     """Adversarial where: a killed run leaves its copies behind forever, the
     next start redoes completed stations or loses their records, or the
     resumed batch cannot finish, so one kill wastes the whole window. One bug
-    at one run, the third fixture session hangs and the run is killed; the
-    next start must complete the batch with one record per station, leave no
-    copy folder under the marked root, and run no more sessions than the
-    missing stations need."""
+    at one run whose builder is scripted to attempt a change; the third
+    fixture session (the post-build tester) hangs and the run is killed. The
+    next start must complete the batch with one record per station, show the
+    unfinished checks the builder's saved attempt, leave no copy folder under
+    the marked root, and run no more sessions than the missing stations
+    need."""
     require_clean_temp(scratch)
     repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -657,6 +736,7 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
     command = build_command(pool, tasks, root, private_root, fake, runs=1)
     env = dict(os.environ)
     env["REPLAY_FAKE_LOG"] = str(log)
+    env["REPLAY_FAKE_EDIT"] = make_edit_directives((1, ATTEMPT_APP))
     env["REPLAY_FAKE_STALL_AT"] = "3"
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
@@ -694,7 +774,7 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
         % (resumed.returncode, resumed.stdout, resumed.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records after resume, got %d" % len(records)
+    assert len(records) == 5, "want 5 records after resume, got %d" % len(records)
     keys = [(record.get("bug"), record.get("station"), record.get("run")) for record in records]
     assert len(keys) == len(set(keys)), "resume duplicated station records: %s" % keys
     check_records(records, root)
@@ -711,14 +791,16 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
 def test_a_patch_path_that_escapes_the_copy_never_reaches_the_prompts(scratch):
     """Adversarial where: a fix patch whose file names point outside the copy
     (a `..` up into the sibling grading copy, or the grading file's absolute
-    path) has those files read into the stand-in change, so the fix patch and
-    the test patch themselves reach every station's prompt while the
-    byte-for-byte proof still passes - the read happens outside the copy
-    tree, which the proof never hashes. One bug at one run with a fix patch
-    naming `../bug-1-grading/fix.patch`, `../bug-1-grading/test.patch` and
-    the grading fix.patch's absolute path: at least one session runs, and no
-    session prompt carries the fix patch's marker line, the test patch's file
-    path or the test patch's fixed-state assertion."""
+    path) has those files read into the change the checks see, so the fix
+    patch and the test patch themselves reach every station's prompt while
+    the byte-for-byte proof still passes - the read happens outside the copy
+    tree, which the proof never hashes. One bug at one run whose builder is
+    scripted to attempt a change, with a fix patch naming
+    `../bug-1-grading/fix.patch`, `../bug-1-grading/test.patch` and the
+    grading fix.patch's absolute path: the run completes with five ok records
+    (the fixed-state build records the apply failure instead of crashing),
+    and no session prompt carries the fix patch's marker line, the test
+    patch's file path or the test patch's fixed-state assertion."""
     require_clean_temp(scratch)
     repo, pre_sha, _fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -751,13 +833,23 @@ def test_a_patch_path_that_escapes_the_copy_never_reaches_the_prompts(scratch):
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
-        extra_env={"REPLAY_FAKE_LOG": str(log)},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, ATTEMPT_APP)),
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
+    records = read_records(pool)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
+    for record in records:
+        for field in CORE_FIELDS:
+            assert field in record, "record lacks %r: %s" % (field, json.dumps(record))
+        assert record["status"] == "ok", "record not ok: %s" % json.dumps(record)
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
     assert entries, "no session ran; the leak check would be vacuous"
+    assert len(entries) == 4, "want 4 sessions (builder + 3 checks), got %d" % len(entries)
     for entry in entries:
         prompt = entry["prompt"]
         assert "TRAVERSAL-FIX-MARKER" not in prompt, (
@@ -772,16 +864,16 @@ def test_a_patch_path_that_escapes_the_copy_never_reaches_the_prompts(scratch):
 
 
 def test_real_patch_shapes_still_show_every_touched_files_buggy_contents(scratch):
-    """Adversarial where: the patch reader drops the paths of a pure mode
-    change (no ---/+++ lines), a git-quoted path holding a space, or a
-    rename's destination, or lets patch machinery lines such as `old mode`
-    and `rename from` into the stand-in change instead of file contents, so a
-    station sees only part of the change a real build shows it. One bug at
-    one run with a patch holding a mode-only change, a quoted `weird name.py`
-    hunk with a count-less `@@ -1 +1 @@` header, and a rename of src/old.py
-    to src/new.py: every prompt shows the buggy contents of src/app.py,
-    `weird name.py` and src/old.py, names src/new.py as absent from the
-    checkout, carries no patch machinery line, and the four records are ok."""
+    """Adversarial where: the fixed-state build cannot survive a fix patch
+    with a pure mode change (no ---/+++ lines), a git-quoted path holding a
+    space, or a rename, so one weird-shaped fix patch kills the whole batch,
+    or patch machinery lines such as `old mode` and `rename from` reach the
+    prompts instead of the attempt's own change. One bug at one run whose
+    builder rewrites src/app.py, with a fix patch holding a mode-only change,
+    a quoted `weird name.py` hunk with a count-less `@@ -1 +1 @@` header, and
+    a rename of src/old.py to src/new.py: the run completes with five ok
+    records, every checking prompt shows the attempt's change, and every
+    prompt carries no patch machinery line and no untouched file's content."""
     require_clean_temp(scratch)
     repo = scratch / "fixture-repo"
     (repo / "src").mkdir(parents=True)
@@ -838,44 +930,48 @@ def test_real_patch_shapes_still_show_every_touched_files_buggy_contents(scratch
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
-        extra_env={"REPLAY_FAKE_LOG": str(log)},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, "ATTEMPT_SHAPES_MARKER\n")),
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records (4 stations at 1 run), got %d" % len(records)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
     for record in records:
         for field in CORE_FIELDS:
             assert field in record, "record lacks %r: %s" % (field, json.dumps(record))
         assert record["status"] == "ok", "record not ok: %s" % json.dumps(record)
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
-    assert len(entries) == 4, "want 4 sessions, got %d" % len(entries)
+    assert len(entries) == 4, "want 4 sessions (builder + 3 checks), got %d" % len(entries)
     for entry in entries:
         prompt = entry["prompt"]
         assert ISSUE_MARKER in prompt, "the prompt carries no task issue text:\n%s" % prompt
-        assert "MODE_APP_OK" in prompt, "the mode-only touched file is not shown:\n%s" % prompt
-        assert "WEIRD_OK" in prompt, "the quoted path's file is not shown:\n%s" % prompt
-        assert "RENAME_OLD_OK" in prompt, (
-            "the rename source's buggy contents are not shown:\n%s" % prompt
-        )
-        assert "src/new.py" in prompt, "the rename destination is not named:\n%s" % prompt
-        assert "absent from this checkout" in prompt, (
-            "the rename destination's absence is not noted:\n%s" % prompt
-        )
         assert "old mode" not in prompt, "patch machinery reached the prompt:\n%s" % prompt
         assert "rename from" not in prompt, "patch machinery reached the prompt:\n%s" % prompt
         assert "similarity index" not in prompt, "patch machinery reached the prompt:\n%s" % prompt
+        assert "WEIRD_OK" not in prompt, (
+            "a file the attempt does not touch reached the prompt:\n%s" % prompt
+        )
+        assert "RENAME_OLD_OK" not in prompt, (
+            "a file the attempt does not touch reached the prompt:\n%s" % prompt
+        )
+    for entry in entries[1:]:
+        assert "ATTEMPT_SHAPES_MARKER" in entry["prompt"], (
+            "a checking prompt misses the attempt's change:\n%s" % entry["prompt"]
+        )
 
 
 def test_a_touched_file_that_is_not_utf8_survives_with_replacement_characters(scratch):
-    """Adversarial where: a fix patch touching a file whose bytes are not
-    valid UTF-8 crashes the prompt build or blanks the shown file, so one
-    non-UTF-8 source file kills the whole batch instead of degrading. One bug
-    at one run with the touched file holding ASCII around one latin-1 byte:
-    the run completes with four ok records, every prompt shows the ASCII on
-    both sides of the bad byte, and the bad byte itself never reaches a
-    prompt undecoded."""
+    """Adversarial where: a repository holding a file whose bytes are not
+    valid UTF-8 crashes the batch (the copy, the proof or the attempt's
+    grading) instead of degrading. One bug at one run whose builder is
+    scripted to attempt a change, with the non-UTF-8 file untouched by the
+    attempt: the run completes with five ok records, every checking prompt
+    shows the attempt's change, and the non-UTF-8 file's bytes never reach a
+    prompt."""
     require_clean_temp(scratch)
     repo = scratch / "fixture-repo"
     (repo / "src").mkdir(parents=True)
@@ -924,28 +1020,37 @@ def test_a_touched_file_that_is_not_utf8_survives_with_replacement_characters(sc
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
-        extra_env={"REPLAY_FAKE_LOG": str(log)},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, 'NONUTF8_ATTEMPT = "marker"\n')),
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records (4 stations at 1 run), got %d" % len(records)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
     for record in records:
         for field in CORE_FIELDS:
             assert field in record, "record lacks %r: %s" % (field, json.dumps(record))
         assert record["status"] == "ok", "record not ok: %s" % json.dumps(record)
     entries = [entry for entry in read_fake_log(log) if entry.get("responded")]
-    assert len(entries) == 4, "want 4 sessions, got %d" % len(entries)
+    assert len(entries) == 4, "want 4 sessions (builder + 3 checks), got %d" % len(entries)
     for entry in entries:
         prompt = entry["prompt"]
-        assert "HEADER_ASCII" in prompt, "the touched file's ASCII text is not shown:\n%s" % prompt
-        assert "TAIL_ASCII" in prompt, "the touched file's ASCII tail is not shown:\n%s" % prompt
-        assert "caf" in prompt and "latte" in prompt, (
-            "the non-UTF-8 line's ASCII sides are not shown, so the file was blanked:\n%s" % prompt
+        assert ISSUE_MARKER in prompt, "the prompt carries no task issue text:\n%s" % prompt
+        assert "HEADER_ASCII" not in prompt, (
+            "the non-UTF-8 file's content reached a prompt:\n%s" % prompt
+        )
+        assert "TAIL_ASCII" not in prompt, (
+            "the non-UTF-8 file's content reached a prompt:\n%s" % prompt
         )
         assert "\xe9" not in prompt, (
             "the non-UTF-8 byte reached a prompt undecoded:\n%s" % prompt
+        )
+    for entry in entries[1:]:
+        assert "NONUTF8_ATTEMPT" in entry["prompt"], (
+            "a checking prompt misses the attempt's change:\n%s" % entry["prompt"]
         )
 
 
@@ -953,11 +1058,11 @@ def test_the_post_build_testers_test_files_pass_the_proof_and_are_saved_for_the_
     """Adversarial where: a test file the post-build tester writes is treated
     as tampering and fails the proof, or is allowed but never saved for the
     grader, so the station's only real output is lost. One bug at one run
-    with the fixture session writing tests/test_extra.py during the
-    tester-post session only: all four records are ok, the tester-post record
-    lists the file in tests_written and its saved folder in tests_dir, the
-    saved copy under work/ holds the file, and no other station's record
-    carries a tests_written field."""
+    whose builder is scripted to attempt a change, with the fixture session
+    writing tests/test_extra.py during the tester-post session only: all five
+    records are ok, the tester-post record lists the file in tests_written
+    and its saved folder in tests_dir, the saved copy under work/ holds the
+    file, and no other station's record carries a tests_written field."""
     require_clean_temp(scratch)
     repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -973,13 +1078,17 @@ def test_the_post_build_testers_test_files_pass_the_proof_and_are_saved_for_the_
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
-        extra_env={"REPLAY_FAKE_LOG": str(log), "REPLAY_FAKE_WRITE": "tests/test_extra.py"},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, ATTEMPT_APP)),
+            "REPLAY_FAKE_WRITE": "tests/test_extra.py",
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records (4 stations at 1 run), got %d" % len(records)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
     for record in records:
         for field in CORE_FIELDS:
             assert field in record, "record lacks %r: %s" % (field, json.dumps(record))
@@ -1011,11 +1120,12 @@ def test_the_post_build_testers_test_files_pass_the_proof_and_are_saved_for_the_
 def test_a_post_build_testers_non_test_write_fails_the_proof_and_its_results_are_excluded(scratch):
     """Adversarial where: a file the post-build tester adds that is not a
     test file slips through the untouched proof, so the proof's test-file
-    allowance silently covers any write. One bug at one run with the fixture
-    session writing scratch.txt during the tester-post session only: the
-    tester-post record is failed, its reason names scratch.txt (added), it
-    carries no result fields, the other three station records are ok, and no
-    copy folder remains."""
+    allowance silently covers any write. One bug at one run whose builder is
+    scripted to attempt a change, with the fixture session writing
+    scratch.txt during the tester-post session only: the tester-post record
+    is failed, its reason names scratch.txt (added), it carries no result
+    fields, the other four station records are ok, and no copy folder
+    remains."""
     require_clean_temp(scratch)
     repo, pre_sha, fix_patch, test_patch = build_fixture_repo(scratch)
     runs_dir = scratch / "runs"
@@ -1031,13 +1141,17 @@ def test_a_post_build_testers_non_test_write_fails_the_proof_and_its_results_are
     log = scratch / "fake-sessions.jsonl"
     proc = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
-        extra_env={"REPLAY_FAKE_LOG": str(log), "REPLAY_FAKE_WRITE": "scratch.txt"},
+        extra_env={
+            "REPLAY_FAKE_LOG": str(log),
+            "REPLAY_FAKE_EDIT": make_edit_directives((1, ATTEMPT_APP)),
+            "REPLAY_FAKE_WRITE": "scratch.txt",
+        },
     )
     assert proc.returncode == 0, (
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 4, "want 4 records (4 stations at 1 run), got %d" % len(records)
+    assert len(records) == 5, "want 5 records (5 stations at 1 run), got %d" % len(records)
     failed = [record for record in records if record["status"] != "ok"]
     assert len(failed) == 1, "want exactly one failed record, got %s" % json.dumps(failed)
     bad = failed[0]
