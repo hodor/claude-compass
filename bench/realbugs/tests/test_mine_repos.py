@@ -957,3 +957,59 @@ def test_verify_carries_on_from_outcomes_already_on_disk(scratch, monkeypatch):
         f"the verdict log: {logged!r}"
     )
     assert logged[0]["reason"] == "earlier run", f"the earlier verdict changed: {logged!r}"
+
+
+def test_test_tokens_split_test_modules_from_data_files_run_by_name():
+    """Adversarial where: a functional test's data files (its source, its
+    .rc options and .txt expected output) are handed to pytest as paths, so
+    pytest exits "not found" after the fix and a real bug is rejected; or a
+    command whose token expands to nothing runs with no files, so the whole
+    suite runs. `{tests}` takes only test_*.py and *_test.py files,
+    `{stems}` one -k expression of the other files' stems, each once, and a
+    command whose token has nothing returns None."""
+    files = [
+        "tests/test_self.py",
+        "tests/functional/n/name/name_typing.py",
+        "tests/functional/n/name/name_typing.rc",
+        "tests/functional/n/name/name_typing.txt",
+        "tests/functional/d/deprecated/deprecated_py314.txt",
+        "tests/checkers/base_test.py",
+    ]
+    assert mine._expand_tests(["pytest", "{tests}"], files) == [
+        "pytest", "tests/test_self.py", "tests/checkers/base_test.py",
+    ]
+    assert mine._expand_tests(
+        ["pytest", "tests/test_functional.py", "-k", "{stems}"], files,
+    ) == [
+        "pytest", "tests/test_functional.py", "-k",
+        "name_typing or deprecated_py314",
+    ]
+    data_only = files[1:5]
+    assert mine._expand_tests(["pytest", "{tests}"], data_only) is None
+    assert mine._expand_tests(["pytest", "-k", "{stems}"], ["tests/test_a.py"]) is None
+    assert mine._expand_tests(["pytest", "-rA"], []) == ["pytest", "-rA"]
+
+
+def test_a_row_whose_test_commands_all_expand_to_nothing_is_skipped(scratch, monkeypatch):
+    """Adversarial where: with every test command dropped for want of files
+    the row runs no test at all, so "no failure before the fix" is never
+    observed and the row is graded on nothing. It must be skipped, naming
+    the touched files."""
+    row = {
+        "instance_id": "owner__name-9", "repo": "owner/name",
+        "base_commit": "b" * 40, "patch": SOURCE_DIFF,
+        "test_patch": (
+            "diff --git a/docs/notes.txt b/docs/notes.txt\n"
+            "--- a/docs/notes.txt\n+++ b/docs/notes.txt\n@@ -1 +1 @@\n-x\n+y\n"
+        ),
+    }
+    ran = []
+    monkeypatch.setattr(mine, "_run", lambda command, copy, venv: ran.append(command))
+    result = mine._verify_procedure(
+        row, scratch / "repos", root=scratch / "root",
+        install_commands=[], test_commands=[["pytest", "{tests}"]],
+    )
+    assert result["verdict"] == "skipped", f"the verdict: {result!r}"
+    assert "docs/notes.txt" in result["reason"], f"the reason: {result!r}"
+    assert not ran, f"a command ran with no test to run: {ran!r}"
+    assert not (scratch / "root").exists(), "a copy was prepared for a row with no test to run"

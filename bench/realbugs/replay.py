@@ -750,7 +750,7 @@ def _make_fixed(copy, fix_patch, subroot):
     if code != 0:
         return None, "clone failed: %s" % out.strip()[-300:]
     patch = subroot / "fix.patch"
-    patch.write_text(str(fix_patch), encoding="utf-8")
+    patch.write_text(str(fix_patch), encoding="utf-8", newline="")
     code, out = _run(
         ["git", "-C", str(fixed), "apply", "--whitespace=nowarn", str(patch)],
         copy.parent, env=launch.git_environment(),

@@ -178,10 +178,16 @@ def _clone_blind(source, pre_fix_commit, destination):
 
 
 def _clone_via_fetch(source, pre_fix_commit, destination):
-    """True when the copy was made; False when the fetch transport is unusable."""
+    """True when the copy was made; False when the fetch transport is unusable.
+
+    The copy checks files out with the bytes the commit holds: line-ending
+    conversion is off in the copy, whatever the machine's git configuration
+    says, so a patch written against the repository applies to it.
+    """
     destination.mkdir(parents=True)
     try:
         _git(destination, "init", "-q")
+        _git(destination, "config", "core.autocrlf", "false")
         _git(destination, "remote", "add", "origin", str(source))
         done = _git(destination, "fetch", "--depth", "1", "origin", pre_fix_commit, check=False)
         if done.returncode != 0:
@@ -216,7 +222,10 @@ def _clone_via_bundle(source, pre_fix_commit, destination):
             _git(source, "bundle", "create", str(bundle), ref)
         finally:
             _git(source, "update-ref", "-d", ref, check=False)
-        _git(destination.parent, "clone", "-q", str(bundle), str(destination))
+        _git(
+            destination.parent, "clone", "-q", "-c", "core.autocrlf=false",
+            str(bundle), str(destination),
+        )
         _git(destination, "checkout", "-q", branch)
         _git(destination, "remote", "remove", "origin")
         _git(destination, "branch", "-m", branch, "pre-fix")
@@ -274,8 +283,8 @@ def prepare(pool_path, bug_id, root):
     try:
         _clone_blind(source, str(pre_fix_commit), agent_copy)
         grading_copy.mkdir()
-        (grading_copy / "fix.patch").write_text(row["fix_patch"], encoding="utf-8")
-        (grading_copy / "test.patch").write_text(row["test_patch"], encoding="utf-8")
+        (grading_copy / "fix.patch").write_text(row["fix_patch"], encoding="utf-8", newline="")
+        (grading_copy / "test.patch").write_text(row["test_patch"], encoding="utf-8", newline="")
     except Exception:
         if agent_copy.exists():
             _remove_tree(agent_copy)

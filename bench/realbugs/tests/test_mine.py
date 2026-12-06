@@ -1004,3 +1004,19 @@ def test_a_test_command_writing_non_utf8_bytes_does_not_crash_the_verification(s
     assert isinstance(reason, str) and reason.strip(), f"a rejected verdict without a reason: {result!r}"
     assert "\ufffd" in reason, f"the reason kept the raw bytes: {reason!r}"
     assert_no_copy_folders(root)
+
+
+def test_a_patch_file_keeps_its_lf_line_endings_on_disk(tmp_path, monkeypatch):
+    """Adversarial where: the patch text is written in text mode, so on
+    Windows every LF becomes CRLF and the patch no longer matches the copy's
+    LF files. The file git apply reads must hold the patch's own bytes."""
+    seen = {}
+
+    def fake_git(cwd, *args, **kwargs):
+        seen["bytes"] = Path(args[-1]).read_bytes()
+
+    monkeypatch.setattr(mine.sandbox, "_git", fake_git)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    mine._apply_patch(copy, "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+    assert seen["bytes"] == b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", seen

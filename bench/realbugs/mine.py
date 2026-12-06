@@ -632,14 +632,43 @@ def _patch_test_files(test_patch):
     return paths
 
 
+def _is_test_module(path):
+    """True for a file pytest collects by its default name rules:
+    test_*.py or *_test.py."""
+    name = PurePosixPath(path).name
+    return name.endswith(".py") and (
+        name.startswith("test_") or name.endswith("_test.py")
+    )
+
+
 def _expand_tests(command, test_files):
-    """`command` with a `{tests}` token replaced by the patch's test files."""
-    if "{tests}" not in command:
-        return list(command)
+    """`command` with its test tokens replaced, or None when a token it
+    carries expands to nothing, so the command has no test to run.
+
+    `{tests}` becomes the touched files pytest collects by name, one
+    argument each. `{stems}` becomes one `-k` expression, the file stems of
+    every other touched file joined with " or ": the data files a repository
+    runs through one parametrised test module, such as a functional test's
+    source and expected-output files, select their cases by name.
+    """
+    modules = [path for path in test_files if _is_test_module(path)]
+    stems = []
+    for path in test_files:
+        if _is_test_module(path):
+            continue
+        stem = PurePosixPath(path).name.split(".")[0]
+        if stem and stem not in stems:
+            stems.append(stem)
     expanded = []
     for token in command:
         if token == "{tests}":
-            expanded.extend(test_files)
+            if not modules:
+                return None
+            expanded.extend(modules)
+        elif token == "{stems}":
+            if not stems:
+                return None
+            expanded.append(" or ".join(stems))
         else:
             expanded.append(token)
     return expanded
@@ -665,11 +694,12 @@ def _apply_patch(copy, patch_text):
 
     The patch text sits in a transient file inside the copy's own folder,
     so a killed run leaves it where the startup sweep removes it with the
-    copy, and the file is gone before the call returns.
+    copy, and the file is gone before the call returns. The text is written
+    byte for byte, its line endings unchanged, to match the copy's files.
     """
     patch_path = copy / (copy.name + ".apply.patch")
     try:
-        patch_path.write_text(str(patch_text), encoding="utf-8")
+        patch_path.write_text(str(patch_text), encoding="utf-8", newline="")
     except OSError as error:
         raise RuntimeError(f"the patch file cannot be written: {error}") from error
     try:
@@ -731,6 +761,19 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
     Returns {"verdict": "kept" | "rejected" | "skipped", "reason": str or
     None}.
     """
+    test_files = _patch_test_files(row.get("test_patch"))
+    test_commands = [
+        expanded for expanded in (
+            _expand_tests(command, test_files) for command in test_commands
+        )
+        if expanded is not None
+    ]
+    if not test_commands:
+        return _verdict(
+            "skipped",
+            "the test patch touches no test the repository's test "
+            f"commands can run: {', '.join(test_files) or 'no files'}",
+        )
     root = Path(os.path.abspath(root))
     if sandbox._inside_git_work_tree(root):
         raise sandbox.Refused(f"{root} is inside a git work tree")
@@ -794,8 +837,6 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
                     f"{label} failed with exit code "
                     f"{installed.returncode}: {_tail(installed.stderr)}",
                 )
-        test_files = _patch_test_files(row.get("test_patch"))
-        test_commands = [_expand_tests(command, test_files) for command in test_commands]
         before_failed = False
         for test_command in test_commands:
             try:

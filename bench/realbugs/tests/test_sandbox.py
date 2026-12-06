@@ -638,3 +638,51 @@ def test_cli_accepts_root_after_the_verb_as_the_module_documents(tmp_path):
 
     assert code == 0
     assert any(p.is_dir() for p in root.iterdir())
+
+
+@pytest.mark.parametrize("transport", ["fetch", "bundle"])
+def test_a_copy_keeps_the_commit_bytes_when_git_converts_line_endings(
+    tmp_path, monkeypatch, transport,
+):
+    """Adversarial where: the machine's git configuration sets
+    core.autocrlf=true, as Git for Windows ships it, so the copy checks
+    files out with CRLF and every LF patch fails to apply. Through either
+    clone path the copy's file must hold the commit's LF bytes and an LF
+    patch must apply."""
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    source = tmp_path / "source"
+    source.mkdir()
+
+    def git(cwd, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=cwd, check=True, capture_output=True,
+        )
+
+    git(source, "init", "-q")
+    (source / "data.txt").write_bytes(b"one\ntwo\nthree\n")
+    git(source, "add", "data.txt")
+    git(source, "commit", "-q", "-m", "base")
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=source, check=True,
+        capture_output=True, text=True,
+    ).stdout.strip()
+    destination = tmp_path / "copy"
+    if transport == "fetch":
+        assert sandbox._clone_via_fetch(source, commit, destination)
+    else:
+        sandbox._clone_via_bundle(source, commit, destination)
+    assert (destination / "data.txt").read_bytes() == b"one\ntwo\nthree\n", (
+        "the copy converted line endings"
+    )
+    patch = tmp_path / "fix.patch"
+    patch.write_bytes(
+        b"--- a/data.txt\n+++ b/data.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+    )
+    done = subprocess.run(
+        ["git", "apply", "--check", str(patch)], cwd=destination,
+        capture_output=True, text=True,
+    )
+    assert done.returncode == 0, f"an LF patch does not apply: {done.stderr}"
