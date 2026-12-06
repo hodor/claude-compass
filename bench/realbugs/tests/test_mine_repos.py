@@ -817,3 +817,24 @@ def test_install_and_test_commands_run_inside_the_copys_own_virtual_environment(
     assert ".venv" in used.parts, f"the install ran outside the copy's environment: {used}"
     kept = (scratch / "mining" / "mined.jsonl").read_text(encoding="utf-8").strip()
     assert "owner__name-18" in kept, "the row was not kept when its test ran in the environment"
+
+
+def test_a_tests_token_runs_only_the_test_files_the_test_patch_touches():
+    """Adversarial where: `{tests}` is passed through literally, or expands to
+    every file the patch names including deleted ones, so a run executes the
+    whole suite or a missing file. Only the added or changed test files of the
+    patch replace the token, in patch order, once each."""
+    patch = (
+        "diff --git a/tests/test_a.py b/tests/test_a.py\n"
+        "--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/tests/test_new.py b/tests/test_new.py\n"
+        "--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+z\n"
+        "diff --git a/tests/test_gone.py b/tests/test_gone.py\n"
+        "--- a/tests/test_gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-w\n"
+    )
+    files = mine._patch_test_files(patch)
+    assert files == ["tests/test_a.py", "tests/test_new.py"], files
+    assert mine._expand_tests(["pytest", "-rA", "{tests}"], files) == [
+        "pytest", "-rA", "tests/test_a.py", "tests/test_new.py",
+    ]
+    assert mine._expand_tests(["pytest", "-rA"], files) == ["pytest", "-rA"]

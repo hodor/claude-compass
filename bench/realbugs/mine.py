@@ -592,6 +592,34 @@ def _make_venv(copy):
     return venv
 
 
+def _patch_test_files(test_patch):
+    """The test files a test patch adds or changes, as repository paths.
+
+    Read from the patch's `+++ b/<path>` lines; a deleted file is left out,
+    since there is nothing to run.
+    """
+    paths = []
+    for line in str(test_patch or "").splitlines():
+        if line.startswith("+++ b/"):
+            path = line[len("+++ b/"):].strip()
+            if path and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _expand_tests(command, test_files):
+    """`command` with a `{tests}` token replaced by the patch's test files."""
+    if "{tests}" not in command:
+        return list(command)
+    expanded = []
+    for token in command:
+        if token == "{tests}":
+            expanded.extend(test_files)
+        else:
+            expanded.append(token)
+    return expanded
+
+
 def _clear_bytecode(copy):
     """Remove compiled caches from the copy so the next test run reads the
     patched sources. Python and pytest reuse a cached module when the
@@ -741,6 +769,8 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands):
                     f"{label} failed with exit code "
                     f"{installed.returncode}: {_tail(installed.stderr)}",
                 )
+        test_files = _patch_test_files(row.get("test_patch"))
+        test_commands = [_expand_tests(command, test_files) for command in test_commands]
         before_failed = False
         for test_command in test_commands:
             try:
