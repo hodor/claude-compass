@@ -200,6 +200,30 @@ def _search_exhausted(gh_command):
     return isinstance(remaining, int) and remaining <= 0
 
 
+def _file_diff(changed, filename, patch_text):
+    """One changed file as a unified diff `git apply` accepts.
+
+    GitHub's pull request files list gives each file's hunks without the
+    `diff --git`, `---` and `+++` lines that name the file, so they are
+    written here from the file's name, its previous name on a rename, and
+    its status: an added file diffs from /dev/null, a removed one to it.
+    Diff text that already opens with its `diff --git` line is kept as is.
+    """
+    if patch_text.startswith("diff --git "):
+        return patch_text if patch_text.endswith("\n") else patch_text + "\n"
+    status = changed.get("status")
+    old_name = changed.get("previous_filename") or filename
+    lines = [f"diff --git a/{old_name} b/{filename}"]
+    if status == "added":
+        lines += ["new file mode 100644", "--- /dev/null", f"+++ b/{filename}"]
+    elif status == "removed":
+        lines += ["deleted file mode 100644", f"--- a/{old_name}", "+++ /dev/null"]
+    else:
+        lines += [f"--- a/{old_name}", f"+++ b/{filename}"]
+    body = patch_text if patch_text.endswith("\n") else patch_text + "\n"
+    return "\n".join(lines) + "\n" + body
+
+
 def _is_test_file(filename):
     """True when a changed file lives under a tests folder.
 
@@ -388,10 +412,11 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
             if not isinstance(filename, str) or not filename:
                 unreadable_filename = True
                 break
+            file_diff = _file_diff(changed, filename, patch_text)
             if _is_test_file(filename):
-                test_patches.append(patch_text)
+                test_patches.append(file_diff)
             else:
-                source_patches.append(patch_text)
+                source_patches.append(file_diff)
         if unreadable_filename:
             skips.append(_skip(
                 number, repo,

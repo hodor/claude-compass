@@ -838,3 +838,30 @@ def test_a_tests_token_runs_only_the_test_files_the_test_patch_touches():
         "pytest", "-rA", "tests/test_a.py", "tests/test_new.py",
     ]
     assert mine._expand_tests(["pytest", "-rA"], files) == ["pytest", "-rA"]
+
+
+def test_hunk_only_diffs_as_github_sends_them_gain_file_headers_git_apply_accepts(scratch):
+    """Adversarial where: the pull request files list's `patch` field, which
+    GitHub sends as bare hunks with no `diff --git`, `---` or `+++` lines, is
+    stored as is, so `git apply` rejects every mined bug. A modified, an added
+    and a removed file each come back as a diff that applies to a real repository."""
+    repo = scratch / "applyrepo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    write(repo / "src" / "app.py", "a = 1\nb = 2\n")
+    write(repo / "old.py", "gone\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "base")
+    diffs = [
+        mine._file_diff({"status": "modified"}, "src/app.py", "@@ -1,2 +1,2 @@\n a = 1\n-b = 2\n+b = 3"),
+        mine._file_diff({"status": "added"}, "tests/test_new.py", "@@ -0,0 +1 @@\n+x = 1"),
+        mine._file_diff({"status": "removed"}, "old.py", "@@ -1 +0,0 @@\n-gone"),
+    ]
+    patch = scratch / "all.patch"
+    patch.write_text("".join(diffs), encoding="utf-8", newline="\n")
+    done = subprocess.run(["git", "apply", "--check", str(patch)], cwd=str(repo),
+                          capture_output=True, text=True)
+    assert done.returncode == 0, f"git apply rejected the mined diff: {done.stderr}"
+    assert mine._file_diff({"status": "modified"}, "x.py", "diff --git a/x.py b/x.py\n@@") == (
+        "diff --git a/x.py b/x.py\n@@\n"
+    ), "a diff that already carries its header was rewritten"
