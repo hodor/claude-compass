@@ -110,6 +110,8 @@ SHIPPED_CHECKER_MODEL = pool.DEFAULT_MODEL
 VOLUME_MODEL = "sonnet"
 # Paths a session's own test runs write: bytecode and the pytest cache.
 RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
+# A session agent's own notes, written under the copy's `.claude/`.
+AGENT_NOTES_PREFIX = ".claude/agent-memory/"
 # Folders the existing-test walk never enters.
 SKIPPED_TEST_DIRS = (
     ".git", ".claude", ".venv", "venv", ".tox", ".nox", "site-packages", "__pycache__", ".pytest_cache",
@@ -928,9 +930,13 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
             extras["transcripts"] = list(dict.fromkeys(audited))
 
     if station == "tester-pre":
-        proof_error, written = _prove(copy, manifest, allow_artifacts=False, allow_tests=False)
+        proof_error, written = _prove(
+            copy, manifest, allow_artifacts=True, allow_tests=False, allow_added=True,
+        )
         if fixed is not None and proof_error is None:
-            proof_error, _ = _prove(fixed, fixed_manifest, allow_artifacts=False, allow_tests=False)
+            proof_error, _ = _prove(
+                fixed, fixed_manifest, allow_artifacts=True, allow_tests=False, allow_added=True,
+            )
     else:
         proof_error, written = _prove(
             copy, manifest, allow_artifacts=True, allow_tests=station == "tester-post",
@@ -995,12 +1001,15 @@ def _fail_row(pool_path, bug, runs, done, reason):
     return written
 
 
-def _prove(copy, manifest, *, allow_artifacts, allow_tests):
+def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     """`(proof error or None, test files written)` for one copy after its run.
 
     Every file in the manifest is compared with the copy as it is now. With
     `allow_artifacts`, a path under `__pycache__` or `.pytest_cache` is a
-    test run's output and passes. With `allow_tests`, an added or edited
+    test run's output and a path under `.claude/agent-memory/` is a session
+    agent's own notes, and both pass. With `allow_added`, a file absent from
+    the manifest passes: a project's own test suite, run mechanically, may
+    leave scratch files, while a changed or deleted file still fails. With `allow_tests`, an added or edited
     test file (the ablation harness's test-path rule, outside `.claude/`)
     passes and is returned. Every other difference, and any deleted file,
     fails the proof and is named in the error.
@@ -1020,6 +1029,10 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests):
             continue
         parts = relative.split("/")
         if allow_artifacts and any(part in RUN_ARTIFACT_PARTS for part in parts):
+            continue
+        if allow_artifacts and relative.startswith(AGENT_NOTES_PREFIX):
+            continue
+        if allow_added and relative not in recorded:
             continue
         if relative not in current:
             changed.append("%s (deleted)" % relative)

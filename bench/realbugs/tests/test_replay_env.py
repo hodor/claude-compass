@@ -78,3 +78,29 @@ def test_build_output_folders_are_not_the_project_s_tests(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("", encoding="utf-8")
     assert replay._existing_test_files(tmp_path) == ["tests/test_a.py"]
+
+
+def test_mechanical_suite_scratch_files_and_agent_notes_pass_the_proof(tmp_path):
+    """Adversarial where: a scratch file the project's own suite leaves, or
+    a session agent's notes under .claude/agent-memory/, fail the untouched
+    proof, so the station's results are dropped for no leak; or the
+    allowance lets an edited or deleted source file through."""
+    import json
+    import sandbox
+    copy = tmp_path / "copy"
+    (copy / "src").mkdir(parents=True)
+    (copy / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (copy / "src" / "gone.py").write_text("y = 1\n", encoding="utf-8")
+    manifest = sandbox.record_manifest(copy)
+    (copy / "foo.bar").write_text("scratch\n", encoding="utf-8")
+    notes = copy / ".claude" / "agent-memory" / "validator"
+    notes.mkdir(parents=True)
+    (notes / "MEMORY.md").write_text("note\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False, allow_added=True)
+    assert error is None, error
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error and "foo.bar" in error and "agent-memory" not in error, error
+    (copy / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (copy / "src" / "gone.py").unlink()
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False, allow_added=True)
+    assert error and "src/app.py" in error and "src/gone.py (deleted)" in error, error

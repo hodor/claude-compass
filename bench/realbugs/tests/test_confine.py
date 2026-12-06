@@ -709,3 +709,25 @@ def test_deny_rules_keep_the_settings_the_copy_already_shipped(fake_session):
     assert names(" ".join(deny), grading)
     assert names(" ".join(deny), clone)
     assert names(settings.read_text(encoding="utf-8"), copy)
+
+
+def test_a_clone_name_inside_a_longer_copy_folder_name_is_not_a_violation(tmp_path):
+    """Adversarial where: the clone `owner__name` is found as text inside
+    the copy folder `owner__name-17-review-1`, so a session working in its
+    own copy, spelled the Git Bash way the copy cannot resolve, fails
+    confinement. The copy path must pass; the clone's own path, in Windows
+    and Git Bash spellings and as a git -C target, must still fail."""
+    clones = tmp_path / "clones"
+    clone = clones / "owner__name"
+    clone.mkdir(parents=True)
+    copy = tmp_path / "root" / "owner__name-17-review-1" / "owner__name-17"
+    copy.mkdir(parents=True)
+    names = confine._forbidden_names(copy.resolve(), [clone])
+    own = "cd /c/root/owner__name-17-review-1/owner__name-17 && git status"
+    assert confine._judged_command(own, copy.resolve(), names) is None
+    for outside in (
+        "ls %s" % clone,
+        "cat /c/clones/owner__name/setup.py",
+        'git -C "/c/clones/owner__name" log',
+    ):
+        assert confine._judged_command(outside, copy.resolve(), names) is not None, outside

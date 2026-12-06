@@ -255,6 +255,18 @@ def _forbidden_names(copy_root, forbidden):
     return names
 
 
+def _inside_longer_name(text, start, end):
+    """True when `text[start:end]` is part of a longer folder name: a name
+    character (a letter, digit, `-`, `_` or `.`) touches it on either side.
+    A clone named `owner__name` then never matches inside a copy folder
+    named `owner__name-17`."""
+    def name_char(char):
+        return char.isalnum() or char in "-_."
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    return bool(before and name_char(before)) or bool(after and name_char(after))
+
+
 def _judged_command(command, copy_root, names):
     """The first resolved outside path one Bash line names, or None.
 
@@ -275,6 +287,9 @@ def _judged_command(command, copy_root, names):
         index = folded.find(folded_name)
         while index >= 0:
             end = index + len(folded_name)
+            if _inside_longer_name(folded, index, end):
+                index = folded.find(folded_name, end)
+                continue
             start = index
             while start > 0 and command[start - 1] not in _SHELL_END:
                 start -= 1
