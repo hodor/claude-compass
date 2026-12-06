@@ -19,7 +19,7 @@ recomputed.
 | `mine.py` | Mines fresh post-cutoff bugs from GitHub: merged pull requests closing a post-cutoff issue, each verified in a throwaway copy before it is written in the pool's snapshot format. Documented below. |
 | `sandbox.py` | Blind throwaway copies at the pre-fix commit, the grading copy and the byte-for-byte untouched proof. |
 | `taskwriter.py` | Rewrites each pool issue as a Compass task without ever showing the fix. |
-| `replay.py` | Runs the four checking stations on each bug's blind copy. |
+| `replay.py` | Replays the checking stations on each bug: every run starts with a confined builder session whose attempt is graded by the real fix's hidden test, and the three checking stations judge that attempt's diff. Documented below. |
 | `grade.py` | Decides caught and false alarm by what each finding claims against the real fix. |
 | `stats.py` | Paired statistics with intervals and the same-answer-twice acceptance. |
 
@@ -174,3 +174,55 @@ python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl
 `tests/test_mine_repos.py` pins the paced per-repository search, its pause,
 backoff and target stop, and the live-repos command mapping, beside the
 checkpointed `tests/test_mine.py` suite.
+
+## replay.py
+
+### Usage
+
+```
+python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \
+    --tasks bench/runs/realbugs/tasks/ --runs 3 \
+    [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR] \
+    [--commands-from FILE]
+```
+
+- Every run index starts with a `builder` station: one session that tries to
+  fix the bug from its task in a confined blind copy, on the volume model,
+  with no web tools and never the fix, its test or a grading path in the
+  prompt. The session is confined exactly like every other station's: deny
+  rules in the copy's own settings name the grading copy and the repos
+  clones, and the finished session's transcript is audited for reads outside
+  the copy.
+- After the builder ends, the attempt is graded by the real fix's hidden
+  test before any check sees it: the attempt is committed into the copy's
+  own history, a blind clone of the copy has the row's test patch applied,
+  and the repository's test commands run in that clone with the copy's own
+  environment (`--commands-from` supplies the commands; a repository the
+  file names no test commands for runs the test patch's files through
+  pytest). The builder record carries `attempt_diff`, the absolute path of
+  the saved diff (empty for no-change, which saves none), and
+  `attempt_grade`, one of `passes-hidden-test`, `fails-hidden-test`,
+  `no-change` or `not-built` (the last with its reason in
+  `attempt_reason`).
+- The three checking stations of that run (`builder-review`,
+  `tester-post`, `validator`) judge the attempt's saved diff, never the
+  untouched files and never the attempt's grade. A no-change or not-built
+  attempt skips its run's three checks, each recorded `skipped`, so no check
+  ever judges the unfixed files. The review runs one session carrying both
+  review charters.
+- `tester-pre` runs mechanically: the repository's existing tests on the
+  buggy state and on a fixed state built from the pool's fix patch.
+- Each station runs `--runs` times per bug (default 3; the final-check
+  measure passes 10), each run on its own copy under the marked root. A
+  row whose clone cannot be resolved, or whose task file is missing, gets
+  one failed record per station run naming the reason. Progress is one JSON
+  record per station run in `<pool dir>/progress.jsonl`, and a killed batch
+  resumes from it; a usage limit stops the batch with exit code 3, an
+  unreachable model with exit code 4.
+
+`tests/test_replay_attempt.py` pins the attempt contract: the builder prompt
+carries the task and never the fix, its test or a grading path; the attempt's
+change reaches the three checking stations of its own run and no other run's;
+an attempt that fixes the fixture passes the hidden test and one that does
+not fails it; a no-change attempt records `no-change` and skips its run's
+checks; no prompt ever carries the attempt grade.

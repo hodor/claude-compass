@@ -1,13 +1,13 @@
-"""The real-bug replay driver: the four checking stations on blind copies.
+"""The real-bug replay driver: the checks judge a real builder's attempt.
 
-`replay.py run` replays the four checking stations of a Compass build on each
-pool bug's blind copy: the pre-build tester runs the repository's existing
-tests mechanically on the buggy state and on a fixed state built from the
-pool's fix patch; the builder-review pair runs one session per charter; the
-post-build tester and the validator run one session each. A real bug has no
-builder diff, so those three stations are shown the buggy versions of the
-files the fix patch names, read from the copy at its pre-fix state, never the
-fix itself; this stands in for the small change a real build shows them. Each
+`replay.py run` replays the checking stations of a Compass build on each pool
+bug: every run index starts with a builder session that tries to fix the bug
+from its task in a confined blind copy; the attempt is graded by the real
+fix's hidden test before any check sees it; and the three checking stations
+of that run, the review, the post-build tester and the validator, then judge
+that attempt's diff, never the untouched files and never the attempt's grade.
+The pre-build tester runs the repository's existing tests mechanically on the
+buggy state and on a fixed state built from the pool's fix patch. Each
 station runs `--runs` times per bug (default 3; the final-check measure
 passes 10), each run on its own copy under the marked root, and no session
 ever sees the fix patch, the test patch or repository history past the
@@ -15,7 +15,8 @@ pre-fix commit.
 
     python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \\
         --tasks bench/runs/realbugs/tasks/ --runs 3 \\
-        [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR]
+        [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR] \\
+        [--commands-from FILE]
 
 A pool row names its project as `repo`, the remote owner/name; a row that
 carries its own `repository` field uses that local path as it is. `--repos
@@ -23,6 +24,19 @@ DIR` maps an owner/name row to the local clone `DIR/owner__name` its copies
 are made from; a row whose clone cannot be resolved, or whose task file the
 tasks dir does not hold, gets one failed record per station run naming the
 reason, and the batch moves on.
+
+The builder session carries the task text and never the fix, its test or a
+grading path, and is confined exactly like every other session. After it
+ends, its copy's change is graded: the change is committed into the copy's
+own history (the copy is discarded with its run), a clone of the copy has the
+row's test patch applied, and the repository's test commands run in that
+clone with the copy's own interpreter, expanded over the test patch's files
+by `mine._expand_tests`. All commands passing means the attempt carries no
+bug (`passes-hidden-test`); a failing one means it still does
+(`fails-hidden-test`); an attempt that changes no file grades `no-change`;
+a grading environment that cannot be built grades `not-built` with its
+reason. A no-change or not-built attempt skips its run's three checks, each
+recorded skipped, so no check ever judges the untouched files.
 
 Progress is one JSON record per completed station run in
 `<pool dir>/progress.jsonl`, appended as the run finishes, so a killed batch
@@ -34,12 +48,15 @@ a model that cannot be reached stops it with exit code 4, as the ablation
 harness does.
 
 Each record carries `bug`, `station`, `run`, `copy`, `model`, `family` and
-`status`; a failed record carries `reason` and no result fields, so none of
-its results reach the counts. The measured checker is the validator, and it
-stays on its shipped model (`pool.DEFAULT_MODEL`, claude-opus-5-5); the other
-stations are volume work and run on `VOLUME_MODEL`, the shipped sonnet tier.
-The model and family a session reports are recorded on
-its row; the mechanical tester-pre row records `mechanical` for both.
+`status`; a builder record adds `attempt_diff`, the absolute path of the
+saved attempt diff (empty for no-change, which saves none), and
+`attempt_grade`. A failed record carries `reason` and
+no result fields, so none of its results reach the counts. The measured
+checker is the validator, and it stays on its shipped model
+(`pool.DEFAULT_MODEL`, claude-opus-5-5); the other stations, the builder
+included, are volume work and run on `VOLUME_MODEL`, the shipped sonnet tier.
+The model and family a session reports are recorded on its row; the
+mechanical tester-pre row records `mechanical` for both.
 
 A station session is confined to its copy: deny rules in the copy's own
 settings name the grading copy and the repos clones, and each finished
@@ -54,13 +71,15 @@ of change are a station's own output and pass the proof: bytecode and pytest
 cache files a session's test runs leave (`__pycache__`, `.pytest_cache`), and
 on the post-build tester, test files it adds or edits, which are saved under
 `<pool dir>/work/` and listed on the record for the grader. A deleted file
-and any other change fail. The project's environment (`uv sync` and its
-requirements files, as the ablation harness sets it up) is built before the
-manifest, so it is part of the hashed baseline. The fixed copy the pre-build
-tester runs on is hashed the same way. A bug whose copy cannot be prepared
-gets a failed record naming the error, and the batch moves on. Copies live under
-the root only while their run is live and are discarded when the record is
-written; a completed run leaves no copy folder behind.
+and any other change fail. The builder's copy is exempt: its change is the
+attempt itself, saved as the attempt diff under `<pool dir>/work/` and graded
+before the copy is discarded with its run. The project's environment (`uv
+sync` and its requirements files, as the ablation harness sets it up) is
+built before the manifest, so it is part of the hashed baseline. The fixed
+copy the pre-build tester runs on is hashed the same way. A bug whose copy
+cannot be prepared gets a failed record naming the error, and the batch moves
+on. Copies live under the root only while their run is live and are discarded
+when the record is written; a completed run leaves no copy folder behind.
 """
 
 import argparse
@@ -94,8 +113,10 @@ import records  # noqa: E402
 import sandbox  # noqa: E402
 import taskwriter  # noqa: E402
 
-STATIONS = ("tester-pre", "builder-review", "tester-post", "validator")
-REVIEW_SESSIONS = ("review-style", "review-correctness")
+STATIONS = ("builder", "tester-pre", "builder-review", "tester-post", "validator")
+# The three stations that judge one run's builder attempt; a no-change or
+# not-built attempt skips them, so they never see the untouched files.
+CHECKING_STATIONS = ("builder-review", "tester-post", "validator")
 EXIT_USAGE_LIMIT = 3
 EXIT_MODEL_UNREACHABLE = 4
 SESSION_TIMEOUT = 2400
@@ -104,14 +125,27 @@ COMMAND_TIMEOUT = 900
 # The model the measured checker shipped with, read from the pool module so
 # the measurement does not move when the shipped opus id is updated.
 SHIPPED_CHECKER_MODEL = pool.DEFAULT_MODEL
-# The tier the volume stations (review pair, post-build tester) run on: the
-# shipped balanced tier. Routing volume to a cheaper family changes this
-# value only; the measured checker's model is separate.
+# The tier the volume stations (the builder, the review, the post-build
+# tester) run on: the shipped balanced tier. Routing volume to a cheaper
+# family changes this value only; the measured checker's model is separate.
 VOLUME_MODEL = "sonnet"
+# The builder agent's file tool grants; its `Agent` tool cannot be granted
+# as a tool name, and no web tool is in the agent's list.
+BUILDER_TOOLS = "Read,Grep,Glob,Write,Edit,Bash"
 # Paths a session's own test runs write: bytecode and the pytest cache.
 RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
 # A session agent's own notes, written under the copy's `.claude/`.
 AGENT_NOTES_PREFIX = ".claude/agent-memory/"
+# The attempt grades whose run's checks are recorded skipped, never run.
+SKIPPED_GRADES = ("no-change", "not-built")
+# Folders the attempt diff never carries: the harness's own scaffolding, the
+# copy's environment and test-run caches, all added before or by the session,
+# not the builder's change.
+ATTEMPT_EXCLUDED_PARTS = (".claude", ".venv", "__pycache__", ".pytest_cache")
+# The hidden-test command a row runs when the commands file names no test
+# commands for its repository: the test patch's own files through pytest,
+# with the cache provider off so the grading clone stays deletable.
+DEFAULT_ATTEMPT_TEST_COMMANDS = [["pytest", "-q", "-p", "no:cacheprovider", "{tests}"]]
 # Folders the existing-test walk never enters.
 SKIPPED_TEST_DIRS = (
     ".git", ".claude", ".venv", "venv", ".tox", ".nox", "site-packages", "__pycache__", ".pytest_cache",
@@ -272,14 +306,8 @@ def _read_done(pool_path):
     if not path.is_file():
         return set()
     done = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and all(key in record for key in ("bug", "station", "run")):
+    for record in _progress_records(pool_path):
+        if all(key in record for key in ("bug", "station", "run")):
             done.add((record["bug"], record["station"], record["run"]))
     return done
 
@@ -317,6 +345,199 @@ def _save_tests(pool_path, safe, run_index, copy, paths):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path(copy) / relative, target)
     return "work/" + folder
+
+
+def _save_attempt_diff(pool_path, safe, run_index, diff_text):
+    """Save one run's attempt diff under `<pool dir>/work/`; return its
+    absolute path, the path the builder record carries."""
+    work = Path(pool_path).resolve().parent / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    path = work / ("%s-builder-%d-attempt.diff" % (safe, run_index))
+    path.write_text(diff_text, encoding="utf-8", newline="")
+    return str(path.resolve())
+
+
+def _attempt_diff_text(record, bug):
+    """The saved attempt diff a checking station is shown, read back from the
+    builder record's `attempt_diff` path."""
+    path = record.get("attempt_diff")
+    if not isinstance(path, str) or not path.strip():
+        raise Refused("the builder record for %s names no attempt diff to show the checks" % bug)
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise Refused("the attempt diff %s for %s cannot be read: %s" % (path, bug, error)) from error
+
+
+def _attempt_test_command(python, command):
+    """One repository test command run through the copy's own interpreter.
+
+    A leading `pytest`, `python` or `python3` resolves to the copy's own
+    environment, the one `_setup_python` built and `_test_python` names, so
+    the hidden test measures the attempt, not the harness's interpreter.
+    """
+    head = Path(str(command[0])).name.lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    if head == "pytest":
+        return list(python) + ["-m", "pytest", *command[1:]]
+    if head in ("python", "python3"):
+        return list(python) + command[1:]
+    return list(command)
+
+
+def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands):
+    """`(grade, reason, diff path)` for one builder attempt.
+
+    The attempt is every tracked and untracked change the builder left in its
+    copy, read from the copy's git index with the harness's own folders
+    (`.claude`, the environment, caches) excluded. A change is committed into
+    the copy's own history, never pushed and discarded with the copy, so a
+    blind clone of the copy at that commit (the sandbox's fetch with bundle
+    fallback) reproduces it; the row's test patch is applied to that clone,
+    and the repository's test commands run in it with the copy's own
+    interpreter, each command expanded over the test patch's files by
+    `mine._expand_tests`. All commands passing means the attempt carries no
+    bug (`passes-hidden-test`); a failing one means it still does
+    (`fails-hidden-test`); an attempt that changes no file grades
+    `no-change`; a grading environment that cannot be built grades
+    `not-built` with its reason. The saved diff path is empty only for
+    no-change, which has no diff to save.
+    """
+    info = Path(copy) / ".git" / "info" / "exclude"
+    try:
+        with open(info, "a", encoding="utf-8", newline="\n") as handle:
+            for part in ATTEMPT_EXCLUDED_PARTS:
+                handle.write("%s/\n" % part)
+    except OSError as error:
+        return "not-built", "the attempt's excludes cannot be written: %s" % error, ""
+    try:
+        sandbox._git(copy, "add", "-A")
+    except RuntimeError as error:
+        return "not-built", "the attempt cannot be staged: %s" % error, ""
+    changed = sandbox._git(copy, "diff", "--cached", "--name-only", "--no-ext-diff", check=False)
+    if changed.returncode != 0:
+        return (
+            "not-built",
+            "the attempt's changed files cannot be listed: %s" % changed.stderr.strip()[-300:],
+            "",
+        )
+    names = [name for name in changed.stdout.splitlines() if name.strip()]
+    if not names:
+        return "no-change", None, ""
+    diff_done = sandbox._git(copy, "diff", "--cached", "--no-ext-diff", check=False)
+    if diff_done.returncode != 0:
+        return (
+            "not-built",
+            "the attempt's diff cannot be read: %s" % diff_done.stderr.strip()[-300:],
+            "",
+        )
+    try:
+        diff_path = _save_attempt_diff(pool_path, safe, run_index, diff_done.stdout)
+    except OSError as error:
+        return "not-built", "the attempt's diff cannot be saved: %s" % error, ""
+    test_patch = row.get("test_patch")
+    if not isinstance(test_patch, str) or not test_patch.strip():
+        return "not-built", "the pool row carries no test patch to grade the attempt", diff_path
+    test_files = mine._patch_test_files(test_patch)
+    commands = []
+    for command in test_commands or DEFAULT_ATTEMPT_TEST_COMMANDS:
+        expanded = mine._expand_tests(command, test_files)
+        if expanded is not None:
+            commands.append(expanded)
+    if not commands:
+        return (
+            "not-built",
+            "the test patch touches no test the repository's test commands can run: %s"
+            % (", ".join(test_files) or "no files"),
+            diff_path,
+        )
+    try:
+        sandbox._git(
+            copy,
+            "-c", "user.name=replay", "-c", "user.email=replay@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-q", "--no-verify", "-m", "builder attempt",
+        )
+    except RuntimeError as error:
+        return "not-built", "the attempt cannot be committed for grading: %s" % error, diff_path
+    grade_copy = copy.parent / (copy.name + "-grade")
+    if grade_copy.exists():
+        shutil.rmtree(grade_copy, ignore_errors=True)
+    try:
+        attempt_sha = sandbox._git(copy, "rev-parse", "HEAD").stdout.strip()
+        sandbox._clone_blind(copy, attempt_sha, grade_copy)
+    except (RuntimeError, OSError) as error:
+        return "not-built", "the attempt's grading clone failed: %s" % error, diff_path
+    try:
+        mine._apply_patch(grade_copy, test_patch)
+    except RuntimeError as error:
+        return "not-built", "the test patch does not apply on the attempt: %s" % error, diff_path
+    python = _test_python(copy)
+    for command in commands:
+        argv = _attempt_test_command(python, command)
+        code, out = _run(argv, grade_copy, env=_python_env())
+        if code in (126, 127):
+            return "not-built", "the test command cannot run: %s" % " ".join(argv), diff_path
+        if any("pytest" in str(part) for part in argv) and code in mine.PYTEST_NOT_RUN:
+            return (
+                "not-built",
+                "%s: %s: %s" % (mine.PYTEST_NOT_RUN[code], " ".join(argv), mine._tail(out)),
+                diff_path,
+            )
+        if code != 0:
+            return "fails-hidden-test", None, diff_path
+    return "passes-hidden-test", None, diff_path
+
+
+def _progress_records(pool_path):
+    """The progress file's records, one dict per readable line.
+
+    The resume path reads the builder record of a finished run back from
+    here, so a batch that died between the builder and the checks shows the
+    checks the same saved attempt diff.
+    """
+    path = _progress_path(pool_path)
+    if not path.is_file():
+        return []
+    entries = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            entries.append(record)
+    return entries
+
+
+def _unrun_check(pool_path, bug, run_index, station, status, reason=None):
+    """Append one checking station's record with no session behind it.
+
+    A no-change or not-built attempt is never shown to the checks, recorded
+    `skipped`; a saved attempt diff that cannot be read back records the
+    check `failed` with its reason. Either way the record carries no result
+    fields and the run's checks are not graded.
+    """
+    model = _requested_model(station)
+    record = {
+        "bug": bug,
+        "station": station,
+        "run": run_index,
+        "copy": "",
+        "model": model,
+        "family": modelslib.family(model),
+        "status": status,
+    }
+    if reason is not None:
+        record["reason"] = reason
+    _append_record(pool_path, record)
+    if status == "skipped":
+        print("replay: %s %s run %d skipped (no attempt to check)" % (bug, station, run_index))
+    else:
+        print("replay: %s %s run %d failed: %s" % (bug, station, run_index, reason), file=sys.stderr)
 
 
 def _sweep(root):
@@ -412,126 +633,6 @@ def _test_python(tree):
     return ablation._uv_python(tree)
 
 
-def _line_tokens(line):
-    """The whitespace-separated tokens of one patch header line.
-
-    A quoted token (git's C-style quoting for odd paths) is one token, with
-    its internal spaces and escaped characters kept inside the quotes.
-    """
-    tokens = []
-    index = 0
-    while index < len(line):
-        while index < len(line) and line[index] in " \t":
-            index += 1
-        if index >= len(line):
-            break
-        if line[index] == '"':
-            start = index
-            index += 1
-            while index < len(line) and line[index] != '"':
-                if line[index] == "\\":
-                    index += 2
-                else:
-                    index += 1
-            index = min(index + 1, len(line))
-            tokens.append(line[start:index])
-        else:
-            start = index
-            while index < len(line) and line[index] not in " \t":
-                index += 1
-            tokens.append(line[start:index])
-    return tokens
-
-
-def _unquote_path(token):
-    """One git-quoted path token back to its real path, unquoted paths as-is."""
-    if not token.startswith('"'):
-        return token
-    out = []
-    index = 1
-    while index < len(token):
-        char = token[index]
-        if char == '"':
-            return "".join(out)
-        if char == "\\" and index + 1 < len(token):
-            octal = token[index + 1:index + 4]
-            if len(octal) == 3 and all(digit in "01234567" for digit in octal):
-                out.append(chr(int(octal, 8)))
-                index += 4
-                continue
-            escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
-            out.append(escapes.get(token[index + 1], token[index + 1]))
-            index += 2
-            continue
-        out.append(char)
-        index += 1
-    return "".join(out)
-
-
-def _patch_paths(fix_patch):
-    """The file paths a fix patch touches, de-duplicated, in patch order.
-
-    Paths come from `diff --git a/X b/Y` header lines and from `---` and
-    `+++` header lines; the `/dev/null` side of a file creation or deletion
-    is skipped, and a path kept by a rename appears under both its names.
-    Hunk bodies are skipped by the line counts in their `@@` headers, so a
-    removed line reading `-- x` or an added line reading `++ x` is content,
-    never a path.
-    """
-    paths = []
-    seen = set()
-    old_left = new_left = 0
-    for raw in fix_patch.splitlines():
-        line = raw.rstrip("\r")
-        if old_left > 0 or new_left > 0:
-            if line.startswith("\\"):
-                continue
-            if line.startswith("-"):
-                old_left -= 1
-            elif line.startswith("+"):
-                new_left -= 1
-            else:
-                old_left -= 1
-                new_left -= 1
-            continue
-        if line.startswith("@@"):
-            old_left, new_left = _hunk_counts(line)
-            continue
-        if line.startswith("diff --git "):
-            tokens = _line_tokens(line[len("diff --git "):])[:2]
-        elif line.startswith("--- ") or line.startswith("+++ "):
-            tokens = _line_tokens(line[4:])[:1]
-        else:
-            continue
-        for token in tokens:
-            path = _unquote_path(token)
-            if path.startswith("a/") or path.startswith("b/"):
-                path = path[2:]
-            if path and path != "/dev/null" and path not in seen:
-                seen.add(path)
-                paths.append(path)
-    return paths
-
-
-def _hunk_counts(line):
-    """`(old lines, new lines)` an `@@ -a,b +c,d @@` header announces.
-
-    A range without a count (`-a` or `+c`) is one line, as in unified diff;
-    a header that does not parse announces no lines.
-    """
-    tokens = line.split()
-    counts = []
-    for sign in ("-", "+"):
-        token = next((item for item in tokens[1:3] if item.startswith(sign)), None)
-        if token is None:
-            return 0, 0
-        _start, _comma, count = token[1:].partition(",")
-        if count and not count.isdigit():
-            return 0, 0
-        counts.append(int(count) if count else 1)
-    return counts[0], counts[1]
-
-
 def _fix_patch_text(row):
     """The row's fix patch text, from `fix_patch` or else `patch`; None when
     neither field holds non-blank text."""
@@ -542,102 +643,57 @@ def _fix_patch_text(row):
     return None
 
 
-def _added_file_diff(path, content):
-    """One touched file's stand-in diff: its current contents, added in full."""
-    lines = content.splitlines()
-    header = [
-        "diff --git a/%s b/%s" % (path, path),
-        "new file mode 100644",
-        "--- /dev/null",
-        "+++ b/%s" % path,
-        "@@ -0,0 +%s @@" % ("1,%d" % len(lines) if lines else "0,0"),
-    ]
-    body = ["+" + line for line in lines]
-    if content and not content.endswith("\n"):
-        body.append("\\ No newline at end of file")
-    return "\n".join([*header, *body])
+def _builder_prompt(bug, task_name, task_text):
+    """The builder session's prompt: the task text and nothing else.
 
-
-def _change_text(copy, row, bug):
-    """`(paths, sentence, diff)` the session stations are shown.
-
-    A real bug has no builder diff, so the stand-in for the change a real
-    build would show the stations is the current (pre-fix) contents of every
-    file the fix patch names, added in full. Only the copy's files enter the
-    prompt; the fix patch's own lines never do, and no git-history command
-    runs. A patch path is read only when it is relative and resolves inside
-    the copy; one that is absolute, climbs out through `..`, or reaches a
-    link out of the copy is noted as absent, so the grading copy's files
-    never reach a prompt. A row with no fix patch text, or whose patch names
-    no paths, refuses the run, since the blind input cannot be built without
-    it.
+    The builder builds the fix the task asks for, so its prompt carries the
+    task body only; the fix patch, the test patch and every grading path stay
+    out, and no prompt names a git-history command.
     """
-    fix_patch = _fix_patch_text(row)
-    if fix_patch is None:
-        raise Refused(
-            f"the pool row for {bug} carries no fix patch text, so the station's change cannot be built"
-        )
-    paths = _patch_paths(fix_patch)
-    if not paths:
-        raise Refused(f"the pool row for {bug} has a fix patch that names no file paths")
-    blocks = []
-    missing = []
-    copy_root = Path(copy).resolve()
-    for path in paths:
-        candidate = Path(path)
-        if candidate.is_absolute():
-            missing.append(path)
-            continue
-        target = (copy_root / candidate).resolve()
-        if not target.is_relative_to(copy_root):
-            missing.append(path)
-            continue
-        if target.is_file():
-            blocks.append(_added_file_diff(path, target.read_text(encoding="utf-8", errors="replace")))
-        else:
-            missing.append(path)
-    sentence = (
-        "The change is shown below as the current contents of the files it touches, added in "
-        "full (`%s`)." % "`, `".join(paths)
+    return (
+        "You are the builder agent for %s of `%s` in this project. Build the change the task "
+        "asks for and edit the project's files to make it; the checking stations review your "
+        "change afterwards. Read any file you need.\n\nThe task:\n%s\n"
+        % (bug, task_name, task_text)
     )
-    if missing:
-        sentence += " The change also touches %s, absent from this checkout." % (
-            ", ".join("`%s`" % path for path in missing)
-        )
-    diff = "\n".join(blocks) if blocks else "(no file of the change is present in this checkout)"
-    return paths, sentence, diff
 
 
-def _prompt_set(copy, row, bug, task_name, task_text):
-    """The four session prompts, the ablation prompt shapes with the harness
-    inputs: the task body from the task file and the stand-in change, the
-    current contents of the files the fix patch touches. The fix patch and
-    its test never enter any of them, and no prompt names a git-history
-    command."""
-    _paths, sentence, diff = _change_text(copy, row, bug)
+def _prompt_set(bug, task_name, task_text, attempt_diff):
+    """The three checking-station prompts built on one run's builder attempt.
+
+    The attempt's diff, saved by the builder station of the same run, is the
+    change the review, the post-build tester and the validator judge; the
+    untouched files never stand in for it. The attempt's grade and the fix
+    patch and its test never enter any prompt, and no prompt names a
+    git-history command.
+    """
     style, correctness = ablation._review_charters()
+    sentence = (
+        "The change below is the builder's attempt for %s: the diff between the project's "
+        "pre-fix state and what the builder's session left in its copy." % bug
+    )
     common = (
         "You review the builder's change for %s of `%s` in this project. %s Read any file you "
         "need.\n\nThe task:\n%s\n\nThe diff:\n```diff\n%s\n```\n\n"
-        % (bug, task_name, sentence, task_text, diff)
+        % (bug, task_name, sentence, task_text, attempt_diff)
     )
     return {
-        "review-style": common + "Your charter:\n" + style + "\n\n" + ablation.FINDING_RULE,
-        "review-correctness": (
-            common + "Your charter:\n" + correctness + "\n\nThe output of `compass requirements`:\n"
-            "(no requirement rows for this task)\n\n" + ablation.FINDING_RULE
+        "builder-review": (
+            common + "Your charter:\n" + style + "\n\n" + correctness
+            + "\n\nThe output of `compass requirements`:\n(no requirement rows for this task)\n\n"
+            + ablation.FINDING_RULE
         ),
         "tester-post": (
             "You are in post-build mode for %s of `%s`. The builder has finished. %s In this "
             "project `compass` means `python .claude/cli/compass`.\n\nThe task:\n%s\n\nThe "
             "builder's diff:\n```diff\n%s\n```\n"
-            % (bug, task_name, sentence, task_text, diff)
+            % (bug, task_name, sentence, task_text, attempt_diff)
         ),
         "validator": (
             "Validate %s of `%s` as a phase of one task. %s In this project `compass` means "
             "`python .claude/cli/compass`. End with your report in your report format, with its "
             "VERDICT line.\n\nThe task:\n%s\n\nThe change under validation:\n```diff\n%s\n```\n"
-            % (bug, task_name, sentence, task_text, diff)
+            % (bug, task_name, sentence, task_text, attempt_diff)
         ),
     }
 
@@ -687,6 +743,14 @@ def _session_confinement(copy, private_root, started, events, *, grading=None, f
     return transcripts, None
 
 
+def _session_extra_args(charter):
+    """The per-station grants for one session: the builder's file tools for
+    the builder session, the ablation harness's grants otherwise."""
+    if charter == "builder":
+        return ["--agent", "builder", "--allowedTools", BUILDER_TOOLS]
+    return list(ablation.session_extra_args(charter))
+
+
 def _run_session(copy, prompt, charter, private_root, claude_cmd, *, grading=None, forbidden=()):
     """One station session; `(reply, model, returncode, transcripts, confinement)`.
 
@@ -696,13 +760,12 @@ def _run_session(copy, prompt, charter, private_root, claude_cmd, *, grading=Non
     path a tool call named outside the copy, so a session that read outside
     its copy fails its run. `grading` and `forbidden` feed the audit the
     grading copy's fix-only lines and the roots a Bash line must never name.
-    The extra arguments are the ablation harness's
-    per-station grants with the model pinned: the measured validator on its
-    shipped model, the volume stations on the shipped balanced tier. A usage
-    limit or an unreachable model aborts the whole batch through the named
-    exceptions.
+    The extra arguments are the per-station grants with the model pinned:
+    the measured validator on its shipped model, the volume stations, the
+    builder included, on the shipped balanced tier. A usage limit or an
+    unreachable model aborts the whole batch through the named exceptions.
     """
-    extra = list(ablation.session_extra_args(charter))
+    extra = _session_extra_args(charter)
     requested = SHIPPED_CHECKER_MODEL if charter == "validator" else VOLUME_MODEL
     if "--model" not in extra:
         extra += ["--model", requested]
@@ -835,8 +898,28 @@ def _tester_pre_tests(copy, row, subroot, install=None):
 # ------------------------------------------------------------------- stations
 
 
+def _prepared_copy(pool_path, row, bug, safe, station, run_index, root, source):
+    """`(subroot, prepared, copy, forbidden)` one station's blind copy.
+
+    The copy is prepared under the station's per-run subfolder of the marked
+    root and marked live with a progress entry the sandbox recognizes;
+    `forbidden` names the grading copy and the repos clone (with its parent),
+    the roots the session's Bash lines must never name.
+    """
+    subroot = root / ("%s-%s-%d" % (safe, station, run_index))
+    copy = subroot / sandbox._safe_name(bug)
+    prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe, source)), bug, subroot)
+    copy = prepared.agent_copy
+    forbidden = [prepared.grading_copy, Path(source)]
+    if Path(source).parent != Path(source):
+        forbidden.append(Path(source).parent)
+    with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
+    return subroot, prepared, copy, forbidden
+
+
 def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd, source,
-                 install=None):
+                 install=None, attempt_diff=None):
     """One station run on its own blind copy; returns the record.
 
     The copy is prepared under a per-station subfolder of the marked root,
@@ -846,30 +929,31 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     settings naming the grading copy and the repos clone, and each finished
     session's transcript is audited, so a tool call naming a path outside the
     copy or a tool result carrying a line only the real fix adds fails the
-    record the way a failed proof does. After the station's
-    work the proof is recomputed; a difference marks the record failed with
-    its reason and drops the run's results. The subfolder is then discarded
-    through the sandbox's own discipline, so a completed run leaves no copy
-    behind. A usage limit or an unreachable model propagates and stops the
-    batch; the progress entry stays behind and the next start deletes the
+    record the way a failed proof does. A session station is shown its run's
+    builder attempt diff (`attempt_diff`), saved by the builder of the same
+    run; the review runs one session carrying both review charters. After the
+    station's work the proof is recomputed; a difference marks the record
+    failed with its reason and drops the run's results. The subfolder is then
+    discarded through the sandbox's own discipline, so a completed run leaves
+    no copy behind. A usage limit or an unreachable model propagates and stops
+    the batch; the progress entry stays behind and the next start deletes the
     leftover.
     """
-    subroot = root / ("%s-%s-%d" % (safe, station, run_index))
-    copy = subroot / sandbox._safe_name(bug)
     try:
-        prepared = sandbox.prepare(str(_sandbox_pool(pool_path, row, bug, safe, source)), bug, subroot)
-        copy = prepared.agent_copy
-        forbidden = [prepared.grading_copy, Path(source)]
-        if Path(source).parent != Path(source):
-            forbidden.append(Path(source).parent)
-        with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
+        subroot, prepared, copy, forbidden = _prepared_copy(
+            pool_path, row, bug, safe, station, run_index, root, source,
+        )
         _setup_python(copy, install)
         if station != "tester-pre":
             ablation._install(copy)
             confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
         manifest = sandbox.record_manifest(copy)
-        prompts = None if station == "tester-pre" else _prompt_set(copy, row, bug, safe + ".md", task_text)
+        if station == "tester-pre":
+            prompts = None
+        else:
+            if attempt_diff is None:
+                raise Refused("the %s station has no builder attempt to judge" % station)
+            prompts = _prompt_set(bug, safe + ".md", task_text, attempt_diff)
     except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
         return _finish(pool_path, root, subroot, {
             "bug": bug, "station": station, "run": run_index, "copy": str(copy),
@@ -888,44 +972,23 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot, install)
     else:
         audited = []
-        if station == "builder-review":
-            replies = {}
-            models = []
-            for charter in REVIEW_SESSIONS:
-                reply, session_model, code, transcripts, confinement = _run_session(
-                    copy, prompts[charter], charter, private_root, claude_cmd,
-                    grading=prepared.grading_copy, forbidden=forbidden,
-                )
-                audited.extend(str(transcript) for transcript in transcripts)
-                if session_model is not None:
-                    models.append(session_model)
-                if confinement is not None:
-                    session_error = "; ".join(
-                        part for part in (session_error, confinement) if part
-                    )
-                    continue
-                if reply is None:
-                    session_error = "; ".join(
-                        part for part in (session_error, "%s session exited %s" % (charter, code)) if part
-                    )
-                    continue
-                replies[charter] = _save_reply(pool_path, safe, charter, run_index, reply)
-            model = models[0] if models else VOLUME_MODEL
-            extras["replies"] = replies
+        # The review runs one session carrying both review charters under
+        # the review-style grant, which gives it the review agent's tools.
+        charter = "review-style" if station == "builder-review" else station
+        reply, session_model, code, transcripts, confinement = _run_session(
+            copy, prompts[station], charter, private_root, claude_cmd,
+            grading=prepared.grading_copy, forbidden=forbidden,
+        )
+        audited.extend(str(transcript) for transcript in transcripts)
+        model = session_model
+        if confinement is not None:
+            session_error = confinement
+        elif reply is None:
+            session_error = "%s session exited %s" % (charter, code)
+        elif station == "builder-review":
+            extras["replies"] = {"review": _save_reply(pool_path, safe, "review", run_index, reply)}
         else:
-            charter = station
-            reply, session_model, code, transcripts, confinement = _run_session(
-                copy, prompts[charter], charter, private_root, claude_cmd,
-                grading=prepared.grading_copy, forbidden=forbidden,
-            )
-            audited.extend(str(transcript) for transcript in transcripts)
-            model = session_model
-            if confinement is not None:
-                session_error = confinement
-            elif reply is None:
-                session_error = "%s session exited %s" % (charter, code)
-            else:
-                extras["reply"] = _save_reply(pool_path, safe, charter, run_index, reply)
+            extras["reply"] = _save_reply(pool_path, safe, charter, run_index, reply)
         if audited:
             extras["transcripts"] = list(dict.fromkeys(audited))
 
@@ -965,8 +1028,84 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
 
 
 def _requested_model(station):
-    """The model a station's sessions are asked to run on."""
+    """The model a station's sessions are asked to run on: the measured
+    checker's shipped model for the validator, the volume tier otherwise."""
     return SHIPPED_CHECKER_MODEL if station == "validator" else VOLUME_MODEL
+
+
+def _run_builder(pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
+                 install=None, test_commands=None):
+    """One builder attempt on its own blind copy; returns the record.
+
+    The builder station runs first in its run index: one session that builds
+    the fix the task asks for, in a copy confined exactly like every other
+    session's (deny rules in the copy's own settings naming the grading copy
+    and the repos clones, and the same transcript audit), on the builder's
+    shipped volume model, with no web tools and never the fix, its test or a
+    grading path in the prompt. After the session ends, the attempt is graded
+    by the real fix's hidden test before any check sees it; the record
+    carries `attempt_diff`, the absolute path of the saved diff (empty for
+    no-change, which saves none), and `attempt_grade`, one of
+    `passes-hidden-test`, `fails-hidden-test`, `no-change` or `not-built`
+    (the last with its reason in `attempt_reason`). A session that read
+    outside its copy or ended without a reply fails the record and leaves no
+    attempt; the attempt's change is the station's own output, so the
+    builder copy is exempt from the untouched proof and is discarded with
+    its run.
+    """
+    subroot = root / ("%s-builder-%d" % (safe, run_index))
+    copy = subroot / sandbox._safe_name(bug)
+    try:
+        subroot, prepared, copy, forbidden = _prepared_copy(
+            pool_path, row, bug, safe, "builder", run_index, root, source,
+        )
+        _setup_python(copy, install)
+        ablation._install(copy)
+        agents = Path(copy) / ".claude" / "agents"
+        agents.mkdir(parents=True, exist_ok=True)
+        builder_agent = REPO_ROOT / "plugin" / "templates" / "agents" / "builder.md"
+        shutil.copyfile(builder_agent, agents / "builder.md")
+        confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
+    except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
+        return _finish(pool_path, root, subroot, {
+            "bug": bug, "station": "builder", "run": run_index, "copy": str(copy),
+            "model": VOLUME_MODEL,
+            "family": modelslib.family(VOLUME_MODEL),
+            "status": "failed",
+            "reason": "the run could not be set up (copy, environment or settings): %s" % error,
+        })
+
+    reply, model, code, transcripts, confinement = _run_session(
+        copy, _builder_prompt(bug, safe + ".md", task_text), "builder",
+        private_root, claude_cmd, grading=prepared.grading_copy, forbidden=forbidden,
+    )
+    model_value = model or VOLUME_MODEL
+    if confinement is not None or reply is None:
+        reason = confinement if confinement is not None else "builder session exited %s" % code
+        return _finish(pool_path, root, subroot, {
+            "bug": bug, "station": "builder", "run": run_index, "copy": str(copy),
+            "model": model_value,
+            "family": modelslib.family(model_value),
+            "status": "failed", "reason": reason,
+        })
+    grade, grade_reason, diff_path = _grade_attempt(
+        pool_path, row, bug, safe, run_index, copy, test_commands,
+    )
+    extras = {
+        "attempt_diff": diff_path,
+        "attempt_grade": grade,
+    }
+    if grade_reason:
+        extras["attempt_reason"] = grade_reason
+    if transcripts:
+        extras["transcripts"] = list(dict.fromkeys(str(transcript) for transcript in transcripts))
+    return _finish(pool_path, root, subroot, {
+        "bug": bug, "station": "builder", "run": run_index, "copy": str(copy),
+        "model": model_value,
+        "family": modelslib.family(model_value),
+        "status": "ok",
+        **extras,
+    })
 
 
 def _fail_row(pool_path, bug, runs, done, reason):
@@ -1077,12 +1216,19 @@ def run(args):
     _sweep(root)
     rows = _read_pool(pool_path)
     done = _read_done(pool_path)
+    done_records = {
+        (record.get("bug"), record.get("station"), record.get("run")): record
+        for record in _progress_records(pool_path)
+    }
     claude_cmd = shlex.split(args.claude_cmd) if args.claude_cmd else None
     installs = {}
+    attempt_tests = {}
     if args.commands_from:
         for repo, record in mine._read_json_object(args.commands_from).items():
             listed = record.get("install") if isinstance(record, dict) else None
             installs[repo] = mine._split_commands(listed) or list(mine.DEFAULT_INSTALL_COMMANDS)
+            test_listed = record.get("test") if isinstance(record, dict) else None
+            attempt_tests[repo] = mine._split_commands(test_listed)
     written = 0
     try:
         for number, row in enumerate(rows, start=1):
@@ -1102,13 +1248,43 @@ def run(args):
                 written += _fail_row(pool_path, bug, args.runs, done, str(error))
                 continue
             for run_index in range(1, args.runs + 1):
+                builder_key = (bug, "builder", run_index)
+                if builder_key in done:
+                    attempt = done_records.get(builder_key)
+                else:
+                    attempt = _run_builder(
+                        pool_path, row, bug, safe, task_text, run_index,
+                        root, args.private_root, claude_cmd, source,
+                        install=installs.get(row.get("repo")),
+                        test_commands=attempt_tests.get(row.get("repo")),
+                    )
+                    written += 1
+                if not isinstance(attempt, dict):
+                    attempt = {}
                 for station in STATIONS:
                     if (bug, station, run_index) in done:
                         continue
+                    if station == "builder":
+                        continue
+                    attempt_diff = None
+                    if station in CHECKING_STATIONS:
+                        grade_ok = attempt.get("status") == "ok"
+                        grade = attempt.get("attempt_grade")
+                        if not grade_ok or grade in SKIPPED_GRADES:
+                            _unrun_check(pool_path, bug, run_index, station, "skipped")
+                            written += 1
+                            continue
+                        try:
+                            attempt_diff = _attempt_diff_text(attempt, bug)
+                        except Refused as error:
+                            _unrun_check(pool_path, bug, run_index, station, "failed", str(error))
+                            written += 1
+                            continue
                     _run_station(
                         pool_path, row, bug, safe, task_text, station, run_index,
                         root, args.private_root, claude_cmd, source,
                         install=installs.get(row.get("repo")),
+                        attempt_diff=attempt_diff,
                     )
                     written += 1
     except UsageLimit as error:
@@ -1127,7 +1303,7 @@ def run(args):
 
 def _build_parser():
     parser = argparse.ArgumentParser(
-        prog="replay.py", description="Replay the four checking stations on each pool bug's blind copy.",
+        prog="replay.py", description="Replay the checking stations, each run starting with a builder attempt.",
     )
     verbs = parser.add_subparsers(dest="verb", required=True)
     run_parser = verbs.add_parser("run", help="run the replay grid, resuming from the progress file")
@@ -1150,9 +1326,10 @@ def _build_parser():
     )
     run_parser.add_argument(
         "--commands-from", default=None,
-        help="JSON file keyed by owner/name with each repository's install command strings, the "
-        "bug miner's verify-commands shape; a listed repository's copies get their own .venv "
-        "built with those commands, and its tests run in it",
+        help="JSON file keyed by owner/name with each repository's install and test command "
+        "strings, the bug miner's verify-commands shape; a listed repository's copies get their "
+        "own .venv built with its install commands, its tests run in it, and the attempt's "
+        "hidden tests run through its test commands",
     )
     run_parser.add_argument(
         "--repos", default=None,
