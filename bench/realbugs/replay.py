@@ -87,6 +87,7 @@ for directory in (CLI_DIR, OVERHEAD_DIR, REALBUGS_DIR):
 import ablation  # noqa: E402
 import confine  # noqa: E402
 import launch  # noqa: E402
+import mine  # noqa: E402
 import modelslib  # noqa: E402
 import pool  # noqa: E402
 import records  # noqa: E402
@@ -112,7 +113,11 @@ RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
 # Folders the existing-test walk never enters.
 SKIPPED_TEST_DIRS = (
     ".git", ".claude", ".venv", "venv", ".tox", ".nox", "site-packages", "__pycache__", ".pytest_cache",
+    "build", "node_modules",
 )
+# Test files per pytest call: Windows caps a command line at 32,767
+# characters, and a large suite's paths run past it in one call.
+TEST_BATCH = 150
 # The model and family a mechanical run (the pre-build tester's test runs)
 # reports: no session ran, so no model did.
 MECHANICAL = "mechanical"
@@ -369,13 +374,40 @@ def _python_env():
     return env
 
 
-def _setup_python(tree):
-    """Build `tree`'s own environment with the ablation harness's setup
-    commands. Runs before the tree's manifest is recorded, so the environment
-    and any lock file it writes are part of the hashed baseline; a failing
-    command leaves the tests to report the missing dependency."""
+def _setup_python(tree, install=None):
+    """Build `tree`'s own environment. Runs before the tree's manifest is
+    recorded, so the environment and any lock file it writes are part of the
+    hashed baseline.
+
+    With `install`, the repository's install commands as argv lists (the
+    bug miner's `--commands-from` list), a virtual environment is made at
+    `tree/.venv` and every command runs in it; a failing command raises
+    RuntimeError naming it, since tests run without their dependencies
+    would measure the environment instead of the bug. Without `install`,
+    the ablation harness's setup commands run and a failing command leaves
+    the tests to report the missing dependency.
+    """
+    if install:
+        venv = mine._make_venv(tree)
+        for argv in install:
+            done = mine._run(argv, tree, venv)
+            if done.returncode != 0:
+                raise RuntimeError(
+                    "install command %r failed with exit code %d: %s"
+                    % (" ".join(argv), done.returncode, mine._tail(done.stderr))
+                )
+        return
     for argv in ablation.setup_commands(tree):
         _run(argv, tree, env=_python_env())
+
+
+def _test_python(tree):
+    """The command that runs `tree`'s Python: the tree's own `.venv` when
+    `_setup_python` made one, else the ablation harness's choice."""
+    venv_python = mine._venv_python(Path(tree) / ".venv")
+    if venv_python.is_file():
+        return [str(venv_python)]
+    return ablation._uv_python(tree)
 
 
 def _line_tokens(line):
@@ -726,11 +758,15 @@ def _run_tests(copy, files):
     files = [name for name in files if (Path(copy) / name).is_file()]
     if not files:
         return {"failing": [], "run_errors": []}
-    argv = ablation._uv_python(copy) + ["-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", *files]
-    code, out = _run(argv, copy, env=_python_env())
-    failing = ablation.failing_tests(out, "python")
-    if code != 0 and not failing:
-        failing = {ablation.RUN_ERROR % (",".join(files), code)}
+    failing = set()
+    for start in range(0, len(files), TEST_BATCH):
+        batch = files[start:start + TEST_BATCH]
+        argv = _test_python(copy) + ["-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", *batch]
+        code, out = _run(argv, copy, env=_python_env())
+        found = ablation.failing_tests(out, "python")
+        if code != 0 and not found:
+            found = {ablation.RUN_ERROR % (",".join(batch), code)}
+        failing |= set(found)
     return {"failing": sorted(failing), "run_errors": sorted(ablation.run_errors(failing))}
 
 
@@ -761,7 +797,7 @@ def _make_fixed(copy, fix_patch, subroot):
     return fixed, None
 
 
-def _tester_pre_tests(copy, row, subroot):
+def _tester_pre_tests(copy, row, subroot, install=None):
     """The pre-build tester's mechanical run: `(tests, fixed, fixed manifest)`.
 
     The repository's existing tests run on the buggy copy and on the fixed
@@ -786,7 +822,7 @@ def _tester_pre_tests(copy, row, subroot):
     if fixed is None:
         tests["fixed_apply_error"] = apply_error
         return tests, None, None
-    _setup_python(fixed)
+    _setup_python(fixed, install)
     fixed_manifest = sandbox.record_manifest(fixed)
     fixed_outcome = _run_tests(fixed, files)
     tests["fixed_failing"] = fixed_outcome["failing"]
@@ -797,7 +833,8 @@ def _tester_pre_tests(copy, row, subroot):
 # ------------------------------------------------------------------- stations
 
 
-def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd, source):
+def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd, source,
+                 install=None):
     """One station run on its own blind copy; returns the record.
 
     The copy is prepared under a per-station subfolder of the marked root,
@@ -825,7 +862,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
             forbidden.append(Path(source).parent)
         with open(subroot / sandbox.PROGRESS_FILE, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"bug": bug, "station": station, "run": run_index, "pid": os.getpid()}) + "\n")
-        _setup_python(copy)
+        _setup_python(copy, install)
         if station != "tester-pre":
             ablation._install(copy)
             confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
@@ -846,7 +883,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     fixed_manifest = None
     if station == "tester-pre":
         model = MECHANICAL
-        extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot)
+        extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot, install)
     else:
         audited = []
         if station == "builder-review":
@@ -1028,6 +1065,11 @@ def run(args):
     rows = _read_pool(pool_path)
     done = _read_done(pool_path)
     claude_cmd = shlex.split(args.claude_cmd) if args.claude_cmd else None
+    installs = {}
+    if args.commands_from:
+        for repo, record in mine._read_json_object(args.commands_from).items():
+            listed = record.get("install") if isinstance(record, dict) else None
+            installs[repo] = mine._split_commands(listed) or list(mine.DEFAULT_INSTALL_COMMANDS)
     written = 0
     try:
         for number, row in enumerate(rows, start=1):
@@ -1053,6 +1095,7 @@ def run(args):
                     _run_station(
                         pool_path, row, bug, safe, task_text, station, run_index,
                         root, args.private_root, claude_cmd, source,
+                        install=installs.get(row.get("repo")),
                     )
                     written += 1
     except UsageLimit as error:
@@ -1091,6 +1134,12 @@ def _build_parser():
         "--claude-cmd", default=None,
         help="the session command, shlex.split into an argument list and resolved through the "
         "headless launcher; without it the real claude command runs",
+    )
+    run_parser.add_argument(
+        "--commands-from", default=None,
+        help="JSON file keyed by owner/name with each repository's install command strings, the "
+        "bug miner's verify-commands shape; a listed repository's copies get their own .venv "
+        "built with those commands, and its tests run in it",
     )
     run_parser.add_argument(
         "--repos", default=None,
