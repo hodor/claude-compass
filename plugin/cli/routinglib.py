@@ -90,10 +90,11 @@ FAMILY_HOST = {
 # manifest's agent-identity pre-filter, so a dispatched child is bounded by
 # the dispatcher's scope check instead: after a child exits, every changed,
 # renamed and deleted path in its worktree is compared with the task's
-# declared files, and any deletion under `.compass/` fails the run. Kimi and
-# ChatGPT receive no Compass materialization, so the guard cannot deny a call
-# there and neither is cleared. A task that writes nothing may still go to an
-# uncleared family.
+# declared files, and any deletion under `.compass/` fails the run. Codex
+# accepts a project `.codex/hooks.json`, but its PreToolUse event carries no
+# agent identity for the guard to judge, and Kimi has no project-level hooks
+# file at all, so neither can rely on a denial and neither is cleared. A task
+# that writes nothing may still go to an uncleared family.
 CLEARANCE = {
     "deepseek": (
         True,
@@ -103,13 +104,14 @@ CLEARANCE = {
     ),
     "kimi": (
         False,
-        "the kimi CLI carries no Compass automatic step, so the guard cannot "
-        "deny a call there and no task that writes may be sent to it",
+        "the kimi CLI offers no project-level automatic step, so the guard "
+        "cannot run there and no task that writes may be sent to it",
     ),
     "chatgpt": (
         False,
-        "the codex CLI carries no Compass automatic step, so the guard cannot "
-        "deny a call there and no task that writes may be sent to it",
+        "the codex CLI accepts a Compass automatic step, but its PreToolUse "
+        "event carries no agent identity for the guard to judge, so the guard "
+        "allows the call and no task that writes may be sent to it",
     ),
     "claude": (
         True,
@@ -497,6 +499,53 @@ def clearance_reason(family):
         return ("this build ships no clearance for it, so it is not cleared "
                 "for a task that writes")
     return entry[1]
+
+
+# The event fields a guard may use to tell a work agent's tool call from the
+# main agent's. The guard judges no call that carries neither.
+PROBE_IDENTITY_FIELDS = ("agent_id", "agent_type")
+
+
+def probe_verdict(family, event, guard_ran, denied):
+    """The evidence a hook probe yields, as a dict.
+
+    Keys: `family`, `event` (the hook event name), `identity` (the event
+    carries `agent_id` or `agent_type`), `guard_ran`, `denied` (a delete
+    under `.compass/` was refused), `cleared` and a one-line `reason`. A
+    family is cleared only when the guard ran, the event named an agent, and
+    the delete was denied. Never raises, whatever it is handed.
+    """
+    record = event if isinstance(event, dict) else {}
+    identity = any(record.get(field) for field in PROBE_IDENTITY_FIELDS)
+    ran = bool(guard_ran)
+    blocked = bool(denied)
+    known = isinstance(family, str) and family in FAMILIES
+    if not known:
+        reason = ("this build knows no such model family, so the evidence "
+                  "cannot clear anything")
+    elif not ran:
+        reason = ("the compass guard command did not run, so the delete was "
+                  "not judged")
+    elif not identity:
+        reason = ("the PreToolUse event carries no agent_id or agent_type, so "
+                  "the guard allows the call")
+    elif not blocked:
+        reason = ("the PreToolUse event carries an agent identity but the "
+                  "guard did not deny the delete")
+    else:
+        reason = ("the PreToolUse event carries an agent identity and the "
+                  "guard denied the delete")
+    requested = record.get("hook_event_name")
+    return {
+        "family": family,
+        "event": requested if isinstance(requested, str) and requested
+        else "PreToolUse",
+        "identity": identity,
+        "guard_ran": ran,
+        "denied": blocked,
+        "cleared": bool(known and ran and identity and blocked),
+        "reason": reason,
+    }
 
 
 def clearance_rows(policy=None, which=None):

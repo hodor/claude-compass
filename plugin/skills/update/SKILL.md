@@ -119,6 +119,16 @@ The skills and rules build from the clone's shipped files, so a project's own sk
 
 A machine without dsh makes this a no-op - zero dsh-shaped writes.
 
+A machine with `kimi` or `codex` on PATH also runs the family automatic-step writer from the same manifest. Codex gets a project hooks file; Kimi has no project-level file to write, and the writer reports that:
+
+```bash
+if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
+"$PYBIN" -c "import sys; sys.path.insert(0,'.claude/cli'); import hostlib
+print('automatic steps:', hostlib.materialize_family_hooks('.', '.claude/hooks/hooks.json'))"
+```
+
+Codex reads the step from `.codex/hooks.json`; the writer is idempotent, leaves a `.codex/hooks.json` without the Compass marker alone, and regenerates a marked file. Codex stays uncleared for work that writes: its PreToolUse event carries no agent identity for the guard to judge and project hooks need a trust review. Kimi reads hook rules only from its user-level `config.toml` or an installed plugin and has no project-level hooks file, so Compass writes no Kimi step and reports `None`; Kimi stays uncleared until its CLI offers a project-level automatic step that the guard is shown to deny. `compass doctor` prints the clearance and the reason per family.
+
 ### 4b. Re-apply project-local overlays
 
 ```bash

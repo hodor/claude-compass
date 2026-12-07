@@ -475,12 +475,13 @@ def _keep_hand_edits(vault_root, files):
 def _apply(src, project_root, apply_models):
     """Refresh every effective host's materialization from `src` in one run
     (SPEC-006 D-03/D-04/D-05): the Claude Code file set into `.claude/`
-    (mirroring /compass:update step 4-5), and on a machine with dsh, the
-    generated dsh materializations - detected, never asked. One run, every
-    host - two hosts of one project can never sit on different Compass
-    versions. Installed agents, rules, and skills that were edited by hand
-    are saved under `meta/local/kept/` first, and the hash of each shipped
-    file is recorded in `meta/installed.json`. Returns the overlay report of
+    (mirroring /compass:update step 4-5), on a machine with dsh, the
+    generated dsh materializations, and each other family's automatic-step
+    file - detected, never asked. One run, every host - two hosts of one
+    project can never sit on different Compass versions. Installed agents,
+    rules, and skills that were edited by hand are saved under
+    `meta/local/kept/` first, and the hash of each shipped file is recorded
+    in `meta/installed.json`. Returns the overlay report of
     the project's local additions (see overlay.apply_overlays) with a `kept`
     list of the saved names; a raise while applying the additions is
     reported as a `failed` entry."""
@@ -552,6 +553,14 @@ def _apply(src, project_root, apply_models):
             hostlib.install_dsh_bundle(home)
         except OSError:
             pass
+    # Each present family's automatic step, written beside the dsh files:
+    # the call self-gates on which CLIs this machine has, and a fault in it
+    # must never fail the apply, matching the dsh bundle above.
+    try:
+        hostlib.materialize_family_hooks(
+            project_root, src / "hooks" / "hooks.json")
+    except Exception:
+        pass
     # The shipped files above were just replaced wholesale; re-apply the
     # project's own additions on top of them (ADR-020). A raise is recorded
     # as a failure in the returned report.
