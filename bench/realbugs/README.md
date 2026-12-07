@@ -183,7 +183,7 @@ checkpointed `tests/test_mine.py` suite.
 python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \
     --tasks bench/runs/realbugs/tasks/ --runs 3 \
     [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR] \
-    [--commands-from FILE]
+    [--commands-from FILE] [--test-workers N] [--jobs N]
 ```
 
 - Every run index starts with a `builder` station: one session that tries to
@@ -204,6 +204,11 @@ python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \
   `attempt_grade`, one of `passes-hidden-test`, `fails-hidden-test`,
   `no-change` or `not-built` (the last with its reason in
   `attempt_reason`).
+- The mechanical `tester-pre` runs the repository's test modules: python
+  files under a tests folder whose names match the repository's
+  `test_files` globs in the commands file, else pytest's default
+  `test_*.py` and `*_test.py`. Sample inputs kept under a tests folder,
+  such as a linter's functional test data, are not run as tests.
 - The three checking stations of that run (`builder-review`,
   `tester-post`, `validator`) judge the attempt's saved diff, never the
   untouched files and never the attempt's grade. A no-change or not-built
@@ -219,10 +224,31 @@ python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \
   record per station run in `<pool dir>/progress.jsonl`, and a killed batch
   resumes from it; a usage limit stops the batch with exit code 3, an
   unreachable model with exit code 4.
+- `--test-workers N` hands every mechanical `tester-pre` pytest batch to
+  pytest-xdist as `-n N` (the install commands put xdist in each copy's
+  environment); with the default 1 pytest runs without `-n`.
+- `--jobs N` schedules up to N bugs at once on worker threads: a run index's
+  `tester-pre` rides alongside its `builder`, the three checking stations of
+  a run start side by side once the builder record is appended, and one
+  bug's run indexes overlap. Each station keeps its own copy and subfolder
+  exactly as in the sequential run. Its default 1 keeps the exact sequential
+  order: builder, tester-pre, review, tester-post, validator, per run index.
+  Progress appends, saved work files and report lines serialize through one
+  lock, so concurrent jobs never interleave a progress.jsonl line; a usage
+  limit or an unreachable model in any worker stops new starts, lets the
+  running work finish and exits 3 or 4 as above, and any other worker error
+  propagates. Resume semantics are unchanged: done keys are skipped and a
+  recorded builder is read back from progress.
 
 `tests/test_replay_attempt.py` pins the attempt contract: the builder prompt
 carries the task and never the fix, its test or a grading path; the attempt's
 change reaches the three checking stations of its own run and no other run's;
 an attempt that fixes the fixture passes the hidden test and one that does
 not fails it; a no-change attempt records `no-change` and skips its run's
-checks; no prompt ever carries the attempt grade.
+checks; no prompt ever carries the attempt grade. `tests/test_replay_parallel.py`
+pins the parallel batch with monkeypatched station functions: `-n N` reaches
+the pytest command only when `--test-workers` is above 1; `--jobs 1` keeps
+the exact sequential order; a checking station never starts before its run's
+builder record is appended and never for a skipped builder grade; progress
+lines stay whole JSON under concurrency; a usage limit in one worker returns
+exit code 3 and starts nothing new; a parallel resume skips the done keys.

@@ -104,3 +104,143 @@ def test_mechanical_suite_scratch_files_and_agent_notes_pass_the_proof(tmp_path)
     (copy / "src" / "gone.py").unlink()
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False, allow_added=True)
     assert error and "src/app.py" in error and "src/gone.py (deleted)" in error, error
+
+
+def test_sample_inputs_under_tests_are_not_run_as_tests(tmp_path):
+    """Adversarial where: a linter keeps hundreds of sample input files under
+    tests/functional; walked as tests, each is handed to pytest and the
+    mechanical run spends its time collecting data files."""
+    for name in (
+        "tests/test_a.py", "tests/b_test.py", "tests/functional/u/unused_import.py",
+        "tests/regrtest_data/sample.py", "tests/conftest.py",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    assert replay._existing_test_files(tmp_path) == ["tests/b_test.py", "tests/test_a.py"]
+
+
+def test_repository_test_globs_replace_the_default(tmp_path):
+    """Adversarial where: a repository's own test_files globs are ignored, so
+    a test module named outside pytest's default is never run, or a default
+    match the repository excludes is run anyway."""
+    for name in ("tests/test_a.py", "tests/b_test.py", "tests/check_c.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    assert replay._existing_test_files(tmp_path, ("test_*.py", "check_*.py")) == [
+        "tests/check_c.py", "tests/test_a.py",
+    ]
+
+
+def test_run_threads_the_repository_globs_to_tester_pre(tmp_path, monkeypatch):
+    """Adversarial where: the commands file's test_files globs are read but
+    never reach the tester-pre walk, sequential or parallel."""
+    import json as _json
+    from types import SimpleNamespace
+
+    commands = tmp_path / "commands.json"
+    commands.write_text(_json.dumps({
+        "o/r": {"install": ["pip install -e ."], "test": ["pytest {tests}"], "test_files": ["check_*.py"]},
+    }), encoding="utf-8")
+    pool = tmp_path / "pool.jsonl"
+    pool.write_text(_json.dumps({"instance_id": "o__r-1", "repo": "o/r"}) + "\n", encoding="utf-8")
+    seen = []
+
+    def station(*args, **kwargs):
+        if args[5] == "tester-pre":
+            seen.append(kwargs.get("test_patterns"))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(replay, "_resolve_source", lambda *a, **k: str(tmp_path))
+    monkeypatch.setattr(replay, "_task_text", lambda *a, **k: "task")
+    monkeypatch.setattr(replay, "_run_builder", lambda *a, **k: {"status": "ok", "attempt_grade": "no-change"})
+    monkeypatch.setattr(replay, "_run_station", station)
+    monkeypatch.setattr(replay, "_unrun_check", lambda *a, **k: None)
+    monkeypatch.setattr(replay, "_sweep", lambda root: None)
+    for jobs in (1, 2):
+        (tmp_path / "progress.jsonl").unlink(missing_ok=True)
+        args = SimpleNamespace(
+            pool=str(pool), tasks=str(tmp_path), root=str(tmp_path / "root"), repos=None,
+            private_root=None, claude_cmd=None, commands_from=str(commands), runs=1,
+            jobs=jobs, test_workers=1,
+        )
+        monkeypatch.setattr(replay, "_refuse_bad_root", lambda root: None)
+        replay.run(args)
+    assert seen == [("check_*.py",), ("check_*.py",)], seen
+
+
+def _git_copy(tmp_path):
+    """A git repository with one committed source file, LF endings kept."""
+    import subprocess
+    copy = tmp_path / "copy"
+    (copy / "pkg").mkdir(parents=True)
+    (copy / "pkg" / "mod.py").write_bytes(b"def f():\n    return 1\n")
+    for argv in (
+        ["git", "init", "-q"], ["git", "config", "core.autocrlf", "false"],
+        ["git", "add", "-A"],
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+    ):
+        subprocess.run(argv, cwd=copy, check=True, capture_output=True)
+    return copy
+
+
+ATTEMPT = (
+    "diff --git a/pkg/mod.py b/pkg/mod.py\n"
+    "--- a/pkg/mod.py\n+++ b/pkg/mod.py\n"
+    "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
+    "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\n"
+    "--- /dev/null\n+++ b/pkg/new.py\n@@ -0,0 +1 @@\n+X = 1\n"
+)
+
+
+def test_a_check_copy_holds_the_builder_attempt_uncommitted(tmp_path):
+    """Adversarial where: a checking station's copy holds the unchanged code
+    while its prompt shows the attempt, so the checker judges code the
+    builder never left, or edits the source to put the attempt in place."""
+    import subprocess
+    copy = _git_copy(tmp_path)
+    subroot = tmp_path / "sub"
+    subroot.mkdir()
+    replay._apply_attempt(copy, ATTEMPT, subroot)
+    assert (copy / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 2\n"
+    assert (copy / "pkg" / "new.py").read_bytes() == b"X = 1\n"
+    head = subprocess.run(["git", "log", "--oneline"], cwd=copy, capture_output=True, text=True).stdout
+    assert len(head.splitlines()) == 1, "the attempt must stay uncommitted: %r" % head
+    assert not (copy / "attempt.diff").exists(), "the diff file must stay outside the copy"
+
+
+def test_an_attempt_that_does_not_apply_fails_the_setup(tmp_path):
+    """Adversarial where: a diff that does not apply is swallowed and the
+    check runs on the unchanged code as if it were the attempt."""
+    copy = _git_copy(tmp_path)
+    subroot = tmp_path / "sub"
+    subroot.mkdir()
+    bad = ATTEMPT.replace("-    return 1", "-    return 99")
+    with pytest.raises(RuntimeError, match="does not apply"):
+        replay._apply_attempt(copy, bad, subroot)
+    assert (copy / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 1\n"
+
+
+def test_a_post_build_tester_may_add_test_data_but_not_edit_source(tmp_path):
+    """Adversarial where: a functional test's expected-output file under
+    tests/ fails the proof, dropping a legitimate post-build test, or the
+    widened allowance lets an edited source file through."""
+    import sandbox
+    copy = tmp_path / "copy"
+    (copy / "pkg").mkdir(parents=True)
+    (copy / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    manifest = sandbox.record_manifest(copy)
+    data = copy / "tests" / "functional" / "t"
+    data.mkdir(parents=True)
+    (data / "case.py").write_text("x = 1\n", encoding="utf-8")
+    (data / "case.txt").write_text("too-many-locals:1\n", encoding="utf-8")
+    (data / "case.rc").write_text("[MAIN]\n", encoding="utf-8")
+    error, written = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=True)
+    assert error is None, error
+    assert sorted(written) == [
+        "tests/functional/t/case.py", "tests/functional/t/case.rc", "tests/functional/t/case.txt",
+    ], written
+    (copy / "pkg" / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=True)
+    assert error and "pkg/mod.py" in error, error

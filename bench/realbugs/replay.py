@@ -16,7 +16,7 @@ pre-fix commit.
     python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \\
         --tasks bench/runs/realbugs/tasks/ --runs 3 \\
         [--root DIR] [--private-root DIR] [--claude-cmd CMD] [--repos DIR] \\
-        [--commands-from FILE]
+        [--commands-from FILE] [--test-workers N] [--jobs N]
 
 A pool row names its project as `repo`, the remote owner/name; a row that
 carries its own `repository` field uses that local path as it is. `--repos
@@ -46,6 +46,19 @@ root is discarded) and skips the runs the progress file already holds. A
 usage limit stops the batch with exit code 3 and the same command resumes it;
 a model that cannot be reached stops it with exit code 4, as the ablation
 harness does.
+
+Two flags speed the batch up without changing what it measures or records.
+`--test-workers N` hands every mechanical test batch of `_run_tests` to
+pytest-xdist as `-n N` (xdist is installed in each copy's environment by the
+install commands); with the default 1 pytest runs without `-n`.
+`--jobs N` schedules up to N bugs at once on worker threads: a run index's
+tester-pre rides alongside its builder, the three checking stations of a run
+start together once the builder record is appended, and one bug's run
+indexes overlap. With the default 1 every station runs in sequence. Progress
+appends, saved work files and report lines serialize through one lock, so
+concurrent jobs never interleave them; a usage limit or an unreachable model
+in any worker stops new starts, lets the running work finish and exits as
+above, and any other worker error propagates.
 
 Each record carries `bug`, `station`, `run`, `copy`, `model`, `family` and
 `status`; a builder record adds `attempt_diff`, the absolute path of the
@@ -83,12 +96,16 @@ when the record is written; a completed run leaves no copy folder behind.
 """
 
 import argparse
+import functools
 import json
 import os
 import shlex
 import shutil
 import sys
+import threading
 import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 REALBUGS_DIR = Path(__file__).resolve().parent
@@ -157,6 +174,9 @@ TEST_BATCH = 150
 # The model and family a mechanical run (the pre-build tester's test runs)
 # reports: no session ran, so no model did.
 MECHANICAL = "mechanical"
+# The one lock every progress append, saved work write and report line takes,
+# so concurrent jobs never interleave a progress.jsonl line or a report line.
+OUTPUT_LOCK = threading.Lock()
 
 
 class Refused(Exception):
@@ -264,7 +284,10 @@ def _sandbox_pool(pool_path, row, bug, safe, source):
     folder = pool_dir / "work" / "pool"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (safe + ".jsonl")
-    path.write_text(json.dumps(sandbox_row) + "\n", encoding="utf-8", newline="\n")
+    # The builder and the tester-pre of one bug write the same file from
+    # concurrent jobs; the lock keeps the one write whole.
+    with OUTPUT_LOCK:
+        path.write_text(json.dumps(sandbox_row) + "\n", encoding="utf-8", newline="\n")
     return path
 
 
@@ -313,19 +336,25 @@ def _read_done(pool_path):
 
 
 def _append_record(pool_path, record):
-    """Append one station record; the file is the resume source of truth."""
-    with open(_progress_path(pool_path), "a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(record) + "\n")
-        handle.flush()
+    """Append one station record; the file is the resume source of truth.
+
+    The write takes OUTPUT_LOCK, so records appended by concurrent jobs stay
+    whole JSON lines, one record per line.
+    """
+    with OUTPUT_LOCK:
+        with open(_progress_path(pool_path), "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record) + "\n")
+            handle.flush()
 
 
 def _save_reply(pool_path, safe, suffix, run_index, reply):
     """Keep one session reply under `<pool dir>/work/` for the grader; return its path."""
-    work = Path(pool_path).resolve().parent / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    name = f"{safe}-{suffix}-{run_index}.md"
-    with open(work / name, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(reply)
+    with OUTPUT_LOCK:
+        work = Path(pool_path).resolve().parent / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        name = f"{safe}-{suffix}-{run_index}.md"
+        with open(work / name, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(reply)
     return "work/" + name
 
 
@@ -334,26 +363,30 @@ def _save_tests(pool_path, safe, run_index, copy, paths):
 
     Each file keeps its path relative to the project root inside one folder
     per run, so the grader can lay them over the buggy and the fixed state.
-    Returns the folder's path relative to the pool folder.
+    Returns the folder's path relative to the pool folder. The write takes
+    OUTPUT_LOCK so concurrent jobs never share the folder's cleanup.
     """
-    folder = "%s-tester-post-%d-tests" % (safe, run_index)
-    target_root = Path(pool_path).resolve().parent / "work" / folder
-    if target_root.exists():
-        shutil.rmtree(target_root)
-    for relative in paths:
-        target = target_root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(copy) / relative, target)
+    with OUTPUT_LOCK:
+        folder = "%s-tester-post-%d-tests" % (safe, run_index)
+        target_root = Path(pool_path).resolve().parent / "work" / folder
+        if target_root.exists():
+            shutil.rmtree(target_root)
+        for relative in paths:
+            target = target_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(copy) / relative, target)
     return "work/" + folder
 
 
 def _save_attempt_diff(pool_path, safe, run_index, diff_text):
     """Save one run's attempt diff under `<pool dir>/work/`; return its
-    absolute path, the path the builder record carries."""
-    work = Path(pool_path).resolve().parent / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    path = work / ("%s-builder-%d-attempt.diff" % (safe, run_index))
-    path.write_text(diff_text, encoding="utf-8", newline="")
+    absolute path, the path the builder record carries. The write takes
+    OUTPUT_LOCK so concurrent builders never share the file's creation."""
+    with OUTPUT_LOCK:
+        work = Path(pool_path).resolve().parent / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        path = work / ("%s-builder-%d-attempt.diff" % (safe, run_index))
+        path.write_text(diff_text, encoding="utf-8", newline="")
     return str(path.resolve())
 
 
@@ -534,10 +567,11 @@ def _unrun_check(pool_path, bug, run_index, station, status, reason=None):
     if reason is not None:
         record["reason"] = reason
     _append_record(pool_path, record)
-    if status == "skipped":
-        print("replay: %s %s run %d skipped (no attempt to check)" % (bug, station, run_index))
-    else:
-        print("replay: %s %s run %d failed: %s" % (bug, station, run_index, reason), file=sys.stderr)
+    with OUTPUT_LOCK:
+        if status == "skipped":
+            print("replay: %s %s run %d skipped (no attempt to check)" % (bug, station, run_index))
+        else:
+            print("replay: %s %s run %d failed: %s" % (bug, station, run_index, reason), file=sys.stderr)
 
 
 def _sweep(root):
@@ -658,6 +692,26 @@ def _builder_prompt(bug, task_name, task_text):
     )
 
 
+def _apply_attempt(copy, attempt_diff, subroot):
+    """Apply the run's builder attempt to a checking station's copy.
+
+    The attempt lands in the copy's working tree, uncommitted, the state a
+    checking agent meets after a real build: the changed files hold the
+    builder's code and `git diff` shows the change. The diff is written into
+    the station's subfolder, outside the copy, and applied with git apply; a
+    diff that does not apply raises RuntimeError naming the reason, so the
+    run records a setup failure instead of a check on the unchanged code.
+    """
+    patch = Path(subroot) / "attempt.diff"
+    patch.write_text(str(attempt_diff), encoding="utf-8", newline="")
+    code, out = _run(
+        ["git", "-C", str(copy), "apply", "--whitespace=nowarn", str(patch)],
+        Path(subroot), env=launch.git_environment(),
+    )
+    if code != 0:
+        raise RuntimeError("the builder attempt does not apply to the copy: %s" % out.strip()[-300:])
+
+
 def _prompt_set(bug, task_name, task_text, attempt_diff):
     """The three checking-station prompts built on one run's builder attempt.
 
@@ -669,8 +723,9 @@ def _prompt_set(bug, task_name, task_text, attempt_diff):
     """
     style, correctness = ablation._review_charters()
     sentence = (
-        "The change below is the builder's attempt for %s: the diff between the project's "
-        "pre-fix state and what the builder's session left in its copy." % bug
+        "The change below is the builder's attempt for %s. It is applied, uncommitted, in "
+        "this project's working tree; the diff shows it against the project's pre-fix "
+        "state. The project's dependencies are installed in its own `.venv` folder." % bug
     )
     common = (
         "You review the builder's change for %s of `%s` in this project. %s Read any file you "
@@ -793,11 +848,15 @@ def _run_session(copy, prompt, charter, private_root, claude_cmd, *, grading=Non
 # ------------------------------------------------------------ mechanical runs
 
 
-def _existing_test_files(copy):
-    """The repository's own test files, relative paths, in the copy.
+def _existing_test_files(copy, patterns=None):
+    """The repository's own test modules, relative paths, in the copy.
 
-    Test files are the python files the ablation harness's test-path rule
-    recognizes. The walk never enters `.git`, `.claude`, an environment
+    A test module is a python file the ablation harness's test-path rule
+    recognizes whose file name matches one of `patterns`, the file-name globs
+    pytest collects: the repository's `test_files` setting from the commands
+    file, else pytest's default `test_*.py` and `*_test.py`. Sample inputs
+    kept under a tests folder (a linter's functional test data) match the
+    path rule but not the globs, so they are not run as tests. The walk never enters `.git`, `.claude`, an environment
     folder (`.venv`, `venv`, `.tox`, `.nox`, `site-packages`) or a cache
     folder, so installed packages' own tests are not the project's.
     """
@@ -806,19 +865,25 @@ def _existing_test_files(copy):
         dirnames[:] = sorted(name for name in dirnames if name not in SKIPPED_TEST_DIRS)
         for name in filenames:
             relative = (Path(folder) / name).relative_to(copy).as_posix()
-            if name.endswith(".py") and ablation.is_test_path(relative, "python"):
+            if (
+                name.endswith(".py") and ablation.is_test_path(relative, "python")
+                and mine._is_test_module(relative, tuple(patterns or mine.DEFAULT_TEST_PATTERNS))
+            ):
                 files.append(relative)
     return sorted(files)
 
 
-def _run_tests(copy, files):
+def _run_tests(copy, files, test_workers=1):
     """The failing tests of `files` run in `copy`, with the run's own writes off.
 
     The command is the ablation harness's (`uv run` where the project uses
     uv, else this interpreter). Bytecode and the pytest cache are disabled so
     the run leaves the copy byte for byte untouched; a collection or runner
     error counts as a failure of the files' tests under the harness's
-    `<run ...>` marker.
+    `<run ...>` marker. A test module that fails to import is reported as
+    an error and the batch's other modules still run. With `test_workers` above 1, the pytest batch gains
+    `-n N` for pytest-xdist (installed in the copy by the install commands);
+    with the default 1 pytest runs without `-n`.
     """
     files = [name for name in files if (Path(copy) / name).is_file()]
     if not files:
@@ -826,7 +891,12 @@ def _run_tests(copy, files):
     failing = set()
     for start in range(0, len(files), TEST_BATCH):
         batch = files[start:start + TEST_BATCH]
-        argv = _test_python(copy) + ["-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", *batch]
+        flags = ["-m", "pytest"]
+        if test_workers > 1:
+            flags += ["-n", str(test_workers)]
+        argv = _test_python(copy) + flags + [
+            "-q", "-rfE", "-p", "no:cacheprovider", "--continue-on-collection-errors", *batch,
+        ]
         code, out = _run(argv, copy, env=_python_env())
         found = ablation.failing_tests(out, "python")
         if code != 0 and not found:
@@ -862,7 +932,7 @@ def _make_fixed(copy, fix_patch, subroot):
     return fixed, None
 
 
-def _tester_pre_tests(copy, row, subroot, install=None):
+def _tester_pre_tests(copy, row, subroot, install=None, test_workers=1, test_patterns=None):
     """The pre-build tester's mechanical run: `(tests, fixed, fixed manifest)`.
 
     The repository's existing tests run on the buggy copy and on the fixed
@@ -870,13 +940,15 @@ def _tester_pre_tests(copy, row, subroot, install=None):
     errors are recorded. The fixed copy and its manifest come back so the
     caller proves both copies untouched. A row with no fix patch text, or a
     patch that will not apply, records the error and no fixed outcomes, and a
-    repository with no test files records zero outcomes.
+    repository with no test files records zero outcomes. `test_workers` above
+    1 hands every pytest batch to pytest-xdist through `-n N`, and
+    `test_patterns` are the repository's test-module file-name globs.
     """
-    files = _existing_test_files(copy)
+    files = _existing_test_files(copy, test_patterns)
     tests = {"files": len(files), "buggy_failing": [], "fixed_failing": [], "run_errors": []}
     if not files:
         return tests, None, None
-    buggy = _run_tests(copy, files)
+    buggy = _run_tests(copy, files, test_workers)
     tests["buggy_failing"] = buggy["failing"]
     tests["run_errors"] = buggy["run_errors"]
     fix_patch = _fix_patch_text(row)
@@ -889,7 +961,7 @@ def _tester_pre_tests(copy, row, subroot, install=None):
         return tests, None, None
     _setup_python(fixed, install)
     fixed_manifest = sandbox.record_manifest(fixed)
-    fixed_outcome = _run_tests(fixed, files)
+    fixed_outcome = _run_tests(fixed, files, test_workers)
     tests["fixed_failing"] = fixed_outcome["failing"]
     tests["run_errors"] = sorted(set(tests["run_errors"]) | set(fixed_outcome["run_errors"]))
     return tests, fixed, fixed_manifest
@@ -919,7 +991,7 @@ def _prepared_copy(pool_path, row, bug, safe, station, run_index, root, source):
 
 
 def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd, source,
-                 install=None, attempt_diff=None):
+                 install=None, attempt_diff=None, test_workers=1, test_patterns=None):
     """One station run on its own blind copy; returns the record.
 
     The copy is prepared under a per-station subfolder of the marked root,
@@ -929,15 +1001,16 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     settings naming the grading copy and the repos clone, and each finished
     session's transcript is audited, so a tool call naming a path outside the
     copy or a tool result carrying a line only the real fix adds fails the
-    record the way a failed proof does. A session station is shown its run's
-    builder attempt diff (`attempt_diff`), saved by the builder of the same
-    run; the review runs one session carrying both review charters. After the
+    record the way a failed proof does. A session station's copy has its run's
+    builder attempt (`attempt_diff`, saved by the builder of the same run)
+    applied before the manifest is recorded, and its prompt shows the diff; the review runs one session carrying both review charters. After the
     station's work the proof is recomputed; a difference marks the record
     failed with its reason and drops the run's results. The subfolder is then
     discarded through the sandbox's own discipline, so a completed run leaves
     no copy behind. A usage limit or an unreachable model propagates and stops
     the batch; the progress entry stays behind and the next start deletes the
-    leftover.
+    leftover. `test_workers` above 1 fans the mechanical tester-pre's pytest
+    batches out over pytest-xdist.
     """
     subroot = root / ("%s-%s-%d" % (safe, station, run_index))
     copy = subroot / sandbox._safe_name(bug)
@@ -945,6 +1018,10 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         subroot, prepared, copy, forbidden = _prepared_copy(
             pool_path, row, bug, safe, station, run_index, root, source,
         )
+        if station != "tester-pre":
+            if attempt_diff is None:
+                raise Refused("the %s station has no builder attempt to judge" % station)
+            _apply_attempt(copy, attempt_diff, subroot)
         _setup_python(copy, install)
         if station != "tester-pre":
             ablation._install(copy)
@@ -953,8 +1030,6 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         if station == "tester-pre":
             prompts = None
         else:
-            if attempt_diff is None:
-                raise Refused("the %s station has no builder attempt to judge" % station)
             prompts = _prompt_set(bug, safe + ".md", task_text, attempt_diff)
     except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
         return _finish(pool_path, root, subroot, {
@@ -971,7 +1046,9 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
     fixed_manifest = None
     if station == "tester-pre":
         model = MECHANICAL
-        extras["tests"], fixed, fixed_manifest = _tester_pre_tests(copy, row, subroot, install)
+        extras["tests"], fixed, fixed_manifest = _tester_pre_tests(
+            copy, row, subroot, install, test_workers, test_patterns,
+        )
     else:
         audited = []
         # The review runs one session carrying both review charters under
@@ -1138,7 +1215,8 @@ def _fail_row(pool_path, bug, runs, done, reason):
                 "reason": reason,
             })
             written += 1
-    print("replay: %s failed: %s" % (bug, reason), file=sys.stderr)
+    with OUTPUT_LOCK:
+        print("replay: %s failed: %s" % (bug, reason), file=sys.stderr)
     return written
 
 
@@ -1151,8 +1229,9 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     agent's own notes, and both pass. With `allow_added`, a file absent from
     the manifest passes: a project's own test suite, run mechanically, may
     leave scratch files, while a changed or deleted file still fails. With `allow_tests`, an added or edited
-    test file (the ablation harness's test-path rule, outside `.claude/`)
-    passes and is returned. Every other difference, and any deleted file,
+    file on a test path (the ablation harness's test-path rule, outside
+    `.claude/`), a test module or a test's data file such as a functional
+    test's expected output, passes and is returned. Every other difference, and any deleted file,
     fails the proof and is named in the error.
     """
     try:
@@ -1178,7 +1257,7 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
         if relative not in current:
             changed.append("%s (deleted)" % relative)
         elif (
-            allow_tests and parts[0] != ".claude" and relative.endswith(".py")
+            allow_tests and parts[0] != ".claude"
             and ablation.is_test_path(relative, "python")
         ):
             written.append(relative)
@@ -1190,16 +1269,244 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
 
 
 def _finish(pool_path, root, subroot, record):
-    """Append `record`, report it, discard the station's subfolder; return it."""
+    """Append `record`, report it, discard the station's subfolder; return it.
+
+    The report line takes OUTPUT_LOCK, so concurrent jobs' report lines never
+    interleave each other.
+    """
     _append_record(pool_path, record)
     bug, station, run_index = record["bug"], record["station"], record["run"]
-    if record["status"] == "ok":
-        print("replay: %s %s run %d ok" % (bug, station, run_index))
-    else:
-        print("replay: %s %s run %d failed: %s" % (bug, station, run_index, record["reason"]), file=sys.stderr)
+    with OUTPUT_LOCK:
+        if record["status"] == "ok":
+            print("replay: %s %s run %d ok" % (bug, station, run_index))
+        else:
+            print("replay: %s %s run %d failed: %s" % (bug, station, run_index, record["reason"]), file=sys.stderr)
     if subroot.exists():
         sandbox.discard(subroot, root=root)
     return record
+
+
+# --------------------------------------------------------------- parallel batch
+
+
+def _run_builder_unit(pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
+                      install, test_commands):
+    """One builder unit: the attempt session and its grading; returns the
+    builder record, the dict the run's checking units wait on."""
+    return _run_builder(
+        pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
+        install=install, test_commands=test_commands,
+    )
+
+
+def _run_tester_pre_unit(pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd,
+                         source, install, test_workers, test_patterns=None):
+    """One mechanical tester-pre unit: the repository's tests on the buggy and
+    the fixed state; returns 1 for the one record the unit writes."""
+    _run_station(
+        pool_path, row, bug, safe, task_text, "tester-pre", run_index, root, private_root,
+        claude_cmd, source, install=install, test_workers=test_workers,
+        test_patterns=test_patterns,
+    )
+    return 1
+
+
+def _run_check_unit(pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd,
+                    source, install, test_workers, attempts, builder_key):
+    """One checking station unit, scheduled only after its run's builder unit.
+
+    The builder record is read from `attempts`; for a run whose builder was
+    already recorded when the batch started, the record was read back from
+    progress into `attempts` up front, so a resume shows the checks the same
+    saved attempt diff. A failed builder or a no-change or not-built attempt
+    skips the check with a recorded skip, and a saved attempt diff that
+    cannot be read back records the check failed, exactly as the sequential
+    batch does. Returns 1 for the one record the unit writes.
+    """
+    attempt = attempts.get(builder_key)
+    if not isinstance(attempt, dict):
+        attempt = {}
+    grade_ok = attempt.get("status") == "ok"
+    grade = attempt.get("attempt_grade")
+    if not grade_ok or grade in SKIPPED_GRADES:
+        _unrun_check(pool_path, bug, run_index, station, "skipped")
+        return 1
+    try:
+        attempt_diff = _attempt_diff_text(attempt, bug)
+    except Refused as error:
+        _unrun_check(pool_path, bug, run_index, station, "failed", str(error))
+        return 1
+    _run_station(
+        pool_path, row, bug, safe, task_text, station, run_index, root, private_root, claude_cmd,
+        source, install=install, attempt_diff=attempt_diff, test_workers=test_workers,
+    )
+    return 1
+
+
+class _Task:
+    """One station run unit of the parallel schedule.
+
+    `key` is the (bug, station, run) progress key, `work` a zero-argument
+    callable returning the unit's record or record count, and `deps` the
+    keys whose units must finish first. The scheduler holds the per-unit
+    ready count and waiter list.
+    """
+
+    def __init__(self, key, work, deps=()):
+        self.key = key
+        self.work = work
+        self.deps = set(deps)
+        self.remaining = len(self.deps)
+        self.waiters = []
+
+
+def _run_parallel_batch(pool_path, rows, done, done_records, tasks_dir, root, private_root, claude_cmd, repos,
+                        runs, installs, attempt_tests, jobs, test_workers, test_patterns=None):
+    """Run the grid with up to `jobs` units in flight; returns the record count.
+
+    Every pool row's units form one dependency graph: a run index's builder
+    and its mechanical tester-pre start together, the run's three checking
+    stations wait for the builder unit (whose record is appended before the
+    unit returns), and one bug's run indexes are independent, so they overlap
+    too. A UsageLimit or ModelUnreachable from any unit stops the batch: no
+    further unit starts, the units already running finish, and the exception
+    is raised for `run` to report and exit on. Any other unit
+    exception is raised too, never swallowed.
+    """
+    test_patterns = test_patterns or {}
+    tasks = []
+    attempts = {}
+    written = 0
+    for number, row in enumerate(rows, start=1):
+        bug = _row_id(row, number)
+        if row.get("cutoff") == "excluded":
+            with OUTPUT_LOCK:
+                print("replay: skipped %s: the pool marks it cutoff excluded" % bug)
+            continue
+        safe = taskwriter._safe_name(bug)
+        try:
+            source = _resolve_source(pool_path, row, bug, repos)
+        except Refused as error:
+            written += _fail_row(pool_path, bug, runs, done, str(error))
+            continue
+        try:
+            task_text = _task_text(tasks_dir, bug)
+        except Refused as error:
+            written += _fail_row(pool_path, bug, runs, done, str(error))
+            continue
+        install = installs.get(row.get("repo"))
+        test_commands = attempt_tests.get(row.get("repo"))
+        for run_index in range(1, runs + 1):
+            builder_key = (bug, "builder", run_index)
+            if builder_key in done:
+                attempts[builder_key] = done_records.get(builder_key)
+            else:
+                tasks.append(_Task(
+                    builder_key,
+                    functools.partial(
+                        _run_builder_unit, pool_path, row, bug, safe, task_text, run_index, root,
+                        private_root, claude_cmd, source, install, test_commands,
+                    ),
+                ))
+            tester_key = (bug, "tester-pre", run_index)
+            if tester_key not in done:
+                tasks.append(_Task(
+                    tester_key,
+                    functools.partial(
+                        _run_tester_pre_unit, pool_path, row, bug, safe, task_text, run_index, root,
+                        private_root, claude_cmd, source, install, test_workers,
+                        test_patterns.get(row.get("repo")),
+                    ),
+                ))
+            for station in CHECKING_STATIONS:
+                key = (bug, station, run_index)
+                if key in done:
+                    continue
+                # A run whose builder is already recorded has no builder
+                # unit to wait for; its record was seeded into `attempts`.
+                tasks.append(_Task(
+                    key,
+                    functools.partial(
+                        _run_check_unit, pool_path, row, bug, safe, task_text, station, run_index,
+                        root, private_root, claude_cmd, source, install, test_workers, attempts,
+                        builder_key,
+                    ),
+                    deps=() if builder_key in done else (builder_key,),
+                ))
+    by_key = {task.key: task for task in tasks}
+    for task in tasks:
+        task.remaining = len(task.deps)
+        for dependency in task.deps:
+            by_key[dependency].waiters.append(task)
+    ready = deque(task for task in tasks if not task.remaining)
+    executor = ThreadPoolExecutor(max_workers=jobs)
+    futures = {}
+    stop = False
+    terminal_error = None
+    fatal_error = None
+
+    def settle(future):
+        """(stopped, records) for one finished unit: a UsageLimit, a
+        ModelUnreachable or any other unit exception sets the stop flags and
+        is kept for the raise; a finished builder unit's record feeds the
+        units that waited on it."""
+        nonlocal terminal_error, fatal_error
+        task = futures.pop(future)
+        try:
+            result = future.result()
+        except UsageLimit as error:
+            if terminal_error is None:
+                terminal_error = error
+            return True, 0
+        except ModelUnreachable as error:
+            if terminal_error is None:
+                terminal_error = error
+            return True, 0
+        except BaseException as error:
+            if fatal_error is None:
+                fatal_error = error
+            return True, 0
+        if isinstance(result, dict) and task.key[1] == "builder":
+            attempts[task.key] = result
+        for waiter in task.waiters:
+            waiter.remaining -= 1
+            if not waiter.remaining:
+                ready.append(waiter)
+        return False, (result if isinstance(result, int) else 1)
+
+    def submit_ready():
+        while ready and not stop:
+            task = ready.popleft()
+            futures[executor.submit(task.work)] = task
+
+    try:
+        submit_ready()
+        while futures:
+            finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+            for future in finished:
+                stopped, count = settle(future)
+                written += count
+                if stopped:
+                    stop = True
+            if stop:
+                # Cancel every unit that never started and let the units
+                # already running finish, then check their outcomes too.
+                executor.shutdown(wait=True, cancel_futures=True)
+                for future in list(futures):
+                    if future.cancelled():
+                        futures.pop(future)
+                        continue
+                    _, count = settle(future)
+                    written += count
+                break
+            submit_ready()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+    if fatal_error is not None:
+        raise fatal_error
+    if terminal_error is not None:
+        raise terminal_error
+    return written
 
 
 def run(args):
@@ -1225,81 +1532,101 @@ def run(args):
     claude_cmd = shlex.split(args.claude_cmd) if args.claude_cmd else None
     installs = {}
     attempt_tests = {}
+    test_patterns = {}
     if args.commands_from:
         for repo, record in mine._read_json_object(args.commands_from).items():
             listed = record.get("install") if isinstance(record, dict) else None
             installs[repo] = mine._split_commands(listed) or list(mine.DEFAULT_INSTALL_COMMANDS)
             test_listed = record.get("test") if isinstance(record, dict) else None
             attempt_tests[repo] = mine._split_commands(test_listed)
+            globs = record.get("test_files") if isinstance(record, dict) else None
+            if globs:
+                test_patterns[repo] = tuple(globs)
     written = 0
     try:
-        for number, row in enumerate(rows, start=1):
-            bug = _row_id(row, number)
-            if row.get("cutoff") == "excluded":
-                print("replay: skipped %s: the pool marks it cutoff excluded" % bug)
-                continue
-            safe = taskwriter._safe_name(bug)
-            try:
-                source = _resolve_source(pool_path, row, bug, repos)
-            except Refused as error:
-                written += _fail_row(pool_path, bug, args.runs, done, str(error))
-                continue
-            try:
-                task_text = _task_text(tasks_dir, bug)
-            except Refused as error:
-                written += _fail_row(pool_path, bug, args.runs, done, str(error))
-                continue
-            for run_index in range(1, args.runs + 1):
-                builder_key = (bug, "builder", run_index)
-                if builder_key in done:
-                    attempt = done_records.get(builder_key)
-                else:
-                    attempt = _run_builder(
-                        pool_path, row, bug, safe, task_text, run_index,
-                        root, args.private_root, claude_cmd, source,
-                        install=installs.get(row.get("repo")),
-                        test_commands=attempt_tests.get(row.get("repo")),
-                    )
-                    written += 1
-                if not isinstance(attempt, dict):
-                    attempt = {}
-                for station in STATIONS:
-                    if (bug, station, run_index) in done:
-                        continue
-                    if station == "builder":
-                        continue
-                    attempt_diff = None
-                    if station in CHECKING_STATIONS:
-                        grade_ok = attempt.get("status") == "ok"
-                        grade = attempt.get("attempt_grade")
-                        if not grade_ok or grade in SKIPPED_GRADES:
-                            _unrun_check(pool_path, bug, run_index, station, "skipped")
-                            written += 1
+        if args.jobs > 1:
+            written = _run_parallel_batch(
+                pool_path, rows, done, done_records, tasks_dir, root, args.private_root, claude_cmd,
+                repos, args.runs, installs, attempt_tests, args.jobs, args.test_workers,
+                test_patterns,
+            )
+        else:
+            for number, row in enumerate(rows, start=1):
+                bug = _row_id(row, number)
+                if row.get("cutoff") == "excluded":
+                    with OUTPUT_LOCK:
+                        print("replay: skipped %s: the pool marks it cutoff excluded" % bug)
+                    continue
+                safe = taskwriter._safe_name(bug)
+                try:
+                    source = _resolve_source(pool_path, row, bug, repos)
+                except Refused as error:
+                    written += _fail_row(pool_path, bug, args.runs, done, str(error))
+                    continue
+                try:
+                    task_text = _task_text(tasks_dir, bug)
+                except Refused as error:
+                    written += _fail_row(pool_path, bug, args.runs, done, str(error))
+                    continue
+                for run_index in range(1, args.runs + 1):
+                    builder_key = (bug, "builder", run_index)
+                    if builder_key in done:
+                        attempt = done_records.get(builder_key)
+                    else:
+                        attempt = _run_builder(
+                            pool_path, row, bug, safe, task_text, run_index,
+                            root, args.private_root, claude_cmd, source,
+                            install=installs.get(row.get("repo")),
+                            test_commands=attempt_tests.get(row.get("repo")),
+                        )
+                        written += 1
+                    if not isinstance(attempt, dict):
+                        attempt = {}
+                    for station in STATIONS:
+                        if (bug, station, run_index) in done:
                             continue
-                        try:
-                            attempt_diff = _attempt_diff_text(attempt, bug)
-                        except Refused as error:
-                            _unrun_check(pool_path, bug, run_index, station, "failed", str(error))
-                            written += 1
+                        if station == "builder":
                             continue
-                    _run_station(
-                        pool_path, row, bug, safe, task_text, station, run_index,
-                        root, args.private_root, claude_cmd, source,
-                        install=installs.get(row.get("repo")),
-                        attempt_diff=attempt_diff,
-                    )
-                    written += 1
+                        attempt_diff = None
+                        if station in CHECKING_STATIONS:
+                            grade_ok = attempt.get("status") == "ok"
+                            grade = attempt.get("attempt_grade")
+                            if not grade_ok or grade in SKIPPED_GRADES:
+                                _unrun_check(pool_path, bug, run_index, station, "skipped")
+                                written += 1
+                                continue
+                            try:
+                                attempt_diff = _attempt_diff_text(attempt, bug)
+                            except Refused as error:
+                                _unrun_check(pool_path, bug, run_index, station, "failed", str(error))
+                                written += 1
+                                continue
+                        _run_station(
+                            pool_path, row, bug, safe, task_text, station, run_index,
+                            root, args.private_root, claude_cmd, source,
+                            install=installs.get(row.get("repo")),
+                            attempt_diff=attempt_diff,
+                            test_workers=args.test_workers,
+                            test_patterns=test_patterns.get(row.get("repo")),
+                        )
+                        written += 1
     except UsageLimit as error:
-        print("usage limit: %s; run the same command again to resume" % error, file=sys.stderr)
+        with OUTPUT_LOCK:
+            print("usage limit: %s; run the same command again to resume" % error, file=sys.stderr)
         return EXIT_USAGE_LIMIT
     except ModelUnreachable as error:
-        print(
-            "model unreachable: %s; sign the sandbox Claude config in again, then run the same "
-            "command to resume" % error,
-            file=sys.stderr,
-        )
+        with OUTPUT_LOCK:
+            print(
+                "model unreachable: %s; sign the sandbox Claude config in again, then run the same "
+                "command to resume" % error,
+                file=sys.stderr,
+            )
         return EXIT_MODEL_UNREACHABLE
-    print("replay: wrote %d station records this run; progress in %s" % (written, _progress_path(pool_path)))
+    with OUTPUT_LOCK:
+        print(
+            "replay: wrote %d station records this run; progress in %s"
+            % (written, _progress_path(pool_path))
+        )
     return 0
 
 
@@ -1330,14 +1657,29 @@ def _build_parser():
         "--commands-from", default=None,
         help="JSON file keyed by owner/name with each repository's install and test command "
         "strings, the bug miner's verify-commands shape; a listed repository's copies get their "
-        "own .venv built with its install commands, its tests run in it, and the attempt's "
-        "hidden tests run through its test commands",
+        "own .venv built with its install commands, its tests run in it, the attempt's "
+        "hidden tests run through its test commands, and its optional test_files globs name "
+        "the test modules the mechanical tester-pre runs (pytest's test_*.py and *_test.py "
+        "otherwise)",
     )
     run_parser.add_argument(
         "--repos", default=None,
         help="directory of local clones named owner__name: a pool row's owner/name (`repo`) "
         "maps to the clone DIR/owner__name its copies are made from; a row whose clone is "
         "absent fails with named records",
+    )
+    run_parser.add_argument(
+        "--test-workers", type=int, default=1,
+        help="pytest-xdist workers for every mechanical tester-pre test batch, passed to pytest "
+        "as -n N (xdist is installed in each copy by the install commands); the default "
+        "%(default)s runs pytest without -n",
+    )
+    run_parser.add_argument(
+        "--jobs", type=int, default=1,
+        help="station runs scheduled at once across the pool rows (default: %(default)s, the "
+        "exact sequential order); with more, a run index's tester-pre runs alongside its "
+        "builder, the checking stations of a finished builder run start side by side, and one "
+        "bug's run indexes overlap",
     )
     return parser
 
@@ -1346,6 +1688,12 @@ def main(argv=None):
     args = _build_parser().parse_args(argv)
     if args.runs < 1:
         print("replay: --runs must be at least 1", file=sys.stderr)
+        return 2
+    if args.jobs < 1:
+        print("replay: --jobs must be at least 1", file=sys.stderr)
+        return 2
+    if args.test_workers < 1:
+        print("replay: --test-workers must be at least 1", file=sys.stderr)
         return 2
     try:
         return run(args)
