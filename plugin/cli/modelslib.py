@@ -35,6 +35,21 @@ HOST_CATALOGS = {
         "balanced": "deepseek-official/deepseek-v4-flash",
         "cheap": "deepseek-official/deepseek-v4-flash",
     },
+    # Kimi Code aliases as its managed provider defines them. The coding
+    # alias is the balanced route, the high-speed variant the cheap one, and
+    # the strongest configured model the strong one.
+    "kimi-code": {
+        "strong": "kimi-code/k3.1-pro",
+        "balanced": "kimi-code/kimi-for-coding",
+        "cheap": "kimi-code/kimi-for-coding-highspeed",
+    },
+    # Codex accepts the same model on every tier today; the catalog names it
+    # explicitly so a project override can pin a different one.
+    "codex": {
+        "strong": "gpt-6-astra",
+        "balanced": "gpt-6-astra",
+        "cheap": "gpt-6-astra",
+    },
 }
 
 # Built-in tier per agent. `index-summary` and `capture-worker` are detached

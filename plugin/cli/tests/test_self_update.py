@@ -27,6 +27,25 @@ PLUGIN_JSON = {"name": "compass", "version": "9.9.9"}
 
 MANIFEST = {
     "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Bash|Write|Edit|MultiEdit",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "timeout": 15,
+                        "onFailure": "block",
+                        "command": (
+                            '[ -f "$CLAUDE_PROJECT_DIR/.claude/cli/compass" ] || exit 0; '
+                            "if command -v python3 >/dev/null 2>&1; then python3 "
+                            '"$CLAUDE_PROJECT_DIR/.claude/cli/compass" guard --hook; '
+                            "else python "
+                            '"$CLAUDE_PROJECT_DIR/.claude/cli/compass" guard --hook; fi'
+                        ),
+                    }
+                ],
+            }
+        ],
         "PostToolUse": [
             {
                 "hooks": [
@@ -162,6 +181,90 @@ class SelfUpdateFixture(unittest.TestCase):
 
     def plugin_yaml(self):
         return (self.vault / "meta" / "plugin.yaml").read_text(encoding="utf-8")
+
+
+class FamilyHookApplyTests(SelfUpdateFixture):
+    """An apply writes each present family's automatic-step file, so the
+    file no longer waits on a human running the update skill by hand. The
+    fixture PATH holds only the CLIs a test installs, which keeps the
+    outcome independent of what the machine running the suite has."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.bin_dir, True)
+        for name in ("PATH", "PATHEXT"):
+            old = os.environ.get(name)
+
+            def restore(name=name, old=old):
+                if old is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = old
+
+            self.addCleanup(restore)
+        os.environ["PATH"] = str(self.bin_dir)
+        os.environ["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+        self.codex_hooks = self.project / ".codex" / "hooks.json"
+
+    def add_cli(self, name):
+        """Put a fixture CLI named `name` on the fixture PATH."""
+        if os.name == "nt":
+            launcher = self.bin_dir / f"{name}.bat"
+            launcher.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        else:
+            launcher = self.bin_dir / name
+            launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            launcher.chmod(0o755)
+
+    def guard_groups(self):
+        data = json.loads(self.codex_hooks.read_text(encoding="utf-8"))
+        return data["hooks"]["PreToolUse"]
+
+    def test_codex_on_path_writes_the_guard_entry(self):
+        self.add_cli("codex")
+        self.fake_remote()
+        self.assertEqual(self.perform()["status"], "updated")
+        self.assertTrue(self.codex_hooks.is_file())
+        groups = self.guard_groups()
+        self.assertEqual(len(groups), 1, groups)
+        group = groups[0]
+        self.assertEqual(group["matcher"], hostlib.CODEX_GUARD_MATCHER)
+        self.assertEqual(len(group["hooks"]), 1, group)
+        command = group["hooks"][0]["command"]
+        self.assertTrue(command.endswith(" guard --hook"), command)
+        self.assertIn(self.project.resolve().as_posix(), command)
+
+    def test_a_second_apply_changes_nothing(self):
+        self.add_cli("codex")
+        self.fake_remote()
+        self.perform()
+        first = self.codex_hooks.read_bytes()
+        self.perform(force=True)
+        self.assertEqual(self.codex_hooks.read_bytes(), first)
+
+    def test_an_apply_with_no_codex_writes_nothing(self):
+        self.fake_remote()
+        self.assertEqual(self.perform()["status"], "updated")
+        self.assertFalse((self.project / ".codex").exists())
+
+    def test_a_materializer_error_does_not_fail_the_apply(self):
+        self.add_cli("codex")
+        self.fake_remote()
+        real = hostlib.materialize_family_hooks
+        self.addCleanup(setattr, hostlib, "materialize_family_hooks", real)
+
+        def boom(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("materializer failed")
+
+        hostlib.materialize_family_hooks = boom
+        result = self.perform()
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(self.codex_hooks.is_file())
+        self.assertTrue(
+            (self.project / ".claude" / "agents" / "builder.md").is_file())
+        self.assertIn("version: 9.9.9", self.plugin_yaml())
 
 
 class GateTests(SelfUpdateFixture):

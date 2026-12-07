@@ -483,7 +483,11 @@ class ChooseTests(unittest.TestCase):
                                     "deepseek-official/deepseek-v4-pro"),
             "builder on claude": ("claude", "builder", "sonnet"),
             "planner on claude": ("claude", "planner", "opus"),
-            "builder on kimi": ("kimi", "builder", "inherit"),
+            "builder on kimi": (
+                "kimi", "builder", "kimi-code/kimi-for-coding"),
+            "planner on kimi": (
+                "kimi", "planner", "kimi-code/k3.1-pro"),
+            "builder on chatgpt": ("chatgpt", "builder", "gpt-6-astra"),
         }
         for name, (family, agent, expected) in rows.items():
             with self.subTest(name=name):
@@ -807,6 +811,108 @@ class ClearanceTests(unittest.TestCase):
         routinglib.cleared("kimi")
         routinglib.clearance_reason("kimi")
         self.assertEqual(tree_snapshot(vault.parent), before)
+
+
+class HostCatalogTests(unittest.TestCase):
+    """Every family this build can install a host for names the models its
+    CLI accepts, and a host with no catalog still resolves to inherit."""
+
+    def test_kimi_and_chatgpt_hosts_have_catalogs(self):
+        for host in ("kimi-code", "codex"):
+            with self.subTest(host=host):
+                catalog = modelslib.HOST_CATALOGS.get(host)
+                self.assertIsInstance(catalog, dict)
+                self.assertTrue(catalog)
+                for tier in ("strong", "balanced", "cheap"):
+                    self.assertTrue(catalog.get(tier), (host, tier))
+
+    def test_kimi_and_chatgpt_families_resolve_a_cli_model(self):
+        rows = {
+            "kimi": "kimi-code/kimi-for-coding",
+            "chatgpt": "gpt-6-astra",
+        }
+        for family, expected in rows.items():
+            with self.subTest(family=family):
+                model, host = routinglib.resolve_model(
+                    "builder", family, config=empty_config(), environ={})
+                self.assertEqual(model, expected)
+                self.assertEqual(host, routinglib.FAMILY_HOST[family])
+
+    def test_a_host_with_no_catalog_still_resolves_to_inherit(self):
+        model, _effort, _source = modelslib.resolve(
+            "builder", config=empty_config(), environ={}, host="no-such-host")
+        self.assertEqual(model, "inherit")
+
+
+class ProbeVerdictTests(unittest.TestCase):
+    """A family is cleared only when the probe shows the guard ran, the
+    event named an agent, and the delete was denied."""
+
+    def event(self, **extra):
+        row = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "session_x",
+            "cwd": ".",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm .compass/specs/protected.md"},
+        }
+        row.update(extra)
+        return row
+
+    def test_an_event_with_no_identity_does_not_clear(self):
+        for extra in ({}, {"agent_id": ""}, {"agent_type": None}):
+            with self.subTest(extra=extra):
+                verdict = routinglib.probe_verdict(
+                    "kimi", self.event(**extra), guard_ran=True, denied=True)
+                self.assertFalse(verdict["identity"])
+                self.assertFalse(verdict["cleared"])
+                self.assertIn("no agent_id or agent_type", verdict["reason"])
+                self.assertNotIn("\n", verdict["reason"])
+
+    def test_an_identity_and_a_denied_delete_clear(self):
+        for field in routinglib.PROBE_IDENTITY_FIELDS:
+            with self.subTest(field=field):
+                verdict = routinglib.probe_verdict(
+                    "chatgpt", self.event(**{field: "agent-1"}),
+                    guard_ran=True, denied=True)
+                self.assertTrue(verdict["identity"])
+                self.assertTrue(verdict["guard_ran"])
+                self.assertTrue(verdict["denied"])
+                self.assertTrue(verdict["cleared"])
+                self.assertIn("denied the delete", verdict["reason"])
+
+    def test_an_identity_with_no_denial_or_no_guard_run_does_not_clear(self):
+        cases = (
+            ("guard did not run", {"guard_ran": False, "denied": True}),
+            ("guard allowed the call", {"guard_ran": True, "denied": False}),
+        )
+        for name, flags in cases:
+            with self.subTest(case=name):
+                verdict = routinglib.probe_verdict(
+                    "kimi", self.event(agent_id="agent-1"), **flags)
+                self.assertFalse(verdict["cleared"])
+                self.assertTrue(verdict["reason"])
+
+    def test_an_unknown_family_never_clears(self):
+        for family in ("gemini", "", None, ["kimi"]):
+            with self.subTest(family=family):
+                verdict = routinglib.probe_verdict(
+                    family, self.event(agent_id="agent-1"),
+                    guard_ran=True, denied=True)
+                self.assertFalse(verdict["cleared"])
+                self.assertIn("no such model family", verdict["reason"])
+
+    def test_odd_input_never_raises(self):
+        for event in (None, [], "text", 3, {"hook_event_name": 7}):
+            with self.subTest(event=event):
+                verdict = routinglib.probe_verdict(
+                    "kimi", event, guard_ran=True, denied=True)
+                self.assertIsInstance(verdict["reason"], str)
+                self.assertTrue(verdict["reason"])
+                self.assertNotIn("\n", verdict["reason"])
+        verdict = routinglib.probe_verdict("kimi", {}, guard_ran=None, denied=None)
+        self.assertFalse(verdict["cleared"])
+        self.assertIsInstance(verdict["event"], str)
 
 
 if __name__ == "__main__":
