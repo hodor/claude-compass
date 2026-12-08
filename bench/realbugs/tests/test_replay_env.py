@@ -435,3 +435,29 @@ def test_a_crashed_shell_tool_s_dump_passes_but_an_edited_one_fails(tmp_path):
     (copy / "pkg" / "old.exe.stackdump").write_text("changed\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
     assert error and "pkg/old.exe.stackdump" in error, error
+
+
+def test_an_install_s_packaging_metadata_passes_but_a_nested_one_fails(tmp_path):
+    """Adversarial where: a final check that installs the project into its
+    own environment rewrites `pylint.egg-info/SOURCES.txt` and the proof
+    drops the run; or the allowance reaches a source file, a nested folder
+    whose name merely ends in `.egg-info`, or a top-level file so named."""
+    import sandbox
+    copy = tmp_path / "copy"
+    (copy / "pkg" / "fake.egg-info").mkdir(parents=True)
+    (copy / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (copy / "pkg" / "fake.egg-info" / "a.txt").write_text("a\n", encoding="utf-8")
+    (copy / "proj.egg-info").mkdir()
+    (copy / "proj.egg-info" / "SOURCES.txt").write_text("pkg/mod.py\n", encoding="utf-8")
+    (copy / "top.egg-info.py").write_text("y = 1\n", encoding="utf-8")
+    manifest = sandbox.record_manifest(copy)
+    (copy / "proj.egg-info" / "SOURCES.txt").write_text("pkg/mod.py\npkg/new.py\n", encoding="utf-8")
+    (copy / "proj.egg-info" / "PKG-INFO").write_text("Name: proj\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error is None, error
+    error, _ = replay._prove(copy, manifest, allow_artifacts=False, allow_tests=False)
+    assert error and "proj.egg-info/SOURCES.txt" in error, error
+    (copy / "pkg" / "fake.egg-info" / "a.txt").write_text("b\n", encoding="utf-8")
+    (copy / "top.egg-info.py").write_text("y = 2\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error and "pkg/fake.egg-info/a.txt" in error and "top.egg-info.py" in error, error

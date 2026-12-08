@@ -158,6 +158,10 @@ RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
 # writes into its working folder: `<program>.exe.stackdump`, never a file
 # the copy held before.
 CRASH_DUMP_SUFFIX = ".exe.stackdump"
+# The packaging metadata folder an install of the project (`pip install -e .`)
+# writes at the copy's top level: `<name>.egg-info/`, build output that no
+# test or source file reads.
+BUILD_METADATA_SUFFIX = ".egg-info"
 # A session agent's own records: its notes under the copy's `.claude/`, and
 # the evidence files and usage counts the compass CLI writes under
 # `.compass/` while the final check runs its audits.
@@ -1314,7 +1318,8 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     Every file in the manifest is compared with the copy as it is now. With
     `allow_artifacts`, a path under `__pycache__` or `.pytest_cache` is a
     test run's output, an added `<program>.exe.stackdump` is a crashed
-    shell tool's dump, and a path under `.claude/agent-memory/` or
+    shell tool's dump, a file under a top-level `<name>.egg-info/`
+    is an install's packaging metadata, and a path under `.claude/agent-memory/` or
     `.compass/evidence/`, or `.compass/meta/usage.yaml`, is a session
     agent's own record, and both pass. With `allow_added`, a file absent from
     the manifest passes: a project's own test suite, run mechanically, may
@@ -1341,6 +1346,8 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
         if allow_artifacts and any(part in RUN_ARTIFACT_PARTS for part in parts):
             continue
         if allow_artifacts and relative not in recorded and parts[-1].endswith(CRASH_DUMP_SUFFIX):
+            continue
+        if allow_artifacts and len(parts) > 1 and parts[0].endswith(BUILD_METADATA_SUFFIX):
             continue
         if allow_artifacts and relative.startswith(AGENT_NOTES_PREFIX):
             continue
