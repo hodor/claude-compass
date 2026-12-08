@@ -266,3 +266,34 @@ def test_the_final_check_s_compass_records_pass_but_project_vault_edits_fail(tmp
     (copy / ".compass" / "active.md").write_text("x\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
     assert error and ".compass/active.md" in error, error
+
+
+def test_the_hidden_test_replaces_a_builder_test_in_the_same_file(tmp_path):
+    """Adversarial where: a builder that wrote its own test into the file the
+    hidden test patch also changes makes the patch fail to apply, so the
+    attempt grades not-built and its run is lost; or the restore also
+    reverts the attempt's source change, so every attempt grades as the
+    untouched code."""
+    import subprocess
+    copy = _git_copy(tmp_path)
+    (copy / "tests").mkdir()
+    (copy / "tests" / "data.py").write_bytes(b"a = 1\n")
+    for argv in (["git", "add", "-A"], ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base2"]):
+        subprocess.run(argv, cwd=copy, check=True, capture_output=True)
+    (copy / "pkg" / "mod.py").write_bytes(b"def f():\n    return 2\n")
+    (copy / "tests" / "data.py").write_bytes(b"a = 1\nbuilder = 1\n")
+    (copy / "tests" / "builder_new.py").write_bytes(b"x = 1\n")
+    for argv in (["git", "add", "-A"], ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "attempt"]):
+        subprocess.run(argv, cwd=copy, check=True, capture_output=True)
+    test_patch = (
+        "diff --git a/tests/data.py b/tests/data.py\n--- a/tests/data.py\n+++ b/tests/data.py\n"
+        "@@ -1 +1,2 @@\n a = 1\n+hidden = 1\n"
+        "diff --git a/tests/builder_new.py b/tests/builder_new.py\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/tests/builder_new.py\n@@ -0,0 +1 @@\n+y = 2\n"
+    )
+    replay._restore_test_files(copy, test_patch)
+    import mine
+    mine._apply_patch(copy, test_patch)
+    assert (copy / "tests" / "data.py").read_bytes() == b"a = 1\nhidden = 1\n"
+    assert (copy / "tests" / "builder_new.py").read_bytes() == b"y = 2\n"
+    assert (copy / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 2\n"

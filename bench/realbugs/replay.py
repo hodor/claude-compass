@@ -423,7 +423,34 @@ def _attempt_test_command(python, command):
     return list(command)
 
 
-def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands):
+def _restore_test_files(grade_copy, test_patch):
+    """Put every file the test patch touches back to its pre-fix state.
+
+    The grading clone holds the attempt committed on the pre-fix commit, so
+    the pre-fix state is the commit's parent. A builder that wrote its own
+    test into a file the hidden test patch also changes would make the patch
+    fail to apply; the hidden test replaces the builder's version of those
+    files, and every source change of the attempt stays. A file absent before
+    the fix is removed so the patch can add it.
+    """
+    paths = []
+    for line in str(test_patch).splitlines():
+        if line.startswith("diff --git a/"):
+            for part in line[len("diff --git "):].split(" b/", 1):
+                path = part[2:] if part.startswith("a/") else part
+                if path and path not in paths:
+                    paths.append(path)
+    for path in paths:
+        listed = sandbox._git(grade_copy, "ls-tree", "--name-only", "HEAD~1", "--", path, check=False)
+        if listed.returncode == 0 and listed.stdout.strip():
+            sandbox._git(grade_copy, "checkout", "HEAD~1", "--", path)
+        else:
+            target = Path(grade_copy) / path
+            if target.is_file():
+                target.unlink()
+
+
+def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, test_patterns=None):
     """`(grade, reason, diff path)` for one builder attempt.
 
     The attempt is every tracked and untracked change the builder left in its
@@ -431,10 +458,11 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands):
     (`.claude`, the environment, caches) excluded. A change is committed into
     the copy's own history, never pushed and discarded with the copy, so a
     blind clone of the copy at that commit (the sandbox's fetch with bundle
-    fallback) reproduces it; the row's test patch is applied to that clone,
+    fallback) reproduces it; the files the row's test patch touches are put
+    back to their pre-fix state and the test patch is applied to that clone,
     and the repository's test commands run in it with the copy's own
     interpreter, each command expanded over the test patch's files by
-    `mine._expand_tests`. All commands passing means the attempt carries no
+    `mine._expand_tests` with the repository's `test_patterns` globs. All commands passing means the attempt carries no
     bug (`passes-hidden-test`); a failing one means it still does
     (`fails-hidden-test`); an attempt that changes no file grades
     `no-change`; a grading environment that cannot be built grades
@@ -479,7 +507,9 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands):
     test_files = mine._patch_test_files(test_patch)
     commands = []
     for command in test_commands or DEFAULT_ATTEMPT_TEST_COMMANDS:
-        expanded = mine._expand_tests(command, test_files)
+        expanded = mine._expand_tests(
+            command, test_files, tuple(test_patterns or mine.DEFAULT_TEST_PATTERNS),
+        )
         if expanded is not None:
             commands.append(expanded)
     if not commands:
@@ -507,6 +537,7 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands):
     except (RuntimeError, OSError) as error:
         return "not-built", "the attempt's grading clone failed: %s" % error, diff_path
     try:
+        _restore_test_files(grade_copy, test_patch)
         mine._apply_patch(grade_copy, test_patch)
     except RuntimeError as error:
         return "not-built", "the test patch does not apply on the attempt: %s" % error, diff_path
@@ -1117,7 +1148,7 @@ def _requested_model(station):
 
 
 def _run_builder(pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
-                 install=None, test_commands=None):
+                 install=None, test_commands=None, test_patterns=None):
     """One builder attempt on its own blind copy; returns the record.
 
     The builder station runs first in its run index: one session that builds
@@ -1172,7 +1203,7 @@ def _run_builder(pool_path, row, bug, safe, task_text, run_index, root, private_
             "status": "failed", "reason": reason,
         })
     grade, grade_reason, diff_path = _grade_attempt(
-        pool_path, row, bug, safe, run_index, copy, test_commands,
+        pool_path, row, bug, safe, run_index, copy, test_commands, test_patterns,
     )
     extras = {
         "attempt_diff": diff_path,
@@ -1305,12 +1336,12 @@ def _finish(pool_path, root, subroot, record):
 
 
 def _run_builder_unit(pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
-                      install, test_commands):
+                      install, test_commands, test_patterns=None):
     """One builder unit: the attempt session and its grading; returns the
     builder record, the dict the run's checking units wait on."""
     return _run_builder(
         pool_path, row, bug, safe, task_text, run_index, root, private_root, claude_cmd, source,
-        install=install, test_commands=test_commands,
+        install=install, test_commands=test_commands, test_patterns=test_patterns,
     )
 
 
@@ -1421,6 +1452,7 @@ def _run_parallel_batch(pool_path, rows, done, done_records, tasks_dir, root, pr
                     functools.partial(
                         _run_builder_unit, pool_path, row, bug, safe, task_text, run_index, root,
                         private_root, claude_cmd, source, install, test_commands,
+                        test_patterns.get(row.get("repo")),
                     ),
                 ))
             tester_key = (bug, "tester-pre", run_index)
@@ -1593,6 +1625,7 @@ def run(args):
                             root, args.private_root, claude_cmd, source,
                             install=installs.get(row.get("repo")),
                             test_commands=attempt_tests.get(row.get("repo")),
+                            test_patterns=test_patterns.get(row.get("repo")),
                         )
                         written += 1
                     if not isinstance(attempt, dict):
