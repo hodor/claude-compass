@@ -141,6 +141,9 @@ EXIT_MODEL_UNREACHABLE = 4
 # a final check may run the full suite twice while other jobs share the CPU.
 SESSION_TIMEOUT = 3600
 COMMAND_TIMEOUT = 900
+# One mechanical test batch runs a project's whole suite, which takes minutes
+# alone and several times longer while other jobs share the CPU.
+TEST_TIMEOUT = 3600
 
 # The model the measured checker shipped with, read from the pool module so
 # the measurement does not move when the shipped opus id is updated.
@@ -1011,7 +1014,7 @@ def _run_tests(copy, files, test_workers=1):
         argv = _test_python(copy) + flags + [
             "-q", "-rfE", "-p", "no:cacheprovider", "--continue-on-collection-errors", *batch,
         ]
-        code, out = _run(argv, copy, env=_python_env())
+        code, out = _run(argv, copy, env=_python_env(), timeout=TEST_TIMEOUT)
         found = ablation.failing_tests(out, "python")
         if code != 0 and not found:
             found = {ablation.RUN_ERROR % (",".join(batch), code)}

@@ -419,3 +419,24 @@ def test_an_unexpected_worker_error_propagates_out_of_run(scratch, monkeypatch):
     pool.parent.mkdir()
     with pytest.raises(ValueError, match="the builder crashed"):
         replay.run(args_for(pool, scratch / "tasks", scratch / "root", runs=1, jobs=2))
+
+
+def test_run_tests_gives_each_batch_the_test_timeout(scratch, monkeypatch):
+    """Adversarial where: a mechanical test batch runs under the short
+    command timeout, so a whole suite under parallel load is cut off and
+    every test of the batch reads as a run error. Every batch must run with
+    TEST_TIMEOUT, which is longer than COMMAND_TIMEOUT."""
+    copy = scratch / "copy"
+    (copy / "tests").mkdir(parents=True)
+    (copy / "tests" / "test_a.py").write_text("", encoding="utf-8")
+    timeouts = []
+
+    def run(argv, cwd, *, env=None, timeout=None):
+        timeouts.append(timeout)
+        return 0, ""
+
+    monkeypatch.setattr(replay, "_run", run)
+    monkeypatch.setattr(replay, "_test_python", lambda copy: ["fake-python"])
+    replay._run_tests(copy, ["tests/test_a.py"], test_workers=4)
+    assert timeouts == [replay.TEST_TIMEOUT], timeouts
+    assert replay.TEST_TIMEOUT > replay.COMMAND_TIMEOUT
