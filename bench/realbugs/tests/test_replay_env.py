@@ -413,3 +413,25 @@ def test_an_attempt_on_a_crlf_file_applies_to_a_check_copy(tmp_path):
     subroot.mkdir()
     replay._apply_attempt(check, text, subroot)
     assert (check / "tests" / "case.py").read_bytes() == b"a = 1\r\nb = 2\r\nc = 3\r\n"
+
+
+def test_a_crashed_shell_tool_s_dump_passes_but_an_edited_one_fails(tmp_path):
+    """Adversarial where: the `grep.exe.stackdump` a crashed MSYS tool
+    writes into the copy fails the final check's proof and drops the run;
+    or the allowance lets through any file ending in the suffix that the
+    copy already held, or a change outside the artifact allowance."""
+    import sandbox
+    copy = tmp_path / "copy"
+    (copy / "pkg").mkdir(parents=True)
+    (copy / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (copy / "pkg" / "old.exe.stackdump").write_text("kept\n", encoding="utf-8")
+    manifest = sandbox.record_manifest(copy)
+    (copy / "grep.exe.stackdump").write_text("Exception: STATUS_ACCESS_VIOLATION\n", encoding="utf-8")
+    (copy / "pkg" / "sed.exe.stackdump").write_text("dump\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error is None, error
+    error, _ = replay._prove(copy, manifest, allow_artifacts=False, allow_tests=False)
+    assert error and "grep.exe.stackdump" in error, error
+    (copy / "pkg" / "old.exe.stackdump").write_text("changed\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error and "pkg/old.exe.stackdump" in error, error
