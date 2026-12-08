@@ -158,14 +158,21 @@ RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
 # writes into its working folder: `<program>.exe.stackdump`, never a file
 # the copy held before.
 CRASH_DUMP_SUFFIX = ".exe.stackdump"
+# The harness's own top-level folders in a copy: the Compass install and
+# vault. A file added under them is judged by the agent-records allowance
+# alone, never cleared as an ignored file.
+HARNESS_FOLDERS = (".claude", ".compass")
 # The packaging metadata folder an install of the project (`pip install -e .`)
 # writes at the copy's top level: `<name>.egg-info/`, build output that no
 # test or source file reads.
 BUILD_METADATA_SUFFIX = ".egg-info"
 # A session agent's own records: its notes under the copy's `.claude/`, and
-# the evidence files and usage counts the compass CLI writes under
+# the evidence files, usage counts and scratch (the coverage runs of
+# `compass reach` under `.compass/tmp/`) the compass CLI writes under
 # `.compass/` while the final check runs its audits.
-AGENT_NOTES_PREFIX = (".claude/agent-memory/", ".compass/evidence/", ".compass/meta/usage.yaml")
+AGENT_NOTES_PREFIX = (
+    ".claude/agent-memory/", ".compass/evidence/", ".compass/meta/usage.yaml", ".compass/tmp/",
+)
 # The attempt grades whose run's checks are recorded skipped, never run.
 SKIPPED_GRADES = ("no-change", "not-built")
 # Folders the attempt diff never carries: the harness's own scaffolding, the
@@ -1312,6 +1319,33 @@ def _fail_row(pool_path, bug, runs, done, reason):
     return written
 
 
+def _project_ignored(copy, relatives):
+    """The subset of `relatives` the repository's own ignore rules ignore.
+
+    `git check-ignore` reads the copy's `.gitignore` files and its
+    `.git/info/exclude`; the machine's global excludes file is replaced by
+    the null device, so only the project's rules decide. A git failure
+    returns the empty set, so every path stays judged.
+    """
+    if not relatives:
+        return set()
+    try:
+        done = subprocess.run(
+            ["git", "-c", "core.excludesFile=%s" % os.devnull, "-C", str(copy),
+             "check-ignore", "--stdin", "-z"],
+            input="\0".join(relatives).encode("utf-8"), capture_output=True,
+            env=launch.git_environment(), **launch.NO_WINDOW,
+        )
+    except OSError:
+        return set()
+    if done.returncode not in (0, 1):
+        return set()
+    return {
+        name for name in done.stdout.decode("utf-8", errors="replace").split("\0")
+        if name in relatives
+    }
+
+
 def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     """`(proof error or None, test files written)` for one copy after its run.
 
@@ -1319,8 +1353,10 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     `allow_artifacts`, a path under `__pycache__` or `.pytest_cache` is a
     test run's output, an added `<program>.exe.stackdump` is a crashed
     shell tool's dump, a file under a top-level `<name>.egg-info/`
-    is an install's packaging metadata, and a path under `.claude/agent-memory/` or
-    `.compass/evidence/`, or `.compass/meta/usage.yaml`, is a session
+    is an install's packaging metadata, a file added outside `.claude/` and `.compass/`
+    that the repository's own ignore rules ignore is a run's output (a
+    framework's state or build folder), and a path under `.claude/agent-memory/` or
+    `.compass/evidence/` or `.compass/tmp/`, or `.compass/meta/usage.yaml`, is a session
     agent's own record, and both pass. With `allow_added`, a file absent from
     the manifest passes: a project's own test suite, run mechanically, may
     leave scratch files, while a changed or deleted file still fails. With `allow_tests`, an added or edited
@@ -1339,10 +1375,18 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
     current = sandbox._worktree_hashes(copy)
     written = []
     changed = []
+    ignored = set()
+    if allow_artifacts:
+        ignored = _project_ignored(copy, [
+            relative for relative in current
+            if relative not in recorded and relative.split("/")[0] not in HARNESS_FOLDERS
+        ])
     for relative in sorted(set(recorded) | set(current)):
         if recorded.get(relative) == current.get(relative):
             continue
         parts = relative.split("/")
+        if relative in ignored:
+            continue
         if allow_artifacts and any(part in RUN_ARTIFACT_PARTS for part in parts):
             continue
         if allow_artifacts and relative not in recorded and parts[-1].endswith(CRASH_DUMP_SUFFIX):

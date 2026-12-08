@@ -261,8 +261,16 @@ def test_the_final_check_s_compass_records_pass_but_project_vault_edits_fail(tmp
     (evidence / "reach.json").write_text("{}\n", encoding="utf-8")
     (copy / ".compass" / "meta").mkdir()
     (copy / ".compass" / "meta" / "usage.yaml").write_text("n: 1\n", encoding="utf-8")
+    reach = copy / ".compass" / "tmp" / "reach" / "20261208T123236615666Z"
+    reach.mkdir(parents=True)
+    (reach / ".coverage").write_bytes(b"sqlite")
+    (reach / "coverage.xml").write_text("<coverage/>\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
     assert error is None, error
+    (copy / ".compass" / "tmpx.md").write_text("x\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error and ".compass/tmpx.md" in error, error
+    (copy / ".compass" / "tmpx.md").unlink()
     (copy / ".compass" / "active.md").write_text("x\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
     assert error and ".compass/active.md" in error, error
@@ -461,3 +469,41 @@ def test_an_install_s_packaging_metadata_passes_but_a_nested_one_fails(tmp_path)
     (copy / "top.egg-info.py").write_text("y = 2\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
     assert error and "pkg/fake.egg-info/a.txt" in error and "top.egg-info.py" in error, error
+
+
+def test_files_the_project_ignores_pass_but_harness_and_tracked_files_fail(tmp_path):
+    """Adversarial where: a framework's test run writes its state and build
+    folders (reflex's `.states/` and `.web/`, both in its `.gitignore`) and
+    the proof drops the run; or the allowance lets through a tracked file's
+    edit under an ignored pattern, a file added under `.claude/` such as a
+    settings override, or a file the project does not ignore."""
+    import subprocess
+    import sandbox
+    copy = _git_copy(tmp_path)
+    (copy / ".gitignore").write_bytes(b".states\n.web\n*.local.json\n")
+    (copy / ".web").mkdir()
+    (copy / ".web" / "tracked.css").write_bytes(b"a{}\n")
+    subprocess.run(["git", "add", "-A", "-f"], cwd=copy, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "ignore"],
+        cwd=copy, check=True, capture_output=True,
+    )
+    replay._exclude_harness(copy)
+    manifest = sandbox.record_manifest(copy)
+    (copy / ".states").mkdir()
+    (copy / ".states" / "abc.pkl").write_bytes(b"\x80state")
+    (copy / ".web" / "styles").mkdir()
+    (copy / ".web" / "styles" / "style.css").write_bytes(b"b{}\n")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error is None, error
+    error, _ = replay._prove(copy, manifest, allow_artifacts=False, allow_tests=False)
+    assert error and ".states/abc.pkl" in error, error
+    (copy / ".claude").mkdir()
+    (copy / ".claude" / "settings.local.json").write_bytes(b"{}\n")
+    (copy / ".web" / "tracked.css").write_bytes(b"changed{}\n")
+    (copy / "pkg" / "notes.txt").write_bytes(b"x\n")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error, error
+    for name in (".claude/settings.local.json", ".web/tracked.css", "pkg/notes.txt"):
+        assert name in error, (name, error)
+    assert ".states/abc.pkl" not in error, error
