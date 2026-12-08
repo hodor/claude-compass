@@ -536,3 +536,32 @@ def test_the_attempt_leaves_out_a_tracked_harness_file(tmp_path):
         ["git", "diff", "--cached", "--name-only"], cwd=copy, capture_output=True, text=True, check=True,
     ).stdout.split()
     assert sorted(staged) == ["pkg/mod.py", "pkg/new.py", "pkg/x.claude.py"], staged
+
+
+def test_an_install_command_that_fails_once_is_run_again(tmp_path):
+    """Adversarial where: an install command that fails once under load
+    (a build backend whose git call for the version fails) drops the run,
+    though a second try succeeds; or a command that fails every time is
+    retried without end or passes, or its error is cut before the cause."""
+    tree = tmp_path / "copy"
+    tree.mkdir()
+    flaky = (
+        "import os, sys\n"
+        "if not os.path.exists('tried'):\n"
+        "    open('tried', 'w').close(); sys.exit(1)\n"
+        "open('done', 'w').close()\n"
+    )
+    replay._setup_python(tree, [["python", "-c", flaky]])
+    assert (tree / "done").is_file()
+    tree2 = tmp_path / "copy2"
+    tree2.mkdir()
+    always = (
+        "import sys\n"
+        "open('count', 'a').write('x')\n"
+        "sys.stderr.write('ROOT CAUSE ' + 'y' * 2000 + ' END')\n"
+        "sys.exit(4)\n"
+    )
+    with pytest.raises(RuntimeError) as caught:
+        replay._setup_python(tree2, [["python", "-c", always]])
+    assert (tree2 / "count").read_text() == "xx"
+    assert "exit code 4" in str(caught.value) and "ROOT CAUSE" in str(caught.value)

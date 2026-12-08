@@ -158,6 +158,9 @@ RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
 # writes into its working folder: `<program>.exe.stackdump`, never a file
 # the copy held before.
 CRASH_DUMP_SUFFIX = ".exe.stackdump"
+# How much of a failed install command's error output a record keeps: enough
+# for a build backend's whole traceback.
+INSTALL_ERROR_CHARS = 4000
 # The harness's own top-level folders in a copy: the Compass install and
 # vault. A file added under them is judged by the agent-records allowance
 # alone, never cleared as an ignored file.
@@ -734,18 +737,22 @@ def _setup_python(tree, install=None):
     bug miner's `--commands-from` list), a virtual environment is made at
     `tree/.venv` and every command runs in it; a failing command raises
     RuntimeError naming it, since tests run without their dependencies
-    would measure the environment instead of the bug. Without `install`,
-    the ablation harness's setup commands run and a failing command leaves
-    the tests to report the missing dependency.
+    would measure the environment instead of the bug. A failed command runs
+    once more before it fails the setup, since a build backend that asks git
+    for the version can fail under load and pass on a second try. Without `install`, the
+    ablation harness's setup commands run and a failing command leaves the
+    tests to report the missing dependency.
     """
     if install:
         venv = mine._make_venv(tree)
         for argv in install:
             done = mine._run(argv, tree, venv)
             if done.returncode != 0:
+                done = mine._run(argv, tree, venv)
+            if done.returncode != 0:
                 raise RuntimeError(
-                    "install command %r failed with exit code %d: %s"
-                    % (" ".join(argv), done.returncode, mine._tail(done.stderr))
+                    "install command %r failed twice, the second time with exit code %d: %s"
+                    % (" ".join(argv), done.returncode, mine._tail(done.stderr, INSTALL_ERROR_CHARS))
                 )
         return
     for argv in ablation.setup_commands(tree):
