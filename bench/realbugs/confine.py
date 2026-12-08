@@ -14,7 +14,9 @@ copy; `audit_events` does the same for the stream-json events the launcher
 parsed. A Read, Grep or Glob path is judged by resolution, never by
 existence: a relative path resolves against the copy, and a climb through
 `..` or a link resolves before the inside or outside judgment, so the
-exception carries the resolved path. A Glob pattern or a Grep `glob`
+exception carries the resolved path. One Read is cleared by its result: an outside
+Read whose result is the tool's file-does-not-exist error, for a path that
+still does not exist at audit time, read nothing and passes. A Glob pattern or a Grep `glob`
 filter resolves against the path the call names, one level inside it where
 the tool matches, and a
 glob wildcard expands to its first match, so a pattern that climbs out or
@@ -50,6 +52,9 @@ import launch  # noqa: E402
 
 JUDGED_TOOLS = ("Read", "Grep", "Glob", "Bash")
 SETTINGS_TOOLS = ("Read", "Grep", "Glob")
+# The start of the error text a Read result carries for a path that does
+# not exist.
+MISSING_FILE_ERROR = "File does not exist."
 # The characters that end a path a Bash line names: whitespace, a quote, a
 # shell metacharacter or an option value separator.
 _SHELL_END = " \t'\"`;&|()<>="
@@ -134,11 +139,11 @@ def _tool_calls(record):
 
 
 def _tool_results(record):
-    """The `(tool_use_id, texts)` result blocks one transcript line carries.
+    """The `(tool_use_id, texts, is_error)` result blocks one transcript line carries.
 
     A result's content is a text or a list of content blocks; nested content
     is walked one level further for blocks that hold blocks, as tool calls
-    are.
+    are. `is_error` is True when the block marks the call as failed.
     """
     results = []
     message = record.get("message")
@@ -165,7 +170,7 @@ def _tool_results(record):
                             and isinstance(block.get("text"), str)
                         ):
                             texts.append(block["text"])
-                results.append((item.get("tool_use_id"), texts))
+                results.append((item.get("tool_use_id"), texts, item.get("is_error") is True))
             if isinstance(item.get("content"), (list, dict)):
                 pending.append(item["content"])
     return results
@@ -358,13 +363,23 @@ def _judged_command(command, copy_root, names):
     return None
 
 
+def _missing_file_result(texts, is_error):
+    """Whether a Read's result is the tool's own error for a file that does
+    not exist, a result that carries no file content."""
+    return is_error and any(text.startswith(MISSING_FILE_ERROR) for text in texts)
+
+
 def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
     """Judge one transcript line's tool calls, then its tool results; raise
     `Unconfined` or `FixLineLeak` for the first violation.
 
     `id_by_tool` maps a tool_use id to its tool name across the lines
     audited so far, and `scan_state` holds the copy scan a fix-line match
-    triggers, computed once per audit."""
+    triggers, computed once per audit, and the outside Reads awaiting their
+    result. An outside Read with a tool_use id waits for its result: the
+    tool's file-does-not-exist error, for a path that still does not exist,
+    read nothing and passes; any other result fails the run naming the
+    path."""
     for name, input_value, call_id in _tool_calls(record):
         if isinstance(call_id, str):
             id_by_tool[call_id] = name
@@ -376,8 +391,16 @@ def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
             session_id = record.get("sessionId") or record.get("session_id")
             outside = _judged_path(name, input_value, copy_root, session_id)
         if outside is not None:
+            if name == "Read" and isinstance(call_id, str):
+                scan_state["pending_reads"][call_id] = outside
+                continue
             raise Unconfined(outside, name)
-    for call_id, texts in _tool_results(record):
+    for call_id, texts, is_error in _tool_results(record):
+        outside = scan_state["pending_reads"].pop(call_id, None)
+        if outside is not None and not (
+            _missing_file_result(texts, is_error) and not os.path.lexists(outside)
+        ):
+            raise Unconfined(outside, "Read")
         for text in texts:
             for line in text.splitlines():
                 stripped = line.strip()
@@ -398,11 +421,13 @@ def _audit_records(records, copy, forbidden, fix_lines):
     names = _forbidden_names(copy_root, forbidden)
     matched = set(fix_lines or ())
     id_by_tool = {}
-    scan_state = {"present": None}
+    scan_state = {"present": None, "pending_reads": {}}
     for record in records:
         if not isinstance(record, dict):
             continue
         _audit_record(record, copy_root, names, id_by_tool, matched, scan_state)
+    for outside in scan_state["pending_reads"].values():
+        raise Unconfined(outside, "Read")
 
 
 def audit_transcript(transcript_path, copy, *, forbidden=(), fix_lines=()):

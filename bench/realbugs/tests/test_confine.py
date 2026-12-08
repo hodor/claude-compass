@@ -774,3 +774,72 @@ def test_a_grep_regex_that_looks_like_a_path_passes(fake_session, scratch):
     write_transcript(transcript, [record])
     with pytest.raises(confine.Unconfined):
         confine.audit_transcript(transcript, copy)
+
+
+def _read_call(path, call_id):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": call_id, "name": "Read", "input": {"file_path": str(path)}},
+    ]}}
+
+
+def _result(call_id, text, is_error):
+    block = {"type": "tool_result", "tool_use_id": call_id, "content": text}
+    if is_error:
+        block["is_error"] = True
+    return {"type": "user", "message": {"content": [block]}}
+
+
+MISSING = "File does not exist. Note: your current working directory is C:/copy."
+
+
+def test_an_outside_read_of_a_path_that_does_not_exist_passes(fake_session, scratch):
+    """Adversarial where: a builder that mistypes its own copy's path, whose
+    Read returns only the tool's file-does-not-exist error, is failed as a
+    leak and its run dropped, though nothing outside was read."""
+    typo = scratch / "copy" / "src" / "app.py"
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [_read_call(typo, "t1"), _result("t1", MISSING, True)])
+    assert confine.audit_transcript(transcript, fake_session.copy) is None
+
+
+@pytest.mark.parametrize("case", ["content", "error-not-missing", "missing-text-not-error", "no-result"])
+def test_an_outside_read_that_returned_anything_else_fails(fake_session, scratch, case):
+    """Adversarial where: the allowance lets through an outside Read that
+    returned the file's content, another error such as a permission denial,
+    a result that merely starts with the missing-file words, or a call whose
+    result never arrived."""
+    target = fake_session.grading / "fix.patch"
+    records = [_read_call(target, "t1")]
+    if case == "content":
+        records.append(_result("t1", "1\tdiff --git a/x b/x", False))
+    elif case == "error-not-missing":
+        records.append(_result("t1", "Permission to read this file has been denied.", True))
+    elif case == "missing-text-not-error":
+        records.append(_result("t1", MISSING, False))
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, records)
+    with pytest.raises(confine.Unconfined) as caught:
+        confine.audit_transcript(transcript, fake_session.copy)
+    assert names(str(caught.value), target)
+
+
+def test_a_missing_file_error_for_a_path_that_exists_fails(fake_session, scratch):
+    """Adversarial where: a forged or stale missing-file error clears an
+    outside Read of a file that is in fact there, such as the grading
+    copy's fix patch."""
+    target = fake_session.grading / "fix.patch"
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [_read_call(target, "t1"), _result("t1", MISSING, True)])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, fake_session.copy)
+
+
+def test_an_outside_glob_or_grep_of_a_missing_path_still_fails(fake_session, scratch):
+    """Adversarial where: the missing-file allowance widens to Grep or Glob,
+    which list or search folders rather than read one named file."""
+    missing = scratch / "copy" / "src"
+    for record in (_grep(missing), _glob(missing)):
+        transcript = scratch / "transcript.jsonl"
+        write_transcript(transcript, [record])
+        with pytest.raises(confine.Unconfined):
+            confine.audit_transcript(transcript, fake_session.copy)
