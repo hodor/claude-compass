@@ -732,6 +732,19 @@ def _builder_prompt(bug, task_name, task_text):
     )
 
 
+def _exclude_harness(copy):
+    """Name the harness folders `.claude/` and `.compass/` in the copy's `.git/info/exclude`.
+
+    Git then treats them as ignored files: a session's `git stash -u` and
+    `git stash pop` leave them in place, so a repository whose
+    `.gitattributes` converts line endings on checkout never rewrites them.
+    """
+    exclude = Path(copy) / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n/.claude/\n/.compass/\n")
+
+
 def _apply_attempt(copy, attempt_diff, subroot):
     """Apply the run's builder attempt to a checking station's copy.
 
@@ -1066,6 +1079,7 @@ def _run_station(pool_path, row, bug, safe, task_text, station, run_index, root,
         if station != "tester-pre":
             ablation._install(copy)
             confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
+            _exclude_harness(copy)
         manifest = sandbox.record_manifest(copy)
         if station == "tester-pre":
             prompts = None
@@ -1185,6 +1199,7 @@ def _run_builder(pool_path, row, bug, safe, task_text, run_index, root, private_
         builder_agent = REPO_ROOT / "plugin" / "templates" / "agents" / "builder.md"
         shutil.copyfile(builder_agent, agents / "builder.md")
         confine.write_settings(copy, repos=[Path(source)], grading=prepared.grading_copy)
+        _exclude_harness(copy)
     except (Refused, sandbox.Refused, RuntimeError, OSError, ValueError) as error:
         return _finish(pool_path, root, subroot, {
             "bug": bug, "station": "builder", "run": run_index, "copy": str(copy),

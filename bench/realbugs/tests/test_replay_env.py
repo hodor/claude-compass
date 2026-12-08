@@ -303,3 +303,77 @@ def test_the_hidden_test_replaces_a_builder_test_in_the_same_file(tmp_path):
     assert (grade / "tests" / "data.py").read_bytes() == b"a = 1\nhidden = 1\n"
     assert (grade / "tests" / "builder_new.py").read_bytes() == b"y = 2\n"
     assert (grade / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 2\n"
+
+
+def _stash_round_trip(copy):
+    import subprocess
+    for argv in (["git", "stash", "-u", "-q"], ["git", "stash", "pop", "-q"]):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t"] + argv[1:],
+            cwd=copy, check=True, capture_output=True,
+        )
+
+
+def test_a_stash_round_trip_leaves_the_harness_install_byte_for_byte(tmp_path):
+    """Adversarial where: a checker runs `git stash -u` and `git stash pop`
+    to compare against the unchanged code, and a repository whose
+    `.gitattributes` says `* text=auto` checks the LF harness files back
+    out with CRLF endings on Windows, so the untouched proof drops the run."""
+    import subprocess
+    import sandbox
+    copy = _git_copy(tmp_path)
+    (copy / ".gitattributes").write_bytes(b"* text=auto\n")
+    subprocess.run(["git", "add", "-A"], cwd=copy, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "attrs"],
+        cwd=copy, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "config", "core.eol", "crlf"], cwd=copy, check=True, capture_output=True)
+    (copy / ".claude" / "cli").mkdir(parents=True)
+    (copy / ".claude" / "cli" / "tool.py").write_bytes(b"A = 1\nB = 2\n")
+    (copy / ".compass" / "meta").mkdir(parents=True)
+    (copy / ".compass" / "meta" / "plugin.yaml").write_bytes(b"v: 1\n")
+    replay._exclude_harness(copy)
+    (copy / "pkg" / "mod.py").write_bytes(b"def f():\r\n    return 2\r\n")
+    manifest = sandbox.record_manifest(copy)
+    _stash_round_trip(copy)
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=True)
+    assert error is None, error
+
+
+def test_without_the_exclude_a_stash_round_trip_rewrites_the_install(tmp_path):
+    """Adversarial where: the round trip is byte-exact anyway, so the
+    exclude test above passes without proving the exclude does anything."""
+    import subprocess
+    import sandbox
+    copy = _git_copy(tmp_path)
+    (copy / ".gitattributes").write_bytes(b"* text=auto\n")
+    subprocess.run(["git", "add", "-A"], cwd=copy, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "attrs"],
+        cwd=copy, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "config", "core.eol", "crlf"], cwd=copy, check=True, capture_output=True)
+    (copy / ".claude" / "cli").mkdir(parents=True)
+    (copy / ".claude" / "cli" / "tool.py").write_bytes(b"A = 1\nB = 2\n")
+    manifest = sandbox.record_manifest(copy)
+    _stash_round_trip(copy)
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=True)
+    assert error and ".claude/cli/tool.py" in error, error
+
+
+def test_the_exclude_keeps_the_attempt_visible_to_git(tmp_path):
+    """Adversarial where: the exclude hides the builder's own source change
+    from `git status`, so a checker diffing the copy sees no attempt."""
+    import subprocess
+    copy = _git_copy(tmp_path)
+    replay._exclude_harness(copy)
+    (copy / "pkg" / "mod.py").write_bytes(b"def f():\n    return 2\n")
+    (copy / "pkg" / "new.py").write_bytes(b"X = 1\n")
+    (copy / ".claude").mkdir()
+    (copy / ".claude" / "settings.json").write_bytes(b"{}\n")
+    status = subprocess.run(
+        ["git", "status", "--short"], cwd=copy, capture_output=True, text=True, check=True,
+    ).stdout
+    assert "pkg/mod.py" in status and "pkg/new.py" in status, status
+    assert ".claude" not in status, status
