@@ -45,9 +45,10 @@ ungraded prints claim=ungraded.
 
 Finding shapes per checking station: a builder-review finding is a FINDING
 line of the reply files its `replies` field names; a tester-post finding is
-a [Bug] bullet of the reply's Bugs Found section, its site the first
-path:line the bullet names and its claim the text after the [Bug] marker;
-a validator finding is a [Bug] bullet of the reply's Unfixed Bugs section,
+a top-level bullet of the reply's Bugs Found section, its site the first
+path:line the bullet names and its claim the bullet's text with its
+indented lines; a validator finding is a top-level bullet of the reply's
+Unfixed Bugs section,
 the same shape, or a failing row of the reply's Phase Results table, whose
 claim is the row's text and whose site is empty.
 
@@ -616,26 +617,42 @@ def _heading_section(text, title, max_level):
     return "\n".join(lines[start:])
 
 
+_TOP_BULLET = re.compile(r"^[-*][ \t]+(.*\S)")
+_NONE_ITEM = re.compile(r"^\W*(none|no\s+bugs?|n/a)\b", re.IGNORECASE)
+_BUG_MARKER = re.compile(r"^\W*\[bug\]\W*", re.IGNORECASE)
+_SITE = re.compile(r"(\S+?):(\d+)")
+
+
 def _bug_findings(text):
-    """`[(path, line, claim)]` for the [Bug] bullets of one report section.
+    """`[(path, line, claim)]` for the bug bullets of one report section.
 
     The tester's Bugs Found and the validator's Unfixed Bugs write one
-    bullet per bug, each naming the site as path:line and the claim after
-    the [Bug] marker. The claim is what the judge reads; the site feeds
-    the location count only. A bullet with no site is a finding with an
-    empty path and line 0: the claim still grades, the location never
-    matches.
+    top-level bullet per bug, the shape the station report parser counts: a
+    bullet starting in the line's first column, with any indented lines
+    under it belonging to it. A bullet reading none, no bugs or n/a is not a
+    finding. The claim is the bullet's text and its indented lines joined,
+    with a leading [Bug] template marker and emphasis stripped; the site is
+    the first path:line the block names. The claim is what the judge reads;
+    the site feeds the location count only. A block with no site is a
+    finding with an empty path and line 0: the claim still grades, the
+    location never matches.
     """
-    found = []
+    blocks = []
     for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not re.match(r"^[-*]\s+", line):
+        if not raw.strip():
             continue
-        marker = re.search(r"\[bug\]\s*:?", line, re.IGNORECASE)
-        if marker is None:
+        item = _TOP_BULLET.match(raw)
+        if item:
+            blocks.append([item.group(1)])
+        elif blocks and raw[:1] in (" ", "\t"):
+            blocks[-1].append(raw.strip())
+    found = []
+    for block in blocks:
+        if _NONE_ITEM.match(block[0]):
             continue
-        claim = line[marker.end():].strip("* ").strip()
-        site = re.search(r"(\S+):(\d+)", line.replace("`", ""))
+        claim = " ".join(block)
+        claim = _BUG_MARKER.sub("", claim).replace("**", "").strip()
+        site = _SITE.search(" ".join(block).replace("`", ""))
         if site:
             found.append((site.group(1), int(site.group(2)), claim))
         else:
@@ -672,9 +689,9 @@ def _check_findings(runs_dir, record):
     """`[(path, line, claim)]` for one checking record, in its report's own shape.
 
     A builder-review finding is a FINDING line of the reply files its
-    `replies` field names. A tester-post finding is a [Bug] bullet of the
-    reply's Bugs Found section. A validator finding is a [Bug] bullet of
-    the reply's Unfixed Bugs section or a failing Phase Results row. A
+    `replies` field names. A tester-post finding is a top-level bullet of the
+    reply's Bugs Found section. A validator finding is a top-level bullet
+    of the reply's Unfixed Bugs section or a failing Phase Results row. A
     record of any other station carries no findings.
     """
     station = record.get("station")

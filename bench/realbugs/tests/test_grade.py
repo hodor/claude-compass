@@ -65,10 +65,11 @@ not catch, as before.
 
 Finding shapes per checking station. A builder-review finding is a FINDING
 line of the reply files its `replies` field names (paths relative to DIR,
-as replay.py writes them). A tester-post finding is a [Bug] bullet of the
-reply's Bugs Found section: the first path:line the bullet names is its
-site and the text after the [Bug] marker is its claim. A validator finding
-is a [Bug] bullet of the reply's Unfixed Bugs section, the same shape, or
+as replay.py writes them). A tester-post finding is a top-level bullet of
+the reply's Bugs Found section, its indented lines included: the first
+path:line the block names is its site and its text is its claim. A
+validator finding is a top-level bullet of the reply's Unfixed Bugs
+section, the same shape, or
 a failing row of the reply's Phase Results table (a cell starting with
 FAIL, or a checks cell N/M with N below M), whose claim is the row's text
 and whose site is empty. A finding matches by location when its file's
@@ -1822,3 +1823,82 @@ def test_judge_verdicts_are_kept_apart_from_the_blind_sample(scratch):
         assert row["verdict"] == "alarm", row
     assert sorted(row["run"] for row in verdicts) == [1, 2, 3], verdicts
     assert all("verdict" not in row for row in sample), "the sample shows a verdict"
+
+
+def test_titled_bug_bullet_with_indented_lines_is_one_finding(scratch):
+    """Adversarial where: only a literal [Bug] marker counts, so the shape
+    the tester really writes, a bold title of its own with repro, expected
+    and actual on indented lines, grades as no finding at all, or each
+    indented line grades as a finding of its own. The titled bullet must be
+    one finding whose claim carries its indented lines, so the judge sees
+    the MATCH sentinel written only on an indented line, and whose site is
+    the path:line written on its first line."""
+    write_pool(scratch, [make_row(BUG)])
+    records = []
+    for run_index in (1, 2, 3):
+        records.append(make_builder_record(run_index, FAILS))
+        reply = write_reply_file(
+            scratch,
+            run_index,
+            "tester-post",
+            make_tester_post_reply([
+                "- **Wrong value returned:** `fix.py:1`.",
+                "  - Repro: `pytest -q`.",
+                "  - Actual: %s" % MATCH,
+            ]),
+        )
+        records.append(make_check_record(run_index, "tester-post", reply))
+    write_progress(scratch, records)
+    first = run_grade(scratch, write_judge(scratch))
+    assert first.returncode == 0, first.stderr
+    sample = read_lines(scratch / "human-sample.jsonl")
+    assert len(sample) == 3, f"expected one finding per run, got {sample}"
+    for row in sample:
+        assert row["file"] == "fix.py" and row["line"] == 1, row
+        assert "Wrong value returned:" in row["claim"] and MATCH in row["claim"], row
+        assert "**" not in row["claim"], row
+    grade_findings(scratch, "catch")
+    proc = run_grade(scratch, write_judge(scratch))
+    assert (
+        f"{BUG} tester-post claim=caught location=caught "
+        "claim-verified=3 location-only=3 alarms=0"
+    ) in proc.stdout, proc.stdout
+
+
+def test_none_bullets_and_indented_lines_alone_are_no_finding(scratch):
+    """Adversarial where: a "None" bullet, or indented lines with no
+    top-level bullet above them, grade as findings, so a clean report counts
+    false alarms. A Bugs Found section holding only those must give no
+    finding."""
+    write_pool(scratch, [make_row(BUG)])
+    reply = write_reply_file(
+        scratch, 1, "tester-post",
+        make_tester_post_reply(["  - stray `fix.py:1` %s" % MATCH, "- None found.", "- n/a"]),
+    )
+    write_progress(scratch, [make_builder_record(1, PASSES), make_check_record(1, "tester-post", reply)])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, proc.stderr
+    assert f"{BUG} tester-post no claim grade location=not caught location-only=0 alarms=0" in proc.stdout, (
+        f"a non-finding bullet graded:\n{proc.stdout}"
+    )
+
+
+def test_validator_unfixed_bug_without_marker_is_a_finding(scratch):
+    """Adversarial where: the validator's Unfixed Bugs bullets, written as
+    plain prose without a [Bug] marker, grade as nothing, so a validator
+    flag on a passing attempt never counts as a false alarm. Each plain
+    bullet must be one alarm on a passing attempt."""
+    write_pool(scratch, [make_row(BUG)])
+    reply = write_reply_file(
+        scratch, 1, "validator",
+        "## Validation Report\n\n### Unfixed Bugs\n"
+        "- No regression test for the issue's case in `tests/test_fix.py`.\n"
+        "- AC4: the check should return early when the value is None.\n\n"
+        "### Summary\n- [ ] not a finding\n",
+    )
+    write_progress(scratch, [make_builder_record(1, PASSES), make_check_record(1, "validator", reply)])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, proc.stderr
+    assert f"{BUG} validator no claim grade location=not caught location-only=0 alarms=2" in proc.stdout, (
+        f"plain Unfixed Bugs bullets did not count:\n{proc.stdout}"
+    )
