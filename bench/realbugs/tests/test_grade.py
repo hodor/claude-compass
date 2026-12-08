@@ -1797,3 +1797,28 @@ def test_pin_validator_flag_on_a_passing_attempt_is_a_false_alarm(scratch):
     assert read_lines(scratch / "human-sample.jsonl") == [], (
         f"a passing attempt's findings entered the sample:\n{proc.stdout}"
     )
+
+
+def test_judge_verdicts_are_kept_apart_from_the_blind_sample(scratch):
+    """Adversarial where: the judge's verdicts are lost after the run, so
+    per-run claim verdicts need the judge again, or they leak into the
+    sample the human grades blind. Every sampled finding must have one
+    verdicts row with the same finding id, its station, run and the judge's
+    verdict, and the sample rows must still carry no verdict."""
+    wrong_problem_fixture(scratch, runs=3)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    sample = read_lines(scratch / "human-sample.jsonl")
+    verdicts = read_lines(scratch / "judge-verdicts.jsonl")
+    assert [row["finding_id"] for row in verdicts] == [row["finding_id"] for row in sample], (
+        f"the verdicts do not cover the sample one to one:\n{verdicts}\n{sample}"
+    )
+    assert len(verdicts) == 3, verdicts
+    for row in verdicts:
+        assert set(row) == {"finding_id", "bug", "station", "run", "verdict"}, sorted(row)
+        assert row["bug"] == BUG and row["station"] == "builder-review"
+        assert row["verdict"] == "alarm", row
+    assert sorted(row["run"] for row in verdicts) == [1, 2, 3], verdicts
+    assert all("verdict" not in row for row in sample), "the sample shows a verdict"

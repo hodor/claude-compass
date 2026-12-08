@@ -60,7 +60,8 @@ JSON object on stdin {"bug", "file", "line", "claim", "fix_patch"} and must
 print one JSON object {"verdict": "catch" | "alarm"} on stdout. Without
 --judge the real model path runs through the headless launcher on the shipped
 strong tier. Every finding the judge graded is written to DIR/human-sample.jsonl
-without the judge's verdict, and DIR/human-grades.jsonl rows whose finding id
+without the judge's verdict, which goes to DIR/judge-verdicts.jsonl, and
+DIR/human-grades.jsonl rows whose finding id
 the sample holds print the agreement as agreement A/G of N: A of G graded
 human grades agreeing, over the N-row sample. The audit gate is per bug and
 station: a bug whose sampled findings no human grade covers prints no claim
@@ -111,6 +112,9 @@ JUDGE_MODEL = pool.DEFAULT_MODEL
 
 SAMPLE_NAME = "human-sample.jsonl"
 GRADES_NAME = "human-grades.jsonl"
+# The judge's verdict on every model-graded finding, kept apart from the
+# sample the human grades blind.
+VERDICTS_NAME = "judge-verdicts.jsonl"
 
 # The verdicts the judge may return; anything else is a failed grade.
 CATCH = "catch"
@@ -901,6 +905,24 @@ def _write_sample(runs_dir, findings):
             }, ensure_ascii=False) + "\n")
 
 
+def _write_verdicts(runs_dir, findings):
+    """Rewrite DIR/judge-verdicts.jsonl with the judge's verdict on every
+    model-graded finding: {"finding_id", "bug", "station", "run",
+    "verdict"} per row, in the sample's order, so per-run claim verdicts can
+    be read back without running the judge again. The file sits apart from
+    the human sample, which never carries a verdict."""
+    path = Path(runs_dir) / VERDICTS_NAME
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        for finding in findings:
+            handle.write(json.dumps({
+                "finding_id": finding["finding_id"],
+                "bug": finding["bug"],
+                "station": finding["station"],
+                "run": finding["run"],
+                "verdict": finding["verdict"],
+            }, ensure_ascii=False) + "\n")
+
+
 def _agreement(findings, grades):
     """(agree, graded) of the human grades covering the given findings.
 
@@ -1014,6 +1036,7 @@ def run(args):
                 all_findings.extend(graded["findings"])
         results.append(result)
     _write_sample(runs_dir, all_findings)
+    _write_verdicts(runs_dir, all_findings)
     grades = _read_human_grades(runs_dir)
     agree, human_graded = _agreement(all_findings, grades)
     for result in results:
