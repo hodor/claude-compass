@@ -366,7 +366,7 @@ def test_a_parallel_resume_skips_the_done_keys_and_reads_the_builder_record_back
     pool = scratch / "runs" / "pool.jsonl"
     pool.parent.mkdir()
     diff = scratch / "recorded-attempt.diff"
-    diff.write_text("the recorded attempt\n", encoding="utf-8")
+    diff.write_text("the recorded attempt\n", encoding="utf-8", newline="")
     builder = {
         "bug": "bug-1", "station": "builder", "run": 1, "status": "ok",
         "attempt_grade": "passes-hidden-test", "attempt_diff": str(diff),

@@ -377,3 +377,39 @@ def test_the_exclude_keeps_the_attempt_visible_to_git(tmp_path):
     ).stdout
     assert "pkg/mod.py" in status and "pkg/new.py" in status, status
     assert ".claude" not in status, status
+
+
+def test_an_attempt_on_a_crlf_file_applies_to_a_check_copy(tmp_path):
+    """Adversarial where: the attempt's diff is read through text-mode
+    newline translation, so the `\r` of a file stored with CRLF endings
+    (a `-text` test data file) drops out of its context lines and the diff
+    no longer applies to the checking station's copy."""
+    import subprocess
+
+    def repo(name):
+        copy = tmp_path / name
+        (copy / "tests").mkdir(parents=True)
+        (copy / ".gitattributes").write_bytes(b"* text=auto\ntests/** -text\n")
+        (copy / "tests" / "case.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+        for argv in (
+            ["git", "init", "-q"], ["git", "config", "core.autocrlf", "false"],
+            ["git", "add", "-A"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+        ):
+            subprocess.run(argv, cwd=copy, check=True, capture_output=True)
+        return copy
+
+    builder = repo("builder")
+    (builder / "tests" / "case.py").write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
+    subprocess.run(["git", "add", "-A"], cwd=builder, check=True, capture_output=True)
+    done = replay._git_diff_bytes(builder)
+    assert done.returncode == 0, done.stderr
+    assert "b = 2\r\n" in done.stdout, repr(done.stdout)
+    saved = tmp_path / "attempt.diff"
+    saved.write_text(done.stdout, encoding="utf-8", newline="")
+    text = replay._attempt_diff_text({"attempt_diff": str(saved)}, "bug")
+    check = repo("check")
+    subroot = tmp_path / "sub"
+    subroot.mkdir()
+    replay._apply_attempt(check, text, subroot)
+    assert (check / "tests" / "case.py").read_bytes() == b"a = 1\r\nb = 2\r\nc = 3\r\n"

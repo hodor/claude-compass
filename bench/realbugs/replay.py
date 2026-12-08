@@ -395,14 +395,33 @@ def _save_attempt_diff(pool_path, safe, run_index, diff_text):
     return str(path.resolve())
 
 
+def _git_diff_bytes(copy):
+    """`git diff --cached` of `copy` with its bytes kept: the output is read
+    as bytes and decoded without newline translation, so a file stored with
+    CRLF endings keeps its `\\r` in the diff's context and added lines."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(copy), "diff", "--cached", "--no-ext-diff"],
+            capture_output=True, env=launch.git_environment(), **launch.NO_WINDOW,
+        )
+    except OSError as error:
+        return subprocess.CompletedProcess([], 1, "", "git cannot be run: %s" % error)
+    return subprocess.CompletedProcess(
+        done.args, done.returncode,
+        done.stdout.decode("utf-8", errors="replace"),
+        done.stderr.decode("utf-8", errors="replace"),
+    )
+
+
 def _attempt_diff_text(record, bug):
     """The saved attempt diff a checking station is shown, read back from the
-    builder record's `attempt_diff` path."""
+    builder record's `attempt_diff` path. Line endings are kept as saved, so
+    a diff of a file stored with CRLF endings still applies to it."""
     path = record.get("attempt_diff")
     if not isinstance(path, str) or not path.strip():
         raise Refused("the builder record for %s names no attempt diff to show the checks" % bug)
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
+        return Path(path).read_bytes().decode("utf-8", errors="replace")
     except OSError as error:
         raise Refused("the attempt diff %s for %s cannot be read: %s" % (path, bug, error)) from error
 
@@ -495,7 +514,7 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, te
     names = [name for name in changed.stdout.splitlines() if name.strip()]
     if not names:
         return "no-change", None, ""
-    diff_done = sandbox._git(copy, "diff", "--cached", "--no-ext-diff", check=False)
+    diff_done = _git_diff_bytes(copy)
     if diff_done.returncode != 0:
         return (
             "not-built",
