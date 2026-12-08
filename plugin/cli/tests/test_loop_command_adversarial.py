@@ -586,6 +586,7 @@ class LockedLoopTests(VaultCase):
                 looplib.write_state(folder, {"state": state})
                 lock = self.lock_path(folder)
                 looplib.acquire_lock(lock, 60)
+                self.addCleanup(looplib.release_lock, lock)
                 held = lock.read_bytes()
                 before_ledger = looplib.read_ledger(folder)[0]
                 for command in ("pause", "resume"):
@@ -604,6 +605,7 @@ class LockedLoopTests(VaultCase):
         number = folder.name.split("-")[1]
         lock = self.lock_path(folder)
         looplib.acquire_lock(lock, 60)
+        self.addCleanup(looplib.release_lock, lock)
         held = lock.read_bytes()
         code, _out, _err = self.loop("pause", f"LOOP-{number}")
         state = looplib.read_state(folder)["state"]

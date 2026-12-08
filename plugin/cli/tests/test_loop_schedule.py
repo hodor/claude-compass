@@ -916,6 +916,7 @@ class ReconcileTests(ReconcileCase):
         number = self.folder.name.split("-")[1]
         lock = self.root / "tmp" / "loops" / f"LOOP-{number}.lock"
         looplib.acquire_lock(lock, 60)
+        self.addCleanup(looplib.release_lock, lock)
         held = lock.read_bytes()
         before = snapshot(self.folder)
         code, _out, err = self.reconcile()

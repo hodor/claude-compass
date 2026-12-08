@@ -44,6 +44,9 @@ CODE_STUB_BODY = textwrap.dedent(
     stdin_bytes = sys.stdin.buffer.read()
     with open(os.environ["STUB_PLAN"], encoding="utf-8") as fh:
         plan = json.load(fh)
+    sys.path.insert(0, plan["cli_dir"])
+    import looplib
+
     calls = os.environ["STUB_CALLS"]
     os.makedirs(calls, exist_ok=True)
     n = 0
@@ -73,7 +76,7 @@ CODE_STUB_BODY = textwrap.dedent(
                 "cwd": os.getcwd(),
                 "env": dict(os.environ),
                 "stdin_b64": base64.b64encode(stdin_bytes).decode("ascii"),
-                "lock_exists": os.path.exists(plan["lock_path"]),
+                "lock_held": not looplib.is_stale(plan["lock_path"], 0),
             },
             fh,
         )
@@ -171,6 +174,7 @@ class AdvHarness(base.RunnerHarness):
         plan = {
             "reading_file": str(self.reading_file),
             "lock_path": str(self.lock),
+            "cli_dir": CLI_DIR,
             "result_file": str(base.R2_SUCCESS),
             "set_reading": base.reading(5, base.ITEMS[:2]),
             "code": textwrap.dedent(code),
@@ -240,7 +244,7 @@ class ActuatorOutputTests(AdvHarness):
                 self.assertEqual(row["outcome"], outcome)
                 self.assertEqual(row["cost_usd"], cost)
                 self.assertEqual(self.state(), "idle")
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_error_envelope_with_success_subtype_is_a_failed_run(self):
         """Adversarial where: the runner reads `subtype` alone, so an
@@ -288,14 +292,14 @@ class LoopFolderMutationTests(AdvHarness):
                 (row,) = self.run_rows()
                 self.assertEqual(row["outcome"], "helpful")
                 self.assertEqual(row["cost_usd"], 0.0429617)
-                self.assert_no_lock()
+                self.assert_lock_free()
                 self.set_sensor(base.reading(10))
                 self.set_code_stub("sys.stdout.buffer.write(envelope)", loop_dir=str(self.loop_dir))
                 code, _out, err = self.iterate()
                 self.assertNotIn("Traceback", err)
                 self.assertEqual(code, second_code, err)
                 self.assertEqual(len(self.calls()), 2 if second_launches else 1)
-                self.assert_no_lock()
+                self.assert_lock_free()
                 if second_launches:
                     prompt = self.stdin_of(self.calls()[-1]).decode("utf-8")
                     self.assertIn("ACTUATOR-MARKER-ONE", prompt)
@@ -312,7 +316,7 @@ class LoopFolderMutationTests(AdvHarness):
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
         self.assertTrue(err.strip())
-        self.assert_no_lock()
+        self.assert_lock_free()
 
 
 class FlakySensorTests(AdvHarness):
@@ -334,7 +338,7 @@ class FlakySensorTests(AdvHarness):
                 self.assertEqual(row["cost_usd"], 0.0429617)
                 self.assertIsNone(row["reading_after"])
                 self.assertEqual(self.state(), "idle")
-                self.assert_no_lock()
+                self.assert_lock_free()
                 spent_calls = len(self.calls())
                 self.iterate()
                 self.assertEqual(self.state(), "halted")
@@ -359,13 +363,17 @@ class ConcurrencyTests(AdvHarness):
     def test_two_processes_on_one_loop_run_exactly_once(self):
         """Adversarial where: both processes pass the recovery or lock step
         and launch the actuator twice, both record the crash of the same
-        dead run, or the loser deletes the winner's lock and strands the
-        state. Rows: an idle loop, and a crash-left loop with a stale lock."""
-        stale = '{"pid": 1, "started": 1000.0}'
+        dead run, or the loser disturbs the winner's lock and strands the
+        state. Rows: an idle loop, and a crash-left loop with a free lock."""
+        free = '{"pid": 1, "started": 1000.0}'
         rows = [
             ("idle loop", dict(), None, 0),
-            ("crash-left loop with a stale lock", dict(state={"state": "actuating", "run_id": "RUN-dead"}),
-             stale, 1),
+            (
+                "crash-left loop with a free lock",
+                dict(state={"state": "actuating", "run_id": "RUN-dead"}),
+                free,
+                1,
+            ),
         ]
         for name, kwargs, lock_text, crashes in rows:
             with self.subTest(name=name):
@@ -387,7 +395,7 @@ class ConcurrencyTests(AdvHarness):
                 outcomes = sorted(r["outcome"] for r in self.run_rows())
                 self.assertEqual(outcomes, sorted(["helpful"] + ["crashed"] * crashes))
                 self.assertEqual(self.state(), "idle")
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_dry_run_beside_a_live_run_leaves_it_undisturbed(self):
         """Adversarial where: a dry run, which takes no lock, recovers the
@@ -426,7 +434,7 @@ class ConcurrencyTests(AdvHarness):
         self.assertEqual(row["outcome"], "helpful")
         self.assertEqual(self.state(), "idle")
         self.assertNotIn("error", [r.get("type") for r in self.ledger()])
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_a_call_record_is_never_visible_while_it_is_being_written(self):
         """Adversarial where: the actuator stub publishes its call record by
@@ -516,7 +524,7 @@ class ZeroBudgetTests(AdvHarness):
                 code, _out, err = self.iterate()
                 self.assertNotIn("Traceback", err)
                 self.assert_nothing_launched()
-                self.assert_no_lock()
+                self.assert_lock_free()
                 if event is not None:
                     self.assertEqual(self.events()[-1], event)
                     self.assertEqual(self.run_rows()[-1]["outcome"], outcome)
@@ -610,7 +618,7 @@ class ConsoleEncodingTests(AdvHarness):
                     encoding, looprunner.run_iteration, self.loop_dir, False, now=base.NOW)
                 self.assertEqual(code, 1, err)
                 self.assertEqual(self.state(), "halted")
-                self.assert_no_lock()
+                self.assert_lock_free()
             with self.subTest(name="real run on " + encoding):
                 self.new_loop(sensor=base.reading(10, [wide + ".py::x"]))
                 code, out, err = self.run_on_console(
@@ -645,13 +653,13 @@ class SharingLockedLockTests(AdvHarness):
         return release
 
     def test_lock_another_process_holds_open_is_live_even_when_its_content_is_ancient(self):
-        """Adversarial where: a lock file that cannot be read because another
-        process has it open without sharing is judged by its (ancient, stale)
-        recorded start and taken over from under the live run, or the run
-        crashes with the sharing violation. Once the holder lets go, the same
-        stale content must be taken over and the run proceeds. Rows: an idle
-        loop and a working-state loop, both with the stale-looking content."""
-        stale = '{"pid": 1, "started": 1000.0}'
+        """Adversarial where: a lock file another process has open without
+        sharing is judged free because its (ancient) recorded start is read
+        and taken over from under the live run, or the run crashes with the
+        sharing violation. Once the holder lets go, the same file must be
+        recognised as free and the run proceeds. Rows: an idle loop and a
+        working-state loop, both with the ancient-looking content."""
+        ancient = '{"pid": 1, "started": 1000.0}'
         rows = [
             ("idle loop", dict()),
             ("crash-left working state", dict(state={"state": "actuating", "run_id": "RUN-held"})),
@@ -661,7 +669,7 @@ class SharingLockedLockTests(AdvHarness):
                 self.new_loop(**kwargs)
                 self.set_code_stub("sys.stdout.buffer.write(envelope)")
                 self.lock.parent.mkdir(parents=True, exist_ok=True)
-                self.lock.write_text(stale, encoding="utf-8")
+                self.lock.write_text(ancient, encoding="utf-8")
                 release = self.hold_exclusively(self.lock)
                 before = base.files_under(self.loop_dir)
                 code, _out, err = self.iterate()
@@ -674,7 +682,7 @@ class SharingLockedLockTests(AdvHarness):
                 code, _out, err = self.iterate()
                 self.assertEqual(code, 0, err)
                 self.assertEqual(len(self.calls()), 1)
-                self.assert_no_lock()
+                self.assert_lock_free()
 
 
 class InterruptTests(AdvHarness):
@@ -694,7 +702,7 @@ class InterruptTests(AdvHarness):
         self.assertGreater(size, 0, "the stub's child never started")
         time.sleep(1.5)
         self.assertEqual(self.heartbeat.stat().st_size, size, "the actuator tree outlived the interrupt")
-        self.assert_no_lock()
+        self.assert_lock_free()
         self.assertIn(self.state(), looplib.WORKING)
         self.set_code_stub("sys.stdout.buffer.write(envelope)")
         code, _out, err = self.iterate()

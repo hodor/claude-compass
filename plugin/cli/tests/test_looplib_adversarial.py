@@ -375,61 +375,45 @@ class TestFoldOnOddLedgers(unittest.TestCase):
 
 
 class TestLockFiles(LoopDirTestCase):
-    def test_lock_files_that_hold_nonsense_are_aged_not_held_forever(self):
-        """Adversarial where: a lock holding NaN, Infinity, a string, null or
-        a far-future start compares False (or raises TypeError) against the
-        age limit, so it is never stale and the loop is locked out for good
-        after a crash."""
-        timeout_s = 523
-        long_ago = NOW - 10 * (timeout_s + looplib.LOCK_GRACE_SECONDS)
+    def test_free_lock_files_holding_nonsense_are_stale(self):
+        """Adversarial where: the lock file's content decides liveness, so a
+        free file holding NaN, Infinity, a string, null or a far-future start
+        is never recognised as free and the loop is locked out for good."""
         rows = [
             ("NaN start", b'{"pid": 1, "started": NaN}'),
             ("Infinity start", b'{"pid": 1, "started": Infinity}'),
             ("string start", b'{"pid": 1, "started": "yesterday"}'),
             ("null start", b'{"pid": 1, "started": null}'),
             ("start ten years ahead", b'{"pid": 1, "started": 2115000000}'),
+            ("cut short", b""),
+            ("not json", b"\x00\xffnot json"),
+            ("not an object", b"[1, 2]"),
         ]
         for name, raw in rows:
             with self.subTest(name=name):
                 self.lock_path.parent.mkdir(parents=True, exist_ok=True)
                 self.lock_path.write_bytes(raw)
-                os.utime(self.lock_path, (long_ago, long_ago))
-                self.assertTrue(looplib.is_stale(self.lock_path, timeout_s, NOW))
+                os.utime(self.lock_path, (NOW - 10**7, NOW - 10**7))
+                self.assertTrue(looplib.is_stale(self.lock_path, 523, NOW))
 
-    def test_empty_or_corrupt_lock_ages_by_modification_time(self):
-        """Adversarial where: a lock left empty (crash between create and
-        write) or corrupt is judged stale at once, freeing a live run's
-        lock, or is never judged stale at all."""
-        timeout_s = 523
-        limit = timeout_s + looplib.LOCK_GRACE_SECONDS
-        rows = [("empty", b""), ("garbage", b"\x00\xffnot json"), ("array", b"[1, 2]")]
-        for name, raw in rows:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            self.lock_path.write_bytes(raw)
-            with self.subTest(name=name, age="just inside the limit"):
-                os.utime(self.lock_path, (NOW - limit + 5, NOW - limit + 5))
-                self.assertFalse(looplib.is_stale(self.lock_path, timeout_s, NOW))
-            with self.subTest(name=name, age="just past the limit"):
-                os.utime(self.lock_path, (NOW - limit - 5, NOW - limit - 5))
-                self.assertTrue(looplib.is_stale(self.lock_path, timeout_s, NOW))
+    def test_a_held_lock_is_not_stale_however_old_its_start(self):
+        """Adversarial where: a live holder is judged by its recorded start or
+        the file's age instead of its OS lock, so a hanging run loses the
+        loop to a second runner."""
+        self.addCleanup(looplib.release_lock, self.lock_path)
+        looplib.acquire_lock(self.lock_path, 523, NOW - 10**7)
+        os.utime(self.lock_path, (NOW - 10**7, NOW - 10**7))
+        self.assertFalse(looplib.is_stale(self.lock_path, 0, NOW))
+        self.assertFalse(looplib.is_stale(self.lock_path, 523, NOW + 10**7))
 
-    def test_lock_started_a_minute_in_the_future_is_live(self):
-        """Adversarial where: mild clock skew puts a lock's start slightly
-        ahead of now and the age arithmetic reads it as abandoned."""
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock_path.write_text(
-            json.dumps({"pid": os.getpid(), "started": NOW + 60}), encoding="utf-8"
-        )
-        self.assertFalse(looplib.is_stale(self.lock_path, 523, NOW))
-
-    def test_recover_with_a_corrupt_live_lock_refuses_and_changes_nothing(self):
-        """Adversarial where: recover meets a fresh, unreadable lock and
-        either crashes with a non-LockHeld error or writes a crashed row."""
+    def test_recover_with_a_live_lock_refuses_and_changes_nothing(self):
+        """Adversarial where: recover meets a held lock and either crashes
+        with a non-LockHeld error or writes a crashed row."""
+        self.addCleanup(looplib.release_lock, self.lock_path)
         looplib.write_state(
             self.loop_dir, {"state": "actuating", "run_id": "r1", "item": "x"}
         )
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock_path.write_bytes(b"")
+        looplib.acquire_lock(self.lock_path, 523, NOW)
         before = looplib.read_state(self.loop_dir)
         with self.assertRaises(looplib.LockHeld):
             looplib.recover(self.loop_dir, self.lock_path, DEFINITION, time.time())
@@ -466,14 +450,16 @@ class TestLockFiles(LoopDirTestCase):
         self.assertEqual(len(crashed), 1)
 
     def test_recover_does_not_touch_a_lock_when_the_state_is_resting(self):
-        """Adversarial where: recover on a resting loop removes a lock that
-        belongs to a run the other process is still starting."""
+        """Adversarial where: recover on a resting loop disturbs a lock that
+        belongs to a run another process is still starting."""
+        self.addCleanup(looplib.release_lock, self.lock_path)
         looplib.write_state(self.loop_dir, {"state": "idle"})
         looplib.acquire_lock(self.lock_path, 523, NOW)
         self.assertFalse(
             looplib.recover(self.loop_dir, self.lock_path, DEFINITION, NOW)
         )
         self.assertTrue(self.lock_path.exists())
+        self.assertFalse(looplib.is_stale(self.lock_path, 523, NOW))
 
 
 if __name__ == "__main__":

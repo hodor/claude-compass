@@ -320,7 +320,7 @@ class JudgeRunAdversarialTests(judged.JudgeHarness):
         self.assertEqual(row["outcome"], "neutral")
         self.assertEqual(self.kept_votes(record), {("R7", "a.py", 5): 3})
         self.assertNotIn("anchor_delta", record)
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_hostile_file_name_cannot_forge_a_section_of_the_next_prompt(self):
         """Adversarial where: a finding whose file name holds a newline
@@ -384,7 +384,7 @@ class JudgeRunAdversarialTests(judged.JudgeHarness):
         self.assertIn("200 of 4000", prompt)
         self.assertEqual(self.ledger()[-1].get("type"), "transition")
         self.assertEqual(self.state(), "idle")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_judge_that_rewrites_a_control_file_is_noticed(self):
         """Adversarial where: the control fingerprints are compared
@@ -425,7 +425,7 @@ class JudgeRunAdversarialTests(judged.JudgeHarness):
         (row,) = self.run_rows()
         self.assertIn("src/new.py", row["reason"])
         self.assertEqual(row["outcome"], "failed")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_lock_is_held_through_every_judge_and_a_second_run_is_refused(self):
         """Adversarial where: the run lock is released after the actuator and
@@ -455,18 +455,19 @@ class JudgeRunAdversarialTests(judged.JudgeHarness):
             time.sleep(0.1)
         self.assertTrue(heartbeat.exists(), "the second judge never started")
         calls_before = len(self.calls())
-        self.assertTrue(self.lock.exists(), "the lock was released during the judge")
+        self.assertFalse(looplib.is_stale(self.lock, 91), "the lock was released during the judge")
+        held = self.lock.read_bytes()
         code, _out, err = self.iterate()
         self.assertEqual(code, 1)
         self.assertTrue(err.strip())
         self.assertEqual(len(self.calls()), calls_before)
-        self.assertTrue(self.lock.exists(), "the refused run removed the live lock")
+        self.assertEqual(self.lock.read_bytes(), held, "the refused run changed the live lock")
         child.communicate(timeout=60)
         self.assertEqual(child.returncode, 0)
         self.assertEqual(len(self.calls()), 4)
         self.assertEqual(len(self.run_rows()), 1)
-        self.assertTrue(all(c["lock_exists"] for c in self.calls()))
-        self.assert_no_lock()
+        self.assertTrue(all(c["lock_held"] for c in self.calls()))
+        self.assert_lock_free()
 
 
 class JudgeFileNameSanitizerTests(unittest.TestCase):
@@ -537,7 +538,7 @@ class JudgeProjectSnapshotTests(judged.JudgeHarness):
                 (row,) = self.run_rows()
                 self.assertEqual(row["outcome"], "failed")
                 self.assertGreaterEqual(row["cost_usd"], judged.ACTUATOR_COST + 0.25 - 1e-9)
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_judge_write_to_a_tracked_file_is_noticed(self):
         """Adversarial where: a judge that rewrites a file git already tracks

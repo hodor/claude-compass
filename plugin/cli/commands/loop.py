@@ -620,8 +620,9 @@ def _run_timeout(folder):
 @contextmanager
 def _loop_lock(folder):
     """Hold the loop's run lock while a command changes its state, ledger or
-    feedback, so a runner and the command never interleave. A lock left by a
-    dead run is cleared; a live one is waited for briefly, then refused."""
+    feedback, so a runner and the command never interleave. The OS lock on the
+    lock file is retried briefly while another live holder has it, then the
+    command is refused. The lock file itself stays in place."""
     match = LOOP_FOLDER_NAME.match(folder.name)
     lock = vaultlib.find_vault_root() / "tmp" / "loops" / f"LOOP-{match.group(1)}.lock"
     timeout = _run_timeout(folder)
@@ -629,15 +630,8 @@ def _loop_lock(folder):
         try:
             looplib.acquire_lock(lock, timeout)
             break
-        except (looplib.LockHeld, PermissionError):
-            try:
-                stale = looplib.is_stale(lock, timeout)
-                if stale:
-                    looplib.release_lock(lock)
-            except PermissionError:
-                stale = False
-            if not stale:
-                time.sleep(RUN_LOCK_RETRY_SECONDS)
+        except looplib.LockHeld:
+            time.sleep(RUN_LOCK_RETRY_SECONDS)
     else:
         raise UsageError(f"{_loop_label(folder)}: a run is in progress")
     try:
@@ -647,16 +641,9 @@ def _loop_lock(folder):
 
 
 def _release_run_lock(lock):
-    """Remove the run lock, retrying while Windows reports the file busy
-    because another process is reading it."""
-    for attempt in range(RUN_LOCK_ATTEMPTS):
-        try:
-            looplib.release_lock(lock)
-            return
-        except PermissionError:
-            if attempt == RUN_LOCK_ATTEMPTS - 1:
-                raise
-            time.sleep(RUN_LOCK_RETRY_SECONDS)
+    """Release the loop's run lock. The lock file stays on disk, free for the
+    next holder."""
+    looplib.release_lock(lock)
 
 
 def _advance(args, command, reason):
