@@ -101,6 +101,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -423,11 +424,12 @@ def _attempt_test_command(python, command):
     return list(command)
 
 
-def _restore_test_files(grade_copy, test_patch):
+def _restore_test_files(copy, grade_copy, test_patch):
     """Put every file the test patch touches back to its pre-fix state.
 
-    The grading clone holds the attempt committed on the pre-fix commit, so
-    the pre-fix state is the commit's parent. A builder that wrote its own
+    `copy` is the builder's copy, whose history holds the pre-fix commit as
+    the parent of the attempt commit; `grade_copy` is the single-commit
+    grading clone of the attempt, whose files are restored. A builder that wrote its own
     test into a file the hidden test patch also changes would make the patch
     fail to apply; the hidden test replaces the builder's version of those
     files, and every source change of the attempt stays. A file absent before
@@ -441,13 +443,16 @@ def _restore_test_files(grade_copy, test_patch):
                 if path and path not in paths:
                     paths.append(path)
     for path in paths:
-        listed = sandbox._git(grade_copy, "ls-tree", "--name-only", "HEAD~1", "--", path, check=False)
-        if listed.returncode == 0 and listed.stdout.strip():
-            sandbox._git(grade_copy, "checkout", "HEAD~1", "--", path)
-        else:
-            target = Path(grade_copy) / path
-            if target.is_file():
-                target.unlink()
+        target = Path(grade_copy) / path
+        shown = subprocess.run(
+            ["git", "-C", str(copy), "show", "HEAD~1:%s" % path],
+            capture_output=True, env=launch.git_environment(),
+        )
+        if shown.returncode == 0:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(shown.stdout)
+        elif target.is_file():
+            target.unlink()
 
 
 def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, test_patterns=None):
@@ -537,7 +542,7 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, te
     except (RuntimeError, OSError) as error:
         return "not-built", "the attempt's grading clone failed: %s" % error, diff_path
     try:
-        _restore_test_files(grade_copy, test_patch)
+        _restore_test_files(copy, grade_copy, test_patch)
         mine._apply_patch(grade_copy, test_patch)
     except RuntimeError as error:
         return "not-built", "the test patch does not apply on the attempt: %s" % error, diff_path

@@ -270,8 +270,9 @@ def test_the_final_check_s_compass_records_pass_but_project_vault_edits_fail(tmp
 
 def test_the_hidden_test_replaces_a_builder_test_in_the_same_file(tmp_path):
     """Adversarial where: a builder that wrote its own test into the file the
-    hidden test patch also changes makes the patch fail to apply, so the
-    attempt grades not-built and its run is lost; or the restore also
+    hidden test patch also changes makes the patch fail to apply, or the
+    single-commit grading clone has no pre-fix parent to restore from, so
+    the attempt grades not-built and its run is lost; or the restore also
     reverts the attempt's source change, so every attempt grades as the
     untouched code."""
     import subprocess
@@ -291,9 +292,14 @@ def test_the_hidden_test_replaces_a_builder_test_in_the_same_file(tmp_path):
         "diff --git a/tests/builder_new.py b/tests/builder_new.py\nnew file mode 100644\n"
         "--- /dev/null\n+++ b/tests/builder_new.py\n@@ -0,0 +1 @@\n+y = 2\n"
     )
-    replay._restore_test_files(copy, test_patch)
+    grade = tmp_path / "grade"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", "-c", "core.autocrlf=false", copy.as_uri(), str(grade)],
+        check=True, capture_output=True,
+    )
+    replay._restore_test_files(copy, grade, test_patch)
     import mine
-    mine._apply_patch(copy, test_patch)
-    assert (copy / "tests" / "data.py").read_bytes() == b"a = 1\nhidden = 1\n"
-    assert (copy / "tests" / "builder_new.py").read_bytes() == b"y = 2\n"
-    assert (copy / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 2\n"
+    mine._apply_patch(grade, test_patch)
+    assert (grade / "tests" / "data.py").read_bytes() == b"a = 1\nhidden = 1\n"
+    assert (grade / "tests" / "builder_new.py").read_bytes() == b"y = 2\n"
+    assert (grade / "pkg" / "mod.py").read_bytes() == b"def f():\n    return 2\n"
