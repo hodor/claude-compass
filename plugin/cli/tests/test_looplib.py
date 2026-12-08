@@ -78,19 +78,27 @@ Public API under test (module `looplib`, importable from `plugin/cli`). Every
                                  crashed runs never count
 
     acquire_lock(lock_path, timeout_s, now=None) -> None
-        Creates the lock file with O_CREAT|O_EXCL (parents created), holding
-        JSON {"pid": os.getpid(), "started": <epoch seconds>}; `now` defaults
-        to time.time(). Raises LockHeld when the file exists.
+        Opens the lock file (created when absent, parents created) and takes a
+        non-blocking exclusive OS lock on one byte far past its content, then
+        writes JSON {"pid": os.getpid(), "started": <epoch seconds>} at offset
+        0 and keeps the open handle in a module-level registry keyed by the
+        resolved path. `now` defaults to time.time(). Raises LockHeld when
+        another handle holds the lock, including a second acquire of the same
+        path in this process.
     release_lock(lock_path) -> None
+        Unlocks and closes the held handle. The lock file stays on disk.
+        Releasing a path this process does not hold is a no-op.
     is_stale(lock_path, timeout_s, now=None) -> bool
-        True when `now - started` exceeds timeout_s + 600.
+        True when no process holds the OS lock on the file, or the file is
+        absent. `timeout_s` is kept for callers and does not decide liveness.
     recover(loop_dir, lock_path, definition, now=None) -> bool
         A resting state on disk: returns False and changes nothing. A working
-        state with a stale or absent lock: removes the lock, sets state to
+        state whose lock file is absent or holds no OS lock: sets state to
         idle, appends a run row {"outcome": "crashed", "run_id": <the state's
         run_id>, "cost_usd": definition["max_budget_usd"]} and a transition
-        row with event "crash-recovered"; returns True. A working state with a
-        live lock raises LockHeld and changes nothing."""
+        row with event "crash-recovered", and returns True. The lock file is
+        never removed. A working state with a live lock raises LockHeld and
+        changes nothing."""
 
 import itertools
 import json
@@ -668,27 +676,35 @@ class TestFold(unittest.TestCase):
 
 
 class TestLock(LoopDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(looplib.release_lock, self.lock_path)
+
     def test_lock_file_records_pid_and_start_time(self):
         """Adversarial where: the lock file lacks the pid or start time that
-        staleness and diagnosis depend on, or acquire fails when the lock's
-        parent folder does not exist yet."""
+        diagnosis depends on, or acquire fails when the lock's parent folder
+        does not exist yet."""
         looplib.acquire_lock(self.lock_path, timeout_s=137, now=1000.0)
         data = json.loads(self.lock_path.read_text(encoding="utf-8"))
         self.assertEqual(data["pid"], os.getpid())
         self.assertEqual(data["started"], 1000.0)
 
     def test_second_acquire_fails_until_release(self):
-        """Adversarial where: a second acquire succeeds while the lock is
-        held (check-then-create race), or release leaves the lock behind."""
+        """Adversarial where: a second acquire succeeds while the OS lock is
+        held, or release leaves the lock in place so the next acquire is
+        refused."""
         looplib.acquire_lock(self.lock_path, timeout_s=137, now=1000.0)
         with self.assertRaises(looplib.LockHeld):
             looplib.acquire_lock(self.lock_path, timeout_s=137, now=1001.0)
         looplib.release_lock(self.lock_path)
+        self.assertTrue(self.lock_path.exists(), "the lock file stays on disk")
         looplib.acquire_lock(self.lock_path, timeout_s=137, now=1002.0)
+        held = json.loads(self.lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(held["started"], 1002.0)
 
     def test_concurrent_acquire_has_exactly_one_winner(self):
         """Adversarial where: two runs that start together both believe they
-        hold the lock because existence is checked before creation."""
+        hold the lock because the OS lock is not exclusive."""
         outcomes = []
         barrier = threading.Barrier(8)
 
@@ -707,32 +723,21 @@ class TestLock(LoopDirTestCase):
             t.join()
         self.assertEqual(sorted(outcomes), ["held"] * 7 + ["won"])
 
-    def test_staleness_boundary_is_timeout_plus_600_seconds(self):
-        """Adversarial where: the stale threshold is the timeout alone, a
-        fixed constant, or off by a unit, so a long-running live run loses its
-        lock or a crashed run's lock is never recovered. Exactly
-        timeout+600 is not pinned; one second either side is."""
+    def test_a_held_lock_is_never_stale_and_a_released_one_is(self):
+        """Adversarial where: the recorded start or the timeout decides
+        liveness, so a live run past its timeout loses the lock, or a released
+        lock file is never recognised as free."""
         looplib.acquire_lock(self.lock_path, timeout_s=137, now=1000.0)
-        rows = [
-            ("fresh", 1000.0, False),
-            ("just past the timeout alone", 1000.0 + 137 + 1, False),
-            ("one second inside the window", 1000.0 + 137 + 600 - 1, False),
-            ("one second past the window", 1000.0 + 137 + 600 + 1, True),
-            ("far past", 1000.0 + 100000, True),
-        ]
-        for name, now, stale in rows:
-            with self.subTest(name=name):
-                self.assertEqual(
-                    looplib.is_stale(self.lock_path, timeout_s=137, now=now), stale
+        for now in (1000.0, 1000.0 + 137 + 600 + 1, 1000.0 + 100000):
+            with self.subTest(now=now):
+                self.assertFalse(
+                    looplib.is_stale(self.lock_path, timeout_s=137, now=now)
                 )
-
-    def test_staleness_uses_the_timeout_passed_in(self):
-        """Adversarial where: the window ignores timeout_s (hard-coded
-        constant), so a loop with a long timeout is judged by the wrong
-        window."""
-        looplib.acquire_lock(self.lock_path, timeout_s=29, now=1000.0)
-        self.assertTrue(looplib.is_stale(self.lock_path, timeout_s=29, now=1000.0 + 631))
-        self.assertFalse(looplib.is_stale(self.lock_path, timeout_s=3000, now=1000.0 + 631))
+        self.assertFalse(looplib.is_stale(self.lock_path, timeout_s=0))
+        looplib.release_lock(self.lock_path)
+        self.assertTrue(self.lock_path.exists())
+        self.assertTrue(looplib.is_stale(self.lock_path, timeout_s=137))
+        self.assertTrue(looplib.is_stale(self.root / "absent.lock", timeout_s=137))
 
 
 class TestRecover(LoopDirTestCase):
@@ -741,11 +746,11 @@ class TestRecover(LoopDirTestCase):
         self.write_definition(BASE_DEFINITION)
         self.definition = looplib.load_definition(self.loop_dir)
 
-    def test_stale_lock_with_working_state_recovers_to_idle(self):
+    def test_free_lock_with_working_state_recovers_to_idle(self):
         """Adversarial where: a crash in any working state leaves the loop
         stuck (no recovery), recovers without recording the crash, or charges
         a cost other than the full run budget. Each of the five working
-        states is checked."""
+        states is checked with a lock file no process holds."""
         for state in WORKING:
             with self.subTest(state=state):
                 loop_dir = self.root / f"loop-{state}"
@@ -753,11 +758,12 @@ class TestRecover(LoopDirTestCase):
                 lock = self.root / f"{state}.lock"
                 looplib.write_state(loop_dir, {"state": state, "run_id": f"run-{state}"})
                 looplib.acquire_lock(lock, timeout_s=523, now=1000.0)
-                recovered = looplib.recover(
-                    loop_dir, lock, self.definition, now=1000.0 + 523 + 600 + 1
-                )
+                looplib.release_lock(lock)
+                self.assertTrue(looplib.is_stale(lock, 523))
+                recovered = looplib.recover(loop_dir, lock, self.definition)
                 self.assertTrue(recovered)
                 self.assertEqual(looplib.read_state(loop_dir)["state"], "idle")
+                self.assertTrue(lock.exists(), "recovery keeps the lock file")
                 rows, _skipped = looplib.read_ledger(loop_dir)
                 crashed = [r for r in rows if r.get("outcome") == "crashed"]
                 self.assertEqual(len(crashed), 1)
@@ -770,14 +776,19 @@ class TestRecover(LoopDirTestCase):
                 ]
                 self.assertEqual(len(moves), 1)
                 self.assertEqual((moves[0]["from"], moves[0]["to"]), (state, "idle"))
+                self.assertEqual(moves[0]["reason"], "stale run lock")
 
-    def test_recovery_clears_the_stale_lock(self):
-        """Adversarial where: recovery leaves the stale lock file in place, so
-        the very next run is refused by the lock it just recovered from."""
+    def test_recovery_leaves_the_lock_file_free_for_the_next_acquire(self):
+        """Adversarial where: recovery leaves the OS lock held, or a lock file
+        a run took after recovery cannot be reused."""
+        self.addCleanup(looplib.release_lock, self.lock_path)
         looplib.write_state(self.loop_dir, {"state": "actuating", "run_id": "r1"})
         looplib.acquire_lock(self.lock_path, timeout_s=523, now=1000.0)
-        looplib.recover(self.loop_dir, self.lock_path, self.definition,
-                        now=1000.0 + 523 + 600 + 1)
+        looplib.release_lock(self.lock_path)
+        self.assertTrue(
+            looplib.recover(self.loop_dir, self.lock_path, self.definition)
+        )
+        self.assertTrue(self.lock_path.exists())
         looplib.acquire_lock(self.lock_path, timeout_s=523, now=5000.0)
         held = json.loads(self.lock_path.read_text(encoding="utf-8"))
         self.assertEqual(held["started"], 5000.0)
@@ -794,15 +805,17 @@ class TestRecover(LoopDirTestCase):
         self.assertEqual(looplib.read_state(self.loop_dir)["state"], "idle")
 
     def test_live_lock_refuses_and_changes_nothing(self):
-        """Adversarial where: recovery steals the state from a run that is
-        still going (one second inside the stale window), or half-applies
-        before refusing."""
+        """Adversarial where: recovery steals the state from a run another
+        process is still holding the lock for, or half-applies before
+        refusing."""
+        self.addCleanup(looplib.release_lock, self.lock_path)
         looplib.write_state(self.loop_dir, {"state": "actuating", "run_id": "r3"})
         looplib.acquire_lock(self.lock_path, timeout_s=523, now=1000.0)
         before = (self.loop_dir / "state.json").read_bytes()
         with self.assertRaises(looplib.LockHeld):
-            looplib.recover(self.loop_dir, self.lock_path, self.definition,
-                            now=1000.0 + 523 + 600 - 1)
+            looplib.recover(
+                self.loop_dir, self.lock_path, self.definition, now=1000.0 + 10**9
+            )
         self.assertEqual((self.loop_dir / "state.json").read_bytes(), before)
         self.assertFalse((self.loop_dir / "ledger.jsonl").exists())
         self.assertTrue(self.lock_path.exists())
@@ -810,18 +823,18 @@ class TestRecover(LoopDirTestCase):
     def test_resting_state_is_left_alone(self):
         """Adversarial where: recovery fires on a resting state (for example
         a paused loop) and records a crash that never happened. Each of the
-        five resting states is checked, with a stale lock lying around."""
+        five resting states is checked, with a lock held by this process."""
         for state in RESTING:
             with self.subTest(state=state):
                 loop_dir = self.root / f"rest-{state}"
                 loop_dir.mkdir()
                 lock = self.root / f"rest-{state}.lock"
+                self.addCleanup(looplib.release_lock, lock)
                 looplib.write_state(loop_dir, {"state": state})
                 looplib.acquire_lock(lock, timeout_s=523, now=1000.0)
                 before = (loop_dir / "state.json").read_bytes()
                 self.assertFalse(
-                    looplib.recover(loop_dir, lock, self.definition,
-                                    now=1000.0 + 523 + 600 + 1)
+                    looplib.recover(loop_dir, lock, self.definition)
                 )
                 self.assertEqual((loop_dir / "state.json").read_bytes(), before)
                 self.assertFalse((loop_dir / "ledger.jsonl").exists())

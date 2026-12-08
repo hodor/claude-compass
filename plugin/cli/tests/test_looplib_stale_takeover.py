@@ -1,25 +1,29 @@
-"""Tests for `looplib.take_stale_lock` and the lock handling inside
-`looplib.recover`: a lock judged stale is cleared without ever removing a lock
-another runner created in the meantime.
+"""Tests for the run lock of `looplib` as an exclusive OS lock.
 
-`take_stale_lock(lock_path, timeout_s, now=None)` returns True when the lock is
-gone afterwards because it was stale or absent, and False when it is live or
-was replaced while it was judged. `recover` removes the stale lock it found and
-leaves any other lock alone.
+`acquire_lock(lock_path, timeout_s, now=None)` takes a non-blocking exclusive
+OS lock on one byte of the lock file, writes the holder's pid and start time
+at offset 0 and keeps the open handle in a registry. `release_lock` unlocks
+and closes that handle and leaves the file on disk. `is_stale` reports whether
+any process holds the OS lock, so only a dead process frees the lock and a
+live process that hangs keeps it past its timeout. `recover` treats a free
+lock file as no live run and never removes the file.
 
-Adversarial themes: a fresh lock slipping in between the staleness judgment
-and the removal, two recoverers working the same crashed loop, and tombstones
-left behind.
+Adversarial themes: a live child that holds the lock while its recorded start
+is ancient, a killed holder that leaves the file behind, a second acquire in
+the same process, readers of the pid and start time while the lock is held,
+four processes contending for one lock, and recovery around a free or a held
+lock file.
 """
 
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
@@ -27,148 +31,213 @@ sys.path.insert(0, CLI_DIR)
 import looplib  # noqa: E402
 
 TIMEOUT_S = 91
-STALE_LOCK = '{"pid": 1, "started": 1000.0}'
-FRESH_LOCK = '{"pid": 4242, "started": 9999999999.0}'
+ANCIENT = 1000.0
+FREE_LOCK = '{"pid": 1, "started": 1000.0}'
+
+HOLDER = r"""
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+import looplib
+
+looplib.acquire_lock(sys.argv[2], 91, now=float(sys.argv[4]))
+with open(sys.argv[3], "w", encoding="utf-8") as ready:
+    ready.write("ready")
+while True:
+    time.sleep(0.1)
+"""
 
 
-class StaleTakeoverTests(unittest.TestCase):
+def stop_holder(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.communicate()
+
+
+class LockCase(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.base, True)
         self.loop_dir = self.base / "loop"
         self.loop_dir.mkdir()
-        self.lock = self.base / "tmp" / "LOOP-001.lock"
-        self.lock.parent.mkdir()
+        self.lock = self.base / "tmp" / "loops" / "LOOP-001.lock"
+        self.addCleanup(looplib.release_lock, self.lock)
         self.definition = {"timeout_s": TIMEOUT_S, "max_budget_usd": 2.5}
 
-    def write_lock(self, text):
-        self.lock.write_text(text, encoding="utf-8")
-
-    def tombstones(self):
-        return [p.name for p in self.lock.parent.iterdir() if p.name != self.lock.name]
-
     def crash_left_state(self):
-        looplib.write_state(self.loop_dir, {"state": "actuating", "run_id": "RUN-OLD"})
-
-    def test_stale_lock_is_cleared_without_a_tombstone(self):
-        """Adversarial where: the takeover leaves its tombstone behind, or
-        reports a cleared lock while the file is still there."""
-        self.write_lock(STALE_LOCK)
-        self.assertTrue(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-        self.assertFalse(self.lock.exists())
-        self.assertEqual(self.tombstones(), [])
-
-    def test_absent_lock_counts_as_cleared(self):
-        """Adversarial where: a lock another runner already cleared makes the
-        takeover fail, so the second runner refuses a free loop."""
-        self.assertTrue(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-
-    def test_live_lock_is_left_untouched(self):
-        """Adversarial where: a lock inside its timeout is renamed away or
-        deleted, so two runs hold the loop at once."""
-        self.write_lock(FRESH_LOCK)
-        self.assertFalse(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-        self.assertEqual(self.lock.read_text(encoding="utf-8"), FRESH_LOCK)
-        self.assertEqual(self.tombstones(), [])
-
-    def test_fresh_lock_that_slips_in_after_the_judgment_survives(self):
-        """Adversarial where: the lock judged stale is replaced by a runner's
-        fresh lock before the takeover moves it, and the takeover deletes the
-        fresh one."""
-        self.write_lock(STALE_LOCK)
-        real_is_stale = looplib.is_stale
-
-        def judge_then_replace(lock_path, timeout_s, now=None):
-            verdict = real_is_stale(lock_path, timeout_s, now)
-            self.write_lock(FRESH_LOCK)
-            return verdict
-
-        with mock.patch.object(looplib, "is_stale", judge_then_replace):
-            self.assertFalse(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-        self.assertEqual(self.lock.read_text(encoding="utf-8"), FRESH_LOCK)
-        self.assertEqual(self.tombstones(), [])
-
-    def test_a_runner_that_took_the_lock_first_is_not_followed_by_a_delete(self):
-        """Adversarial where: both callers judge the lock stale, the first
-        clears it and takes a fresh one, and the second then deletes that
-        fresh lock."""
-        self.write_lock(STALE_LOCK)
-        second_judged = []
-        real_is_stale = looplib.is_stale
-
-        def first_runner_wins(lock_path, timeout_s, now=None):
-            verdict = real_is_stale(lock_path, timeout_s, now)
-            if not second_judged:
-                second_judged.append(verdict)
-                self.assertTrue(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-                looplib.acquire_lock(self.lock, TIMEOUT_S)
-            return verdict
-
-        with mock.patch.object(looplib, "is_stale", first_runner_wins):
-            self.assertFalse(looplib.take_stale_lock(self.lock, TIMEOUT_S))
-        self.assertEqual(second_judged, [True])
-        self.assertTrue(self.lock.exists())
-        self.assertEqual(json.loads(self.lock.read_text(encoding="utf-8"))["pid"], os.getpid())
-        self.assertEqual(self.tombstones(), [])
-
-    def test_recover_removes_the_stale_lock_it_found(self):
-        """Adversarial where: recovering a crash-left loop leaves the stale
-        lock in place, so every later run is refused by a lock nobody holds."""
-        self.crash_left_state()
-        self.write_lock(STALE_LOCK)
-        self.assertTrue(looplib.recover(self.loop_dir, self.lock, self.definition))
-        self.assertFalse(self.lock.exists())
-        self.assertEqual(self.tombstones(), [])
-        self.assertEqual(looplib.read_state(self.loop_dir)["state"], "idle")
-
-    def test_recover_keeps_a_lock_another_runner_took_during_recovery(self):
-        """Adversarial where: a second recoverer finishes first and starts a
-        run under a fresh lock, and the slower recoverer deletes that lock when
-        it ends its own recovery."""
-        self.crash_left_state()
-        self.write_lock(STALE_LOCK)
-        real_append = looplib.append_ledger
-        replaced = []
-
-        def append_then_other_runner_locks(loop_dir, row):
-            real_append(loop_dir, row)
-            if not replaced:
-                replaced.append(True)
-                self.write_lock(FRESH_LOCK)
-
-        with mock.patch.object(looplib, "append_ledger", append_then_other_runner_locks):
-            self.assertTrue(looplib.recover(self.loop_dir, self.lock, self.definition))
-        self.assertEqual(self.lock.read_text(encoding="utf-8"), FRESH_LOCK)
-        self.assertEqual(self.tombstones(), [])
-
-    def test_recover_by_the_lock_holder_neither_judges_nor_removes_the_lock(self):
-        """Adversarial where: the process that holds the run lock is refused
-        by its own live lock, or its recovery deletes the lock it is running
-        under, letting a second runner in."""
-        self.crash_left_state()
-        looplib.acquire_lock(self.lock, TIMEOUT_S)
-        held = self.lock.read_bytes()
-        self.assertTrue(
-            looplib.recover(self.loop_dir, self.lock, self.definition, lock_held=True)
+        looplib.write_state(
+            self.loop_dir, {"state": "actuating", "run_id": "RUN-OLD"}
         )
-        self.assertEqual(self.lock.read_bytes(), held)
-        self.assertEqual(looplib.read_state(self.loop_dir)["state"], "idle")
-        rows, _skipped = looplib.read_ledger(self.loop_dir)
-        self.assertEqual([r["outcome"] for r in rows if r.get("type") == "run"], ["crashed"])
 
-    def test_recover_does_not_remove_a_lock_that_appeared_after_it_started(self):
-        """Adversarial where: recovery began with no lock file, and a lock
-        created by another runner meanwhile is deleted at the end."""
+    def start_holder(self, lock=None, started=ANCIENT):
+        """A live child that takes `lock` and never releases it."""
+        lock = self.lock if lock is None else lock
+        ready = self.base / "holder.ready"
+        script = self.base / "holder.py"
+        script.write_text(HOLDER, encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, str(script), CLI_DIR, str(lock), str(ready), str(started)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(stop_holder, proc)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if ready.exists():
+                return proc
+            if proc.poll() is not None:
+                _out, err = proc.communicate()
+                self.fail(f"holder exited before taking the lock: {err}")
+            time.sleep(0.02)
+        self.fail("holder did not take the lock")
+
+class AcquireReleaseTests(LockCase):
+    def test_acquire_creates_the_file_and_records_pid_and_start(self):
+        """Adversarial where: acquire leaves no readable pid or start time, or
+        fails when the lock file's parent folder does not exist yet, so
+        diagnosis of who holds the lock is impossible."""
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        data = json.loads(self.lock.read_text(encoding="utf-8"))
+        self.assertEqual(data["pid"], os.getpid())
+        self.assertEqual(data["started"], ANCIENT)
+
+    def test_second_acquire_in_the_same_process_raises(self):
+        """Adversarial where: two handles in one process both take the lock,
+        so a runner and a command in the same process run at once."""
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        with self.assertRaises(looplib.LockHeld):
+            looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT + 1)
+        self.assertEqual(
+            json.loads(self.lock.read_text(encoding="utf-8"))["started"], ANCIENT
+        )
+
+    def test_release_keeps_the_file_and_allows_the_next_acquire(self):
+        """Adversarial where: release removes the lock file, or leaves the OS
+        lock in place so the next run is refused forever."""
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        looplib.release_lock(self.lock)
+        self.assertTrue(self.lock.exists(), "the lock file must stay on disk")
+        self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT + 5)
+        self.assertEqual(
+            json.loads(self.lock.read_text(encoding="utf-8"))["started"], ANCIENT + 5
+        )
+
+    def test_release_of_a_path_this_process_does_not_hold_is_a_no_op(self):
+        """Adversarial where: releasing a path this process never took raises,
+        breaking a command's cleanup after a refusal."""
+        looplib.release_lock(self.lock)
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        looplib.release_lock(self.lock)
+        looplib.release_lock(self.lock)
+
+
+class StalenessTests(LockCase):
+    def test_a_held_lock_is_not_stale_however_ancient_its_start(self):
+        """Adversarial where: a recorded start far in the past makes a live
+        lock look abandoned and a second runner takes it."""
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S))
+        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S, now=ANCIENT + 10**9))
+        self.assertFalse(looplib.is_stale(self.lock, 0.001))
+
+    def test_a_free_file_and_an_absent_file_are_stale(self):
+        """Adversarial where: a lock file left by a dead process is never
+        freed, or a missing lock file is never recognised as free."""
+        self.assertFalse(self.lock.exists())
+        self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.lock.write_text(FREE_LOCK, encoding="utf-8")
+        self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
+
+    def test_nonsense_content_does_not_crash_the_probe(self):
+        """Adversarial where: a lock file cut short or holding non-JSON makes
+        the staleness probe raise, so recovery cannot run."""
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b"", b"\x00\xffnot json", b"[1, 2]"):
+            with self.subTest(raw=raw):
+                self.lock.write_bytes(raw)
+                self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
+
+
+class LiveChildTests(LockCase):
+    def test_live_child_refuses_acquire_and_reads_its_pid_and_start(self):
+        """Adversarial where: a child process that holds the lock is not
+        detected, another process cannot read the pid and start time it wrote,
+        or an ancient start frees the lock under a live holder."""
+        proc = self.start_holder()
+        data = json.loads(self.lock.read_text(encoding="utf-8"))
+        self.assertEqual(data["pid"], proc.pid)
+        self.assertEqual(data["started"], ANCIENT)
+        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S))
+        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S, now=ANCIENT + 10**9))
+        with self.assertRaises(looplib.LockHeld):
+            looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT + 10**9)
+
+    def test_killing_the_holder_frees_the_lock(self):
+        """Adversarial where: a killed process leaves the OS lock behind, so
+        the loop is locked out for good, or leaves the lock file in a state
+        the next acquirer cannot reuse."""
+        proc = self.start_holder()
+        with self.assertRaises(looplib.LockHeld):
+            looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
+        proc.kill()
+        proc.wait()
+        deadline = time.time() + 30
+        while time.time() < deadline and not looplib.is_stale(self.lock, TIMEOUT_S):
+            time.sleep(0.02)
+        self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT + 5)
+        data = json.loads(self.lock.read_text(encoding="utf-8"))
+        self.assertEqual(data["pid"], os.getpid())
+        self.assertEqual(data["started"], ANCIENT + 5)
+
+
+class RecoverTests(LockCase):
+    def test_recover_frees_a_crashed_state_with_a_free_lock_file(self):
+        """Adversarial where: a working state with a lock file nobody holds is
+        refused as if a run were live, the ledger reason names no lock, or
+        recovery deletes the lock file."""
         self.crash_left_state()
-        real_append = looplib.append_ledger
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.lock.write_text(FREE_LOCK, encoding="utf-8")
+        self.assertTrue(looplib.recover(self.loop_dir, self.lock, self.definition))
+        self.assertEqual(looplib.read_state(self.loop_dir)["state"], "idle")
+        self.assertTrue(self.lock.exists(), "recovery must not remove the lock file")
+        rows, _skipped = looplib.read_ledger(self.loop_dir)
+        moves = [
+            r for r in rows
+            if r.get("type") == "transition" and r.get("event") == "crash-recovered"
+        ]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["reason"], "stale run lock")
+        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT + 5)
 
-        def append_then_other_runner_locks(loop_dir, row):
-            real_append(loop_dir, row)
-            self.write_lock(FRESH_LOCK)
+    def test_recover_with_an_absent_lock_file_names_no_run_lock(self):
+        """Adversarial where: recovery cannot tell an absent lock from a free
+        one in the ledger, or refuses a loop with no lock file at all."""
+        self.crash_left_state()
+        self.assertTrue(looplib.recover(self.loop_dir, self.lock, self.definition))
+        rows, _skipped = looplib.read_ledger(self.loop_dir)
+        moves = [
+            r for r in rows
+            if r.get("type") == "transition" and r.get("event") == "crash-recovered"
+        ]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["reason"], "no run lock")
 
-        with mock.patch.object(looplib, "append_ledger", append_then_other_runner_locks):
-            self.assertTrue(looplib.recover(self.loop_dir, self.lock, self.definition))
-        self.assertEqual(self.lock.read_text(encoding="utf-8"), FRESH_LOCK)
+    def test_recover_refuses_a_lock_held_by_a_live_child(self):
+        """Adversarial where: recovery steals the state from a run in another
+        process that is still going, or half applies before refusing."""
+        self.crash_left_state()
+        self.start_holder()
+        before = (self.loop_dir / "state.json").read_bytes()
+        with self.assertRaises(looplib.LockHeld):
+            looplib.recover(self.loop_dir, self.lock, self.definition)
+        self.assertEqual((self.loop_dir / "state.json").read_bytes(), before)
+        self.assertFalse((self.loop_dir / "ledger.jsonl").exists())
 
 
 CONTENDER = r"""
@@ -187,11 +256,6 @@ for _ in range(rounds):
     try:
         looplib.acquire_lock(lock, 91)
     except looplib.LockHeld:
-        try:
-            looplib.is_stale(lock, 91)
-            looplib.take_stale_lock(lock, 91)
-        except Exception as exc:
-            errors.append(repr(exc))
         time.sleep(0.002)
         continue
     except Exception as exc:
@@ -215,39 +279,49 @@ print(json.dumps({"acquired": acquired, "violations": violations, "errors": erro
 
 
 class ContentionTests(unittest.TestCase):
-    def test_processes_contending_for_a_stale_lock_never_share_it_or_fail(self):
-        """Adversarial where: processes reading, deleting and creating the
-        same lock file collide (PermissionError on Windows), two of them take
-        the lock at once after a stale takeover, a release leaves the lock
-        behind, or a takeover leaves a tombstone."""
-        import subprocess
-
+    def test_four_processes_never_share_the_lock_in_three_consecutive_runs(self):
+        """Adversarial where: two processes hold the lock at once, a refusal
+        raises an unexpected error, or a release leaves the OS lock in place.
+        Four processes contend for one lock through three consecutive runs of
+        sixty rounds each."""
         base = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, base, True)
         lock = base / "LOOP-001.lock"
         marker = base / "inside.marker"
-        lock.write_text(STALE_LOCK, encoding="utf-8")
         script = base / "contender.py"
         script.write_text(CONTENDER, encoding="utf-8")
-        procs = [
-            subprocess.Popen(
-                [sys.executable, str(script), CLI_DIR, str(lock), str(marker), "60"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            for _ in range(4)
-        ]
-        results = []
-        for proc in procs:
-            out, err = proc.communicate(timeout=120)
-            self.assertEqual(proc.returncode, 0, err)
-            results.append(json.loads(out))
-        self.assertEqual([r["errors"] for r in results], [[]] * 4)
-        self.assertEqual(sum(r["violations"] for r in results), 0)
-        self.assertGreater(sum(r["acquired"] for r in results), 0)
-        self.assertEqual(sorted(p.name for p in base.iterdir() if p.name.startswith("LOOP-001")), [])
-        self.assertFalse(marker.exists())
+        for run in range(3):
+            with self.subTest(run=run):
+                procs = [
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(script),
+                            CLI_DIR,
+                            str(lock),
+                            str(marker),
+                            "60",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    for _ in range(4)
+                ]
+                results = []
+                for proc in procs:
+                    out, err = proc.communicate(timeout=120)
+                    self.assertEqual(proc.returncode, 0, err)
+                    results.append(json.loads(out))
+                self.assertEqual([r["errors"] for r in results], [[]] * 4)
+                self.assertEqual(sum(r["violations"] for r in results), 0)
+                self.assertGreater(sum(r["acquired"] for r in results), 0)
+                self.assertFalse(marker.exists())
+        self.assertEqual(
+            sorted(p.name for p in base.iterdir() if p.name.startswith("LOOP-001")),
+            ["LOOP-001.lock"],
+        )
+        self.assertTrue(looplib.is_stale(lock, TIMEOUT_S))
 
 
 if __name__ == "__main__":

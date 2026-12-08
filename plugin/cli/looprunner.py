@@ -462,25 +462,24 @@ class _Run:
     def acquire(self):
         """Take the run lock, then recover a loop a crashed run left in a
         working state. The lock comes first so that exactly one process
-        recovers. A lock held by a live run, or a state another command moved
-        on in the meantime, is a refusal.
+        recovers. A lock another live process holds, or a state another
+        command moved on in the meantime, is a refusal.
 
-        A lock found stale is taken over; when the takeover loses to another
-        process the acquire is retried a few times, so the loser meets the
-        winner's live lock and refuses on it."""
+        A free lock file is taken over by acquiring the OS lock on it. Taking
+        the lock is retried a few times, so a run that releases it between
+        attempts is met with a free lock rather than a refusal."""
         timeout_s = self.defn["timeout_s"]
-        for attempt in range(LOCK_ATTEMPTS):
-            try:
-                looplib.acquire_lock(self.lock_path, timeout_s)
-                break
-            except looplib.LockHeld as exc:
-                if looplib.take_stale_lock(self.lock_path, timeout_s):
-                    continue
-                if attempt == LOCK_ATTEMPTS - 1:
-                    raise _Refusal(str(exc)) from None
-                time.sleep(LOCK_RETRY_SECONDS)
-        else:
-            raise _Refusal(f"run lock {self.lock_path} stays contended")
+        try:
+            for attempt in range(LOCK_ATTEMPTS):
+                try:
+                    looplib.acquire_lock(self.lock_path, timeout_s)
+                    break
+                except looplib.LockHeld:
+                    if attempt == LOCK_ATTEMPTS - 1:
+                        raise
+                    time.sleep(LOCK_RETRY_SECONDS)
+        except looplib.LockHeld as exc:
+            raise _Refusal(str(exc)) from None
         self.locked = True
         looplib.recover(self.dir, self.lock_path, self.defn, lock_held=True)
         self.state = looplib.read_state(self.dir)["state"]
