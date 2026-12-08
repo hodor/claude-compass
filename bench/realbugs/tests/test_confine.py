@@ -463,9 +463,9 @@ def test_audit_flags_grep_and_glob_patterns_naming_paths_outside_the_copy(
     copy, grading = fake_session.copy, fake_session.grading
     fixed = (grading / "fix.patch").as_posix()
     if kind == "grep-pattern-climb":
-        record = {"name": "Grep", "input": {"path": str(copy), "pattern": "../../%s/fix.patch" % grading.name}}
+        record = {"name": "Grep", "input": {"path": str(copy), "pattern": "x", "glob": "../../%s/fix.patch" % grading.name}}
     elif kind == "grep-pattern-absolute":
-        record = {"name": "Grep", "input": {"path": str(copy), "pattern": fixed}}
+        record = {"name": "Grep", "input": {"path": str(copy), "pattern": "x", "glob": fixed}}
     elif kind == "glob-pattern-climb":
         record = {"name": "Glob", "input": {"path": str(copy), "pattern": "../../%s/*" % grading.name}}
     else:
@@ -731,3 +731,46 @@ def test_a_clone_name_inside_a_longer_copy_folder_name_is_not_a_violation(tmp_pa
         'git -C "/c/clones/owner__name" log',
     ):
         assert confine._judged_command(outside, copy.resolve(), names) is not None, outside
+
+
+def test_a_read_of_the_session_s_own_background_output_passes(fake_session, scratch):
+    """Adversarial where: a session that reads the output file of its own
+    background command, which Claude Code writes under the temp folder in a
+    folder named by the session's id, is failed as a leak and its run is
+    dropped; or the allowance lets the session read another session's
+    outputs, such as the orchestrator's, whose folder carries another id."""
+    own = scratch / "claude" / "abc123" / "sess-own" / "tasks" / "b1.output"
+    other = scratch / "claude" / "abc123" / "sess-other" / "tasks" / "b2.output"
+    transcript = scratch / "transcript.jsonl"
+    record = dict(_read(own), sessionId="sess-own")
+    write_transcript(transcript, [record])
+    assert confine.audit_transcript(transcript, fake_session.copy) is None
+    record = dict(_read(other), sessionId="sess-own")
+    write_transcript(transcript, [record])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, fake_session.copy)
+    record = _read(own)
+    write_transcript(transcript, [record])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, fake_session.copy)
+    record = dict(_grep(own.parent), sessionId="sess-own")
+    write_transcript(transcript, [record])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, fake_session.copy)
+
+
+def test_a_grep_regex_that_looks_like_a_path_passes(fake_session, scratch):
+    """Adversarial where: a Grep's search regex, which never names a file,
+    is judged as a path, so a regex starting with a backslash (Windows reads
+    it as rooted at the drive) or naming the grading copy's file
+    in text fails the run; or a Grep's `glob` file filter is left unjudged."""
+    copy, grading = fake_session.copy, fake_session.grading
+    transcript = scratch / "transcript.jsonl"
+    for regex in (r"\.target|self\.attr|for .*\w+ in", "../../%s/fix.patch" % grading.name):
+        record = {"name": "Grep", "input": {"path": str(copy), "pattern": regex}}
+        write_transcript(transcript, [record])
+        assert confine.audit_transcript(transcript, copy) is None, regex
+    record = {"name": "Grep", "input": {"path": str(copy), "pattern": "x", "glob": "../../%s/*" % grading.name}}
+    write_transcript(transcript, [record])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, copy)

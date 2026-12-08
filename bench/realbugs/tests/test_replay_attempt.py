@@ -527,7 +527,9 @@ def test_an_attempts_change_reaches_its_own_runs_three_checks_and_no_other_runs(
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 10, "want 10 records (5 stations at 2 runs), got %d" % len(records)
+    assert len(records) == 9, (
+        "want 9 records (4 stations at 2 runs, tester-pre once), got %d" % len(records)
+    )
     builders = [record for record in records if record["station"] == "builder"]
     assert len(builders) == 2, "want two builder records, got %d" % len(builders)
     assert sorted(record["run"] for record in builders) == [1, 2]

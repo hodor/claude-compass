@@ -131,8 +131,9 @@ def test_jobs_one_keeps_the_exact_sequential_order(scratch, monkeypatch):
     moves the tester-pre alongside the builder or reorders the checks, so
     the default batch no longer matches the sequential order the resumed
     runs and the record order were built around. One bug at two runs, the
-    stations recorded: builder, tester-pre, review, tester-post, validator,
-    per run index, nothing else, with test_workers reaching every station."""
+    stations recorded: builder, tester-pre (run 1 only), review, tester-post,
+    validator, per run index, nothing else, with test_workers reaching every
+    station."""
     row = {"instance_id": "bug-1", "repo": "owner/name"}
     patch_driver(monkeypatch, [row])
     events = []
@@ -158,9 +159,11 @@ def test_jobs_one_keeps_the_exact_sequential_order(scratch, monkeypatch):
     for run_index in (1, 2):
         expected.append(("builder", run_index))
         for station in ("tester-pre", "builder-review", "tester-post", "validator"):
+            if station == "tester-pre" and run_index > 1:
+                continue
             expected.append((station, run_index))
     assert events == expected, events
-    assert seen_workers == [3] * 8, seen_workers
+    assert seen_workers == [3] * 7, seen_workers
 
 
 def test_a_checking_station_never_starts_before_its_builder_record_is_appended(scratch, monkeypatch):
@@ -228,7 +231,8 @@ def test_a_skipped_builder_grade_never_starts_its_checks(scratch, monkeypatch):
     builder unit ends, so a no-change or not-built attempt gets judged on
     the untouched files. One bug at two runs, jobs=4, one builder grading
     no-change and one not-built: every check records skipped through
-    _unrun_check, no check session starts, and both tester-pres run."""
+    _unrun_check, no check session starts, and the one tester-pre (run 1)
+    runs."""
     row = {"instance_id": "bug-1", "repo": "owner/name"}
     patch_driver(monkeypatch, [row])
     events = []
@@ -266,7 +270,7 @@ def test_a_skipped_builder_grade_never_starts_its_checks(scratch, monkeypatch):
     tester_pres = sorted(
         (station, run_index) for (station, run_index, status) in events if status == "run"
     )
-    assert tester_pres == [("tester-pre", 1), ("tester-pre", 2)], tester_pres
+    assert tester_pres == [("tester-pre", 1)], tester_pres
 
 
 def test_concurrent_progress_appends_keep_every_line_whole_json(scratch):

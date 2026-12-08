@@ -244,3 +244,25 @@ def test_a_post_build_tester_may_add_test_data_but_not_edit_source(tmp_path):
     (copy / "pkg" / "mod.py").write_text("x = 2\n", encoding="utf-8")
     error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=True)
     assert error and "pkg/mod.py" in error, error
+
+
+def test_the_final_check_s_compass_records_pass_but_project_vault_edits_fail(tmp_path):
+    """Adversarial where: the evidence files and usage counts the compass
+    CLI writes while the final check runs its audits fail the proof, so
+    every final check is dropped; or the allowance lets a source edit or
+    another .compass file through."""
+    import sandbox
+    copy = tmp_path / "copy"
+    (copy / "pkg").mkdir(parents=True)
+    (copy / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    manifest = sandbox.record_manifest(copy)
+    evidence = copy / ".compass" / "evidence" / "TASK-1"
+    evidence.mkdir(parents=True)
+    (evidence / "reach.json").write_text("{}\n", encoding="utf-8")
+    (copy / ".compass" / "meta").mkdir()
+    (copy / ".compass" / "meta" / "usage.yaml").write_text("n: 1\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error is None, error
+    (copy / ".compass" / "active.md").write_text("x\n", encoding="utf-8")
+    error, _ = replay._prove(copy, manifest, allow_artifacts=True, allow_tests=False)
+    assert error and ".compass/active.md" in error, error

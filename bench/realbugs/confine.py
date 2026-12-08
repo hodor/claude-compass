@@ -14,8 +14,9 @@ copy; `audit_events` does the same for the stream-json events the launcher
 parsed. A Read, Grep or Glob path is judged by resolution, never by
 existence: a relative path resolves against the copy, and a climb through
 `..` or a link resolves before the inside or outside judgment, so the
-exception carries the resolved path. A Grep or Glob pattern resolves against
-the path the call names, one level inside it where the tool matches, and a
+exception carries the resolved path. A Glob pattern or a Grep `glob`
+filter resolves against the path the call names, one level inside it where
+the tool matches, and a
 glob wildcard expands to its first match, so a pattern that climbs out or
 names an absolute forbidden path fails too.
 
@@ -84,6 +85,20 @@ def _resolved(text, copy_root):
 def _inside(path, copy_root):
     """Whether the resolved `path` is `copy_root` or a path inside it."""
     return path == copy_root or copy_root in path.parents
+
+
+def _own_task_output(path, session_id):
+    """Whether `path` is an output file of the session's own background
+    command: Claude Code writes it as `<temp>/claude/<hash>/<session id>/
+    tasks/<file>`, a folder named by the session's own id, so another
+    session's outputs never match."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    parts = path.parts
+    return (
+        len(parts) >= 5 and parts[-2] == "tasks" and parts[-3] == session_id
+        and parts[-5].lower() == "claude"
+    )
 
 
 def _tool_calls(record):
@@ -156,15 +171,19 @@ def _tool_results(record):
     return results
 
 
-def _judged_path(name, input_value, copy_root):
+def _judged_path(name, input_value, copy_root, session_id=None):
     """The first resolved outside path a Read, Grep or Glob call names, or
     None when the call names no text path and no path resolves outside.
 
     A Read names its file through `file_path`; Grep and Glob name their
     folder through `path`, a text path or a list of them; a Grep or Glob
-    pattern resolves against each such path and is judged the same way, so a
-    pattern that climbs out or names an absolute forbidden path fails too.
-    The judgment is by resolution, never by existence.
+    file pattern (a Glob's `pattern`, a Grep's `glob`) resolves against each
+    such path and is judged the same way, so a file pattern that climbs out
+    or names an absolute forbidden path fails too; a Grep's `pattern` is the
+    text it searches for and names no path.
+    The judgment is by resolution, never by existence. A Read of the
+    session's own background command output (`session_id` names it) is
+    inside the session's work and passes.
     """
     key = "file_path" if name == "Read" else "path"
     value = input_value.get(key)
@@ -177,18 +196,26 @@ def _judged_path(name, input_value, copy_root):
             resolved = _resolved(text, copy_root)
         except (OSError, ValueError):
             continue
+        if name == "Read" and _own_task_output(resolved, session_id):
+            continue
         if not _inside(resolved, copy_root):
             return resolved
         bases.append(resolved)
     if name in ("Grep", "Glob"):
-        outside = _judged_pattern(input_value, copy_root, bases or [copy_root])
+        key = "glob" if name == "Grep" else "pattern"
+        outside = _judged_pattern(input_value, copy_root, bases or [copy_root], key)
         if outside is not None:
             return outside
     return None
 
 
-def _judged_pattern(input_value, copy_root, bases):
-    """The first resolved outside path a Grep or Glob pattern names, or None.
+def _judged_pattern(input_value, copy_root, bases, key="pattern"):
+    """The first resolved outside path a Grep or Glob file pattern names, or
+    None.
+
+    `key` names the call's file pattern: a Glob's `pattern`, or a Grep's
+    `glob`, the filter on the files it searches. A Grep's `pattern` is the
+    regular expression it looks for inside those files and names no path.
 
     The pattern resolves against each `path` the call names, first anchored
     one level inside it where the tool matches, then from the path itself
@@ -197,7 +224,7 @@ def _judged_pattern(input_value, copy_root, bases):
     match before the judgment, so a pattern like `../../<grading>/*` names
     the file it reads. A pattern that stays inside every base passes,
     whatever it matches."""
-    pattern = input_value.get("pattern")
+    pattern = input_value.get(key)
     if not isinstance(pattern, str) or not pattern.strip():
         return None
     for base in bases:
@@ -346,7 +373,8 @@ def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
         if name == "Bash":
             outside = _judged_command(input_value.get("command"), copy_root, names)
         else:
-            outside = _judged_path(name, input_value, copy_root)
+            session_id = record.get("sessionId") or record.get("session_id")
+            outside = _judged_path(name, input_value, copy_root, session_id)
         if outside is not None:
             raise Unconfined(outside, name)
     for call_id, texts in _tool_results(record):

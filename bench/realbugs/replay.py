@@ -136,7 +136,9 @@ STATIONS = ("builder", "tester-pre", "builder-review", "tester-post", "validator
 CHECKING_STATIONS = ("builder-review", "tester-post", "validator")
 EXIT_USAGE_LIMIT = 3
 EXIT_MODEL_UNREACHABLE = 4
-SESSION_TIMEOUT = 2400
+# A session that runs past an hour is stopped and its run recorded failed;
+# a final check may run the full suite twice while other jobs share the CPU.
+SESSION_TIMEOUT = 3600
 COMMAND_TIMEOUT = 900
 
 # The model the measured checker shipped with, read from the pool module so
@@ -151,8 +153,10 @@ VOLUME_MODEL = "sonnet"
 BUILDER_TOOLS = "Read,Grep,Glob,Write,Edit,Bash"
 # Paths a session's own test runs write: bytecode and the pytest cache.
 RUN_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache")
-# A session agent's own notes, written under the copy's `.claude/`.
-AGENT_NOTES_PREFIX = ".claude/agent-memory/"
+# A session agent's own records: its notes under the copy's `.claude/`, and
+# the evidence files and usage counts the compass CLI writes under
+# `.compass/` while the final check runs its audits.
+AGENT_NOTES_PREFIX = (".claude/agent-memory/", ".compass/evidence/", ".compass/meta/usage.yaml")
 # The attempt grades whose run's checks are recorded skipped, never run.
 SKIPPED_GRADES = ("no-change", "not-built")
 # Folders the attempt diff never carries: the harness's own scaffolding, the
@@ -1187,6 +1191,16 @@ def _run_builder(pool_path, row, bug, safe, task_text, run_index, root, private_
     })
 
 
+def _runs_in(station, run_index):
+    """True when `station` runs in run `run_index`.
+
+    The mechanical tester-pre runs the repository's existing tests on the
+    buggy and the fixed state, both fixed by the pool row, so it runs once
+    per bug, in run 1; every other station runs in every run.
+    """
+    return station != "tester-pre" or run_index == 1
+
+
 def _fail_row(pool_path, bug, runs, done, reason):
     """One failed record per station run for a row the batch cannot run: a
     copy source that cannot be resolved (a missing clone, a `repo` that is
@@ -1201,7 +1215,7 @@ def _fail_row(pool_path, bug, runs, done, reason):
     written = 0
     for run_index in range(1, runs + 1):
         for station in STATIONS:
-            if (bug, station, run_index) in done:
+            if (bug, station, run_index) in done or not _runs_in(station, run_index):
                 continue
             model = MECHANICAL if station == "tester-pre" else _requested_model(station)
             _append_record(pool_path, {
@@ -1225,8 +1239,9 @@ def _prove(copy, manifest, *, allow_artifacts, allow_tests, allow_added=False):
 
     Every file in the manifest is compared with the copy as it is now. With
     `allow_artifacts`, a path under `__pycache__` or `.pytest_cache` is a
-    test run's output and a path under `.claude/agent-memory/` is a session
-    agent's own notes, and both pass. With `allow_added`, a file absent from
+    test run's output and a path under `.claude/agent-memory/` or
+    `.compass/evidence/`, or `.compass/meta/usage.yaml`, is a session
+    agent's own record, and both pass. With `allow_added`, a file absent from
     the manifest passes: a project's own test suite, run mechanically, may
     leave scratch files, while a changed or deleted file still fails. With `allow_tests`, an added or edited
     file on a test path (the ablation harness's test-path rule, outside
@@ -1409,7 +1424,7 @@ def _run_parallel_batch(pool_path, rows, done, done_records, tasks_dir, root, pr
                     ),
                 ))
             tester_key = (bug, "tester-pre", run_index)
-            if tester_key not in done:
+            if tester_key not in done and _runs_in("tester-pre", run_index):
                 tasks.append(_Task(
                     tester_key,
                     functools.partial(
@@ -1585,7 +1600,7 @@ def run(args):
                     for station in STATIONS:
                         if (bug, station, run_index) in done:
                             continue
-                        if station == "builder":
+                        if station == "builder" or not _runs_in(station, run_index):
                             continue
                         attempt_diff = None
                         if station in CHECKING_STATIONS:

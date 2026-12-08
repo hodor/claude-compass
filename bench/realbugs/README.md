@@ -204,7 +204,9 @@ python bench/realbugs/replay.py run --pool bench/runs/realbugs/pool.jsonl \
   `attempt_grade`, one of `passes-hidden-test`, `fails-hidden-test`,
   `no-change` or `not-built` (the last with its reason in
   `attempt_reason`).
-- The mechanical `tester-pre` runs the repository's test modules: python
+- The mechanical `tester-pre` runs once per bug, in run 1, since its
+  inputs (the buggy and the fixed state) are the same in every run.
+- It runs the repository's test modules: python
   files under a tests folder whose names match the repository's
   `test_files` globs in the commands file, else pytest's default
   `test_*.py` and `*_test.py`. Sample inputs kept under a tests folder,

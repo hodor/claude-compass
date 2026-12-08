@@ -576,7 +576,8 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
     moves the measured validator off its shipped model, lets two stations
     share one copy, or leaves copy folders behind, so the baseline counts
     and the later grading read wrong numbers. One bug at the default 3 runs,
-    each run's builder scripted to attempt a change: 3 records per station,
+    each run's builder scripted to attempt a change: 3 records per station
+    and 1 for the mechanical tester-pre, which runs once per bug in run 1,
     5 stations with the builder first in each run index, each naming its
     bug, station, run, copy, model and family; the validator records name
     the shipped measured checker model; the copy sets of different stations
@@ -607,7 +608,9 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
         "replay failed: rc=%s\nstdout=%s\nstderr=%s" % (proc.returncode, proc.stdout, proc.stderr)
     )
     records = read_records(pool)
-    assert len(records) == 15, "want 15 records (5 stations at 3 runs), got %d" % len(records)
+    assert len(records) == 13, (
+        "want 13 records (4 stations at 3 runs, tester-pre once), got %d" % len(records)
+    )
     check_records(records, root)
     by_station = {}
     for record in records:
@@ -617,9 +620,9 @@ def test_one_bug_at_three_runs_yields_three_records_per_station_each_naming_its_
     )
     for station in STATIONS:
         rows = by_station[station]
-        assert len(rows) == 3, "%s has %d records, want 3" % (station, len(rows))
-        assert sorted(row["run"] for row in rows) == [1, 2, 3], (
-            "%s runs %r, want [1, 2, 3]" % (station, sorted(row["run"] for row in rows))
+        want = [1] if station == "tester-pre" else [1, 2, 3]
+        assert sorted(row["run"] for row in rows) == want, (
+            "%s runs %r, want %r" % (station, sorted(row["run"] for row in rows), want)
         )
     assert all(
         row["model"] == SHIPPED_CHECKER_MODEL for row in by_station["validator"]
