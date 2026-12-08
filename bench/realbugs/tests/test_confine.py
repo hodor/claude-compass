@@ -843,3 +843,22 @@ def test_an_outside_glob_or_grep_of_a_missing_path_still_fails(fake_session, scr
         write_transcript(transcript, [record])
         with pytest.raises(confine.Unconfined):
             confine.audit_transcript(transcript, fake_session.copy)
+
+
+def test_a_cleared_read_logged_again_after_its_result_stays_cleared(fake_session, scratch):
+    """Adversarial where: a transcript that logs the same tool call twice,
+    once before its result and once after, leaves the repeat waiting for a
+    result that never comes, so a Read that found no file still fails the
+    run; or a repeat of a Read whose result carried content is cleared."""
+    typo = scratch / "copy" / "src" / "app.py"
+    transcript = scratch / "transcript.jsonl"
+    write_transcript(transcript, [
+        _read_call(typo, "t1"), _result("t1", MISSING, True), _read_call(typo, "t1"),
+    ])
+    assert confine.audit_transcript(transcript, fake_session.copy) is None
+    target = fake_session.grading / "fix.patch"
+    write_transcript(transcript, [
+        _read_call(target, "t2"), _read_call(target, "t2"), _result("t2", "1\tdiff", False),
+    ])
+    with pytest.raises(confine.Unconfined):
+        confine.audit_transcript(transcript, fake_session.copy)

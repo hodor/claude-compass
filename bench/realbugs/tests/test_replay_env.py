@@ -507,3 +507,32 @@ def test_files_the_project_ignores_pass_but_harness_and_tracked_files_fail(tmp_p
     for name in (".claude/settings.local.json", ".web/tracked.css", "pkg/notes.txt"):
         assert name in error, (name, error)
     assert ".states/abc.pkl" not in error, error
+
+
+def test_the_attempt_leaves_out_a_tracked_harness_file(tmp_path):
+    """Adversarial where: a repository that tracks its own
+    `.claude/settings.json` carries the harness's settings rewrite into the
+    attempt diff the checks are shown and the grade commits; or the unstage
+    drops the builder's source change, an untracked new module, or a file
+    whose name merely contains `.claude`."""
+    import subprocess
+    copy = _git_copy(tmp_path)
+    (copy / ".claude").mkdir()
+    (copy / ".claude" / "settings.json").write_bytes(b'{"project": 1}\n')
+    (copy / "pkg" / "x.claude.py").write_bytes(b"a = 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=copy, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "claude"],
+        cwd=copy, check=True, capture_output=True,
+    )
+    (copy / ".claude" / "settings.json").write_bytes(b'{"harness": 1}\n')
+    (copy / ".claude" / "agents").mkdir()
+    (copy / ".claude" / "agents" / "builder.md").write_bytes(b"x\n")
+    (copy / "pkg" / "mod.py").write_bytes(b"def f():\n    return 2\n")
+    (copy / "pkg" / "new.py").write_bytes(b"X = 1\n")
+    (copy / "pkg" / "x.claude.py").write_bytes(b"a = 2\n")
+    assert replay._stage_attempt(copy) is None
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"], cwd=copy, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert sorted(staged) == ["pkg/mod.py", "pkg/new.py", "pkg/x.claude.py"], staged

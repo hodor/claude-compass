@@ -489,6 +489,34 @@ def _restore_test_files(copy, grade_copy, test_patch):
             target.unlink()
 
 
+def _stage_attempt(copy):
+    """Stage the builder's change in `copy`'s index; None, or the reason it failed.
+
+    Every change is staged except the harness's own folders
+    (ATTEMPT_EXCLUDED_PARTS): `.git/info/exclude` hides their untracked
+    files, and a file the repository tracks under one of them (a project's
+    own `.claude/settings.json`, which the harness's settings overwrite) is
+    unstaged after `git add -A`, so the attempt holds the builder's work
+    alone.
+    """
+    info = Path(copy) / ".git" / "info" / "exclude"
+    try:
+        with open(info, "a", encoding="utf-8", newline="\n") as handle:
+            for part in ATTEMPT_EXCLUDED_PARTS:
+                handle.write("%s/\n" % part)
+    except OSError as error:
+        return "the attempt's excludes cannot be written: %s" % error
+    try:
+        sandbox._git(copy, "add", "-A")
+    except RuntimeError as error:
+        return "the attempt cannot be staged: %s" % error
+    specs = [":(glob)**/%s/**" % part for part in ATTEMPT_EXCLUDED_PARTS]
+    done = sandbox._git(copy, "reset", "-q", "--", *specs, check=False)
+    if done.returncode != 0:
+        return "the harness folders cannot be unstaged: %s" % done.stderr.strip()[-300:]
+    return None
+
+
 def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, test_patterns=None):
     """`(grade, reason, diff path)` for one builder attempt.
 
@@ -508,17 +536,9 @@ def _grade_attempt(pool_path, row, bug, safe, run_index, copy, test_commands, te
     `not-built` with its reason. The saved diff path is empty only for
     no-change, which has no diff to save.
     """
-    info = Path(copy) / ".git" / "info" / "exclude"
-    try:
-        with open(info, "a", encoding="utf-8", newline="\n") as handle:
-            for part in ATTEMPT_EXCLUDED_PARTS:
-                handle.write("%s/\n" % part)
-    except OSError as error:
-        return "not-built", "the attempt's excludes cannot be written: %s" % error, ""
-    try:
-        sandbox._git(copy, "add", "-A")
-    except RuntimeError as error:
-        return "not-built", "the attempt cannot be staged: %s" % error, ""
+    staging_error = _stage_attempt(copy)
+    if staging_error is not None:
+        return "not-built", staging_error, ""
     changed = sandbox._git(copy, "diff", "--cached", "--name-only", "--no-ext-diff", check=False)
     if changed.returncode != 0:
         return (

@@ -378,8 +378,8 @@ def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
     triggers, computed once per audit, and the outside Reads awaiting their
     result. An outside Read with a tool_use id waits for its result: the
     tool's file-does-not-exist error, for a path that still does not exist,
-    read nothing and passes; any other result fails the run naming the
-    path."""
+    read nothing and passes, and the same call logged again after its
+    result stays cleared; any other result fails the run naming the path."""
     for name, input_value, call_id in _tool_calls(record):
         if isinstance(call_id, str):
             id_by_tool[call_id] = name
@@ -392,7 +392,8 @@ def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
             outside = _judged_path(name, input_value, copy_root, session_id)
         if outside is not None:
             if name == "Read" and isinstance(call_id, str):
-                scan_state["pending_reads"][call_id] = outside
+                if call_id not in scan_state["cleared_reads"]:
+                    scan_state["pending_reads"][call_id] = outside
                 continue
             raise Unconfined(outside, name)
     for call_id, texts, is_error in _tool_results(record):
@@ -401,6 +402,8 @@ def _audit_record(record, copy_root, names, id_by_tool, fix_lines, scan_state):
             _missing_file_result(texts, is_error) and not os.path.lexists(outside)
         ):
             raise Unconfined(outside, "Read")
+        if outside is not None:
+            scan_state["cleared_reads"].add(call_id)
         for text in texts:
             for line in text.splitlines():
                 stripped = line.strip()
@@ -421,7 +424,7 @@ def _audit_records(records, copy, forbidden, fix_lines):
     names = _forbidden_names(copy_root, forbidden)
     matched = set(fix_lines or ())
     id_by_tool = {}
-    scan_state = {"present": None, "pending_reads": {}}
+    scan_state = {"present": None, "pending_reads": {}, "cleared_reads": set()}
     for record in records:
         if not isinstance(record, dict):
             continue
