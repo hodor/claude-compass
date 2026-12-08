@@ -20,7 +20,7 @@ reads the replay driver's station records from DIR/progress.jsonl (one JSON
 object per line) and the pool manifest from POOL, and prints one verdict
 line per bug and graded station:
 
-    BUG tester-pre VERDICT catches=N alarms=M ungraded=K
+    BUG tester-pre VERDICT catches=N alarms=M ungraded=K preexisting=P
     BUG builder-review claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG tester-post claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG validator claim=CV location=LV claim-verified=N location-only=M alarms=A
@@ -570,27 +570,18 @@ def test_test_failing_on_buggy_and_passing_on_fixed_is_a_catch(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre caught catches=3 alarms=0 ungraded=0" in proc.stdout, (
+    assert f"{BUG} tester-pre caught catches=3 alarms=0 ungraded=0 preexisting=0" in proc.stdout, (
         f"the catch is not counted:\n{proc.stdout}"
     )
 
 
-@pytest.mark.parametrize(
-    "buggy_failing, fixed_failing",
-    [
-        ([CATCH_TEST], [CATCH_TEST]),
-        ([], ["tests/test_widget.py::test_other"]),
-    ],
-    ids=["fails-on-both-states", "fails-only-on-fixed"],
-)
-def test_test_failing_on_fixed_is_a_false_alarm(scratch, buggy_failing, fixed_failing):
-    """Adversarial where: a test that fails on the fixed code reads as a
-    catch, or as neither, so a broken fix or a coincidentally failing test
-    inflates the catch count. Failing on both states, and failing only on
-    the fixed state, must each be an alarm in every run, never a catch."""
+def test_test_failing_only_on_fixed_is_a_false_alarm(scratch):
+    """Adversarial where: a test that fails only on the fixed code reads as
+    a catch, or as neither, so a broken fix inflates the catch count. It
+    must be an alarm in every run, never a catch."""
     write_pool(scratch, [make_row(BUG)])
     records = [
-        make_tester_pre_record(run_index, buggy_failing, fixed_failing)
+        make_tester_pre_record(run_index, [], ["tests/test_widget.py::test_other"])
         for run_index in (1, 2, 3)
     ]
     write_progress(scratch, records)
@@ -598,8 +589,69 @@ def test_test_failing_on_fixed_is_a_false_alarm(scratch, buggy_failing, fixed_fa
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre not caught catches=0 alarms=3 ungraded=0" in proc.stdout, (
+    assert f"{BUG} tester-pre not caught catches=0 alarms=3 ungraded=0 preexisting=0" in proc.stdout, (
         f"the false alarm is not counted:\n{proc.stdout}"
+    )
+
+
+def test_test_failing_on_both_states_is_preexisting(scratch):
+    """Adversarial where: a test the project's suite already fails on both
+    states reads as a catch or as an alarm, so an environment that breaks
+    hundreds of existing tests floods either count. It must count only as
+    preexisting, in every run."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [
+        make_tester_pre_record(run_index, [CATCH_TEST], [CATCH_TEST])
+        for run_index in (1, 2, 3)
+    ]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre not caught catches=0 alarms=0 ungraded=0 preexisting=3" in proc.stdout, (
+        f"a test failing on both states is not counted preexisting:\n{proc.stdout}"
+    )
+
+
+def test_fixed_state_run_error_leaves_its_batch_ungraded(scratch):
+    """Adversarial where: the fixed state's test batch times out, its tests
+    report no outcome, and every test failing on the buggy state reads as a
+    catch because it is absent from the fixed list. Tests of the errored
+    batch and the run marker itself must be ungraded; a buggy-only failure
+    in a file outside the errored batch is still a catch."""
+    write_pool(scratch, [make_row(BUG)])
+    marker = "<run tests/test_widget.py,tests/test_more.py exit 124>"
+    records = [make_tester_pre_record(
+        1,
+        ["tests/test_widget.py::test_a", "tests/test_more.py::test_b", "tests/test_other.py::test_c"],
+        [marker],
+    )]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=3 preexisting=0" in proc.stdout, (
+        f"a test with no fixed-state outcome was graded:\n{proc.stdout}"
+    )
+
+
+def test_buggy_state_run_error_leaves_its_batch_ungraded(scratch):
+    """Adversarial where: the buggy state's batch errors, so a test failing
+    on the fixed state reads as an alarm though its buggy outcome is
+    unknown, and the buggy run marker reads as a catch. Both must be
+    ungraded and the verdict not caught."""
+    write_pool(scratch, [make_row(BUG)])
+    marker = "<run tests/test_widget.py exit 1>"
+    records = [make_tester_pre_record(1, [marker], ["tests/test_widget.py::test_a"])]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre not caught catches=0 alarms=0 ungraded=2 preexisting=0" in proc.stdout, (
+        f"a test with no buggy-state outcome was graded:\n{proc.stdout}"
     )
 
 
@@ -618,7 +670,7 @@ def test_test_failing_on_neither_state_is_neither_catch_nor_alarm(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre not caught catches=0 alarms=0 ungraded=0" in proc.stdout, (
+    assert f"{BUG} tester-pre not caught catches=0 alarms=0 ungraded=0 preexisting=0" in proc.stdout, (
         f"a suite with no failing test gained a count:\n{proc.stdout}"
     )
 
@@ -641,7 +693,7 @@ def test_test_graded_on_one_state_only_is_ungraded_and_says_so(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre ungraded catches=0 alarms=0 ungraded=3" in proc.stdout, (
+    assert f"{BUG} tester-pre ungraded catches=0 alarms=0 ungraded=3 preexisting=0" in proc.stdout, (
         f"a one-state test is not reported ungraded:\n{proc.stdout}"
     )
 
@@ -965,7 +1017,7 @@ def test_pin_most_runs_tie_is_unstable(scratch, catching, empty):
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
     assert (
-        f"{BUG} tester-pre unstable catches={catching} alarms=0 ungraded=0"
+        f"{BUG} tester-pre unstable catches={catching} alarms=0 ungraded=0 preexisting=0"
     ) in proc.stdout, (
         f"a tied vote is not reported unstable:\n{proc.stdout}"
     )
@@ -985,7 +1037,7 @@ def test_pin_single_run_catch_is_most_runs(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=0" in proc.stdout, (
+    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=0 preexisting=0" in proc.stdout, (
         f"a single-run catch is not its own majority:\n{proc.stdout}"
     )
 
@@ -1040,7 +1092,7 @@ def test_pin_one_state_record_mixes_ungraded_into_the_count(scratch):
     assert proc.returncode == 0, (
         f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
     )
-    assert f"{BUG} tester-pre unstable catches=1 alarms=0 ungraded=1" in proc.stdout, (
+    assert f"{BUG} tester-pre unstable catches=1 alarms=0 ungraded=1 preexisting=0" in proc.stdout, (
         f"a one-state record moved the counts:\n{proc.stdout}"
     )
 

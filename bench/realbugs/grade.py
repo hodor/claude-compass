@@ -3,7 +3,7 @@
 `grade.py run` grades the replay driver's station records against each bug's
 real fix and prints one verdict line per bug and graded station:
 
-    BUG tester-pre VERDICT catches=N alarms=M ungraded=K
+    BUG tester-pre VERDICT catches=N alarms=M ungraded=K preexisting=P
     BUG builder-review claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG tester-post claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG validator claim=CV location=LV claim-verified=N location-only=M alarms=A
@@ -27,9 +27,11 @@ graded runs.
 
 The grade comes from what each result claims, never from where it points. A
 pre-build tester test is a catch only when it fails on the buggy code and
-passes on the fixed code; a test that fails on the fixed code is a false
-alarm, a test that fails on neither state counts nowhere, and a record whose
-fixed state could not be built grades its tests ungraded and says so. A
+passes on the fixed code; a test that fails only on the fixed code is a
+false alarm, a test that fails on both states is preexisting and counted
+apart, a test that fails on neither state counts nowhere, and a test whose
+outcome in one state is unknown, because that state could not be built or
+its test batch's run errored, is ungraded and says so. A
 checking-station finding is a catch only when a judge reads its stated
 problem as the defect the fix repairs; anything else is a false alarm, even
 when the finding points at the right lines. A finding the judge gave no
@@ -118,6 +120,9 @@ VERDICTS = (CATCH, ALARM)
 # The station verdicts the printed lines carry.
 CAUGHT = "caught"
 UNSTABLE = "unstable"
+
+# A test batch whose run errored, as the replay records it in a failing list.
+RUN_MARKER = re.compile(r"^<run (.*) exit -?\d+>$")
 NOT_CAUGHT = "not caught"
 UNGRADED = "ungraded"
 
@@ -439,18 +444,41 @@ def _location_match(sites, file_path, line):
 # ------------------------------------------------------------ the tester-pre
 
 
-def _tester_pre_verdict(records):
-    """(verdict, catches, alarms, ungraded) of one bug's tester-pre records.
+def _run_marker_files(failing):
+    """The test files of every `<run FILES exit CODE>` marker in `failing`:
+    the files of a test batch whose run errored, so none of their outcomes
+    in that state is known."""
+    files = set()
+    for item in failing:
+        match = RUN_MARKER.match(item)
+        if match:
+            files.update(name for name in match.group(1).split(",") if name)
+    return files
 
-    A test id in a record's fixed_failing list is an alarm; a test id only in
-    its buggy_failing list is a catch unless the record carries
-    fixed_apply_error, which makes it ungraded, since one state was never
-    run. The most-runs rule runs over every record of the station: a record
-    is a run that caught when it holds at least one catch test, and a failed
-    record is a run that did not catch. The verdict is ungraded only when
-    every record is one-state.
+
+def _test_file(test_id):
+    """The file part of a pytest test id."""
+    return test_id.split("::", 1)[0]
+
+
+def _tester_pre_verdict(records):
+    """(verdict, catches, alarms, ungraded, preexisting) of one bug's
+    tester-pre records.
+
+    The pre-build tester runs the repository's existing suite on the buggy
+    and the fixed state. A test id failing only on the fixed state is an
+    alarm; a test id failing on both states is preexisting, a test the
+    project's suite already fails, counted apart from catches and alarms. A
+    test id failing only on the buggy state is a catch, unless its outcome in
+    the fixed state is unknown: the record carries fixed_apply_error, or the
+    test's file belongs to a batch whose fixed-state run errored. Those, a
+    fixed-only failure whose buggy-state batch errored, and every
+    `<run ...>` marker itself, are ungraded. The most-runs rule runs over
+    every record of the station: a record is a run that caught when it holds
+    at least one catch test, and a failed record is a run that did not catch.
+    The verdict is ungraded only when every record is one-state.
     """
-    catches = alarms = ungraded = 0
+    catches = alarms = ungraded = preexisting = 0
     caught_runs = 0
     all_one_state = True
     for record in records:
@@ -466,11 +494,20 @@ def _tester_pre_verdict(records):
             all_one_state = False
         buggy = {item for item in (tests.get("buggy_failing") or []) if isinstance(item, str)}
         fixed = {item for item in (tests.get("fixed_failing") or []) if isinstance(item, str)}
+        buggy_errored = _run_marker_files(buggy)
+        fixed_errored = _run_marker_files(fixed)
         record_catches = 0
         for test_id in sorted(buggy | fixed):
-            if test_id in fixed:
-                alarms += 1
-            elif one_state:
+            if RUN_MARKER.match(test_id):
+                ungraded += 1
+            elif test_id in fixed and test_id in buggy:
+                preexisting += 1
+            elif test_id in fixed:
+                if _test_file(test_id) in buggy_errored:
+                    ungraded += 1
+                else:
+                    alarms += 1
+            elif one_state or _test_file(test_id) in fixed_errored:
                 ungraded += 1
             else:
                 catches += 1
@@ -478,8 +515,8 @@ def _tester_pre_verdict(records):
         if record_catches:
             caught_runs += 1
     if records and all_one_state:
-        return UNGRADED, catches, alarms, ungraded
-    return _most_runs(len(records), caught_runs), catches, alarms, ungraded
+        return UNGRADED, catches, alarms, ungraded, preexisting
+    return _most_runs(len(records), caught_runs), catches, alarms, ungraded, preexisting
 
 
 def _most_runs(total, caught_runs):
@@ -983,9 +1020,9 @@ def run(args):
         bug = result["bug"]
         pre = result.get("tester-pre")
         if pre is not None:
-            verdict, catches, alarms, ungraded = pre
-            print("%s tester-pre %s catches=%d alarms=%d ungraded=%d" % (
-                bug, verdict, catches, alarms, ungraded))
+            verdict, catches, alarms, ungraded, preexisting = pre
+            print("%s tester-pre %s catches=%d alarms=%d ungraded=%d preexisting=%d" % (
+                bug, verdict, catches, alarms, ungraded, preexisting))
         for station in CHECKING_STATIONS:
             check = result.get(station)
             if check is None:
