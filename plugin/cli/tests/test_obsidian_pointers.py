@@ -128,6 +128,7 @@ class ShippedPointersResolve(unittest.TestCase):
         self.assertIn(("documents.md", "Documents the human reads"), pairs)
         self.assertIn(("writing-principles.md", "Scope of the reader test"), pairs)
         self.assertIn(("writing-principles.md", "Indexing a new vault document"), pairs)
+        self.assertIn(("writing-principles.md", "Simplified Technical English"), pairs)
 
     def test_the_agents_that_write_vault_documents_point_to_the_templates(self):
         """Adversarial where: an agent preloads the skill but never learns that
