@@ -128,6 +128,9 @@ UNSTABLE = "unstable"
 
 # A test batch whose run errored, as the replay records it in a failing list.
 RUN_MARKER = re.compile(r"^<run (.*) exit -?\d+>$")
+# The id pytest-xdist reports for a worker that crashed (`ERROR gw0`): it
+# names no test, so its outcome is ungraded.
+XDIST_WORKER = re.compile(r"^gw\d+$")
 NOT_CAUGHT = "not caught"
 UNGRADED = "ungraded"
 
@@ -477,8 +480,9 @@ def _tester_pre_verdict(records):
     test id failing only on the buggy state is a catch, unless its outcome in
     the fixed state is unknown: the record carries fixed_apply_error, or the
     test's file belongs to a batch whose fixed-state run errored. Those, a
-    fixed-only failure whose buggy-state batch errored, and every
-    `<run ...>` marker itself, are ungraded. The most-runs rule runs over
+    fixed-only failure whose buggy-state batch errored, every
+    `<run ...>` marker itself and a crashed pytest-xdist worker's id
+    (`gw0`), are ungraded. The most-runs rule runs over
     every record of the station: a record is a run that caught when it holds
     at least one catch test, and a failed record is a run that did not catch.
     The verdict is ungraded only when every record is one-state.
@@ -503,7 +507,7 @@ def _tester_pre_verdict(records):
         fixed_errored = _run_marker_files(fixed)
         record_catches = 0
         for test_id in sorted(buggy | fixed):
-            if RUN_MARKER.match(test_id):
+            if RUN_MARKER.match(test_id) or XDIST_WORKER.match(test_id):
                 ungraded += 1
             elif test_id in fixed and test_id in buggy:
                 preexisting += 1

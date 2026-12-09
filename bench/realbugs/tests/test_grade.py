@@ -615,6 +615,29 @@ def test_test_failing_on_both_states_is_preexisting(scratch):
     )
 
 
+def test_crashed_xdist_worker_id_is_ungraded(scratch):
+    """Adversarial where: pytest-xdist reports a crashed worker as `ERROR
+    gw0`, and the bare worker id, which names no test, reads as an alarm
+    when it shows only on the fixed state or as a catch when it shows only
+    on the buggy state. A worker id must be ungraded in either state, while
+    a real test id beside it is still graded; `gw` inside a test id stays a
+    test."""
+    write_pool(scratch, [make_row(BUG)])
+    records = [make_tester_pre_record(
+        1,
+        ["gw0", "tests/test_gw1.py::test_gw2"],
+        ["gw1"],
+    )]
+    write_progress(scratch, records)
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, (
+        f"grade failed: rc={proc.returncode} stderr={proc.stderr!r}"
+    )
+    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=2 preexisting=0" in proc.stdout, (
+        f"a crashed worker id was graded as a test:\n{proc.stdout}"
+    )
+
+
 def test_fixed_state_run_error_leaves_its_batch_ungraded(scratch):
     """Adversarial where: the fixed state's test batch times out, its tests
     report no outcome, and every test failing on the buggy state reads as a
