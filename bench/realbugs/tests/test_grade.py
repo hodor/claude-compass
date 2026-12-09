@@ -1825,6 +1825,34 @@ def test_judge_verdicts_are_kept_apart_from_the_blind_sample(scratch):
     assert all("verdict" not in row for row in sample), "the sample shows a verdict"
 
 
+def test_a_regrade_keeps_the_earlier_verdicts_and_sample(scratch):
+    """Adversarial where: a second grade run overwrites judge-verdicts.jsonl,
+    so an earlier pass's verdicts are lost and judge drift between passes
+    cannot be measured, or a run with unchanged output piles up copies. A
+    regrade whose verdicts differ must move the earlier file to
+    judge-verdicts.1.jsonl, then .2.jsonl, byte for byte, and an unchanged
+    sample must stay a single file."""
+    wrong_problem_fixture(scratch, runs=3)
+    first = run_grade(scratch, write_judge(scratch))
+    assert first.returncode == 0, first.stderr
+    verdicts = scratch / "judge-verdicts.jsonl"
+    current = verdicts.read_bytes()
+    edited = current.replace(b'"alarm"', b'"catch"', 1)
+    assert edited != current
+    verdicts.write_bytes(edited)
+    second = run_grade(scratch, write_judge(scratch))
+    assert second.returncode == 0, second.stderr
+    assert (scratch / "judge-verdicts.1.jsonl").read_bytes() == edited
+    assert verdicts.read_bytes() == current
+    verdicts.write_bytes(edited)
+    third = run_grade(scratch, write_judge(scratch))
+    assert third.returncode == 0, third.stderr
+    assert (scratch / "judge-verdicts.1.jsonl").read_bytes() == edited
+    assert (scratch / "judge-verdicts.2.jsonl").read_bytes() == edited
+    assert verdicts.read_bytes() == current
+    assert sorted(p.name for p in scratch.glob("human-sample*.jsonl")) == ["human-sample.jsonl"]
+
+
 def test_titled_bug_bullet_with_indented_lines_is_one_finding(scratch):
     """Adversarial where: only a literal [Bug] marker counts, so the shape
     the tester really writes, a bold title of its own with repro, expected

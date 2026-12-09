@@ -902,42 +902,62 @@ def _check_grade(records, builders, runs_dir, row, judge, station):
 
 
 def _write_sample(runs_dir, findings):
-    """Rewrite DIR/human-sample.jsonl with every model-graded finding.
+    """Write DIR/human-sample.jsonl with every model-graded finding.
 
     One row per finding in sample order, the fields the human grader needs
     and nothing else; the judge's verdict never enters the file. The order is
     deterministic (pool order, run order, then the reply files the record
     names), so the finding ids are stable across grade runs.
     """
-    path = Path(runs_dir) / SAMPLE_NAME
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for finding in findings:
-            handle.write(json.dumps({
-                "finding_id": finding["finding_id"],
-                "bug": finding["bug"],
-                "file": finding["file"],
-                "line": finding["line"],
-                "claim": finding["claim"],
-                "fix_patch": finding["fix_patch"],
-            }, ensure_ascii=False) + "\n")
+    _write_keeping_previous(Path(runs_dir) / SAMPLE_NAME, [
+        {
+            "finding_id": finding["finding_id"],
+            "bug": finding["bug"],
+            "file": finding["file"],
+            "line": finding["line"],
+            "claim": finding["claim"],
+            "fix_patch": finding["fix_patch"],
+        }
+        for finding in findings
+    ])
 
 
 def _write_verdicts(runs_dir, findings):
-    """Rewrite DIR/judge-verdicts.jsonl with the judge's verdict on every
+    """Write DIR/judge-verdicts.jsonl with the judge's verdict on every
     model-graded finding: {"finding_id", "bug", "station", "run",
     "verdict"} per row, in the sample's order, so per-run claim verdicts can
     be read back without running the judge again. The file sits apart from
     the human sample, which never carries a verdict."""
-    path = Path(runs_dir) / VERDICTS_NAME
+    _write_keeping_previous(Path(runs_dir) / VERDICTS_NAME, [
+        {
+            "finding_id": finding["finding_id"],
+            "bug": finding["bug"],
+            "station": finding["station"],
+            "run": finding["run"],
+            "verdict": finding["verdict"],
+        }
+        for finding in findings
+    ])
+
+
+def _write_keeping_previous(path, rows):
+    """Write ROWS to PATH as JSON lines. An existing file whose content
+    differs first moves to the next free STEM.N.jsonl beside it (N from 1),
+    so the file of every earlier grade run stays on disk; a file whose
+    content is already ROWS is left as it is."""
+    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    if path.exists():
+        if path.read_text(encoding="utf-8") == text:
+            return
+        numbered = re.compile(re.escape(path.stem) + r"\.(\d+)" + re.escape(path.suffix))
+        taken = [
+            int(match.group(1))
+            for match in (numbered.fullmatch(other.name) for other in path.parent.iterdir())
+            if match
+        ]
+        path.rename(path.with_name("%s.%d%s" % (path.stem, max(taken, default=0) + 1, path.suffix)))
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for finding in findings:
-            handle.write(json.dumps({
-                "finding_id": finding["finding_id"],
-                "bug": finding["bug"],
-                "station": finding["station"],
-                "run": finding["run"],
-                "verdict": finding["verdict"],
-            }, ensure_ascii=False) + "\n")
+        handle.write(text)
 
 
 def _agreement(findings, grades):
