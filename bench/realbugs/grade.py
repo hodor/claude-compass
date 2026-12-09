@@ -3,7 +3,7 @@
 `grade.py run` grades the replay driver's station records against each bug's
 real fix and prints one verdict line per bug and graded station:
 
-    BUG tester-pre VERDICT catches=N alarms=M ungraded=K preexisting=P
+    BUG tester-pre VERDICT catches=N alarms=M ungraded=K preexisting=P unstable=U
     BUG builder-review claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG tester-post claim=CV location=LV claim-verified=N location-only=M alarms=A
     BUG validator claim=CV location=LV claim-verified=N location-only=M alarms=A
@@ -29,7 +29,9 @@ The grade comes from what each result claims, never from where it points. A
 pre-build tester test is a catch only when it fails on the buggy code and
 passes on the fixed code; a test that fails only on the fixed code is a
 false alarm, a test that fails on both states is preexisting and counted
-apart, a test that fails on neither state counts nowhere, and a test whose
+apart, a one-state failure the record names unstable (its outcome changed
+when replay ran it again) is counted apart as unstable, a test that fails on
+neither state counts nowhere, and a test whose
 outcome in one state is unknown, because that state could not be built or
 its test batch's run errored, is ungraded and says so. A
 checking-station finding is a catch only when a judge reads its stated
@@ -470,8 +472,8 @@ def _test_file(test_id):
 
 
 def _tester_pre_verdict(records):
-    """(verdict, catches, alarms, ungraded, preexisting) of one bug's
-    tester-pre records.
+    """(verdict, catches, alarms, ungraded, preexisting, unstable) of one
+    bug's tester-pre records.
 
     The pre-build tester runs the repository's existing suite on the buggy
     and the fixed state. A test id failing only on the fixed state is an
@@ -482,12 +484,14 @@ def _tester_pre_verdict(records):
     test's file belongs to a batch whose fixed-state run errored. Those, a
     fixed-only failure whose buggy-state batch errored, every
     `<run ...>` marker itself and a crashed pytest-xdist worker's id
-    (`gw0`), are ungraded. The most-runs rule runs over
+    (`gw0`), are ungraded. A one-state failure listed in the record's
+    `unstable` ids, whose outcome replay's rerun did not reproduce, counts
+    as unstable, neither catch nor alarm. The most-runs rule runs over
     every record of the station: a record is a run that caught when it holds
     at least one catch test, and a failed record is a run that did not catch.
     The verdict is ungraded only when every record is one-state.
     """
-    catches = alarms = ungraded = preexisting = 0
+    catches = alarms = ungraded = preexisting = unstable = 0
     caught_runs = 0
     all_one_state = True
     for record in records:
@@ -503,6 +507,7 @@ def _tester_pre_verdict(records):
             all_one_state = False
         buggy = {item for item in (tests.get("buggy_failing") or []) if isinstance(item, str)}
         fixed = {item for item in (tests.get("fixed_failing") or []) if isinstance(item, str)}
+        rerun_changed = {item for item in (tests.get("unstable") or []) if isinstance(item, str)}
         buggy_errored = _run_marker_files(buggy)
         fixed_errored = _run_marker_files(fixed)
         record_catches = 0
@@ -511,6 +516,8 @@ def _tester_pre_verdict(records):
                 ungraded += 1
             elif test_id in fixed and test_id in buggy:
                 preexisting += 1
+            elif test_id in rerun_changed:
+                unstable += 1
             elif test_id in fixed:
                 if _test_file(test_id) in buggy_errored:
                     ungraded += 1
@@ -524,8 +531,8 @@ def _tester_pre_verdict(records):
         if record_catches:
             caught_runs += 1
     if records and all_one_state:
-        return UNGRADED, catches, alarms, ungraded, preexisting
-    return _most_runs(len(records), caught_runs), catches, alarms, ungraded, preexisting
+        return UNGRADED, catches, alarms, ungraded, preexisting, unstable
+    return _most_runs(len(records), caught_runs), catches, alarms, ungraded, preexisting, unstable
 
 
 def _most_runs(total, caught_runs):
@@ -1084,9 +1091,9 @@ def run(args):
         bug = result["bug"]
         pre = result.get("tester-pre")
         if pre is not None:
-            verdict, catches, alarms, ungraded, preexisting = pre
-            print("%s tester-pre %s catches=%d alarms=%d ungraded=%d preexisting=%d" % (
-                bug, verdict, catches, alarms, ungraded, preexisting))
+            verdict, catches, alarms, ungraded, preexisting, unstable = pre
+            print("%s tester-pre %s catches=%d alarms=%d ungraded=%d preexisting=%d unstable=%d" % (
+                bug, verdict, catches, alarms, ungraded, preexisting, unstable))
         for station in CHECKING_STATIONS:
             check = result.get(station)
             if check is None:

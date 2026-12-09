@@ -99,6 +99,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -197,6 +198,14 @@ SKIPPED_TEST_DIRS = (
 # Test files per pytest call: Windows caps a command line at 32,767
 # characters, and a large suite's paths run past it in one call.
 TEST_BATCH = 150
+# Pytest node ids per rerun call: a node id runs longer than a file path, and
+# the batch stays well under the same command-line cap.
+TEST_ID_BATCH = 40
+# Extra runs of each test that failed in only one state, in both states, to
+# tell a test the bug or the fix moves from one whose result changes alone.
+CONFIRM_RERUNS = 2
+# The id pytest-xdist reports for a worker that crashed (`ERROR gw0`).
+XDIST_WORKER = re.compile(r"^gw\d+$")
 # The model and family a mechanical run (the pre-build tester's test runs)
 # reports: no session ran, so no model did.
 MECHANICAL = "mechanical"
@@ -1081,7 +1090,64 @@ def _tester_pre_tests(copy, row, subroot, install=None, test_workers=1, test_pat
     fixed_outcome = _run_tests(fixed, files, test_workers)
     tests["fixed_failing"] = fixed_outcome["failing"]
     tests["run_errors"] = sorted(set(tests["run_errors"]) | set(fixed_outcome["run_errors"]))
+    tests["unstable"] = _unstable_tests(copy, fixed, tests["buggy_failing"], tests["fixed_failing"], test_workers)
     return tests, fixed, fixed_manifest
+
+
+def _one_state_test_ids(buggy_failing, fixed_failing):
+    """The test ids failing in exactly one of the two states, leaving out
+    the `<run ...>` markers of errored batches and a crashed pytest-xdist
+    worker's id (`gw0`), which name no test."""
+    return sorted(
+        item for item in set(buggy_failing) ^ set(fixed_failing)
+        if not item.startswith("<run ") and not XDIST_WORKER.match(item)
+    )
+
+
+def _rerun_ids(copy, ids, test_workers=1):
+    """`(failing, unknown)` for the pytest node `ids` run again in `copy`.
+
+    The ids run in batches of TEST_ID_BATCH with the same flags as the full
+    suite run. A batch whose run ends in an error code other than pytest's
+    test-failure code 1, or in code 1 with no failure reported, leaves every
+    id of the batch in `unknown`.
+    """
+    failing, unknown = set(), set()
+    for start in range(0, len(ids), TEST_ID_BATCH):
+        batch = ids[start:start + TEST_ID_BATCH]
+        flags = ["-m", "pytest"]
+        if test_workers > 1:
+            flags += ["-n", str(min(test_workers, len(batch)))]
+        argv = _test_python(copy) + flags + ["-q", "-rfE", "-p", "no:cacheprovider", *batch]
+        code, out = _run(argv, copy, env=_python_env(), timeout=TEST_TIMEOUT)
+        found = ablation.failing_tests(out, "python")
+        if code not in (0, 1) or (code == 1 and not found):
+            unknown.update(batch)
+            continue
+        failing.update(found)
+    return failing, unknown
+
+
+def _unstable_tests(copy, fixed, buggy_failing, fixed_failing, test_workers=1):
+    """The one-state failures whose outcome a rerun does not reproduce.
+
+    Every test id failing in exactly one state runs CONFIRM_RERUNS more
+    times in both the buggy `copy` and the `fixed` copy. An id whose
+    outcome in either state differs from the full suite run in any rerun,
+    or whose rerun errored, is unstable: its first result tells nothing
+    about the bug.
+    """
+    ids = _one_state_test_ids(buggy_failing, fixed_failing)
+    if not ids:
+        return []
+    first = {"buggy": set(buggy_failing), "fixed": set(fixed_failing)}
+    unstable = set()
+    for _ in range(CONFIRM_RERUNS):
+        for state, tree in (("buggy", copy), ("fixed", fixed)):
+            failing, unknown = _rerun_ids(tree, ids, test_workers)
+            unstable |= unknown
+            unstable |= {item for item in ids if item not in unknown and (item in failing) != (item in first[state])}
+    return sorted(unstable)
 
 
 # ------------------------------------------------------------------- stations

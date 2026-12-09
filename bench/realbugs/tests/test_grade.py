@@ -615,6 +615,30 @@ def test_test_failing_on_both_states_is_preexisting(scratch):
     )
 
 
+def test_rerun_unstable_tests_count_neither_catch_nor_alarm(scratch):
+    """Adversarial where: replay names a one-state failure unstable because
+    its rerun did not reproduce it, but the grader still counts it, so a
+    flaky test reads as a catch on the buggy side or an alarm on the fixed
+    side. Unstable ids must count only as unstable, the bug with no other
+    catch must not be caught, and a stable catch beside them still counts."""
+    write_pool(scratch, [make_row(BUG)])
+    flaky = make_tester_pre_record(1, ["t.py::flaky_catch"], ["t.py::flaky_alarm"])
+    flaky["tests"]["unstable"] = ["t.py::flaky_catch", "t.py::flaky_alarm"]
+    write_progress(scratch, [flaky])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert proc.returncode == 0, proc.stderr
+    assert f"{BUG} tester-pre not caught catches=0 alarms=0 ungraded=0 preexisting=0 unstable=2" in proc.stdout, (
+        f"an unstable test was graded:\n{proc.stdout}"
+    )
+    mixed = make_tester_pre_record(1, ["t.py::flaky_catch", "t.py::real"], [])
+    mixed["tests"]["unstable"] = ["t.py::flaky_catch"]
+    write_progress(scratch, [mixed])
+    proc = run_grade(scratch, write_judge(scratch))
+    assert f"{BUG} tester-pre caught catches=1 alarms=0 ungraded=0 preexisting=0 unstable=1" in proc.stdout, (
+        f"a stable catch beside an unstable test was lost:\n{proc.stdout}"
+    )
+
+
 def test_crashed_xdist_worker_id_is_ungraded(scratch):
     """Adversarial where: pytest-xdist reports a crashed worker as `ERROR
     gw0`, and the bare worker id, which names no test, reads as an alarm
