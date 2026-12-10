@@ -154,9 +154,10 @@ def test_spotcheck_reasons_carry_no_long_dashes(scratch):
     write_grades(scratch, "kimi", {IDS[0]: grade.CATCH})
     write_grades(scratch, "codex", {IDS[0]: grade.ALARM})
     rows = modelgrade.grades_path(scratch, "kimi")
-    rows.write_text(json.dumps({"finding_id": IDS[0], "verdict": "catch", "reason": "a — b – c"}) + "\n", encoding="utf-8")
+    reason = "a %s b %s c" % (chr(0x2014), chr(0x2013))
+    rows.write_text(json.dumps({"finding_id": IDS[0], "verdict": "catch", "reason": reason}) + chr(10), encoding="utf-8")
     spot = scratch / "spot.md"
     modelgrade.write_spotcheck(scratch, sheet, spot)
     reasons = [l for l in spot.read_text(encoding="utf-8").splitlines() if " says **" in l]
-    assert reasons and not any("—" in l or "–" in l for l in reasons)
+    assert reasons and not any(chr(0x2014) in l or chr(0x2013) in l for l in reasons)
     assert "a, b - c" in reasons[0]
