@@ -145,3 +145,22 @@ def test_an_earlier_grades_file_is_kept(scratch):
     out.write_text(tick(out.read_text(encoding="utf-8"), chosen[1], gradesheet.ALARM_BOX), encoding="utf-8")
     gradesheet.read_sheet(scratch, out)
     assert (scratch / "human-grades.1.jsonl").read_bytes() == first
+
+
+def test_the_sheet_shows_each_bug_report_from_the_pool(scratch):
+    """Adversarial where: the bug report is missing, or one bug's report is
+    shown under another bug's finding, so the human compares the finding
+    with the wrong bug."""
+    sample = fixture(scratch, count=3, first_catches=(0, 1, 2), second_catches=())
+    pool = scratch / "pool.jsonl"
+    write_jsonl(pool, [
+        {"instance_id": row["bug"], "problem_statement": "REPORT-OF-%s" % row["bug"]} for row in sample
+    ])
+    out = scratch / "sheet.md"
+    gradesheet.write_sheet(scratch, out, size=3, seed=1, pool=pool)
+    sections = out.read_text(encoding="utf-8").split("<!-- finding: ")[1:]
+    assert len(sections) == 3
+    for section in sections:
+        bug = section.split(":", 1)[0]
+        assert "> REPORT-OF-%s" % bug in section
+        assert section.count("REPORT-OF-") == 1

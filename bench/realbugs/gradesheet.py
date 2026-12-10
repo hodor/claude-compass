@@ -6,7 +6,8 @@ finding. The pick holds every finding that any kept judge pass
 (DIR/judge-verdicts.jsonl and every DIR/judge-verdicts.N.jsonl) called a
 catch, then findings that every pass called an alarm, chosen at random with
 a fixed seed, until the sheet holds --size findings. The sheet shows each
-finding's bug, station, run, site, claim and the real fix, in a shuffled
+finding's bug report (from --pool), station, run, site, claim and the real
+fix, in a shuffled
 order, and never a judge verdict.
 
 `gradesheet.py read` reads the ticked sheet back and writes one row
@@ -98,8 +99,15 @@ def render(findings):
         "",
         "# Grade the judge's sample",
         "",
-        "Each section is one finding from a check on an attempt that still carries the bug.",
-        "Read the claim, then read the real fix. Tick one box per finding.",
+        "> [!IMPORTANT]",
+        "> Each section is one finding from a check. The check looked at a builder's attempt to fix a bug.",
+        "> The real fix's own test shows that the attempt still has the bug. You do not need to check that.",
+        ">",
+        "> Answer one question for each finding: does the finding describe the bug in the report?",
+        "> - Tick **Catch** when the finding names that bug, in any words.",
+        "> - Tick **Alarm** when the finding names a different problem, even a true one, or no problem.",
+        ">",
+        "> Open the real fix only when the report does not make the bug clear.",
         "",
     ]
     for number, finding in enumerate(findings, 1):
@@ -109,7 +117,10 @@ def render(findings):
             "## %d. %s %s, %s, run %s" % (number, project.split("-")[0], bug_number, STATION_NAMES.get(station, station), run),
             "",
             "<!-- finding: %s -->" % finding["finding_id"],
-            "Site: `%s:%s`" % (finding.get("file") or "?", finding.get("line") or "?"),
+            "> [!QUOTE]- The bug report",
+            _quote(finding.get("problem_statement") or "(no report text)"),
+            "",
+            "**The finding** at `%s:%s`:" % (finding.get("file") or "?", finding.get("line") or "?"),
             "",
             _quote(finding["claim"]),
             "",
@@ -156,13 +167,17 @@ def parse(text):
     return grades, problems
 
 
-def write_sheet(runs_dir, out, size, seed):
+def write_sheet(runs_dir, out, size, seed, pool=None):
     runs_dir = Path(runs_dir)
     sample = _read_jsonl(runs_dir / grade.SAMPLE_NAME)
     passes = [{row["finding_id"]: row["verdict"] for row in _read_jsonl(path)} for path in _verdict_files(runs_dir)]
     if not passes:
         raise SystemExit("no judge-verdicts file in %s" % runs_dir)
     by_id = {row["finding_id"]: row for row in sample}
+    if pool:
+        reports = {row["instance_id"]: row.get("problem_statement") for row in _read_jsonl(pool)}
+        for row in by_id.values():
+            row["problem_statement"] = reports.get(row["bug"])
     chosen = pick(sample, passes, size, seed)
     Path(out).write_text(render([by_id[i] for i in chosen]), encoding="utf-8", newline="\n")
     return chosen
@@ -183,12 +198,13 @@ def main(argv=None):
     w.add_argument("--out", required=True)
     w.add_argument("--size", type=int, default=60)
     w.add_argument("--seed", type=int, default=7)
+    w.add_argument("--pool", help="pool manifest whose rows carry each bug's problem_statement")
     r = sub.add_parser("read")
     r.add_argument("--runs", required=True)
     r.add_argument("--sheet", required=True)
     args = parser.parse_args(argv)
     if args.command == "write":
-        chosen = write_sheet(args.runs, args.out, args.size, args.seed)
+        chosen = write_sheet(args.runs, args.out, args.size, args.seed, args.pool)
         print("wrote %d findings to %s" % (len(chosen), args.out))
         return 0
     grades, problems = read_sheet(args.runs, args.sheet)
