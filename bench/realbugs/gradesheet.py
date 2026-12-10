@@ -92,6 +92,8 @@ def render(findings):
         "---",
         "title: \"Grade the judge's sample\"",
         "type: grading-sheet",
+        "status: active",
+        "summary: \"the human's grade of a sample of the judge's findings on the real-bug pilot; each finding gets one tick, catch or alarm\"",
         "---",
         "",
         "# Grade the judge's sample",
