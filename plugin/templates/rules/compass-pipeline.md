@@ -23,7 +23,7 @@ Write every document for a reader who has only the document - no memory of the c
 
 The test binds everything an agent writes, not only vault documents (code comments, test names, commit bodies, skill and agent text): the `obsidian` skill, file `writing-principles.md`, section "Scope of the reader test".
 
-The remaining writing principles and the fresh-eyes check every document passes before it is presented (a cheap sub-agent reads it holding only the document and these rules; brevity and the human's captured words, research length, ornamental test, summaries, what a document carries, describing what IS, own authority, positive statements, consolidating decisions by topic, Simplified Technical English): the `obsidian` skill, file `writing-principles.md`. The forms (opening picture, callouts, embeds) and plain words a human reads: the `obsidian` skill, file `documents.md`, section "Documents the human reads".
+The remaining writing principles and the fresh-eyes check every document passes before it is presented (a cheap sub-agent reads it holding only the document and these rules; brevity and the human's captured words, research length, ornamental test, summaries, what a document carries, describing what IS, own authority, positive statements, consolidating decisions by topic): the `obsidian` skill, file `writing-principles.md`. The forms (opening picture, callouts, embeds) and plain words a human reads: the `obsidian` skill, file `documents.md`, section "Documents the human reads".
 
 Rules default to judgment - an agent's value is deciding what is better in context. MUST is reserved for true invariants: the Data rule, the human's gates.
 
@@ -31,7 +31,7 @@ Rules default to judgment - an agent's value is deciding what is better in conte
 
 Conversation output is never the record - logs, reports, and vault files are. On every surface (agent reports, skill output, hook-triggered passes, relays to the human):
 
-- Write in Simplified Technical English: the `obsidian` skill, file `writing-principles.md`, section "Simplified Technical English".
+- Write the last message of a turn, the one that explains to the human, in Simplified Technical English: the `obsidian` skill, file `writing-principles.md`, section "Simplified Technical English".
 - Lead with the outcome. One line per fact.
 - Relay a subagent's result as its one-line summary, never its narration.
 - Never restate in conversation what a log or file already holds.

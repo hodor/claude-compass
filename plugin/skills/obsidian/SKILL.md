@@ -88,5 +88,5 @@ The rest of the skill sits in files beside this one. Read the one a task needs b
 | `templates.md` | Document templates: Spec, Research, Plan, Lesson, Handoff, Decision (ADR) | writing a new document of one of those types |
 | `documents.md` | Decision bullets (the D-NN convention); Documents the human reads, with A view an agent writes and Plain words | citing or recording a decision, or writing a document a person reads and decides on |
 | `vault-layout.md` | Math (LaTeX); File naming and numbering; Hierarchical specs and plans, with Children and Scope notes; Unit folders, with bare and path-qualified links and where a new artifact goes; Facet tags; Vault search patterns | creating or placing a file, numbering it, linking across folders, tagging, or searching the vault |
-| `writing-principles.md` | Sentence-level writing principles, Simplified Technical English and the fresh-eyes check | writing the prose of any document |
+| `writing-principles.md` | Sentence-level writing principles, the fresh-eyes check, and Simplified Technical English for the message that explains a result | writing the prose of any document |
 | `path-qualified-links.md` | Resolving, authoring and ambiguity of path-qualified links | linking to a workstream-folder artifact or one below a topic folder |
