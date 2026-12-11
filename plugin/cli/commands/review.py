@@ -7,7 +7,7 @@ visual md interface and wait for the verdict.
 
 `review <file>...` writes one request (see `reviewlib`) for the files in the
 order given, delivers it to the review surface selected for the vault (see
-`reviewlib.selected_surface` and `review_surfaces`), and waits. Every file must be committed, sit in the same
+`reviewlib.selected_surface` and `review_surfaces`), and waits. Every file must be committed or ignored by git, sit in the same
 `.compass` vault and the same git repository, and be shown by the same
 surface; the first file that fails names the refusal. A repeated path counts
 once. With several files the request also carries `session` (the
@@ -89,7 +89,10 @@ A new review of a document still unanswered in a several-document review
 moves only that document: `<id>.moved.<i>` marks it settled there, and the
 review's other documents stay open.
 
-A document goes out only when it is committed: one with uncommitted changes,
+A document goes out when it is committed, and a document git ignores goes out
+as it is, since an ignored path has no commit of its own and cannot acquire
+one the normal way; the request then records HEAD as the commit its report
+diffs against. One with uncommitted changes, one untracked and not ignored,
 one outside a git repository, a repository with no commits, and a machine
 without git all print `not configured: <why>`.
 
