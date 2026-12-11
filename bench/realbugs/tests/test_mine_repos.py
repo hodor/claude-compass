@@ -13,6 +13,11 @@ the first run, so the miner searches a named list of repositories instead:
   secondary rate limit reply backs off one pause and retries the query once,
   and a repository that stays rate-limited stops the search, which returns
   what it mined.
+- A search that fails for one repository (a rename or a move, for example)
+  is written as a skip naming the repository and the gh error, and the next
+  repository is still searched; a failure beyond one repository (gh missing,
+  gh not logged in, a spent rate limit or a down network) still stops the
+  run. The summary line counts stopped and failed repository searches apart.
 - `--target N` stops the search once N candidates are kept.
 - `verify --commands-from FILE` reads each repository's install and test
   command strings from the same live-repos.json shape, and a repository with
@@ -122,6 +127,10 @@ if len(args) >= 2 and args[:2] == ["search", "prs"]:
     failures = data.get("search_failures", {}).get(repo, 0)
     if search_calls_for(repo) <= failures:
         print("HTTP 403: you have exceeded a secondary rate limit", file=sys.stderr)
+        raise SystemExit(1)
+    error = data.get("search_errors", {}).get(repo)
+    if error:
+        print(error, file=sys.stderr)
         raise SystemExit(1)
     emit(data.get("search_by_repo", {}).get(repo, []))
 if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
@@ -276,17 +285,19 @@ def kept_pr(number, repo="owner/name", *, issue=None):
     )
 
 
-def repos_data(prs_by_repo, *, failures=None, rate_limit=None):
+def repos_data(prs_by_repo, *, failures=None, rate_limit=None, errors=None):
     """The fake gh data for the paced search.
 
     search_by_repo answers each repository's search with its rows; the pr,
     issue and files maps are keyed repo/number, so two repositories may
-    carry the same pull request number.
+    carry the same pull request number. search_errors makes a repository's
+    search fail with the given stderr text.
     """
     data = {
         "rate_limit": {"resources": {"search": {"remaining": 10}}},
         "search_by_repo": {},
         "search_failures": {},
+        "search_errors": {},
         "pr": {},
         "issue": {},
         "files": {},
@@ -305,13 +316,15 @@ def repos_data(prs_by_repo, *, failures=None, rate_limit=None):
             data["files"][f"{repo}/{number}"] = pr["files"]
     if failures is not None:
         data["search_failures"].update(failures)
+    if errors is not None:
+        data["search_errors"].update(errors)
     if rate_limit is not None:
         data["rate_limit"] = rate_limit
     return data
 
 
 def run_candidates(scratch, data, monkeypatch, *, repos_list=None, pause=0.0,
-                   target=None, sleeps=None):
+                   target=None, sleeps=None, progress=None):
     """Run mine.candidates against the fake gh; returns (rows, skips, log)."""
     script = scratch / "fake-gh.py"
     script.write_text(FAKE_GH, encoding="utf-8")
@@ -321,6 +334,8 @@ def run_candidates(scratch, data, monkeypatch, *, repos_list=None, pause=0.0,
     kwargs = {"repos_list": repos_list, "pause": pause, "target": target}
     if sleeps is not None:
         kwargs["sleep"] = sleeps
+    if progress is not None:
+        kwargs["progress"] = progress
     rows, skips = mine.candidates([sys.executable, str(script)], **kwargs)
     log = []
     if log_path.exists():
@@ -446,6 +461,166 @@ def test_a_rate_limited_search_backs_off_retries_once_then_stops_cleanly(scratch
         f"each rate-limited repository gets exactly one retry: {repos_searched!r}"
     )
     assert sleeps == [1.0, 1.0, 1.0], f"the backoff slept the wrong pattern: {sleeps!r}"
+
+
+def test_a_failed_repository_search_is_skipped_and_the_next_repository_still_runs(
+        scratch, monkeypatch):
+    """Adversarial where: one repository's search fails because the
+    repository was renamed or moved, and the failure ends the whole run so
+    the other repositories are never searched. The middle repository fails
+    with the rename message; the first and last must still be mined, the
+    failed search must be one skip naming the repository and the gh error,
+    it must not be retried, and progress must save the skip."""
+    issue_a = gh_issue(21, "2026-07-15T08:00:00Z", "Problem for issue 21")
+    issue_c = gh_issue(23, "2026-07-15T08:00:00Z", "Problem for issue 23")
+    repos_list = {
+        "owner/a": {"subjects": 3, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/c": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }
+    error = "GraphQL: The listed users and repositories cannot be searched"
+    data = repos_data(
+        {
+            "owner/a": [kept_pr(1, repo="owner/a", issue=issue_a)],
+            "owner/b": [],
+            "owner/c": [kept_pr(3, repo="owner/c", issue=issue_c)],
+        },
+        errors={"owner/b": error},
+    )
+    saved = []
+    rows, skips, log = run_candidates(
+        scratch, data, monkeypatch, repos_list=repos_list,
+        progress=lambda r, s: saved.append((len(r), len(s))),
+    )
+    assert [row["instance_id"] for row in rows] == ["owner__a-21", "owner__c-23"], (
+        f"the failed search stopped the repositories after it: {rows!r}"
+    )
+    failures = [skip for skip in skips if skip.get("kind") == "repository-failed"]
+    assert len(failures) == 1 and failures[0]["repo"] == "owner/b", (
+        f"the failed search was not one skip naming its repository: {skips!r}"
+    )
+    assert error in str(failures[0]["reason"]), (
+        f"the skip does not name the gh error: {failures[0]!r}"
+    )
+    searched = [call[call.index("--repo") + 1] for call in searches(log)]
+    assert searched == ["owner/a", "owner/b", "owner/c"], (
+        f"the failed repository must be searched once and the run go on: {searched!r}"
+    )
+    assert (1, 1) in saved, (
+        f"progress did not save the failed search's skip: {saved!r}"
+    )
+
+
+def test_the_candidates_cli_records_and_counts_a_failed_repository_search(
+        scratch, monkeypatch, capsys):
+    """Adversarial where: the CLI drops the failed search's skip from the
+    skips file, or folds it into the pull request count so the summary hides
+    that a repository was never read. One failing repository and one good
+    one: the CLI must exit 0, write one failed-search skip naming the gh
+    error, mine the good repository, and report one failed repository
+    search apart from zero stopped ones."""
+    issue = gh_issue(61, "2026-07-15T08:00:00Z", "Problem for issue 61")
+    repos_file = scratch / "live-repos.json"
+    write(repos_file, json.dumps({
+        "owner/bad": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/good": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }, ensure_ascii=False))
+    error = "HTTP 404: Not Found (the repository owner/bad was renamed)"
+    data = repos_data(
+        {"owner/good": [kept_pr(1, repo="owner/good", issue=issue)]},
+        errors={"owner/bad": error},
+    )
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    monkeypatch.setenv("FAKE_GH_LOG", str(scratch / "gh.log"))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    out = scratch / "mined-rows.jsonl"
+    skips_path = scratch / "mined-rows.skips.jsonl"
+    rc = mine.main([
+        "candidates", "--out", str(out), "--repos-list", str(repos_file),
+        "--pause", "0", "--gh", sys.executable, str(script),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0, f"a repository-specific failure failed the CLI: rc={rc} {captured.err!r}"
+    rows = [
+        json.loads(line)
+        for line in out.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert [row["instance_id"] for row in rows] == ["owner__good-61"], (
+        f"the good repository was not mined: {rows!r}"
+    )
+    skips = [
+        json.loads(line)
+        for line in skips_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(skips) == 1 and skips[0].get("kind") == "repository-failed", (
+        f"the skips file: {skips!r}"
+    )
+    assert skips[0]["repo"] == "owner/bad", f"the skip's repository: {skips[0]!r}"
+    assert error in str(skips[0]["reason"]), f"the skip's reason: {skips[0]!r}"
+    assert "1 repository searches failed" in captured.out, (
+        f"the summary does not count the failed search: {captured.out!r}"
+    )
+    assert "0 repository searches stopped" in captured.out, (
+        f"the summary counts a failed search as a stopped one: {captured.out!r}"
+    )
+    assert error in captured.err, (
+        f"the failed search was not reported to the operator: {captured.err!r}"
+    )
+
+
+def test_a_logged_out_search_failure_stops_the_run(scratch, monkeypatch):
+    """Adversarial where: gh not being logged in is recorded as one
+    repository's skip, so the run carries on against a gh that can read no
+    repository and reports a successful run with every query skipped. The
+    first search fails with the gh auth login message: candidates must raise
+    RuntimeError naming it and no later repository may be searched."""
+    repos_list = {
+        "owner/a": {"subjects": 2, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 1, "install": [], "test": ["pytest"]},
+    }
+    data = repos_data(
+        {"owner/a": [], "owner/b": []},
+        errors={
+            "owner/a": "To get started with GitHub CLI, please run: gh auth login",
+        },
+    )
+    script = scratch / "fake-gh.py"
+    script.write_text(FAKE_GH, encoding="utf-8")
+    log_path = scratch / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
+    with pytest.raises(RuntimeError) as caught:
+        mine.candidates([sys.executable, str(script)], repos_list=repos_list)
+    assert "auth login" in str(caught.value), (
+        f"the stop does not name the logged-out gh: {caught.value!r}"
+    )
+    log = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    searched = [
+        entry["argv"][entry["argv"].index("--repo") + 1]
+        for entry in log
+        if len(entry["argv"]) >= 2 and entry["argv"][:2] == ["search", "prs"]
+    ]
+    assert searched == ["owner/a"], (
+        f"the run searched past a logged-out gh: {searched!r}"
+    )
+
+
+def test_a_missing_gh_command_stops_the_run(monkeypatch):
+    """Adversarial where: a missing gh binary is recorded as one
+    repository's skip and every repository is silently skipped. candidates
+    must raise RuntimeError naming the command that cannot be run."""
+    repos_list = {"owner/a": {"subjects": 1, "install": [], "test": ["pytest"]}}
+    with pytest.raises(RuntimeError) as caught:
+        mine.candidates(
+            ["definitely-not-a-real-gh-command-for-tests"], repos_list=repos_list,
+        )
+    assert "cannot be run" in str(caught.value), (
+        f"a missing gh was treated as the run's own failure: {caught.value!r}"
+    )
 
 
 def test_the_run_stops_at_the_target_count_of_kept_candidates(scratch, monkeypatch):

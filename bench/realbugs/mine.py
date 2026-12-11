@@ -13,8 +13,12 @@ The search runs one repository at a time, `gh search prs --repo owner/name
 --merged --created >cutoff`, largest repositories first, with a pause
 between queries and one backoff and retry on a 403 or secondary rate limit
 reply; a repository that stays rate-limited stops the search and the run
-keeps what it mined. Without a repository list the miner falls back to one
-global search across public Python repositories.
+keeps what it mined. Any other failed search belongs to that one repository:
+it is written as a skip naming the repository and the gh error, and the next
+repository is searched. A failure beyond one repository (gh missing, gh not
+logged in, a spent rate limit or a down network) still stops the run. Without
+a repository list the miner falls back to one global search across public
+Python repositories.
 
     python bench/realbugs/mine.py candidates \\
         --repos-list bench/runs/realbugs/live-repos.json \\
@@ -78,6 +82,16 @@ NETWORK_MARKERS = (
 # Seconds slept between one repository's search and the next, and the
 # backoff before the single retry of a rate-limited search.
 SEARCH_PAUSE = 10.0
+
+# The stderr markers of a failed repository search that is not that one
+# repository's problem: gh cannot authenticate, the search budget is spent,
+# or the network itself is down. Such a failure stops the run; any other
+# failure belongs to the one repository and is recorded as a skip.
+GLOBAL_SEARCH_FAILURE_MARKERS = (
+    "authentication", "authenticate", "auth login", "gh auth",
+    "not logged in", "logged into", "bad credentials", "http 401",
+    "unauthorized", "gh_token", "403", "rate limit",
+) + NETWORK_MARKERS
 
 # The install commands a repository with no install command in the
 # live-repos list runs: an editable install with the package's test extras.
@@ -287,6 +301,38 @@ def _repository_stop(repo, error):
     }
 
 
+def _repository_failure(repo, error):
+    """One skip record for a repository whose search failed."""
+    return {
+        "kind": "repository-failed",
+        "repo": repo,
+        "reason": f"repository {repo}: its search failed ({error}), so the "
+                  f"miner skipped it and searched the next repository",
+    }
+
+
+def _is_global_search_failure(error):
+    """True when a failed search names a failure beyond one repository.
+
+    A missing gh, a logged-out gh, a spent search budget or a down network
+    stops the run; every other failure is recorded against its repository.
+    """
+    text = str(error or "").lower()
+    return any(marker in text for marker in GLOBAL_SEARCH_FAILURE_MARKERS)
+
+
+def _skip_failed_search(repo, error, skips):
+    """Record a failed search of one repository as a skip; None.
+
+    A failure that is not that repository's own raises instead, so the run
+    stops rather than reporting success over repositories it never read.
+    """
+    if _is_global_search_failure(error):
+        raise error
+    skips.append(_repository_failure(repo, error))
+    return None
+
+
 def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, target):
     """Mine the pull requests of one search into rows and skips.
 
@@ -481,7 +527,12 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
     time.sleep, so a test can pass its own sleeper. A 403 or secondary rate
     limit reply backs off one pause and retries the query once; a repository
     that stays rate-limited stops the search, its `kind: repository` skip
-    record names it, and the run keeps what it mined. `progress`, when
+    record names it, and the run keeps what it mined. Any other failed search
+    is that one repository's problem: it is recorded as a `kind:
+    repository-failed` skip naming the repository and the gh error, and the
+    search moves on to the next repository. A failure beyond one repository
+    (gh missing, gh not logged in, a spent rate limit or a down network)
+    still stops the run with RuntimeError. `progress`, when
     given, is called with the rows and skips so far after each repository,
     so a run cut short keeps what it mined. A pull request whose detail,
     issue or files cannot be read is a skip naming the failure. The search stops as
@@ -504,7 +555,8 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
     before the cutoff, changing no test file or no source file, carrying a
     changed file whose diff has no readable filename, or an issue an earlier
     pull request already mined; a repository stop record carries
-    `kind: repository`.
+    `kind: repository`, and a repository whose search failed carries
+    `kind: repository-failed`.
     """
     if sleep is None:
         sleep = time.sleep
@@ -545,6 +597,14 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
             except SearchRateLimited:
                 skips.append(_repository_stop(repo, error))
                 break
+            except RuntimeError as failure:
+                search = _skip_failed_search(repo, failure, skips)
+        except RuntimeError as failure:
+            search = _skip_failed_search(repo, failure, skips)
+        if search is None:
+            if progress is not None:
+                progress(rows, skips)
+            continue
         reached = _mine_pull_requests(
             gh_command, search, cutoff, seen_issues, rows, skips, target,
         )
@@ -1223,15 +1283,22 @@ def main(argv=None):
                 pause=args.pause, target=args.target, progress=save,
             )
             save(rows, skips)
-            pull_skips = sum(1 for skip in skips if skip.get("kind") != "repository")
-            repo_stops = len(skips) - pull_skips
+            pull_skips = sum(
+                1 for skip in skips
+                if skip.get("kind") not in ("repository", "repository-failed")
+            )
+            repo_stops = sum(1 for skip in skips if skip.get("kind") == "repository")
+            repo_failures = sum(
+                1 for skip in skips if skip.get("kind") == "repository-failed"
+            )
             print(
                 f"mine: {len(rows)} candidates kept, {pull_skips} pull "
-                f"requests skipped, {repo_stops} repository searches stopped; "
+                f"requests skipped, {repo_stops} repository searches stopped, "
+                f"{repo_failures} repository searches failed; "
                 f"rows in {args.out}, skips in {skips_path}"
             )
             for skip in skips:
-                if skip.get("kind") == "repository":
+                if skip.get("kind") in ("repository", "repository-failed"):
                     print(f"mine: {skip['reason']}", file=sys.stderr)
             return 0
         verdicts_path = (
