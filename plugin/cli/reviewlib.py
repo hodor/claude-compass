@@ -12,8 +12,9 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `project`, the name of the folder holding the vault. `return` asks the
   surface to step aside after the verdict, set when it did not have focus
   as the request was made. `commit` is the full sha of the git HEAD the
-  document was committed at when the request went out; the changes made
-  during the review are everything that differs from it.
+  request was sent at; the changes made during the review are everything that
+  differs from it. A document git ignores has no commit of its own, so its
+  request still records HEAD and its report simply differs from it in nothing.
 - `<id>.verdict.json`, written by the surface on the human's answer:
   `{"id", "file", "verdict": "approved"|"changes", "notes", "at"}`, plus
   three optional lists: `comments`, `{"file", "note"}` entries for notes the
@@ -499,17 +500,23 @@ def repo_of(document, label=None):
 
 
 def committed_head(root, rel, label=None):
-    """The full sha of HEAD when `rel` (a path from `root`) is tracked and
-    equals its committed content in both the index and the worktree; raises
-    `GitUnavailable` naming the problem otherwise, `label` being how it
-    names the document."""
+    """The full sha of HEAD for `rel` (a path from `root`) when it is tracked
+    and equals its committed content in both the index and the worktree, or
+    when git ignores it: an ignored path has no commit of its own, so it is
+    reviewed as it is and the sha is only the baseline the review report
+    diffs against. Raises `GitUnavailable` naming the problem otherwise,
+    `label` being how it names the document."""
     status = _git(root, "--literal-pathspecs", "status", "--porcelain", "-z",
                   "--untracked-files=all", "--", rel)
     if status.returncode != 0:
         raise GitUnavailable(f"git status failed: {_text(status.stderr).strip()}")
-    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
-    if status.stdout or tracked.returncode != 0:
+    if status.stdout:
         raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
+    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
+    if tracked.returncode != 0:
+        ignored = _git(root, "check-ignore", "--quiet", "--", "./" + rel)
+        if ignored.returncode != 0:
+            raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
     head = _git(root, "rev-parse", "--verify", "HEAD")
     sha = _text(head.stdout).strip()
     if head.returncode != 0 or not sha:
