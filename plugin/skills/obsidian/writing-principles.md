@@ -24,7 +24,7 @@ Compass documents should be a pleasure to read. Easy to read, short, sweet. Long
 
 ## Simplified Technical English
 
-Text a human reads follows Simplified Technical English (ASD-STE100): replies in conversation, Markdown documents, reports and review pages. The rules:
+The last message of a turn, the one that explains a result, a finding or a choice to the human, follows Simplified Technical English (ASD-STE100). Documents, reports, review pages and agent output follow the other principles in this file. The rules:
 
 - One topic per sentence. One instruction per sentence.
 - An instruction has 20 words or fewer. A description has 25 words or fewer.
@@ -43,7 +43,7 @@ Some text keeps its own words: the human's captured words, quotations, code, com
 
 ## Fresh-eyes check
 
-Before presenting any document, have fresh eyes read it: a cheap sub-agent holding only the document and these rules, never the conversation. A sentence the fresh reader cannot justify from the document alone is conversation residue; it goes. The fresh reader also marks each sentence that breaks a Simplified Technical English rule, and the writer rewrites it.
+Before presenting any document, have fresh eyes read it: a cheap sub-agent holding only the document and these rules, never the conversation. A sentence the fresh reader cannot justify from the document alone is conversation residue; it goes.
 
 ## Indexing a new vault document
 
