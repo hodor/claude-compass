@@ -17,10 +17,14 @@ path, since Obsidian leaves a card naming the old path when a note is
 renamed outside the app; the canvas is never created and its other bytes
 stay as they were. Vault health is reported last.
 
-The destination must already exist inside the same type dir as each
-artifact: the type dir itself, or a domain folder (its own `index.md`
-present) at any depth, at the vault root or inside a unit. The whole
-operation is refused - exit 1, zero changes - on a missing or non-domain
+An artifact is a file, a folder artifact named by its folder or its
+`index.md`, or a grouping folder with no `index.md` of its own: a whole
+folder moves with its members and every descendant inherits the folder's
+new path in its link identity. The destination must already exist inside
+the same type dir as each artifact: the type dir itself, or a domain
+folder (its own `index.md` present) at any depth, at the vault root or
+inside a unit. The whole operation is refused - exit 1, zero changes -
+on a missing or non-domain
 destination, a name collision at the destination, an ambiguous or
 unresolvable artifact, a cross-type-dir move, a folder moved into its own
 subtree, or an artifact already sitting in the destination.
@@ -34,7 +38,7 @@ import sys
 import vaultlib
 from commands import sync as sync_command
 from commands.canvas import CANVAS_NAME
-from commands.make_unit import _report_vault_health, _resolve_one
+from commands.make_unit import _report_vault_health
 from commands.promote import git_mv
 
 WIKILINK = re.compile(r"\[\[([^\]]+)\]\]")
@@ -78,16 +82,41 @@ def _check_dest(vault_root, dest_rel, layout):
     return dest, parts[root_segments - 1], None
 
 
+def _resolve_artifact(vault_root, arg, resolve):
+    """Resolve one artifact argument into the file or folder the move
+    carries.
+
+    A vault-relative path names a file, a folder artifact by its folder or
+    its `index.md`, or a grouping folder by the folder itself; any other
+    name resolves through the vault's wikilink resolution map. Returns
+    `(node, error)` with exactly one side set; a folder artifact resolves
+    to its folder, since the folder is what moves.
+    """
+    norm = arg.replace("\\", "/").strip("/")
+    direct = vault_root / norm
+    if direct.is_file():
+        return (direct.parent if direct.name == "index.md" else direct), None
+    if direct.is_dir():
+        return direct, None
+    name = norm[:-3] if norm.endswith(".md") else norm
+    paths = resolve.get(name, [])
+    if len(paths) > 1:
+        return None, f"ambiguous: {arg} -> " + ", ".join(sorted(paths))
+    if not paths:
+        return None, f"not found: {arg}"
+    path = vault_root / paths[0]
+    return (path.parent if path.name == "index.md" else path), None
+
+
 def _plan_moves(vault_root, artifact_args, dest, dest_type, layout, resolve):
     """Resolve every artifact argument into a `(node, dest_node)` move.
     Returns (moves, problems); any problem refuses the whole operation."""
     moves, problems, seen = [], [], set()
     for arg in artifact_args:
-        path, error = _resolve_one(vault_root, arg, resolve)
+        node, error = _resolve_artifact(vault_root, arg, resolve)
         if error:
             problems.append(error)
             continue
-        node = path.parent if path.name == "index.md" else path
         parts = node.relative_to(vault_root).parts
         root_segments = _type_root(vault_root, parts, layout)
         if root_segments == 0 or len(parts) <= root_segments:
