@@ -238,6 +238,97 @@ class FolderMoveTests(MoveFixture):
         self.assertIn("[[specs/net/SPEC-003-pack/index|Pack]]", research)
 
 
+class GroupingFolderMoveTests(MoveFixture):
+    """A folder with no `index.md` of its own is an artifact too: it moves
+    whole, its members keep their names under the new parent, and every
+    inbound link that spells the folder path follows."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("research/syncsketch/index.md", domain_body("syncsketch"))
+        self.write("research/old-group/R-001-a.md", spec_body("A", "a thing"))
+        self.write("research/old-group/sub/R-002-b.md", spec_body("B", "b thing"))
+        self.write("research/old-group-extra/R-999-z.md", spec_body("Z", "z thing"))
+        self.write("research/R-000-notes.md", (
+            "---\ntitle: N\ntype: research\nstatus: done\narea: w\ntags: [x]\n"
+            'summary: "n"\ncreated: 2026-08-30\nupdated: 2026-08-30\n---\n\n'
+            "Member [[research/old-group/R-001-a]] and nested "
+            "[[research/old-group/sub/R-002-b|the b]] and stem "
+            "[[R-001-a]].\nLookalike [[research/old-group-extra/R-999-z]] "
+            "stays. Quoted `[[research/old-group/R-001-a]]` stays.\n"
+        ))
+
+    def test_grouping_folder_moves_with_members_and_rewrites_links(self):
+        """Adversarial where: a resolver that only accepts a folder through
+        its `index.md` reports `not found`; a move that carries only the
+        folder's own files leaves nested children behind; and a prefix
+        rewrite without a segment boundary rewrites the lookalike folder."""
+        code, out, err = self.run_cmd(
+            ["research/old-group", "research/syncsketch", "--apply"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.root / "research" / "old-group").exists())
+        moved = self.root / "research" / "syncsketch" / "old-group"
+        self.assertTrue((moved / "R-001-a.md").is_file())
+        self.assertTrue((moved / "sub" / "R-002-b.md").is_file())
+        self.assertTrue(
+            (self.root / "research" / "old-group-extra" / "R-999-z.md").is_file())
+        notes = self.read("research/R-000-notes.md")
+        self.assertIn("[[research/syncsketch/old-group/R-001-a]]", notes)
+        self.assertIn(
+            "[[research/syncsketch/old-group/sub/R-002-b|the b]]", notes)
+        self.assertIn("stem [[R-001-a]]", notes)
+        self.assertIn("Lookalike [[research/old-group-extra/R-999-z]]", notes)
+        self.assertIn("Quoted `[[research/old-group/R-001-a]]` stays.", notes)
+        self.assertIn("moved 1 artifact(s)", out)
+
+    def test_grouping_folder_dry_run_changes_nothing(self):
+        before = self.read("research/R-000-notes.md")
+        code, out, _ = self.run_cmd(["research/old-group", "research/syncsketch"])
+        self.assertEqual(code, 0)
+        self.assertIn("would move 1 artifact(s)", out)
+        self.assertTrue((self.root / "research" / "old-group" / "R-001-a.md").is_file())
+        self.assertEqual(self.read("research/R-000-notes.md"), before)
+
+    def test_empty_grouping_folder_moves(self):
+        """Adversarial where: a folder that git never tracked has no member
+        to move one by one, so an operation built only on tracked files
+        refuses or leaves the empty folder behind."""
+        (self.root / "research" / "empty-group").mkdir()
+        code, _, err = self.run_cmd(
+            ["research/empty-group", "research/syncsketch", "--apply"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.root / "research" / "empty-group").exists())
+        self.assertTrue(
+            (self.root / "research" / "syncsketch" / "empty-group").is_dir())
+
+    def test_tracked_grouping_folder_moves_through_git(self):
+        """Adversarial where: a folder the index already knows is moved
+        file by file instead of with `git mv`, or the untracked files beside
+        the tracked ones are left behind."""
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        import subprocess
+        subprocess.run(["git", "init", "-q"], cwd=str(self.project),
+                       check=True, capture_output=True)
+        subprocess.run(["git", "add", ".compass/research/old-group"],
+                       cwd=str(self.project), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=T", "-c", "user.email=t@example.com",
+             "commit", "-q", "-m", "seed"],
+            cwd=str(self.project), check=True, capture_output=True)
+        code, _, err = self.run_cmd(
+            ["research/old-group", "research/syncsketch", "--apply"])
+        self.assertEqual(code, 0, err)
+        moved = self.root / "research" / "syncsketch" / "old-group"
+        self.assertTrue((moved / "R-001-a.md").is_file())
+        self.assertTrue((moved / "sub" / "R-002-b.md").is_file())
+        self.assertFalse((self.root / "research" / "old-group").exists())
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=str(self.project),
+            check=True, capture_output=True, text=True)
+        self.assertIn("R  .compass/research/old-group/", status.stdout)
+
+
 class RefusalTests(MoveFixture):
     def setUp(self):
         super().setUp()
