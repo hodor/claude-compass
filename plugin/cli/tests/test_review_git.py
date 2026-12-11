@@ -284,10 +284,13 @@ class GitReview(GitReviewBase):
         self.assertEqual(request["commit"], before)
         self.assertEqual(request["file"], rel)
         self.put(proposal, "# Proposal\n\nBody changed.\n")
+        known = set(self.requests())
         code, out, _ = self.review(str(proposal), "--no-wait")
         self.assertEqual(code, 0, out)
         self.assertEqual(out.splitlines()[0].split()[0], "requested")
-        newest = self.requests()[-1]
+        fresh = [p for p in self.requests() if p not in known]
+        self.assertEqual(len(fresh), 1, fresh)
+        newest = fresh[0]
         self.assertNotEqual(newest, request_path)
         self.assertFalse(reviewlib.changes_path(newest).exists())
 
