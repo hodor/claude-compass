@@ -7,11 +7,16 @@ clamp, and the dispatch catch-all returns 1 on any exception.
 """
 
 import argparse
+import errno
 import os
 import sys
 
 EXIT_OK = 0
 EXIT_ERROR = 1
+
+# Error numbers a write to stdout reports when its reader is gone. A POSIX
+# pipe raises EPIPE (BrokenPipeError); a Windows pipe raises EINVAL instead.
+_READER_GONE_ERRNOS = (errno.EINVAL, errno.EPIPE)
 
 # (name, help) for every subcommand. Handlers live in `commands/<name>.py`
 # and expose `run(args)`; a command whose module is absent reports
@@ -164,6 +169,48 @@ def _escape_unencodable_output():
             pass
 
 
+class _GuardedOutput:
+    """Text stream proxy that raises BrokenPipeError when the reader of the
+    output is gone, whatever error number the platform reports for it.
+    Attribute reads pass through, so `.buffer`, `.encoding`, `.fileno` and
+    `.isatty` answer from the stream underneath."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def _translate(self, exc):
+        if exc.errno in _READER_GONE_ERRNOS:
+            return BrokenPipeError(exc.errno, exc.strerror)
+        return exc
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except OSError as exc:
+            raise self._translate(exc) from None
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        try:
+            return self._stream.flush()
+        except OSError as exc:
+            raise self._translate(exc) from None
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _guard_output():
+    """Point stdout and stderr at the guarded proxies, once per stream."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if not isinstance(stream, _GuardedOutput):
+            setattr(sys, name, _GuardedOutput(stream))
+
+
 def _reader_closed():
     """Exit quietly when stdout's reader has gone, as `| head -1` does after
     its line. Output still buffered is pointed at the null device, so the
@@ -178,6 +225,7 @@ def _reader_closed():
 
 def main(argv=None):
     _escape_unencodable_output()
+    _guard_output()
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         build_parser().print_help()
