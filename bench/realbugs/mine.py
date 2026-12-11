@@ -1253,7 +1253,7 @@ def _build_parser():
              "(default: <out>/verify-log.jsonl)",
     )
     verify_parser.add_argument(
-        "--root", default=str(sandbox.DEFAULT_ROOT),
+        "--root", default=str(sandbox.VERIFY_ROOT),
         help="marked root holding the throwaway copies (default: %(default)s)",
     )
     return parser

@@ -62,6 +62,10 @@ MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md")
 DEFAULT_ROOT = (
     Path("C:/compass-realbugs") if sys.platform == "win32" else Path("/var/tmp/compass-realbugs")
 )
+# The verifier's own marked root. Its startup sweep deletes every copy with
+# no progress line yet, so it must never share a root with a replay, whose
+# copies exist for a moment before their progress line is written.
+VERIFY_ROOT = DEFAULT_ROOT.with_name(DEFAULT_ROOT.name + "-verify")
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 FULL_COMMIT_HASH = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _HASH_BLOCK = 64 * 1024

@@ -1050,3 +1050,14 @@ def test_an_issue_closed_by_several_pull_requests_is_dropped_whole(scratch, monk
         assert any(str(80 + n) in reason and "#17" in reason for reason in reasons), (
             f"PR {80 + n} skipped without naming itself and the issue: {reasons!r}"
         )
+
+
+def test_verify_default_root_is_apart_from_the_replay_root():
+    """Adversarial where: verify's startup sweep shares the replay's root and
+    deletes a replay copy created a moment before its progress line."""
+    args = mine._build_parser().parse_args(
+        ["verify", "--rows", "r.jsonl", "--repos", "repos", "--commands-from", "c.json", "--out", "o"])
+    root = Path(args.root)
+    default_root = mine.sandbox.DEFAULT_ROOT
+    assert root != default_root
+    assert default_root not in root.parents and root not in default_root.parents
