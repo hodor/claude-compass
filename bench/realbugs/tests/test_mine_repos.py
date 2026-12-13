@@ -18,10 +18,14 @@ the first run, so the miner searches a named list of repositories instead:
   repository is still searched; a failure beyond one repository (gh missing,
   gh not logged in, a spent rate limit or a down network) still stops the
   run. The summary line counts stopped and failed repository searches apart.
-- `--target N` stops the search once N candidates are kept.
+- `--target N` stops the search once N candidates are kept, and
+  `--per-repo-max N` keeps at most N from any one repository so one large
+  repository cannot fill the target.
 - `verify --commands-from FILE` reads each repository's install and test
-  command strings from the same live-repos.json shape, and a repository with
-  no install command installs with `pip install -e .[test]`.
+  command strings from the same live-repos.json shape; a repository with no
+  install command gets the default installs computed from its copy's
+  pyproject.toml, and a copy whose `python -m pytest --version` fails is
+  skipped rather than rejected.
 
 Every test runs against a fake gh script and fixture git repositories under
 a temporary folder, never the network.
@@ -324,14 +328,17 @@ def repos_data(prs_by_repo, *, failures=None, rate_limit=None, errors=None):
 
 
 def run_candidates(scratch, data, monkeypatch, *, repos_list=None, pause=0.0,
-                   target=None, sleeps=None, progress=None):
+                   target=None, per_repo_max=None, sleeps=None, progress=None):
     """Run mine.candidates against the fake gh; returns (rows, skips, log)."""
     script = scratch / "fake-gh.py"
     script.write_text(FAKE_GH, encoding="utf-8")
     log_path = scratch / "gh.log"
     monkeypatch.setenv("FAKE_GH_LOG", str(log_path))
     monkeypatch.setenv("FAKE_GH_DATA", json.dumps(data))
-    kwargs = {"repos_list": repos_list, "pause": pause, "target": target}
+    kwargs = {
+        "repos_list": repos_list, "pause": pause, "target": target,
+        "per_repo_max": per_repo_max,
+    }
     if sleeps is not None:
         kwargs["sleep"] = sleeps
     if progress is not None:
@@ -653,6 +660,58 @@ def test_the_run_stops_at_the_target_count_of_kept_candidates(scratch, monkeypat
     )
 
 
+def test_per_repo_max_caps_each_repository_and_leaves_the_others(scratch, monkeypatch):
+    """Adversarial where: one large repository fills the whole target, so a
+    mining run over a few repositories measures one project only.
+    `--per-repo-max 2` over three repositories with five, three and two
+    candidates must keep two from each of the first two and both of the
+    last, skip the rest with a reason naming the limit, and still search
+    every repository."""
+    repos_list = {
+        "owner/a": {"subjects": 5, "install": [], "test": ["pytest"]},
+        "owner/b": {"subjects": 3, "install": [], "test": ["pytest"]},
+        "owner/c": {"subjects": 2, "install": [], "test": ["pytest"]},
+    }
+    data = repos_data({
+        "owner/a": [kept_pr(n, repo="owner/a") for n in range(1, 6)],
+        "owner/b": [kept_pr(n, repo="owner/b") for n in range(11, 14)],
+        "owner/c": [kept_pr(n, repo="owner/c") for n in range(21, 23)],
+    })
+    rows, skips, log = run_candidates(
+        scratch, data, monkeypatch, repos_list=repos_list, per_repo_max=2,
+    )
+    kept_per_repo = {}
+    for row in rows:
+        kept_per_repo[row["repo"]] = kept_per_repo.get(row["repo"], 0) + 1
+    assert kept_per_repo == {"owner/a": 2, "owner/b": 2, "owner/c": 2}, (
+        f"the per-repository cap did not hold: {kept_per_repo!r}"
+    )
+    assert len(rows) == 6, f"the kept rows: {rows!r}"
+    assert any("--per-repo-max" in str(skip.get("reason")) for skip in skips), (
+        f"the capped pull requests carry no skip naming the limit: {skips!r}"
+    )
+    repos_searched = [call[call.index("--repo") + 1] for call in searches(log)]
+    assert repos_searched == ["owner/a", "owner/b", "owner/c"], (
+        f"a repository was left unsearched after one repository filled its cap: "
+        f"{repos_searched!r}"
+    )
+
+
+def test_per_repo_max_zero_or_negative_is_an_error(scratch, capsys):
+    """Adversarial where: `--per-repo-max 0` silently keeps nothing, or a
+    negative value silently does nothing, so a run looks successful while
+    mining no candidate. Both must fail the run naming the option."""
+    for value in ("0", "-2"):
+        rc = mine.main([
+            "candidates", "--out", str(scratch / "rows.jsonl"),
+            "--per-repo-max", value,
+        ])
+        assert rc == 1, f"--per-repo-max {value} did not fail the run: rc={rc}"
+        assert "--per-repo-max" in capsys.readouterr().err, (
+            f"--per-repo-max {value} failed without naming the option"
+        )
+
+
 def test_a_spent_search_budget_stops_the_paced_search_before_any_query(scratch, monkeypatch):
     """Adversarial where: the paced mode skips the rate limit pre-check and
     searches against a spent budget. The fake gh reports zero search
@@ -840,29 +899,38 @@ def test_verify_skips_a_repository_with_no_test_command_in_the_commands_file(scr
     )
 
 
-def test_a_repository_without_an_install_command_installs_with_pip_editable_test_extras():
+def test_a_repository_without_an_install_command_defers_to_the_copy_pyproject():
     """Adversarial where: a repository with no install command in the
-    live-repos list is verified without installing, or installs without its
-    test extras, so the proving test fails for a missing dependency and a
-    valid row is silently rejected. The default install must be
-    pip install -e .[test], a missing install key must default the same way,
-    and each shell command string must split into its argv list."""
+    live-repos list is installed with a fixed command that knows nothing
+    about its pyproject, so its test dependency group never reaches the copy
+    and the proving test fails for a missing pytest. A repository with no
+    install command must return None for its install list, so the copy
+    decides; a missing install key must do the same, and an explicit install
+    list must pass through unchanged."""
     install, test = mine._repository_commands(
         {"install": [], "test": ["pytest -rA"]},
     )
-    assert install == [["pip", "install", "-e", ".[test]"]], (
-        f"the default install: {install!r}"
+    assert install is None, (
+        f"a missing install command must defer to the copy: {install!r}"
     )
     assert test == [["pytest", "-rA"]], f"the test command split: {test!r}"
     install, test = mine._repository_commands(
         {"test": ["pytest -q", 'pytest -m "not slow"']},
     )
-    assert install == [["pip", "install", "-e", ".[test]"]], (
+    assert install is None, (
         f"a missing install key must default the same way: {install!r}"
     )
     assert test == [["pytest", "-q"], ["pytest", "-m", "not slow"]], (
         f"the split: {test!r}"
     )
+    install, test = mine._repository_commands({
+        "install": ["pip install -e .", "pip install -r requirements-dev.txt"],
+        "test": ["pytest"],
+    })
+    assert install == [
+        ["pip", "install", "-e", "."],
+        ["pip", "install", "-r", "requirements-dev.txt"],
+    ], f"the explicit install commands changed: {install!r}"
     assert mine._repository_commands({"test": []}) is None, "an empty test list must skip"
     assert mine._repository_commands(None) is None, "a missing repository must skip"
     assert mine._repository_commands("not a record") is None, "a non-record must skip"
@@ -877,6 +945,95 @@ def test_a_repository_without_an_install_command_installs_with_pip_editable_test
         f"a bare string where the command list belongs must fail: {caught.value!r}"
     )
 
+
+def test_the_default_install_is_computed_from_the_copy_pyproject(scratch):
+    """Adversarial where: the default install is one fixed command, so a
+    project that declares its test tools in PEP 735 [dependency-groups] or
+    in pdm's [tool.pdm.dev-dependencies] never gets pytest and its proving
+    test fails for a missing module, a harness failure recorded as a real
+    rejection. Each pyproject shape must produce its own command list, and
+    an editable or local path pdm entry must stay out of pip's arguments."""
+    cases = {
+        "test-extra": (
+            "[project]\n"
+            'name = "demo"\n'
+            "[project.optional-dependencies]\n"
+            'test = ["pytest>=7"]\n',
+            [["pip", "install", "--upgrade", "pip"],
+             ["pip", "install", "-e", ".[test]"]],
+        ),
+        "dependency-groups": (
+            "[dependency-groups]\n"
+            'lint = ["ruff"]\n'
+            'test = ["pytest>=7", {include-group = "lint"}]\n',
+            [["pip", "install", "--upgrade", "pip"],
+             ["pip", "install", "-e", "."],
+             ["pip", "install", "--group", "test"]],
+        ),
+        "pdm-dev-dependencies": (
+            "[tool.pdm.dev-dependencies]\n"
+            'test = ["pytest>=7", "-e .", "./localpkg", "mypy"]\n',
+            [["pip", "install", "--upgrade", "pip"],
+             ["pip", "install", "-e", "."],
+             ["pip", "install", "pytest>=7", "mypy"]],
+        ),
+        "none": (
+            "[project]\n"
+            'name = "demo"\n',
+            [["pip", "install", "--upgrade", "pip"],
+             ["pip", "install", "-e", "."]],
+        ),
+    }
+    for name, (pyproject, expected) in cases.items():
+        copy = scratch / name
+        write(copy / "pyproject.toml", pyproject)
+        commands = mine._default_install_commands(copy)
+        assert commands == expected, f"the {name} installs: {commands!r}"
+    missing = scratch / "no-pyproject"
+    missing.mkdir()
+    assert mine._default_install_commands(missing) == [
+        ["pip", "install", "--upgrade", "pip"],
+        ["pip", "install", "-e", "."],
+    ], "a copy without a pyproject must still get a plain editable install"
+
+
+def test_a_copy_without_pytest_is_skipped_with_the_runner_reason(scratch, monkeypatch):
+    """Adversarial where: the install commands succeed but never install
+    pytest, so the proving test's `No module named pytest` is read as the
+    bug not fixing itself and a valid row is rejected. After the install
+    commands and before the first test command, `python -m pytest --version`
+    fails in the copy's venv: the verdict must be skipped, with a reason
+    naming the missing test runner, never rejected."""
+    repo, base_sha, fix_patch, test_patch = build_fixture_repo(
+        scratch, "repos/owner__name", 1,
+    )
+    row = {
+        "instance_id": "owner__name-19", "repo": "owner/name",
+        "base_commit": base_sha, "patch": fix_patch, "test_patch": test_patch,
+    }
+    def make_venv(copy):
+        venv = Path(copy) / ".venv"
+        venv.mkdir()
+        return venv
+
+    monkeypatch.setattr(mine, "_make_venv", make_venv)
+
+    def run(command, copy, venv):
+        return subprocess.CompletedProcess(
+            command, 1, "", "No module named pytest",
+        )
+
+    monkeypatch.setattr(mine, "_run", run)
+    root = scratch / "mine-root"
+    root.mkdir()
+    result = mine._verify_procedure(
+        row, scratch / "repos", root=root,
+        install_commands=[], test_commands=[["pytest", "{tests}"]],
+    )
+    assert result["verdict"] == "skipped", f"the verdict: {result!r}"
+    assert "test runner is not installed" in result["reason"], result
+    assert "pytest" in result["reason"], result
+    assert_no_copy_folders(root)
 
 
 def test_an_unreadable_linked_issue_skips_that_pull_request_and_the_search_goes_on(scratch, monkeypatch):
@@ -1249,6 +1406,8 @@ def test_a_pytest_run_that_tests_nothing_is_skipped_not_graded(scratch, monkeypa
     calls = []
 
     def run(command, copy, venv):
+        if "--version" in command:
+            return subprocess.CompletedProcess(command, 0, "pytest 8.0.0", "")
         calls.append(command)
         if stage == "before" or len(calls) > 1:
             return subprocess.CompletedProcess(command, code, "no tests ran", "")

@@ -142,7 +142,9 @@ python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl
   limit reply backs off one pause and retries the query once; a repository
   that stays rate-limited stops the search, the run keeps the candidates
   already mined, and the stop lands in the skips file. `--target N` stops
-  the search once N candidates are kept. Without `--repos-list` one global
+  the search once N candidates are kept; `--per-repo-max N` keeps at most N
+  from any one repository, so one large repository cannot fill `--target`.
+  Without `--repos-list` one global
   search across public Python repositories runs instead, the mode the paced
   search replaces.
 - A changed file under a `tests/` folder is a test file; every other changed
@@ -162,8 +164,17 @@ python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl
 - `--commands-from` names the same live-repos list file: each repository's
   `install` and `test` entries are shell command strings, split into argv
   lists and run in order with the copy as the working directory. A
-  repository the list gives no install command installs with
-  `pip install -e .[test]`, its test extras.
+  repository the list gives no install command gets the default installs
+  computed from its copy's `pyproject.toml` (read with `tomllib`): pip
+  upgraded, `pip install -e .[test]` when a `test` extra exists else
+  `pip install -e .`, then the `test`, `tests`, `testing` and `dev` groups
+  of PEP 735 `[dependency-groups]` through `pip install --group` and of
+  pdm's `[tool.pdm.dev-dependencies]` through `pip install`, with editable
+  and local path entries left out; pytest is installed last when it is
+  still missing. After the installs, a test command that runs pytest is
+  preceded by `python -m pytest --version`; a copy where that fails is
+  skipped with a reason naming the missing test runner, never rejected.
+  Repositories that name install commands keep exactly those commands.
 - Kept rows are written by `write_snapshot` as `--out/mined.jsonl`, one
   JSON object per line in the pool's snapshot format: `instance_id`
   (owner__name-issue), `repo`, `base_commit`, `patch`, `test_patch`,

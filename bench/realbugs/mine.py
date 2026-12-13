@@ -39,12 +39,14 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import date
 from pathlib import Path, PurePosixPath
 
@@ -93,9 +95,21 @@ GLOBAL_SEARCH_FAILURE_MARKERS = (
     "unauthorized", "gh_token", "403", "rate limit",
 ) + NETWORK_MARKERS
 
-# The install commands a repository with no install command in the
-# live-repos list runs: an editable install with the package's test extras.
-DEFAULT_INSTALL_COMMANDS = [["pip", "install", "-e", ".[test]"]]
+# The dependency group names a project keeps its test tools under, in the
+# order the default installs try them. PEP 735 [dependency-groups] and pdm's
+# [tool.pdm.dev-dependencies] both key their groups by name.
+DEV_GROUP_NAMES = ("test", "tests", "testing", "dev")
+
+# The first default install step: an old pip cannot read --group.
+PIP_UPGRADE_COMMAND = ["pip", "install", "--upgrade", "pip"]
+
+# The last default install step, run when the project's own installs still
+# leave pytest out of the copy.
+PYTEST_INSTALL_COMMAND = ["pip", "install", "pytest"]
+
+# The probe run after the install commands: a copy without a test runner is
+# skipped instead of rejected for a failure the runner never saw.
+PYTEST_VERSION_COMMAND = ["python", "-m", "pytest", "--version"]
 
 
 class RateLimited(Exception):
@@ -333,7 +347,8 @@ def _skip_failed_search(repo, error, skips):
     return None
 
 
-def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, target):
+def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, target,
+                        per_repo_max=None):
     """Mine the pull requests of one search into rows and skips.
 
     Runs the per-pull-request filters: a pull request opened on or before
@@ -341,8 +356,11 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
     test file or no source file, one carrying a changed file whose diff has
     no readable filename, and an issue an earlier pull request already mined
     are each skipped with a reason naming the pull request; every survivor
-    becomes one row. Returns True when `target` names a count and the kept
-    rows reached it, so the caller stops before its next query.
+    becomes one row. With `per_repo_max`, a pull request from a repository
+    that already holds that many rows is skipped too, so one large
+    repository cannot fill the target. Returns True when `target` names a
+    count and the kept rows reached it, so the caller stops before its next
+    query.
     """
     for pr in search:
         if target is not None and len(rows) >= target:
@@ -354,6 +372,15 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
         repo = repository.get("nameWithOwner") if isinstance(repository, dict) else None
         if not repo:
             skips.append(_skip(number, repo, "carries no readable repository"))
+            continue
+        if per_repo_max is not None and sum(
+            1 for row in rows if row.get("repo") == repo
+        ) >= per_repo_max:
+            skips.append(_skip(
+                number, repo,
+                f"repository {repo} already kept {per_repo_max} candidates, "
+                f"its --per-repo-max limit",
+            ))
             continue
         opened = _parse_created(pr.get("createdAt"))
         if opened is None:
@@ -514,7 +541,8 @@ def _mine_pull_requests(gh_command, search, cutoff, seen_issues, rows, skips, ta
 
 
 def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
-               pause=SEARCH_PAUSE, target=None, sleep=None, progress=None):
+               pause=SEARCH_PAUSE, target=None, per_repo_max=None,
+               sleep=None, progress=None):
     """Mine merged post-cutoff pull requests that close a post-cutoff issue.
 
     Reads GitHub only through `gh_command`, a list of argv tokens naming the
@@ -536,7 +564,11 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
     given, is called with the rows and skips so far after each repository,
     so a run cut short keeps what it mined. A pull request whose detail,
     issue or files cannot be read is a skip naming the failure. The search stops as
-    soon as `target` kept candidates exist. Without `repos_list` one global
+    soon as `target` kept candidates exist. With `per_repo_max`, at most that
+    many candidates are kept from any one repository, so one large repository
+    cannot fill `target`; the rest of its pull requests are skipped with a
+    reason naming the limit, and the other repositories are still searched.
+    Without `repos_list` one global
     search across public Python repositories runs instead. Each pull request
     then takes `gh pr view` for the base commit and the closing issue
     references, `gh issue view` for the issue text and opening date, and the
@@ -560,6 +592,8 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
     """
     if sleep is None:
         sleep = time.sleep
+    if per_repo_max is not None and per_repo_max < 1:
+        raise ValueError("--per-repo-max must be at least 1 when given")
     rows = []
     skips = []
     if _search_exhausted(gh_command):
@@ -581,6 +615,7 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
             raise RuntimeError("gh search prs returned no pull request list")
         _mine_pull_requests(
             gh_command, search, cutoff, seen_issues, rows, skips, target,
+            per_repo_max,
         )
         return rows, skips
     for index, repo in enumerate(_ordered_repositories(repos_list)):
@@ -607,6 +642,7 @@ def candidates(gh_command, *, cutoff=CUTOFF, repos_list=None,
             continue
         reached = _mine_pull_requests(
             gh_command, search, cutoff, seen_issues, rows, skips, target,
+            per_repo_max,
         )
         if progress is not None:
             progress(rows, skips)
@@ -821,6 +857,11 @@ PYTEST_NOT_RUN = {
 }
 
 
+def _runs_pytest(command):
+    """True when the command runs pytest, whose runner must be installed."""
+    return any("pytest" in str(part) for part in command)
+
+
 def _not_run(command, done):
     """The reason a pytest command ran no test, or None when it did.
 
@@ -828,9 +869,26 @@ def _not_run(command, done):
     conftest that fails to import lands here) and no tests collected: the
     run tested nothing, so its exit says nothing about the bug.
     """
-    if not any("pytest" in str(part) for part in command):
+    if not _runs_pytest(command):
         return None
     return PYTEST_NOT_RUN.get(done.returncode)
+
+
+def _pytest_version_failure(copy, venv):
+    """Why `python -m pytest --version` failed in `venv`, or None when it ran.
+
+    The probe the verification runs after the install commands, so a copy
+    without a test runner is skipped rather than rejected for a failure the
+    runner never saw.
+    """
+    try:
+        done = _run(PYTEST_VERSION_COMMAND, copy, venv)
+    except RuntimeError as error:
+        return str(error)
+    if done.returncode == 0:
+        return None
+    detail = _tail((done.stdout or "") + (done.stderr or ""))
+    return detail or f"exit code {done.returncode}"
 
 
 def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
@@ -847,7 +905,13 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
     with "/" mapped to "__") at `base_commit`, the test patch is applied,
     every install command must pass, the test commands run with the copy as
     the working directory (any failing command is the bug showing), the fix
-    patch is applied, and every test command must pass after it. A test that
+    patch is applied, and every test command must pass after it. An
+    `install_commands` of None means the repository named none: the installs
+    are computed from the copy's pyproject.toml by
+    `_default_install_commands`, and pytest is installed when they leave it
+    out. After the installs, a test command that runs pytest is preceded by
+    `python -m pytest --version`; a copy where that fails is skipped with a
+    reason naming the missing test runner, never rejected. A test that
     passes on the base commit is rejected as not proving the fix; a test
     that still fails with the fix applied is rejected; an environment that
     cannot be built is skipped with its reason; a test that fails before and
@@ -926,6 +990,12 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
             venv = _make_venv(copy)
         except RuntimeError as error:
             return _verdict("skipped", str(error))
+        default_install = install_commands is None
+        if default_install:
+            try:
+                install_commands = _default_install_commands(copy)
+            except RuntimeError as error:
+                return _verdict("skipped", str(error))
         for index, install_command in enumerate(install_commands):
             label = _command_label(len(install_commands), index, "install")
             try:
@@ -937,6 +1007,32 @@ def _verify_procedure(row, repos_dir, *, root, install_commands, test_commands,
                     "skipped",
                     f"{label} failed with exit code "
                     f"{installed.returncode}: {_tail(installed.stderr)}",
+                )
+        runner_failure = None
+        if default_install:
+            runner_failure = _pytest_version_failure(copy, venv)
+            if runner_failure is not None:
+                label = "the pytest install command"
+                try:
+                    installed = _run(PYTEST_INSTALL_COMMAND, copy, venv)
+                except RuntimeError as error:
+                    return _verdict("skipped", f"{label} cannot run: {error}")
+                if installed.returncode != 0:
+                    return _verdict(
+                        "skipped",
+                        f"{label} failed with exit code "
+                        f"{installed.returncode}: {_tail(installed.stderr)}",
+                    )
+                runner_failure = _pytest_version_failure(copy, venv)
+        if any(_runs_pytest(command) for command in test_commands):
+            if not default_install:
+                runner_failure = _pytest_version_failure(copy, venv)
+            if runner_failure is not None:
+                return _verdict(
+                    "skipped",
+                    f"the test runner is not installed: python -m pytest "
+                    f"--version failed in the copy's virtual environment: "
+                    f"{runner_failure}",
                 )
         before_failed = False
         for test_command in test_commands:
@@ -1099,18 +1195,114 @@ def _split_commands(commands):
     return argv_lists
 
 
+def _read_pyproject(copy):
+    """The copy's parsed pyproject.toml; {} when the file is absent.
+
+    RuntimeError when the file exists but cannot be read as TOML, so a
+    project whose test tools cannot be found is skipped with that reason
+    rather than installed as if it declared nothing.
+    """
+    path = Path(copy) / "pyproject.toml"
+    if not path.is_file():
+        return {}
+    try:
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise RuntimeError(f"the pyproject.toml cannot be read: {error}") from error
+
+
+def _table(parent, key):
+    """One nested table of a parsed TOML document; {} when it is absent."""
+    value = parent.get(key) if isinstance(parent, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _has_test_extra(pyproject):
+    """True when [project.optional-dependencies] declares a test extra."""
+    extras = _table(_table(pyproject, "project"), "optional-dependencies")
+    return "test" in extras
+
+
+def _is_local_requirement(requirement):
+    """True when a requirement string is editable or names a local path.
+
+    A throwaway copy already holds the project and its local packages, so
+    pip install has no need of either and an editable install can leave the
+    copy with a link to a path it never had.
+    """
+    text = str(requirement).strip()
+    if not text:
+        return True
+    if text == "-e" or text.startswith("-e ") or text.startswith("--editable"):
+        return True
+    if text.startswith((".", "/", "\\", "~", "file:")):
+        return True
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text))
+
+
+def _pdm_requirements(group):
+    """The installable requirement strings of one pdm dev group.
+
+    A group holds requirement strings; a non-string entry and an editable or
+    local path entry are left out.
+    """
+    if not isinstance(group, list):
+        return []
+    requirements = []
+    for value in group:
+        if not isinstance(value, str):
+            continue
+        requirement = value.strip()
+        if _is_local_requirement(requirement):
+            continue
+        if requirement not in requirements:
+            requirements.append(requirement)
+    return requirements
+
+
+def _default_install_commands(copy):
+    """The install commands a repository with no install command runs.
+
+    Computed from the copy's pyproject.toml: pip is upgraded first, because
+    the --group option the dependency groups need is younger than many
+    environments' pip; then an editable install with the test extra when
+    the project declares one, else a plain editable install; then every
+    dependency group named test, tests, testing or dev from PEP 735
+    [dependency-groups], installed through pip so an {include-group = ...}
+    entry is resolved by pip itself; then the same groups from pdm's
+    [tool.pdm.dev-dependencies], whose requirement strings go to pip
+    install. The caller installs pytest when these leave it out.
+    """
+    pyproject = _read_pyproject(copy)
+    commands = [list(PIP_UPGRADE_COMMAND)]
+    if _has_test_extra(pyproject):
+        commands.append(["pip", "install", "-e", ".[test]"])
+    else:
+        commands.append(["pip", "install", "-e", "."])
+    dependency_groups = _table(pyproject, "dependency-groups")
+    for name in DEV_GROUP_NAMES:
+        if name in dependency_groups:
+            commands.append(["pip", "install", "--group", name])
+    pdm_dev = _table(_table(_table(pyproject, "tool"), "pdm"), "dev-dependencies")
+    for name in DEV_GROUP_NAMES:
+        requirements = _pdm_requirements(pdm_dev.get(name))
+        if requirements:
+            commands.append(["pip", "install", *requirements])
+    return commands
+
+
 def _repository_commands(record):
     """One repository's argv command lists, or None when it names no test command.
 
     The live-repos list carries `install` and `test` as lists of shell
     command strings; each is split into an argv list. A repository with no
-    install command installs with `pip install -e .[test]`, its test extras.
+    install command returns None for its install list, so verification
+    computes the default installs from the copy's own pyproject.toml.
     """
     if not isinstance(record, dict):
         return None
-    install = _split_commands(record.get("install"))
-    if not install:
-        install = list(DEFAULT_INSTALL_COMMANDS)
+    install = _split_commands(record.get("install")) or None
     test = _split_commands(record.get("test"))
     if not test:
         return None
@@ -1131,7 +1323,9 @@ def _verify_rows(rows_path, repos_dir, commands_path, root,
     each repository's `install` and `test` command strings become argv lists
     by `_repository_commands`, every install command must pass and every
     test command runs in order, and a row whose repository names no test
-    command is skipped with its reason.
+    command is skipped with its reason. A repository that names no install
+    command gets None for its install list, so the copy's own
+    pyproject.toml decides the default installs.
     """
     commands = _read_json_object(commands_path)
     kept = []
@@ -1220,6 +1414,11 @@ def _build_parser():
         "--target", type=int, default=None,
         help="stop after keeping this many candidates (default: no limit)",
     )
+    candidates_parser.add_argument(
+        "--per-repo-max", type=int, default=None,
+        help="keep at most this many candidates from any one repository, so "
+             "one large repository cannot fill --target (default: no limit)",
+    )
     verify_parser = verbs.add_parser(
         "verify",
         help="verify candidate rows in throwaway copies and write the kept snapshot",
@@ -1235,10 +1434,10 @@ def _build_parser():
         "--commands-from", required=True,
         help="JSON file keyed by owner/name with each repository's install "
              "and test command strings, the live-repos.json shape; a "
-             "repository with no install command installs with "
-             "pip install -e .[test]; an optional test_files list of "
-             "file-name globs, the repository's pytest python_files, names "
-             "the files {tests} passes to pytest (default: test_*.py, "
+             "repository with no install command gets the default installs "
+             "computed from its copy's pyproject.toml; an optional test_files "
+             "list of file-name globs, the repository's pytest python_files, "
+             "names the files {tests} passes to pytest (default: test_*.py, "
              "*_test.py)",
     )
     verify_parser.add_argument(
@@ -1266,6 +1465,8 @@ def main(argv=None):
             cutoff = date.fromisoformat(args.cutoff)
             if args.target is not None and args.target < 1:
                 raise ValueError("--target must be at least 1 when given")
+            if args.per_repo_max is not None and args.per_repo_max < 1:
+                raise ValueError("--per-repo-max must be at least 1 when given")
             repos_list = None
             if args.repos_list:
                 repos_list = _read_json_object(args.repos_list)
@@ -1280,7 +1481,8 @@ def main(argv=None):
 
             rows, skips = candidates(
                 args.gh, cutoff=cutoff, repos_list=repos_list,
-                pause=args.pause, target=args.target, progress=save,
+                pause=args.pause, target=args.target,
+                per_repo_max=args.per_repo_max, progress=save,
             )
             save(rows, skips)
             pull_skips = sum(

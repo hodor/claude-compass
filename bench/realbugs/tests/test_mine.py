@@ -1006,7 +1006,7 @@ def test_a_test_command_writing_non_utf8_bytes_does_not_crash_the_verification(s
     assert_no_copy_folders(root)
 
 
-def test_a_patch_file_keeps_its_lf_line_endings_on_disk(tmp_path, monkeypatch):
+def test_a_patch_file_keeps_its_lf_line_endings_on_disk(scratch, monkeypatch):
     """Adversarial where: the patch text is written in text mode, so on
     Windows every LF becomes CRLF and the patch no longer matches the copy's
     LF files. The file git apply reads must hold the patch's own bytes."""
@@ -1016,7 +1016,7 @@ def test_a_patch_file_keeps_its_lf_line_endings_on_disk(tmp_path, monkeypatch):
         seen["bytes"] = Path(args[-1]).read_bytes()
 
     monkeypatch.setattr(mine.sandbox, "_git", fake_git)
-    copy = tmp_path / "copy"
+    copy = scratch / "copy"
     copy.mkdir()
     mine._apply_patch(copy, "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
     assert seen["bytes"] == b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", seen
