@@ -38,6 +38,11 @@ row to `.compass/tmp/conventions-gate.jsonl` with `at`, `diff`,
 `applicable`, `cited` and `missing`. The gate never edits the review and
 never asks a question.
 
+`enforce [--paths PATH...]` runs the commands attached to active mechanical
+rules over their covered files. Config entries identify the linter config
+and rule; entries without an enforcer report their language. With no paths,
+the command checks every file git tracks or would track. Enforcement records no usage row.
+
 Exit 1 on a store file that fails to parse, on an id `show` does not know,
 on an unknown flag, on a repository path `mine` cannot read as a git
 repository, on a review file or diff ref the gate cannot read, and when
@@ -61,7 +66,8 @@ USAGE = (
     "compass conventions --for PATH...\n"
     "compass conventions --hook\n"
     "compass conventions mine [repository]\n"
-    "compass conventions gate --diff REF --review PATH"
+    "compass conventions gate --diff REF --review PATH\n"
+    "compass conventions enforce [--paths PATH...]"
 )
 
 EMPTY_LINE = "compass conventions: no conventions in store"
@@ -77,11 +83,9 @@ CITATION = re.compile(r"(?<![A-Za-z0-9_-])CONV-\d+(?![A-Za-z0-9_-])")
 
 
 def records_usage(args):
-    """`mine` records no invocation: its writes are confined to the
-    store and the scratch, and the harness usage row under
-    `.compass/meta/` would sit outside that promise. `list` and `show`
-    record as before."""
-    return not args or args[0] != "mine"
+    """Mining writes only store and scratch files; enforcement delegates
+    writes to configured tools. Other subcommands record their usage."""
+    return not args or args[0] not in ("mine", "enforce")
 
 
 def _error(message):
@@ -215,7 +219,9 @@ def _run_show(args):
 def _entry_block(entry):
     """One entry the way the fetch prints it: the id, tier and summary on
     one line, the rule text below."""
-    return f"{entry['id']} ({entry['tier']}): {entry['summary']}\n{entry['body'].strip()}\n"
+    enforcer = f"enforced_by: {entry['enforced_by']}\n" if entry.get("enforced_by") else ""
+    return (f"{entry['id']} ({entry['tier']}): {entry['summary']}\n"
+            f"{enforcer}{entry['body'].strip()}\n")
 
 
 def _run_for(paths):
@@ -466,6 +472,86 @@ def _mine_error(message):
     return 1
 
 
+LANGUAGES = {
+    ".py": "python", ".pyi": "python", ".js": "javascript",
+    ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".go": "go",
+    ".rs": "rust", ".rb": "ruby", ".java": "java", ".kt": "kotlin",
+    ".c": "c", ".h": "c", ".cpp": "c++", ".hpp": "c++",
+    ".cs": "c#", ".swift": "swift", ".php": "php", ".sh": "shell",
+}
+
+
+def _entry_languages(entry):
+    """Read language names from the extensions in an entry's path globs."""
+    languages = set()
+    for pattern in entry["paths"]:
+        suffix = Path(pattern).suffix.lower()
+        languages.add(LANGUAGES.get(suffix, suffix.lstrip(".") or "unknown"))
+    return ", ".join(sorted(languages))
+
+
+def _run_enforce(args):
+    if args and (args[0] != "--paths" or len(args) == 1):
+        return _error("enforce expects --paths PATH...")
+    if any(path.startswith("--") for path in args[1:]):
+        return _error("enforce expects file paths after --paths")
+    try:
+        vault_root = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        return _error("no .compass vault found")
+    repo = Path(vault_root).parent
+    entries, errors = convlib.load_store(vault_root)
+    if errors:
+        for message in errors:
+            _error(message)
+        return 1
+    if args:
+        paths = [convlib.normalize_path(path, repo) for path in args[1:]]
+    else:
+        listed = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        if listed.returncode != 0:
+            return _error("cannot list the project's files with git ls-files")
+        paths = sorted(line for line in listed.stdout.splitlines() if line)
+    failed = False
+    for entry in entries:
+        if entry["status"] != "active" or entry["tier"] != "mechanical":
+            continue
+        covered = convlib.matching_paths(entry, paths)
+        if args and not covered:
+            continue
+        conv_id = entry["id"]
+        if entry["enforced_by"] is None:
+            print(f"{conv_id}: no linter configured for {_entry_languages(entry)}")
+            continue
+        kind, command = convlib.parse_enforcer(entry["enforced_by"])
+        if kind == "config":
+            print(f"{conv_id}: config {command[0]} rule {command[1]}")
+            continue
+        if not covered:
+            continue
+        try:
+            done = subprocess.run(
+                [*command, "--paths", *covered], cwd=str(repo),
+                capture_output=True, text=True,
+            )
+        except OSError as exc:
+            _error(f"{conv_id}: cannot run enforcer: {exc}")
+            failed = True
+            continue
+        sys.stdout.write(done.stdout)
+        sys.stderr.write(done.stderr)
+        if done.returncode:
+            _error(f"{conv_id}: enforcer exited {done.returncode}")
+            failed = True
+        else:
+            print(f"{conv_id}: passed")
+    return 1 if failed else 0
+
+
 def _run_mine(args):
     if len(args) > 1:
         return _mine_error("mine takes at most one repository path")
@@ -480,7 +566,7 @@ def _run_mine(args):
 
 def run(args):
     if not args:
-        return _error("expected 'list', 'show', 'mine', 'gate', '--for' or '--hook'")
+        return _error("expected 'list', 'show', 'mine', 'gate', 'enforce', '--for' or '--hook'")
     if args[0] == "--for":
         return _run_for(args[1:])
     if args[0] == "--hook":
@@ -494,4 +580,6 @@ def run(args):
         return _run_mine(rest)
     if subcommand == "gate":
         return _run_gate(rest)
+    if subcommand == "enforce":
+        return _run_enforce(rest)
     return _error(f"unknown subcommand {subcommand!r}")

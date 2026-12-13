@@ -761,7 +761,7 @@ class RunTests(unittest.TestCase):
     def test_a_dispatcher_bug_stops_the_walk_at_once(self):
         """Adversarial where: our own argv error is handed to the next
         family, which hides the bug behind a passing run."""
-        with env_raise_dispatcher():
+        with EnvRaiseDispatcher():
             result = self.run_dispatch()
         self.assertEqual(len(result["attempts"]), 1)
         self.assertEqual(result["attempts"][0]["outcome"],
@@ -791,7 +791,7 @@ class RunTests(unittest.TestCase):
         self.assertFalse((self.vault / "tmp").exists())
 
 
-class env_raise_dispatcher:
+class EnvRaiseDispatcher:
     """Patch `build_argv` so the first attempt is refused as a dispatcher
     bug, the shape a malformed argv takes in the walk."""
 
