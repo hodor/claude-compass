@@ -151,7 +151,7 @@ python bench/realbugs/mine.py verify --rows bench/runs/realbugs/mined-rows.jsonl
   stay separate from the first byte.
 - `verify` clones each row's repository from `--repos` (`owner/name` at
   `DIR/owner__name`) at its base commit under the marked root (`--root`,
-  default `C:/compass-realbugs`), applies the test patch, runs the project's
+  default `D:/compass/compass-realbugs`), applies the test patch, runs the project's
   own install and test commands with the copy as the working directory, and
   keeps the row only when the proving test fails on the base commit and
   passes with the fix applied. A test that passes on the buggy state is

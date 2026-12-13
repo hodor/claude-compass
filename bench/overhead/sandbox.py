@@ -33,7 +33,7 @@ MARKER = ".compass-overhead-projects"
 PROJECT_NAME = re.compile(r"proj-[0-9a-f]{6}")
 MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md")
 DEFAULT_PROJECTS_ROOT = (
-    Path("C:/compass-overhead/projects") if sys.platform == "win32" else Path("/var/tmp/compass-overhead/projects")
+    Path("D:/compass/compass-overhead/projects") if sys.platform == "win32" else Path("/var/tmp/compass-overhead/projects")
 )
 
 

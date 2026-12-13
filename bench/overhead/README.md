@@ -29,7 +29,7 @@ python -m pytest bench/overhead/tests -q -p no:cacheprovider
 
 ## Projects
 
-`sandbox.py` keeps projects in `C:\compass-overhead\projects` on Windows and `/var/tmp/compass-overhead/projects` elsewhere (`--projects-root` overrides). `new` refuses a root that has a `CLAUDE.md` in it or in any folder above it, since that file would load into every session below, and a root that holds entries but no marker. A project is a folder named `proj-` and six hexadecimal digits, its own git repository.
+`sandbox.py` keeps projects in `D:\compass\compass-overhead\projects` on Windows and `/var/tmp/compass-overhead/projects` elsewhere (`--projects-root` overrides). `new` refuses a root that has a `CLAUDE.md` in it or in any folder above it, since that file would load into every session below, and a root that holds entries but no marker. A project is a folder named `proj-` and six hexadecimal digits, its own git repository.
 
 `keep` and `discard` act only on a project folder that is a direct child of a projects root: a folder holding the marker `new` writes, and the named root when `--projects-root` is given. A link is refused. Anything else is refused before the disk is touched. `discard` deletes the folder (read-only git objects included) and runs `claude purge <path> --yes` under the sandbox Claude config.
 
@@ -87,8 +87,8 @@ python bench/overhead/pilot.py --arms compass compass-minus-post-tester --topics
 `ablation.py` measures which checking station catches a defect of a known class, per `complexity:` letter, without running whole builds.
 
 ```bash
-python bench/overhead/ablation.py pick --projects-root C:/compass-overhead/projects --per-letter 2 --seed 0
-python bench/overhead/ablation.py run --projects-root C:/compass-overhead/projects --out ~/.compass/overhead/ablation --per-letter 2 --seed 0 --jobs 2
+python bench/overhead/ablation.py pick --projects-root D:/compass/compass-overhead/projects --per-letter 2 --seed 0
+python bench/overhead/ablation.py run --projects-root D:/compass/compass-overhead/projects --out ~/.compass/overhead/ablation --per-letter 2 --seed 0 --jobs 2
 python bench/overhead/ablation.py report --out ~/.compass/overhead/ablation
 ```
 

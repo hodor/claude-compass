@@ -60,7 +60,7 @@ MARKER = ".compass-realbugs-copies"
 PROGRESS_FILE = ".compass-realbugs-progress.jsonl"
 MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md")
 DEFAULT_ROOT = (
-    Path("C:/compass-realbugs") if sys.platform == "win32" else Path("/var/tmp/compass-realbugs")
+    Path("D:/compass/compass-realbugs") if sys.platform == "win32" else Path("/var/tmp/compass-realbugs")
 )
 # The verifier's own marked root. Its startup sweep deletes every copy with
 # no progress line yet, so it must never share a root with a replay, whose
