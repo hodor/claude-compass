@@ -31,6 +31,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -87,6 +88,69 @@ def _unclosed_list_field(lines, end):
 def _body_after(lines, end):
     """The rule text below the closing fence, leading blank lines dropped."""
     return "\n".join(lines[end + 1:]).lstrip("\n")
+
+
+def _windows_command_args(command):
+    """Split a Windows command line, preserving escaped quotes and paths."""
+    args, word = [], []
+    quoted = started = False
+    i = 0
+    while i < len(command):
+        char = command[i]
+        if char.isspace() and not quoted:
+            if started:
+                args.append("".join(word))
+                word = []
+                started = False
+            i += 1
+            continue
+        started = True
+        if char == "\\":
+            end = i
+            while end < len(command) and command[end] == "\\":
+                end += 1
+            count = end - i
+            if end < len(command) and command[end] == '"':
+                word.append("\\" * (count // 2))
+                if count % 2:
+                    word.append('"')
+                    i = end + 1
+                    continue
+                i = end
+                char = '"'
+            else:
+                word.append("\\" * count)
+                i = end
+                continue
+        if char == '"':
+            if quoted and i + 1 < len(command) and command[i + 1] == '"':
+                word.append('"')
+                i += 2
+                continue
+            quoted = not quoted
+        else:
+            word.append(char)
+        i += 1
+    if quoted:
+        raise ValueError("unclosed command quote")
+    if started:
+        args.append("".join(word))
+    return args
+
+
+def parse_enforcer(value):
+    """Return the enforcer kind and arguments, or raise ValueError."""
+    if not isinstance(value, str):
+        raise ValueError("expected config:<path> <rule> or command:<command line>")
+    kind, separator, command = value.partition(":")
+    if not separator or kind not in ("config", "command"):
+        raise ValueError("expected config:<path> <rule> or command:<command line>")
+    args = _windows_command_args(command) if os.name == "nt" else shlex.split(command)
+    if not args or not args[0].strip():
+        raise ValueError("expected a nonempty path or command")
+    if kind == "config" and (len(args) != 2 or not args[1].strip()):
+        raise ValueError("expected config:<path> <rule>")
+    return kind, args
 
 
 def parse_entry(path):
@@ -152,6 +216,12 @@ def parse_entry(path):
     raw_paths = data.get("paths")
     if raw_paths in (None, "", []):
         return None, f"{path.name}: empty paths"
+
+    if "enforced_by" in data:
+        try:
+            parse_enforcer(data["enforced_by"])
+        except ValueError as exc:
+            return None, f"{path.name}: malformed enforced_by: {exc}"
 
     entry = {
         "path": str(path),

@@ -157,7 +157,7 @@ class ParseEntryTests(unittest.TestCase):
                     paths='["plugin/cli/**", "*.md"]',
                     extra=(
                         'seen: ["2026-12-01", "2026-12-03"]\n'
-                        'enforced_by: "ruff rule N802"\n'
+                        'enforced_by: "config:ruff.toml N802"\n'
                         'retired_reason: "superseded by the formatter"\n'
                         "supersedes: CONV-001\n"
                     ),
@@ -165,7 +165,7 @@ class ParseEntryTests(unittest.TestCase):
                 "expect": {
                     "paths": ["plugin/cli/**", "*.md"],
                     "seen": ["2026-12-01", "2026-12-03"],
-                    "enforced_by": "ruff rule N802",
+                    "enforced_by": "config:ruff.toml N802",
                     "retired_reason": "superseded by the formatter",
                     "supersedes": "CONV-001",
                 },
