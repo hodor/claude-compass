@@ -65,12 +65,13 @@ def test_each_verdict_exits_zero_with_its_report_and_verdict_as_last_line(tmp_pa
     for name, (repo, last, expected_lines) in rows.items():
         code, lines, _ = run_ablate(
             capsys, ["TASK-402", "--cmd", PYTEST_CMD, "--repo", str(repo)])
-        assert code == 0, name
+        report = f"{name}: {lines!r}"
+        assert code == 0, report
         if last is not None:
-            assert lines[-1] == last, name
+            assert lines[-1] == last, report
         else:
-            assert lines[-1].startswith("ABLATE: SKIP: ") and "data.bin" in lines[-1], name
-        assert expected_lines <= set(lines), name
+            assert lines[-1].startswith("ABLATE: SKIP: ") and "data.bin" in lines[-1], report
+        assert expected_lines <= set(lines), report
         assert not [ln for ln in lines[:-1] if ln.startswith("ABLATE:")], name
         assert ablate_dirs(repo) == [], name
 
