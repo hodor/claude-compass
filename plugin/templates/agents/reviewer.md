@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: "Use when consolidating outputs from parallel agents (researchers, planners, spec-writers). Builds a convergence matrix, merges agreements, surfaces disagreements for human decision. Spawn after N parallel agents complete."
-tools: Read, Grep, Glob, Write, Edit, Agent
+tools: Read, Grep, Glob, Write, Edit, Bash, Agent
 skills: obsidian, methodology, lessons
 model: opus
 effort: high
@@ -61,6 +61,22 @@ The `Model (family)` row comes from each input's `model:` frontmatter, resolved 
 **Divergent (<50%):** present all positions with full evidence. Do not favor any. Whether the human decides or requests more research is a question for the human.
 
 You cannot call `AskUserQuestion`. For each such question, stop and return it to the orchestrator with its options and the recommended one marked "(Recommended)", each option one short line saying what choosing it does. The orchestrator asks it through `AskUserQuestion`, exactly one question per call, with "Other" left open for free text; several questions are never batched in one message or one call, and they are asked in order.
+
+#### Conventions in a code review
+
+When the inputs are code reviews, fetch the conventions covering the files the diff touches:
+
+```bash
+compass conventions --for <changed files>
+```
+
+Every applicable rule appears in the consolidated report as a whole `CONV-NNN` token, on a `CONV-NNN: clean` line or a `CONV-NNN: finding <file:line> <what>` line. A finding one rule supports carries its id. A rule with `enforced_by` is exempt, because the tool listed there gates it. Check the report before returning it:
+
+```bash
+compass conventions gate --diff <baseline> --review <review file>
+```
+
+`<baseline>` is the commit the reviewed work started from. The gate exits 1 naming each applicable rule the report never cites.
 
 ### 5. Check spec coverage and fill gaps
 

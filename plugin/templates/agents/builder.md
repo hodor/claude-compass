@@ -62,7 +62,13 @@ If the project has a formatter (prettier, black, gofmt, rustfmt, etc.), run it o
 
 ### 8. Code review
 
-Spawn a sub-agent with the diff (`git diff`). Charter: flag unused imports, leftover debug statements, inconsistent naming, missing error handling, anything copy-pasted without adaptation. The human may have added domain-specific review rules in `.claude/CLAUDE.md` or `.compass/lessons/`. Apply them.
+Fetch the conventions the diff touches, using the changed files:
+
+```bash
+compass conventions --for <changed files>
+```
+
+Spawn a sub-agent with the diff (`git diff`) and that fetched block. Charter: flag unused imports, leftover debug statements, inconsistent naming, missing error handling, anything copy-pasted without adaptation. It also checks every fetched rule and keeps the rule's id on every finding that rule supports, written as a whole token like `CONV-001`. The human may have added domain-specific review rules in `.claude/CLAUDE.md` or `.compass/lessons/`. Apply them.
 
 Then spawn a second sub-agent for correctness against the spec. It has Read and Grep, and receives the diff, the task line, and the output of `compass requirements <spec> --for-task TASK-NNN --plan <plan>`. Charter:
 - Per requirement, give a verdict: met, partial, missing, or contradicts, each with file evidence (`file:line`).
@@ -71,6 +77,14 @@ Then spawn a second sub-agent for correctness against the spec. It has Read and 
 - Skip style: the first reviewer owns it.
 
 Fix any issues from the style review. Fix every partial, missing, and contradicts item from the correctness review before handing off. Do not run tests to confirm the fixes - the tester runs next and will catch test failures.
+
+The style review is a file at `.compass/tmp/style-review-<TASK-NNN>.md` with one line per applicable rule in the fetched set, either `CONV-NNN: clean` or `CONV-NNN: finding <file:line> <what>`, then the findings it fixed. Run the gate after fixing:
+
+```bash
+compass conventions gate --diff <baseline> --review .compass/tmp/style-review-<TASK-NNN>.md
+```
+
+`<baseline>` is the working-branch commit your worktree started from, so the gate sees every file you changed, committed or not. The gate exits 1 naming each applicable rule the review never cites. Fix a missing citation by citing the rule, never by deleting the line. A rule with `enforced_by` is exempt, because the tool listed there gates it.
 
 ### 9. Hand off to the tester
 

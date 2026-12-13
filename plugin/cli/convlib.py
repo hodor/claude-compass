@@ -20,9 +20,11 @@ these functions, so one parser stays the single source of truth.
 
 `fetch(vault_root, paths)` is the fetch side: every active entry whose
 `paths` globs cover a touched file, mechanical matching with no ranking or
-top-N. The injected-set memory lives here too, in one state file under
-`.compass/tmp/`, written by the hook and cleared by the session-state
-compact path, so the two surfaces stay consistent.
+top-N. `matching_paths(entry, paths)` answers which of those touched paths
+one entry covers, through the same matcher, so a caller can name the file
+that made a rule apply. The injected-set memory lives here too, in one
+state file under `.compass/tmp/`, written by the hook and cleared by the
+session-state compact path, so the two surfaces stay consistent.
 """
 
 import fnmatch
@@ -253,6 +255,24 @@ def normalize_path(path, root):
     return text[2:] if text.startswith("./") else text
 
 
+def matching_paths(entry, paths):
+    """The paths among `paths` that this entry's globs cover, each once in
+    the order given, through the same matcher `fetch` uses. A caller passes
+    repository-relative paths, the spelling `fetch` normalizes absolute
+    paths to."""
+    raw = entry.get("paths") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    patterns = [pattern for pattern in raw if isinstance(pattern, str)]
+    covered = []
+    for path in paths:
+        if path in covered:
+            continue
+        if any(glob_covers(pattern, path) for pattern in patterns):
+            covered.append(path)
+    return covered
+
+
 def fetch(vault_root, paths):
     """`(matches, errors)` for the fetch: every active entry whose globs
     cover any of `paths`, each once in store order, and one message per
@@ -266,8 +286,7 @@ def fetch(vault_root, paths):
     for entry in entries:
         if entry["status"] != "active":
             continue
-        patterns = [pattern for pattern in entry["paths"] if isinstance(pattern, str)]
-        if any(glob_covers(pattern, rel) for pattern in patterns for rel in relpaths):
+        if matching_paths(entry, relpaths):
             matches.append(entry)
     return matches, []
 

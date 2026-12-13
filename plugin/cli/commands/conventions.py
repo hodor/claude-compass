@@ -28,13 +28,26 @@ drafts. The subcommand records no usage invocation: it promises its writes
 stay inside the store and the scratch, and the harness usage row under
 `.compass/meta/` would break that promise.
 
+`gate --diff REF --review PATH` reads the changed files from
+`git diff --name-only REF`, fetches the active rules whose globs cover one
+of them, and exits 1 naming each id the review never mentions. An entry
+with `enforced_by` is exempt because the tool listed there gates it, draft
+and retired entries never apply, and an id counts only as a whole
+`CONV-NNN` token. Each run with at least one applicable rule appends one
+row to `.compass/tmp/conventions-gate.jsonl` with `at`, `diff`,
+`applicable`, `cited` and `missing`. The gate never edits the review and
+never asks a question.
+
 Exit 1 on a store file that fails to parse, on an id `show` does not know,
 on an unknown flag, on a repository path `mine` cannot read as a git
-repository, and when the pack or a draft entry cannot be written. Never
-exits 2.
+repository, on a review file or diff ref the gate cannot read, and when
+the pack or a draft entry cannot be written. Never exits 2.
 """
 
+import datetime
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -47,12 +60,20 @@ USAGE = (
     "compass conventions show CONV-NNN\n"
     "compass conventions --for PATH...\n"
     "compass conventions --hook\n"
-    "compass conventions mine [repository]"
+    "compass conventions mine [repository]\n"
+    "compass conventions gate --diff REF --review PATH"
 )
 
 EMPTY_LINE = "compass conventions: no conventions in store"
 
 INJECTION_TOKEN_CAP = 600
+
+GATE_LOG = Path("tmp") / "conventions-gate.jsonl"
+
+# A citation is a whole id: the characters around it may be punctuation or
+# space, never another letter, digit, underscore or hyphen, so `CONV-0010`
+# never satisfies `CONV-001`.
+CITATION = re.compile(r"(?<![A-Za-z0-9_-])CONV-\d+(?![A-Za-z0-9_-])")
 
 
 def records_usage(args):
@@ -313,6 +334,131 @@ def _run_hook(args):
     return 0
 
 
+def _parse_gate_args(args):
+    """Flags for `gate` as an options dict. Returns `(options, error)` with
+    exactly one side set."""
+    options = {"diff": None, "review": None}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg not in ("--diff", "--review"):
+            return None, f"unknown flag {arg}"
+        if i + 1 >= len(args):
+            return None, f"{arg} expects a value"
+        options[arg[2:]] = args[i + 1]
+        i += 2
+    missing = [flag for flag in ("--diff", "--review") if not options[flag[2:]]]
+    if missing:
+        return None, f"gate expects {' and '.join(missing)}"
+    return options, None
+
+
+def _changed_files(repo, ref):
+    """`(paths, error)` for the files changed since REF inside `repo`, each
+    once: what `git diff --name-only --relative REF` reports, then the
+    untracked files git does not ignore, so a new file not yet committed is
+    checked too. Paths are relative to `repo`, the folder holding the vault,
+    the spelling the store's globs use. A ref git cannot resolve is an error
+    naming the ref in one line."""
+    paths = []
+    for command in (
+        ["git", "diff", "--name-only", "--relative", ref],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        try:
+            done = subprocess.run(
+                command, cwd=str(repo), capture_output=True, text=True,
+            )
+        except OSError as exc:
+            return None, f"cannot run git in {repo}: {exc}"
+        if done.returncode != 0:
+            detail = (done.stderr or "").strip().splitlines()
+            reason = detail[0] if detail else f"git exited {done.returncode}"
+            return None, f"cannot read changed files for {ref}: {reason}"
+        for line in done.stdout.splitlines():
+            path = line.strip()
+            if path and path not in paths:
+                paths.append(path)
+    return paths, None
+
+
+def cited_ids(review_text):
+    """Every whole `CONV-NNN` id the review text mentions, once each."""
+    return set(CITATION.findall(review_text))
+
+
+def _gate_row(vault_root, options, applicable, missing):
+    """Append one row to the gate log: the run time, the diff ref, the
+    applicable rule count, how many of those the review cites and how many
+    it misses."""
+    path = Path(vault_root) / GATE_LOG
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "diff": options["diff"],
+        "applicable": len(applicable),
+        "cited": len(applicable) - len(missing),
+        "missing": len(missing),
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+
+def _run_gate(args):
+    """The completion gate: fail a task whose review never cites an
+    applicable convention. A review file and a diff ref the gate cannot
+    read each fail with one line; a fault inside the gate is reported as
+    exit 1, never 2."""
+    try:
+        options, error = _parse_gate_args(args)
+        if error:
+            return _error(error)
+        try:
+            vault_root = vaultlib.find_vault_root()
+        except FileNotFoundError:
+            return _error("no .compass vault found")
+        repo = Path(vault_root).parent
+        review_path = Path(options["review"])
+        if not review_path.is_absolute():
+            review_path = repo / review_path
+        if not review_path.is_file():
+            return _error(f"review file not found: {review_path}")
+        changed, error = _changed_files(repo, options["diff"])
+        if error:
+            return _error(error)
+        entries, errors = convlib.load_store(vault_root)
+        if errors:
+            for message in errors:
+                _error(message)
+            return 1
+        applicable, missing = [], []
+        for entry in entries:
+            if entry["status"] != "active" or entry.get("enforced_by"):
+                continue
+            covered = convlib.matching_paths(entry, changed)
+            if not covered:
+                continue
+            applicable.append((entry, covered))
+        try:
+            review_text = review_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return _error(f"cannot read review {review_path}: {exc}")
+        cited = cited_ids(review_text)
+        for entry, covered in applicable:
+            if entry["id"] not in cited:
+                missing.append((entry, covered))
+        if applicable:
+            _gate_row(vault_root, options, applicable, missing)
+        for entry, covered in missing:
+            _error(
+                f"{entry['id']} is not cited in the review; "
+                f"it applies to {covered[0]}"
+            )
+        return 1 if missing else 0
+    except Exception as exc:  # a gate fault must fail the task, never exit 2
+        return _error(f"gate failed: {exc}")
+
+
 def _mine_error(message):
     """A mine error on stderr, under the same prefix `convmine` uses, so
     one subcommand speaks with one voice whatever module fails."""
@@ -334,7 +480,7 @@ def _run_mine(args):
 
 def run(args):
     if not args:
-        return _error("expected 'list', 'show', 'mine', '--for' or '--hook'")
+        return _error("expected 'list', 'show', 'mine', 'gate', '--for' or '--hook'")
     if args[0] == "--for":
         return _run_for(args[1:])
     if args[0] == "--hook":
@@ -346,4 +492,6 @@ def run(args):
         return _run_show(rest)
     if subcommand == "mine":
         return _run_mine(rest)
+    if subcommand == "gate":
+        return _run_gate(rest)
     return _error(f"unknown subcommand {subcommand!r}")
