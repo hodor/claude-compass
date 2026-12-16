@@ -140,8 +140,11 @@ class DoctorReadOnlyTests(ConventionsDoctorBase):
                 mutate()
                 before = hash_tree(self.project)
                 run_doctor([])
-                run_doctor(["--json"])
+                _, json_out = run_doctor(["--json"])
                 self.assertEqual(hash_tree(self.project), before)
+                names = {c["check"] for c in json.loads(json_out)["checks"]}
+                self.assertLessEqual(
+                    {"conventions store", "conventions automatic step"}, names, json_out)
 
 
 class IndexComparisonTests(ConventionsDoctorBase):

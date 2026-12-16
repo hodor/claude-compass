@@ -59,6 +59,11 @@ class RepositoryStoreTests(unittest.TestCase):
         entries, errors = convlib.load_store(REPO / ".compass")
         self.assertEqual(errors, [])
         self.assertTrue(entries)
+        root = make_vault(self)
+        write_entry(root, "CONV-001", rule_lines=[f"line {i}" for i in range(7)])
+        _, fixture_errors = convlib.load_store(root)
+        self.assertEqual(len(fixture_errors), 1, fixture_errors)
+        self.assertIn("6-line cap", fixture_errors[0])
 
 
 class RetireTests(unittest.TestCase):
@@ -108,7 +113,11 @@ class RetireTests(unittest.TestCase):
         before = read_store_snapshot(root)
         code, out, err = run_cli(["conventions", "retire", "--reason", "gone", "CONV-001"])
         self.assertEqual(code, 1, (out, err))
+        self.assertIn("retire expects one CONV-NNN id", err)
         self.assertEqual(read_store_snapshot(root), before)
+        code, out, err = run_cli(["conventions", "retire", "CONV-001", "--reason", "gone"])
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(read_store_snapshot(root), before)
 
 
 class SeenTests(unittest.TestCase):
@@ -119,9 +128,17 @@ class SeenTests(unittest.TestCase):
         retired entry must be left byte-identical (refused or no-op)."""
         root = make_vault(self)
         path = write_entry(root, "CONV-001", status="retired", seen=["2026-11-01", "2026-11-02"])
+        active = write_entry(root, "CONV-002", seen=["2026-11-01"], slug="active")
         before = path.read_bytes()
-        run_cli(["conventions", "seen", "CONV-001"])
+        code, out, err = run_cli(["conventions", "seen", "CONV-001"])
         self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("unknown subcommand", err)
+        self.assertIn("CONV-001", out + err)
+        self.assertIn("retired", out + err)
+        active_before = active.read_bytes()
+        code, out, err = run_cli(["conventions", "seen", "CONV-002"])
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(active.read_bytes(), active_before)
 
     def test_seen_keeps_unknown_keys_block_scalars_and_crlf_endings(self):
         """Adversarial where: the in-place field rewrite walks continuation
@@ -184,6 +201,8 @@ class SeenTests(unittest.TestCase):
                 before = read_store_snapshot(root)
                 code, out, err = run_cli(["conventions", "seen", "CONV-001"])
                 self.assertEqual(code, 1, (out, err))
+                self.assertIn("invalid seen date", err)
+                self.assertIn("CONV-001-rule.md", err)
                 self.assertEqual(read_store_snapshot(root), before)
 
     def test_seen_with_a_second_id_exits_1_and_changes_no_entry(self):
@@ -196,7 +215,11 @@ class SeenTests(unittest.TestCase):
         before = read_store_snapshot(root)
         code, out, err = run_cli(["conventions", "seen", "CONV-001", "CONV-002"])
         self.assertEqual(code, 1, (out, err))
+        self.assertIn("seen expects one CONV-NNN id", err)
         self.assertEqual(read_store_snapshot(root), before)
+        code, out, err = run_cli(["conventions", "seen", "CONV-001"])
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(read_store_snapshot(root), before)
 
     def test_seen_leaves_no_temporary_file_and_the_same_file_name_in_the_store(self):
         """Adversarial where: the rewrite goes through a temporary file next
@@ -220,6 +243,7 @@ class AddTests(unittest.TestCase):
         before = read_store_snapshot(root)
         code, out, err = run_cli(ADD, body)
         self.assertEqual(code, 1, (out, err))
+        self.assertIn("rule body is rule text only", err)
         self.assertEqual(read_store_snapshot(root), before)
 
     def test_a_seven_line_body_with_blank_lines_still_counts_every_rule_line(self):
@@ -232,6 +256,7 @@ class AddTests(unittest.TestCase):
         seven = "\n".join(f"line {i}" for i in range(4)) + "\n\n" + "\n".join(f"line {i}" for i in range(4, 7))
         code, out, err = run_cli(ADD, seven)
         self.assertEqual(code, 1, (out, err))
+        self.assertIn("6-line cap", err)
         self.assertEqual(read_store_snapshot(root), before)
         six = "\n".join(f"line {i}" for i in range(6))
         code, out, err = run_cli(ADD, six)
@@ -245,7 +270,11 @@ class AddTests(unittest.TestCase):
         before = read_store_snapshot(root)
         code, out, err = run_cli(ADD, " \n\n\t\n")
         self.assertEqual(code, 1, (out, err))
+        self.assertIn("add expects the rule body on stdin", err)
         self.assertEqual(read_store_snapshot(root), before)
+        code, out, err = run_cli(ADD, "rule")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "CONV-001")
 
     def test_every_malformed_or_future_seen_date_exits_1_and_writes_no_file(self):
         """Adversarial where: `--seen` dates are written into the entry.
@@ -258,6 +287,7 @@ class AddTests(unittest.TestCase):
                 before = read_store_snapshot(root)
                 code, out, err = run_cli([*ADD, "--seen", bad], "rule")
                 self.assertEqual(code, 1, (out, err))
+                self.assertIn("--seen", err)
                 self.assertEqual(read_store_snapshot(root), before)
 
     def test_repeated_equal_and_unsorted_seen_dates_are_stored_sorted_and_unique_with_today(self):
@@ -318,6 +348,7 @@ class AddTests(unittest.TestCase):
                 args[args.index("--paths") + 1] = bad
                 code, out, err = run_cli(args, "rule")
                 self.assertEqual(code, 1, (out, err))
+                self.assertIn("--paths", err)
                 self.assertEqual(read_store_snapshot(root), before)
 
     def test_add_with_a_repeated_scalar_flag_or_an_unknown_flag_exits_1_and_writes_no_file(self):
@@ -327,15 +358,17 @@ class AddTests(unittest.TestCase):
         root = make_vault(self)
         before = read_store_snapshot(root)
 
-        def check(argv):
+        def check(argv, message):
             code, out, err = run_cli(argv, "rule")
             self.assertEqual(code, 1, (out, err))
+            self.assertIn(message, err)
             self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
-            "repeated title": lambda: check([*ADD, "--title", "Other"]),
-            "unknown flag": lambda: check([*ADD, "--colour", "red"]),
-            "dangling flag": lambda: check([*ADD, "--seen"]),
+            "repeated title": lambda: check(
+                [*ADD, "--title", "Other"], "--title may only be given once"),
+            "unknown flag": lambda: check([*ADD, "--colour", "red"], "unknown flag --colour"),
+            "dangling flag": lambda: check([*ADD, "--seen"], "--seen expects a value"),
         })
 
     def test_the_next_id_follows_the_highest_number_across_gaps_and_two_digit_to_four_digit_ids(self):
@@ -364,6 +397,7 @@ class AddTests(unittest.TestCase):
         if code == 0:
             self.assertNotEqual(out.strip(), "CONV-004")
         else:
+            self.assertIn("CONV-004-broken.md", err)
             self.assertEqual(read_store_snapshot(root), before)
         self.assertEqual(broken.read_bytes(), before["CONV-004-broken.md"])
 
@@ -381,6 +415,12 @@ class CapTests(unittest.TestCase):
         entry, error = convlib.parse_entry(path)
         self.assertIsNone(error)
         self.assertEqual(entry["id"], "CONV-001")
+        write_entry(root, "CONV-002", rule_lines=[f"line {i}" for i in range(7)],
+                    evidence=[f"e{i}" for i in range(10)], slug="over")
+        over = root / "conventions" / "CONV-002-over.md"
+        convert_to_crlf(over)
+        _, error = convlib.parse_entry(over)
+        self.assertIn("6-line cap", error)
 
     def test_an_evidence_heading_with_trailing_spaces_or_markdown_heading_marks_ends_the_rule(self):
         """Adversarial where: the heading may carry trailing blanks or a
@@ -394,6 +434,9 @@ class CapTests(unittest.TestCase):
                 replace_text(path, "\nEvidence:\n", f"\n{heading}\n")
                 entry, error = convlib.parse_entry(path)
                 self.assertIsNone(error, heading)
+                replace_text(path, "line 5\n", "line 5\nline 6\n")
+                _, error = convlib.parse_entry(path)
+                self.assertIn("6-line cap", error or "", heading)
 
 
 if __name__ == "__main__":

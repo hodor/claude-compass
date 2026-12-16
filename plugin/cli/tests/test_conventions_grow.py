@@ -272,17 +272,21 @@ class SeenTests(unittest.TestCase):
         write_entry(root, "CONV-001", seen=["2026-12-01"])
         before = read_store_snapshot(root)
 
-        def check(argv, token):
+        def check(argv, message):
             code, out, err = run_cli(argv)
             self.assertEqual(code, 1, (out, err))
-            if token:
-                self.assertIn(token, err)
+            self.assertIn(message, err)
+            self.assertNotIn("unknown subcommand", err)
             self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
-            "unknown id": lambda: check(["conventions", "seen", "CONV-099"], "CONV-099"),
-            "no id": lambda: check(["conventions", "seen"], None),
+            "unknown id": lambda: check(
+                ["conventions", "seen", "CONV-099"], "unknown convention CONV-099"),
+            "no id": lambda: check(["conventions", "seen"], "seen expects one CONV-NNN id"),
         })
+        code, out, err = run_cli(["conventions", "seen", "CONV-001"])
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(read_store_snapshot(root), before)
 
 
 class BodyCapTests(unittest.TestCase):
@@ -477,21 +481,30 @@ class AddTests(unittest.TestCase):
         write_entry(root, "CONV-001", seen=["2026-12-01"])
         before = read_store_snapshot(root)
 
-        def check(flags, body):
+        def check(flags, body, message):
             code, out, err = run_cli(["conventions", "add", *flags], body)
             self.assertEqual(code, 1, (out, err))
+            self.assertIn(message, err)
             self.assertNotIn("unknown subcommand", err)
             self.assertEqual(read_store_snapshot(root), before)
 
         seven = "".join(f"Rule line {i}.\n" for i in range(7))
         check_rows(self, {
-            "unknown tier": lambda: check(build_flags_with("--tier", "fuzzy"), ADD_BODY),
-            "summary over 120 characters": lambda: check(build_flags_with("--summary", "s" * 121), ADD_BODY),
-            "seven rule lines": lambda: check(ADD_FLAGS, seven),
-            "no summary": lambda: check(build_flags_without("--summary"), ADD_BODY),
-            "no paths": lambda: check(build_flags_without("--paths"), ADD_BODY),
-            "no title": lambda: check(build_flags_without("--title"), ADD_BODY),
+            "unknown tier": lambda: check(
+                build_flags_with("--tier", "fuzzy"), ADD_BODY, "unknown tier"),
+            "summary over 120 characters": lambda: check(
+                build_flags_with("--summary", "s" * 121), ADD_BODY, "summary over 120 characters"),
+            "seven rule lines": lambda: check(ADD_FLAGS, seven, "6-line cap"),
+            "no summary": lambda: check(
+                build_flags_without("--summary"), ADD_BODY, "missing required flags: --summary"),
+            "no paths": lambda: check(
+                build_flags_without("--paths"), ADD_BODY, "missing required flags: --paths"),
+            "no title": lambda: check(
+                build_flags_without("--title"), ADD_BODY, "missing required flags: --title"),
         })
+        code, out, err = run_cli(["conventions", "add", *ADD_FLAGS], ADD_BODY)
+        self.assertEqual(code, 0, err)
+        self.assertIn("CONV-002", out)
 
 
 class RetireTests(unittest.TestCase):
@@ -579,18 +592,28 @@ class RetireTests(unittest.TestCase):
         write_entry(root, "CONV-001", seen=["2026-12-01"])
         before = read_store_snapshot(root)
 
-        def check(argv):
+        def check(argv, message):
             code, out, err = run_cli(argv)
             self.assertEqual(code, 1, (out, err))
+            self.assertIn(message, err)
             self.assertNotIn("unknown subcommand", err)
             self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
-            "no reason flag": lambda: check(["conventions", "retire", "CONV-001"]),
-            "empty reason": lambda: check(["conventions", "retire", "CONV-001", "--reason", ""]),
-            "unknown id": lambda: check(["conventions", "retire", "CONV-099", "--reason", "gone"]),
-            "no id": lambda: check(["conventions", "retire", "--reason", "gone"]),
+            "no reason flag": lambda: check(
+                ["conventions", "retire", "CONV-001"], "missing required flags: --reason"),
+            "empty reason": lambda: check(
+                ["conventions", "retire", "CONV-001", "--reason", ""],
+                "--reason expects a nonempty single-line value"),
+            "unknown id": lambda: check(
+                ["conventions", "retire", "CONV-099", "--reason", "gone"],
+                "unknown convention CONV-099"),
+            "no id": lambda: check(
+                ["conventions", "retire", "--reason", "gone"], "retire expects one CONV-NNN id"),
         })
+        code, out, err = run_cli(["conventions", "retire", "CONV-001", "--reason", "gone"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("retired: CONV-001", out)
 
 
 class VaultIsolationTests(unittest.TestCase):
