@@ -324,6 +324,11 @@ def load_store(vault_root):
     return entries, errors
 
 
+def render_identity_line(entry):
+    """Render one convention index bullet with its id, tier and summary."""
+    return f"- {entry['id']} {entry['tier']} - {entry['summary']}"
+
+
 def check_store(vault_root):
     """Validate-shaped error strings for the store: one `convention_error`
     per file that fails to parse, and one `duplicate_convention_id` per id

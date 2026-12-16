@@ -38,8 +38,11 @@ import importlib.util
 import json
 import re
 import sys
+from collections import Counter
 
 import capturelib
+import convlib
+import hostlib
 import routinglib
 import vaultlib
 from commands import drift, retention, unit_check
@@ -286,6 +289,121 @@ def _hooks_checks(project_root):
             "so this is informational, not a defect",
         ))
     return checks
+
+
+CONVENTION_TOOLS = ("Read", "Edit", "Write", "MultiEdit")
+CONVENTION_HOOK_FILES = {
+    "claude-code": ".claude/settings.json",
+    "dsh": ".dsh/hooks.json",
+}
+
+
+def _collect_convention_tools(data):
+    """Collect tools covered by PostToolUse convention command matchers."""
+    hooks = data.get("hooks")
+    groups = hooks.get("PostToolUse") if isinstance(hooks, dict) else None
+    covered = set()
+    if not isinstance(groups, list):
+        return covered
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        entries = group.get("hooks")
+        if not isinstance(entries, list) or not any(
+            isinstance(entry, dict) and entry.get("type") == "command"
+            and isinstance(entry.get("command"), str)
+            and "conventions --hook" in entry["command"].replace('"', "").replace("'", "")
+            for entry in entries
+        ):
+            continue
+        matcher = group.get("matcher", "")
+        if not isinstance(matcher, str):
+            continue
+        if matcher in ("", "*"):
+            covered.update(CONVENTION_TOOLS)
+            continue
+        try:
+            pattern = re.compile(matcher)
+        except re.error:
+            continue
+        covered.update(tool for tool in CONVENTION_TOOLS if pattern.fullmatch(tool))
+    return covered
+
+
+def _check_convention_store(vault_root, hook_registered):
+    """Compare stored index bullets with the active entries without writing."""
+    name = "conventions store"
+    store = convlib.store_dir(vault_root)
+    if not store.is_dir():
+        return Check(name, FAIL if hook_registered else WARN,
+                     f"{store} is missing", "run /compass:setup to seed the store")
+
+    entries, errors = convlib.load_store(vault_root)
+    by_id = {}
+    for entry in entries:
+        by_id.setdefault(entry["id"], []).append(entry["path"])
+    for conv_id, paths in by_id.items():
+        if len(paths) > 1:
+            errors.append(f"duplicate {conv_id}: {', '.join(paths)}")
+    if errors:
+        return Check(name, FAIL, _one_line("; ".join(errors)),
+                     "repair the named convention entries, then run `compass sync`")
+
+    active = [entry for entry in entries if entry["status"] == "active"]
+    path = store / "index.md"
+    fix = "run `compass sync` to regenerate the conventions index"
+    if not path.is_file():
+        return Check(name, FAIL, f"{path} is missing; {len(active)} active", fix)
+    try:
+        text = vaultlib.read_vault_text(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return Check(name, FAIL, f"{path} is unreadable: {_one_line(exc)}", fix)
+    expected = Counter(convlib.render_identity_line(entry) for entry in active)
+    actual = Counter(line for line in text.splitlines() if line.lstrip().startswith("- "))
+    missing = list((expected - actual).elements())
+    extra = list((actual - expected).elements())
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append("missing: " + "; ".join(missing))
+        if extra:
+            parts.append("extra: " + "; ".join(extra))
+        return Check(name, FAIL, _one_line(f"{path} is stale; " + "; ".join(parts)), fix)
+    return Check(name, OK, f"{len(active)} active; index matches")
+
+
+def _check_conventions(vault_root, project_root):
+    """Check the store and hook coverage for each effective supported host."""
+    hosts = hostlib.effective_hosts(vault_root)
+    problems, registered = [], []
+    hook_registered = False
+    for host, relative_path in CONVENTION_HOOK_FILES.items():
+        if host not in hosts:
+            continue
+        path = project_root / relative_path
+        try:
+            data, error = _load_json_best_effort(path)
+        except OSError as exc:
+            data, error = {}, str(exc)
+        covered = _collect_convention_tools(data)
+        hook_registered = hook_registered or bool(covered)
+        missing = [tool for tool in CONVENTION_TOOLS if tool not in covered]
+        if error:
+            problems.append(f"{host}: {path} is unreadable: {_one_line(error)}")
+        elif missing:
+            problems.append(
+                f"{host}: {path} lacks PostToolUse conventions --hook for {', '.join(missing)}")
+        else:
+            registered.append(host)
+    if problems:
+        status = FAIL if convlib.store_dir(vault_root).is_dir() else WARN
+        hook_check = Check("conventions automatic step", status, "; ".join(problems),
+                           "run /compass:update to register the conventions automatic step")
+    else:
+        detail = (f"{', '.join(registered)}: {', '.join(CONVENTION_TOOLS)} registered"
+                  if registered else "no effective host supports the conventions hook")
+        hook_check = Check("conventions automatic step", OK, detail)
+    return [_check_convention_store(vault_root, hook_registered), hook_check]
 
 
 def _cli_completeness_check(project_root):
@@ -724,6 +842,7 @@ def _run_checks():
     project_root = vault_root.parent
     checks = [_plugin_yaml_check(vault_root)]
     checks.extend(_hooks_checks(project_root))
+    checks.extend(_check_conventions(vault_root, project_root))
     checks.append(_cli_completeness_check(project_root))
     checks.append(_dir_check(
         "agents", project_root / ".claude" / "agents",

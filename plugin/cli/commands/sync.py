@@ -1002,11 +1002,6 @@ def _convention_sort_key(entry):
     return (number, entry["id"])
 
 
-def _convention_identity_line(entry):
-    """One identity line for an active entry: id, tier, summary."""
-    return f"- {entry['id']} {entry['tier']} - {entry['summary']}"
-
-
 def _sync_conventions_index(vault_root):
     """Regenerate `conventions/index.md` from the store: one identity line
     per active entry (id, tier, summary), sorted by id. Draft and retired
@@ -1025,7 +1020,7 @@ def _sync_conventions_index(vault_root):
     entries, _ = convlib.load_store(vault_root)
     active = [entry for entry in entries if entry["status"] == "active"]
     active.sort(key=_convention_sort_key)
-    lines = [_convention_identity_line(entry) for entry in active]
+    lines = [convlib.render_identity_line(entry) for entry in active]
     body = ("\n".join(lines) + "\n") if lines else ""
     path = store / "index.md"
     created = ""
