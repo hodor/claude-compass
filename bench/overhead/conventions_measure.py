@@ -42,6 +42,7 @@ def run_git(repo, *args):
             ["git", "--no-pager", "-c", f"safe.directory={repo.as_posix()}",
              "-c", "core.quotepath=true", "-C", str(repo), *args],
             capture_output=True, text=True, encoding="utf-8", env=environment,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as error:
         raise MeasureError("cannot run git") from error
