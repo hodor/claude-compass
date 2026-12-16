@@ -143,6 +143,16 @@ _PYTEST_SUMMARY_RE = re.compile(
     rf"^(?P<status>{_PYTEST_STATUS})\s+(?P<nodeid>{_PYTEST_NODE_BASE}(?:\[.*?\](?=\s|$))?)(?=\s|$)"
 )
 
+# pytest reports each subtest on its own line, `SUBFAILED` or `SUBPASSED`,
+# under its parent's node id; the parent's own line can still read PASSED.
+_PYTEST_SUBTEST_LINE_RE = re.compile(
+    rf"^(?P<nodeid>{_PYTEST_NODE_BASE}(?:\[.*\])?)\s+SUB(?P<status>FAILED|PASSED)\b"
+)
+_PYTEST_SUBTEST_SUMMARY_RE = re.compile(
+    r"^SUB(?P<status>FAILED|PASSED)\b(?:\s*\[.*?\])?(?:\s*\(.*?\))?\s+"
+    rf"(?P<nodeid>{_PYTEST_NODE_BASE}(?:\[.*?\](?=\s|$))?)(?=\s|$)"
+)
+
 # Vitest reports named tests as "file > suite > name" and file totals as
 # "file (4 tests | 1 failed)". Result lines can end with a duration.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -836,7 +846,9 @@ def _parse_run_evidence(text):
                 _fold_status(vitest_files, None, path, status)
             continue
         pytest_match = (_PYTEST_LINE_RE.match(stripped)
-                        or _PYTEST_SUMMARY_RE.match(stripped))
+                        or _PYTEST_SUMMARY_RE.match(stripped)
+                        or _PYTEST_SUBTEST_LINE_RE.match(stripped)
+                        or _PYTEST_SUBTEST_SUMMARY_RE.match(stripped))
         if pytest_match:
             pending = None
             _record_pytest_status(
