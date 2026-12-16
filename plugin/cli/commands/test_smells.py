@@ -4,13 +4,14 @@ test files.
 
 Runs the five checks in `testsmellslib` (empty test, duplicate assert,
 literal-only assertion - all gate; assertion-free, assertion-roulette -
-advisory) over every file resolved from the given paths. A file argument
-is checked directly; a directory argument is walked and a `.py` file
-inside it is checked only when it carries the content signal
+advisory) over Python files resolved from the given paths. A Python file
+argument is checked directly; a directory argument is walked and a `.py`
+file inside it is checked only when it carries the content signal
 `testsmellslib.discover` requires - it defines at least one `test_*`
-function or a `unittest.TestCase` subclass. A file that fails to
-parse is reported as a `parse-error` finding (gate) rather than skipped or
-crashing.
+function or a `unittest.TestCase` subclass. Files whose suffix is
+not `.py` (case-insensitive) are skipped with a `non-python` finding
+(advisory) stating that they were not checked. A Python file that fails
+to parse is reported as a `parse-error` finding (gate).
 
 `--roulette-threshold N` sets the minimum unmessaged, non-subTest
 assertion count that fires assertion-roulette (default
