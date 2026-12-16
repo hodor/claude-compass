@@ -2202,3 +2202,286 @@ class ModelFamilyClearanceTests(unittest.TestCase):
                           if row["status"] == "FAIL"])
         self.assertIn("WARN", [row["status"] for row in rows])
         self.assertEqual(path.read_bytes(), before)
+
+
+def collect_rows(test_case, cases):
+    """Run every named row, gather each failure, and fail the test method
+    once at the end with all of them, so one bad row cannot hide the rest
+    and the method itself reports the failure."""
+    failures = []
+    for name, run in cases.items():
+        try:
+            run()
+        except AssertionError as exc:
+            failures.append(f"{name}: {exc}")
+    test_case.assertEqual(failures, [], "; ".join(failures))
+
+
+class ConventionsStoreRowTests(unittest.TestCase):
+    """The two rows doctor adds for the conventions store: one for the
+    folder and its generated index, one for the hook registration on every
+    effective host. Rows are found by the word `convention` in the row name
+    so the tests bind the behavior, not the exact label."""
+
+    HOOK_COMMAND = (
+        '[ -d "$CLAUDE_PROJECT_DIR/.compass/conventions" ] || exit 0; '
+        'python "$CLAUDE_PROJECT_DIR/.claude/cli/compass" conventions --hook'
+    )
+    ALL_TOOLS = "Read|Edit|Write|MultiEdit"
+
+    def setUp(self):
+        self.project = make_project(self)
+        with_project_env(self, self.project)
+        build_complete_install(self.project)
+        self.vault = self.project / ".compass"
+        self.store = self.vault / "conventions"
+
+    def register_hook(self, event="PostToolUse", matcher=None, command=None):
+        path = self.project / ".claude" / "settings.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["hooks"].setdefault(event, []).append({
+            "matcher": matcher or self.ALL_TOOLS,
+            "hooks": [{"type": "command", "command": command or self.HOOK_COMMAND}],
+        })
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def write_entry(self, conv_id, status="active", tier="mechanical",
+                    summary="Shell scripts quote every expansion"):
+        self.store.mkdir(parents=True, exist_ok=True)
+        path = self.store / f"{conv_id}-rule.md"
+        path.write_text(
+            f"---\ntitle: Rule {conv_id}\ntype: convention\nid: {conv_id}\n"
+            f"status: {status}\ntier: {tier}\npaths: [plugin/cli/**]\n"
+            f'area: cli\ntags: [naming]\nsummary: "{summary}"\n'
+            f"created: 2026-12-05\nupdated: 2026-12-05\n---\n\n{summary}.\n",
+            encoding="utf-8")
+        return path
+
+    def seed_index(self):
+        """The generated index, written by the real sync run."""
+        from commands import sync
+        sync.sync(self.vault)
+        return self.store / "index.md"
+
+    def read_rows(self):
+        _, out = run_doctor(["--json"])
+        return [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+
+    def find_non_ok(self, rows):
+        return [r for r in rows if r["status"] != "OK"]
+
+    def test_a_healthy_store_reports_ok_with_its_active_count(self):
+        """Adversarial where: the store row counts every file in the folder
+        (drafts, retired, the index itself) instead of the active entries,
+        or reports a bare OK for an empty store without the `0 active`
+        count. Rows: a seeded empty store, and a store of two active, one
+        draft and one retired entry."""
+        self.register_hook()
+        def check(entries, expected):
+            shutil.rmtree(self.store, ignore_errors=True)
+            self.store.mkdir()
+            for conv_id, status in entries:
+                self.write_entry(conv_id, status, summary=f"Rule text for {conv_id}")
+            self.seed_index()
+            rows = self.read_rows()
+            self.assertTrue(rows, "doctor printed no conventions row")
+            self.assertEqual(self.find_non_ok(rows), [], rows)
+            self.assertIn(expected, " ".join(r["detail"] for r in rows))
+
+        collect_rows(self, {
+            "empty store": lambda: check([], "0 active"),
+            "mixed statuses": lambda: check(
+                [("CONV-001", "active"), ("CONV-002", "draft"),
+                 ("CONV-003", "active"), ("CONV-004", "retired")],
+                "2 active"),
+        })
+
+    def test_an_absent_folder_with_the_hook_registered_fails_with_the_write_fix(self):
+        """Adversarial where: the hook is live but its store folder is
+        gone, so every Read and Edit starts Python for nothing and no rule
+        loads; doctor reports OK or WARN instead of FAIL, or names no
+        command that writes the folder."""
+        self.register_hook()
+        code, out = run_doctor(["--json"])
+        rows = [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+        failing = [r for r in rows if r["status"] == "FAIL"]
+        self.assertTrue(failing, rows)
+        fixes = " ".join(r.get("fix", "") for r in failing)
+        self.assertTrue("compass sync" in fixes or "/compass:setup" in fixes, fixes)
+        self.assertEqual(code, 1)
+
+    def test_an_absent_folder_without_the_hook_warns_and_never_fails(self):
+        """Adversarial where: an older install that never got the store is
+        reported FAIL (the existing complete-install run turns red), or
+        reported OK so the missing store never surfaces. The pre-existing
+        complete install carries no conventions hook and no folder."""
+        code, out = run_doctor(["--json"])
+        rows = [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+        self.assertIn("WARN", [r["status"] for r in rows], rows)
+        self.assertNotIn("FAIL", [r["status"] for r in rows], rows)
+        self.assertEqual(code, 0)
+
+    def test_a_stale_index_fails_naming_the_id_and_the_sync_fix(self):
+        """Adversarial where: doctor compares only line counts, only ids,
+        or only the first line, so an index that differs from the active
+        entries by a missing line, an extra line, a changed summary or a
+        changed tier still reads OK. Rows: an entry added after the last
+        sync, an entry retired after it, a summary edited after it, a tier
+        flipped after it, and a line for an id that has no entry."""
+        self.register_hook()
+
+        def add_entry():
+            self.write_entry("CONV-002", summary="Second rule text")
+
+        def retire_entry():
+            self.write_entry("CONV-001", "retired", summary="First rule text")
+
+        def edit_summary():
+            self.write_entry("CONV-001", summary="First rule text, reworded")
+
+        def flip_tier():
+            self.write_entry("CONV-001", "active", "judgment",
+                             summary="First rule text")
+
+        def add_ghost_line():
+            index = self.store / "index.md"
+            index.write_text(
+                index.read_text(encoding="utf-8")
+                + "- CONV-099 mechanical - A rule with no entry\n",
+                encoding="utf-8")
+
+        cases = {
+            "missing line": (add_entry, "CONV-002"),
+            "extra line from a retired entry": (retire_entry, "CONV-001"),
+            "changed summary": (edit_summary, "CONV-001"),
+            "changed tier": (flip_tier, "CONV-001"),
+            "line with no entry": (add_ghost_line, "CONV-099"),
+        }
+        def check(mutate, conv_id):
+            shutil.rmtree(self.store, ignore_errors=True)
+            self.write_entry("CONV-001", summary="First rule text")
+            self.seed_index()
+            clean = self.read_rows()
+            self.assertTrue(clean, "doctor printed no conventions row")
+            self.assertEqual(self.find_non_ok(clean), [], "fixture not clean")
+            mutate()
+            code, _ = run_doctor([])
+            failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+            self.assertTrue(failing, "stale index reported no FAIL")
+            text = " ".join(r["detail"] + " " + r.get("fix", "") for r in failing)
+            self.assertIn(conv_id, text)
+            self.assertIn("compass sync", " ".join(r.get("fix", "") for r in failing))
+            self.assertEqual(code, 1)
+
+        collect_rows(self, {
+            name: (lambda m=mutate, c=conv_id: check(m, c))
+            for name, (mutate, conv_id) in cases.items()
+        })
+
+    def test_doctor_reports_a_stale_index_without_writing_the_store(self):
+        """Adversarial where: doctor repairs what it reports, regenerating
+        the index or creating the missing folder, so the diagnosis hides
+        the drift it found and mutates the vault it only reads. Rows: a
+        stale index and an absent folder, each compared byte for byte (or
+        by existence) before and after the run."""
+        self.register_hook()
+        self.write_entry("CONV-001", summary="First rule text")
+        index = self.seed_index()
+        self.write_entry("CONV-002", summary="Second rule text")
+        before = {p: p.read_bytes() for p in self.store.iterdir()}
+        run_doctor([])
+        self.assertTrue([r for r in self.read_rows() if r["status"] == "FAIL"],
+                        "stale index reported no FAIL")
+        self.assertEqual({p: p.read_bytes() for p in self.store.iterdir()}, before)
+        self.assertEqual(index.read_bytes(), before[index])
+
+        shutil.rmtree(self.store)
+        run_doctor([])
+        self.assertTrue([r for r in self.read_rows() if r["status"] == "FAIL"],
+                        "absent folder reported no FAIL")
+        self.assertFalse(self.store.exists(), "doctor created the folder")
+
+    def test_a_claude_host_without_the_conventions_entry_fails_with_the_update_fix(self):
+        """Adversarial where: the hook row passes on any command containing
+        the words (a Stop entry, a matcher that skips MultiEdit) or on a
+        missing entry, so a store with no live fetch hook looks healthy.
+        Rows: no entry at all, the entry under Stop, the entry under
+        PostToolUse with a matcher that lacks MultiEdit."""
+        self.store.mkdir()
+        self.seed_index()
+        cases = {
+            "no entry": lambda: None,
+            "wrong event": lambda: self.register_hook(event="Stop"),
+            "matcher without MultiEdit": lambda: self.register_hook(
+                matcher="Read|Edit|Write"),
+        }
+        settings = self.project / ".claude" / "settings.json"
+        pristine = settings.read_text(encoding="utf-8")
+        def check(install):
+            settings.write_text(pristine, encoding="utf-8")
+            install()
+            failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+            self.assertTrue(failing, "missing hook entry reported no FAIL")
+            fixes = " ".join(r.get("fix", "") for r in failing)
+            self.assertTrue(
+                "self-update" in fixes or "/compass:update" in fixes, fixes)
+
+        collect_rows(self, {
+            name: (lambda i=install: check(i)) for name, install in cases.items()
+        })
+
+    def install_dsh_hooks(self, with_entry):
+        import hostlib
+        hostlib.dsh_available = lambda: True
+        with_env(self, "DSH_HOME", str(self.project / "dsh-home"))
+        manifest = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
+        out = hostlib.materialize_dsh_hooks(self.project, manifest)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        if not with_entry:
+            for event, groups in data["hooks"].items():
+                data["hooks"][event] = [
+                    g for g in groups
+                    if not any("conventions --hook" in h["command"]
+                               for h in g["hooks"])]
+        out.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_a_dsh_host_without_the_conventions_entry_fails_with_the_update_fix(self):
+        """Adversarial where: the hook row reads only `.claude/settings.json`,
+        so a dsh host whose generated `.dsh/hooks.json` lacks the entry
+        (an install from before the store) never loads a rule and doctor
+        stays green. The Claude side is registered; only dsh is short. A
+        dsh file that carries the entry is the control."""
+        self.register_hook()
+        self.store.mkdir()
+        self.seed_index()
+
+        self.install_dsh_hooks(with_entry=True)
+        carrying = self.read_rows()
+        self.assertTrue(carrying, "doctor printed no conventions row")
+        self.assertEqual(self.find_non_ok(carrying), [], carrying)
+
+        self.install_dsh_hooks(with_entry=False)
+        failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+        self.assertTrue(failing, "dsh host lacking the entry reported no FAIL")
+        text = " ".join(r["detail"] + " " + r.get("fix", "") for r in failing)
+        self.assertIn("dsh", text.lower())
+        self.assertTrue("self-update" in text or "/compass:update" in text, text)
+
+    def test_a_host_outside_the_effective_set_is_not_checked(self):
+        """Adversarial where: the hook row checks `.dsh/hooks.json` whenever
+        the file exists, so a machine without dsh fails on a leftover file
+        of a host it no longer serves. Detection pins dsh off; the leftover
+        file lacks the entry; the Claude side is fully registered."""
+        self.register_hook()
+        self.store.mkdir()
+        self.seed_index()
+        dsh_file = self.project / ".dsh" / "hooks.json"
+        dsh_file.parent.mkdir()
+        dsh_file.write_text(json.dumps({"hooks": {"PostToolUse": []}}),
+                            encoding="utf-8")
+        rows = self.read_rows()
+        self.assertTrue(rows, "doctor printed no conventions row")
+        self.assertEqual(self.find_non_ok(rows), [], rows)

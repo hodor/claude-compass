@@ -1510,3 +1510,50 @@ class SessionStateHostBoundaryTests(unittest.TestCase):
         self.assertEqual(
             {g.get("matcher") for g in data["hooks"]["SessionStart"]},
             {"startup", None})
+
+
+class DshConventionsHookTests(unittest.TestCase):
+    """The conventions fetch hook in the generated `.dsh/hooks.json`."""
+
+    def _find_groups(self, project):
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        data = json.loads(
+            (project / ".dsh" / "hooks.json").read_text(encoding="utf-8"))
+        return [g for g in data["hooks"]["PostToolUse"]
+                if any("conventions --hook" in h["command"] for h in g["hooks"])]
+
+    def test_the_conventions_group_carries_a_bare_absolute_command(self):
+        # Adversarial where: the manifest's store-folder prelude
+        # (`[ -d ... ] || exit 0`), its `$CLAUDE_PROJECT_DIR` token or the
+        # stdin pipe survive into the dsh form, where no sh expands them, or
+        # the group is dropped from the PostToolUse event altogether.
+        project = make_project(self)
+        groups = self._find_groups(project)
+        self.assertEqual(len(groups), 1, groups)
+        hooks = groups[0]["hooks"]
+        self.assertEqual(len(hooks), 1, hooks)
+        command = hooks[0]["command"]
+        absolute = project.resolve().as_posix() + "/.claude/cli/compass"
+        self.assertEqual(command, f'python "{absolute}" conventions --hook')
+        self.assertNotIn("if", hooks[0])
+
+    def test_the_file_is_the_same_with_and_without_the_store_folder(self):
+        # Adversarial where: the materializer reads the project's vault and
+        # drops or adds the conventions group by whether the store folder
+        # exists, so a project that gains its first rule has a hooks file
+        # that no longer matches the one a fresh install wrote. The store
+        # is created, filled and removed between generations.
+        project = make_project(self)
+        out = project / ".dsh" / "hooks.json"
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        without_store = out.read_bytes()
+
+        store = project / ".compass" / "conventions"
+        store.mkdir()
+        (store / "index.md").write_text("# conventions\n", encoding="utf-8")
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        self.assertEqual(out.read_bytes(), without_store, "store folder present")
+
+        shutil.rmtree(store)
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        self.assertEqual(out.read_bytes(), without_store, "store folder removed")
