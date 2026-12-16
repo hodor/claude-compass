@@ -500,7 +500,7 @@ class FixTextNamesRealCommandsTests(ConventionsDoctorBase):
         one scenario per defect."""
         fixes = []
 
-        def note():
+        def record_failing_rows():
             _, found = self.read_rows()
             for r in found:
                 if r["status"] != "OK":
@@ -509,24 +509,24 @@ class FixTextNamesRealCommandsTests(ConventionsDoctorBase):
         import shutil
         # absent folder, hook registered and not
         self.register_hook()
-        note()
+        record_failing_rows()
         self.set_hook_groups([])
-        note()
+        record_failing_rows()
         # present folder, hook missing
         self.store.mkdir()
-        note()
+        record_failing_rows()
         # stale and missing index, malformed entry
         self.register_hook()
         self.write_entry("CONV-001", summary="First rule")
-        note()
+        record_failing_rows()
         self.sync_index()
         self.write_entry("CONV-002", summary="Second rule")
-        note()
+        record_failing_rows()
         self.write_entry("CONV-003", raw=b"---\n")
-        note()
+        record_failing_rows()
         shutil.rmtree(self.store)
         self.store.write_text("file", encoding="utf-8")
-        note()
+        record_failing_rows()
         return fixes
 
     def test_every_fix_names_a_command_or_skill_that_exists(self):

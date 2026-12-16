@@ -130,7 +130,7 @@ def write_entry(root, conv_id, status="active", seen=None, escalated=None,
     return path
 
 
-def store_snapshot(root):
+def read_store_snapshot(root):
     """`{filename: bytes}` for every file in the store folder."""
     store = root / "conventions"
     if not store.is_dir():
@@ -138,23 +138,23 @@ def store_snapshot(root):
     return {p.name: p.read_bytes() for p in sorted(store.glob("*")) if p.is_file()}
 
 
-def entry_file(root, conv_id):
+def find_entry_file(root, conv_id):
     matches = sorted((root / "conventions").glob(f"{conv_id}*.md"))
     return matches[0] if matches else None
 
 
-def parsed(path):
+def parse_entry_file(path):
     entry, error = convlib.parse_entry(path)
     assert error is None, error
     return entry
 
 
-def escalated_value(path):
+def read_escalated_value(path):
     match = re.search(r"^escalated:\s*(\S+)\s*$", path.read_text(encoding="utf-8"), re.M)
     return match.group(1) if match else None
 
 
-def lines_without(path, key):
+def list_lines_without(path, key):
     """The file's lines minus the frontmatter line that starts `key:`."""
     return [ln for ln in path.read_text(encoding="utf-8").splitlines() if not ln.startswith(f"{key}:")]
 
@@ -181,15 +181,15 @@ class SeenTests(unittest.TestCase):
         root = make_vault(self)
         path = write_entry(root, "CONV-001", seen=["2026-12-01"])
         other = write_entry(root, "CONV-002", seen=["2026-12-02"], slug="other")
-        files_before = set(store_snapshot(root))
+        files_before = set(read_store_snapshot(root))
         other_before = other.read_bytes()
         code, out, err, today = run_dated(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        seen = parsed(path)["seen"]
+        seen = parse_entry_file(path)["seen"]
         self.assertEqual(seen[0], "2026-12-01")
         self.assertEqual(len(seen), 2, seen)
         self.assertIn(seen[1], today)
-        self.assertEqual(set(store_snapshot(root)), files_before)
+        self.assertEqual(set(read_store_snapshot(root)), files_before)
         self.assertEqual(other.read_bytes(), other_before)
         self.assertNotIn("escalated", path.read_text(encoding="utf-8"))
         self.assertNotIn("escalated", out)
@@ -201,10 +201,10 @@ class SeenTests(unittest.TestCase):
         field, reorders tags, or stamps `updated`."""
         root = make_vault(self)
         path = write_entry(root, "CONV-001", seen=["2026-12-01"])
-        before = lines_without(path, "seen")
+        before = list_lines_without(path, "seen")
         code, _, err = run_cli(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        self.assertEqual(lines_without(path, "seen"), before)
+        self.assertEqual(list_lines_without(path, "seen"), before)
 
     def test_a_recurrence_on_an_entry_with_no_seen_field_starts_the_list_with_today(self):
         """Adversarial where: boundary of the append, an entry that carries
@@ -215,7 +215,7 @@ class SeenTests(unittest.TestCase):
         path = write_entry(root, "CONV-001", seen=None)
         code, _, err, today = run_dated(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        seen = parsed(path)["seen"]
+        seen = parse_entry_file(path)["seen"]
         self.assertEqual(len(seen or []), 1, seen)
         self.assertIn(seen[0], today)
 
@@ -227,7 +227,7 @@ class SeenTests(unittest.TestCase):
         path = write_entry(root, "CONV-001", seen=["2026-12-01"])
         code, out, err = run_cli(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        self.assertIsNone(escalated_value(path))
+        self.assertIsNone(read_escalated_value(path))
         self.assertNotIn("escalated", out.lower())
 
     def test_the_third_date_sets_escalated_and_prints_it_exactly_once(self):
@@ -240,8 +240,8 @@ class SeenTests(unittest.TestCase):
         path = write_entry(root, "CONV-001", seen=["2026-12-01", "2026-12-02"])
         code, out, err, today = run_dated(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        self.assertIn(escalated_value(path), today)
-        self.assertEqual(len(parsed(path)["seen"]), 3)
+        self.assertIn(read_escalated_value(path), today)
+        self.assertEqual(len(parse_entry_file(path)["seen"]), 3)
         flagged = [ln for ln in out.splitlines() if "escalated" in ln.lower()]
         self.assertEqual(len(flagged), 1, out)
         self.assertIn("CONV-001", flagged[0])
@@ -257,10 +257,10 @@ class SeenTests(unittest.TestCase):
         )
         code, out, err, today = run_dated(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
-        seen = parsed(path)["seen"]
+        seen = parse_entry_file(path)["seen"]
         self.assertEqual(len(seen), 4, seen)
         self.assertIn(seen[3], today)
-        self.assertEqual(escalated_value(path), "2026-12-03")
+        self.assertEqual(read_escalated_value(path), "2026-12-03")
         self.assertNotIn("escalated", out.lower())
 
     def test_seen_with_an_unknown_id_or_no_id_exits_1_and_writes_nothing(self):
@@ -270,14 +270,14 @@ class SeenTests(unittest.TestCase):
         file byte-identical."""
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-12-01"])
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
 
         def check(argv, token):
             code, out, err = run_cli(argv)
             self.assertEqual(code, 1, (out, err))
             if token:
                 self.assertIn(token, err)
-            self.assertEqual(store_snapshot(root), before)
+            self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
             "unknown id": lambda: check(["conventions", "seen", "CONV-099"], "CONV-099"),
@@ -301,19 +301,19 @@ class BodyCapTests(unittest.TestCase):
         so the writer knows how far to compress."""
         rows = {}
 
-        def six():
+        def check_six_rule_lines():
             _, code, text = self.check_validate("CONV-020", [f"Rule line {i}." for i in range(6)])
             self.assertEqual(code, 0, text)
 
-        def seven():
+        def check_seven_rule_lines():
             path, code, text = self.check_validate("CONV-021", [f"Rule line {i}." for i in range(7)])
             self.assertEqual(code, 1, text)
             line = next((ln for ln in text.splitlines() if path.name in ln), "")
             self.assertTrue(line, text)
             self.assertRegex(line, r"\b6\b")
 
-        rows["six lines"] = six
-        rows["seven lines"] = seven
+        rows["six lines"] = check_six_rule_lines
+        rows["seven lines"] = check_seven_rule_lines
         check_rows(self, rows)
 
     def test_evidence_and_the_preserved_record_do_not_count_toward_the_cap(self):
@@ -356,7 +356,7 @@ ADD_FLAGS = [
 ADD_BODY = "A review names each applicable convention by its CONV-NNN id.\n"
 
 
-def flags_without(flag):
+def build_flags_without(flag):
     """`ADD_FLAGS` with `flag` and its value removed."""
     out, skip = [], False
     for token in ADD_FLAGS:
@@ -370,8 +370,8 @@ def flags_without(flag):
     return out
 
 
-def flags_with(flag, value):
-    out = flags_without(flag)
+def build_flags_with(flag, value):
+    out = build_flags_without(flag)
     return out + [flag, value]
 
 
@@ -387,17 +387,17 @@ class AddTests(unittest.TestCase):
         write_entry(root, "CONV-001", seen=["2026-12-01"])
         write_entry(root, "CONV-007", status="draft", slug="draft")
         write_entry(root, "CONV-009", status="retired", slug="old")
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err, today = run_dated(["conventions", "add", *ADD_FLAGS], ADD_BODY)
         self.assertEqual(code, 0, err)
         self.assertIn("CONV-010", out)
-        after = store_snapshot(root)
+        after = read_store_snapshot(root)
         new_files = set(after) - set(before)
         self.assertEqual(len(new_files), 1, new_files)
         self.assertTrue(next(iter(new_files)).startswith("CONV-010"))
         for name, data in before.items():
             self.assertEqual(after[name], data, name)
-        entry = parsed(entry_file(root, "CONV-010"))
+        entry = parse_entry_file(find_entry_file(root, "CONV-010"))
         self.assertEqual(entry["id"], "CONV-010")
         self.assertEqual(entry["status"], "active")
         self.assertEqual(entry["tier"], "judgment")
@@ -415,7 +415,7 @@ class AddTests(unittest.TestCase):
         code, out, err = run_cli(["conventions", "add", *ADD_FLAGS], ADD_BODY)
         self.assertEqual(code, 0, err)
         self.assertIn("CONV-004", out)
-        self.assertIsNotNone(entry_file(root, "CONV-004"))
+        self.assertIsNotNone(find_entry_file(root, "CONV-004"))
 
     def test_add_into_a_missing_store_folder_creates_it_and_allocates_conv_001(self):
         """Adversarial where: boundary of the id allocator, a project that
@@ -427,7 +427,7 @@ class AddTests(unittest.TestCase):
         code, out, err = run_cli(["conventions", "add", *ADD_FLAGS], ADD_BODY)
         self.assertEqual(code, 0, err)
         self.assertIn("CONV-001", out)
-        self.assertIsNotNone(entry_file(root, "CONV-001"))
+        self.assertIsNotNone(find_entry_file(root, "CONV-001"))
 
     def test_add_reads_the_rule_from_stdin_and_puts_the_evidence_below_it(self):
         """Adversarial where: the body comes from stdin and the evidence from
@@ -438,7 +438,7 @@ class AddTests(unittest.TestCase):
         root = make_vault(self)
         code, _, err = run_cli(["conventions", "add", *ADD_FLAGS], ADD_BODY)
         self.assertEqual(code, 0, err)
-        text = entry_file(root, "CONV-001").read_text(encoding="utf-8")
+        text = find_entry_file(root, "CONV-001").read_text(encoding="utf-8")
         rule = ADD_BODY.strip()
         evidence = "plugin/cli/maincli.py:1 and commit abc1234"
         self.assertIn(rule, text)
@@ -475,22 +475,22 @@ class AddTests(unittest.TestCase):
         for the whole project."""
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-12-01"])
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
 
         def check(flags, body):
             code, out, err = run_cli(["conventions", "add", *flags], body)
             self.assertEqual(code, 1, (out, err))
             self.assertNotIn("unknown subcommand", err)
-            self.assertEqual(store_snapshot(root), before)
+            self.assertEqual(read_store_snapshot(root), before)
 
         seven = "".join(f"Rule line {i}.\n" for i in range(7))
         check_rows(self, {
-            "unknown tier": lambda: check(flags_with("--tier", "fuzzy"), ADD_BODY),
-            "summary over 120 characters": lambda: check(flags_with("--summary", "s" * 121), ADD_BODY),
+            "unknown tier": lambda: check(build_flags_with("--tier", "fuzzy"), ADD_BODY),
+            "summary over 120 characters": lambda: check(build_flags_with("--summary", "s" * 121), ADD_BODY),
             "seven rule lines": lambda: check(ADD_FLAGS, seven),
-            "no summary": lambda: check(flags_without("--summary"), ADD_BODY),
-            "no paths": lambda: check(flags_without("--paths"), ADD_BODY),
-            "no title": lambda: check(flags_without("--title"), ADD_BODY),
+            "no summary": lambda: check(build_flags_without("--summary"), ADD_BODY),
+            "no paths": lambda: check(build_flags_without("--paths"), ADD_BODY),
+            "no title": lambda: check(build_flags_without("--title"), ADD_BODY),
         })
 
 
@@ -505,14 +505,14 @@ class RetireTests(unittest.TestCase):
         and move `updated` to today."""
         root = make_vault(self)
         path = write_entry(root, "CONV-001", seen=["2026-12-01", "2026-12-02"])
-        before_entry = parsed(path)
-        files_before = set(store_snapshot(root))
+        before_entry = parse_entry_file(path)
+        files_before = set(read_store_snapshot(root))
         code, out, err, today = run_dated(
             ["conventions", "retire", "CONV-001", "--reason", self.REASON])
         self.assertEqual(code, 0, err)
         self.assertTrue(path.is_file())
-        self.assertEqual(set(store_snapshot(root)), files_before)
-        entry = parsed(path)
+        self.assertEqual(set(read_store_snapshot(root)), files_before)
+        entry = parse_entry_file(path)
         self.assertEqual(entry["status"], "retired")
         self.assertEqual(entry["retired_reason"], self.REASON)
         self.assertIn(entry["updated"], today)
@@ -532,25 +532,25 @@ class RetireTests(unittest.TestCase):
         code, _, err = run_cli(["conventions", "retire", "CONV-001", "--reason", self.REASON])
         self.assertEqual(code, 0, err)
 
-        def default_list():
+        def run_default_list():
             code, out, err = run_cli(["conventions", "list"])
             self.assertEqual(code, 0, err)
             self.assertNotIn("CONV-001", out)
             self.assertIn("CONV-002", out)
 
-        def retired_list():
+        def run_retired_list():
             code, out, err = run_cli(["conventions", "list", "--status", "retired"])
             self.assertEqual(code, 0, err)
             self.assertIn("CONV-001", out)
             self.assertNotIn("CONV-002", out)
 
-        def shown():
+        def show_retired_entry():
             code, out, err = run_cli(["conventions", "show", "CONV-001"])
             self.assertEqual(code, 0, err)
             self.assertIn(self.REASON, out)
             self.assertIn("retired", out)
 
-        check_rows(self, {"default list": default_list, "retired list": retired_list, "show": shown})
+        check_rows(self, {"default list": run_default_list, "retired list": run_retired_list, "show": show_retired_entry})
 
     def test_the_next_sync_drops_the_retired_entrys_identity_line_and_keeps_the_others(self):
         """Adversarial where: retirement must reach the start-here index.
@@ -577,13 +577,13 @@ class RetireTests(unittest.TestCase):
         byte-identical."""
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-12-01"])
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
 
         def check(argv):
             code, out, err = run_cli(argv)
             self.assertEqual(code, 1, (out, err))
             self.assertNotIn("unknown subcommand", err)
-            self.assertEqual(store_snapshot(root), before)
+            self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
             "no reason flag": lambda: check(["conventions", "retire", "CONV-001"]),
@@ -602,7 +602,7 @@ class VaultIsolationTests(unittest.TestCase):
         growth command against a fixture vault."""
         real = REPO / ".compass" / "conventions"
 
-        def digest():
+        def hash_real_store():
             h = hashlib.sha256()
             for p in sorted(real.glob("*")) if real.is_dir() else []:
                 if p.is_file():
@@ -612,13 +612,13 @@ class VaultIsolationTests(unittest.TestCase):
 
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-12-01", "2026-12-02"])
-        before = digest()
+        before = hash_real_store()
         results = [
             run_cli(["conventions", "seen", "CONV-001"])[0],
             run_cli(["conventions", "add", *ADD_FLAGS], ADD_BODY)[0],
             run_cli(["conventions", "retire", "CONV-001", "--reason", "gone"])[0],
         ]
-        self.assertEqual(digest(), before)
+        self.assertEqual(hash_real_store(), before)
         self.assertEqual(results, [0, 0, 0])
 
 

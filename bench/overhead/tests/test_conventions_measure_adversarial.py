@@ -51,7 +51,7 @@ def measure(repo, out_dir, *extra, env=None):
     return done, result
 
 
-def count_of(value):
+def count_rows(value):
     return value if isinstance(value, int) else len(value)
 
 
@@ -85,8 +85,8 @@ def test_a_builder_subject_whose_description_begins_with_a_housekeeping_word_is_
     repo = make_repo(tmp_path, git, "payload", [subject])
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 1, subject
-    assert count_of(result["clean"]) == 1, subject
+    assert count_rows(result["tasks"]) == 1, subject
+    assert count_rows(result["clean"]) == 1, subject
 
 
 def test_subjects_that_only_mention_a_task_are_never_counted_as_task_or_untied_commits(tmp_path, git):
@@ -103,7 +103,7 @@ def test_subjects_that_only_mention_a_task_are_never_counted_as_task_or_untied_c
     ])
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 0
+    assert count_rows(result["tasks"]) == 0
     assert result["untied"] == []
     assert result["share"] is None
 
@@ -117,8 +117,8 @@ def test_task_ids_that_are_prefixes_of_each_other_keep_separate_histories(tmp_pa
     ])
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 2
-    assert count_of(result["clean"]) == 1
+    assert count_rows(result["tasks"]) == 2
+    assert count_rows(result["clean"]) == 1
     followups = json.dumps(result["followups"])
     assert "TASK-12: second" in followups
     assert "TASK-120" not in followups
@@ -155,7 +155,7 @@ def test_a_fix_subject_that_names_a_task_is_in_neither_list(tmp_path, git):
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
     assert result["untied"] == []
-    assert count_of(result["clean"]) == 1
+    assert count_rows(result["clean"]) == 1
 
 
 def test_a_merge_commit_reusing_the_task_subject_does_not_make_the_task_rework(tmp_path, git):
@@ -172,8 +172,8 @@ def test_a_merge_commit_reusing_the_task_subject_does_not_make_the_task_rework(t
     git(repo, "merge", "--no-ff", "-q", "feature", "-m", "TASK-7: add feature")
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 1
-    assert count_of(result["clean"]) == 1, result["followups"]
+    assert count_rows(result["tasks"]) == 1
+    assert count_rows(result["clean"]) == 1, result["followups"]
 
 
 def test_a_default_merge_commit_adds_no_task_commit_and_no_commit_is_read_twice(tmp_path, git):
@@ -188,8 +188,8 @@ def test_a_default_merge_commit_adds_no_task_commit_and_no_commit_is_read_twice(
     git(repo, "merge", "--no-ff", "-q", "feature", "-m", "Merge branch 'feature'")
     done, result = measure(repo, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 1
-    assert count_of(result["clean"]) == 1
+    assert count_rows(result["tasks"]) == 1
+    assert count_rows(result["clean"]) == 1
 
 
 def commit_with_raw_message(repo, message_bytes):
@@ -389,7 +389,7 @@ def test_paths_with_spaces_work_for_repository_vault_and_output(tmp_path, git):
     out_dir.mkdir()
     done, result = measure(repo, out_dir, "--vault", vault)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 1
+    assert count_rows(result["tasks"]) == 1
     assert result["retries"]["TASK-1"] == 1
 
 
@@ -400,7 +400,7 @@ def test_a_subfolder_of_the_work_tree_measures_the_whole_repository(tmp_path, gi
     (repo / "deep" / "er").mkdir(parents=True)
     done, result = measure(repo / "deep" / "er", tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 2
+    assert count_rows(result["tasks"]) == 2
 
 
 def test_a_bare_repository_and_a_file_path_exit_one_with_one_line(tmp_path, git):
@@ -427,8 +427,8 @@ def test_a_shallow_clone_measures_only_the_commits_it_holds(tmp_path, git):
     git(tmp_path, "clone", "-q", "--depth", "1", source.as_uri(), str(clone))
     done, result = measure(clone, tmp_path)
     assert done.returncode == 0, done.stderr
-    assert count_of(result["tasks"]) == 1
-    assert count_of(result["clean"]) == 1
+    assert count_rows(result["tasks"]) == 1
+    assert count_rows(result["clean"]) == 1
 
 
 def test_a_work_tree_nested_in_another_measures_its_own_history_only(tmp_path, git):

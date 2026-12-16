@@ -71,7 +71,7 @@ def measure(repo, out_dir, *extra):
     return done, result
 
 
-def count_of(value):
+def count_rows(value):
     return value if isinstance(value, int) else len(value)
 
 
@@ -84,7 +84,7 @@ def write_station_log(vault, rows, trailing_blank=False):
         (folder / "station-log.jsonl").write_text(text, encoding="utf-8")
 
 
-def tree_fingerprint(root):
+def compute_tree_fingerprint(root):
     """Hash of every file outside .git, plus HEAD, every ref and every object file name."""
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
@@ -136,8 +136,8 @@ def test_clean_tasks_are_those_with_exactly_one_builder_commit(tmp_path, git):
         repo = make_repo(tmp_path, git, slug, commits)
         done, result = measure(repo, tmp_path)
         assert done.returncode == 0, f"{name}: {done.stderr}"
-        assert count_of(result["tasks"]) == tasks, name
-        assert count_of(result["clean"]) == clean, name
+        assert count_rows(result["tasks"]) == tasks, name
+        assert count_rows(result["clean"]) == clean, name
         assert result["share"] == pytest.approx(clean / tasks), name
 
 
@@ -190,8 +190,8 @@ def test_untied_fixes_are_swept_apart_from_the_task_count(tmp_path, git):
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert sha[:7] in untied
-    assert count_of(result["tasks"]) == 1
-    assert count_of(result["clean"]) == 1
+    assert count_rows(result["tasks"]) == 1
+    assert count_rows(result["clean"]) == 1
     assert result["share"] == pytest.approx(1.0)
 
 
@@ -228,10 +228,10 @@ def test_measuring_leaves_the_repository_byte_identical(tmp_path, git):
     (repo / "notes.txt").write_text("keep\n", encoding="utf-8")
     vault = tmp_path / "vault"
     write_station_log(vault, [{"station": "fix-cycle", "task": "TASK-002"}])
-    before = tree_fingerprint(repo)
+    before = compute_tree_fingerprint(repo)
     done, _ = measure(repo, tmp_path, "--vault", vault)
     assert done.returncode == 0, done.stderr
-    assert tree_fingerprint(repo) == before
+    assert compute_tree_fingerprint(repo) == before
 
 
 def test_retries_count_fix_cycle_rows_per_task_and_stay_out_of_the_share(tmp_path, git):
@@ -256,7 +256,7 @@ def test_retries_count_fix_cycle_rows_per_task_and_stay_out_of_the_share(tmp_pat
     assert result["retries"]["TASK-001"] == 3
     assert result["retries"]["TASK-002"] == 1
     assert result["retries"]["TASK-003"] == 0
-    assert count_of(result["clean"]) == 3
+    assert count_rows(result["clean"]) == 3
     assert result["share"] == pytest.approx(1.0)
 
 
@@ -310,7 +310,7 @@ def test_compare_prints_the_share_difference_changed_count_and_one_sided_tasks(t
         assert only_after in result.stdout
 
 
-def baseline_cells(line):
+def split_baseline_cells(line):
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
@@ -326,7 +326,7 @@ def test_the_recorded_baseline_holds_fifteen_classified_follow_ups_that_match_it
     for line in BASELINE.read_text(encoding="utf-8").splitlines():
         if not line.lstrip().startswith("|"):
             continue
-        cells = baseline_cells(line)
+        cells = split_baseline_cells(line)
         kinds = [c.lower() for c in cells if c.lower() in KINDS]
         if any(SHA_TOKEN.fullmatch(c) for c in cells):
             rows.append((cells, kinds))

@@ -22,12 +22,12 @@ import convlib  # noqa: E402
 from test_conventions_grow import (  # noqa: E402
     REPO,
     check_rows,
-    entry_file,
+    find_entry_file,
     make_vault,
-    parsed,
+    parse_entry_file,
     run_cli,
     run_dated,
-    store_snapshot,
+    read_store_snapshot,
     write_entry,
 )
 
@@ -86,7 +86,7 @@ class RetireTests(unittest.TestCase):
         data = path.read_bytes()
         self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
         self.assertIn(b"owner: 'team: core # x'\r\n", data)
-        self.assertEqual(parsed(path)["status"], "retired")
+        self.assertEqual(parse_entry_file(path)["status"], "retired")
 
     def test_a_reason_with_quotes_colons_hashes_and_backslashes_reads_back_unchanged(self):
         """Adversarial where: the reason is written into YAML by the
@@ -97,7 +97,7 @@ class RetireTests(unittest.TestCase):
         reason = 'said "no": see C:\\x # note'
         code, out, err = run_cli(["conventions", "retire", "CONV-001", "--reason", reason])
         self.assertEqual(code, 0, err)
-        self.assertEqual(parsed(entry_file(root, "CONV-001"))["retired_reason"], reason)
+        self.assertEqual(parse_entry_file(find_entry_file(root, "CONV-001"))["retired_reason"], reason)
 
     def test_retire_with_the_id_after_the_flag_exits_1_and_changes_nothing(self):
         """Adversarial where: flag parsing starts at the second argument.
@@ -105,10 +105,10 @@ class RetireTests(unittest.TestCase):
         retirement of an unknown id that half-applies."""
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-12-01"])
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err = run_cli(["conventions", "retire", "--reason", "gone", "CONV-001"])
         self.assertEqual(code, 1, (out, err))
-        self.assertEqual(store_snapshot(root), before)
+        self.assertEqual(read_store_snapshot(root), before)
 
 
 class SeenTests(unittest.TestCase):
@@ -138,7 +138,7 @@ class SeenTests(unittest.TestCase):
         data = path.read_bytes()
         self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
         self.assertIn(b"owner: 'team: core # x'\r\nnote: >\r\n  folded\r\n  text\r\n", data)
-        self.assertEqual(len(parsed(path)["seen"]), 2)
+        self.assertEqual(len(parse_entry_file(path)["seen"]), 2)
 
     def test_seen_on_a_block_list_of_dates_replaces_the_whole_list_and_keeps_later_keys(self):
         """Adversarial where: a `seen:` written as a YAML block list spans
@@ -153,7 +153,7 @@ class SeenTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertNotIn("  - 2026-11", text)
         self.assertIn("owner: core\n", text)
-        seen = parsed(path)["seen"]
+        seen = parse_entry_file(path)["seen"]
         self.assertEqual(seen[:2], ["2026-11-01", "2026-11-05"])
         self.assertEqual(len(seen), 3)
 
@@ -167,7 +167,7 @@ class SeenTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("escalated", out)
         self.assertNotIn("escalated", path.read_text(encoding="utf-8"))
-        seen = parsed(path)["seen"]
+        seen = parse_entry_file(path)["seen"]
         self.assertEqual(len(seen), len(set(seen)), seen)
         self.assertEqual(len(seen), 2)
 
@@ -181,10 +181,10 @@ class SeenTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 root = make_vault(self)
                 write_entry(root, "CONV-001", seen=["2026-11-01", bad])
-                before = store_snapshot(root)
+                before = read_store_snapshot(root)
                 code, out, err = run_cli(["conventions", "seen", "CONV-001"])
                 self.assertEqual(code, 1, (out, err))
-                self.assertEqual(store_snapshot(root), before)
+                self.assertEqual(read_store_snapshot(root), before)
 
     def test_seen_with_a_second_id_exits_1_and_changes_no_entry(self):
         """Adversarial where: `seen` takes exactly one id. Extra arguments
@@ -193,10 +193,10 @@ class SeenTests(unittest.TestCase):
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-11-01"])
         write_entry(root, "CONV-002", seen=["2026-11-01"], slug="other")
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err = run_cli(["conventions", "seen", "CONV-001", "CONV-002"])
         self.assertEqual(code, 1, (out, err))
-        self.assertEqual(store_snapshot(root), before)
+        self.assertEqual(read_store_snapshot(root), before)
 
     def test_seen_leaves_no_temporary_file_and_the_same_file_name_in_the_store(self):
         """Adversarial where: the rewrite goes through a temporary file next
@@ -204,9 +204,9 @@ class SeenTests(unittest.TestCase):
         the one-file-per-number promise of the store."""
         root = make_vault(self)
         write_entry(root, "CONV-001", seen=["2026-11-01"])
-        names = set(store_snapshot(root))
+        names = set(read_store_snapshot(root))
         self.assertEqual(run_cli(["conventions", "seen", "CONV-001"])[0], 0)
-        self.assertEqual(set(store_snapshot(root)), names)
+        self.assertEqual(set(read_store_snapshot(root)), names)
 
 
 class AddTests(unittest.TestCase):
@@ -217,10 +217,10 @@ class AddTests(unittest.TestCase):
         the command appends its own evidence below."""
         root = make_vault(self)
         body = "first\nEvidence:\n" + "\n".join(f"hidden {i}" for i in range(8)) + "\n"
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err = run_cli(ADD, body)
         self.assertEqual(code, 1, (out, err))
-        self.assertEqual(store_snapshot(root), before)
+        self.assertEqual(read_store_snapshot(root), before)
 
     def test_a_seven_line_body_with_blank_lines_still_counts_every_rule_line(self):
         """Adversarial where: the boundary sits between six and seven rule
@@ -228,11 +228,11 @@ class AddTests(unittest.TestCase):
         lines split into two paragraphs must be refused with no file
         written, and one of six text lines in one paragraph must pass."""
         root = make_vault(self)
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         seven = "\n".join(f"line {i}" for i in range(4)) + "\n\n" + "\n".join(f"line {i}" for i in range(4, 7))
         code, out, err = run_cli(ADD, seven)
         self.assertEqual(code, 1, (out, err))
-        self.assertEqual(store_snapshot(root), before)
+        self.assertEqual(read_store_snapshot(root), before)
         six = "\n".join(f"line {i}" for i in range(6))
         code, out, err = run_cli(ADD, six)
         self.assertEqual(code, 0, err)
@@ -242,10 +242,10 @@ class AddTests(unittest.TestCase):
         body of blanks and newlines is empty and must not become an active
         entry whose rule text is nothing."""
         root = make_vault(self)
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err = run_cli(ADD, " \n\n\t\n")
         self.assertEqual(code, 1, (out, err))
-        self.assertEqual(store_snapshot(root), before)
+        self.assertEqual(read_store_snapshot(root), before)
 
     def test_every_malformed_or_future_seen_date_exits_1_and_writes_no_file(self):
         """Adversarial where: `--seen` dates are written into the entry.
@@ -255,10 +255,10 @@ class AddTests(unittest.TestCase):
         for bad in ("2026-02-30", "2026-1-1", "2026-11-01 ", "20261101", tomorrow, ""):
             with self.subTest(bad=repr(bad)):
                 root = make_vault(self)
-                before = store_snapshot(root)
+                before = read_store_snapshot(root)
                 code, out, err = run_cli([*ADD, "--seen", bad], "rule")
                 self.assertEqual(code, 1, (out, err))
-                self.assertEqual(store_snapshot(root), before)
+                self.assertEqual(read_store_snapshot(root), before)
 
     def test_repeated_equal_and_unsorted_seen_dates_are_stored_sorted_and_unique_with_today(self):
         """Adversarial where: the entry's `seen` is the set of given dates
@@ -269,7 +269,7 @@ class AddTests(unittest.TestCase):
         args = [*ADD, "--seen", "2026-11-05", "--seen", "2026-11-01", "--seen", "2026-11-05", "--seen", today]
         code, out, err = run_cli(args, "rule")
         self.assertEqual(code, 0, err)
-        seen = parsed(entry_file(root, "CONV-001"))["seen"]
+        seen = parse_entry_file(find_entry_file(root, "CONV-001"))["seen"]
         self.assertEqual(seen, sorted({"2026-11-01", "2026-11-05", today}))
 
     def test_title_summary_and_evidence_with_yaml_specials_read_back_unchanged(self):
@@ -284,7 +284,7 @@ class AddTests(unittest.TestCase):
         args[args.index("--summary") + 1] = summary
         code, out, err = run_cli(args, "rule")
         self.assertEqual(code, 0, err)
-        entry = parsed(entry_file(root, "CONV-001"))
+        entry = parse_entry_file(find_entry_file(root, "CONV-001"))
         self.assertEqual(entry["title"], title)
         self.assertEqual(entry["summary"], summary)
 
@@ -297,7 +297,7 @@ class AddTests(unittest.TestCase):
         args[args.index("--title") + 1] = "***"
         code, out, err = run_cli(args, "rule")
         self.assertEqual(code, 0, err)
-        names = list(store_snapshot(root))
+        names = list(read_store_snapshot(root))
         self.assertEqual(len(names), 1, names)
         self.assertRegex(names[0], r"^CONV-001-[a-z0-9][a-z0-9-]*\.md$")
 
@@ -311,26 +311,26 @@ class AddTests(unittest.TestCase):
         args[args.index("--paths") + 1] = "plugin/cli/**, bench/*.py"
         code, out, err = run_cli(args, "rule")
         self.assertEqual(code, 0, err)
-        self.assertEqual(parsed(entry_file(root, "CONV-001"))["paths"], ["plugin/cli/**", "bench/*.py"])
+        self.assertEqual(parse_entry_file(find_entry_file(root, "CONV-001"))["paths"], ["plugin/cli/**", "bench/*.py"])
         for bad in ("a,,b", "a,", ",a", " "):
             with self.subTest(paths=bad):
-                before = store_snapshot(root)
+                before = read_store_snapshot(root)
                 args[args.index("--paths") + 1] = bad
                 code, out, err = run_cli(args, "rule")
                 self.assertEqual(code, 1, (out, err))
-                self.assertEqual(store_snapshot(root), before)
+                self.assertEqual(read_store_snapshot(root), before)
 
     def test_add_with_a_repeated_scalar_flag_or_an_unknown_flag_exits_1_and_writes_no_file(self):
         """Adversarial where: the flag parser pairs tokens two at a time. A
         repeated `--title` must not silently keep one, and an unknown flag
         must not be swallowed as a pair."""
         root = make_vault(self)
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
 
         def check(argv):
             code, out, err = run_cli(argv, "rule")
             self.assertEqual(code, 1, (out, err))
-            self.assertEqual(store_snapshot(root), before)
+            self.assertEqual(read_store_snapshot(root), before)
 
         check_rows(self, {
             "repeated title": lambda: check([*ADD, "--title", "Other"]),
@@ -359,12 +359,12 @@ class AddTests(unittest.TestCase):
         broken = root / "conventions" / "CONV-004-broken.md"
         broken.write_text("---\ntitle: x\ntype: convention\nid: CONV-004\nstatus: bogus\n---\n\nbody\n",
                           encoding="utf-8")
-        before = store_snapshot(root)
+        before = read_store_snapshot(root)
         code, out, err = run_cli(ADD, "rule")
         if code == 0:
             self.assertNotEqual(out.strip(), "CONV-004")
         else:
-            self.assertEqual(store_snapshot(root), before)
+            self.assertEqual(read_store_snapshot(root), before)
         self.assertEqual(broken.read_bytes(), before["CONV-004-broken.md"])
 
 
