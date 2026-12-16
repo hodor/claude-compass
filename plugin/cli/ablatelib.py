@@ -215,6 +215,7 @@ def ablate(repo, task, cmd, refactor=False, merge=None):
 
     Keys: verdict (`PASS`, `FINDING`, `SKIP`), merge, flipped, unflipped,
     baseline_red, collection_errors, unproven, reason."""
+    repo = Path(repo).resolve()
     result = {
         "verdict": "SKIP", "merge": None, "flipped": [], "unflipped": [],
         "baseline_red": [], "collection_errors": [], "unproven": [], "reason": None,
@@ -258,13 +259,15 @@ def ablate(repo, task, cmd, refactor=False, merge=None):
     _git(repo, "worktree", "prune")
     if worktree.exists():
         _remove_worktree(repo, worktree)
-    worktree.parent.mkdir(parents=True, exist_ok=True)
-    added = _git(repo, "worktree", "add", "--detach", str(worktree), sha)
-    if added.returncode != 0:
-        result["reason"] = _text(added.stderr).strip() or "git worktree add failed"
-        _remove_worktree(repo, worktree)
-        return result
+    created_parents = [
+        path for path in (worktree.parent, worktree.parent.parent) if not path.exists()
+    ]
     try:
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        added = _git(repo, "worktree", "add", "--detach", str(worktree), sha)
+        if added.returncode != 0:
+            result["reason"] = _text(added.stderr).strip() or "git worktree add failed"
+            return result
         selected = [p for p in selected if (worktree / p).is_file()]
         baseline = _test_ids(_run_tests(worktree, cmd, selected))
         green = {i for i, status in baseline.items() if status == "ok"}
@@ -293,7 +296,14 @@ def ablate(repo, task, cmd, refactor=False, merge=None):
         result["collection_errors"] = sorted(collection - unproven)
         result["unflipped"] = sorted(green - candidates - collection - unproven)
     finally:
-        _remove_worktree(repo, worktree)
+        try:
+            _remove_worktree(repo, worktree)
+        finally:
+            for path in created_parents:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
 
     new_names = _new_test_names(
         repo, sha, name_status, selected, set(checkpoint_files), test_patch)

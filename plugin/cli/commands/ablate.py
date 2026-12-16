@@ -12,7 +12,7 @@ green or vanishes without the code is `unproven:` and never a FINDING. The verdi
 no sha, path or timestamp, so a rerun of the same check prints it unchanged.
 
 `--repo` defaults to the current directory. Exit 0 for all three verdicts,
-1 for bad arguments.
+1 for bad arguments or operating system errors.
 """
 
 import os
@@ -70,13 +70,17 @@ def run(args):
     if error:
         print(f"compass ablate: {error}\n{USAGE}", file=sys.stderr)
         return 1
-    repo = options["repo"] or os.getcwd()
-    if not os.path.isdir(repo) or not _is_git_repo(repo):
-        print(f"compass ablate: {repo} is not a git repository\n{USAGE}", file=sys.stderr)
+    try:
+        repo = options["repo"] or os.getcwd()
+        if not os.path.isdir(repo) or not _is_git_repo(repo):
+            print(f"compass ablate: {repo} is not a git repository\n{USAGE}", file=sys.stderr)
+            return 1
+        result = ablatelib.ablate(
+            repo, options["task"], options["cmd"],
+            refactor=options["refactor"], merge=options["merge"],
+        )
+    except OSError as exc:
+        print(f"compass ablate: {exc}", file=sys.stderr)
         return 1
-    result = ablatelib.ablate(
-        repo, options["task"], options["cmd"],
-        refactor=options["refactor"], merge=options["merge"],
-    )
     print(ablatelib.format_report(result))
     return 0

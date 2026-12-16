@@ -129,6 +129,10 @@ def worktree_list(repo):
     return git(repo, "worktree", "list", "--porcelain")
 
 
+def count_worktrees(repo):
+    return sum(line.startswith("worktree ") for line in worktree_list(repo).splitlines())
+
+
 def test_find_merge_commit_matches_the_task_exactly_and_only_on_this_branch(tmp_path):
     """Adversarial where: a prefix match returns TASK-402's merge for TASK-40
     (the newer TASK-402 merge sits on top), a merge on an unrelated branch is
@@ -311,8 +315,7 @@ def test_ablate_leaves_the_real_working_tree_and_worktree_list_untouched(tmp_pat
 
     assert git(repo, "status", "--porcelain") == ""
     assert (repo / "calc.py").read_text(encoding="utf-8").replace("\r\n", "\n") == FIXED_CALC
-    assert "ablate-" not in worktree_list(repo)
-    assert worktree_list(repo).count("worktree ") == 1
+    assert count_worktrees(repo) == 1
 
 
 def test_ablate_binary_change_that_cannot_be_reverted_is_a_skip_with_gits_message(tmp_path):
@@ -329,7 +332,7 @@ def test_ablate_binary_change_that_cannot_be_reverted_is_a_skip_with_gits_messag
     assert result["verdict"] == "SKIP"
     assert "data.bin" in result["reason"]
     assert ablate_dirs(repo) == []
-    assert "ablate-" not in worktree_list(repo)
+    assert count_worktrees(repo) == 1
 
 
 def test_ablate_removes_its_worktree_when_the_test_command_forces_an_error(tmp_path):
@@ -350,7 +353,7 @@ def test_ablate_removes_its_worktree_when_the_test_command_forces_an_error(tmp_p
         pass
 
     assert ablate_dirs(repo) == []
-    assert "ablate-" not in worktree_list(repo)
+    assert count_worktrees(repo) == 1
 
 
 def test_format_report_names_every_id_and_ends_with_the_verdict_line():
