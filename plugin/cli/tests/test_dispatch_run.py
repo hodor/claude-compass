@@ -951,7 +951,7 @@ class ProbeTests(unittest.TestCase):
         code, out, err = invoke(["--probe"])
         self.assertEqual(code, 0, err)
         lines = [line for line in out.splitlines() if line.strip()]
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), 5)
         for line in lines:
             self.assertTrue(line.startswith("probe: family="), line)
         fields = {}
@@ -960,7 +960,7 @@ class ProbeTests(unittest.TestCase):
             fields[family] = line
         self.assertIn("version=dsh 9.9.9", fields["deepseek"])
         self.assertIn("dsh", fields["deepseek"].lower())
-        for family in ("kimi", "chatgpt", "claude"):
+        for family in ("kimi", "gemini", "chatgpt", "claude"):
             with self.subTest(family=family):
                 self.assertIn("cli=absent", fields[family])
                 self.assertIn("version=none", fields[family])

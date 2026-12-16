@@ -52,7 +52,7 @@ tags: [x]
 - [ ] TASK-4: a thing with no size - depends_on: none, files: [d.py]
 """
 
-ALL_COMMANDS = ("dsh", "kimi", "codex", "claude")
+ALL_COMMANDS = ("dsh", "kimi", "gemini", "codex", "claude")
 
 
 def parse_line(line):
@@ -242,12 +242,12 @@ class PolicyFallbackTests(unittest.TestCase):
         the whole policy falls back instead of the offending name only."""
         write_routing(self.vault, (
             "routing:\n"
-            "  order: [deepseek, gemini, claude]\n"
-            "  enabled: [deepseek, gemini, claude]\n"))
+            "  order: [deepseek, unknown-family, claude]\n"
+            "  enabled: [deepseek, unknown-family, claude]\n"))
         pin_clis(self, "dsh", "claude")
         code, out, err = explain("TASK-2", plan_path(self.vault))
         self.assertEqual(code, 0, err)
-        self.assertIn("gemini", err)
+        self.assertIn("unknown-family", err)
         fields = one_line(out)
         self.assertEqual(fields["enabled"], "deepseek,claude")
         self.assertEqual(fields["start"], "deepseek")

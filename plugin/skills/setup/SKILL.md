@@ -120,11 +120,11 @@ After this, the project is self-contained - anyone who clones gets agents, skill
 
 ```yaml
 routing:
-  order: [deepseek, kimi, chatgpt, claude]
+  order: [deepseek, kimi, gemini, chatgpt, claude]
   enabled: [deepseek, claude]
 ```
 
-`order` is the cost order, cheapest first, and `enabled` is the set this project lets dispatch run. Omit the block to keep the shipped policy shown above. `compass dispatch --explain <agent> --task TASK-NNN --plan <plan file>` prints the starting family, its resolved model and the reason, and runs nothing. `compass doctor` prints one row per family naming its CLI path or `absent`, whether the project enables it, whether it is cleared for work that writes, and the reason. Kimi and ChatGPT ship named in the order but switched off: neither CLI carries a Compass automatic step, so the guard cannot deny a call there, and `doctor` warns when a project enables one without that guard. A malformed `routing:` block falls back to the shipped policy with one warning.
+`order` is the cost order, cheapest first, and `enabled` is the set this project lets dispatch run. Omit the block to keep the shipped policy shown above. `compass dispatch --explain <agent> --task TASK-NNN --plan <plan file>` prints the starting family, its resolved model and the reason, and runs nothing. `compass doctor` prints one row per family naming its CLI path or `absent`, whether the project enables it, whether it is cleared for work that writes, and the reason. Kimi, Gemini and ChatGPT ship named in the order but switched off. None is cleared for work that writes. `doctor` warns when a project enables a present family without that clearance. A malformed `routing:` block falls back to the shipped policy with one warning.
 
 **Record the plugin source.** After the copy succeeds, write `.compass/meta/plugin.yaml`:
 
