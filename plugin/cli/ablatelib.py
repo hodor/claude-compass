@@ -169,7 +169,9 @@ def _run_tests(worktree, cmd, test_files):
 
 
 def _test_ids(output):
-    """`{id: status}` from run output; an id is `name` or `Class.name`."""
+    """`{id: status}` from run output; an id is `name` or `Class.name`.
+    Pytest subtests share their parent's id; a failed subtest outranks a
+    passing parent result in both verbose output and short summaries."""
     parsed = test_checkpoint._tests_by_class_and_name(
         test_checkpoint._parse_run_evidence(output))
     return {
