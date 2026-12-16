@@ -18,6 +18,11 @@ from commands import conventions
 ROOT = Path(__file__).resolve().parents[3]
 
 
+# Folders any compass command running beside the tests writes to: the usage
+# counter and logs, and scratch files.
+RUNTIME_STATE = (".compass/meta/", ".compass/tmp/")
+
+
 def read_tree():
     done = subprocess.run(
         ["git", "-c", f"safe.directory={ROOT.as_posix()}", "ls-files", "-z",
@@ -27,7 +32,7 @@ def read_tree():
     return {
         name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
         for name in done.stdout.decode().split("\0")
-        if name and (ROOT / name).is_file()
+        if name and (ROOT / name).is_file() and not name.startswith(RUNTIME_STATE)
     }
 
 
