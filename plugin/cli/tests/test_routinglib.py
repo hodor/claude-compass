@@ -8,8 +8,8 @@ starting point instead of a ceiling, a family's absence from `PATH` being
 ignored, a model-policy host misspelled so the model silently resolves to
 `inherit`, and the policy writing anything.
 
-The policy interface pinned here: `SHIPPED_ORDER` is deepseek, kimi, chatgpt,
-claude; `SHIPPED_ENABLED` is deepseek and claude; `parse_routing` returns
+The policy interface pinned here: `SHIPPED_ORDER` is deepseek, kimi, gemini,
+chatgpt, claude; `SHIPPED_ENABLED` is deepseek and claude; `parse_routing` returns
 `(policy, warnings)` where a policy is `{"order", "enabled", "source"}` and a
 malformed block returns the shipped policy with exactly one warning;
 `choose` returns the start family, the walk the ceiling allows, and the
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import modelslib  # noqa: E402
 import routinglib  # noqa: E402
 
-ALL_COMMANDS = ("dsh", "kimi", "codex", "claude")
+ALL_COMMANDS = ("dsh", "kimi", "gemini", "codex", "claude")
 
 
 def which_with(*commands):
@@ -93,13 +93,14 @@ def tree_snapshot(root):
 class ShippedPolicyTests(unittest.TestCase):
     def test_shipped_order_and_enabled_are_the_approved_policy(self):
         """Adversarial where: the cost order drifts back to Claude first, a
-        family is dropped from the order, or Kimi and ChatGPT ship switched
-        on before either CLI carries a Compass automatic step."""
+        family is dropped from the order, or Kimi, Gemini and ChatGPT ship
+        switched on without clearance for work that writes."""
         self.assertEqual(list(routinglib.SHIPPED_ORDER),
-                         ["deepseek", "kimi", "chatgpt", "claude"])
+                         ["deepseek", "kimi", "gemini", "chatgpt", "claude"])
         self.assertEqual(list(routinglib.SHIPPED_ENABLED),
                          ["deepseek", "claude"])
         self.assertNotIn("kimi", routinglib.SHIPPED_ENABLED)
+        self.assertNotIn("gemini", routinglib.SHIPPED_ENABLED)
         self.assertNotIn("chatgpt", routinglib.SHIPPED_ENABLED)
         for family in routinglib.SHIPPED_ENABLED:
             with self.subTest(family=family):
@@ -207,14 +208,14 @@ class ParseRoutingTests(unittest.TestCase):
         it."""
         text = (
             "routing:\n"
-            "  order: [deepseek, gemini, claude]\n"
-            "  enabled: [deepseek, gemini, claude]\n")
+            "  order: [deepseek, unknown-family, claude]\n"
+            "  enabled: [deepseek, unknown-family, claude]\n")
         policy, warnings = routinglib.parse_routing(text)
         self.assertEqual(policy["order"], ["deepseek", "claude"])
         self.assertEqual(policy["enabled"], ["deepseek", "claude"])
         self.assertEqual(len(warnings), 2, warnings)
         for warning in warnings:
-            self.assertIn("gemini", warning)
+            self.assertIn("unknown-family", warning)
 
     def test_an_empty_enabled_set_resolves_to_claude_alone(self):
         """Adversarial where: an empty enabled set leaves nothing to run, so
@@ -425,9 +426,9 @@ class CeilingTests(unittest.TestCase):
         family is still unused, or walks off the end of the order when fewer
         families are enabled."""
         choice = choose("L")
-        self.assertEqual(choice["walk"], ["deepseek", "kimi", "chatgpt"])
+        self.assertEqual(choice["walk"], ["deepseek", "kimi", "gemini"])
         self.assertEqual(choice["family"], "deepseek")
-        self.assertIn("may climb two families to kimi then chatgpt",
+        self.assertIn("may climb two families to kimi then gemini",
                       choice["reason"])
         narrow = choose("L", policy=full_policy(enabled=["deepseek", "claude"]))
         self.assertEqual(narrow["walk"], ["deepseek", "claude"])
@@ -662,7 +663,7 @@ class DeepSeekDetectionTests(unittest.TestCase):
 
 class ClearanceTests(unittest.TestCase):
     """The clearance table is the shipped reading of ADR-026 D-01: Claude and
-    DeepSeek may run a task that writes, Kimi and ChatGPT may not, and the
+    DeepSeek may run a task that writes, Kimi, Gemini and ChatGPT may not, and the
     table is shipped data a project cannot change."""
 
     def test_the_table_clears_exactly_claude_and_deepseek(self):
@@ -697,7 +698,7 @@ class ClearanceTests(unittest.TestCase):
                 self.assertNotIn("\n", reason)
                 self.assertNotIn("\r", reason)
                 self.assertEqual(reason, reason.strip())
-        for family in ("kimi", "chatgpt"):
+        for family in ("kimi", "gemini", "chatgpt"):
             with self.subTest(family=family):
                 reason = routinglib.clearance_reason(family)
                 self.assertIn("automatic step", reason)
@@ -708,7 +709,7 @@ class ClearanceTests(unittest.TestCase):
         """Adversarial where: a misspelled family or a wrongly typed caller
         value reads as cleared, or raises out of a command that promised not
         to."""
-        for value in ("gemini", "", None, 3, ["deepseek"],
+        for value in ("unknown-family", "", None, 3, ["deepseek"],
                       {"family": "kimi"}):
             with self.subTest(value=value):
                 self.assertFalse(routinglib.cleared(value))
@@ -717,13 +718,13 @@ class ClearanceTests(unittest.TestCase):
                 self.assertNotIn("\n", reason)
 
     def test_clearance_is_shipped_data_not_a_project_setting(self):
-        """Adversarial where: a project that enables Kimi or ChatGPT also
+        """Adversarial where: a project that enables Kimi, Gemini or ChatGPT also
         clears it, so one line in models.yaml lowers the vault's protection."""
         policy = full_policy(enabled=list(routinglib.SHIPPED_ORDER))
         rows = {row["family"]: row
                 for row in routinglib.clearance_rows(
                     policy, which=all_present())}
-        for family in ("kimi", "chatgpt"):
+        for family in ("kimi", "gemini", "chatgpt"):
             with self.subTest(family=family):
                 self.assertTrue(rows[family]["enabled"])
                 self.assertFalse(rows[family]["cleared"])
@@ -763,8 +764,8 @@ class ClearanceTests(unittest.TestCase):
         self.assertIsNone(rows["chatgpt"]["cli"])
         self.assertEqual(
             [rows[family]["enabled"]
-             for family in ("deepseek", "kimi", "chatgpt", "claude")],
-            [True, True, False, True])
+             for family in ("deepseek", "kimi", "gemini", "chatgpt", "claude")],
+            [True, True, False, False, True])
         for row in rows.values():
             self.assertEqual(set(row),
                              {"family", "cli", "enabled", "cleared", "reason"})
@@ -894,7 +895,7 @@ class ProbeVerdictTests(unittest.TestCase):
                 self.assertTrue(verdict["reason"])
 
     def test_an_unknown_family_never_clears(self):
-        for family in ("gemini", "", None, ["kimi"]):
+        for family in ("unknown-family", "", None, ["kimi"]):
             with self.subTest(family=family):
                 verdict = routinglib.probe_verdict(
                     family, self.event(agent_id="agent-1"),

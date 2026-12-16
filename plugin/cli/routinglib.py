@@ -2,16 +2,17 @@
 host per model family, the per-task climb ceiling, and the reason a family
 was chosen.
 
-The shipped order is DeepSeek, then Kimi, then ChatGPT, then Claude, cheapest
-first. The shipped enabled set is DeepSeek and Claude: Kimi and ChatGPT are
-named in the order but switched off until each CLI carries a Compass
-automatic step, so a family is a name in the order, not a promise to run
-work there. A project changes either list by writing a `routing:` block in
+The shipped order is DeepSeek, Kimi, Gemini, ChatGPT, Claude, cheapest first.
+The shipped enabled set is DeepSeek and Claude. Kimi, Gemini and ChatGPT are
+named in the order but switched off. The clearance table determines which
+families may run work that writes, so a family is a name in the order, not a
+promise to run work there. A project changes either list by writing a
+`routing:` block in
 `.compass/meta/models.yaml`, so the default the project ships is data one
 line can change:
 
     routing:
-      order: [deepseek, kimi, chatgpt, claude]
+      order: [deepseek, kimi, gemini, chatgpt, claude]
       enabled: [deepseek, claude]
 
 A task's size letter never picks where it starts; it caps how far up the
@@ -42,11 +43,12 @@ order or the enabled set is skipped with a warning naming it, and an empty
 enabled set resolves to Claude alone, so a broken policy degrades to today
 rather than to nothing.
 
-A family is cleared for work that writes only when its CLI carries a Compass
-automatic step and a probe shows that the guard denies a call there. The
-clearance table below is shipped data, not a project setting: a project may
-change the order and the enabled set, and which families are cleared stays
-the same until the guard changes (ADR-026 D-01, see `CLEARANCE`).
+The clearance table records whether a family may run work that writes and
+the protection that permits it. Claude uses the guard as an automatic step;
+DeepSeek uses the dispatcher's scope check. The table is shipped data, not a
+project setting: a project may change the order and the enabled set, while
+clearance is determined by the protection recorded in `CLEARANCE`
+(ADR-026 D-01).
 """
 
 import re
@@ -59,10 +61,10 @@ import vaultlib
 
 # Every model family this build knows. The shipped order below is the
 # shipped sequence of them, cheapest first.
-FAMILIES = frozenset({"deepseek", "kimi", "chatgpt", "claude"})
+FAMILIES = frozenset({"deepseek", "kimi", "gemini", "chatgpt", "claude"})
 
 # The shipped cost order, cheapest first, and the shipped enabled set.
-SHIPPED_ORDER = ("deepseek", "kimi", "chatgpt", "claude")
+SHIPPED_ORDER = ("deepseek", "kimi", "gemini", "chatgpt", "claude")
 SHIPPED_ENABLED = ("deepseek", "claude")
 
 # The CLI that runs a family, and the model-policy host that family stands
@@ -71,12 +73,14 @@ SHIPPED_ENABLED = ("deepseek", "claude")
 FAMILY_CLI = {
     "deepseek": "dsh",
     "kimi": "kimi",
+    "gemini": "gemini",
     "chatgpt": "codex",
     "claude": "claude",
 }
 FAMILY_HOST = {
     "deepseek": "dsh",
     "kimi": "kimi-code",
+    "gemini": "gemini-cli",
     "chatgpt": "codex",
     "claude": "claude-code",
 }
@@ -93,8 +97,10 @@ FAMILY_HOST = {
 # declared files, and any deletion under `.compass/` fails the run. Codex
 # accepts a project `.codex/hooks.json`, but its PreToolUse event carries no
 # agent identity for the guard to judge, and Kimi has no project-level hooks
-# file at all, so neither can rely on a denial and neither is cleared. A task
-# that writes nothing may still go to an uncleared family.
+# file at all, so neither can rely on a denial and neither is cleared.
+# Compass installs no automatic step for Gemini, and no probe has shown the
+# guard denying a call there. A task that writes nothing may still go to an
+# uncleared family.
 CLEARANCE = {
     "deepseek": (
         True,
@@ -106,6 +112,12 @@ CLEARANCE = {
         False,
         "the kimi CLI offers no project-level automatic step, so the guard "
         "cannot run there and no task that writes may be sent to it",
+    ),
+    "gemini": (
+        False,
+        "Compass installs no automatic step for the gemini CLI and no probe "
+        "has shown the guard denying a call there, so no task that writes "
+        "may be sent to it",
     ),
     "chatgpt": (
         False,

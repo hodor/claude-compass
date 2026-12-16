@@ -305,6 +305,7 @@ class BuildArgvTests(unittest.TestCase):
         through the shell, so a child receives only its first word."""
         prompt = "Run task TASK-1 and read the plan before writing anything."
         for family, launch in (("deepseek", ["dsh"]), ("claude", ["claude"]),
+                               ("gemini", ["gemini"]),
                                ("kimi", ["kimi"]), ("chatgpt", ["codex"])):
             with self.subTest(family=family):
                 argv = dispatchlib.build_argv(
@@ -342,7 +343,8 @@ class BuildArgvTests(unittest.TestCase):
         passed to the child instead of stopping the dispatch as our bug."""
         cases = {
             "unknown family": dict(
-                family="gemini", prompt=self.PROMPT, launch=["gemini"]),
+                family="unknown-family", prompt=self.PROMPT,
+                launch=["unknown-family"]),
             "unrunnable family": dict(
                 family="kimi", prompt=self.PROMPT, launch=[]),
             "empty prompt": dict(
@@ -505,7 +507,7 @@ class FinalMessageTests(unittest.TestCase):
     def test_an_empty_run_yields_an_empty_message(self):
         """Adversarial where: a failed child's absent output crashes the
         report writer or invents text."""
-        for family in ("deepseek", "claude", "kimi", "chatgpt"):
+        for family in ("deepseek", "claude", "kimi", "gemini", "chatgpt"):
             with self.subTest(family=family):
                 self.assertEqual(dispatchlib.final_message(family, "", ""), "")
                 self.assertEqual(
@@ -818,7 +820,7 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(rows["deepseek"]["cli"].lower().endswith(
             ("dsh.bat", "dsh")))
         self.assertEqual(rows["deepseek"]["version"], "dsh 9.9.9")
-        for family in ("kimi", "chatgpt", "claude"):
+        for family in ("kimi", "gemini", "chatgpt", "claude"):
             with self.subTest(family=family):
                 self.assertFalse(rows[family]["present"])
                 self.assertIsNone(rows[family]["cli"])

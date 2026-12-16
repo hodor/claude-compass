@@ -15,8 +15,9 @@ with the vendor page each figure was read from and the date it was read. A
 model outside the table is `unpriced`, never zero: a report that charges an
 unknown model zero makes the cheapest family look free. A Kimi run is
 `unpriced` too, because Kimi Code bills subscription quota and publishes no
-readable per-token price. A model with no usage report is `tokens: unknown`,
-which is a different word from zero.
+readable per-token price. A Gemini run is `unpriced` because its usage output
+is not parsed. A model with no usage report is `tokens: unknown`, which is a
+different word from zero.
 
 The DeepSeek table has a peak and an off-peak rate. Peak hours are 01:00 to
 04:00 and 06:00 to 10:00 UTC, Monday through Friday; every other hour is
@@ -729,7 +730,8 @@ def price(family, model, usage, ts=None):
     None), `state` (`priced`, `unpriced` or `unknown`) and `reason`.
 
     An unpriced family or model is never 0: Kimi bills subscription quota,
-    and a model outside the table has no published rate to apply. A row with
+    Gemini's usage output is not parsed, and a model outside the table has
+    no published rate to apply. A row with
     no token report is `unknown`, and a DeepSeek row without a readable
     timestamp is `unknown` too. A child that reports its own dollar figure
     (Claude's result envelope) is priced at that figure.
@@ -747,6 +749,16 @@ def price(family, model, usage, ts=None):
     key = canonical_model(model_name)
     tokens = total_tokens(usage)
 
+    if family_name == "gemini":
+        return {
+            "family": family_name,
+            "model": display,
+            "model_key": key,
+            "tokens": tokens,
+            "usd": None,
+            "state": STATE_UNPRICED,
+            "reason": "the gemini CLI's usage output is not parsed",
+        }
     if family_name == "kimi":
         return {
             "family": family_name,

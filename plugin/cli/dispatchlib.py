@@ -5,7 +5,9 @@ attempt, and stops at the first success. Each family has its own argv shape,
 built by `build_argv`: DeepSeek is `dsh --profile headless <prompt>`, Claude
 is `claude -p <prompt> --output-format json --strict-mcp-config` with the
 agent's own installed `tools:` line passed as `--allowedTools`, Kimi is
-`kimi -p <prompt> --output-format stream-json`, and ChatGPT is
+`kimi -p <prompt> --output-format stream-json`, Gemini is
+`gemini -p <prompt> --output-format stream-json` with an optional `-m <model>`,
+and ChatGPT is
 `codex exec --json -s workspace-write <prompt>`. A family whose command
 `routinglib.launch_command` cannot find is skipped. Every child gets the
 whole prompt as one argument, `stdin=DEVNULL` so a CLI that waits on a pipe
@@ -130,13 +132,13 @@ ENV_ALLOWLIST = (
     "VIRTUAL_ENV", "NODE_PATH", "NODE_OPTIONS", "TERM", "SHELL",
 )
 
-# The environment variable a family's CLI reads its own credential from.
-# Claude, Kimi and ChatGPT keep their credential in a login or config store
-# of their own, so they name no variable here.
+# The credential environment variables Compass passes to each family's CLI.
+# Only DeepSeek names a credential variable here.
 FAMILY_CREDENTIAL_ENV = {
     "deepseek": ("DEEPSEEK_API_KEY",),
     "claude": (),
     "kimi": (),
+    "gemini": (),
     "chatgpt": (),
 }
 
@@ -448,6 +450,11 @@ def build_argv(family, model, prompt, launch=None, tools=None, which=None):
         argv = prefix + ["-p", prompt, "--output-format", "stream-json"]
         if _model_flag(model):
             argv += ["--model", model]
+        return argv
+    if family == "gemini":
+        argv = prefix + ["-p", prompt, "--output-format", "stream-json"]
+        if _model_flag(model):
+            argv += ["-m", model]
         return argv
     if family == "chatgpt":
         argv = prefix + ["exec", "--json", "-s", "workspace-write"]

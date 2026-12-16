@@ -786,10 +786,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 21 rows: the baseline checks (session retention, the review-surface rows,
+        # 22 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 21)
+        self.assertEqual(len(payload["checks"]), 22)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -818,10 +818,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 21 rows: the baseline checks (session retention, the review-surface rows,
+        # 22 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 21)
+        self.assertEqual(len(payload["checks"]), 22)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -879,10 +879,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 21 rows: the baseline checks (session retention, the review-surface rows,
+        # 22 rows: the baseline checks (session retention, the review-surface rows,
         # the review-editor row, the host-roster row and the drift scan row
         # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 21)
+        self.assertEqual(len(payload["checks"]), 22)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1013,8 +1013,8 @@ for _surface_row in ("obsidian review", "vscode review", "cursor review", "revie
     PRE_TASK_093_CHECKS.add(_surface_row)
 # The model-family clearance rows appear in every run, one per family in the
 # routing policy's cost order.
-for _family_row in ("family deepseek", "family kimi", "family chatgpt",
-                    "family claude"):
+for _family_row in ("family deepseek", "family kimi", "family gemini",
+                    "family chatgpt", "family claude"):
     KNOWN_BASELINE_CHECKS.add(_family_row)
     PRE_TASK_093_CHECKS.add(_family_row)
 
@@ -1668,7 +1668,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 21)
+                self.assertEqual(len(payload["checks"]), 22)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1739,7 +1739,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 21)
+                self.assertEqual(len(payload["checks"]), 22)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1760,7 +1760,7 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 21)
+        self.assertEqual(len(checks), 22)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
@@ -2057,11 +2057,32 @@ class ModelFamilyClearanceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([row["check"] for row in rows],
                          ["family deepseek", "family kimi",
-                          "family chatgpt", "family claude"])
+                          "family gemini", "family chatgpt", "family claude"])
         self.assertEqual([row["status"] for row in rows],
-                         ["OK", "OK", "OK", "OK"])
+                         ["OK", "OK", "OK", "OK", "OK"])
         for row in rows:
             self.assertNotIn("\n", row["detail"])
+
+    def test_prints_a_gemini_row_with_presence_enabled_state_and_clearance(self):
+        for present in (False, True):
+            for enabled in (False, True):
+                with self.subTest(present=present, enabled=enabled):
+                    pin_clis(self, "gemini" if present else "claude")
+                    write_routing(self.project, (
+                        "routing:\n  order: [gemini, claude]\n"
+                        f"  enabled: [{'gemini' if enabled else 'claude'}]\n"))
+                    _code, output = run_doctor([])
+                    rows = [line for line in output.splitlines()
+                            if line.startswith(("OK ", "WARN "))
+                            and "family gemini" in line]
+                    self.assertEqual(len(rows), 1, output)
+                    row = rows[0]
+                    self.assertIn("/fake/bin/gemini" if present else "absent", row)
+                    self.assertIn("enabled" if enabled else "disabled", row)
+                    self.assertIn("not cleared", row)
+                    self.assertIn("Compass installs no automatic step", row)
+                    self.assertIn("no probe has shown the guard denying", row)
+                    self.assertIn("WARN" if present and enabled else "OK", row)
 
     def test_a_present_enabled_family_names_its_cli_and_clearance(self):
         """Adversarial where: the row names the family but not the CLI a
@@ -2162,7 +2183,7 @@ class ModelFamilyClearanceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([row["check"] for row in rows],
                          ["family deepseek", "family kimi",
-                          "family chatgpt", "family claude"])
+                          "family gemini", "family chatgpt", "family claude"])
         details = " ".join(row["detail"] for row in rows)
         self.assertEqual(details.count("malformed"), 1, details)
 
