@@ -143,6 +143,22 @@ _PYTEST_SUMMARY_RE = re.compile(
     rf"^(?P<status>{_PYTEST_STATUS})\s+(?P<nodeid>{_PYTEST_NODE_BASE}(?:\[.*?\](?=\s|$))?)(?=\s|$)"
 )
 
+# Vitest reports named tests as "file > suite > name" and file totals as
+# "file (4 tests | 1 failed)". Result lines can end with a duration.
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_VITEST_LINE_RE = re.compile(
+    r"^(?P<status>[✓×❯↓]|FAIL)\s+"
+    r"(?P<path>.+?\.(?:[cm]?[jt]sx?|vue|svelte))"
+    r"(?:\s+>\s+(?P<name>.+)|\s+\(\d+ tests?(?:\s+\|[^)]*)?\))?"
+    r"(?:\s+\d+(?:\.\d+)?(?:ms|s))?$"
+)
+_VITEST_DURATION_RE = re.compile(r"\s+\d+(?:\.\d+)?(?:ms|s)$")
+_VITEST_SUMMARY_RE = re.compile(
+    r"^(?P<kind>Test Files|Tests)\s+"
+    r"(?P<counts>\d+ (?:passed|failed|skipped|todo)"
+    r"(?:\s*\|\s*\d+ (?:passed|failed|skipped|todo))*)\s+\((?P<total>\d+)\)$"
+)
+
 # A test's status is not always on its own line. A docstring prints the
 # header `name (path)` alone with the status trailing the docstring's first
 # line; a test that writes to stderr interleaves that output after `... `
@@ -764,7 +780,7 @@ def _parse_verify(args):
 def _read_evidence(path):
     """The text of a saved test run. A PowerShell `>` redirect writes UTF-16
     with a byte-order mark, and a Windows console saves its own code page,
-    so bytes outside UTF-8 decode as cp1252; test ids are ASCII either way."""
+    so bytes outside UTF-8 decode as cp1252."""
     data = path.read_bytes()
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return data.decode("utf-16")
@@ -776,13 +792,19 @@ def _read_evidence(path):
 
 def _parse_run_evidence(text):
     """`{(class_name, test_name): status}` from unittest `-v`, pytest
-    `-v` or `node --test` TAP output (class always None for TAP), status one of `ok`, `fail`, `error`, `skipped` (plus
+    `-v`, Vitest or `node --test` TAP output (class always None for Vitest
+    and TAP), status one of `ok`, `fail`, `error`, `skipped` (plus
     pytest's `xfail`/`xpass`). A test id absent from the evidence is simply
     absent from this map - callers treat that as "not proven passed", the
     same as any status other than `ok`. An id that appears more than once
     (a parametrized pytest test, one line per case) counts `ok` only when
-    every occurrence passed."""
+    every occurrence passed. Vitest ids contain the file and all reported
+    suite and test names, or just the file when individual results are absent."""
     statuses = {}
+    vitest_files = {}
+    vitest_tests = {}
+    vitest_verbose_files = set()
+    vitest_failed_files = set()
     pending = None  # (name, path) header awaiting its docstring-line trailer
     for line in text.splitlines():
         tap = _TAP_LINE_RE.match(line.rstrip())
@@ -796,6 +818,23 @@ def _parse_run_evidence(text):
             _fold_status(statuses, None, name, status)
             continue
         stripped = line.strip()
+        vitest = _VITEST_LINE_RE.match(_ANSI_ESCAPE_RE.sub("", stripped).strip())
+        if vitest:
+            pending = None
+            path, name = vitest.group("path", "name")
+            marker = vitest.group("status")
+            status = {"✓": "ok", "↓": "skipped"}.get(marker, "fail")
+            if name is not None:
+                if marker != "FAIL":
+                    vitest_verbose_files.add(path)
+                if marker not in ("FAIL", "↓"):
+                    name = _VITEST_DURATION_RE.sub("", name)
+                if status == "fail":
+                    vitest_failed_files.add(path)
+                _fold_status(vitest_tests.setdefault(path, {}), None, f"{path} > {name}", status)
+            else:
+                _fold_status(vitest_files, None, path, status)
+            continue
         pytest_match = (_PYTEST_LINE_RE.match(stripped)
                         or _PYTEST_SUMMARY_RE.match(stripped))
         if pytest_match:
@@ -821,7 +860,33 @@ def _parse_run_evidence(text):
         _record_run_status(
             statuses, match.group("name"), match.group("path"), match.group("status")
         )
+    for path, tests in vitest_tests.items():
+        # Default reporter FAIL headings describe the file's failure. Verbose
+        # result lines establish individual test identities for that file.
+        if (None, path) in vitest_files and path not in vitest_verbose_files:
+            _fold_status(vitest_files, None, path, "fail")
+        else:
+            for (_, name), status in tests.items():
+                _fold_status(statuses, None, name, status)
+    for (_, path), status in vitest_files.items():
+        # File failures cover setup errors even when named tests passed.
+        if path not in vitest_verbose_files or (status == "fail" and path not in vitest_failed_files):
+            _fold_status(statuses, None, path, status)
     return statuses
+
+
+def _parse_vitest_counts(text):
+    """Return reported file and test totals, independent of result identities."""
+    counts = {}
+    for line in text.splitlines():
+        match = _VITEST_SUMMARY_RE.match(_ANSI_ESCAPE_RE.sub("", line).strip())
+        if match:
+            totals = {"passed": 0, "failed": 0, "skipped": 0, "total": int(match.group("total"))}
+            for part in match.group("counts").split("|"):
+                count, status = part.split()
+                totals[status] = int(count)
+            counts["files" if match.group("kind") == "Test Files" else "tests"] = totals
+    return counts
 
 
 def _same_test_path(seen, recorded):
@@ -1362,7 +1427,8 @@ def _run_cycle(args):
         sys.stderr.write(f"compass test-checkpoint cycle: evidence not found: {evidence}\n")
         return 1
     try:
-        statuses = _tests_by_class_and_name(_parse_run_evidence(_read_evidence(evidence_path)))
+        text = _read_evidence(evidence_path)
+        statuses = _tests_by_class_and_name(_parse_run_evidence(text))
     except OSError as exc:
         sys.stderr.write(f"compass test-checkpoint cycle: cannot read evidence {evidence}: {exc}\n")
         return 1
@@ -1375,7 +1441,7 @@ def _run_cycle(args):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with _cycle_log_lock(log_path):
-            result = _append_cycle(task, statuses, vault_root, log_path)
+            result = _append_cycle(task, statuses, vault_root, log_path, _parse_vitest_counts(text))
     except TimeoutError as exc:
         sys.stderr.write(f"compass test-checkpoint cycle: {exc}\n")
         return 1
@@ -1396,11 +1462,11 @@ def _append_station_row(vault_root, task, number, verdict):
         pass
 
 
-def _append_cycle(task, statuses, vault_root, log_path):
+def _append_cycle(task, statuses, vault_root, log_path, counts=None):
     """Judge `statuses` against the task's last logged cycle and append the
     new cycle. Returns `(report, None)`, or `(None, error)` with the log left
     untouched. Runs under the log's lock, so reading the count and writing the
-    row are one step."""
+    row are one step. Reported aggregate counts are stored alongside the verdict."""
     rows, load_error = _load_cycle_log(log_path)
     if load_error:
         return None, load_error
@@ -1430,6 +1496,8 @@ def _append_cycle(task, statuses, vault_root, log_path):
         "cycle": number, "recorded_at": _iso_now(), "verdict": verdict,
         "failing": [list(key) for key in sorted(failing, key=lambda test: (test[0] or "", test[1]))],
     })
+    if counts:
+        rows[-1]["counts"] = counts
     vaultlib.write_text_lf(log_path, "".join(json.dumps(row) + "\n" for row in rows))
     _append_station_row(vault_root, task, number, verdict)
 
