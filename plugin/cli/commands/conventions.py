@@ -97,7 +97,8 @@ CITATION = re.compile(r"(?<![A-Za-z0-9_-])CONV-\d+(?![A-Za-z0-9_-])")
 
 
 def records_usage(args):
-    """Keep growth writes in the store and mining writes in store and scratch."""
+    """Return whether the subcommand records a usage row: `mine`, `enforce`,
+    `add`, `seen` and `retire` record none."""
     return not args or args[0] not in ("mine", "enforce", "add", "seen", "retire")
 
 
