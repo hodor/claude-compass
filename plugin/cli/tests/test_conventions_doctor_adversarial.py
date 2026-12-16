@@ -33,7 +33,7 @@ HOOK_COMMAND = (
 PLUGIN_SKILLS = Path(__file__).resolve().parents[2] / "skills"
 
 
-def tree_digest(root):
+def hash_tree(root):
     """Map every file under `root` (bytecode caches aside) to the hash of its bytes."""
     return {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -58,11 +58,11 @@ class ConventionsDoctorBase(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
 
-    def group(self, matcher=ALL_TOOLS, command=HOOK_COMMAND):
+    def make_group(self, matcher=ALL_TOOLS, command=HOOK_COMMAND):
         return {"matcher": matcher, "hooks": [{"type": "command", "command": command}]}
 
     def register_hook(self):
-        self.set_hook_groups([self.group()])
+        self.set_hook_groups([self.make_group()])
 
     def write_entry(self, conv_id, summary="Shell scripts quote every expansion",
                     status="active", tier="mechanical", raw=None):
@@ -83,7 +83,7 @@ class ConventionsDoctorBase(unittest.TestCase):
         sync._sync_conventions_index(self.vault)
         return self.store / "index.md"
 
-    def rows(self):
+    def read_rows(self):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertNotIn("internal error", out)
@@ -91,14 +91,14 @@ class ConventionsDoctorBase(unittest.TestCase):
         found = [c for c in payload["checks"] if "convention" in c["check"].lower()]
         return code, found
 
-    def store_row(self):
-        _, found = self.rows()
+    def read_store_row(self):
+        _, found = self.read_rows()
         row = [r for r in found if r["check"] == "conventions store"]
         self.assertEqual(len(row), 1, found)
         return row[0]
 
-    def hook_row(self):
-        _, found = self.rows()
+    def read_hook_row(self):
+        _, found = self.read_rows()
         row = [r for r in found if r["check"] == "conventions automatic step"]
         self.assertEqual(len(row), 1, found)
         return row[0]
@@ -116,32 +116,32 @@ class DoctorReadOnlyTests(ConventionsDoctorBase):
         # a conventions write, so it lands before the snapshots.
         run_doctor([])
 
-        def healthy():
+        def write_healthy_store():
             self.write_entry("CONV-001", summary="First rule")
             self.sync_index()
 
-        def stale():
+        def write_stale_index():
             self.write_entry("CONV-002", summary="Second rule")
 
-        def malformed():
+        def write_malformed_entry():
             self.write_entry("CONV-003", raw=b"---\nid: CONV-003\n")
 
-        def absent():
+        def remove_store():
             import shutil
             shutil.rmtree(self.store)
 
-        def path_is_file():
+        def replace_store_with_file():
             self.store.write_text("not a folder", encoding="utf-8")
 
-        for name, mutate in [("healthy", healthy), ("stale", stale),
-                             ("malformed", malformed), ("absent", absent),
-                             ("path is file", path_is_file)]:
+        for name, mutate in [("healthy", write_healthy_store), ("stale", write_stale_index),
+                             ("malformed", write_malformed_entry), ("absent", remove_store),
+                             ("path is file", replace_store_with_file)]:
             with self.subTest(state=name):
                 mutate()
-                before = tree_digest(self.project)
+                before = hash_tree(self.project)
                 run_doctor([])
                 run_doctor(["--json"])
-                self.assertEqual(tree_digest(self.project), before)
+                self.assertEqual(hash_tree(self.project), before)
 
 
 class IndexComparisonTests(ConventionsDoctorBase):
@@ -151,7 +151,7 @@ class IndexComparisonTests(ConventionsDoctorBase):
         self.write_entry("CONV-001", summary="First rule")
         self.write_entry("CONV-002", summary="Second rule", tier="judgment")
         self.index = self.sync_index()
-        self.assertEqual(self.store_row()["status"], "OK", "fixture is not clean")
+        self.assertEqual(self.read_store_row()["status"], "OK", "fixture is not clean")
 
     def edit_index(self, fn):
         text = self.index.read_text(encoding="utf-8")
@@ -163,13 +163,13 @@ class IndexComparisonTests(ConventionsDoctorBase):
         into an extra plus a missing one and doctor cries FAIL over bytes
         that carry the same rules."""
         self.edit_index(lambda t: t.replace("\n", "\r\n"))
-        self.assertEqual(self.store_row()["status"], "OK")
+        self.assertEqual(self.read_store_row()["status"], "OK")
 
     def test_a_duplicated_identity_line_fails(self):
         """Adversarial where: the compare collapses lines into a set, so a
         line that appears twice (a bad merge) reads as clean."""
         self.edit_index(lambda t: t + "- CONV-001 mechanical - First rule\n")
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("compass sync", row["fix"])
 
@@ -185,7 +185,7 @@ class IndexComparisonTests(ConventionsDoctorBase):
             return "\n".join(lines) + "\n"
 
         self.edit_index(swap)
-        row = self.store_row()
+        row = self.read_store_row()
         if row["status"] == "FAIL":
             self.assertIn("compass sync", row["fix"])
         else:
@@ -197,7 +197,7 @@ class IndexComparisonTests(ConventionsDoctorBase):
         normalizing. The row ends FAIL naming `compass sync`, or OK, never
         a traceback row."""
         self.edit_index(lambda t: t.replace("First rule\n", "First rule  \n"))
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertIn(row["status"], ("OK", "FAIL"))
         if row["status"] == "FAIL":
             self.assertIn("compass sync", row["fix"])
@@ -207,7 +207,7 @@ class IndexComparisonTests(ConventionsDoctorBase):
         so a draft's line (which sync never writes) reads as correct."""
         self.write_entry("CONV-004", summary="Draft rule", status="draft")
         self.edit_index(lambda t: t + "- CONV-004 mechanical - Draft rule\n")
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("CONV-004", row["detail"])
 
@@ -217,12 +217,12 @@ class IndexComparisonTests(ConventionsDoctorBase):
         ends in an internal-error row. Rows: invalid UTF-8 bytes, a
         directory in place of the file."""
         self.index.write_bytes(b"\xff\xfe\x00bad\x80")
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertNotIn("\n", row["detail"])
         self.index.unlink()
         self.index.mkdir()
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("compass sync", row["fix"])
 
@@ -251,7 +251,7 @@ class SyncAndDoctorAgreeTests(ConventionsDoctorBase):
                     p.unlink()
                 self.write_entry("CONV-001", summary=summary)
                 self.sync_index()
-                row = self.store_row()
+                row = self.read_store_row()
                 self.assertEqual(row["status"], "OK", row)
 
     def test_a_synced_store_with_many_entries_reads_ok_in_any_id_order(self):
@@ -262,7 +262,7 @@ class SyncAndDoctorAgreeTests(ConventionsDoctorBase):
         for n in (10, 2, 1, 100, 9):
             self.write_entry(f"CONV-{n:03d}", summary=f"Rule number {n}")
         self.sync_index()
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "OK", row)
         self.assertIn("5 active", row["detail"])
 
@@ -296,7 +296,7 @@ class UnreadableEntryTests(ConventionsDoctorBase):
                     else:
                         p.unlink()
                 make()
-                code, found = self.rows()
+                code, found = self.read_rows()
                 store = [r for r in found if r["check"] == "conventions store"]
                 self.assertEqual(len(store), 1, found)
                 self.assertEqual(store[0]["status"], "FAIL", store)
@@ -310,7 +310,7 @@ class UnreadableEntryTests(ConventionsDoctorBase):
         index compare passes because both render the same line."""
         self.store.joinpath("CONV-001-copy.md").write_bytes(
             (self.store / "CONV-001-rule.md").read_bytes())
-        row = self.store_row()
+        row = self.read_store_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("CONV-001", row["detail"])
 
@@ -321,9 +321,9 @@ class UnreadableEntryTests(ConventionsDoctorBase):
         import shutil
         shutil.rmtree(self.store)
         self.store.write_text("a file", encoding="utf-8")
-        self.assertEqual(self.store_row()["status"], "FAIL")
+        self.assertEqual(self.read_store_row()["status"], "FAIL")
         self.set_hook_groups([])
-        self.assertEqual(self.store_row()["status"], "WARN")
+        self.assertEqual(self.read_store_row()["status"], "WARN")
 
 
 class HookFileShapeTests(ConventionsDoctorBase):
@@ -351,7 +351,7 @@ class HookFileShapeTests(ConventionsDoctorBase):
                     self.settings.unlink()
                 else:
                     self.settings.write_bytes(content)
-                row = self.hook_row()
+                row = self.read_hook_row()
                 self.assertEqual(row["status"], "FAIL", row)
                 self.assertIn("/compass:update", row["fix"])
                 self.assertNotIn("\n", row["detail"])
@@ -377,7 +377,7 @@ class HookFileShapeTests(ConventionsDoctorBase):
         for name, data in shapes.items():
             with self.subTest(shape=name):
                 self.settings.write_text(json.dumps(data), encoding="utf-8")
-                row = self.hook_row()
+                row = self.read_hook_row()
                 self.assertEqual(row["status"], "FAIL", row)
 
     def test_the_hook_on_only_some_of_the_four_tools_names_each_missing_tool(self):
@@ -388,8 +388,8 @@ class HookFileShapeTests(ConventionsDoctorBase):
         for dropped in tools:
             with self.subTest(dropped=dropped):
                 matcher = "|".join(t for t in tools if t != dropped)
-                self.set_hook_groups([self.group(matcher)])
-                row = self.hook_row()
+                self.set_hook_groups([self.make_group(matcher)])
+                row = self.read_hook_row()
                 self.assertEqual(row["status"], "FAIL", row)
                 self.assertIn(dropped, row["detail"])
                 for kept in tools:
@@ -402,15 +402,15 @@ class HookFileShapeTests(ConventionsDoctorBase):
         so a manifest that lists Read and Edit in one group and Write and
         MultiEdit in another is called broken though every tool is
         covered."""
-        self.set_hook_groups([self.group("Read|Edit"), self.group("Write|MultiEdit")])
-        self.assertEqual(self.hook_row()["status"], "OK")
+        self.set_hook_groups([self.make_group("Read|Edit"), self.make_group("Write|MultiEdit")])
+        self.assertEqual(self.read_hook_row()["status"], "OK")
 
     def test_a_matcher_that_only_resembles_a_tool_does_not_cover_it(self):
         """Adversarial where: the matcher check uses a substring or search
         test, so `NotebookEdit` or `MultiEditor` stands in for `Edit` and
         `MultiEdit`."""
-        self.set_hook_groups([self.group("Read|Write|NotebookEdit|MultiEditor")])
-        row = self.hook_row()
+        self.set_hook_groups([self.make_group("Read|Write|NotebookEdit|MultiEditor")])
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("Edit", row["detail"])
 
@@ -418,12 +418,12 @@ class HookFileShapeTests(ConventionsDoctorBase):
         """Adversarial where: the walker reads every event, so a
         conventions command on PreToolUse or Stop satisfies the row."""
         data = {"hooks": {
-            "PreToolUse": [self.group()],
-            "Stop": [self.group()],
-            "PostToolUse": [self.group(ALL_TOOLS, "echo unrelated")],
+            "PreToolUse": [self.make_group()],
+            "Stop": [self.make_group()],
+            "PostToolUse": [self.make_group(ALL_TOOLS, "echo unrelated")],
         }}
         self.settings.write_text(json.dumps(data), encoding="utf-8")
-        row = self.hook_row()
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "FAIL", row)
 
 
@@ -450,7 +450,7 @@ class HostSelectionTests(ConventionsDoctorBase):
         host (a missing file is a normal state for other settings files), so
         dsh work loads no conventions and doctor stays green."""
         self.pin_dsh(True)
-        row = self.hook_row()
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("dsh", row["detail"])
         self.assertIn("/compass:update", row["fix"])
@@ -463,7 +463,7 @@ class HostSelectionTests(ConventionsDoctorBase):
         self.pin_dsh(True)
         manifest = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
         hostlib.materialize_dsh_hooks(self.project, manifest)
-        row = self.hook_row()
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "OK", row)
         self.assertIn("dsh", row["detail"])
 
@@ -476,10 +476,10 @@ class HostSelectionTests(ConventionsDoctorBase):
         self.pin_dsh(False)
         self.dsh_file.parent.mkdir(parents=True)
         self.dsh_file.write_text("{not json", encoding="utf-8")
-        self.assertEqual(self.hook_row()["status"], "OK")
+        self.assertEqual(self.read_hook_row()["status"], "OK")
         self.write_roster(["codex"])
         self.settings.write_text(json.dumps({"hooks": {}}), encoding="utf-8")
-        row = self.hook_row()
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "OK", row)
 
     def test_one_host_failing_among_two_still_fails_and_names_only_that_host(self):
@@ -488,7 +488,7 @@ class HostSelectionTests(ConventionsDoctorBase):
         self.pin_dsh(True)
         self.dsh_file.parent.mkdir(parents=True)
         self.dsh_file.write_text(json.dumps({"hooks": {}}), encoding="utf-8")
-        row = self.hook_row()
+        row = self.read_hook_row()
         self.assertEqual(row["status"], "FAIL", row)
         self.assertIn("dsh", row["detail"])
         self.assertNotIn("claude-code", row["detail"])
@@ -501,7 +501,7 @@ class FixTextNamesRealCommandsTests(ConventionsDoctorBase):
         fixes = []
 
         def note():
-            _, found = self.rows()
+            _, found = self.read_rows()
             for r in found:
                 if r["status"] != "OK":
                     fixes.append((r["check"], r["status"], r.get("fix", "")))

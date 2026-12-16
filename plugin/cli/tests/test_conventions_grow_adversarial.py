@@ -5,7 +5,7 @@ does at its edges: which entries a recurrence may touch, what a rewrite keeps
 byte for byte, what a rule body can smuggle past the cap, and whether the
 repository's own store still loads under the cap.
 
-Fixtures are throwaway vaults built by the checkpointed suite's helpers;
+Fixtures are throwaway vaults built by the helpers of `test_conventions_grow`;
 `CLAUDE_PROJECT_DIR` points the vault lookup at them.
 """
 
@@ -44,7 +44,7 @@ def replace_text(path, old, new):
     path.write_bytes(data.replace(old.encode(), new.encode()))
 
 
-def to_crlf(path):
+def convert_to_crlf(path):
     """Rewrite one file so every line ends in CRLF, whatever it had before."""
     path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
 
@@ -65,7 +65,7 @@ class RetireTests(unittest.TestCase):
     def test_retiring_a_retired_entry_keeps_the_reason_it_already_has(self):
         """Adversarial where: `retire` sets `retired_reason` unconditionally,
         so a second retirement overwrites the first reason and the why is
-        lost; nothing destroys information. The original reason must still
+        lost. The original reason must still
         be in the file whether the command refuses or appends."""
         root = make_vault(self)
         path = write_entry(root, "CONV-001", seen=["2026-12-01"])
@@ -80,7 +80,7 @@ class RetireTests(unittest.TestCase):
         root = make_vault(self)
         path = write_entry(root, "CONV-001", seen=["2026-12-01"])
         replace_text(path, "area: cli\n", "area: cli\nowner: 'team: core # x'\n")
-        to_crlf(path)
+        convert_to_crlf(path)
         code, out, err = run_cli(["conventions", "retire", "CONV-001", "--reason", "contradicted"])
         self.assertEqual(code, 0, err)
         data = path.read_bytes()
@@ -132,7 +132,7 @@ class SeenTests(unittest.TestCase):
         path = write_entry(root, "CONV-001", seen=["2026-11-01"])
         replace_text(path, "seen: [2026-11-01]\n",
                      "seen: [2026-11-01]\nowner: 'team: core # x'\nnote: >\n  folded\n  text\n")
-        to_crlf(path)
+        convert_to_crlf(path)
         code, out, err = run_cli(["conventions", "seen", "CONV-001"])
         self.assertEqual(code, 0, err)
         data = path.read_bytes()
@@ -377,7 +377,7 @@ class CapTests(unittest.TestCase):
         root = make_vault(self)
         path = write_entry(root, "CONV-001", rule_lines=[f"line {i}" for i in range(6)],
                            evidence=[f"e{i}" for i in range(10)])
-        to_crlf(path)
+        convert_to_crlf(path)
         entry, error = convlib.parse_entry(path)
         self.assertIsNone(error)
         self.assertEqual(entry["id"], "CONV-001")
