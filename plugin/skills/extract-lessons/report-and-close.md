@@ -1,23 +1,40 @@
-# Report fields and closing the opportunity
+# Report fields and close the opportunity
 
-## Why the pass runs in a subagent
+## Run the pass in a subagent
 
-The pass runs in a SPAWNED SUBAGENT, never in the main conversation's context: the evidence reading and candidate judgment cost thousands of tokens that belong in a disposable context, and the durable record is the extraction log plus the capture-log row, not conversation text. The subagent's entire report back is step 9's one `extracted:` line; the orchestrator relays that line and nothing else. Narrating candidates, verdicts, or rationale into the conversation is context pollution - the logs hold all of it.
+- Run evidence reading and candidate judgment in a spawned subagent.
+- Keep the durable record in the extraction log and capture-log row.
+- Return step 9's `extracted:` line to the caller.
+- Append each new `escalated: CONV-NNN` line once.
+- Relay those lines to the human without candidate narration.
 
-## Report fields
+## Count lesson outcomes
 
-Read at step 9 of `SKILL.md`, after the `extracted:` line is composed.
+- Set `created` = lessons written through lesson-write branch 4c.
+- Set `recurrence` = lessons score-bumped through branch 4a, including escalations.
+- Set `refined` = lessons edited through branch 4b outside the contradiction check.
+- Set `revised` = lessons edited through the contradiction check's revise branch.
+- Set `archived` = lessons retired through the contradiction check's archive branch.
+- Set `rejected` = candidates rejected by the anti-list or prior-pass check.
+- Set `errors` = candidates that returned validation or command errors.
 
-Where:
-- `created` = new lessons written via lesson-write branch 4c
-- `recurrence` = existing lessons score-bumped via branch 4a (includes escalations)
-- `refined` = existing lessons body-edited via branch 4b, for a candidate that was not a contradiction
-- `revised` = existing lessons body-edited via the 4a contradiction check's revise branch
-- `archived` = existing lessons retired via the 4a contradiction check's archive branch
-- `rejected` = candidates matched by the anti-list
-- `errors` = candidates that returned `body_too_long` or other errors
+## Count convention outcomes
 
-Then close the opportunity so nothing re-opens it:
+Use `conventions=<added>/<seen>/<refined>/<retired>/<escalated>` in that order.
+
+- Set `added` = new active conventions written after two dated sightings.
+- Set `seen` = existing conventions with a date added by `compass conventions seen`.
+- Set `refined` = existing convention rules edited in place.
+- Set `retired` = conventions retired with contradictory evidence and a reason.
+- Set `escalated` = conventions whose third distinct date newly set the escalation flag.
+- Count a new escalation under both `seen` and `escalated`.
+- Count a same-day repeat as zero changes.
+- Log a lone sighting with zero convention counts.
+- Keep lesson counts and convention counts separate.
+
+## Close the opportunity
+
+Run this command after writing the extraction log and any phase marker:
 
 ```bash
 python3 "$CLAUDE_PLUGIN_ROOT/cli/compass" capture-close <opp-id> --outcome fired \
@@ -25,4 +42,12 @@ python3 "$CLAUDE_PLUGIN_ROOT/cli/compass" capture-close <opp-id> --outcome fired
   --revised <V> --archived <A> --errors <E>
 ```
 
-`--written` is `created + refined + revised` - every candidate that produced or updated active lesson content. `--archived` stays out of `--written`: retiring a lesson is not adding or updating one. Omit a count flag entirely when its value is `0` and no candidate of that kind was considered at all (e.g. an opportunity with no contradiction candidates omits `--revised` and `--archived`) - `capture-close` records only what it is given, so an omitted flag and an explicit `0` are different rows. This call replaces the bare mutex-marker-only ending the legacy phase path used before opportunities existed; for a `phase` kind opportunity, step 8's `.processed` marker is written first, same as before, and this call closes the opportunity on top of it.
+- Count all considered candidates in `--candidates`.
+- Set `--written` to the sum of lesson `created`, `refined` and `revised`.
+- Keep lesson retirements out of `--written`.
+- Keep the convention counts in the extraction log and report line.
+- Pass only the supported count flags shown above to `capture-close`.
+- Omit a count flag when its value is zero and no candidate of that kind was considered.
+- Pass an explicit zero when candidates of that kind produced no change.
+- Write step 8's `.processed` marker before closing a phase opportunity.
+- Close signal and interval opportunities without a phase marker.

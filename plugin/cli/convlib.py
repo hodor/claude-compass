@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shlex
+import tempfile
 import time
 from pathlib import Path
 
@@ -39,6 +40,7 @@ import vaultlib
 
 STATUSES = ("draft", "active", "retired")
 TIERS = ("mechanical", "judgment")
+RULE_LINE_CAP = 6
 
 CONV_ID = re.compile(r"^(CONV-\d+)")
 ID_SHAPE = re.compile(r"^CONV-\d+$")
@@ -161,6 +163,13 @@ def parse_entry(path):
         text = vaultlib.read_vault_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"{path.name}: unreadable: {exc}"
+    return parse_entry_text(path, text)
+
+
+def parse_entry_text(path, text):
+    """Validate entry text and return its fields or a file-named error."""
+    path = Path(path)
+    text = text.lstrip("\ufeff")
     lines = text.splitlines()
     data, error = vaultlib.parse_frontmatter_text(text)
     if error:
@@ -223,6 +232,11 @@ def parse_entry(path):
         except ValueError as exc:
             return None, f"{path.name}: malformed enforced_by: {exc}"
 
+    body = _body_after(lines, end)
+    rule = re.split(r"(?m)^(?:#{1,6}[ \t]+)?Evidence:[ \t]*$", body, maxsplit=1)[0]
+    if len(rule.strip().splitlines()) > RULE_LINE_CAP:
+        return None, f"{path.name}: rule text exceeds the {RULE_LINE_CAP}-line cap"
+
     entry = {
         "path": str(path),
         "id": entry_id,
@@ -237,12 +251,64 @@ def parse_entry(path):
         "created": data.get("created") or "",
         "updated": data.get("updated") or "",
         "seen": _as_list(data.get("seen")),
+        "escalated": data.get("escalated"),
         "enforced_by": data.get("enforced_by"),
         "retired_reason": data.get("retired_reason"),
         "supersedes": data.get("supersedes"),
-        "body": _body_after(lines, end),
+        "body": body,
     }
     return entry, None
+
+
+def update_entry_fields(path, fields):
+    """Replace named frontmatter fields while preserving all other text."""
+    path = Path(path)
+    text = path.read_bytes().decode("utf-8")
+    _, error = parse_entry_text(path, text)
+    if error:
+        raise ValueError(error)
+    lines = text.splitlines(keepends=True)
+    end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+    pending = dict(fields)
+    result = [lines[0]]
+    i = 1
+    while i < end:
+        match = SCALAR_LINE.match(lines[i])
+        if not match or match.group(1) not in fields:
+            result.append(lines[i])
+            i += 1
+            continue
+        key = match.group(1)
+        if key in pending:
+            result.append(f"{key}: {pending.pop(key)}{newline}")
+        block = match.group(2).strip() in ("", ">", "|", ">-", "|-", ">+", "|+")
+        i += 1
+        while block and i < end and (
+            not lines[i].strip() or lines[i][0] in " \t"
+            or lines[i].startswith(("- ", "#"))
+        ):
+            if not lines[i].strip() or lines[i].lstrip().startswith("#"):
+                result.append(lines[i])
+            i += 1
+    result.extend(f"{key}: {value}{newline}" for key, value in pending.items())
+    result.extend(lines[end:])
+    updated = "".join(result)
+    _, error = parse_entry_text(path, updated)
+    if error:
+        raise ValueError(error)
+    if updated == text:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(updated.encode("utf-8"))
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_store(vault_root):

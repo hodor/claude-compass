@@ -1,4 +1,4 @@
-"""`compass conventions` - the convention store's read and fetch surface and its miner.
+"""Read, grow, mine and check the project's conventions store.
 
 `list [--status s] [--tier t] [--json]` prints one line per entry carrying
 its id, tier, status and summary; retired entries print only when asked, and
@@ -43,6 +43,10 @@ rules over their covered files. Config entries identify the linter config
 and rule; entries without an enforcer report their language. With no paths,
 the command checks every file git tracks or would track. Enforcement records no usage row.
 
+`add` writes an active rule from stdin with evidence and dated sightings.
+`seen` records today's date and reports the third distinct date once.
+`retire` preserves the entry with a reason and an updated date.
+
 Exit 1 on a store file that fails to parse, on an id `show` does not know,
 on an unknown flag, on a repository path `mine` cannot read as a git
 repository, on a review file or diff ref the gate cannot read, and when
@@ -67,7 +71,17 @@ USAGE = (
     "compass conventions --hook\n"
     "compass conventions mine [repository]\n"
     "compass conventions gate --diff REF --review PATH\n"
-    "compass conventions enforce [--paths PATH...]"
+    "compass conventions enforce [--paths PATH...]\n"
+    "compass conventions add --title TITLE --summary SUMMARY --paths GLOBS\n"
+    "  --tier mechanical|judgment --area AREA --evidence EVIDENCE [--seen YYYY-MM-DD]...\n"
+    "  Read the rule body from stdin, capped at 6 lines above Evidence:.\n"
+    "  For add, --paths takes one or more globs separated by commas.\n"
+    "  Repeat --seen YYYY-MM-DD for earlier sighting dates.\n"
+    "  Today's date is always added; dates are stored sorted and unique.\n"
+    "compass conventions seen CONV-NNN\n"
+    "  Add today's date once; a second run on the same day prints 'nothing changed'.\n"
+    "  The third distinct date sets escalated and prints it once.\n"
+    "compass conventions retire CONV-NNN --reason REASON"
 )
 
 EMPTY_LINE = "compass conventions: no conventions in store"
@@ -83,9 +97,8 @@ CITATION = re.compile(r"(?<![A-Za-z0-9_-])CONV-\d+(?![A-Za-z0-9_-])")
 
 
 def records_usage(args):
-    """Mining writes only store and scratch files; enforcement delegates
-    writes to configured tools. Other subcommands record their usage."""
-    return not args or args[0] not in ("mine", "enforce")
+    """Keep growth writes in the store and mining writes in store and scratch."""
+    return not args or args[0] not in ("mine", "enforce", "add", "seen", "retire")
 
 
 def _error(message):
@@ -142,7 +155,7 @@ def _render_show(entry):
         f"tags: {', '.join(entry['tags'])}",
         f"summary: {entry['summary']}",
     ]
-    for field in ("enforced_by", "retired_reason", "supersedes"):
+    for field in ("enforced_by", "retired_reason", "supersedes", "escalated"):
         if entry[field] is not None:
             lines.append(f"{field}: {entry[field]}")
     if entry["seen"]:
@@ -564,9 +577,163 @@ def _run_mine(args):
     return convmine.mine(repo, vault_root, sys.stdout, sys.stderr)
 
 
+def _parse_growth_flags(args, required, repeatable=()):
+    """Read required scalar flags and repeatable values."""
+    options = {name: [] for name in repeatable}
+    for i in range(0, len(args), 2):
+        flag = args[i]
+        name = flag[2:]
+        if not flag.startswith("--") or name not in (*required, *repeatable):
+            raise ValueError(f"unknown flag {flag}")
+        if i + 1 >= len(args) or args[i + 1].startswith("--"):
+            raise ValueError(f"{flag} expects a value")
+        value = args[i + 1]
+        if not value.strip() or value.splitlines() != [value]:
+            raise ValueError(f"{flag} expects a nonempty single-line value")
+        if name in repeatable:
+            options[name].append(value)
+        elif name in options:
+            raise ValueError(f"{flag} may only be given once")
+        else:
+            options[name] = value
+    missing = [f"--{name}" for name in required if name not in options]
+    if missing:
+        raise ValueError(f"missing required flags: {', '.join(missing)}")
+    return options
+
+
+def _load_growth_store():
+    """Load the complete store and reject invalid or duplicate entries."""
+    vault_root = vaultlib.find_vault_root()
+    entries, errors = convlib.load_store(vault_root)
+    by_id = {}
+    for entry in entries:
+        if entry["id"] in by_id:
+            errors.append(f"duplicate id {entry['id']}: "
+                          f"{by_id[entry['id']]['path']}, {entry['path']}")
+        by_id[entry["id"]] = entry
+    if errors:
+        raise ValueError("; ".join(errors))
+    return vault_root, by_id
+
+
+def _find_growth_entry(conv_id):
+    """Find one convention by its complete id."""
+    _, entries = _load_growth_store()
+    if conv_id not in entries:
+        raise ValueError(f"unknown convention {conv_id}")
+    return entries[conv_id]
+
+
+def _run_seen(args):
+    """Record today's sighting and report an escalation once."""
+    if len(args) != 1:
+        raise ValueError("seen expects one CONV-NNN id")
+    entry = _find_growth_entry(args[0])
+    if entry["status"] == "retired":
+        print(f"{entry['id']}: nothing changed; a retired entry records no sighting")
+        return 0
+    today = datetime.date.today().isoformat()
+    seen = set(entry["seen"] or [])
+    for date in seen:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or date > today:
+                raise ValueError
+            datetime.date.fromisoformat(date)
+        except ValueError:
+            raise ValueError(f"{Path(entry['path']).name}: invalid seen date {date!r}") from None
+    if today in seen:
+        print(f"{entry['id']}: nothing changed; already seen {today}")
+        return 0
+    seen.add(today)
+    fields = {"seen": f"[{', '.join(sorted(seen))}]"}
+    escalate = len(seen) >= 3 and not entry["escalated"]
+    if escalate:
+        fields["escalated"] = today
+    convlib.update_entry_fields(entry["path"], fields)
+    if escalate:
+        print(f"escalated: {entry['id']}")
+    return 0
+
+
+def _run_add(args):
+    """Write one validated active entry with evidence and sorted sighting dates."""
+    options = _parse_growth_flags(
+        args, ("title", "summary", "paths", "tier", "area", "evidence"), ("seen",))
+    today = datetime.date.today().isoformat()
+    dates = {today}
+    for value in options["seen"]:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError("--seen expects YYYY-MM-DD")
+        try:
+            date = datetime.date.fromisoformat(value).isoformat()
+        except ValueError:
+            raise ValueError(f"--seen has an invalid date: {value}") from None
+        if date > today:
+            raise ValueError(f"--seen expects a date on or before {today}")
+        dates.add(date)
+    paths = [pattern.strip() for pattern in options["paths"].split(",")]
+    if not all(paths):
+        raise ValueError("--paths expects one or more globs separated by commas")
+    body = sys.stdin.read().strip()
+    if not body:
+        raise ValueError("add expects the rule body on stdin")
+    if re.search(r"(?mi)^(?:#{1,6}[ \t]+)?(?:Evidence:|Record \(preserved\))[ \t]*$", body):
+        raise ValueError("the rule body is rule text only: remove its Evidence: or Record (preserved) heading")
+    vault_root, entries = _load_growth_store()
+    number = max((int(conv_id.split("-", 1)[1]) for conv_id in entries), default=0) + 1
+    conv_id = f"CONV-{number:03d}"
+    slug = re.sub(r"[^a-z0-9]+", "-", options["title"].lower()).strip("-")[:80] or "rule"
+    path = convlib.store_dir(vault_root) / f"{conv_id}-{slug}.md"
+    quote = vaultlib.yaml_double_quote
+    text = "\n".join([
+        "---", f"title: {quote(options['title'])}", "type: convention",
+        f"id: {conv_id}", "status: active", f"tier: {quote(options['tier'])}",
+        "paths:", *(f"  - {quote(pattern)}" for pattern in paths),
+        f"area: {quote(options['area'])}", "tags: []",
+        f"summary: {quote(options['summary'])}",
+        f"created: {today}", f"updated: {today}",
+        f"seen: [{', '.join(sorted(dates))}]", "---", "", body, "",
+        "Evidence:", f"- {options['evidence']}", "",
+    ])
+    _, error = convlib.parse_entry_text(path, text)
+    if error:
+        raise ValueError(error)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    print(conv_id)
+    return 0
+
+
+def _run_retire(args):
+    """Keep a convention file with a retirement reason and today's date."""
+    if not args or not convlib.ID_SHAPE.fullmatch(args[0]):
+        raise ValueError("retire expects one CONV-NNN id and --reason REASON")
+    options = _parse_growth_flags(args[1:], ("reason",))
+    entry = _find_growth_entry(args[0])
+    if entry["status"] == "retired":
+        print(f"{entry['id']}: nothing changed; already retired")
+        return 0
+    convlib.update_entry_fields(entry["path"], {
+        "status": "retired",
+        "retired_reason": vaultlib.yaml_double_quote(options["reason"]),
+        "updated": datetime.date.today().isoformat(),
+    })
+    print(f"retired: {entry['id']}")
+    return 0
+
+
 def run(args):
     if not args:
-        return _error("expected 'list', 'show', 'mine', 'gate', 'enforce', '--for' or '--hook'")
+        return _error("expected 'list', 'show', 'mine', 'gate', 'enforce', "
+                      "'add', 'seen', 'retire', '--for' or '--hook'")
+    growth = {"add": _run_add, "seen": _run_seen, "retire": _run_retire}
+    if args[0] in growth:
+        try:
+            return growth[args[0]](args[1:])
+        except (OSError, UnicodeError, ValueError) as exc:
+            return _error(str(exc))
     if args[0] == "--for":
         return _run_for(args[1:])
     if args[0] == "--hook":
