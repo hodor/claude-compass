@@ -29,7 +29,7 @@ Rules default to judgment - an agent's value is deciding what is better in conte
 
 ## No Verbiage
 
-Conversation output is never the record - logs, reports, and vault files are. On every surface (agent reports, skill output, hook-triggered passes, relays to the human):
+Conversation output is never the record - logs, reports, and vault files are. On every surface the human reads (skill output, hook-triggered passes, relays to the human):
 
 - Write the last message of a turn, the one that explains to the human, in Simplified Technical English: the `obsidian` skill, file `writing-principles.md`, section "Simplified Technical English".
 - Lead with the outcome. One line per fact.
@@ -37,6 +37,8 @@ Conversation output is never the record - logs, reports, and vault files are. On
 - Never restate in conversation what a log or file already holds.
 - No process narration, no ceremony, no restating the obvious.
 - Between gates, silence. A background completion that changes nothing the human must decide costs them zero lines; status lives in the ledger and the vault, pulled on request, never pushed into the conversation. Speak at gates, on escalation, and when a result is in.
+
+What one agent writes for another agent is not held to that length. A report to the orchestrator, a brief, a handoff between agents, and an evidence record are as long as the reader agent needs to act without asking again: every finding, every number, the file and line, what was not done. The short form begins where the text reaches the human.
 
 ## Vision
 
