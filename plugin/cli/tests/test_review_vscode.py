@@ -17,6 +17,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 
@@ -596,6 +598,547 @@ class DeliverThroughTheWindowsShim(unittest.TestCase):
                 received = log.read_text().strip() if log.exists() else ""
                 self.assertTrue(received.startswith("ARGS=[") and received.endswith("]"), received)
                 self.assertEqual(received[len("ARGS=["):-1].strip('"'), str(folder))
+
+
+# ---- icons in the VS Code add-on (the side bar icon, the card's icon and word) ----
+
+MEDIA_DIR = EXTENSION_DIR / "media"
+CLI_ICONS_DIR = CLI / "icons"
+SHIPPED_VERSION = "0.6.0"
+GEOMETRY_ATTRIBUTES = ("d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "points", "width", "height")
+SHAPE_TAGS = ("path", "circle", "ellipse", "line", "polyline", "polygon", "rect")
+UNIT_TEXT_LIMIT = 40
+
+
+def read_lf(path):
+    return Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+
+def read_meaning(meaning_id):
+    """The `word` and icon key (`compass-<picture>`) the meaning list gives `meaning_id`."""
+    text = (CLI_ICONS_DIR / "meanings.yaml").read_text(encoding="utf-8")
+    found = re.search(
+        r'- id: "%s"\n\s+word: "([^"]+)"\n\s+icon: "([^"]+)\.svg"' % re.escape(meaning_id), text)
+    if found is None:
+        raise AssertionError(f"meanings.yaml has no meaning {meaning_id!r} with an icon")
+    return found.group(1), f"compass-{found.group(2)}"
+
+
+class MarkupNode:
+    def __init__(self, tag, attrs, parent):
+        self.tag = tag
+        self.attrs = dict(attrs)
+        self.parent = parent
+        self.children = []
+
+    def walk(self):
+        yield self
+        for child in self.children:
+            if isinstance(child, MarkupNode):
+                yield from child.walk()
+
+    def text(self):
+        parts = []
+        for child in self.children:
+            parts.append(child.text() if isinstance(child, MarkupNode) else child)
+        return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+    def shapes(self):
+        return {read_shape(node) for node in self.walk() if node.tag in SHAPE_TAGS}
+
+    def ancestors(self):
+        node = self.parent
+        while node is not None:
+            yield node
+            node = node.parent
+
+
+class MarkupParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = MarkupNode("#root", [], None)
+        self.open = self.root
+
+    def handle_starttag(self, tag, attrs):
+        node = MarkupNode(tag, [(k, v if v is not None else "") for k, v in attrs], self.open)
+        self.open.children.append(node)
+        self.open = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        node = self.open
+        while node is not None and node.tag != tag:
+            node = node.parent
+        if node is not None and node.parent is not None:
+            self.open = node.parent
+
+    def handle_data(self, data):
+        self.open.children.append(data)
+
+
+def parse_markup(markup):
+    parser = MarkupParser()
+    parser.feed(markup)
+    parser.close()
+    return parser.root
+
+
+def read_shape(node):
+    """A drawing's shape as a comparable value: its tag and geometry attributes, spacing collapsed."""
+    return (node.tag, tuple(sorted(
+        (name, re.sub(r"\s+", " ", node.attrs[name]).strip()) for name in GEOMETRY_ATTRIBUTES if name in node.attrs)))
+
+
+def find_units(scope, word, shapes):
+    """The deepest elements of `scope` whose text holds `word` and whose subtree draws all of `shapes`."""
+    pattern = re.compile(r"\b%s\b" % re.escape(word), re.IGNORECASE)
+    holders = [node for node in scope.walk()
+               if pattern.search(node.text()) and shapes <= node.shapes()]
+    return [node for node in holders
+            if not any(other is not node and node in other.ancestors() for other in holders)]
+
+
+CARD_PROBE = r""""use strict";
+// Drives the real extension.js and media scripts against a stub editor and a small tolerant DOM,
+// then prints the card's markup as JSON.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const vm = require("node:vm");
+const Module = require("node:module");
+
+const extDir = path.resolve(process.argv[2]);
+const scenario = JSON.parse(process.argv[3]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class El {
+  constructor(tag) {
+    this.tag = String(tag).toLowerCase();
+    this.attrs = {};
+    this.children = [];
+    this.parent = null;
+    this.handlers = {};
+    this.raw = "";
+    this.text = "";
+    this.value = "";
+    this.dataset = {};
+    this.style = {};
+    this.className = "";
+    this.hidden = false;
+    this.disabled = false;
+  }
+  get textContent() { return this.text + this.raw.replace(/<[^>]*>/g, "") + this.children.map((c) => c.textContent).join(""); }
+  set textContent(v) { this.children = []; this.raw = ""; this.text = String(v); }
+  get innerHTML() { return this.raw + this.children.map((c) => c.html()).join(""); }
+  set innerHTML(v) { this.children = []; this.text = ""; this.raw = String(v); }
+  get innerText() { return this.textContent; }
+  set innerText(v) { this.textContent = v; }
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+  get classList() {
+    const el = this;
+    const list = () => el.className.split(/\s+/).filter(Boolean);
+    const api = {
+      add: (...c) => { el.className = [...new Set([...list(), ...c])].join(" "); },
+      remove: (...c) => { el.className = list().filter((x) => !c.includes(x)).join(" "); },
+      contains: (c) => list().includes(c),
+      toggle: (c, force) => { const on = force === undefined ? !list().includes(c) : !!force; if (on) api.add(c); else api.remove(c); return on; },
+    };
+    return api;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v); }
+  setAttributeNS(_ns, k, v) { this.setAttribute(k, v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : (k === "class" && this.className ? this.className : null); }
+  hasAttribute(k) { return this.getAttribute(k) !== null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  _take(n) { if (typeof n === "string") { const t = new El("#text"); t.text = n; n = t; } if (n.parent) n.parent.children = n.parent.children.filter((c) => c !== n); n.parent = this; return n; }
+  append(...items) { items.forEach((i) => this.children.push(this._take(i))); }
+  appendChild(i) { this.append(i); return i; }
+  prepend(...items) { this.children.unshift(...items.map((i) => this._take(i))); }
+  insertBefore(i, ref) { const n = this._take(i); const at = ref ? this.children.indexOf(ref) : -1; if (at < 0) this.children.push(n); else this.children.splice(at, 0, n); return n; }
+  replaceChildren(...items) { this.textContent = ""; this.append(...items); }
+  removeChild(c) { this.children = this.children.filter((x) => x !== c); c.parent = null; return c; }
+  remove() { if (this.parent) this.parent.removeChild(this); }
+  insertAdjacentHTML(_where, html) { const holder = new El("#html"); holder.raw = String(html); this.children.push(this._take(holder)); }
+  cloneNode() { const c = new El(this.tag); Object.assign(c, { attrs: { ...this.attrs }, raw: this.raw, text: this.text, className: this.className }); c.children = this.children.map((k) => { const d = k.cloneNode(); d.parent = c; return d; }); return c; }
+  contains(n) { return this.all().includes(n); }
+  all() { return [this, ...this.children.flatMap((c) => c.all())]; }
+  matchesSel(sel) {
+    return sel.split(",").some((s) => {
+      const m = /^([a-zA-Z][\w-]*|\*)?((?:[.#][\w-]+)*)$/.exec(s.trim().split(/\s+/).pop());
+      if (!m) return false;
+      if (m[1] && m[1] !== "*" && this.tag !== m[1].toLowerCase()) return false;
+      for (const part of (m[2] || "").match(/[.#][\w-]+/g) || []) {
+        if (part[0] === "." && !this.className.split(/\s+/).includes(part.slice(1))) return false;
+        if (part[0] === "#" && this.attrs.id !== part.slice(1)) return false;
+      }
+      return true;
+    });
+  }
+  querySelector(s) { return this.all().slice(1).find((e) => e.matchesSel(s)) || null; }
+  querySelectorAll(s) { return this.all().slice(1).filter((e) => e.matchesSel(s)); }
+  addEventListener(t, fn) { (this.handlers[t] = this.handlers[t] || []).push(fn); }
+  removeEventListener(t, fn) { this.handlers[t] = (this.handlers[t] || []).filter((f) => f !== fn); }
+  focus() {} blur() {} scrollIntoView() {} select() {} setSelectionRange() {}
+  getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
+  dispatch(type, extra = {}) {
+    const ev = Object.assign({ type, target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; }, key: "", button: 0 }, extra);
+    for (let n = this; n; n = n.parent) {
+      ev.currentTarget = n;
+      for (const fn of [...(n.handlers[type] || [])]) fn.call(n, ev);
+      if (ev.stopped) break;
+    }
+  }
+  html() {
+    if (this.tag === "#text") return this.text.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    if (this.tag === "#html") return this.raw;
+    const attrs = Object.entries(this.attrs).filter(([k]) => k !== "class").map(([k, v]) => ` ${k}="${v}"`).join("");
+    const cls = this.className ? ` class="${this.className}"` : "";
+    return `<${this.tag}${cls}${attrs}>${this.text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}${this.raw}${this.children.map((c) => c.html()).join("")}</${this.tag}>`;
+  }
+}
+
+const sink = () => new Proxy(function () {}, {
+  get: (_t, k) => (typeof k === "symbol" || k === "then" ? undefined : sink()),
+  apply: () => sink(), construct: () => sink(),
+});
+const disposable = { dispose() {} };
+const event = () => disposable;
+const uriOf = (fsPath) => ({ fsPath, scheme: "file", path: fsPath, toString: () => `file:///${String(fsPath).replace(/\\/g, "/")}` });
+const open = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : (typeof k === "symbol" || k === "then" ? undefined : sink())) });
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "compass-card-probe-"));
+const project = path.join(root, "orchard");
+const review = path.join(project, ".compass", "tmp", "review");
+fs.mkdirSync(review, { recursive: true });
+const files = scenario.files;
+for (const rel of files) { fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true }); fs.writeFileSync(path.join(project, rel), "x\n"); }
+const ID = "20261028T101500-a1b2c3";
+fs.writeFileSync(path.join(review, `${ID}.request.json`), JSON.stringify({
+  id: ID, surface: "vscode", file: files[0], files: files.map((file) => ({ file, why: "a reason" })),
+  title: "Approve the spec", return: true, commit: "abc1234", session: "7f3a91c2-4d1b-4e8a-9b2f-5c06d83e1a47", project: "orchard",
+}));
+
+const state = { provider: null, received: [], toCard: [] };
+const webview = {
+  options: {}, html: "", cspSource: "csp-source", listeners: [],
+  asWebviewUri(uri) { const s = `webview-resource://x/${encodeURIComponent(uri.fsPath)}`; resources.set(s, uri.fsPath); return { toString: () => s, fsPath: uri.fsPath }; },
+  onDidReceiveMessage(fn) { this.listeners.push(fn); return disposable; },
+  async postMessage(msg) { const copy = JSON.parse(JSON.stringify(msg)); setImmediate(() => deliver(copy)); return true; },
+};
+const resources = new Map();
+let win = null;
+let dom = null;
+const errors = [];
+
+function deliver(msg) { for (const fn of (dom.winHandlers.message || [])) { try { fn.call(win, { type: "message", data: msg }); } catch (e) { errors.push(String(e && e.stack || e)); } } }
+function fromCard(msg) { for (const fn of [...webview.listeners]) { try { const r = fn(JSON.parse(JSON.stringify(msg))); if (r && r.catch) r.catch((e) => errors.push(String(e))); } catch (e) { errors.push(String(e && e.stack || e)); } } }
+
+function buildPage(html) {
+  dom = { winHandlers: {}, docHandlers: {} };
+  const body = new El("body");
+  const doc = {
+    body, documentElement: body, activeElement: null,
+    createElement: (t) => new El(t), createElementNS: (_ns, t) => new El(t), createTextNode: (t) => { const n = new El("#text"); n.text = String(t); return n; },
+    createDocumentFragment: () => new El("#fragment"),
+    getElementById: (id) => { let f = body.all().find((e) => e.attrs.id === id); if (!f) { f = new El("div"); f.attrs.id = id; body.append(f); } return f; },
+    querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s),
+    addEventListener: (t, fn) => { (dom.docHandlers[t] = dom.docHandlers[t] || []).push(fn); },
+    removeEventListener: () => {}, hasFocus: () => true,
+  };
+  dom.doc = doc;
+  win = { document: doc, console, URL, queueMicrotask, setTimeout, setInterval, clearTimeout, clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }), location: { href: "" }, navigator: { userAgent: "node" },
+    DOMParser: class { parseFromString(s) { const e = new El("#html"); e.raw = s; return { documentElement: e, body: e }; } },
+    addEventListener: (t, fn) => { (dom.winHandlers[t] = dom.winHandlers[t] || []).push(fn); }, removeEventListener: () => {},
+    acquireVsCodeApi: () => ({ postMessage: fromCard, getState: () => undefined, setState: () => {} }) };
+  win.window = win; win.self = win; win.globalThis = win;
+  vm.createContext(win);
+  const loaded = [];
+  for (const m of html.matchAll(/<script\b([^>]*)>/gi)) {
+    const src = /\bsrc=(?:"([^"]+)"|'([^']+)')/.exec(m[1]);
+    if (!src) continue;
+    const file = resources.get(src[1] || src[2]);
+    if (!file) { errors.push(`script ${src[1] || src[2]} was not made by asWebviewUri`); continue; }
+    loaded.push(path.basename(file));
+    try { vm.runInContext(fs.readFileSync(file, "utf8"), win, { filename: file }); } catch (e) { errors.push(String(e && e.stack || e)); }
+  }
+  return loaded;
+}
+
+let htmlValue = "";
+let loadedScripts = [];
+Object.defineProperty(webview, "html", { get: () => htmlValue, set: (v) => { htmlValue = v; setImmediate(() => { loadedScripts = buildPage(v); }); } });
+
+const vscode = open({
+  window: open({ registerWebviewViewProvider(_id, provider) { state.provider = provider; return disposable; },
+    onDidChangeActiveTextEditor: event, onDidChangeVisibleTextEditors: event, onDidChangeWindowState: event,
+    visibleTextEditors: [], activeTextEditor: undefined, state: { focused: true } }),
+  workspace: open({ workspaceFolders: [{ uri: uriOf(project), name: "orchard", index: 0 }],
+    onDidChangeTextDocument: event, onDidChangeWorkspaceFolders: event, onDidSaveTextDocument: event, onDidOpenTextDocument: event, onDidCloseTextDocument: event,
+    textDocuments: [], createFileSystemWatcher: () => ({ onDidCreate: event, onDidChange: event, onDidDelete: event, dispose() {} }),
+    getWorkspaceFolder: () => ({ uri: uriOf(project), name: "orchard", index: 0 }) }),
+  commands: open({ registerCommand: () => disposable, executeCommand: async () => undefined }),
+  Uri: { file: uriOf, joinPath: (base, ...parts) => uriOf(path.join(base.fsPath, ...parts)) },
+  env: { appName: "Visual Studio Code" }, version: "1.100.0",
+  extensions: open({ all: [], getExtension: () => undefined }),
+  RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
+  ViewColumn: { Active: -1, One: 1, Two: 2 },
+});
+const load = Module._load;
+Module._load = function (request, ...rest) { return request === "vscode" ? vscode : load.call(this, request, ...rest); };
+
+const cardUnits = () => dom.doc.body.all().filter((e) => e.dataset.id !== undefined);
+const flat = () => cardUnits().map((c) => c.html()).join("\n");
+
+(async () => {
+  const ext = require(path.join(extDir, "extension.js"));
+  await ext.activate({ subscriptions: [], extensionUri: uriOf(extDir), extensionPath: extDir,
+    asAbsolutePath: (p) => path.join(extDir, p), globalState: { get: () => undefined, update: async () => {} },
+    workspaceState: { get: () => undefined, update: async () => {} }, extension: { packageJSON: JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8")) } });
+  const view = { webview, visible: true, onDidDispose: event, onDidChangeVisibility: event, show() {} };
+  await state.provider.resolveWebviewView(view, {}, { isCancellationRequested: false, onCancellationRequested: event });
+  for (let i = 0; i < 100 && !(dom && cardUnits().length); i++) await sleep(20);
+  await sleep(100);
+  const iconContext = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(extDir, "media", "icons.js"), "utf8"), iconContext);
+  const out = { loaded: loadedScripts, html: htmlValue, errors, snapshots: {},
+    icons: iconContext.COMPASS_ICONS ? Object.fromEntries(Object.entries(iconContext.COMPASS_ICONS)) : {},
+    options: { enableScripts: webview.options.enableScripts, roots: (webview.options.localResourceRoots || []).map((u) => u.fsPath) } };
+  out.snapshots.initial = flat();
+  for (const step of scenario.steps || []) {
+    if (step.message) fromCard(step.message);
+    if (step.click) {
+      const b = dom.doc.body.all().filter((e) => e.matchesSel(step.click.sel))[step.click.index || 0];
+      if (b) b.dispatch("click"); else errors.push("no element for " + step.click.sel);
+    }
+    if (step.type) {
+      const ta = dom.doc.body.all().filter((e) => e.tag === "textarea")[step.type.index || 0];
+      if (ta) { ta.value = step.type.text; ta.dispatch("input"); ta.dispatch("change"); }
+    }
+    await sleep(150);
+    out.snapshots[step.name] = flat();
+  }
+  out.errors = errors;
+  out.verdictFiles = fs.readdirSync(review).filter((n) => n.includes(".verdict"));
+  process.stdout.write(JSON.stringify(out));
+  fs.rmSync(root, { recursive: true, force: true });
+  process.exit(0);
+})().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });
+"""
+
+PROBE_SCENARIO = {
+    "files": [".compass/a.md", ".compass/b.md", ".compass/c.md"],
+    "steps": [
+        {"name": "noted", "type": {"index": 0, "text": "a note on the first file"}},
+        {"name": "approved", "click": {"sel": "button.row-approved", "index": 0}},
+        {"name": "typed", "type": {"index": 1, "text": "change this"}},
+        {"name": "changes", "click": {"sel": "button.row-changes", "index": 1}},
+    ],
+}
+
+
+def run_card_probe():
+    """Runs the real extension.js and the page scripts it serves against a stub editor and a small
+    DOM, and returns what the probe printed: the scripts loaded in order, the page markup, the card's
+    markup after each step and the icons `media/icons.js` defines."""
+    with tempfile.TemporaryDirectory() as raw:
+        script = Path(raw) / "card_probe.js"
+        script.write_text(CARD_PROBE, encoding="utf-8")
+        result = subprocess.run(["node", str(script), str(EXTENSION_DIR), json.dumps(PROBE_SCENARIO)],
+                                capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise AssertionError(f"the card probe failed: {result.stderr[-3000:]}")
+    return json.loads(result.stdout)
+
+
+class ShippedIconFiles(unittest.TestCase):
+    def find_vsix(self):
+        packed = sorted(p for p in EXTENSION_DIR.glob("*.vsix"))
+        self.assertTrue(packed, "no .vsix ships")
+        return packed[-1]
+
+    def test_the_package_steps_to_0_6_0_and_only_the_vsix_for_it_remains(self):
+        """Adversarial where: the version in package.json stays at 0.5.0, or steps while the 0.5.0
+        package stays in the folder (one package then ships whose name disagrees with the manifest
+        inside it), or the new package is named for another version so `--install-extension` takes
+        a package whose version the editor does not read."""
+        package = json.loads((EXTENSION_DIR / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(package["version"], SHIPPED_VERSION)
+        self.assertEqual(sorted(p.name for p in EXTENSION_DIR.glob("*.vsix")),
+                         [f"{package['name']}-{SHIPPED_VERSION}.vsix"])
+        with zipfile.ZipFile(self.find_vsix()) as archive:
+            inside = json.loads(archive.read("extension/package.json").decode("utf-8"))
+            manifest = archive.read("extension.vsixmanifest").decode("utf-8")
+        self.assertEqual(inside["version"], SHIPPED_VERSION)
+        self.assertIn(f'Version="{SHIPPED_VERSION}"', manifest)
+
+    def test_the_vsix_carries_every_loose_file_the_add_on_needs_byte_for_byte(self):
+        """Adversarial where: the package was packed before the icon build or the last card edit, so
+        `media/icons.js`, `media/icon.svg`, the licence file or `media/card.css` is missing from it
+        or differs from the loose copy, and the installed card runs without its icons or ships
+        Lucide drawings without the licence that must travel with them."""
+        required = ("package.json", "extension.js", "media/card.js", "media/card.css",
+                    "media/icon.svg", "media/icons.js", "LICENSE-lucide.txt")
+        with zipfile.ZipFile(self.find_vsix()) as archive:
+            names = set(archive.namelist())
+            for member in required:
+                with self.subTest(member=member):
+                    self.assertIn(f"extension/{member}", names)
+                    self.assertEqual(archive.read(f"extension/{member}").replace(b"\r\n", b"\n"),
+                                     read_lf(EXTENSION_DIR / member))
+            for name in sorted(names):
+                if not name.startswith("extension/") or name.endswith("/"):
+                    continue
+                with self.subTest(packed=name):
+                    loose = EXTENSION_DIR / name[len("extension/"):]
+                    self.assertTrue(loose.is_file(), f"{name} has no loose source")
+                    self.assertEqual(archive.read(name).replace(b"\r\n", b"\n"), read_lf(loose))
+
+    def test_the_licence_beside_the_extension_is_lucides_licence_unchanged(self):
+        """Adversarial where: the add-on ships Lucide drawings without Lucide's licence, or with a
+        shortened or reworded copy, so the notice the ISC and MIT texts require does not travel
+        with the add-on."""
+        shipped = EXTENSION_DIR / "LICENSE-lucide.txt"
+        self.assertTrue(shipped.is_file(), "LICENSE-lucide.txt is missing beside package.json")
+        self.assertEqual(read_lf(shipped), read_lf(CLI_ICONS_DIR / "LICENSE-lucide.txt"))
+
+    def test_the_side_bar_icon_is_the_built_review_icon(self):
+        """Adversarial where: the side bar keeps a hand-drawn check in a circle (a 1.6 line) beside
+        the card's built drawing, so the two add-ons show two drawings of one meaning, or
+        `media/icon.svg` falls behind the icon folder after a drawing changes."""
+        sys.path.insert(0, str(CLI))
+        import iconlib
+
+        built = iconlib.build_outputs()[MEDIA_DIR / "icon.svg"]
+        self.assertEqual(read_lf(MEDIA_DIR / "icon.svg"), built.replace(b"\r\n", b"\n"))
+        package = json.loads((EXTENSION_DIR / "package.json").read_text(encoding="utf-8"))
+        icons = [container["icon"] for container in package["contributes"]["viewsContainers"]["activitybar"]]
+        self.assertEqual(icons, ["media/icon.svg"])
+
+    def test_every_packed_file_type_has_a_declared_content_type(self):
+        """Adversarial where: the licence is a `.txt` file and the archive's content-type list names
+        no `.txt` default, so a packed part has no declared type and a strict reader of the
+        package refuses or drops it."""
+        with zipfile.ZipFile(self.find_vsix()) as archive:
+            declared = {name.lstrip(".") for name in re.findall(
+                r'<Default Extension="([^"]+)"', archive.read("[Content_Types].xml").decode("utf-8"))}
+            extensions = {Path(name).suffix.lstrip(".").lower() for name in archive.namelist()
+                          if name.startswith("extension/") and not name.endswith("/")}
+        self.assertEqual(sorted(extensions - {e.lower() for e in declared}), [])
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CardIcons(unittest.TestCase):
+    """The real extension and its page scripts, run against a stub editor and a small DOM with a
+    three-file review: a note typed on the first file, the first file approved, a note typed on the
+    second file, the second file sent as needs changes, the third file left open."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.probe = run_card_probe()
+
+    def read_card(self, step):
+        return parse_markup(self.probe["snapshots"][step])
+
+    def find_row(self, step, index):
+        rows = [node for node in self.read_card(step).walk() if "row" in node.attrs.get("class", "").split()]
+        self.assertGreater(len(rows), index, f"no row {index} after {step}")
+        return rows[index]
+
+    def test_the_page_loads_icons_js_before_card_js_under_the_nonce_policy(self):
+        """Adversarial where: `media/icons.js` is not loaded, loaded after `card.js` (the card reads
+        a global that is not there yet), loaded without the nonce the policy requires (the editor
+        blocks it silently), or served from outside `localResourceRoots`, so the card draws no
+        icons while its own tests stay green."""
+        html = self.probe["html"]
+        self.assertEqual(self.probe["errors"], [])
+        loaded = self.probe["loaded"]
+        self.assertIn("icons.js", loaded)
+        self.assertIn("card.js", loaded)
+        self.assertLess(loaded.index("icons.js"), loaded.index("card.js"))
+        meta = next(m for m in re.findall(r"<meta\b[^>]*>", html) if "Content-Security-Policy" in m)
+        policy = re.search(r'content="([^"]*)"', meta).group(1)
+        script_src = re.search(r"(?:^|;)\s*script-src([^;]*)", policy).group(1)
+        self.assertNotRegex(script_src, r"unsafe-inline|unsafe-eval|\*")
+        for attrs in re.findall(r"<script\b([^>]*)>", html):
+            with self.subTest(script=re.search(r'src="([^"]+)"', attrs).group(1)[-40:]):
+                nonce = re.search(r'\bnonce="([^"]+)"', attrs)
+                self.assertIsNotNone(nonce, "a script tag carries no nonce")
+                self.assertIn(f"'nonce-{nonce.group(1)}'", script_src.split())
+        roots = [Path(root).resolve() for root in self.probe["options"]["roots"]]
+        for name in ("icons.js", "card.js"):
+            with self.subTest(root_holds=name):
+                self.assertTrue(any(root in (MEDIA_DIR / name).resolve().parents for root in roots), roots)
+
+    def test_the_card_shows_each_icon_beside_its_word_for_a_sent_verdict_and_a_note_count(self):
+        """Adversarial where: the sent mark and the note count stay words alone, the icon sits in the
+        row but apart from its word, the icon is another meaning's drawing (circle-check for
+        approved), or the sent mark of a needs-changes row reads `changes` instead of the
+        meaning's word."""
+        icons = self.probe["icons"]
+        approved_word, approved_icon = read_meaning("approved")
+        changes_word, changes_icon = read_meaning("needs-changes")
+        _note_word, note_icon = read_meaning("note")
+        rows = [
+            ("sent approved", "approved", 0, approved_word, approved_icon),
+            ("sent needs changes", "changes", 1, changes_word, changes_icon),
+            ("note count of one", "noted", 0, "1 note", note_icon),
+        ]
+        for name, step, index, word, icon in rows:
+            with self.subTest(case=name):
+                wanted = parse_markup(icons[icon]).shapes()
+                self.assertTrue(wanted, f"{icon} has no shapes in icons.js")
+                row = self.find_row(step, index)
+                units = find_units(row, word, wanted)
+                self.assertTrue(units, f"no element of row {index} holds the word {word!r} and the drawing of {icon}")
+                unit = units[0]
+                self.assertIsNot(unit, row, f"the word {word!r} and its icon share only the whole row")
+                self.assertLessEqual(len(unit.text()), UNIT_TEXT_LIMIT, unit.text())
+                for other, markup in icons.items():
+                    other_shapes = parse_markup(markup).shapes()
+                    if other == icon or other_shapes <= wanted:
+                        continue
+                    self.assertFalse(other_shapes <= unit.shapes(), f"{word!r} also carries the drawing of {other}")
+
+    def test_an_icon_beside_its_word_is_hidden_from_screen_readers(self):
+        """Adversarial where: the icon is announced as well as the word (or announced alone as
+        an unnamed graphic), so a screen reader says the meaning twice."""
+        icons = self.probe["icons"]
+        rows = [("approved", 0, read_meaning("approved")), ("changes", 1, read_meaning("needs-changes"))]
+        for step, index, (word, icon) in rows:
+            with self.subTest(word=word):
+                wanted = parse_markup(icons[icon]).shapes()
+                units = find_units(self.find_row(step, index), word, wanted)
+                self.assertTrue(units, f"no icon beside {word!r}")
+                unit = units[0]
+                svgs = [node for node in unit.walk() if node.tag == "svg"]
+                self.assertTrue(svgs, "the icon is not an svg element")
+                for svg in svgs:
+                    hidden = [node for node in [svg, *svg.ancestors()]
+                              if node.attrs.get("aria-hidden") == "true"]
+                    self.assertTrue(hidden, "no aria-hidden=\"true\" on the icon or its wrapper")
+
+    def test_icons_are_inline_and_take_the_theme_icon_colour(self):
+        """Adversarial where: an icon is loaded as an `<img>` of a file (invisible on a dark
+        high-contrast theme), carries a fixed colour, or the card's stylesheet never gives it the
+        theme's icon colour, so the high-contrast themes cannot recolour it."""
+        for step in ("approved", "changes"):
+            with self.subTest(step=step):
+                card = self.read_card(step)
+                self.assertEqual([n for n in card.walk() if n.tag == "img"], [])
+                drawn = [n for n in card.walk() if n.tag == "svg"]
+                self.assertTrue(drawn, "the card draws no inline svg icon")
+                for svg in drawn:
+                    self.assertIn(svg.attrs.get("stroke", "currentColor"), ("currentColor", "inherit"))
+                    style = svg.attrs.get("style", "")
+                    self.assertNotRegex(style, r"#[0-9a-fA-F]{3,8}|rgb|hsl")
+        css = (MEDIA_DIR / "card.css").read_text(encoding="utf-8")
+        self.assertIn("--vscode-icon-foreground", css)
 
 
 if __name__ == "__main__":
