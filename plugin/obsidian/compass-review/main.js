@@ -2315,6 +2315,7 @@ class CompassReview extends Plugin {
     const adapter = this.app.vault.adapter;
     let request;
     let serialized;
+    if (this.reloadRequestSuperseded) return;
     try {
       if (!(await adapter.exists(target))) return;
       serialized = await adapter.read(target);
@@ -2372,7 +2373,12 @@ class CompassReview extends Plugin {
       this.showReloadRecovery(problem);
       if (request && request.version === 1 && Array.isArray(request.plugins)) {
         try {
-          await adapter.write(target, JSON.stringify({ ...request, error: problem }));
+          // A request published while this attempt ran stays as published and is read on the next load.
+          if (!(await adapter.exists(target)) || (await adapter.read(target)) === serialized) {
+            await adapter.write(target, JSON.stringify({ ...request, error: problem }));
+          } else {
+            this.reloadRequestSuperseded = true;
+          }
         } catch (writeError) {
           console.error("[compass-review] could not record reload recovery", writeError);
         }
@@ -2426,7 +2432,7 @@ class CompassReview extends Plugin {
     const pairs = (list) => (Array.isArray(list) ? list.filter((p) => Array.isArray(p) && typeof p[0] === "string") : []);
     for (const [file, state] of pairs(saved.states)) {
       if (entry.states.has(file) && state && typeof state === "object") {
-        if (typeof state.note === "string") entry.carriedNotes.add(file);
+        if (typeof state.note === "string" && state.note) entry.carriedNotes.add(file);
         entry.states.set(file, {
           read: state.read === true,
           note: typeof state.note === "string" ? state.note : "",

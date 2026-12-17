@@ -531,7 +531,10 @@ def _apply(src, project_root, apply_models):
         try:
             import reviewlib
 
-            review_install = reviewlib.install(Path(project_root) / ".compass", claude, automatic=True)
+            review_install = [
+                _without_absolute_paths(line, project_root)
+                for line in reviewlib.install(Path(project_root) / ".compass", claude, automatic=True, notable_only=True)
+            ]
         except Exception as exc:
             review_install = [f"review install failed: {exc}; run compass review --install"]
     hooks_dir = claude / "hooks"
@@ -587,6 +590,19 @@ def _apply(src, project_root, apply_models):
         except (OSError, subprocess.TimeoutExpired):
             pass
     return additions
+
+
+_ABSOLUTE_PATH = re.compile(r"(?<![\w.])(?:[A-Za-z]:[\\/]|/)(?:[^\\/;:'\"\s]+[\\/])+[^\\/;:'\"\s]*")
+
+
+def _without_absolute_paths(line, project_root):
+    """`line` with the project's own root dropped from each path and every
+    other absolute path cut to its last segment, so a notice names no
+    location on the machine."""
+    root = str(Path(project_root))
+    for spelling in {root, root.replace("\\", "/")}:
+        line = line.replace(spelling + "\\", "").replace(spelling + "/", "")
+    return _ABSOLUTE_PATH.sub(lambda match: re.split(r"[\\/]", match.group().rstrip("\\/"))[-1], line)
 
 
 def _one_line(name):

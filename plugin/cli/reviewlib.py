@@ -1059,20 +1059,27 @@ def under_review(compass_vault, target):
     return None
 
 
-def install(compass_vault, shipped_root=None, automatic=False):
+def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):
     """Run every surface's install; one `<name>: <what was done>` line each.
     The line for an editor that installs its extension once per user says so.
     An `automatic` install, run by an update rather than asked for, installs a
     per-user editor's extension only when that editor is the vault's
     `selected_surface`, since the extension lands in the user's editor for
-    every project."""
+    every project. `notable_only` leaves out the lines that report nothing to
+    act on: a surface that installed nothing, and a surface whose `refresh`
+    found every file current."""
     lines = []
     picked = selected_surface(compass_vault) if automatic else None
     for surface in review_surfaces.SURFACES:
         if automatic and surface.NAME in PER_USER_EDITORS and surface is not picked:
-            lines.append(f"{surface.NAME}: installed nothing (reviews of this project do not open in it)")
+            if not notable_only:
+                lines.append(f"{surface.NAME}: installed nothing (reviews of this project do not open in it)")
             continue
-        line = f"{surface.NAME}: {surface.install(compass_vault, shipped_root)}"
+        refresh = getattr(surface, "refresh", None) if notable_only else None
+        result = (refresh or surface.install)(compass_vault, shipped_root)
+        if not result:
+            continue
+        line = f"{surface.NAME}: {result}"
         if surface.NAME in PER_USER_EDITORS:
             line += " (the extension installs once per user)"
         lines.append(line)

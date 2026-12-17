@@ -7604,3 +7604,42 @@ test("one answered row of several leaves the review open with no time limit on t
   assert.deepEqual(cardIds(app), ["1"], "the card stays a month after its one answer");
   assert.equal(rowButton(app, 0, "Approve").disabled, false);
 });
+
+// ---- adversarial probes of reload requests racing with new requests and carried notes ----
+
+// Adversarial where: a request published while the consumer is persisting is
+// overwritten by the older request's error record, so the newer request is
+// lost and the human sees a stale failure.
+test("a request published while a reload attempt fails survives the failure record", async () => {
+  const { app, plugin, commands } = await reloadRequestApp();
+  const write = app.vault.adapter.write;
+  const newer = appReloadRequest([PLUGIN_ID, "fountain"]);
+  app.vault.adapter.write = async (file, value) => {
+    if (file === CARRIED_REVIEWS) {
+      app.store.set(APP_RELOAD_REQUEST, newer);
+      throw new Error("disk full");
+    }
+    return write(file, value);
+  };
+  app.store.set(APP_RELOAD_REQUEST, appReloadRequest());
+  await withConsoleCaptured(async () => { await plugin.recheck(); await plugin.recheck(); });
+  assert.deepEqual(commands, []);
+  assert.equal(app.store.get(APP_RELOAD_REQUEST), newer, "the newer request is kept as published");
+});
+
+// Adversarial where: a carried card with no typed note keeps its empty note
+// over the note of a verdict another surface wrote while Obsidian reloaded.
+test("a verdict note written meanwhile shows on a carried card that had no note", async () => {
+  const carried = JSON.stringify({ "411": { states: [["a.md", { read: false, note: "" }]] } });
+  const verdict = JSON.stringify({ verdict: "approved", notes: "checked on another surface", at: new Date().toISOString() });
+  const { app, plugin } = await reloadRequestApp({
+    "a.md": "text",
+    "tmp/review/411.request.json": req("411", "a.md", { revisable: true }),
+    "tmp/review/411.verdict.json": verdict,
+    [CARRIED_REVIEWS]: carried,
+  }, { ready: false });
+  await app.workspace.ready();
+  const state = plugin.pending.get("411").states.get("a.md");
+  assert.equal(state.sent, true);
+  assert.equal(state.note, "checked on another surface");
+});

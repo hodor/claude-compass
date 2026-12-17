@@ -35,6 +35,8 @@ BUNDLED_PLUGINS = (
     {"id": PLUGIN_ID, "files": PLUGIN_FILES, "review": True},
     {"id": "fountain", "files": (*PLUGIN_FILES, "LICENSE"), "review": False},
 )
+UNVERSIONED_FILES = ("LICENSE",)
+REINSTALL_STEPS = "reinstall Fountain from Obsidian's community plugins (Settings, Community plugins, Browse)"
 RELOAD_FILE = "reload-request.json"
 RELOAD_STEPS = (
     'trust the vault or enable community plugins, then run "Reload app without saving" '
@@ -385,12 +387,17 @@ def fountain_conflicts(root, enabled):
             problems.append(f"unreadable enabled plugin id: {plugin_id!r}")
             continue
         folder = root / ".obsidian" / "plugins" / plugin_id
+        if not folder.is_dir():
+            continue
         try:
             source = (folder / "main.js").read_text(encoding="utf-8")
             if _registers_fountain(source):
                 problems.append(f"{plugin_id} owns the fountain extension")
             if plugin_id == "obsidian-custom-file-extensions-plugin":
-                settings = json.loads((folder / "data.json").read_text(encoding="utf-8"))
+                try:
+                    settings = json.loads((folder / "data.json").read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
                 if "fountain" in _custom_extensions(settings):
                     problems.append(f"{plugin_id} settings own the fountain extension")
         except (OSError, ValueError) as exc:
@@ -398,32 +405,55 @@ def fountain_conflicts(root, enabled):
     return problems
 
 
+def _restore_unversioned(dest, src, files):
+    """Copy each version-independent bundle file the installed copy lacks;
+    returns the names restored."""
+    restored = []
+    for name in files:
+        if name in UNVERSIONED_FILES and not (dest / name).is_file() and (src / name).is_file():
+            _atomic_bytes(dest / name, (src / name).read_bytes())
+            restored.append(name)
+    return restored
+
+
 def _install_one(root, plugin, src):
-    """Install a bundle member; return detail, newly listed ids and success."""
+    """Install a bundle member; return detail, newly listed ids, success and
+    whether the member was already in order (nothing written, nothing to act on)."""
     plugin_id, files = plugin["id"], plugin["files"]
     dest = root / ".obsidian" / "plugins" / plugin_id
     fresh = not dest.exists()
     preserve = False
+    routine = True
     if plugin_id == "fountain" and not fresh:
         try:
             version, components = _version(dest, plugin_id)
         except (OSError, ValueError):
-            return f"fountain: unreadable installed version at {dest}; installation left unchanged; repair manifest.json", [], False
+            if not (dest / "manifest.json").is_file():
+                return f"fountain: manifest.json is missing from {dest}; installation left unchanged; {REINSTALL_STEPS}", [], False, False
+            return f"fountain: unreadable installed version at {dest}; installation left unchanged; repair manifest.json", [], False, False
         try:
             preserve = components > _version(src, plugin_id)[1]
         except (OSError, ValueError):
-            return f"fountain: unreadable shipped version at {src}; installation left unchanged; run compass self-update --force", [], False
+            return f"fountain: unreadable shipped version at {src}; installation left unchanged; run compass self-update --force", [], False, False
     if preserve:
         detail = f"fountain: preserved newer version {version} in {dest}"
+        restored = _restore_unversioned(dest, src, files)
+        if restored:
+            detail += f"; restored {', '.join(restored)}"
+            routine = False
+        gone = [name for name in files if name not in UNVERSIONED_FILES and not (dest / name).is_file()]
+        if gone:
+            detail += f"; {', '.join(gone)} missing from the newer copy: {REINSTALL_STEPS}"
+            routine = False
     else:
         missing = [name for name in files if not (src / name).is_file()]
         if missing:
-            return f"{plugin_id}: skipped: shipped plugin files missing from {src}: {', '.join(missing)}", [], False
+            return f"{plugin_id}: skipped: shipped plugin files missing from {src}: {', '.join(missing)}", [], False, False
         if plugin_id == "fountain":
             try:
                 _version(src, plugin_id)
             except (OSError, ValueError):
-                return f"fountain: unreadable shipped version at {src}; run compass self-update --force", [], False
+                return f"fountain: unreadable shipped version at {src}; run compass self-update --force", [], False, False
         payload = {name: (src / name).read_bytes() for name in files}
         dest.mkdir(parents=True, exist_ok=True)
         # Publishing the manifest last lets version watchers see a complete copy.
@@ -431,23 +461,25 @@ def _install_one(root, plugin, src):
             target, data = dest / name, payload[name]
             if not target.is_file() or target.read_bytes() != data:
                 _atomic_bytes(target, data)
+                routine = False
         detail = f"installed into {dest}"
     enabled, problem = _enabled(root)
     if problem:
-        return f"{detail}; {problem}", [], False
+        return f"{detail}; {problem}", [], False, False
     if plugin_id == "fountain":
         conflicts = fountain_conflicts(root, enabled)
         if conflicts:
             return (f"{detail}; Fountain enable choice unchanged: {'; '.join(conflicts)}; "
-                    "resolve the extension owner or repair its settings, then switch Fountain on in Settings", [], True)
+                    "resolve the extension owner or repair its settings, then switch Fountain on in Settings", [], True, False)
     added = []
     if plugin_id not in enabled and (plugin["review"] or fresh):
         enabled.append(plugin_id)
         _atomic_bytes(root / ".obsidian" / "community-plugins.json", (json.dumps(enabled, indent=2) + "\n").encode("utf-8"))
         added.append(plugin_id)
+        routine = False
     elif plugin_id not in enabled:
         detail += "; Fountain remains off; " + RELOAD_STEPS
-    return detail, added, True
+    return detail, added, True, routine
 
 
 def install_plugin(compass_vault, src=None, bases_src=None, with_bases=True):
@@ -458,36 +490,39 @@ def install_plugin(compass_vault, src=None, bases_src=None, with_bases=True):
     root = find_obsidian_vault(compass_vault)
     if root is None:
         return "skipped: no Obsidian vault holds this project"
-    detail, _, success = _install_one(root, _bundle(PLUGIN_ID), Path(src) if src else shipped_plugin_dir())
+    detail, _, success, _ = _install_one(root, _bundle(PLUGIN_ID), Path(src) if src else shipped_plugin_dir())
     bases = install_bases(compass_vault, bases_src) if success and with_bases else []
     return detail + (f"; added {', '.join(bases)}" if bases else "")
 
 
-def install(compass_vault, shipped_root=None):
-    """Install bundled plugins and Bases, then publish a one-use app reload."""
+def _install(compass_vault, shipped_root):
+    """Install bundled plugins and Bases, then publish a one-use app reload;
+    returns the report and whether nothing changed and nothing needs attention."""
     root = find_obsidian_vault(compass_vault)
     if root is None:
-        return "skipped: no Obsidian vault holds this project"
+        return "skipped: no Obsidian vault holds this project", True
     shipped = Path(shipped_root) / "obsidian" if shipped_root is not None else None
-    lines, added, complete = [], [], True
+    lines, added, complete, quiet = [], [], True, True
     for plugin in BUNDLED_PLUGINS:
         plugin_id = plugin["id"]
         src = shipped / plugin_id if shipped else (
             shipped_plugin_dir() if plugin_id == PLUGIN_ID else shipped_plugin_dir(plugin_id))
         try:
-            detail, additions, success = _install_one(root, plugin, src)
+            detail, additions, success, routine = _install_one(root, plugin, src)
             lines.append(detail)
             added.extend(additions)
             complete = complete and success
+            quiet = quiet and routine
         except OSError as exc:
-            complete = False
+            complete = quiet = False
             lines.append(f"{plugin_id}: install failed: {exc}; run compass review --install")
     try:
         bases = install_bases(compass_vault, shipped / "bases" if shipped else None)
         if bases:
+            quiet = False
             lines.append(f"added {', '.join(bases)}")
     except OSError as exc:
-        complete = False
+        complete = quiet = False
         lines.append(f"Bases install failed: {exc}")
     request = root / ".obsidian" / "plugins" / PLUGIN_ID / RELOAD_FILE
     if added and complete:
@@ -496,18 +531,33 @@ def install(compass_vault, shipped_root=None):
             if problem:
                 raise OSError(problem)
             pending = []
-            if request.exists():
+            try:
                 old = json.loads(request.read_text(encoding="utf-8"))
-                if isinstance(old, dict) and old.get("version") == 1 and isinstance(old.get("plugins"), list):
-                    pending = [p["id"] for p in BUNDLED_PLUGINS if p["id"] in old["plugins"] and p["id"] in enabled]
+            except (OSError, ValueError):
+                old = None
+            if isinstance(old, dict) and old.get("version") == 1 and isinstance(old.get("plugins"), list):
+                pending = [p["id"] for p in BUNDLED_PLUGINS if p["id"] in old["plugins"] and p["id"] in enabled]
             data = {"version": 1, "plugins": list(dict.fromkeys(pending + added))}
             _atomic_bytes(request, (json.dumps(data) + "\n").encode("utf-8"))
             lines.append("automatic Obsidian app reload requested after editor and review saves")
         except (OSError, ValueError) as exc:
             lines.append(f"reload request could not be published: {exc}")
     if added or request.exists():
+        quiet = False
         lines.append("If Compass Review is off, restricted mode is on, or automatic reload is unavailable: " + RELOAD_STEPS)
-    return "; ".join(lines)
+    return "; ".join(lines), quiet
+
+
+def install(compass_vault, shipped_root=None):
+    """Install bundled plugins and Bases, then publish a one-use app reload."""
+    return _install(compass_vault, shipped_root)[0]
+
+
+def refresh(compass_vault, shipped_root=None):
+    """The same install, reporting an empty string when every file was already
+    current and nothing needs the human's attention."""
+    message, quiet = _install(compass_vault, shipped_root)
+    return "" if quiet else message
 
 
 def doctor(compass_vault):
@@ -537,6 +587,21 @@ def extra_doctor_rows(compass_vault):
     return [("obsidian fountain", *_fountain_doctor(compass_vault))]
 
 
+def _missing_files_fix(folder, missing):
+    """The step that restores a Fountain copy lacking `missing` files: the
+    install creates an absent copy, restores version-independent files and
+    replaces an older or equal copy, and leaves a newer or unreadable copy as
+    it is."""
+    if not folder.exists() or all(name in UNVERSIONED_FILES for name in missing):
+        return "run `compass review --install`"
+    try:
+        components = _version(folder, "fountain")[1]
+        shipped = _version(shipped_plugin_dir("fountain"), "fountain")[1]
+    except (OSError, ValueError):
+        return REINSTALL_STEPS
+    return REINSTALL_STEPS if components > shipped else "run `compass review --install`"
+
+
 def _fountain_doctor(compass_vault):
     root = find_obsidian_vault(compass_vault)
     if root is None:
@@ -545,7 +610,7 @@ def _fountain_doctor(compass_vault):
     missing = [name for name in _bundle("fountain")["files"] if not (folder / name).is_file()]
     if missing:
         return ("WARN", f"Fountain is missing or incomplete in {folder}: {', '.join(missing)}",
-                "run `compass review --install`")
+                _missing_files_fix(folder, missing))
     try:
         version, _ = _version(folder, "fountain")
     except (OSError, ValueError):
