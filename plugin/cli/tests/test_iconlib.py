@@ -61,7 +61,9 @@ def render_entry(entry_id, word, icon):
         lines.append(f'    word: "{word}"')
     if icon is not None:
         lines.append(f'    icon: "{icon}"')
-    lines.append('    shows: ["plugin/obsidian/compass-review/main.js:482"]')
+    lines.append(
+        '    shows: ["plugin/obsidian/compass-review/main.js: '
+        'return \\"check-circle\\";"]')
     lines.append("    terminal: null")
     return "\n".join(lines)
 
