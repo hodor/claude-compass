@@ -55,21 +55,33 @@ usage: compass citations <subcommand> [options]
 
   lookup --title TITLE [--year Y] [--max-calls N] [--json]
       Ask Semantic Scholar's title match, then arXiv's title search, then
-      OpenAlex's search, and stop at the first record whose title equals TITLE
-      once case, accents, punctuation and spacing are ignored (and whose year
-      equals Y, when given). Exit 0 prints that record's ids. Otherwise exit 1
-      and up to 3 candidates marked unmatched; an id is only ever one a
-      service returned. A talk's short name is unmatched: give the full
-      title. With --json, slashes are written as \\/.
+      OpenAlex's search, and stop at the first record with a DOI or arXiv id
+      whose title equals TITLE once case, accents, markup, punctuation and
+      spacing are ignored (and whose year equals Y, when given). Exit 0
+      prints that record's ids. Otherwise exit 1 and up to 3 candidates
+      marked unmatched; an id is only ever one a service returned and shaped
+      like a DOI or an arXiv id. Two works of one title in different years
+      with no --year are unmatched candidates. A service that was not asked
+      or stopped answering is named. A talk's short name is unmatched: give
+      the full title.
   verify DOCUMENT [--max-calls N]
-      Read each numbered line `N. **Title.** Authors. Venue, Year. ...` that
-      carries a DOI or arXiv id, retrieve its record (Crossref or arXiv, then
-      Semantic Scholar) and print one line per differing author (first
-      author's surname), year, venue or title with the retrieved value. Also
-      prints a line per source with no identifier, per URL path segment shaped
-      like a UUID (with the line's DOI to cite instead) and per id no service
-      returned. Exit 1 when any mismatch, UUID URL or unretrieved id is
-      found. Records are cached under the vault's tmp/citations folder.
+      Read each numbered line `N. **Title.** Authors. Venue, Year. ...`,
+      retrieve the record of each DOI or arXiv id before its Relevance note
+      (Crossref or arXiv, then Semantic Scholar) and print one line per
+      differing author (first author's surname), year, venue or title with
+      the retrieved value; every surname the line lists is compared with
+      the record's author at the same position, up to an "et al."; a second
+      id on a line is compared on author and title. A year that differs from
+      a preprint record's is compared with the published version (Semantic
+      Scholar's record of the arXiv id, the Crossref record of its DOI);
+      with no answer from either, the line is printed as "year not
+      checkable" and counted apart, and does not set exit 1. Also prints a
+      line per source with no identifier, per numbered line with an id and no
+      bold title, per URL path segment shaped like a UUID (with the line's
+      DOI to cite instead) and per id no service returned. Exit 1 when any
+      mismatch, unread line, UUID URL or unretrieved id is found. Records
+      are cached under the vault's tmp/citations folder and used after
+      --max-calls is spent.
 
 Keys: OPENALEX_API_KEY and SEMANTIC_SCHOLAR_API_KEY, read from the
 environment only.
@@ -327,14 +339,22 @@ def _run_lookup(args, opener, clock):
     if options.json:
         payload = {"matched": match is not None,
                    "match": _id_fields(match) if match else None,
-                   "candidates": candidates}
-        print(json.dumps(payload, indent=2).replace("/", "\\/"))
+                   "candidates": candidates,
+                   "skipped": outcome["skipped"]}
+        print(json.dumps(payload, indent=2))
     elif match:
         print(_record_line("matched", match))
     else:
-        print(f"unmatched: no service lists a work titled "
-              f"{options.title.strip()!r}"
-              + (f" from {options.year}" if options.year else ""))
+        wanted = (f"{options.title.strip()!r}"
+                  + (f" from {options.year}" if options.year else ""))
+        if outcome["skipped"]:
+            skipped = ", ".join(f"{e['service']} ({e['reason']})"
+                                for e in outcome["skipped"])
+            print(f"unmatched: no work titled {wanted} found; no answer "
+                  f"from: {skipped}")
+        else:
+            print(f"unmatched: no service lists one work titled {wanted} "
+                  "with a DOI or arXiv id")
         for candidate in outcome["candidates"]:
             print("  " + _record_line("unmatched", candidate))
     return 0 if match else 1
@@ -343,11 +363,22 @@ def _run_lookup(args, opener, clock):
 def _verify_line(event):
     head = f"source {event['number']} ({event['title']!r})"
     kind = event["kind"]
+    if kind == "mismatch" and event.get("position"):
+        place = event["position"]
+        return (f"{head}: {event['field']}: author {place} of the line is "
+                f"{event['line']!r}, the record's author {place} is "
+                f"{event['record']!r}")
     if kind == "mismatch":
         return (f"{head}: {event['field']}: the line has "
                 f"{event['line']!r}, the record has {event['record']!r}")
+    if kind == "year_unchecked":
+        return (f"{head}: year not checkable: only a preprint record was "
+                "found")
     if kind == "no_identifier":
         return f"{head}: no DOI or arXiv id, so nothing to check"
+    if kind == "unparsed":
+        return (f"{head}: a numbered line with a DOI or arXiv id and no bold "
+                "title, so it was not checked")
     if kind == "unretrieved":
         reason = ("the call budget ended before it was asked"
                   if event["budget"] else "no service returned a record")
@@ -362,7 +393,7 @@ def _run_verify(args, opener, clock):
     if not options.document:
         raise UsageError("verify needs a DOCUMENT path")
     try:
-        with open(options.document, encoding="utf-8") as handle:
+        with open(options.document, encoding="utf-8-sig") as handle:
             text = handle.read()
     except (OSError, ValueError) as exc:
         raise UsageError(f"cannot read document {options.document}: "
@@ -386,8 +417,11 @@ def _run_verify(args, opener, clock):
     for event in outcome["events"]:
         print(_verify_line(event))
     failed = [e for e in outcome["events"]
-              if e["kind"] in ("mismatch", "uuid", "unretrieved")]
-    print(f"{len(sources)} sources read, {len(failed)} to fix")
+              if e["kind"] in ("mismatch", "uuid", "unretrieved",
+                               "unparsed")]
+    unchecked = [e for e in outcome["events"] if e["kind"] == "year_unchecked"]
+    print(f"{len(sources)} sources read, {len(failed)} to fix, "
+          f"{len(unchecked)} year not checkable")
     return 1 if failed else 0
 
 
