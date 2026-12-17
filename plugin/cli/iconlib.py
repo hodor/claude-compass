@@ -7,13 +7,18 @@ by `key: value` lines indented under it. A value is `null`, a double-quoted
 string, a list of double-quoted strings in square brackets, or a flat
 `{key: "value"}` map. Icon files sit in an `svg` folder beside the list.
 
-`load` reads the list and refuses a meaning without a word, a repeated id,
-an icon file that is not on disk and two meanings that share a word; every
+The reader takes UTF-8 text (a leading byte-order mark is skipped) indented
+with spaces; a tab indent, other bytes, a top-level line it does not know and
+a repeated key are refused. `load` reads the list and refuses a field of the
+wrong type, a meaning without a word, an id that repeats (letter case
+ignored), an icon path that leaves the svg folder, an icon file that is not
+on disk under exactly that spelling and two meanings that share a word; every
 refusal names the offending id, word or file. `check_svg` holds one icon
 file to the exact template of a 24 px Lucide drawing.
 """
 
 import json
+import os
 import re
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -52,6 +57,27 @@ class IconListError(ValueError):
     """The meaning list is malformed; the message names the offender."""
 
 
+_MAP_PAIR = re.compile(r'\s*(\w+):\s*("(?:[^"\\]|\\.)*")\s*(?:,|$)')
+
+
+def _parse_map(text, line_number):
+    pairs = {}
+    position = 0
+    body = text[1:-1]
+    while body[position:].strip():
+        match = _MAP_PAIR.match(body, position)
+        if not match:
+            raise IconListError(
+                f"line {line_number}: unreadable map {text}")
+        try:
+            pairs[match.group(1)] = json.loads(match.group(2))
+        except ValueError:
+            raise IconListError(
+                f"line {line_number}: unreadable map {text}") from None
+        position = match.end()
+    return pairs
+
+
 def _parse_value(raw, line_number):
     text = raw.strip()
     if text in ("", "null", "~"):
@@ -64,14 +90,12 @@ def _parse_value(raw, line_number):
                 f"line {line_number}: unreadable string {text}") from None
     if text.startswith("["):
         try:
-            value = json.loads(text)
+            return json.loads(text)
         except ValueError:
             raise IconListError(
                 f"line {line_number}: unreadable list {text}") from None
-        return value
     if text.startswith("{") and text.endswith("}"):
-        pairs = re.findall(r'(\w+):\s*("(?:[^"\\]|\\.)*")', text[1:-1])
-        return {key: json.loads(value) for key, value in pairs}
+        return _parse_map(text, line_number)
     raise IconListError(f"line {line_number}: unreadable value {text}")
 
 
@@ -80,11 +104,20 @@ def parse_list(text):
     entries = []
     current = None
     in_list = False
-    for number, line in enumerate(text.splitlines(), start=1):
+    found_list = False
+    for number, line in enumerate(text.lstrip("\ufeff").splitlines(), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if not line.startswith(" "):
-            in_list = line.strip() == "meanings:"
+        indent = line[:len(line) - len(line.lstrip(" \t"))]
+        if "\t" in indent:
+            raise IconListError(
+                f"line {number}: tab indentation; indent with spaces")
+        if not indent:
+            if line.strip() != "meanings:":
+                raise IconListError(
+                    f"line {number}: expected `meanings:`, found "
+                    f"{line.strip()}")
+            in_list = found_list = True
             continue
         if not in_list:
             continue
@@ -96,31 +129,100 @@ def parse_list(text):
         if current is None:
             raise IconListError(f"line {number}: field outside an entry")
         key, separator, raw = stripped.partition(":")
-        if not separator:
+        key = key.strip()
+        if not separator or not re.fullmatch(r"\w+", key):
             raise IconListError(f"line {number}: expected `key: value`")
-        current[key.strip()] = _parse_value(raw, number)
+        if key in current:
+            raise IconListError(f"line {number}: repeated key {key}")
+        current[key] = _parse_value(raw, number)
+    if not found_list:
+        raise IconListError("no `meanings:` list found")
     return entries
+
+
+def _read_text(list_path):
+    try:
+        data = list_path.read_bytes()
+    except OSError as error:
+        raise IconListError(
+            f"{list_path.name}: cannot read the list ({error})") from None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise IconListError(
+            f"{list_path.name}: not UTF-8 text ({error.reason} at byte "
+            f"{error.start})") from None
+
+
+def _icon_path_problem(icon):
+    """Why `icon` is not a path inside the svg folder, or None."""
+    if "\\" in icon or ":" in icon or not icon:
+        return "must be a forward-slash path inside the svg folder"
+    parts = icon.split("/")
+    if icon.startswith("/") or any(part in ("", ".", "..") for part in parts):
+        return "must be a forward-slash path inside the svg folder"
+    return None
+
+
+def _exists_with_exact_case(svg_dir, icon):
+    folder = svg_dir
+    parts = icon.split("/")
+    for index, part in enumerate(parts):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return False
+        if part not in names:
+            return False
+        folder = folder / part
+        if index < len(parts) - 1 and not folder.is_dir():
+            return False
+    return folder.is_file()
+
+
+def _check_field_types(entry_id, entry):
+    for name in ("word", "icon"):
+        value = entry.get(name)
+        if value is not None and not isinstance(value, str):
+            raise IconListError(
+                f"meaning {entry_id}: {name} must be text, not "
+                f"{type(value).__name__}")
+    shows = entry.get("shows")
+    if shows is not None and not (
+            isinstance(shows, list)
+            and all(isinstance(place, str) for place in shows)):
+        raise IconListError(
+            f"meaning {entry_id}: shows must be a list of text places")
+    terminal = entry.get("terminal")
+    if terminal is not None and not (
+            isinstance(terminal, dict)
+            and all(isinstance(value, str) for value in terminal.values())):
+        raise IconListError(
+            f"meaning {entry_id}: terminal must be null or a "
+            f"{{char, fallback}} map")
 
 
 def load(path=None, check_files=True):
     """Load and validate the meaning list at `path` (default: the shipped
     list). `check_files=False` skips the icon-file existence check."""
     list_path = Path(path) if path is not None else DEFAULT_LIST
-    try:
-        text = list_path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise IconListError(f"{list_path}: cannot read the list ({error})")
-    entries = parse_list(text)
+    entries = parse_list(_read_text(list_path))
     svg_dir = list_path.parent / SVG_FOLDER
     seen_ids = {}
     seen_words = {}
     for index, entry in enumerate(entries, start=1):
         entry_id = entry.get("id")
         if not isinstance(entry_id, str) or not entry_id.strip():
-            raise IconListError(f"{list_path}: entry {index} has no id")
-        if entry_id in seen_ids:
-            raise IconListError(f"duplicate id: {entry_id}")
-        seen_ids[entry_id] = entry
+            raise IconListError(f"{list_path.name}: entry {index} has no id")
+        folded_id = entry_id.casefold()
+        if folded_id in seen_ids:
+            raise IconListError(
+                f"duplicate id: {entry_id} (same as {seen_ids[folded_id]} "
+                f"when letter case is ignored)"
+                if seen_ids[folded_id] != entry_id
+                else f"duplicate id: {entry_id}")
+        seen_ids[folded_id] = entry_id
+        _check_field_types(entry_id, entry)
         word = entry.get("word")
         if not isinstance(word, str) or not word.strip():
             raise IconListError(f"meaning {entry_id}: no word")
@@ -131,10 +233,16 @@ def load(path=None, check_files=True):
                 f"({seen_words[folded]} and {entry_id})")
         seen_words[folded] = entry_id
         icon = entry.get("icon")
-        if check_files and icon is not None and not (svg_dir / icon).is_file():
+        if icon is None:
+            continue
+        problem = _icon_path_problem(icon)
+        if problem:
+            raise IconListError(
+                f"meaning {entry_id}: icon {icon!r} {problem}")
+        if check_files and not _exists_with_exact_case(svg_dir, icon):
             raise IconListError(
                 f"meaning {entry_id}: icon file not found: {icon} "
-                f"(looked in {svg_dir})")
+                f"(looked in the svg folder beside {list_path.name})")
     return entries
 
 
@@ -145,16 +253,37 @@ def _paint_problem(attributes):
     return None
 
 
+class _SvgTarget(ElementTree.TreeBuilder):
+    """Builds the tree and records each processing instruction, including the
+    ones before the root element that the plain parser drops."""
+
+    def __init__(self):
+        super().__init__()
+        self.instructions = []
+
+    def pi(self, target, data=None):
+        self.instructions.append(target)
+
+
+def _parse_svg(path):
+    target = _SvgTarget()
+    parser = ElementTree.XMLParser(target=target)
+    parser.feed(Path(path).read_bytes())
+    return parser.close(), target.instructions
+
+
 def check_svg(path):
     """The list of ways the file at `path` departs from the template; empty
     when it passes."""
     try:
-        root = ElementTree.parse(path).getroot()
-    except (OSError, ElementTree.ParseError, ValueError) as error:
+        root, instructions = _parse_svg(path)
+    except (OSError, ElementTree.ParseError, ValueError, LookupError) as error:
         return [f"cannot be read as SVG ({error})"]
     problems = []
     if root.tag != f"{{{SVG_NAMESPACE}}}svg":
         return ["root element is not an svg in the SVG namespace"]
+    for target in instructions:
+        problems.append(f"carries a processing instruction <?{target}?>")
     for name, expected in ROOT_ATTRIBUTES.items():
         if root.get(name) != expected:
             problems.append(
@@ -164,11 +293,15 @@ def check_svg(path):
             problems.append(f"root carries attribute {name}")
     if (root.text or "").strip():
         problems.append("root holds text")
+    shapes = 0
     for child in root:
-        tag = child.tag.rsplit("}", 1)[-1]
-        if tag not in SHAPE_TAGS:
+        namespace, _, tag = child.tag.rpartition("}")
+        if namespace != f"{{{SVG_NAMESPACE}" or tag not in SHAPE_TAGS:
             problems.append(f"element <{tag}> is not an allowed shape")
             continue
+        shapes += 1
+        if (child.tail or "").strip():
+            problems.append(f"text follows <{tag}>")
         if (child.text or "").strip() or len(child):
             problems.append(f"<{tag}> holds content")
         for name, value in child.attrib.items():
@@ -182,4 +315,6 @@ def check_svg(path):
         paint = _paint_problem(child.attrib)
         if paint:
             problems.append(f"<{tag}> {paint}")
+    if not shapes:
+        problems.append("draws no shape")
     return problems

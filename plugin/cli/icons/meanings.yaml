@@ -27,7 +27,7 @@ meanings:
   - id: "needs-changes"
     word: "needs changes"
     icon: "pencil-line.svg"
-    shows: ["plugin/obsidian/compass-review/main.js:2815", "plugin/obsidian/compass-review/main.js:3560"]
+    shows: ["plugin/obsidian/compass-review/main.js:2815", "plugin/obsidian/compass-review/main.js:3005", "plugin/vscode/compass-review/media/card.js:192", "plugin/obsidian/compass-review/main.js:3560"]
     terminal: null
   - id: "note"
     word: "note"

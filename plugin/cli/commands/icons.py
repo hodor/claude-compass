@@ -49,11 +49,15 @@ def _check(paths):
     if not paths:
         folder = iconlib.ICONS_DIR / iconlib.SVG_FOLDER
         paths = sorted(str(p) for p in folder.glob("*.svg"))
+        names = {path: f"{iconlib.SVG_FOLDER}/{Path(path).name}"
+                 for path in paths}
+    else:
+        names = {path: path for path in paths}
     failed = 0
     for path in paths:
         problems = iconlib.check_svg(Path(path))
         for problem in problems:
-            sys.stdout.write(f"FAIL {path}: {problem}\n")
+            sys.stdout.write(f"FAIL {names[path]}: {problem}\n")
         failed += bool(problems)
     if failed:
         sys.stdout.write(f"{failed} of {len(paths)} icon files failed\n")
