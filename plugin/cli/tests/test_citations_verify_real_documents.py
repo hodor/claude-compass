@@ -42,6 +42,7 @@ import citelib  # noqa: E402
 TITLE = "Evaluating Chart Generation Benchmarks"
 AUTHORS = (("Ingrid", "Halvorsen"), ("Pedro", "Albuquerque"))
 NEXT_YEAR_STATUS = "year: conference year, record dated the next year"
+STATED_STATUS = "year: the line states the record's year"
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +70,8 @@ def run_lines(tmp_path, lines, papers):
 
 def list_flags(out, field):
     return [line for line in out.splitlines()
-            if f": {field}:" in line and "conference year" not in line]
+            if f": {field}:" in line and "conference year" not in line
+            and "the line states" not in line]
 
 
 def check_venue(tmp_path, line_venue, record_venue, year=2020):
@@ -462,3 +464,82 @@ def test_a_title_that_differs_in_more_than_spacing_is_flagged(
     code, out = run_lines(tmp_path, [line], [paper])
     assert list_flags(out, "title"), out
     assert code == 1, out
+
+
+# --- a year the line states as the record's -----------------------------------
+
+def build_noted_line(note, year=2016, venue="Journal of Fixtures"):
+    return (f"1. **{TITLE}.** I. Halvorsen, P. Albuquerque. {venue} {year} "
+            f"{note}. doi 10.9999/rd-001. Relevance 5: the method.")
+
+
+def run_noted(tmp_path, note, record_year=2021, year=2016,
+              venue="Journal of Fixtures"):
+    return run_lines(tmp_path, [build_noted_line(note, year, venue)],
+                     [build_paper(venue, record_year)])
+
+
+@pytest.mark.parametrize("note", [
+    "(conference 2016; Crossref lists the online year as 2021)",
+    "(Crossref lists 2021)",
+    "(the DOI record is dated 2021)",
+    "(the publisher record gives 2021)",
+    "(online year 2021)",
+    "(CROSSREF: 2021)",
+])
+def test_a_note_that_states_the_records_year_has_its_own_status(
+        tmp_path, note):
+    code, out = run_noted(tmp_path, note)
+    assert STATED_STATUS in out, out
+    assert not list_flags(out, "year"), out
+    assert "1 year stated by the line" in out, out
+    assert "0 to fix" in out, out
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("note", [
+    "(Crossref lists the online year as 2019)",
+    "(Crossref lists 2019 and 2021)",
+    "(presented at IEEE VIS 2021)",
+    "(presented at IEEE VIS 2024)",
+    "(online 2021)",
+    "(2021)",
+    "(Crossref)",
+    "(Crossref lists the online year as 2021",
+    "(see the record of 2021; Crossref lists 2019)",
+])
+def test_a_note_that_does_not_state_the_records_year_does_not_excuse_it(
+        tmp_path, note):
+    code, out = run_noted(tmp_path, note)
+    assert list_flags(out, "year"), out
+    assert STATED_STATUS not in out, out
+    assert code == 1, out
+
+
+def test_a_bare_year_in_a_note_does_not_excuse_a_wrong_year(tmp_path):
+    venue = "IEEE Transactions on Visualization and Computer Graphics"
+    code, out = run_noted(tmp_path, "(presented at IEEE VIS 2024)",
+                          record_year=2026, year=2025, venue=venue)
+    assert list_flags(out, "year"), out
+    assert code == 1, out
+
+
+def test_a_stated_year_does_not_hide_a_wrong_venue(tmp_path):
+    line = build_noted_line("(Crossref lists the online year as 2021)")
+    code, out = run_lines(tmp_path, [line], [build_paper("Nature", 2021)])
+    assert list_flags(out, "venue"), out
+    assert code == 1, out
+
+
+def test_a_matching_year_needs_no_note(tmp_path):
+    code, out = run_noted(tmp_path, "(Crossref lists the online year as 2021)",
+                          record_year=2016)
+    assert STATED_STATUS not in out, out
+    assert not list_flags(out, "year"), out
+    assert code == 0, out
+
+
+def test_a_source_holds_the_notes_written_in_parentheses():
+    source = citelib.parse_source_line(
+        build_noted_line("(conference 2016; Crossref lists 2021)"))
+    assert source["notes"] == ["conference 2016; Crossref lists 2021"]

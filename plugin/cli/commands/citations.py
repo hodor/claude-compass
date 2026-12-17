@@ -378,6 +378,9 @@ def _verify_line(event):
         return (f"{head}: year: conference year, record dated the next year "
                 f"(the line has {event['line']!r}, the record has "
                 f"{event['record']!r})")
+    if kind == "year_stated":
+        return (f"{head}: year: the line states the record's year (the line "
+                f"has {event['line']!r}, the record has {event['record']!r})")
     if kind == "labelled":
         return (f"{head}: {event['label']} {event['id']} retrieved as "
                 f"{event['record_title']!r} ({event['record_year']}); not "
@@ -434,9 +437,11 @@ def _run_verify(args, opener, clock):
     unchecked = [e for e in outcome["events"] if e["kind"] == "year_unchecked"]
     next_year = [e for e in outcome["events"]
                  if e["kind"] == "conference_year"]
+    stated = [e for e in outcome["events"] if e["kind"] == "year_stated"]
     print(f"{len(sources)} sources read, {len(failed)} to fix, "
           f"{len(unchecked)} year not checkable, {len(next_year)} conference "
-          "year, record dated the next year")
+          f"year, record dated the next year, {len(stated)} year stated by "
+          "the line")
     return 1 if failed else 0
 
 

@@ -1642,6 +1642,26 @@ def _count_open_parens(text, position):
     return max(before.count("(") - before.count(")"), 0)
 
 
+_NOTE = re.compile(r"\(([^()]*)\)")
+_REGISTRY_WORDS = re.compile(
+    r"\bcrossref\b|\bdoi\s+record\b|\bpublisher(?:'s|\u2019s)?\s+record\b"
+    r"|\bonline\s+year\b|\bregistry\b", re.I)
+_BARE_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+
+
+def _states_record_year(notes, year):
+    """True when a clause (the text between semicolons) of one of the
+    parenthetical `notes` names a registry or record (Crossref, the DOI
+    record, the publisher record, the online year) and holds exactly the one
+    year `year`."""
+    for note in notes:
+        for clause in note.split(";"):
+            years = set(_BARE_YEAR.findall(clause))
+            if years == {str(year)} and _REGISTRY_WORDS.search(clause):
+                return True
+    return False
+
+
 def _find_disowned_spans(text):
     """The `(start, end)` span of each parenthetical of `text` whose words
     say that an id in it is not a cited one (see `_DISOWNED`)."""
@@ -1753,7 +1773,8 @@ def parse_source_line(line):
     line carrying a DOI or arXiv id; else a dict with `number`, `title`,
     `ident` (the first `(kind, id)` or `None`), `idents` (every one the line
     names before its relevance note and before a label such as `Follow-on:`),
-    `labelled` (a `(label, kind, id)` triple for each id after such a label), `unparsed` (true for a numbered line
+    `labelled` (a `(label, kind, id)` triple for each id after such a label),
+    `notes` (the text of each closed parenthetical of the line), `unparsed` (true for a numbered line
     with no bold title, whose `title` is the start of the line), `uuids`,
     `doi_in_line` (the DOI the line carries, else `""`), and the line's
     `author` (first author's text), `authors` (every author's text, in
@@ -1785,7 +1806,8 @@ def parse_source_line(line):
     idents = _find_identifiers(body)
     ident = idents[0] if idents else None
     source = {"number": number, "title": title, "ident": ident,
-              "idents": idents, "labelled": labelled, "unparsed": unparsed,
+              "idents": idents, "labelled": labelled,
+              "notes": _NOTE.findall(body), "unparsed": unparsed,
               "uuids": uuids,
               "doi_in_line": ident[1] if ident and ident[0] == "doi" else "",
               "author": "", "authors": [], "year": None, "venue": ""}
@@ -2153,7 +2175,8 @@ def check_source(source, record, fields=None, published=(), table=None):
     `published` holds the records of the published version of a preprint
     record; the line's year is compared with them too. A conference year one
     before the record's year is reported as `conference_year` and not as a
-    `year` difference. `table` is the venue table (`load_venue_table`); the
+    `year` difference, and one a parenthetical of the line states as the
+    record's year (`year_stated`) is reported as such. `table` is the venue table (`load_venue_table`); the
     shipped one when `None`."""
     table = _load_shipped_venue_table() if table is None else table
     found = []
@@ -2166,9 +2189,13 @@ def check_source(source, record, fields=None, published=(), table=None):
             and not _years_agree(source["year"], record, published)):
         dated = next((p["year"] for p in published if p["year"]),
                      record["year"])
-        kind = ("conference_year" if not published
-                and _is_next_year_of_conference(source, record, table)
-                else "year")
+        if (not published
+                and _is_next_year_of_conference(source, record, table)):
+            kind = "conference_year"
+        elif _states_record_year(source["notes"], dated):
+            kind = "year_stated"
+        else:
+            kind = "year"
         found.append((kind, str(source["year"]), str(dated), None))
     if (fields is None or "venue" in fields) and (
             source["venue"] and record["venue"]
@@ -2258,7 +2285,8 @@ def verify_sources(client, cache, sources, table=None):
     the services that could name the published version did not answer) and
     `mismatch` (`field`, `line`, `record`, `position`), `conference_year` (the
     line's conference year is the year before the record's; `line`, `record`)
-    and `labelled` (an id after a label such as `Follow-on:` was retrieved:
+    `year_stated` (a parenthetical of the line states the record's year;
+    `line`, `record`) and `labelled` (an id after a label such as `Follow-on:` was retrieved:
     `label`, `id`, `record_title`, `record_year`; its record is not compared
     with the line, and one not retrieved is an `unretrieved` event with the
     `label`). A record in the cache is used after the call budget ends.
@@ -2336,8 +2364,8 @@ def verify_sources(client, cache, sources, table=None):
                     fields = ("author", "venue", "title")
             for field, line_value, record_value, place in check_source(
                     source, record, fields, published, table):
-                if field == "conference_year":
-                    events.append({**base, "kind": "conference_year",
+                if field in ("conference_year", "year_stated"):
+                    events.append({**base, "kind": field,
                                    "line": line_value, "record": record_value})
                     continue
                 events.append({**base, "kind": "mismatch", "field": field,
