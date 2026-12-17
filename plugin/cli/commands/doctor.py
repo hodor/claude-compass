@@ -43,11 +43,13 @@ from collections import Counter
 import capturelib
 import convlib
 import hostlib
+import iconlib
 import routinglib
 import vaultlib
 from commands import drift, retention, unit_check
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
+STATUS_MEANING = {OK: "passed", WARN: "warning", FAIL: "failed"}
 
 # Event -> substring that must appear in a registered command for that event
 # to count as wired. Matched against the command text with quote characters
@@ -812,7 +814,7 @@ def _family_checks(vault_root):
         return [Check("model families", WARN,
                       f"routing policy scan failed: {_flatten(exc)}")]
     checks = []
-    for index, row in enumerate(rows):
+    for row in rows:
         family = row["family"]
         cli = row["cli"]
         enabled = bool(row["enabled"])
@@ -868,15 +870,31 @@ def _run_checks():
     return checks
 
 
-def _format_table(checks):
+def _format_table(checks, stream=None):
+    """The check table. When `stream` is a UTF-8 terminal each status word
+    follows its mark and a space, and the other columns shift right by those
+    two characters; for every other stream the text carries no mark. A
+    meaning list that cannot be read leaves the table unmarked."""
+    marked = iconlib.is_utf8_terminal(stream)
+    if marked:
+        try:
+            symbols = {status: iconlib.mark(meaning, stream)
+                       for status, meaning in STATUS_MEANING.items()}
+        except (LookupError, ValueError, OSError, iconlib.IconListError):
+            marked = False
     rows = [("status", "check", "detail")]
     for check in checks:
         rows.append((check.status, check.name, check.detail))
     widths = [max(len(row[col]) for row in rows) for col in range(3)]
-    lines = [
-        "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
-        for row in rows
-    ]
+    lines = []
+    for row in rows:
+        status = row[0]
+        if marked:
+            status = f"{symbols.get(status, ' ')} {status}"
+        cells = [status, row[1], row[2]]
+        cell_widths = [widths[0] + (2 if marked else 0), widths[1], widths[2]]
+        lines.append(
+            "  ".join(cell.ljust(width) for cell, width in zip(cells, cell_widths)).rstrip())
     fixes = [check for check in checks if check.fix and check.status != OK]
     if fixes:
         lines.append("")
@@ -896,6 +914,6 @@ def run(args):
     if as_json:
         sys.stdout.write(json.dumps({"checks": [check.to_dict() for check in checks]}) + "\n")
     else:
-        sys.stdout.write(_format_table(checks) + "\n")
+        sys.stdout.write(_format_table(checks, sys.stdout) + "\n")
 
     return 1 if any(check.status == FAIL for check in checks) else 0

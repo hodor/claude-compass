@@ -38,6 +38,13 @@ writes: every icon beside its word at each size, in a light and a dark half,
 with the contrast of icon against background under each half. In guess mode
 the words are hidden, the icons shuffled and each gets a text input;
 `save_guesses` writes the typed answers, each with its size.
+
+The terminal place is `mark(meaning, stream)`: the meaning's terminal
+character when `stream` is a terminal whose encoding is UTF-8, and its plain
+fallback otherwise. The mark is one character with no colour code, so
+`NO_COLOR` leaves it alone, and the caller always prints the meaning's word
+beside it. `probe_lines` lists every candidate character the terminal place
+was measured with, each between two bars, for checking a host by eye.
 """
 
 import datetime
@@ -1138,3 +1145,48 @@ def save_guesses(folder, answers):
             continue
         return str(path)
     raise OSError(f"{folder}: no free answers file name")
+
+
+PROBE_CANDIDATES = (
+    ("passed", "\u2713"),
+    ("failed", "\u2717"),
+    ("warning", "!"),
+    ("info", "i"),
+    ("warning sign", "\u26a0"),
+    ("info sign", "\u2139"),
+    ("heavy check", "\u2714"),
+)
+
+
+def is_utf8_terminal(stream):
+    """True when `stream` is a terminal whose encoding is UTF-8. A missing
+    stream, a missing or failing `isatty`, a closed handle and an absent
+    encoding all answer False."""
+    if stream is None:
+        return False
+    try:
+        if not stream.isatty():
+            return False
+        encoding = getattr(stream, "encoding", None)
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(encoding, str):
+        return False
+    return encoding.strip().lower().replace("_", "-") in ("utf-8", "utf8")
+
+
+def mark(meaning, stream):
+    """The terminal character of `meaning` for a UTF-8 terminal `stream`, the
+    plain fallback for any other stream."""
+    terminal = _icon_entry(meaning).get("terminal")
+    if not terminal:
+        raise LookupError(f"meaning {meaning!r} has no terminal character")
+    if is_utf8_terminal(stream):
+        return terminal["char"]
+    return terminal["fallback"]
+
+
+def probe_lines():
+    """One line per candidate character: its name, then the character
+    between two bars."""
+    return [f"{name:<13}| {char} |" for name, char in PROBE_CANDIDATES]
