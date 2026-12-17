@@ -37,6 +37,8 @@ Card rules, each with its reason:
 - Make each card stand alone. State what it is about and what it answers first: an answer shown without its question cannot be judged.
 - Write a guess as `[guess: the words]` in the card text. The page draws it as a marked Guess, so the human sees what you did not check.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
+- Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
+- Never ask the human to download, save or move a file. The page saves each answer itself.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
 - A picture on a claim sits with its source, because pictures raise belief more than understanding.
 - Icons carry a text label, so meaning never rests on a symbol alone.
