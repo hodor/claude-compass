@@ -1,0 +1,84 @@
+---
+name: web-review
+description: Make a review page from a Markdown record, send it for review, answer the notes the human sends as Compass, report progress, revise the page and lead the human through the changes. Use whenever a document reaches the human as a record plus a page of slides and cards.
+version: 1.0.0
+allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+when_to_use: "Use when a record needs a page the human answers on, or when a send of notes arrives from the page. Triggers: 'make a page for this', 'review this on a page', 'answer my notes', 'a send arrived'."
+argument-hint: "<record name or path>"
+---
+
+# Web Review - A Page You Answer On
+
+The human reads a record and answers on a page beside it: notes on any area, Good or Bad, and one button that sends them. You make the page, answer each send as Compass, and lead the human through what changed. The page is where the human decides, so each rule below protects a decision.
+
+## Making a page
+
+1. Write the record first and commit it. The page cites the record's lines at that commit, so a later edit would move them.
+2. Write the card list as JSON under `.compass/tmp/`: one card per point, each opening with its plain sentence.
+3. Build the page: `compass deck build <cards.json>`. It writes the page beside the record and checks it.
+4. Read the page against its record. The page shows only what its record holds; a claim the record lacks goes into the record first.
+5. Check it: `compass deck check <page>`. Fix every problem line. Explain each shorthand the warnings list, because the human reads the page cold.
+6. Commit record and page in one commit, so `git diff` shows what the human answered about.
+7. Send both in one review: `compass review <record> <page> --title "<the question>"`. One review holds both files, and one verdict covers them.
+
+The card list:
+
+```json
+{"record": "path/to/record.md",
+ "cards": [{"id": "c-gate", "part": "finding", "headline": "One plain sentence.",
+            "picture": "<svg>...</svg>", "text": ["..."],
+            "sources": [{"label": "Name", "href": "https://example.org"}],
+            "lines": "10-14"}]}
+```
+
+Card rules, each with its reason:
+
+- The first card is the overview. It says what the page shows and what the human decides, and it names every guess in the record.
+- A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
+- The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
+- A picture on a claim sits with its source, because pictures raise belief more than understanding.
+- Icons carry a text label, so meaning never rests on a symbol alone.
+- A finding card has three labelled parts: what was done, what was found with its numbers explained, and why it matters to this project.
+- Never use a plain table of text rows. Colour every cell and add a legend, or draw one picture per item.
+- Never ship a card without a picture.
+- Ideas come last, after every question and finding, even when questions are added in a later round. Part names are `overview`, `question`, `finding`, `constraint`, `idea` and `sources`.
+
+## Waiting for a send
+
+Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note, and the review stays open. The human may send again, so start a new wait after each round.
+
+## Answering a send
+
+Work in this order. Each step needs the one before it.
+
+1. At the start of each round, report progress with `compass review --progress <id> working "<what you are doing>"`. For long work add the count: `compass review --progress <id> working "<text>" --step <K> --of <M>`. The page turns Send off while you work, so the human sees you are busy.
+2. Reply in each open note, as Compass: `compass review --reply <id> <note> "<text>"`. One reply for each note, in the note's own thread, never one answer for several. Sign nothing with a model's name.
+3. Propose ideas that follow from the notes inside the note that sparked them. Never apply an idea unasked.
+4. Revise the record first and commit it. A decision the human marked on a card goes into the record's "Decisions from the review" section.
+5. Read the card list back with `compass deck cards <page>` and keep every id in it. The ids are what keep notes on their cards, so a fresh list would strand every note.
+6. Rebuild against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
+7. Place every note the page cannot place. A model reads the note's stored record and the revised page, and proposes a card: `compass review --propose-move <id> <note> <card-id>`. The proposal is asked in the note, and nothing moves until the human accepts it, because a model also places notes whose content was deleted.
+8. Write the tour and store it: `compass review --tour <id> <steps.json>`.
+9. Commit record and page in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. Done turns Send on and starts the tour.
+
+## The tour
+
+Make one tour for each send, with one step for each change.
+
+- A step is one or two sentences. Longer steps are refused whole, and model-written steps drift into line-by-line reading.
+- Each step says what changed and why.
+- Changes that others build on come first. Items placed last draw fewer comments.
+- Also add each step's text to its note as a message with `--reply`, so the change sits inside the note it answers.
+
+```json
+[{"note": "n-1", "text": "The gate card now names its owner. You asked who decides."},
+ {"note": "n-2", "text": "The second picture shows both options side by side."}]
+```
+
+## Failure modes worth naming
+
+- Building the page before the record is committed. Its source lines then point at text that moved.
+- Rebuilding from a fresh card list. Every id changes and every note loses its card.
+- Never add a tour button: the tour starts by itself when you report done.
+- Never queue sends: while Compass works Send is off, and notes written meanwhile are saved like any other.
+- Moving a note without asking. Propose it in the note and wait for the human.
