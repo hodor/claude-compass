@@ -880,3 +880,16 @@ def test_a_relative_page_path_and_flag_order_give_the_same_verdict(
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["ok"] is True
+
+
+def test_a_record_line_that_only_mentions_the_guess_token_is_not_a_guess():
+    """Adversarial where: a line that describes the guess rule in a code span,
+    such as "every line holding `[guess` is named", is taken for a guess the
+    overview must quote."""
+    import decklib
+    assert not decklib.GUESS_IN_TEXT.search(
+        decklib.INLINE_CODE.sub("", "every record line holding `[guess` is named there"))
+    assert not decklib.GUESS_IN_TEXT.search(
+        decklib.INLINE_CODE.sub("", "write `[guess: words]` in the card text"))
+    assert decklib.GUESS_IN_TEXT.search(
+        decklib.INLINE_CODE.sub("", "The disk was idle. [guess: the disk was idle]"))

@@ -66,6 +66,7 @@ LOCAL_PATH = re.compile(
 SHORTHAND = re.compile(r"(?<![\w-])(?:[A-Z]{1,3}\d{1,3}|[A-Z]{2,6})(?![\w-])")
 SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
 GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
+INLINE_CODE = re.compile(r"`[^`]*`")
 GUESS_LABEL = "Guess"
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -1031,7 +1032,7 @@ def _check_overview(parser, records, problems):
         return
     marked = list(first["guesses"])
     for number, line in enumerate(lines, start=1):
-        if "[guess" not in line:
+        if not GUESS_IN_TEXT.search(INLINE_CODE.sub("", line)):
             continue
         shown = " ".join(line.split())
         if shown in first_text or _guess_is_marked(
