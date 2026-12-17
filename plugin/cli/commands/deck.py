@@ -3,7 +3,9 @@
   check <page> [--json] [--units sections|plan]
 
 `check` prints one line per problem and exits 1 when there is any; warnings
-(shorthand with no explanation) print and never change the exit code. The
+(shorthand with no explanation, a script call whose address cannot be read)
+print and never change the exit code. With `--json` an unreadable page prints
+a document with `ok` false. The
 page size in bytes prints on every run. `--units sections` also requires that
 every `##` section of the record is named by a card; `--units plan` requires
 a card for each part of a plan page.
@@ -61,8 +63,12 @@ def run(args):
     try:
         report = decklib.check_page(page, units)
     except OSError as exc:
-        sys.stderr.write("compass deck check: cannot read %s: %s\n"
-                         % (page, exc.strerror or exc))
+        message = "cannot read %s: %s" % (page, exc.strerror or exc)
+        if as_json:
+            report = decklib.unreadable_report(message)
+            sys.stdout.write(decklib.render_json(page, report) + "\n")
+        else:
+            sys.stderr.write("compass deck check: %s\n" % message)
         return 1
     failed = bool(report["problems"])
     if as_json:
