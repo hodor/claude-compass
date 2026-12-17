@@ -1,0 +1,28 @@
+{
+  "semantic_scholar": {
+    "request": "GET /recommendations/v1/papers/forpaper/{paperId}?fields=title,year,externalIds&limit=2",
+    "status": 200,
+    "body": {"recommendedPapers": []},
+    "note": "The reply is an object with a recommendedPapers list, which may be empty, and no similarity strength field."
+  },
+  "openalex": {
+    "request": "GET /works/doi:10.1145/2601248.2601268?select=id,related_works",
+    "status": 200,
+    "body": {
+      "id": "https://openalex.org/W1975675278",
+      "related_works": [
+        "https://openalex.org/W4312310655",
+        "https://openalex.org/W7100485282",
+        "https://openalex.org/W2404140835",
+        "https://openalex.org/W7101229652",
+        "https://openalex.org/W2014079492",
+        "https://openalex.org/W2522451690",
+        "https://openalex.org/W3034832379",
+        "https://openalex.org/W2032860265",
+        "https://openalex.org/W2565032187",
+        "https://openalex.org/W7123361499"
+      ]
+    },
+    "note": "related_works is an ordered list of work URLs with no similarity strength."
+  }
+}

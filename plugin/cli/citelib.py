@@ -18,6 +18,12 @@ then arXiv id, then normalised title. `rank_rows` orders those rows by
 relevance score, then OpenAlex's normalised percentile, then year; a raw
 citation count never decides an order.
 
+`find_similar` finds, for one seed, the works related to it by four
+relationships: direct citation, bibliographic coupling, co-citation and text
+similarity. Candidates join the ledger as `work` events and `path` events
+whose `direction` is `backward`, `forward`, `coupling`, `cocitation` or
+`text`.
+
 Keys come from the environment through `sourceslib.api_key` and go only into
 the request. No exception text and no request URL is written to the ledger or
 printed. Tests inject the opener and the clock; a call made through them
@@ -63,6 +69,8 @@ START_SET = (5, 10)
 
 OPENALEX_ROOT = "https://api.openalex.org/works"
 SEMANTIC_ROOT = "https://api.semanticscholar.org/graph/v1/paper"
+SEMANTIC_RECOMMEND_ROOT = (
+    "https://api.semanticscholar.org/recommendations/v1/papers/forpaper")
 OPENALEX_PAGE_MAX = 200
 SEMANTIC_PAGE_MAX = 1000
 OPENALEX_FIELDS = ",".join((
@@ -370,6 +378,47 @@ class Client:
                 raise
             self._neighbors[cache_key] = found[:limit]
         return self._neighbors[cache_key]
+
+    # -- text similarity
+
+    def recommendations(self, rec, limit):
+        """Semantic Scholar's recommended works for one of its records, in
+        the order the service lists them; the reply carries no similarity
+        strength."""
+        key = sourceslib.api_key(SEMANTIC_ENV)
+        private = {"x-api-key": key} if key else None
+        request = sourceslib._get_request(
+            SEMANTIC_RECOMMEND_ROOT + "/" + urllib.parse.quote(
+                rec["id"], safe=""),
+            params={"fields": SEMANTIC_FIELDS, "limit": str(limit)},
+            private_headers=private)
+        body = self._json(SEMANTIC, request)
+        items = body.get("recommendedPapers") if isinstance(body, dict) else None
+        found = [r for r in map(parse_semantic, items or []) if r]
+        return found[:limit]
+
+    def related_works(self, rec, limit):
+        """OpenAlex's `related_works` of one of its records, in the order the
+        service lists them, as full records (one call for the list, one for
+        the records)."""
+        request = self._openalex_request(
+            "/" + urllib.parse.quote(rec["id"], safe=""),
+            {"select": "id,related_works"})
+        body = self._json(OPENALEX, request)
+        urls = body.get("related_works") if isinstance(body, dict) else None
+        ids = [_short_openalex_id(u) for u in urls or []
+               if isinstance(u, str)]
+        ids = [i for i in ids if i][:limit]
+        if not ids:
+            return []
+        request = self._openalex_request("", {
+            "filter": "openalex:" + "|".join(ids),
+            "per-page": str(min(len(ids), OPENALEX_PAGE_MAX)),
+            "select": OPENALEX_FIELDS})
+        body = self._json(OPENALEX, request)
+        results = body.get("results") if isinstance(body, dict) else None
+        by_id = {r["id"]: r for r in map(parse_openalex, results or []) if r}
+        return [by_id[i] for i in ids if i in by_id]
 
     def _openalex_neighbors(self, rec, direction, limit, found):
         relation = "cited_by" if direction == "backward" else "cites"
@@ -896,3 +945,258 @@ def rank_rows(rows, scores=None):
     lacking = sum(1 for r in rows
                   if r.get("citation_normalized_percentile") is None)
     return ranked, lacking
+
+
+# --- similar works ---------------------------------------------------------
+
+RELATIONSHIPS = ("direct", "coupling", "cocitation", "text")
+
+
+class _Candidates:
+    """The records each relationship found for one seed. `strength` keeps the
+    best value one service gave a work under one relationship; `parents`
+    holds the distinct shared works behind a coupling or co-citation count,
+    so the merge can count them across both services."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def _slot(self, relationship, service, rec, direction, parent):
+        return self.entries.setdefault(
+            (relationship, service, (rec["id"], direction)),
+            {"rec": rec, "strength": 0, "direction": direction,
+             "parent": parent, "parents": set()})
+
+    def add(self, relationship, service, rec, strength, direction, parent):
+        slot = self._slot(relationship, service, rec, direction, parent)
+        if strength > slot["strength"]:
+            slot["strength"] = strength
+
+    def bump(self, relationship, service, rec, direction, parent):
+        slot = self._slot(relationship, service, rec, direction, parent)
+        if parent not in slot["parents"]:
+            slot["parents"].add(parent)
+            slot["strength"] += 1
+
+    def found(self, relationship):
+        return any(key[0] == relationship for key in self.entries)
+
+
+def _is_seed(rec, seed_recs):
+    for seed in seed_recs:
+        if rec["service"] == seed["service"] and rec["id"] == seed["id"]:
+            return True
+        if rec["doi"] and rec["doi"] == seed["doi"]:
+            return True
+        if find_arxiv_id(rec) and find_arxiv_id(rec) == find_arxiv_id(seed):
+            return True
+        if not rec["doi"] and not seed["doi"] and rec["title"] and \
+                normalise_title(rec["title"]) == normalise_title(seed["title"]):
+            return True
+    return False
+
+
+def _gather(client, found, seed_recs, limit, tally, state):
+    """Fill `tally` with the candidates of the four relationships, calling
+    services through `client`. `seed_recs` holds the records of every seed of
+    the run, none of which is a candidate. `state` records which
+    relationships cannot apply to this seed."""
+    seed_key = _seed_key(found)
+    citing_seen = False
+    cites_seen = False
+
+    for service, seed_rec in found.items():
+        for way in ("backward", "forward"):
+            for rec in client.neighbors(service, seed_rec, way, limit):
+                if _is_seed(rec, seed_recs):
+                    continue
+                tally.add("direct", service, rec, 1, way, seed_key)
+                if way == "forward":
+                    citing_seen = True
+                else:
+                    cites_seen = True
+
+    for service, seed_rec in found.items():
+        for ref in client.neighbors(service, seed_rec, "backward", limit):
+            for rec in client.neighbors(service, ref, "forward", limit):
+                if _is_seed(rec, seed_recs):
+                    continue
+                tally.bump("coupling", service, rec, "coupling",
+                           record_key(ref))
+    if not cites_seen and not client.stopped:
+        state["not_applicable"].append(
+            {"relationship": "coupling",
+             "reason": "the seed lists no references"})
+
+    for service, seed_rec in found.items():
+        for citer in client.neighbors(service, seed_rec, "forward", limit):
+            for rec in client.neighbors(service, citer, "backward", limit):
+                if _is_seed(rec, seed_recs):
+                    continue
+                tally.bump("cocitation", service, rec, "cocitation",
+                           record_key(citer))
+    if not citing_seen and not client.stopped:
+        state["not_applicable"].append(
+            {"relationship": "cocitation",
+             "reason": "nothing cites the seed"})
+
+    for service, listing in ((SEMANTIC, client.recommendations),
+                             (OPENALEX, client.related_works)):
+        if service not in found:
+            continue
+        for position, rec in enumerate(listing(found[service], limit), 1):
+            if not _is_seed(rec, seed_recs):
+                tally.add("text", service, rec, 1 / position, "text",
+                          seed_key)
+
+
+def _merge_candidates(tally):
+    """One candidate per work: the services' records of a work are merged by
+    the view's identity rules, each relationship keeps its best service's
+    strength, and candidates found by more relationships list first."""
+    entries = list(tally.entries.items())
+    recs = [slot["rec"] for _, slot in entries]
+    union = _cluster_works(recs)
+    clusters = {}
+    for index, (key, slot) in enumerate(entries):
+        clusters.setdefault(union.find(index), []).append((key, slot))
+
+    counted = []
+    best = {name: 0 for name in RELATIONSHIPS}
+    for members in clusters.values():
+        relationships, services = {}, []
+        shared = {}
+        for (relationship, service, _), slot in members:
+            relationships[relationship] = max(
+                relationships.get(relationship, 0), slot["strength"])
+            shared.setdefault(relationship, set()).update(slot["parents"])
+            if service not in services:
+                services.append(service)
+        for relationship in ("coupling", "cocitation"):
+            if relationship in relationships:
+                relationships[relationship] = max(
+                    relationships[relationship], len(shared[relationship]))
+        for relationship, value in relationships.items():
+            best[relationship] = max(best[relationship], value)
+        counted.append((members, relationships, services))
+
+    merged = []
+    for members, relationships, services in counted:
+        first = members[0][1]["rec"]
+        rec = {"doi": None, "arxiv": None, "title": "", "year": None,
+               "venue": ""}
+        for _, slot in members:
+            other = slot["rec"]
+            rec["doi"] = rec["doi"] or other["doi"] or None
+            rec["arxiv"] = rec["arxiv"] or find_arxiv_id(other) or None
+            rec["title"] = rec["title"] or other["title"]
+            rec["year"] = rec["year"] if rec["year"] is not None else \
+                other["year"]
+            rec["venue"] = rec["venue"] or other["venue"]
+        key = record_key({"doi": rec["doi"], "arxiv": rec["arxiv"],
+                          "title": rec["title"], "service": first["service"],
+                          "id": first["id"]})
+        weight = sum(value / best[name] for name, value in
+                     relationships.items() if best[name])
+        services.sort(key=lambda n: SERVICES.index(n) if n in SERVICES
+                      else len(SERVICES))
+        merged.append({
+            "key": key, "doi": rec["doi"], "arxiv": rec["arxiv"],
+            "title": rec["title"], "year": rec["year"], "venue": rec["venue"],
+            "relationships": {name: relationships[name]
+                              for name in RELATIONSHIPS
+                              if name in relationships},
+            "found_by": services, "_weight": weight,
+            "_members": [slot for _, slot in members],
+            "_keys": [key for key, _ in members]})
+    merged.sort(key=lambda c: (-len(c["relationships"]), -c["_weight"],
+                               c["key"]))
+    return merged
+
+
+def find_similar(client, ledger, seeds, limit, run, say):
+    """Find, for each `(kind, value)` seed, the works related to it by direct
+    citation, bibliographic coupling, co-citation and text similarity, and
+    append them to `ledger` as `work` and `path` events. Returns
+    `{"results": [...], "missing", "stopped"}`; each result holds the seed's
+    key, its merged `candidates`, the relationships that `unavailable` (no
+    service returned any candidate) and those that cannot apply."""
+    date = utc_stamp()
+    emitted_works, emitted_paths = set(), set()
+    results, missing, stopped = [], 0, False
+
+    def emit_work(rec):
+        mark = _identity(rec)
+        if mark in emitted_works:
+            return
+        emitted_works.add(mark)
+        ledger.add({"kind": "work", "run": run, "date": date,
+                    "key": record_key(rec), **rec})
+
+    resolved = []
+    for kind, value in seeds:
+        try:
+            found = resolve_seed(client, kind, value)
+        except BudgetExhausted as exc:
+            for rec in (exc.partial or {}).values():
+                emit_work(rec)
+            stopped = True
+            break
+        if not found:
+            missing += 1
+            say(f"not found: {value}")
+            continue
+        for rec in found.values():
+            emit_work(rec)
+        resolved.append(found)
+    seed_recs = [rec for found in resolved for rec in found.values()]
+
+    for found in resolved:
+        if stopped:
+            break
+        seed_key = _seed_key(found)
+        tally = _Candidates()
+        state = {"not_applicable": []}
+        reached = True
+        try:
+            _gather(client, found, seed_recs, limit, tally, state)
+        except BudgetExhausted:
+            stopped, reached = True, False
+
+        candidates = _merge_candidates(tally)
+        for candidate in candidates:
+            for (relationship, service, _), slot in zip(
+                    candidate["_keys"], candidate["_members"]):
+                rec = slot["rec"]
+                emit_work(rec)
+                mark = (seed_key, record_key(rec), slot["direction"],
+                        service, slot["parent"])
+                if mark in emitted_paths:
+                    continue
+                emitted_paths.add(mark)
+                steps = 1 if relationship in ("direct", "text") else 2
+                ledger.add({
+                    "kind": "path", "run": run, "date": date,
+                    "work": record_key(rec), "seed": seed_key,
+                    "direction": slot["direction"], "steps": steps,
+                    "parent": slot["parent"], "service": service})
+        for candidate in candidates:
+            for name in ("_weight", "_members", "_keys"):
+                del candidate[name]
+            candidate["seed"] = seed_key
+
+        inapplicable = {e["relationship"] for e in state["not_applicable"]}
+        unavailable = [
+            {"relationship": name, "seed": seed_key,
+             "reason": ("the call budget ran out before it answered"
+                        if not reached else
+                        "no service returned any candidate")}
+            for name in RELATIONSHIPS
+            if not tally.found(name) and name not in inapplicable]
+        not_applicable = [dict(e, seed=seed_key)
+                          for e in state["not_applicable"]
+                          if not tally.found(e["relationship"])]
+        results.append({"seed": seed_key, "candidates": candidates,
+                        "unavailable": unavailable,
+                        "not_applicable": not_applicable})
+    return {"results": results, "missing": missing, "stopped": stopped}

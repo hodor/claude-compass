@@ -7,6 +7,8 @@ Subcommands:
   works on both services and appends the result to the ledger.
 - `view --ledger LEDGER` prints one row per work derived from the ledger.
 - `rank --ledger LEDGER [--scores FILE]` orders those rows.
+- `similar --seed ID... --out LEDGER` finds works related to each seed by
+  direct citation, bibliographic coupling, co-citation and text similarity.
 
 Every bad input exits 1, before any request is made.
 """
@@ -34,12 +36,23 @@ usage: compass citations <subcommand> [options]
       Order by relevance score (FILE maps a DOI, arXiv id or title to a
       number), then normalised percentile, then year. Raw citation counts
       never decide an order.
+  similar --seed ID [--seed ID ...] --out LEDGER [--limit N] [--max-calls N]
+          [--json]
+      Candidates related to each seed by direct citation, coupling (shared
+      references; strength is the shared count), co-citation (cited beside
+      the seed; strength is the co-citing count) and text similarity
+      (Semantic Scholar recommendations and OpenAlex related works; strength
+      is 1/rank position, as neither service sends one). Each candidate
+      names the relationships that found it; candidates found by more
+      relationships list first. A relationship no service answered is named
+      as unavailable. Candidates are appended to LEDGER. Defaults: 25 works
+      per listing, 200 calls.
 
 Keys: OPENALEX_API_KEY and SEMANTIC_SCHOLAR_API_KEY, read from the
 environment only.
 """
 
-SUBCOMMANDS = ("follow", "view", "rank")
+SUBCOMMANDS = ("follow", "view", "rank", "similar")
 
 
 class UsageError(Exception):
@@ -89,6 +102,18 @@ def _say(line):
     sys.stdout.flush()
 
 
+def _similar_parser():
+    parser = _Parser(prog="compass citations similar", add_help=False)
+    parser.add_argument("--seed", action="append", dest="seeds", default=[])
+    parser.add_argument("--limit", type=_positive,
+                        default=citelib.DEFAULT_LIMIT)
+    parser.add_argument("--max-calls", type=_positive,
+                        default=citelib.DEFAULT_MAX_CALLS)
+    parser.add_argument("--out")
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
 def _run_follow(args, opener, clock):
     options = _follow_parser().parse_args(args)
     if not options.seeds:
@@ -132,6 +157,83 @@ def _run_follow(args, opener, clock):
         _say(f"followed {counts['seeds']} seeds: {counts['works']} work "
              f"records, {counts['paths']} paths, {client.calls} calls "
              f"-> {options.out}")
+    return 0
+
+
+_LABELS = {"cocitation": "co-citation"}
+
+
+def _candidate_line(candidate):
+    parts = [name if name == "direct" else f"{name}={value:.3g}"
+             for name, value in candidate["relationships"].items()]
+    return (f"{candidate['doi'] or candidate['key']} | {candidate['title']} | "
+            f"year {candidate['year']} | {' '.join(parts)}")
+
+
+def _run_similar(args, opener, clock):
+    options = _similar_parser().parse_args(args)
+    if not options.seeds:
+        raise UsageError("similar needs at least one --seed")
+    if not options.out:
+        raise UsageError("similar needs --out LEDGER")
+    try:
+        seeds = [citelib.classify_seed(seed) for seed in options.seeds]
+    except citelib.SeedError as exc:
+        raise UsageError(str(exc))
+
+    run_id = citelib.utc_stamp()
+    json_mode = options.json
+    messages = []
+
+    def say(line):
+        if json_mode:
+            messages.append(line)
+        else:
+            _say(line)
+
+    try:
+        ledger = citelib.Ledger(options.out)
+    except OSError:
+        raise UsageError(f"cannot write ledger: {options.out}")
+    with ledger:
+        def on_incomplete(service, retry_after, http_status, error):
+            entry = {"service": service, "retry_after": retry_after,
+                     "http_status": http_status, "error": error}
+            ledger.add({"kind": "status", "run": run_id, "incomplete": True,
+                        "date": citelib.utc_stamp(), **entry})
+            say(citelib.incomplete_line(entry))
+
+        client = citelib.Client(opener=opener, clock=clock,
+                                max_calls=options.max_calls,
+                                on_incomplete=on_incomplete)
+        outcome = citelib.find_similar(
+            client, ledger, seeds, options.limit, run_id, say)
+
+    candidates = [c for r in outcome["results"] for c in r["candidates"]]
+    unavailable = [u for r in outcome["results"] for u in r["unavailable"]]
+    not_applicable = [n for r in outcome["results"]
+                      for n in r["not_applicable"]]
+    if json_mode:
+        print(json.dumps({
+            "candidates": candidates, "unavailable": unavailable,
+            "not_applicable": not_applicable, "messages": messages,
+            "stopped": outcome["stopped"], "calls": client.calls}, indent=2))
+        return 0
+    for result in outcome["results"]:
+        print(f"similar to {result['seed']}: "
+              f"{len(result['candidates'])} candidates")
+        for candidate in result["candidates"]:
+            print(f"  {_candidate_line(candidate)}")
+        for entry in result["not_applicable"]:
+            label = _LABELS.get(entry["relationship"], entry["relationship"])
+            print(f"{label} cannot apply: {entry['reason']}")
+        for entry in result["unavailable"]:
+            print(f"unavailable: {entry['relationship']} "
+                  f"({entry['reason']})")
+    if outcome["stopped"]:
+        _say(f"stopped: --max-calls {options.max_calls} reached")
+    _say(f"{len(candidates)} candidates, {client.calls} calls "
+         f"-> {options.out}")
     return 0
 
 
@@ -217,6 +319,8 @@ def run(args, opener=None, clock=None):
         name, rest = args[0], args[1:]
         if name == "follow":
             return _run_follow(rest, opener, clock)
+        if name == "similar":
+            return _run_similar(rest, opener, clock)
         if name == "view":
             return _run_view(rest)
         return _run_rank(rest)
