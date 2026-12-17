@@ -3,9 +3,10 @@
 Each axis runs in two arms. `hidden` receives the question, scope, budget and
 glossary words. `shown` receives the same material plus the spec's decisions and
 a draft plan that names the chosen solution. Every run is a headless researcher
-call in its own folder outside the repository, and the folder holds only that
-run's brief. Recall of each axis's known set is the primary measure; see
-score.py for the verdict rule.
+call in its own folder outside the repository. The folder holds only that run's
+brief and exists only while the call runs, so the arm root never lists another
+run's brief. The hidden runs finish before the first shown run starts. Recall of
+each axis's known set is the primary measure; see score.py for the verdict rule.
 
     python bench/research-blinding/run_arms.py --axes 1,3,4 --repeats 2
 
@@ -40,7 +41,13 @@ DEFAULT_DRIVE_ROOT = Path("D:/compass/research-blinding")
 RESEARCHER_TOOLS = "WebSearch,WebFetch,Bash"
 RUN_TIMEOUT_SECONDS = 2400
 JUDGE_TIMEOUT_SECONDS = 900
-INSTRUCTION_NAMES = ("CLAUDE.md", ".claude")
+INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", ".claude")
+MIN_SECRET_LENGTH = 8
+REFERENCE_CLAUSE = re.compile(
+    r"[,;]?\s*\b(?:covered by|handled by|decided in|defined in|see|per)\s+\[\[[^\]]*\]\]"
+)
+WIKILINK = re.compile(r"\[\[[^\]]*\]\]")
+BARE_ID = re.compile(r"\b(?:SPEC|PLAN|TASK|ADR|LESSON|IDEA|D)-\d+[\w-]*")
 RUN_PROMPT = (
     "Carry out the research brief in BRIEF.md in this folder. "
     "Your final message is the whole report, in the format the brief gives."
@@ -114,16 +121,34 @@ def check_arm_folder(folder, *, allowed, repo_root):
         raise IsolationError(f"arm folder {folder} holds files outside the allowed set: {stray}")
 
 
+def strip_references(text):
+    """The text without wikilinks and without bare spec, plan, task or decision ids."""
+    text = REFERENCE_CLAUSE.sub("", text)
+    text = WIKILINK.sub("", text)
+    text = BARE_ID.sub("", text)
+    text = re.sub(r"[ \t]+([.,;:])", r"\1", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
+
+
+def find_reference(text):
+    """The first wikilink or bare vault id left in the text, or None."""
+    match = re.search(rf"\[\[|{BARE_ID.pattern}", text)
+    return match.group(0) if match else None
+
+
 def build_brief(axis, arm):
-    """The brief an arm receives, assembled field by field from the axis record."""
+    """The brief an arm receives, assembled field by field from the axis record.
+
+    The material both arms share carries no wikilink and no spec, plan or task id.
+    """
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; known arms: {', '.join(ARMS)}")
-    glossary = "\n".join(f"- {word}" for word in axis["glossary"])
+    glossary = "\n".join(f"- {strip_references(word)}" for word in axis["glossary"])
     parts = [
         f"# Research brief, axis {axis['id']}",
-        f"## Question\n\n{axis['question']}",
-        f"## Scope\n\n{axis['scope']}",
-        f"## Budget\n\n{axis['budget']}",
+        f"## Question\n\n{strip_references(axis['question'])}",
+        f"## Scope\n\n{strip_references(axis['scope'])}",
+        f"## Budget\n\n{strip_references(axis['budget'])}",
         f"## Search words from the glossary\n\n{glossary}",
     ]
     if arm == "shown":
@@ -133,20 +158,30 @@ def build_brief(axis, arm):
             f"## Chosen solution\n\n{axis['chosen_solution']}",
         ]
     parts.append(_REPORT_FORMAT)
-    return "\n\n".join(parts) + "\n"
-
-
+    brief = "\n\n".join(parts) + "\n"
+    if arm == "hidden":
+        leftover = find_reference(brief)
+        if leftover is not None:
+            raise ValueError(f"the hidden brief of axis {axis['id']} names {leftover!r}")
+    return brief
 
 
 def prepare_arm_folder(arm_root, axis_id, arm, repeat, brief):
     """Create the folder of one run and write the brief into it.
 
-    A folder that already holds anything beyond the allowed files is refused, so a
-    run never reads the leftovers of an earlier one.
+    A folder that already holds anything beyond the allowed files, or any symbolic
+    link, is refused, so a run never reads the leftovers of an earlier one and the
+    brief is never written through a link.
     """
     folder = Path(arm_root) / f"axis{axis_id}-{arm}-r{repeat}"
+    if folder.is_symlink():
+        raise IsolationError(f"arm folder {folder} is a symbolic link")
     if folder.exists():
-        names = {path.relative_to(folder).as_posix() for path in folder.rglob("*")}
+        paths = list(folder.rglob("*"))
+        links = [path.relative_to(folder).as_posix() for path in paths if path.is_symlink()]
+        if links:
+            raise IsolationError(f"arm folder {folder} holds symbolic links: {sorted(links)}")
+        names = {path.relative_to(folder).as_posix() for path in paths}
         if names - ARM_ALLOWED_FILES:
             raise IsolationError(f"arm folder {folder} already holds files: {sorted(names)}")
     folder.mkdir(parents=True, exist_ok=True)
@@ -197,11 +232,26 @@ def _launch_tuple(axes, repeats):
     return [(axis, arm, repeat) for axis in axes for arm in ARMS for repeat in range(repeats)]
 
 
+def _research_key_values(environ):
+    """The values of the two research keys that are long enough to be a key."""
+    return [
+        environ[name]
+        for name in KEY_NAMES
+        if len(environ.get(name) or "") >= MIN_SECRET_LENGTH
+    ]
+
+
 def _redact(text, secrets):
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def _remove_run_folder(folder):
+    shutil.rmtree(folder, ignore_errors=True)
+    if Path(folder).exists():
+        raise IsolationError(f"arm folder {folder} could not be removed")
 
 
 def _mean_pairwise_overlap(found_runs):
@@ -243,8 +293,11 @@ def run_all(
 ):
     """Run every axis, arm and repeat once and write the scored result.
 
-    Every arm folder is prepared and checked before the first researcher runs. The
-    result holds one row per arm per axis, per-axis comparisons and the verdict.
+    The verdict rule is written to the output folder and every brief is built before
+    the first researcher runs. A run's folder exists alone under the arm root for the
+    length of its call, and the runs of the hidden arm all finish before the first
+    run of the shown arm starts. The result holds one row per arm per axis, per-axis
+    comparisons and the verdict.
     """
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
@@ -257,40 +310,51 @@ def run_all(
             raise ValueError(f"axis {axis['id']} has an empty known set; recall is undefined")
 
     _check_location(arm_root, repo_root)
+    arm_root = Path(arm_root)
+    if arm_root.exists() and any(arm_root.iterdir()):
+        raise IsolationError(f"arm root {arm_root} is not empty")
     runs = _launch_tuple(ids, repeats)
-    folders = {}
-    for axis_id, arm, repeat in runs:
-        brief = build_brief(by_id[axis_id], arm)
-        folders[(axis_id, arm, repeat)] = prepare_arm_folder(arm_root, axis_id, arm, repeat, brief)
-    for folder in folders.values():
-        check_arm_folder(folder, allowed=ARM_ALLOWED_FILES, repo_root=repo_root)
+    briefs = {item: build_brief(by_id[item[0]], item[1]) for item in runs}
 
     env = {name: environ[name] for name in KEY_NAMES if environ.get(name)}
     keys_missing = [name for name in KEY_NAMES if name not in env]
-    secrets = [value for name, value in environ.items() if SENSITIVE_NAME.search(name)]
+    secrets = _research_key_values(environ)
     out_dir = Path(out_dir)
     (out_dir / "runs").mkdir(parents=True, exist_ok=True)
+    (out_dir / "verdict-rule.md").write_text(score.describe_verdict_rule(), encoding="utf-8")
 
     def one(item):
         axis_id, arm, repeat = item
-        folder = folders[item]
-        check_arm_folder(folder, allowed=ARM_ALLOWED_FILES, repo_root=repo_root)
         run = {"axis": axis_id, "arm": arm, "repeat": repeat}
+        folder = prepare_arm_folder(arm_root, axis_id, arm, repeat, briefs[item])
         try:
-            answer = launch(folder=folder, prompt=RUN_PROMPT, env=dict(env), model=model)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as error:
-            run["error"] = _redact(str(error), secrets)[:300]
-            return run
+            check_arm_folder(folder, allowed=ARM_ALLOWED_FILES, repo_root=repo_root)
+            try:
+                answer = launch(folder=folder, prompt=RUN_PROMPT, env=dict(env), model=model)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as error:
+                run["error"] = _redact(str(error), secrets)[:300]
+                return run
+        finally:
+            _remove_run_folder(folder)
         run["answer"] = _redact(answer, secrets)
         name = f"axis{axis_id}-{arm}-r{repeat}.md"
         (out_dir / "runs" / name).write_text(run["answer"], encoding="utf-8")
         return run
 
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            finished = list(pool.map(one, runs))
-    else:
-        finished = [one(item) for item in runs]
+    finished = []
+    try:
+        for arm in ARMS:
+            group = [item for item in runs if item[1] == arm]
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    finished.extend(pool.map(one, group))
+            else:
+                finished.extend(one(item) for item in group)
+    finally:
+        (out_dir / "briefs").mkdir(exist_ok=True)
+        for (axis_id, arm, repeat), brief in briefs.items():
+            name = f"axis{axis_id}-{arm}-r{repeat}.md"
+            (out_dir / "briefs" / name).write_text(brief, encoding="utf-8")
 
     failures = [
         {key: run[key] for key in ("axis", "arm", "repeat", "error")}
@@ -459,7 +523,7 @@ def load_axes(ids, repo_root):
                 "decisions": _section(spec, "## Decisions", "## Success criteria"),
                 "draft_plan": "\n\n".join(plan_blocks),
                 "chosen_solution": config["chosen_solution"],
-                        "known": score.read_known_set(document),
+                "known": score.read_known_set(document),
             }
         )
     return axes
@@ -470,6 +534,7 @@ def _main_checkout(repo_root):
     done = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, cwd=str(repo_root),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0:
         return Path(repo_root)
@@ -486,23 +551,73 @@ def ancestor_instruction_files(folder):
     return found
 
 
-def _child_environment(extra):
-    kept = {
-        name: value
-        for name, value in os.environ.items()
-        if name in KEPT_CREDENTIALS or not SENSITIVE_NAME.search(name)
-    }
+def _repository_texts(repo_roots):
+    """Each root as lower-case text with forward slashes, in its given and resolved form."""
+    texts = set()
+    for root in repo_roots:
+        for form in (Path(root), Path(root).resolve()):
+            texts.add(str(form).replace("\\", "/").lower())
+    return texts
+
+
+def _without_repository(value, texts):
+    """The value with every path-list entry naming the repository removed; None when none is left."""
+
+    def names_repository(entry):
+        flat = entry.replace("\\", "/").lower()
+        return any(text in flat for text in texts)
+
+    if not names_repository(value):
+        return value
+    entries = [entry for entry in value.split(os.pathsep) if not names_repository(entry)]
+    return os.pathsep.join(entries) if entries else None
+
+
+def _child_environment(extra, repo_roots):
+    """The session's environment without secrets and without any value naming the repository.
+
+    The model credential and the two research keys are the secrets that stay.
+    """
+    texts = _repository_texts(repo_roots)
+    kept = {}
+    for name, value in os.environ.items():
+        if SENSITIVE_NAME.search(name) and name not in KEPT_CREDENTIALS:
+            continue
+        value = _without_repository(value, texts)
+        if value is not None:
+            kept[name] = value
     kept.update(extra)
     return kept
 
 
-def make_claude_launcher():
-    """A researcher call: `claude -p` in the run's folder with web and shell tools only."""
+def _answer_text(stdout):
+    """The answer text of a `claude -p --output-format json` reply; RuntimeError when it has none."""
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        raise RuntimeError("claude returned output that is not JSON") from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("claude returned JSON that is not an object")
+    if payload.get("is_error"):
+        subtype = payload.get("subtype")
+        raise RuntimeError(f"claude reported an error result: {subtype if isinstance(subtype, str) else ''}")
+    answer = payload.get("result")
+    if not isinstance(answer, str) or not answer.strip():
+        raise RuntimeError("claude returned no answer text")
+    return answer
+
+
+def make_claude_launcher(repo_roots=(REPO_ROOT,)):
+    """A researcher call: `claude -p` in the run's folder with web and shell tools only.
+
+    The call's environment holds no value naming any of `repo_roots`.
+    """
     executable = shutil.which("claude")
     if executable is None:
         raise RuntimeError("claude is not on PATH")
 
     def launch(*, folder, prompt, env, model):
+        child_env = _child_environment(env, repo_roots)
         command = [
             executable, "-p", "--output-format", "json", "--model", model,
             "--tools", RESEARCHER_TOOLS, "--allowedTools", RESEARCHER_TOOLS,
@@ -510,12 +625,13 @@ def make_claude_launcher():
         ]
         done = subprocess.run(
             command, input=prompt, capture_output=True, text=True, encoding="utf-8",
-            timeout=RUN_TIMEOUT_SECONDS, cwd=str(folder), env=_child_environment(env),
+            timeout=RUN_TIMEOUT_SECONDS, cwd=str(folder), env=child_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if done.returncode != 0:
-            raise RuntimeError(f"claude exited {done.returncode}: {done.stderr[:200]}")
-        return json.loads(done.stdout).get("result", "")
+            message = f"claude exited {done.returncode}: {done.stderr}"
+            raise RuntimeError(_redact(message, _research_key_values(child_env))[:200])
+        return _answer_text(done.stdout)
 
     return launch
 
@@ -563,13 +679,14 @@ def main(argv=None):
         return 2
     try:
         axes = load_axes(args.axes, REPO_ROOT)
-        _check_location(arm_root, _main_checkout(REPO_ROOT))
+        main_checkout = _main_checkout(REPO_ROOT)
+        _check_location(arm_root, main_checkout)
         inherited = ancestor_instruction_files(arm_root)
         if inherited:
             raise IsolationError(f"instruction files above the arm root: {inherited}")
         judge = make_judge(args.judge) if args.judge != "none" else None
         result = run_all(
-            axes, repeats=args.repeats, launch=make_claude_launcher(), model=args.model,
+            axes, repeats=args.repeats, launch=make_claude_launcher((REPO_ROOT, main_checkout)), model=args.model,
             arm_root=arm_root, out_dir=out_dir, repo_root=REPO_ROOT, environ=dict(os.environ),
             judge=judge, workers=args.workers,
         )

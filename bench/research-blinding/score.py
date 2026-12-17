@@ -207,6 +207,19 @@ def result_table(rows):
     return "\n".join(lines) + "\n"
 
 
+def describe_verdict_rule():
+    """The verdict rule as Markdown text, for the record kept beside a run's results."""
+    return (
+        "# Verdict rule\n\n"
+        "Per axis, the difference is the mean recall of `shown` minus the mean recall of "
+        "`hidden`. The spread is the larger of the two arms' ranges between repeats. An axis "
+        "differs when the absolute difference is larger than the spread.\n\n"
+        f"Across axes the verdict is \"{VERDICT_CHANGES}\" when every axis differs in one "
+        f"direction, \"{VERDICT_NONE}\" when no axis differs, and \"{VERDICT_INCONCLUSIVE}\" "
+        "otherwise.\n"
+    )
+
+
 def build_judge_prompt(records, chosen_solution):
     """The prompt that asks a judge to label each finding against the chosen solution.
 
