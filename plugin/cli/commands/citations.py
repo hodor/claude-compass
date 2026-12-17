@@ -374,6 +374,14 @@ def _verify_line(event):
     if kind == "year_unchecked":
         return (f"{head}: year not checkable: only a preprint record was "
                 "found")
+    if kind == "conference_year":
+        return (f"{head}: year: conference year, record dated the next year "
+                f"(the line has {event['line']!r}, the record has "
+                f"{event['record']!r})")
+    if kind == "labelled":
+        return (f"{head}: {event['label']} {event['id']} retrieved as "
+                f"{event['record_title']!r} ({event['record_year']}); not "
+                "compared with the line")
     if kind == "no_identifier":
         return f"{head}: no DOI or arXiv id, so nothing to check"
     if kind == "unparsed":
@@ -382,7 +390,8 @@ def _verify_line(event):
     if kind == "unretrieved":
         reason = ("the call budget ended before it was asked"
                   if event["budget"] else "no service returned a record")
-        return f"{head}: {event['id']} could not be checked: {reason}"
+        label = f"{event['label']} " if event.get("label") else ""
+        return f"{head}: {label}{event['id']} could not be checked: {reason}"
     cite = (f"; cite DOI {event['doi']} instead" if event["doi"]
             else "; give a DOI or an arXiv id")
     return f"{head}: a URL path holds a UUID ({event['uuid']}){cite}"
@@ -405,12 +414,15 @@ def _run_verify(args, opener, clock):
             start=os.path.dirname(os.path.abspath(options.document)))
         cache = citelib.RecordCache(
             os.path.join(str(vault), "tmp", "citations"))
+        venues = citelib.load_venue_table(
+            os.path.join(str(vault), "meta", "venue_names.yaml"))
     except FileNotFoundError:
         cache = citelib.RecordCache(None)
+        venues = citelib.load_venue_table(os.devnull)
     client = citelib.Client(opener=opener, clock=clock,
                             max_calls=options.max_calls,
                             on_incomplete=_warn_incomplete)
-    outcome = citelib.verify_sources(client, cache, sources)
+    outcome = citelib.verify_sources(client, cache, sources, venues)
     if outcome["stopped"]:
         print(f"stopped: --max-calls {options.max_calls} reached",
               file=sys.stderr)
@@ -420,8 +432,11 @@ def _run_verify(args, opener, clock):
               if e["kind"] in ("mismatch", "uuid", "unretrieved",
                                "unparsed")]
     unchecked = [e for e in outcome["events"] if e["kind"] == "year_unchecked"]
+    next_year = [e for e in outcome["events"]
+                 if e["kind"] == "conference_year"]
     print(f"{len(sources)} sources read, {len(failed)} to fix, "
-          f"{len(unchecked)} year not checkable")
+          f"{len(unchecked)} year not checkable, {len(next_year)} conference "
+          "year, record dated the next year")
     return 1 if failed else 0
 
 

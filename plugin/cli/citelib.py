@@ -1456,7 +1456,7 @@ _BOOK_SERIES = ("lecture notes in", "communications in computer",
                 "advances in intelligent systems", "ifip advances in")
 _ORGANISATIONS = frozenset((
     "ieee", "acm", "ifip", "ifac", "siam", "usenix", "aaai", "springer",
-    "elsevier", "wiley"))
+    "elsevier", "wiley", "cvf"))
 _VENUE_FILLER = frozenset((
     "of", "the", "on", "and", "in", "for", "a", "an", "to", "de", "des",
     "du", "la", "le", "et"))
@@ -1620,6 +1620,9 @@ _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
 _YEAR_AT = re.compile(
     r"(?<![\d.])(?:19|20)\d{2}(?!\d)(?=\s*(?:[.,;:()\]]|$)|\s+" + _MONTH +
     r"\b)")
+_LABEL = re.compile(
+    r"\b(follow-on|see\s+also|extended\s+version|erratum|correction|"
+    r"replication)\s*:", re.I)
 _DISOWNED = re.compile(
     r"\b(?:not\s+resolv\w*|wrong|incorrect|superseded|earlier|retracted|"
     r"corrected)\b", re.I)
@@ -1694,6 +1697,26 @@ def _find_identifiers(text):
     return found
 
 
+def _split_labelled(body):
+    """`(main, labelled)` for the text of a source line: `main` is the text
+    before the first label (`Follow-on:`, `See also:`, `Extended version:`,
+    `Erratum:`, `Correction:`, `Replication:`); `labelled` holds a
+    `(label, kind, id)` triple for each id after a label, in order, up to the
+    next label. An id after a label names a second work."""
+    marks = list(_LABEL.finditer(body))
+    if not marks:
+        return body, []
+    labelled = []
+    for position, mark in enumerate(marks):
+        end = (marks[position + 1].start() if position + 1 < len(marks)
+               else len(body))
+        label = " ".join(mark.group(1).split())
+        for kind, ident in _find_identifiers(body[mark.end():end]):
+            if (label, kind, ident) not in labelled:
+                labelled.append((label, kind, ident))
+    return body[:marks[0].start()], labelled
+
+
 def _sentence_end(text, limit):
     """The index of the first full stop that ends a sentence: followed by
     space or the end. The stop after a one-letter initial ends the sentence
@@ -1729,7 +1752,8 @@ def parse_source_line(line):
     """`None` for a line that is not `N. **Title.** rest` and not a numbered
     line carrying a DOI or arXiv id; else a dict with `number`, `title`,
     `ident` (the first `(kind, id)` or `None`), `idents` (every one the line
-    names before its relevance note), `unparsed` (true for a numbered line
+    names before its relevance note and before a label such as `Follow-on:`),
+    `labelled` (a `(label, kind, id)` triple for each id after such a label), `unparsed` (true for a numbered line
     with no bold title, whose `title` is the start of the line), `uuids`,
     `doi_in_line` (the DOI the line carries, else `""`), and the line's
     `author` (first author's text), `authors` (every author's text, in
@@ -1745,11 +1769,12 @@ def parse_source_line(line):
         if not match:
             return None
         number, rest = int(match.group(1)), match.group(2)
-        if not _find_identifiers(re.split(r"\bRelevance\b", rest)[0]):
+        if not _find_identifiers(_split_labelled(
+                re.split(r"\bRelevance\b", rest)[0])[0]):
             return None
         title = " ".join(rest.split())[:60]
         unparsed = True
-    body = re.split(r"\bRelevance\b", rest)[0]
+    body, labelled = _split_labelled(re.split(r"\bRelevance\b", rest)[0])
     urls = [u.rstrip(".,;)") for u in _URL_AT.findall(rest)]
     uuids = []
     for url in urls:
@@ -1760,7 +1785,8 @@ def parse_source_line(line):
     idents = _find_identifiers(body)
     ident = idents[0] if idents else None
     source = {"number": number, "title": title, "ident": ident,
-              "idents": idents, "unparsed": unparsed, "uuids": uuids,
+              "idents": idents, "labelled": labelled, "unparsed": unparsed,
+              "uuids": uuids,
               "doi_in_line": ident[1] if ident and ident[0] == "doi" else "",
               "author": "", "authors": [], "year": None, "venue": ""}
     if unparsed:
@@ -1795,12 +1821,21 @@ def _venue_chunk(before):
     return chunk
 
 
+_LOCATOR_AT_END = re.compile(
+    r"[\s,;:]+(?:(?:pp?\.?|pages?|article|art\.?|no\.?|vol\.?|volume|issue)"
+    r"\s*)?(?:\d+\s*[-\u2013\u2014]\s*\d+|[eE]?\d+)\s*$", re.I)
+
+
 def _venue_name(chunk):
-    """`chunk` without a parenthetical, a trailing volume and issue, or edge
-    punctuation."""
+    """`chunk` without a parenthetical (closed or left open), the volume,
+    issue, page range or article number that ends it, or edge punctuation."""
     name = re.sub(r"\s*\([^)]*\)", "", chunk)
-    name = re.sub(r"[\s,;:]+\d+\s*(?:\(\d*)?$", "", name.strip(" ,;:"))
-    return name.strip(" ,;:()")
+    name = re.sub(r"\s*\([^)]*$", "", name).strip(" ,;:")
+    while True:
+        trimmed = _LOCATOR_AT_END.sub("", name).strip(" ,;:")
+        if trimmed == name:
+            return name.strip(" ,;:()")
+        name = trimmed
 
 
 def _first_author_of(authors_text):
@@ -1827,7 +1862,7 @@ def _authors_of(authors_text):
 
 def _titles_agree(line_title, record_title):
     a, b = _fold_title(line_title), _fold_title(record_title)
-    if a == b:
+    if a == b or a.replace(" ", "") == b.replace(" ", ""):
         return True
     short, long_ = sorted((a, b), key=len)
     return len(short.split()) >= 3 and long_.startswith(short + " ")
@@ -1843,10 +1878,73 @@ _EVENT_KINDS = frozenset((
     "fiftieth"))
 
 
-_SHORT_NAMES = {
-    "chi": ("human", "factors", "computing", "systems"),
-    "vissoft": ("visualizing", "software", "understanding", "analysis"),
-}
+_LEAD_WORDS = frozenset(("proceedings", "proc", "in", "of", "the"))
+_ORDINAL = re.compile(r"^\d+(?:st|nd|rd|th)?$")
+
+
+def build_venue_table(rows):
+    """The venue table of `rows`, as `sourceslib.load_venue_names` returns
+    them: short name folded to one word, to `{"words": [word tuple, ...],
+    "kind": str}`. A row's `words` holds alternative word groups separated by
+    `|`; a row with no words is left out."""
+    table = {}
+    for row in rows.get("venues", []):
+        groups = [tuple(_fold(group).split())
+                  for group in (row.get("words") or "").split("|")]
+        key = _fold(row.get("name") or "").replace(" ", "")
+        if key and any(groups):
+            table[key] = {"words": [g for g in groups if g],
+                          "kind": (row.get("kind") or "").strip().lower()}
+    return table
+
+
+def load_venue_table(project_file=None):
+    """The venue table: the shipped `venue_names.yaml` with the project's
+    `.compass/meta/venue_names.yaml` applied (see `sourceslib`)."""
+    return build_venue_table(sourceslib.load_venue_names(project_file))
+
+
+@functools.lru_cache(maxsize=None)
+def _load_shipped_venue_table():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "venue_names.yaml")
+    with open(path, encoding="utf-8") as handle:
+        return build_venue_table(sourceslib.parse_practitioners(
+            handle.read(), keys=sourceslib.VENUE_KEYS))
+
+
+def _strip_venue_lead(value):
+    """`value` without the words that lead a venue written in running text
+    (`Proceedings of`, `Proc.`, `In`, `the`) and without an edition ordinal
+    or a year before the name."""
+    words = _strip_markup(value).split()
+    while words and (_fold(words[0]) in _LEAD_WORDS
+                     or _ORDINAL.match(_fold(words[0]))):
+        words.pop(0)
+    return " ".join(words)
+
+
+def _find_venue_entry(value, table):
+    """The table row of a venue written as one short name, once leading
+    words, a publisher or society name and numbers are set aside; else
+    `None`."""
+    words = [w for w in _fold_title(_strip_venue_lead(value)).split()
+             if w not in _ORGANISATIONS and not w[0].isdigit()]
+    return table.get(words[0]) if len(words) == 1 else None
+
+
+def _has_run(words, group):
+    """True when `group` is a run of consecutive items of `words`."""
+    size = len(group)
+    return any(tuple(words[start:start + size]) == group
+               for start in range(len(words) - size + 1))
+
+
+def _entry_matches(entry, full):
+    """True when the words of a table row, in order and adjoining, make up
+    part of the venue name `full`."""
+    words = _venue_words(full)[0]
+    return any(_has_run(words, group) for group in entry["words"])
 
 
 def _venue_words(value):
@@ -1906,21 +2004,23 @@ def _spells(acronym, words):
 
 
 def _names_venue(acronym, full):
-    """True when `acronym` is a short name of the venue `full`: a word of it
-    (`chi`, `sigchi`) or the name it is registered for."""
+    """True when `acronym` is a word of the venue `full` or the word with
+    `sig` before it (`chi`, `sigchi`)."""
     words, _ = _venue_words(full)
-    if any(word == acronym or word == "sig" + acronym for word in words):
-        return True
-    registered = _SHORT_NAMES.get(acronym)
-    return bool(registered) and all(word in words for word in registered)
+    return any(word == acronym or word == "sig" + acronym for word in words)
 
 
-def _abbreviates(short, full):
-    """True when `short` is made of capitalised abbreviations (an
-    organisation such as `IEEE` aside) whose letters, taken together, spell
-    every significant word of `full`, a trailing qualifier such as
-    `of the United States of America` aside, or that name the venue by its
-    short name."""
+def _abbreviates(short, full, table):
+    """True when `short` is a short name the venue table knows and `full`
+    holds the words the table gives for it, or `short` is made of capitalised
+    abbreviations (an organisation such as `IEEE` aside) whose letters, taken
+    together, spell every significant word of `full`, a trailing qualifier
+    such as `of the United States of America` aside, or that name the venue
+    by its short name. A short name the table knows is compared only through
+    the table."""
+    entry = _find_venue_entry(short, table)
+    if entry:
+        return _entry_matches(entry, full)
     acronyms = []
     for word in _strip_markup(short).split():
         letters = re.sub(r"[\W\d_]+", "", word)
@@ -1958,17 +2058,21 @@ def _words_abbreviate(a, b):
 
 
 def _venue_names(value):
-    """The names a venue goes by: the whole name, and the part before a colon
+    """The names a venue goes by: the whole name, the part before a colon
     when what follows describes the journal (`Human Factors: The Journal of
-    the Human Factors and Ergonomics Society`)."""
+    the Human Factors and Ergonomics Society`), and the name without the
+    words that lead it in running text (`Proceedings of`, `In`)."""
     names = [value]
     head, colon, tail = value.partition(":")
     if colon and _fold_title(tail).startswith("the "):
         names.append(head)
+    stripped = _strip_venue_lead(value)
+    if stripped and stripped != value:
+        names.append(stripped)
     return names
 
 
-def _venues_agree(line_venue, record_venue):
+def _venues_agree(line_venue, record_venue, table):
     """True when the two names can be one venue: they are the same name, they
     abbreviate each other word for word, or the record names the book series
     that holds the proceedings, which says nothing of the conference. A name
@@ -1978,7 +2082,7 @@ def _venues_agree(line_venue, record_venue):
         _fold_title(a) == _fold_title(b)
         or _fold_title(b).startswith(_BOOK_SERIES)
         or _words_abbreviate(_significant_words(a), _significant_words(b))
-        or _abbreviates(a, b) or _abbreviates(b, a)
+        or _abbreviates(a, b, table) or _abbreviates(b, a, table)
         for a in _venue_names(line_venue) for b in _venue_names(record_venue))
 
 
@@ -2011,14 +2115,47 @@ def _list_author_mismatches(source, record):
     return found
 
 
-def check_source(source, record, fields=None, published=()):
+def _is_conference(line_venue, record_venue, table):
+    """True when the venue is a conference: the table says so of the line's
+    short name, else of the record's venue, else the record's venue names
+    proceedings. A venue the table marks a journal is not one."""
+    entry = _find_venue_entry(line_venue, table)
+    if entry:
+        return entry["kind"] == "conference"
+    kinds = {e["kind"] for e in table.values() if _entry_matches(e, record_venue)}
+    if "journal" in kinds:
+        return False
+    return "conference" in kinds or (
+        "proceedings" in _venue_words(record_venue)[0])
+
+
+def _is_next_year_of_conference(source, record, table):
+    """True when the line names a conference with its year and the record of
+    the proceedings is dated the year after it: a record that is not a
+    preprint, whose year is the line's year plus one, and whose venue, when it
+    names one, is the line's venue."""
+    if record.get("service") == ARXIV or not source["venue"]:
+        return False
+    if record["year"] != source["year"] + 1:
+        return False
+    if record["venue"] and not _venues_agree(
+            source["venue"], record["venue"], table):
+        return False
+    return _is_conference(source["venue"], record["venue"], table)
+
+
+def check_source(source, record, fields=None, published=(), table=None):
     """The details of `source` that differ from `record`, as
     `(field, line value, record value, position)` tuples in the order author,
     year, venue, title; `position` is the 1-based place of the author a
     surname differs at, else `None`. A detail either side lacks is not
     compared. `fields` limits the comparison to the names it holds.
     `published` holds the records of the published version of a preprint
-    record; the line's year is compared with them too."""
+    record; the line's year is compared with them too. A conference year one
+    before the record's year is reported as `conference_year` and not as a
+    `year` difference. `table` is the venue table (`load_venue_table`); the
+    shipped one when `None`."""
+    table = _load_shipped_venue_table() if table is None else table
     found = []
     if fields is None or "author" in fields:
         for name, record_name, position in _list_author_mismatches(
@@ -2029,10 +2166,13 @@ def check_source(source, record, fields=None, published=()):
             and not _years_agree(source["year"], record, published)):
         dated = next((p["year"] for p in published if p["year"]),
                      record["year"])
-        found.append(("year", str(source["year"]), str(dated), None))
+        kind = ("conference_year" if not published
+                and _is_next_year_of_conference(source, record, table)
+                else "year")
+        found.append((kind, str(source["year"]), str(dated), None))
     if (fields is None or "venue" in fields) and (
             source["venue"] and record["venue"]
-            and not _venues_agree(source["venue"], record["venue"])):
+            and not _venues_agree(source["venue"], record["venue"], table)):
         found.append(("venue", source["venue"], record["venue"], None))
     if (fields is None or "title" in fields) and (
             source["title"] and record["title"]
@@ -2103,7 +2243,7 @@ def _is_published(record):
         or (record["venue"] and "arxiv" not in _fold_title(record["venue"])))
 
 
-def verify_sources(client, cache, sources):
+def verify_sources(client, cache, sources, table=None):
     """Check each source against the record retrieved for each identifier it
     names. A second identifier on a line (an arXiv id beside a DOI) is checked
     for author and title only, as a preprint and its journal version differ in
@@ -2116,8 +2256,15 @@ def verify_sources(client, cache, sources):
     `unretrieved` (no service returned a record, or the call budget ended
     first), `year_unchecked` (the year differs from a preprint record's and
     the services that could name the published version did not answer) and
-    `mismatch` (`field`, `line`, `record`, `position`). A record in the cache
-    is used after the call budget ends."""
+    `mismatch` (`field`, `line`, `record`, `position`), `conference_year` (the
+    line's conference year is the year before the record's; `line`, `record`)
+    and `labelled` (an id after a label such as `Follow-on:` was retrieved:
+    `label`, `id`, `record_title`, `record_year`; its record is not compared
+    with the line, and one not retrieved is an `unretrieved` event with the
+    `label`). A record in the cache is used after the call budget ends.
+    `table` is the venue table (`load_venue_table`); the shipped one when
+    `None`."""
+    table = _load_shipped_venue_table() if table is None else table
     events = []
     memo = {}
     stopped = False
@@ -2172,7 +2319,6 @@ def verify_sources(client, cache, sources):
             continue
         if not source["idents"]:
             events.append({**base, "kind": "no_identifier"})
-            continue
         for position, (kind, ident) in enumerate(source["idents"]):
             record = retrieve(kind, ident)
             if record is None:
@@ -2189,8 +2335,21 @@ def verify_sources(client, cache, sources):
                     events.append({**base, "kind": "year_unchecked"})
                     fields = ("author", "venue", "title")
             for field, line_value, record_value, place in check_source(
-                    source, record, fields, published):
+                    source, record, fields, published, table):
+                if field == "conference_year":
+                    events.append({**base, "kind": "conference_year",
+                                   "line": line_value, "record": record_value})
+                    continue
                 events.append({**base, "kind": "mismatch", "field": field,
                                "line": line_value, "record": record_value,
                                "position": place})
+        for label, kind, ident in source["labelled"]:
+            record = retrieve(kind, ident)
+            if record is None:
+                events.append({**base, "kind": "unretrieved", "id": ident,
+                               "label": label, "budget": stopped})
+            else:
+                events.append({**base, "kind": "labelled", "label": label,
+                               "id": ident, "record_title": record["title"],
+                               "record_year": record["year"]})
     return {"events": events, "stopped": stopped}

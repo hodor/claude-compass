@@ -115,7 +115,7 @@ PRACTITIONER_KEYS = (
 )
 
 
-def parse_practitioners(text, problems=None):
+def parse_practitioners(text, problems=None, keys=PRACTITIONER_KEYS):
     """Parse the `practitioners.yaml` shape: one list per field.
 
     Returns `{field: [row, ...]}` in file order, each row a dict of its
@@ -129,7 +129,7 @@ def parse_practitioners(text, problems=None):
     A line the parser cannot use never reaches another field or row: when
     `problems` is a list, each such line appends `(line number, reason)` to
     it, and the lines under a rejected header or row line are skipped. A key
-    outside `PRACTITIONER_KEYS` is reported and kept on its row.
+    outside `keys` is reported and kept on its row.
     """
     result = {}
     field = None
@@ -183,7 +183,7 @@ def parse_practitioners(text, problems=None):
             value = _unquote(pair.group(2))
             if key == "remove":
                 value = value.lower() == "true"
-            elif key not in PRACTITIONER_KEYS:
+            elif key not in keys:
                 report(number, f"unknown key '{key}'")
             entry[key] = value
             continue
@@ -221,6 +221,40 @@ def merge_practitioners(shipped, project):
             else:
                 merged.setdefault(field, []).append(fields)
     return merged
+
+
+VENUE_KEYS = ("name", "words", "kind", "remove")
+
+
+def load_venue_names(project_file=None, problems=None):
+    """The shipped `venue_names.yaml` next to this module, merged with the
+    project's `.compass/meta/venue_names.yaml` when one exists, in the shape
+    `load_practitioners` returns (one `venues` list). A project file that
+    cannot be read leaves the shipped table whole. When `problems` is a list,
+    each project-file line the parser cannot use appends a `line N: reason`
+    string to it."""
+    shipped_path = Path(__file__).resolve().parent / "venue_names.yaml"
+    shipped = parse_practitioners(
+        shipped_path.read_text(encoding="utf-8"), keys=VENUE_KEYS)
+    if project_file is None:
+        try:
+            project_file = vaultlib.find_vault_root() / "meta" / "venue_names.yaml"
+        except FileNotFoundError:
+            project_file = None
+    if project_file is None or not Path(project_file).is_file():
+        return shipped
+    found = []
+    try:
+        project = parse_practitioners(
+            Path(project_file).read_text(encoding="utf-8"), found,
+            keys=VENUE_KEYS)
+    except (OSError, ValueError):
+        if problems is not None:
+            problems.append("the project file could not be read")
+        return shipped
+    if problems is not None:
+        problems.extend(f"line {number}: {reason}" for number, reason in found)
+    return merge_practitioners(shipped, project)
 
 
 def load_practitioners(project_file=None, problems=None):
