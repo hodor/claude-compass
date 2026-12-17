@@ -243,6 +243,21 @@ def snapshot_tree(root):
     return found
 
 
+def stale_built_copy(root):
+    """Make the copy look unbuilt: the copied `main.js` loses its generated
+    icon region and the copied side bar icon holds other bytes, so a build has
+    those two files to change."""
+    main = root / MAIN_JS_REL
+    text = main.read_bytes().decode("utf-8")
+    begin = text.find("// BEGIN COMPASS ICONS")
+    end_marker = "// END COMPASS ICONS"
+    end = text.find(end_marker)
+    if begin != -1 and end != -1:
+        text = text[:begin] + text[end + len(end_marker):]
+        main.write_bytes(text.encode("utf-8"))
+    (root / ICON_SVG_REL).write_bytes(b"<svg></svg>\n")
+
+
 def snapshot_outputs(root):
     return {
         name: (hashlib.sha256((root / rel).read_bytes()).hexdigest()
@@ -413,6 +428,7 @@ def test_build_writes_every_format_and_only_those(tmp_path):
     root = copy_cli_tree(tmp_path)
     shutil.rmtree(root / CLI_REL / "icons" / "build", ignore_errors=True)
     (root / ICONS_JS_REL).unlink(missing_ok=True)
+    stale_built_copy(root)
     before = snapshot_tree(root)
     result = run_build(root)
     assert result.returncode == 0, result.stdout + result.stderr

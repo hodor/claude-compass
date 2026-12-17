@@ -57,8 +57,9 @@ def _list():
 def _check(paths):
     if not paths:
         folder = iconlib.ICONS_DIR / iconlib.SVG_FOLDER
-        paths = sorted(str(p) for p in folder.glob("*.svg"))
-        names = {path: f"{iconlib.SVG_FOLDER}/{Path(path).name}"
+        paths = [str(p) for p in iconlib.svg_files(folder)]
+        names = {path: f"{iconlib.SVG_FOLDER}/"
+                       f"{Path(path).relative_to(folder).as_posix()}"
                  for path in paths}
     else:
         names = {path: path for path in paths}
@@ -100,7 +101,11 @@ def _build(flags):
             return 1
         sys.stdout.write(f"{len(outputs)} outputs match the icon folder\n")
         return 0
-    written = iconlib.write_outputs(outputs)
+    try:
+        written = iconlib.write_outputs(outputs)
+    except iconlib.IconBuildError as error:
+        sys.stderr.write(f"compass icons build: {error}\n")
+        return 1
     for path in written:
         sys.stdout.write(f"wrote {iconlib.output_name(path)}\n")
     sys.stdout.write(

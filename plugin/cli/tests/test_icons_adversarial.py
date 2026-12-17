@@ -55,33 +55,40 @@ PLAN_TERMINAL_WORDS = {"passed", "warning", "failed", "info"}
 
 OBSIDIAN = "plugin/obsidian/compass-review"
 VSCODE = "plugin/vscode/compass-review"
+
+
+def place(path, snippet):
+    """A place as the list writes it: the file and a snippet of its text."""
+    return f"{path}: {snippet}"
+
+
 # (meaning word, place, text the plan quotes at that place)
 PLAN_PLACES = [
-    ("review", f"{OBSIDIAN}/main.js:482", "check-circle"),
-    ("review", f"{VSCODE}/package.json:19", "media/icon.svg"),
-    ("view", f"{OBSIDIAN}/main.js:574", "layout-dashboard"),
-    ("view", f"{OBSIDIAN}/main.js:1732", "layout-dashboard"),
-    ("waiting on you", f"{OBSIDIAN}/main.js:2651", "Reviews waiting on you"),
-    ("waiting on you", f"{VSCODE}/package.json:24", "Reviews waiting on you"),
-    ("waiting on you", f"{OBSIDIAN}/main.js:3669", "Waits on you"),
-    ("approved", f"{OBSIDIAN}/main.js:2815", "Approve"),
-    ("approved", f"{OBSIDIAN}/main.js:3005", "approved"),
-    ("approved", f"{VSCODE}/media/card.js:192", "approved"),
-    ("approved", f"{OBSIDIAN}/main.js:3560", "Agree"),
-    ("approved", f"{OBSIDIAN}/main.js:3705", "Agree"),
-    ("note", f"{OBSIDIAN}/main.js:3003", "1 note"),
-    ("note", f"{VSCODE}/media/card.js:191", "1 note"),
-    ("confidence high", f"{OBSIDIAN}/main.js:1146", "high"),
-    ("read", f"{OBSIDIAN}/main.js:2999", "unread"),
-    ("passed", "plugin/cli/commands/doctor.py:50", "OK"),
-    ("passed", "plugin/cli/commands/coverage.py:291", "PASS"),
-    ("failed", "plugin/cli/commands/doctor.py:50", "FAIL"),
-    ("failed", "plugin/cli/commands/coverage.py:291", "FAIL"),
-    ("warning", "plugin/cli/commands/doctor.py:50", "WARN"),
-    ("warning", f"{OBSIDIAN}/main.js:3635", "could not read every decision"),
-    ("info", f"{OBSIDIAN}/main.js:3247", "Open a document to see its view."),
-    ("added line", f"{OBSIDIAN}/styles.css:856", "is-add"),
-    ("removed line", f"{OBSIDIAN}/styles.css:862", '"-"'),
+    ("review", place(f"{OBSIDIAN}/main.js", 'return "check-circle";'), "check-circle"),
+    ("review", place(f"{VSCODE}/package.json", '"icon": "media/icon.svg"'), "media/icon.svg"),
+    ("view", place(f"{OBSIDIAN}/main.js", 'return "layout-dashboard";'), "layout-dashboard"),
+    ("view", place(f"{OBSIDIAN}/main.js", 'this.addRibbonIcon("layout-dashboard"'), "layout-dashboard"),
+    ("waiting on you", place(f"{OBSIDIAN}/main.js", 'text: "Reviews waiting on you"'), "Reviews waiting on you"),
+    ("waiting on you", place(f"{VSCODE}/package.json", '"name": "Reviews waiting on you"'), "Reviews waiting on you"),
+    ("waiting on you", place(f"{OBSIDIAN}/main.js", 'text: "Waits on you"'), "Waits on you"),
+    ("approved", place(f"{OBSIDIAN}/main.js", '[["approved", "Approve"]'), "Approve"),
+    ("approved", place(f"{OBSIDIAN}/main.js", 'state.sent ? `sent:'), "approved"),
+    ("approved", place(f"{VSCODE}/media/card.js", 'sentMark.textContent = f.sent'), "approved"),
+    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n      const change = buttons.createEl("button", { text: "Change" });\n      const note = act.createEl("textarea", {\n        cls: "compass-choice-note"'), "Agree"),
+    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n    const change = buttons.createEl("button", { text: "Change" });\n    const note = act.createEl("textarea", {\n      cls: "compass-decision-note"'), "Agree"),
+    ("note", place(f"{OBSIDIAN}/main.js", '"1 note" : "no note"'), "1 note"),
+    ("note", place(f"{VSCODE}/media/card.js", 'f.hasNote ? "1 note"'), "1 note"),
+    ("confidence high", place(f"{OBSIDIAN}/main.js", 'const CONFIDENCES ='), "high"),
+    ("read", place(f"{OBSIDIAN}/main.js", 'state.read ? "read" : "unread"'), "unread"),
+    ("passed", place("plugin/cli/commands/doctor.py", 'OK, WARN, FAIL ='), "OK"),
+    ("passed", place("plugin/cli/commands/coverage.py", 'verdict = "PASS"'), "PASS"),
+    ("failed", place("plugin/cli/commands/doctor.py", 'OK, WARN, FAIL ='), "FAIL"),
+    ("failed", place("plugin/cli/commands/coverage.py", 'verdict = "PASS"'), "FAIL"),
+    ("warning", place("plugin/cli/commands/doctor.py", 'OK, WARN, FAIL ='), "WARN"),
+    ("warning", place(f"{OBSIDIAN}/main.js", 'Compass could not read every decision'), "could not read every decision"),
+    ("info", place(f"{OBSIDIAN}/main.js", 'text: "Open a document to see its view."'), "Open a document to see its view."),
+    ("added line", place(f"{OBSIDIAN}/styles.css", '.compass-change-row.is-add::before {'), "is-add"),
+    ("removed line", place(f"{OBSIDIAN}/styles.css", 'content: "-";'), '"-"'),
 ]
 
 
@@ -123,14 +130,14 @@ def read_shipped_entries():
 
 
 def read_place_line(place):
-    """The text of the line a `file:line` place names, or None when the file
-    or the line is absent."""
-    file_name, _, number = place.rpartition(":")
-    path = REPO_ROOT / file_name
-    if not path.is_file():
+    """The text of the line a place resolves to, or None when the place does
+    not resolve to a line of a repo file."""
+    try:
+        file_name, number = iconlib.resolve_place(place, REPO_ROOT)
+    except iconlib.IconListError:
         return None
-    lines = path.read_text(encoding="utf-8").splitlines()
-    index = int(number) - 1
+    lines = (REPO_ROOT / file_name).read_text(encoding="utf-8").splitlines()
+    index = number - 1
     return lines[index] if 0 <= index < len(lines) else None
 
 
@@ -148,8 +155,8 @@ def test_shipped_list_names_exactly_the_plan_meanings():
 
 
 def test_shipped_places_name_real_lines_that_carry_the_planned_text():
-    """Adversarial where: a place recorded as `file:line` whose line moved,
-    sits past the end of the file, or holds other text, so a reader who jumps
+    """Adversarial where: a place whose snippet no longer resolves, resolves
+    to a line with other text, or whose file is gone, so a reader who jumps
     there finds nothing of the meaning. Each row is one place the plan quotes."""
     by_word = {e["word"]: e for e in read_shipped_entries()}
     problems = []
@@ -167,12 +174,13 @@ def test_shipped_places_name_real_lines_that_carry_the_planned_text():
 
 def test_every_listed_place_is_a_real_line_of_a_repo_file():
     """Adversarial where: a place with a backslash path, an absolute path, a
-    line 0 or a line past the end, which no editor can open; checks every
+    missing file or a snippet that is absent or ambiguous, which no editor
+    can open; checks every
     place of every meaning, not only those the plan quotes."""
     problems = []
     for entry in read_shipped_entries():
         for place in entry.get("shows", []):
-            if "\\" in place or Path(place.rpartition(":")[0]).is_absolute():
+            if "\\" in place or Path(place.partition(": ")[0]).is_absolute():
                 problems.append(f"{entry['id']}: {place} is not repo-relative")
             elif read_place_line(place) is None:
                 problems.append(f"{entry['id']}: {place} is not a real line")
@@ -186,9 +194,9 @@ def test_needs_changes_shows_wherever_approved_shows_a_verdict():
     of both add-ons without its icon."""
     by_word = {e["word"]: e for e in read_shipped_entries()}
     verdict_places = {
-        f"{OBSIDIAN}/main.js:2815",
-        f"{OBSIDIAN}/main.js:3005",
-        f"{VSCODE}/media/card.js:192",
+        place(f"{OBSIDIAN}/main.js", '[["approved", "Approve"]'),
+        place(f"{OBSIDIAN}/main.js", 'state.sent ? `sent:'),
+        place(f"{VSCODE}/media/card.js", 'sentMark.textContent = f.sent'),
     }
     missing = verdict_places - set(by_word["needs changes"]["shows"])
     assert not missing, f"needs changes lacks {sorted(missing)}"
