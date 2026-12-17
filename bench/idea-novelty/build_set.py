@@ -36,7 +36,12 @@ IDEA_START = re.compile(r"^- \[[ xX]\] (.*)$")
 BOLD_TITLE = re.compile(r"^\*\*(.+?)\*\*")
 CITATION_START = re.compile(r"\s\((?:A\d+|GA|GB)\s")
 RECOMMENDED = re.compile(r"^\s*\(Recommended\)\s*")
-HELD_CLAUSE = re.compile(r"\s*Held (?:in part )?by (.+?)\.(?=\s+[A-Z(\[`\"]|\s*$)")
+SENTENCE_END = r"\.(?=\s+[A-Z(\[`\"]|\s*$)"
+HELD_CLAUSE = re.compile(r"\s*Held (?:in part )?by (.+?)" + SENTENCE_END)
+HELD_CONTINUATION = re.compile(
+    r"\s*((?:Also|And|Plus|Additionally|Likewise|In addition|As well as|Together with|Both"
+    r"|SPEC-\d|ADR-\d|PLAN-\d|`)[^\n]*?)(?:" + SENTENCE_END + r"|\s*$)"
+)
 
 
 def _part_b_lines(text):
@@ -87,36 +92,60 @@ def _strip_citation(body):
     return body.strip()
 
 
+def _take_held_clause(body):
+    """Split a body into (body without its held clause, passage or None).
+
+    The clause runs to the end of its sentence and on through following
+    sentences that open with a continuation word or a document reference.
+    """
+    held = HELD_CLAUSE.search(body)
+    if not held:
+        return body, None
+    passage = held.group(1).strip()
+    end = held.end()
+    while True:
+        more = HELD_CONTINUATION.match(body, end)
+        if not more or more.end() == end:
+            break
+        passage = f"{passage}. {more.group(1).strip()}"
+        end = more.end()
+    return body[: held.start()] + body[end:], passage
+
+
 def _split_idea(body):
     """Return (title, text, passage) for one bullet body."""
-    body = _strip_citation(body)
+    body, passage = _take_held_clause(_strip_citation(body).strip())
+    body = body.strip()
     bold = BOLD_TITLE.match(body)
     title = bold.group(1).strip() if bold else body.split(". ", 1)[0]
-    rest = body[bold.end() :] if bold else body[len(title) :]
-    rest = RECOMMENDED.sub("", rest)
-    passage = None
-    held = HELD_CLAUSE.search(rest)
-    if held:
-        passage = held.group(1).strip()
-        rest = rest[: held.start()] + rest[held.end() :]
-    text = f"{title} {rest.strip()}".strip()
+    if not title:
+        raise ValueError("idea has no text outside its held clause")
+    if bold:
+        rest = RECOMMENDED.sub("", body[bold.end() :])
+        text = f"{title} {rest.strip()}".strip()
+    else:
+        text = body
     return title, re.sub(r"\s+", " ", text), passage
 
 
-def read_ideas(path):
-    """Read every Part B idea of one review document."""
+def read_ideas(path, key=None):
+    """Read every Part B idea of one review document.
+
+    `key` names the review in idea ids; it defaults to the file stem.
+    """
     path = Path(path)
+    key = key or path.stem
     ideas = []
     for index, (label, body) in enumerate(
-        _collect_bullets(_part_b_lines(path.read_text(encoding="utf-8"))), 1
+        _collect_bullets(_part_b_lines(path.read_text(encoding="utf-8-sig"))), 1
     ):
         title, text, passage = _split_idea(body)
         if label == "held" and not passage:
             raise ValueError(f"held idea names no passage: {title[:60]}")
         ideas.append(
             {
-                "id": f"{path.stem}-{index:03d}",
-                "review": path.stem,
+                "id": f"{key}-{index:03d}",
+                "review": key,
                 "label": label,
                 "title": title,
                 "text": text,
@@ -126,11 +155,31 @@ def read_ideas(path):
     return ideas
 
 
+def review_keys(paths):
+    """One distinct key per review path: the file stem, widened by folder names on a clash."""
+    paths = [Path(p) for p in paths]
+    keys = [p.stem for p in paths]
+    depth = 1
+    while len(set(keys)) < len(keys) and depth < max(len(p.parts) for p in paths):
+        counts = {k: keys.count(k) for k in keys}
+        depth += 1
+        keys = [
+            "-".join([*p.resolve().parts[-depth:-1], p.stem])
+            if counts[k] > 1
+            else k
+            for p, k in zip(paths, keys)
+        ]
+    if len(set(keys)) < len(keys):
+        raise ValueError("the same review is listed twice")
+    return keys
+
+
 def build_set(paths):
     """Concatenate the ideas of several reviews; ids stay unique per review."""
+    paths = list(paths)
     ideas = []
-    for path in paths:
-        ideas.extend(read_ideas(path))
+    for path, key in zip(paths, review_keys(paths)):
+        ideas.extend(read_ideas(path, key))
     return ideas
 
 
@@ -141,8 +190,13 @@ def write_set(ideas, path):
     )
 
 
+def load_json(path):
+    """Read a JSON file, with or without a byte-order mark."""
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
 def load_set(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return load_json(path)
 
 
 def find_disputes(ideas, checker_labels):
@@ -157,7 +211,8 @@ def settle_labels(ideas, checker_labels, settled):
     """Return the ideas with each disputed label set to the human's answer.
 
     A settled value is a label, or a dict with `label` and optional `passage`.
-    Labels the two families agree on are never changed.
+    The label is new or held, and a held idea names a passage. Labels the two
+    families agree on are never changed.
     """
     disputed = find_disputes(ideas, checker_labels)
     unsettled = [i for i in disputed if i not in settled]
@@ -170,14 +225,19 @@ def settle_labels(ideas, checker_labels, settled):
         idea = dict(idea)
         if idea["id"] in disputed:
             answer = settled[idea["id"]]
+            if not isinstance(answer, (str, dict)):
+                raise ValueError(f"settled answer for {idea['id']} is not a label")
             if isinstance(answer, str):
                 answer = {"label": answer}
-            idea["label"] = answer["label"]
-            idea["passage"] = (
-                answer.get("passage") or idea["passage"]
-                if idea["label"] == "held"
-                else None
-            )
+            label = answer.get("label")
+            if label not in ("new", "held"):
+                raise ValueError(
+                    f"settled label for {idea['id']} is neither new nor held: {label!r}"
+                )
+            passage = (answer.get("passage") or idea["passage"]) if label == "held" else None
+            if label == "held" and not passage:
+                raise ValueError(f"settled held idea {idea['id']} names no passage")
+            idea["label"], idea["passage"] = label, passage
         final.append(idea)
     return final
 
@@ -206,6 +266,8 @@ def _main(argv=None):
     settle.add_argument("--answers", required=True, help="JSON file: idea id to label")
     settle.add_argument("--out", default=str(TMP_DIR / "final.json"))
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
 
     if args.command == "build":
         ideas = build_set(args.reviews)
@@ -221,15 +283,22 @@ def _main(argv=None):
         documents = read_documents(args.documents)
         ask = make_ask(args.family)
         labels = {}
-        for idea in ideas:
-            reply = parse_reply(ask(whole_prompt(idea, documents))["text"])
-            labels[idea["id"]] = reply["label"]
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        for idea in ideas:
+            try:
+                reply = parse_reply(ask(whole_prompt(idea, documents))["text"])
+            except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                partial = Path(f"{args.out}.partial")
+                partial.write_text(json.dumps(labels, indent=2), encoding="utf-8")
+                raise ValueError(
+                    f"idea {idea['id']}: {error}; {len(labels)} labels saved to {partial}"
+                ) from error
+            labels[idea["id"]] = reply["label"]
         Path(args.out).write_text(json.dumps(labels, indent=2), encoding="utf-8")
         print(f"{len(labels)} labels written to {args.out}")
     elif args.command == "disputes":
         ideas = load_set(args.set)
-        checker = json.loads(Path(args.checker).read_text(encoding="utf-8"))
+        checker = load_json(args.checker)
         for idea_id in find_disputes(ideas, checker):
             idea = next(i for i in ideas if i["id"] == idea_id)
             print(
@@ -237,8 +306,8 @@ def _main(argv=None):
             )
     elif args.command == "settle":
         ideas = load_set(args.set)
-        checker = json.loads(Path(args.checker).read_text(encoding="utf-8"))
-        answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
+        checker = load_json(args.checker)
+        answers = load_json(args.answers)
         write_set(settle_labels(ideas, checker, answers), args.out)
         print(f"final set written to {args.out}")
     return 0

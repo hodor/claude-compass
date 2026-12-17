@@ -16,8 +16,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
+
+from build_set import review_keys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TMP_DIR = REPO_ROOT / ".compass" / "tmp" / "idea-novelty"
@@ -41,6 +44,9 @@ def parse_methods(text):
     names = [part.strip() for part in text.split(",")]
     if not text.strip(" ,") or any(not name for name in names):
         raise ValueError(f"no methods given; known methods: {', '.join(METHODS)}")
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(f"method listed twice: {', '.join(repeated)}")
     unknown = [name for name in names if name not in METHODS]
     if unknown:
         raise ValueError(
@@ -111,14 +117,15 @@ def calibrate_cutoff(ideas, documents):
     """The cut-off giving the ranker its best accuracy on the set.
 
     Fitted on the labelled set itself, so the ranker baseline is the best it
-    can do on this data.
+    can do on this data. Each observed score is a candidate, and so is one
+    above them all, which labels every idea new.
     """
     scores = [
         (rank_passages(i["text"], documents, k=1) or [{"score": 0.0}])[0]["score"]
         for i in ideas
     ]
     best_cutoff, best_correct = 0.0, -1
-    for cutoff in sorted(set(scores)):
+    for cutoff in sorted(set(scores)) + [max(scores, default=0.0) + 1.0]:
         correct = sum(
             1 for s, i in zip(scores, ideas) if (s >= cutoff) == (i["label"] == "held")
         )
@@ -131,14 +138,24 @@ def parse_reply(text):
     """Read {"label", "passage"} from a reply, bare or inside a code fence."""
     fenced = _FENCE.search(text)
     body = fenced.group(1) if fenced else text
-    start, end = body.find("{"), body.rfind("}")
-    if start < 0 or end < start:
+    decoder = json.JSONDecoder()
+    data = None
+    for match in re.finditer(r"\{", body):
+        try:
+            data, _ = decoder.raw_decode(body, match.start())
+            break
+        except ValueError:
+            continue
+    if data is None:
         raise ValueError(f"reply holds no JSON object: {text[:80]!r}")
-    data = json.loads(body[start : end + 1])
     label = str(data.get("label", "")).strip().lower()
     if label not in ("held", "new"):
         raise ValueError(f"reply label is neither held nor new: {data.get('label')!r}")
     passage = data.get("passage") if label == "held" else None
+    if isinstance(passage, (list, tuple)):
+        passage = "; ".join(str(part) for part in passage)
+    elif passage is not None and not isinstance(passage, str):
+        passage = str(passage)
     return {"label": label, "passage": passage or None}
 
 
@@ -164,6 +181,14 @@ def _retrieve_prompt(idea, shown):
     return "\n\n".join(parts)
 
 
+class MethodFailed(ValueError):
+    """A method stopped on one idea; `rows` holds the ideas labelled before it."""
+
+    def __init__(self, message, rows):
+        super().__init__(message)
+        self.rows = rows
+
+
 def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
     """Label every idea with one method; returns [{"id", "label", "passage", "tokens"}]."""
     if method not in METHODS:
@@ -172,6 +197,8 @@ def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
         )
     if method == "ranker" and cutoff is None:
         raise ValueError("the ranker method needs a cut-off")
+    if method == "retrieve" and k < 1:
+        raise ValueError(f"retrieve needs at least one passage per idea, got k={k}")
     rows = []
     for idea in ideas:
         if method == "ranker":
@@ -183,8 +210,13 @@ def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
                 prompt = _retrieve_prompt(
                     idea, rank_passages(idea["text"], documents, k=k)
                 )
-            reply = ask(prompt)
-            answer, tokens = parse_reply(reply["text"]), reply["tokens"]
+            try:
+                reply = ask(prompt)
+                answer, tokens = parse_reply(reply["text"]), reply["tokens"]
+            except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                raise MethodFailed(
+                    f"{method}, idea {idea['id']}: {error}", rows
+                ) from error
         rows.append(
             {
                 "id": idea["id"],
@@ -203,13 +235,18 @@ def _estimate_tokens(*texts):
 def make_ask(family):
     """A model call for one family, reading the prompt from stdin.
 
+    The call runs in an empty temporary folder outside the repository, and
+    claude is started with no tools, so the answer key is not within its reach.
     claude reports its own token usage; codex reports none, so its count is the
     prompt and reply length divided by four.
     """
     if family == "claude":
-        command = ["claude", "-p", "--output-format", "json"]
+        command = ["claude", "-p", "--output-format", "json", "--tools", ""]
     elif family == "codex":
-        command = ["codex", "exec", "-s", "read-only", "-"]
+        command = [
+            "codex", "exec", "-s", "read-only", "--skip-git-repo-check",
+            "--ephemeral", "-",
+        ]
     else:
         raise ValueError(
             f"unknown model family {family!r}; known families: claude, codex"
@@ -218,6 +255,7 @@ def make_ask(family):
     if executable is None:
         raise RuntimeError(f"{command[0]} is not on PATH")
     command[0] = executable
+    workdir = tempfile.TemporaryDirectory(prefix="idea-novelty-")
 
     def ask(prompt):
         done = subprocess.run(
@@ -227,6 +265,8 @@ def make_ask(family):
             text=True,
             encoding="utf-8",
             timeout=ASK_TIMEOUT_SECONDS,
+            cwd=workdir.name,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if done.returncode != 0:
             raise RuntimeError(
@@ -251,7 +291,12 @@ def make_ask(family):
 
 
 def read_documents(paths):
-    return {Path(p).stem: Path(p).read_text(encoding="utf-8") for p in paths}
+    """Document texts keyed by file stem, widened by folder names where stems clash."""
+    paths = [Path(p) for p in paths]
+    return {
+        key: path.read_text(encoding="utf-8-sig")
+        for path, key in zip(paths, review_keys(paths))
+    }
 
 
 def _main(argv=None):
@@ -278,20 +323,31 @@ def _main(argv=None):
         parser.error(str(error))
     if not args.documents:
         parser.error("--documents is required")
+    if args.k < 1:
+        parser.error("--k must be at least 1")
 
-    ideas = json.loads(Path(args.set).read_text(encoding="utf-8"))
+    ideas = json.loads(Path(args.set).read_text(encoding="utf-8-sig"))
     documents = read_documents(args.documents)
     cutoff = (
         args.cutoff if args.cutoff is not None else calibrate_cutoff(ideas, documents)
     )
-    ask = make_ask(args.family)
+    ask = make_ask(args.family) if any(m != "ranker" for m in methods) else None
+    out = Path(args.out)
     results, predictions = {}, {}
     for method in methods:
-        predictions[method] = run_method(
-            method, ideas, documents, ask, k=args.k, cutoff=cutoff
-        )
+        try:
+            predictions[method] = run_method(
+                method, ideas, documents, ask, k=args.k, cutoff=cutoff
+            )
+        except MethodFailed as failure:
+            out.mkdir(parents=True, exist_ok=True)
+            partial = out / f"partial-{args.family}-{method}.json"
+            partial.write_text(json.dumps(failure.rows, indent=2), encoding="utf-8")
+            raise MethodFailed(
+                f"{failure}; {len(failure.rows)} labelled ideas saved to {partial}",
+                failure.rows,
+            ) from failure
         results[method] = score_method(ideas, predictions[method])
-    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"predictions-{args.family}.json").write_text(
         json.dumps(predictions, indent=2), encoding="utf-8"
