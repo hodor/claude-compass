@@ -19,14 +19,17 @@ hermetic.
 `.compass/meta/practitioners.yaml`. With `--check` it prints one row per
 machine-readable URL, probed only when `--live` is also given: `reachable`
 for a 2xx answer on the same host, `redirected to <host>` for one that
-landed on another host, `unreachable: ...` otherwise. An unknown field exits
-1 naming the known fields.
+landed on another host, `unreachable: ...` otherwise; only http and https
+URLs are probed, any other scheme reads `not probed`. A project file line the
+parser cannot use is named on stderr with its line number. An unknown field
+exits 1 naming the known fields.
 """
 
 import json
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import sourceslib
@@ -159,6 +162,9 @@ def _read_field_option(args):
 def _probe_practitioner_url(url):
     """Verdict for one machine-readable URL: `reachable`, `redirected to
     <host>`, or `unreachable: ...`. Any failure is this URL's own verdict."""
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        return f"not probed: {scheme or 'no'} scheme"
     try:
         request = urllib.request.Request(url, headers={"User-Agent": sourceslib.USER_AGENT})
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -173,11 +179,14 @@ def _probe_practitioner_url(url):
 def _run_practitioners(args):
     """Print the merged practitioner list; with `--check`, one row per
     machine-readable URL, probed only when `--live` is also given."""
+    problems = []
     try:
-        practitioners = sourceslib.load_practitioners()
+        practitioners = sourceslib.load_practitioners(problems=problems)
     except (OSError, UnicodeDecodeError) as exc:
         sys.stderr.write(f"cannot read the practitioner list: {exc}\n")
         return 1
+    for problem in problems:
+        sys.stderr.write(f"project practitioners.yaml {problem}\n")
     wanted = _read_field_option(args)
     if wanted is None:
         fields = list(practitioners)
