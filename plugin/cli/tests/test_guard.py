@@ -386,5 +386,144 @@ class HookContractTests(GuardFixture):
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+from tests.test_review_notes import make_note, make_notes_body, make_send_body  # noqa: E402
+
+
+class UnderReviewSendRoundTests(GuardFixture):
+    """From a send handed on until Compass reports done, the documents of that
+    review are open to a subagent; before the send and after done they are the
+    human's."""
+
+    def setUp(self):
+        super().setUp()
+        (self.vault / ".obsidian").mkdir()
+        (self.vault / "plans").mkdir()
+        self.listed = [self.vault / "plans" / "PLAN-001-z.md",
+                       self.vault / "specs" / "SPEC-001-x.md",
+                       self.vault / "specs" / "SPEC-002-y.md"]
+        self.rels = [path.relative_to(self.vault).as_posix() for path in self.listed]
+        for path in self.listed:
+            path.write_text("# T\n\nbody\n", encoding="utf-8")
+        self.elsewhere = self.vault / "specs" / "SPEC-003-w.md"
+        self.elsewhere.write_text("# W\n\nbody\n", encoding="utf-8")
+        self.review_dir = self.vault / "tmp" / "review"
+        self.review_dir.mkdir(parents=True)
+        self.write_request("r7", self.rels)
+        self.write_request("r8", ["specs/SPEC-003-w.md"])
+
+    def write_request(self, rid, rels):
+        request = {"id": rid, "surface": "obsidian", "file": rels[0], "title": None, "return": True,
+                   "commit": "abc", "revisable": True}
+        if len(rels) > 1:
+            request["files"] = [{"file": rel, "why": None} for rel in rels]
+        (self.review_dir / f"{rid}.request.json").write_text(json.dumps(request), encoding="utf-8")
+
+    def send(self, rid, n, taken):
+        (self.review_dir / f"{rid}.send.{n}.json").write_text(
+            json.dumps(make_send_body(rid, n, 0, self.rels[0])), encoding="utf-8")
+        if taken:
+            (self.review_dir / f"{rid}.send.{n}.taken").write_bytes(b"")
+
+    def report(self, rid, rels, state):
+        status = {"state": state, "text": "the note changes", "step": 2, "of": 5}
+        for index, rel in enumerate(rels):
+            (self.review_dir / f"{rid}.notes.{index}.json").write_text(
+                json.dumps(make_notes_body(rid, index, rel, [make_note("n1")], status=status)), encoding="utf-8")
+
+    def edits(self, path):
+        rel = path.relative_to(self.project).as_posix()
+        return {
+            "Write": {"file_path": str(path), "content": "# T\n\nbody\nmore\n"},
+            "Edit": {"file_path": rel, "old_string": "body", "new_string": "BODY"},
+            "MultiEdit": {"file_path": rel, "edits": []},
+        }
+
+    def assert_every_edit(self, path, allowed):
+        for tool, tool_input in self.edits(path).items():
+            with self.subTest(f"{path.name} {tool}"):
+                verdict = self.decide(tool, tool_input)
+                if allowed:
+                    self.assert_allowed(verdict)
+                else:
+                    self.assert_denied(verdict, "under review")
+
+    def test_the_documents_stay_the_humans_until_a_send_is_handed_on(self):
+        """Adversarial where: a notes file or a send that no waiter has
+        taken yet already opens the documents to the agent, so it writes into
+        an editor the human still holds."""
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=False)
+        self.send("r7", 1, taken=False)
+        self.report("r7", self.rels, "working")
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=False)
+
+    def test_a_taken_send_opens_every_document_of_its_review_and_no_other(self):
+        """Adversarial where: only the first listed document opens, the
+        round opens every review in the vault instead of the one that was
+        sent, or a tool other than Edit stays denied."""
+        self.send("r7", 1, taken=True)
+        self.report("r7", self.rels, "working")
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=True)
+        self.assert_every_edit(self.elsewhere, allowed=False)
+
+    def test_done_closes_the_round_and_a_new_taken_send_opens_the_next(self):
+        """Adversarial where: done leaves the documents open for good, a send
+        that is written but not taken after done opens them again, or the
+        next round's taken send does not reopen them."""
+        self.send("r7", 1, taken=True)
+        self.report("r7", self.rels, "done")
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=False)
+        self.send("r7", 2, taken=False)
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=False)
+        self.send("r7", 2, taken=True)
+        self.report("r7", self.rels, "working")
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=True)
+
+    def test_an_answered_request_frees_the_documents_whatever_the_round(self):
+        """Adversarial where: a round that never reached done keeps a
+        verdict's documents locked, or the verdict is ignored once a send
+        exists."""
+        self.send("r7", 1, taken=True)
+        self.report("r7", self.rels, "done")
+        (self.review_dir / "r7.verdict.json").write_text("{}", encoding="utf-8")
+        for path in self.listed:
+            self.assert_every_edit(path, allowed=True)
+
+    def run_hook(self, tool_name, tool_input, subagent):
+        payload = {"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_input": tool_input}
+        if subagent:
+            payload.update({"agent_id": "abc", "agent_type": "builder"})
+        sys.stdin = io.StringIO(json.dumps(payload))
+        self.addCleanup(setattr, sys, "stdin", sys.__stdin__)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = guard.run(["--hook"])
+        return code, out.getvalue()
+
+    def test_a_subagent_edit_is_allowed_in_the_round_denied_outside_it_and_the_main_agent_is_never_denied(self):
+        """Adversarial where: the round is applied to the main agent as a
+        denial before the send, or the hook prints a decision for an edit the
+        round allows."""
+        tool_input = self.edits(self.listed[1])["Edit"]
+
+        def decisions():
+            code, out = self.run_hook("Edit", tool_input, subagent=True)
+            subagent = json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else "allow"
+            return (code, subagent, self.run_hook("Edit", tool_input, subagent=False))
+
+        main_agent = (0, "")
+        self.assertEqual(decisions(), (0, "deny", main_agent), "before a send")
+        self.send("r7", 1, taken=True)
+        self.report("r7", self.rels, "working")
+        self.assertEqual(decisions(), (0, "allow", main_agent), "in the round")
+        self.report("r7", self.rels, "done")
+        self.assertEqual(decisions(), (0, "deny", main_agent), "after done")
+
+
 if __name__ == "__main__":
     unittest.main()
