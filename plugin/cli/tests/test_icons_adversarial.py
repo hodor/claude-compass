@@ -73,11 +73,11 @@ PLAN_PLACES = [
     ("waiting on you", place(f"{OBSIDIAN}/main.js", 'text: "Waits on you"'), "Waits on you"),
     ("approved", place(f"{OBSIDIAN}/main.js", '[["approved", "Approve"]'), "Approve"),
     ("approved", place(f"{OBSIDIAN}/main.js", 'state.sent ? `sent:'), "approved"),
-    ("approved", place(f"{VSCODE}/media/card.js", 'sentMark.textContent = f.sent'), "approved"),
+    ("approved", place(f"{VSCODE}/media/card.js", 'iconWord(sentMark, approved ? "compass-thumbs-up"'), "approved"),
     ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n      withIcon(agree, ICON.approved);\n      const change = buttons.createEl("button", { text: "Change" });\n      withIcon(change, ICON.needsChanges);\n      const note = act.createEl("textarea", {\n        cls: "compass-choice-note"'), "Agree"),
     ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n    withIcon(agree, ICON.approved);\n    const change = buttons.createEl("button", { text: "Change" });\n    withIcon(change, ICON.needsChanges);\n    const note = act.createEl("textarea", {\n      cls: "compass-decision-note"'), "Agree"),
     ("note", place(f"{OBSIDIAN}/main.js", '"1 note" : "no note"'), "1 note"),
-    ("note", place(f"{VSCODE}/media/card.js", 'f.hasNote ? "1 note"'), "1 note"),
+    ("note", place(f"{VSCODE}/media/card.js", 'if (f.hasNote) iconWord(count'), "1 note"),
     ("confidence high", place(f"{OBSIDIAN}/main.js", 'const CONFIDENCES ='), "high"),
     ("read", place(f"{OBSIDIAN}/main.js", 'state.read ? "read" : "unread"'), "unread"),
     ("passed", place("plugin/cli/commands/doctor.py", 'OK, WARN, FAIL ='), "OK"),
@@ -196,7 +196,7 @@ def test_needs_changes_shows_wherever_approved_shows_a_verdict():
     verdict_places = {
         place(f"{OBSIDIAN}/main.js", '[["approved", "Approve"]'),
         place(f"{OBSIDIAN}/main.js", 'state.sent ? `sent:'),
-        place(f"{VSCODE}/media/card.js", 'sentMark.textContent = f.sent'),
+        place(f"{VSCODE}/media/card.js", 'iconWord(sentMark, approved ? "compass-thumbs-up"'),
     }
     missing = verdict_places - set(by_word["needs changes"]["shows"])
     assert not missing, f"needs changes lacks {sorted(missing)}"
