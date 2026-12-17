@@ -12,7 +12,9 @@ by response content, not status code alone.
 """
 
 import os
+import json
 import re
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -102,27 +104,110 @@ def load_sources():
     return parse_sources(text)
 
 
+REDACTION_MARK = "[redacted]"
+
+# A key shorter than this is not redacted piece by piece when it holds a
+# control character, so a stray fragment cannot blank ordinary words.
+_MIN_PIECE = 4
+
+
+def _has_control_character(value):
+    """True when `value` holds a control character (a line break, a NUL,
+    DEL, a C1 control), which a header or query string cannot carry."""
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def read_key_state(name):
+    """`set`, `missing` or `malformed` for the free API key held in the
+    environment variable `name`. A blank or whitespace-only value is
+    `missing`; a value holding a control character is `malformed` and is
+    never used in a request."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return "missing"
+    if _has_control_character(value):
+        return "malformed"
+    return "set"
+
+
 def api_key(name):
-    """The free API key held in the environment variable `name`, read at
-    call time from the process environment and nowhere else. A blank or
-    whitespace-only value counts as missing and returns `""`."""
+    """The usable free API key held in the environment variable `name`,
+    read at call time from the process environment and nowhere else. A
+    blank, whitespace-only or malformed (control-character) value counts as
+    missing and returns `""`."""
+    if read_key_state(name) != "set":
+        return ""
     return os.environ.get(name, "").strip()
 
 
 _environment_key = api_key
 
 
-def _get_request(url, params=None, headers=None):
+def list_key_env_names():
+    """The environment variable names the catalog's `key_env` fields
+    declare, in catalog order."""
+    try:
+        entries = load_sources().get("sources", [])
+    except Exception:
+        return ()
+    return tuple(e["key_env"] for e in entries if e.get("key_env"))
+
+
+def _redaction_forms(value):
+    """Every spelling of `value` an error text can quote: as is, as a
+    Python or JSON string body, percent-encoded, and, for a value holding a
+    control character, each piece between the control characters."""
+    forms = {
+        value,
+        repr(value)[1:-1],
+        json.dumps(value)[1:-1],
+        urllib.parse.quote(value, safe=""),
+        urllib.parse.quote_plus(value),
+    }
+    if _has_control_character(value):
+        for piece in re.split(r"[\x00-\x1f\x7f-\x9f]+", value):
+            piece = piece.strip()
+            if len(piece) >= _MIN_PIECE:
+                forms.add(piece)
+    return forms
+
+
+def redact_keys(text, environ=None, names=None):
+    """`text` with every set key value replaced by `REDACTION_MARK`. The
+    values come from `environ` (the process environment when omitted) under
+    `names` (the catalog's `key_env` names when omitted). Every error text
+    this module's callers print or write goes through here."""
+    text = text if isinstance(text, str) else str(text)
+    source = environ if isinstance(environ, dict) else os.environ
+    forms = set()
+    for name in (names if names is not None else list_key_env_names()):
+        raw = source.get(name, "")
+        if not isinstance(raw, str):
+            continue
+        for value in (raw, raw.strip()):
+            if value:
+                forms |= _redaction_forms(value)
+    for form in sorted(forms, key=len, reverse=True):
+        if form:
+            text = text.replace(form, REDACTION_MARK)
+    return text
+
+
+def _get_request(url, params=None, headers=None, private_headers=None):
     """Build a GET `Request` for `url`, with `params` URL-encoded and a
-    Compass user agent attached. Building the request is this module's
-    job; issuing it and classifying the response belongs to `compass
-    sources --check`."""
+    Compass user agent attached. `private_headers` ride on this request
+    only: a redirect to another URL does not carry them. Building the
+    request is this module's job; issuing it and classifying the response
+    belongs to `compass sources --check`."""
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
     merged_headers = {"User-Agent": USER_AGENT}
     if headers:
         merged_headers.update(headers)
-    return urllib.request.Request(url, headers=merged_headers)
+    request = urllib.request.Request(url, headers=merged_headers)
+    for name, value in (private_headers or {}).items():
+        request.add_unredirected_header(name, value)
+    return request
 
 
 def fetch_crossref(query="test", mailto=None):
@@ -184,16 +269,20 @@ def fetch_github(query="test"):
 def fetch_semantic_scholar(query="test", api_key=None):
     """Semantic Scholar paper search - keyless calls work but are
     throttled after the first. A key, from the `api_key` argument or else
-    `SEMANTIC_SCHOLAR_API_KEY`, is sent in the `x-api-key` header, as
+    `SEMANTIC_SCHOLAR_API_KEY`, is sent in the `x-api-key` header of that
+    request alone, never on a redirect, as
     https://www.semanticscholar.org/product/api documents, and raises the
-    floor to a guaranteed 1 req/sec."""
+    floor to a guaranteed 1 req/sec. A key holding a control character is
+    not sent."""
     explicit = api_key.strip() if isinstance(api_key, str) else ""
     key = explicit or _environment_key("SEMANTIC_SCHOLAR_API_KEY")
-    headers = {"x-api-key": key} if key else None
+    if _has_control_character(key):
+        key = ""
+    private = {"x-api-key": key} if key else None
     return _get_request(
         "https://api.semanticscholar.org/graph/v1/paper/search",
         params={"query": query, "limit": "1"},
-        headers=headers,
+        private_headers=private,
     )
 
 

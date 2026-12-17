@@ -58,6 +58,21 @@ def classify_response(status, content_type, body):
     return "reachable"
 
 
+def _keyed_verdict(entry, status):
+    """The verdict a status code alone decides for an entry carrying a key
+    (`key_env`): `rate limited` for HTTP 429, and `key rejected` for HTTP
+    401 or 403 when a usable key was sent. None leaves the verdict to the
+    body's shape."""
+    env_name = entry.get("key_env")
+    if not env_name:
+        return None
+    if status == 429:
+        return "rate limited"
+    if status in (401, 403) and sourceslib.read_key_state(env_name) == "set":
+        return "key rejected"
+    return None
+
+
 def _probe(entry):
     """Call the entry's dedicated retriever for a request, issue it, and
     classify the response body. A retriever that requires a subject
@@ -65,7 +80,8 @@ def _probe(entry):
     raises `TypeError` for a missing positional. Any failure along the way -
     a network error, a timeout, a second `TypeError` from a retriever needing
     more than one argument - becomes this entry's own error row rather than
-    aborting the rows for every other entry still to print."""
+    aborting the rows for every other entry still to print. An error text
+    passes through `sourceslib.redact_keys` before it is returned."""
     retriever = sourceslib.RETRIEVERS.get(entry.get("retriever"))
     if retriever is None:
         return "error: no retriever registered"
@@ -90,19 +106,21 @@ def _probe(entry):
             content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
             body = exc.read().decode("utf-8", errors="replace")
     except Exception as exc:
-        return f"error: {exc}"
-    return classify_response(status, content_type, body)
+        return sourceslib.redact_keys(f"error: {exc}")
+    return _keyed_verdict(entry, status) or classify_response(
+        status, content_type, body)
 
 
 def _key_cell(entry):
-    """The key column of an entry's row: `key: set` or `key: missing`
-    followed by the free-key page named in `key_requirement`, for an entry
-    carrying `key_env`; empty for any other entry. Only whether the
-    variable holds a value is printed, never the value."""
+    """The key column of an entry's row: `key: set`, `key: missing` or
+    `key: malformed` (a value holding a control character, which is never
+    sent) followed by the free-key page named in `key_requirement`, for an
+    entry carrying `key_env`; empty for any other entry. Only the state of
+    the variable is printed, never the value."""
     env_name = entry.get("key_env")
     if not env_name:
         return ""
-    state = "set" if sourceslib.api_key(env_name) else "missing"
+    state = sourceslib.read_key_state(env_name)
     page = KEY_PAGE.search(entry.get("key_requirement", ""))
     return f"key: {state} {page.group(0)}" if page else f"key: {state}"
 

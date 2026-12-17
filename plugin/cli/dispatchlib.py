@@ -102,6 +102,7 @@ import planlib
 import pricelib
 import proctree
 import routinglib
+import sourceslib
 import stationlib
 import vaultlib
 
@@ -1019,6 +1020,13 @@ def prepare_worktree(project_root, dispatch, head=None):
     return {"path": target, "repo": top, "head": commit}
 
 
+def redact_child_output(text, environ=None):
+    """`text` with the value of each forwarded research-source key replaced
+    by the redaction mark, so a child that quotes a keyed request URL or
+    header never puts the key in a report, a route record or the terminal."""
+    return sourceslib.redact_keys(text, environ=environ, names=RESEARCH_KEY_ENV)
+
+
 def build_environment(family, base=None, agent=None):
     """The environment an isolated child of `family` running `agent` gets.
 
@@ -1157,6 +1165,8 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
             break
         result = launch_once(
             argv, child_cwd, build_environment(family, environ, name), timeout)
+        result["stdout"] = redact_child_output(result.get("stdout", ""), environ)
+        result["stderr"] = redact_child_output(result.get("stderr", ""), environ)
         scope = None
         if result["outcome"] == OUTCOME_OK:
             scope = scope_check(child_cwd, task, plan=plan, files=files)
