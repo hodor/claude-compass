@@ -1,0 +1,67 @@
+# Practitioner sources per field.
+#
+# One list per field. A field header sits at zero indent; each source row is
+# `  - name: "..."` with its other fields four spaces in, one per line.
+#
+# kinds:        what the source publishes
+# home:         the source's front page
+# machine:      space-separated URLs that return data, probed by
+#               `compass sources --practitioners --check --live`
+# forms:        what those URLs give a research run
+# tested:       result of the retrieval that found the URLs, optionally
+#               after its ISO date
+# note:         limits a researcher must know
+#
+# A project changes this list in `.compass/meta/practitioners.yaml`: a row adds
+# a source by name, a row with `remove: true` drops a shipped one.
+
+ai-engineering:
+  - name: "AI Engineer"
+    kinds: "talks, transcripts, conference schedule"
+    home: "https://ai.engineer/"
+    machine: "https://ai.engineer/api/data/talks?format=json https://ai.engineer/api/data/talks?format=csv https://ai.engineer/llms.txt"
+    forms: "JSON and CSV collections of talks, an llms.txt index of the talk library and its transcript index, and a Markdown page per talk by appending .md to the talk URL"
+    tested: "reachable"
+    note: "transcripts are automated and can contain errors"
+  - name: "HumanLayer"
+    kinds: "blog, agent prompts"
+    home: "https://www.humanlayer.dev/blog"
+    machine: "https://raw.githubusercontent.com/humanlayer/humanlayer/main/apps/riptide-pi-extension/skills/create-research/SKILL.md"
+    forms: "raw Markdown research and planning prompts in the public repository"
+    tested: "reachable"
+    note: "the blog is read as HTML; prompt locations move between repository versions"
+  - name: "Anthropic"
+    kinds: "engineering blog, research blog, API documentation, cookbook"
+    home: "https://www.anthropic.com/research"
+    machine: "https://platform.claude.com/llms.txt https://www.anthropic.com/sitemap.xml"
+    forms: "llms.txt index of the API documentation and a sitemap of the site"
+    tested: "reachable"
+    note: "no feed or talk transcript was found"
+  - name: "OpenAI"
+    kinds: "launch articles, help articles, cookbook, API documentation"
+    home: "https://openai.com/news/"
+    machine: "https://developers.openai.com/cookbook/llms.txt https://openai.com/news/rss.xml"
+    forms: "llms.txt index of the cookbook with a Markdown twin of each recipe, and an RSS feed of the news"
+    tested: "reachable"
+    note: "cookbook.openai.com/llms.txt moved to developers.openai.com; the archived Deep Research recipe is marked archived"
+  - name: "DeepSeek"
+    kinds: "API documentation, release posts, technical reports"
+    home: "https://api-docs.deepseek.com/"
+    machine: "https://api-docs.deepseek.com/sitemap.xml"
+    forms: "sitemap of the API documentation; each page offers a Markdown copy control"
+    tested: "reachable"
+    note: "no feed or transcript was found"
+  - name: "Google DeepMind"
+    kinds: "papers, blog, Gemini API documentation, ADK documentation, talks"
+    home: "https://deepmind.google/research/publications/"
+    machine: "https://aistudio.google.com/llms.txt https://adk.dev/llms.txt https://deepmind.google/blog/rss.xml"
+    forms: "llms.txt index of the Gemini API documentation with a Markdown page per documentation page, llms.txt index of the ADK documentation, and an RSS feed of the blog"
+    tested: "reachable"
+    note: "ai.google.dev/gemini-api/docs/llms.txt moved to aistudio.google.com"
+  - name: "Cursor"
+    kinds: "blog, rules and memories documentation, talks and podcasts"
+    home: "https://cursor.com/blog"
+    machine: "https://cursor.com/sitemap.xml https://cursor.com/llms.txt"
+    forms: "sitemap of the site; the llms.txt URL answers on another host"
+    tested: "reachable"
+    note: "the documentation pages moved to another host; read the blog on cursor.com"

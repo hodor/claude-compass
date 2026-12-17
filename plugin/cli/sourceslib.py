@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import vaultlib
+
 # A section header sits at zero indent (`sources:` or `do_not_try:`); each
 # row starts `  - name: "..."` two spaces in, and every other field of that
 # row is `    key: value` four spaces in - one section, one row, one field
@@ -35,8 +37,10 @@ USER_AGENT = "Mozilla/5.0 (compass-research)"
 
 def _unquote(value):
     """Strip a trailing `#` comment sitting outside any quoted span, then
-    strip one layer of matching quotes from what remains. A `#` reached
-    while inside a quoted span is part of the value, not a comment."""
+    strip one layer of matching quotes from what remains. A comment starts
+    at a `#` that opens the value or follows whitespace; a `#` reached while
+    inside a quoted span, or glued to the text before it (a URL fragment),
+    is part of the value."""
     value = value.strip()
     in_quotes = False
     quote_char = None
@@ -48,7 +52,7 @@ def _unquote(value):
         elif ch in "\"'":
             in_quotes = True
             quote_char = ch
-        elif ch == "#":
+        elif ch == "#" and (i == 0 or value[i - 1].isspace()):
             comment_at = i
             break
     if comment_at is not None:
@@ -102,6 +106,161 @@ def load_sources():
     path = Path(__file__).resolve().parent / "sources.yaml"
     text = path.read_text(encoding="utf-8")
     return parse_sources(text)
+
+
+FIELD_HEADER = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_-]*):[ \t]*(?:#.*)?$')
+
+PRACTITIONER_KEYS = (
+    "name", "kinds", "home", "forms", "machine", "tested", "note", "remove",
+)
+
+
+def parse_practitioners(text, problems=None):
+    """Parse the `practitioners.yaml` shape: one list per field.
+
+    Returns `{field: [row, ...]}` in file order, each row a dict of its
+    `name` and whatever fields its lines carried. A field header sits at zero
+    indent (an optional `# comment` may follow the colon), a row starts
+    `  - name: "..."`, and every other field is `    key: value` four spaces
+    in. A `remove` value is read as a boolean: only the text `true` (any
+    case) is true, so `remove: false` keeps the row. A leading byte-order
+    mark is ignored.
+
+    A line the parser cannot use never reaches another field or row: when
+    `problems` is a list, each such line appends `(line number, reason)` to
+    it, and the lines under a rejected header or row line are skipped. A key
+    outside `PRACTITIONER_KEYS` is reported and kept on its row.
+    """
+    result = {}
+    field = None
+    entry = None
+    discarding = False
+
+    def report(number, reason):
+        if problems is not None:
+            problems.append((number, reason))
+
+    def flush():
+        nonlocal entry
+        if entry is not None and field is not None:
+            result[field].append(entry)
+        entry = None
+
+    for number, line in enumerate(text.lstrip("\ufeff").splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        header = FIELD_HEADER.match(line)
+        if header:
+            flush()
+            field = header.group(1)
+            result.setdefault(field, [])
+            discarding = False
+            continue
+        if not line[0].isspace():
+            flush()
+            field = None
+            discarding = True
+            report(number, f"not a field header: {line.strip()}")
+            continue
+        row = ROW_START.match(line)
+        if row:
+            flush()
+            if field is None:
+                discarding = True
+                report(number, "row outside any field")
+                continue
+            discarding = False
+            entry = {"name": _unquote(row.group(1))}
+            continue
+        pair = FIELD.match(line)
+        if pair:
+            if discarding:
+                continue
+            if entry is None:
+                report(number, "key outside any row")
+                continue
+            key = pair.group(1)
+            value = _unquote(pair.group(2))
+            if key == "remove":
+                value = value.lower() == "true"
+            elif key not in PRACTITIONER_KEYS:
+                report(number, f"unknown key '{key}'")
+            entry[key] = value
+            continue
+        reason = ("indented with a tab" if "\t" in line[:len(line) - len(line.lstrip())]
+                  else "line not recognised")
+        if line.lstrip().lstrip("\t").startswith("- "):
+            flush()
+            discarding = True
+        report(number, f"{reason}: {line.strip()}")
+    flush()
+    return result
+
+
+def merge_practitioners(shipped, project):
+    """The shipped lists with a project's changes applied, as new objects.
+    A project row naming a shipped source with `remove: true` drops it, and
+    one naming no shipped source drops nothing. Any other project row adds
+    its source, or sets its fields on the shipped source of that name. A
+    field only the project adds a source to becomes a field of its own; a
+    field the project only removes from is not created."""
+    merged = {name: [dict(row) for row in rows] for name, rows in shipped.items()}
+    for field, rows in project.items():
+        for row in rows:
+            target = merged.get(field)
+            existing = None
+            if target is not None:
+                existing = next((r for r in target if r["name"] == row["name"]), None)
+            if row.get("remove") is True:
+                if existing is not None:
+                    target.remove(existing)
+                continue
+            fields = {k: v for k, v in row.items() if k != "remove"}
+            if existing is not None:
+                existing.update(fields)
+            else:
+                merged.setdefault(field, []).append(fields)
+    return merged
+
+
+def load_practitioners(project_file=None, problems=None):
+    """The shipped `practitioners.yaml` next to this module, merged with the
+    project's `.compass/meta/practitioners.yaml` when one exists. The files
+    are read on every call, and the shipped file is never written. When
+    `problems` is a list, each project-file line the parser cannot use
+    appends a `line N: reason` string to it."""
+    shipped_path = Path(__file__).resolve().parent / "practitioners.yaml"
+    shipped = parse_practitioners(shipped_path.read_text(encoding="utf-8"))
+    if project_file is None:
+        try:
+            project_file = vaultlib.find_vault_root() / "meta" / "practitioners.yaml"
+        except FileNotFoundError:
+            project_file = None
+    if project_file is None or not Path(project_file).is_file():
+        return shipped
+    found = []
+    project = parse_practitioners(
+        Path(project_file).read_text(encoding="utf-8"), found)
+    if problems is not None:
+        problems.extend(f"line {number}: {reason}" for number, reason in found)
+    return merge_practitioners(shipped, project)
+
+
+def _comparable_host(url):
+    """The host of `url`, lower case and without a leading `www.`."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def classify_practitioner_probe(requested_url, final_url, status):
+    """`reachable` for a 2xx answer that stayed on the requested host,
+    `redirected to <host>` for a 2xx answer that landed on another host, and
+    `unreachable: HTTP <status>` for any other status."""
+    if not 200 <= status < 300:
+        return f"unreachable: HTTP {status}"
+    if _comparable_host(final_url) != _comparable_host(requested_url):
+        return f"redirected to {urllib.parse.urlsplit(final_url).hostname}"
+    return "reachable"
 
 
 REDACTION_MARK = "[redacted]"
