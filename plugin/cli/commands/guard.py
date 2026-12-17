@@ -19,6 +19,10 @@ belongs to the human until the verdict: a subagent's Write or Edit to it is
 denied, since Obsidian merges an outside write into the open editor. From a
 send a waiter has handed on until a notes file of the review reports `done`,
 the review's documents are open to a subagent (`reviewlib.send_round_open`).
+The files under `.compass/tmp/review/` belong to the review surface and to
+`compass review`: a subagent's Write or Edit to any of them is denied. A
+shell command that writes them is not parsed beyond what the Bash rules
+already read.
 """
 
 import json
@@ -382,12 +386,37 @@ def _review_reason(tool_input, project_root):
     )
 
 
+def _review_files_reason(tool_input, project_root):
+    """The denial for a Write or Edit to a file under `.compass/tmp/review/`:
+    the request, send, marker, notes and verdict files there belong to the
+    human's review surface and to `compass review`; a subagent replies with
+    `compass review --reply` and never writes them."""
+    file_path = tool_input.get("file_path") or ""
+    if not file_path:
+        return None
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path(project_root) / path
+    try:
+        inside = path.resolve().is_relative_to(
+            reviewlib.review_dir(Path(project_root) / ".compass").resolve())
+    except (OSError, ValueError):
+        return None
+    if not inside:
+        return None
+    return (
+        f"compass guard: {_posix(path)} belongs to a review surface; the files under "
+        f".compass/tmp/review/ are written by the human's page and `compass review`. "
+        f"Answer a note with `compass review --reply`."
+    )
+
+
 def decide(tool_name, tool_input, project_root):
     """Return (denied, reason) for one tool call."""
     tool_input = tool_input or {}
     reason = None
     if tool_name in {"Write", "Edit", "MultiEdit"}:
-        reason = _review_reason(tool_input, project_root)
+        reason = _review_files_reason(tool_input, project_root) or _review_reason(tool_input, project_root)
         if reason:
             return (True, reason)
     if tool_name == "Bash":

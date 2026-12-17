@@ -699,7 +699,7 @@ def read_json(path):
     """The parsed object at `path`, or None when absent or not yet a whole
     JSON object (the surface may be mid-write)."""
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
@@ -1179,38 +1179,76 @@ def _turn(path):
 def _change_notes(path, change):
     """Read the whole notes file at `path` under its turn, apply `change(body)`
     and write it back whole."""
-    with _turn(path):
-        for attempt in range(READ_TRIES):
-            body = read_notes(path)
-            if body is not None or attempt == READ_TRIES - 1:
-                break
-            time.sleep(0.02)
-        if body is None:
-            raise NotesError(f"{path.name} is absent or not yet whole")
-        change(body)
-        _write_whole(path, body)
+    _change_all([(path, change)])
+
+
+def _read_whole(path):
+    """The notes body at `path`, read again a few times while it is not yet
+    whole; NotesError when it stays absent or torn."""
+    for attempt in range(READ_TRIES):
+        body = read_notes(path)
+        if body is not None or attempt == READ_TRIES - 1:
+            break
+        time.sleep(0.02)
+    if body is None:
+        raise NotesError(f"{path.name} is absent or not yet whole")
+    return body
+
+
+def _change_all(changes):
+    """Apply `change(body)` to each `(path, change)` as one command: every
+    file's turn is held and every file is read and changed before the first is
+    written, so a file that cannot be read leaves all of them as they were."""
+    with contextlib.ExitStack() as held:
+        for path, _ in sorted(changes, key=lambda item: str(item[0])):
+            held.enter_context(_turn(path))
+        bodies = []
+        for path, change in changes:
+            body = _read_whole(path)
+            change(body)
+            bodies.append((path, body))
+        for path, body in bodies:
+            _write_whole(path, body)
+
+
+def _moment(text):
+    """The UTC datetime of an ISO time text (a naive time is read as UTC), or
+    None when `text` is not one."""
+    try:
+        when = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when.astimezone(timezone.utc)
+
+
+def _time_order(message):
+    """The sort key of a message: one whose time is not a readable ISO time
+    first, by its text, then the rest by the moment they name."""
+    at = message.get("at") if isinstance(message, dict) else None
+    moment = _moment(at)
+    if moment is None:
+        return (0, datetime.min.replace(tzinfo=timezone.utc), str(at or ""))
+    return (1, moment, "")
 
 
 def merge_messages(*lists):
-    """The union of message lists keyed by author and time, in time order; no
-    message of any list is dropped."""
-    merged = {}
-    for messages in lists:
+    """The union of message lists in time order. Every message of the first
+    list is kept as it is; a message of a later list is added unless an equal
+    one is already there. Messages of one time keep the order they arrived in."""
+    merged = []
+    for position, messages in enumerate(lists):
         for message in messages:
-            if isinstance(message, dict):
-                merged.setdefault((message.get("author"), message.get("at")), message)
-    return sorted(merged.values(), key=lambda m: str(m.get("at") or ""))
+            if position == 0 or message not in merged:
+                merged.append(message)
+    return sorted(merged, key=_time_order)
 
 
 def _stamp_after(messages):
     """An ISO time later than every message in `messages` and not before now."""
     stamp = datetime.now(timezone.utc)
     for message in messages:
-        try:
-            latest = datetime.fromisoformat(message["at"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if latest.tzinfo is not None and latest >= stamp:
+        latest = _moment(message.get("at")) if isinstance(message, dict) else None
+        if latest is not None and latest >= stamp:
             stamp = latest + timedelta(microseconds=1)
     return stamp.isoformat(timespec="microseconds")
 
@@ -1258,9 +1296,8 @@ def set_progress(request_path, state, text, step=None, of=None):
     files = notes_files(request_path)
     if not files:
         raise NotesError("this review has no notes file yet")
-    status = {"state": state, "text": text, "step": step, "of": of}
-    for _, path in files:
-        _change_notes(path, lambda body: body.update(status=dict(status)))
+    status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path)}
+    _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
 
 
 def _sentences(text):
@@ -1293,9 +1330,8 @@ def set_tour(request_path, steps):
         if len(_sentences(step["text"])) > TOUR_STEP_SENTENCES:
             raise NotesError(f"tour step {number} has more than {TOUR_STEP_SENTENCES} sentences")
         clean.append({"note": step["note"], "text": step["text"].strip()})
-    for _, path in files:
-        mine = [step for step in clean if owner[step["note"]] == path]
-        _change_notes(path, lambda body, mine=mine: body.update(tour=mine))
+    _change_all([(path, lambda body, mine=[step for step in clean if owner[step["note"]] == path]: body.update(tour=mine))
+                 for _, path in files])
 
 
 def propose_move(request_path, note_id, card_id):
@@ -1351,18 +1387,39 @@ def next_send(request_path):
     return None
 
 
+def _newest_taken_send(request_path):
+    """The number of the newest send a waiter has handed on, 0 when none."""
+    return max((n for n, path, _ in send_files(request_path) if marker_of(path).exists()), default=0)
+
+
+def _is_done_after_last_send(request_path, path, body, newest):
+    """Whether the status in the notes file `path` is `done` and was written
+    after the newest taken send. A status records `after_send`, the newest
+    taken send when it was written; one without it is judged by the file's
+    time against the marker of that send."""
+    status = body.get("status") if body else None
+    if not isinstance(status, dict) or status.get("state") != "done":
+        return False
+    seen = status.get("after_send")
+    if isinstance(seen, int) and not isinstance(seen, bool):
+        return seen >= newest
+    try:
+        marker = next(marker_of(p) for n, p, _ in send_files(request_path) if n == newest)
+        return path.stat().st_mtime_ns >= marker.stat().st_mtime_ns
+    except (OSError, StopIteration):
+        return True
+
+
 def send_round_open(request_path):
     """Whether a send round is on: a waiter has handed a send on and no notes
-    file of the review reports `done`. In a round the review's documents are
-    open to a subagent."""
-    if not any(marker_of(path).exists() for _, path, _ in send_files(request_path)):
+    file of the review reports `done` since the newest one handed on. In a
+    round the review's documents are open to a subagent; a new taken send
+    opens the next round."""
+    newest = _newest_taken_send(request_path)
+    if newest == 0:
         return False
-    for _, path in notes_files(request_path):
-        body = read_notes(path)
-        status = body.get("status") if body else None
-        if isinstance(status, dict) and status.get("state") == "done":
-            return False
-    return True
+    return not any(_is_done_after_last_send(request_path, path, read_notes(path), newest)
+                   for _, path in notes_files(request_path))
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):

@@ -710,7 +710,7 @@ def _notes_command(request_id, action):
 def _tour(request_id, steps_file):
     def action(request_path):
         try:
-            steps = json.loads(Path(steps_file).read_text(encoding="utf-8"))
+            steps = json.loads(Path(steps_file).read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             raise reviewlib.NotesError(f"cannot read the steps from {steps_file}: {exc}")
         reviewlib.set_tour(request_path, steps)
