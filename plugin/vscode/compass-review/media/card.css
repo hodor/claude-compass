@@ -250,5 +250,5 @@ textarea:focus {
 
 .icon {
   flex: none;
-  color: var(--vscode-icon-foreground);
+  color: var(--vscode-icon-foreground, currentColor);
 }

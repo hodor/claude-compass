@@ -21,31 +21,54 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
+  const SHAPE_TAGS = new Set(["path", "circle", "ellipse", "line", "polyline", "polygon", "rect"]);
+  const GEOMETRY_ATTRS = new Set(["d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "points", "width", "height"]);
+  const STROKE_ATTRS = new Set(["stroke-width", "stroke-linecap", "stroke-linejoin"]);
+  const ROOT_ATTRS = new Set(["xmlns", "viewBox"]);
+  const PAINT_WORDS = new Set(["currentColor", "none"]);
+
+  function attributeAllowed(tag, name, value) {
+    if (name === "fill" || name === "stroke") return PAINT_WORDS.has(value);
+    if (STROKE_ATTRS.has(name)) return true;
+    return tag === "svg" ? ROOT_ATTRS.has(name) : GEOMETRY_ATTRS.has(name);
+  }
+
   // Builds the icon `name` from the markup in media/icons.js with createElementNS,
-  // one element per tag, so no markup is ever parsed into the page. Returns null
-  // when the icon is not defined.
+  // one element per tag, so no markup is ever parsed into the page. Only the svg
+  // root and the shape elements an icon template uses are built, each with the
+  // geometry and stroke attributes the template uses and paint limited to
+  // currentColor or none; any other element is dropped with everything inside it.
+  // Returns null when the icon is not defined or is not a string.
   function icon(name, size) {
-    const markup = (globalThis.COMPASS_ICONS || {})[name];
-    if (!markup) return null;
-    let root = null;
+    const table = globalThis.COMPASS_ICONS;
+    const markup = table && typeof table === "object" ? table[name] : null;
+    if (typeof markup !== "string" || !markup) return null;
+    let svg = null;
     const stack = [];
     for (const tag of markup.matchAll(/<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g)) {
       if (tag[1]) {
         stack.pop();
         continue;
       }
-      const node = document.createElementNS(SVG_NS, tag[2]);
-      for (const attr of tag[3].matchAll(/([\w:-]+)="([^"]*)"/g)) node.setAttribute(attr[1], attr[2]);
-      if (stack.length) stack[stack.length - 1].append(node);
-      else root = node;
+      const parent = stack.length ? stack[stack.length - 1] : null;
+      const wanted = svg === null && stack.length === 0 ? tag[2] === "svg" : parent !== null && SHAPE_TAGS.has(tag[2]);
+      let node = null;
+      if (wanted) {
+        node = document.createElementNS(SVG_NS, tag[2]);
+        for (const attr of tag[3].matchAll(/([\w:-]+)="([^"]*)"/g)) {
+          if (attributeAllowed(tag[2], attr[1], attr[2])) node.setAttribute(attr[1], attr[2]);
+        }
+        if (parent) parent.append(node);
+        else svg = node;
+      }
       if (!tag[4]) stack.push(node);
     }
-    if (!root) return null;
-    root.setAttribute("width", String(size));
-    root.setAttribute("height", String(size));
-    root.setAttribute("class", "icon");
-    root.setAttribute("aria-hidden", "true");
-    return root;
+    if (!svg) return null;
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    return svg;
   }
 
   // Fills `target` with the icon `name` beside `word`; the word alone when the icon is missing.
