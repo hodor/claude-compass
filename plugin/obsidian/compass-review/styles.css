@@ -326,27 +326,6 @@
   font-size: var(--font-ui-smaller);
 }
 
-.compass-dot {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
-  background: var(--background-modifier-border);
-}
-
-.compass-dot.is-done {
-  background: var(--color-green);
-}
-
-.compass-dot.is-ready {
-  background: rgba(var(--color-blue-rgb), 0.45);
-}
-
-.compass-dot.is-later {
-  background: transparent;
-  border: 1px dashed var(--text-faint);
-}
-
 .compass-graph-scroll,
 .compass-task-scroll {
   overflow: auto;
@@ -1048,4 +1027,33 @@ button.compass-conf-filter.is-on {
 
 .compass-review-card.is-collapsed > :not(.compass-review-slim) {
   display: none;
+}
+
+.compass-icon {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin-right: 5px;
+  color: inherit;
+}
+
+.compass-icon .svg-icon {
+  width: var(--icon-s);
+  height: var(--icon-s);
+}
+
+.compass-icon.is-done {
+  color: var(--color-green);
+}
+
+.compass-icon.is-ready {
+  color: var(--color-blue);
+}
+
+.compass-icon.is-later {
+  color: var(--text-faint);
+}
+
+.compass-icon.is-waiting {
+  color: var(--color-orange);
 }
