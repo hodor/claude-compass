@@ -18,6 +18,7 @@
   --text-on-accent: #0b1118;
   --good: #62d68f;
   --bad: #ff8078;
+  --guess: #ffd166;
   --fs-body: 1.3rem;
   --fs-small: 1.05rem;
   --fs-head: 2.1rem;
@@ -57,17 +58,19 @@ a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outlin
 .deck-bar button:hover { border-color: var(--accent); }
 .deck-count { font-size: var(--fs-small); color: var(--muted); }
 nav.slides {
-  display: flex; gap: 0.5rem; overflow-x: auto;
+  display: flex; flex-wrap: wrap; gap: 0.4rem;
   padding: 0.6rem var(--gap);
   background: var(--bg);
   border-bottom: 1px solid var(--border);
 }
 nav.slides a {
-  flex: none; max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: none; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-small); text-decoration: none; color: var(--muted);
   padding: 0.3rem 0.7rem; border: 1px solid var(--border); border-radius: 0.5rem;
 }
-nav.slides a[aria-current="true"] { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+nav.slides .nav-label { display: none; }
+nav.slides a[aria-current="true"] { color: var(--on-accent); background: var(--accent); border-color: var(--accent); font-weight: 700; }
+nav.slides a[aria-current="true"] .nav-label { display: inline; }
 main { max-width: 78rem; margin: 0 auto; padding: var(--gap); }
 html.js .slide { display: none; }
 html.js .slide.on { display: block; }
@@ -106,6 +109,27 @@ article h2 { grid-area: head; margin: 0; font-size: var(--fs-head); line-height:
   display: inline-block; font-size: var(--fs-small); font-weight: 700;
   padding: 0.2rem 0.7rem; border: 2px solid var(--accent); border-radius: 0.4rem;
   color: var(--accent);
+}
+.decide {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1rem;
+  margin: 0 0 var(--gap); padding: 1rem 1.25rem;
+  background: var(--surface-2);
+  border: 3px solid var(--accent); border-left-width: 0.7rem; border-radius: 0.75rem;
+  font-size: var(--fs-doc); font-weight: 700; line-height: 1.3;
+}
+.decide-label {
+  font-size: var(--fs-small); letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 0.2rem 0.8rem; border-radius: 0.4rem;
+  color: var(--on-accent); background: var(--accent);
+}
+.decide-question { min-width: 0; }
+.guess {
+  display: inline-block; margin: 0.2rem 0 0.2rem 0.4rem; padding: 0.1rem 0.7rem;
+  font-size: var(--fs-small); color: var(--fg);
+  border: 2px dashed var(--guess); border-radius: 0.4rem;
+}
+.body .guess strong {
+  color: var(--guess); text-transform: uppercase; letter-spacing: 0.05em; margin-right: 0.4rem;
 }
 .src-title { font-size: var(--fs-small); color: var(--muted); margin-bottom: 0.25rem; }
 .sources { margin: 0; padding-left: 1.4rem; font-size: var(--fs-small); }
@@ -217,7 +241,17 @@ article h2 { grid-area: head; margin: 0; font-size: var(--fs-head); line-height:
   window.deckGoTo = goTo;
   window.deckCurrent = function () { return slides.length ? idOf(current) : null; };
 
-  var start = indexOf(window.location.hash.slice(1));
+  function hashId() {
+    var raw = window.location.hash.slice(1);
+    if (indexOf(raw) >= 0) return raw;
+    try {
+      return decodeURIComponent(raw);
+    } catch (error) {
+      return raw;
+    }
+  }
+
+  var start = indexOf(hashId());
   show(start >= 0 ? start : 0);
 })();
 </script>

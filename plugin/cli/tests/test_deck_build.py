@@ -124,7 +124,7 @@ def run_deck(project, *args, launcher=LAUNCHER):
     result = subprocess.run(
         [sys.executable, str(launcher), "deck", *args],
         cwd=str(project.root), env=clean_environment(project.root),
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     return Run(result.returncode, result.stdout, result.stderr,
                result.stdout + "\n" + result.stderr)
 
@@ -503,6 +503,28 @@ def test_a_card_list_builds_a_page_beside_its_record_that_passes_the_check(
     assert len(list_articles(parse_page(read_html(project)))) == count
 
 
+GUESS_WORDS = re.compile(r"\s*\[guess(?::([^\]]*))?\]\s*")
+
+
+def assert_paragraph_shown(paragraph, scope, scope_text):
+    """A paragraph is on the page word for word; a `[guess: words]` of it is a
+    marked element holding the label "Guess" and the words, never bracket
+    text."""
+    found = GUESS_WORDS.search(paragraph)
+    if not found:
+        assert paragraph in scope_text, paragraph
+        return
+    assert "[guess" not in scope_text.lower(), scope_text
+    sentence = paragraph[:found.start()].strip()
+    assert sentence in scope_text, sentence
+    words = squeeze(found.group(1) or "")
+    marks = [n for n in scope.walk()
+             if "guess" in n.attrs.get("class", "").split()]
+    assert any(re.search(r"\bGuess\b", squeeze(m.text()))
+               and words in squeeze(m.text()) for m in marks), (paragraph, [
+                   squeeze(m.text()) for m in marks])
+
+
 def test_the_overview_says_what_the_document_is_and_what_you_decide(built):
     """Adversarial where: the first slide shows a decision with no document
     named, drops the overview's own paragraphs, or the page title is not the
@@ -519,7 +541,7 @@ def test_the_overview_says_what_the_document_is_and_what_you_decide(built):
     assert overview["headline"] in first_text, first_text
     assert overview["headline"].startswith("You decide")
     for paragraph in overview["text"]:
-        assert paragraph in first_text, paragraph
+        assert_paragraph_shown(paragraph, first, first_text)
     assert find_article(first, "c-overview").attrs["data-part"] == "overview"
 
 
@@ -549,7 +571,7 @@ def test_every_card_opens_with_its_sentence_and_holds_its_picture(built):
                 assert item["label"] in body and item["text"] in body, item
                 assert body.index(item["label"]) < body.index(item["text"])
             else:
-                assert item in body, item
+                assert_paragraph_shown(item, article, body)
 
 
 def make_clones(base, parts):
@@ -1057,7 +1079,7 @@ def test_the_scripts_of_the_page_are_valid_javascript(built, tmp_path):
         target = tmp_path / ("page-script-%d.js" % index)
         write_text(target, code)
         result = subprocess.run([node, "--check", str(target)],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         assert result.returncode == 0, result.stderr
 
 
