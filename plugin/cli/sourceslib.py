@@ -11,6 +11,7 @@ that build the request a source-checking command executes and classifies
 by response content, not status code alone.
 """
 
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -101,6 +102,16 @@ def load_sources():
     return parse_sources(text)
 
 
+def api_key(name):
+    """The free API key held in the environment variable `name`, read at
+    call time from the process environment and nowhere else. A blank or
+    whitespace-only value counts as missing and returns `""`."""
+    return os.environ.get(name, "").strip()
+
+
+_environment_key = api_key
+
+
 def _get_request(url, params=None, headers=None):
     """Build a GET `Request` for `url`, with `params` URL-encoded and a
     Compass user agent attached. Building the request is this module's
@@ -125,12 +136,14 @@ def fetch_crossref(query="test", mailto=None):
 
 
 def fetch_openalex(query="test"):
-    """OpenAlex works search - CC0 metadata graph, keyless but
-    credit-metered per call."""
-    return _get_request(
-        "https://api.openalex.org/works",
-        params={"search": query, "per-page": "1"},
-    )
+    """OpenAlex works search - CC0 metadata graph. A key set in
+    `OPENALEX_API_KEY` is sent as the `api_key` query parameter, as
+    https://docs.openalex.org/api/authentication/ documents."""
+    params = {"search": query, "per-page": "1"}
+    key = _environment_key("OPENALEX_API_KEY")
+    if key:
+        params["api_key"] = key
+    return _get_request("https://api.openalex.org/works", params=params)
 
 
 def fetch_unpaywall(doi, email="compass-research@example.org"):
@@ -170,9 +183,13 @@ def fetch_github(query="test"):
 
 def fetch_semantic_scholar(query="test", api_key=None):
     """Semantic Scholar paper search - keyless calls work but are
-    throttled after the first; an `api_key` raises the floor to a
-    guaranteed 1 req/sec."""
-    headers = {"x-api-key": api_key} if api_key else None
+    throttled after the first. A key, from the `api_key` argument or else
+    `SEMANTIC_SCHOLAR_API_KEY`, is sent in the `x-api-key` header, as
+    https://www.semanticscholar.org/product/api documents, and raises the
+    floor to a guaranteed 1 req/sec."""
+    explicit = api_key.strip() if isinstance(api_key, str) else ""
+    key = explicit or _environment_key("SEMANTIC_SCHOLAR_API_KEY")
+    headers = {"x-api-key": key} if key else None
     return _get_request(
         "https://api.semanticscholar.org/graph/v1/paper/search",
         params={"query": query, "limit": "1"},

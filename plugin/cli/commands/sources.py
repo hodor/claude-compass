@@ -16,6 +16,7 @@ hermetic.
 """
 
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -26,6 +27,8 @@ import sourceslib
 # Library) when no specific paper is being checked - a real, resolvable DOI
 # that every DOI-aware source in this catalog resolves.
 PROBE_DOI = "10.1145/3411764.3445518"
+
+KEY_PAGE = re.compile(r"https?://[^\s;,)]*[^\s;,).]")
 
 HTML_MARKERS = ("<html", "<!doctype html")
 
@@ -91,6 +94,19 @@ def _probe(entry):
     return classify_response(status, content_type, body)
 
 
+def _key_cell(entry):
+    """The key column of an entry's row: `key: set` or `key: missing`
+    followed by the free-key page named in `key_requirement`, for an entry
+    carrying `key_env`; empty for any other entry. Only whether the
+    variable holds a value is printed, never the value."""
+    env_name = entry.get("key_env")
+    if not env_name:
+        return ""
+    state = "set" if sourceslib.api_key(env_name) else "missing"
+    page = KEY_PAGE.search(entry.get("key_requirement", ""))
+    return f"key: {state} {page.group(0)}" if page else f"key: {state}"
+
+
 def _print_rows(rows):
     if not rows:
         return
@@ -107,13 +123,14 @@ def run(args):
     entries = catalog.get("sources", [])
 
     if not check:
-        rows = [("name", "reachable", "key_requirement", "access")]
+        rows = [("name", "reachable", "key_requirement", "access", "api key")]
         for entry in entries:
             rows.append((
                 entry.get("name", ""),
                 entry.get("reachable", ""),
                 entry.get("key_requirement", ""),
                 entry.get("access", ""),
+                _key_cell(entry),
             ))
         _print_rows(rows)
         return 0

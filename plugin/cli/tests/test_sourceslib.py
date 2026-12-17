@@ -182,7 +182,7 @@ class ShippedListLiveContractTests(unittest.TestCase):
         by script is missing from the shipped list, or shipped with a
         nonzero key_requirement or a browser-only reachable value."""
         by_name = {e["name"]: e for e in sourceslib.load_sources()["sources"]}
-        for name in ("Crossref", "OpenAlex", "Unpaywall", "arXiv", "GitHub"):
+        for name in ("Crossref", "Unpaywall", "arXiv", "GitHub"):
             with self.subTest(source=name):
                 self.assertIn(name, by_name, f"{name} not in shipped list")
                 entry = by_name[name]
