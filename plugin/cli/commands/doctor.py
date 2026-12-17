@@ -773,11 +773,13 @@ def _drift_check(vault_root):
 
 
 def _review_surface_checks(vault_root):
-    """One `<surface> review` row per review surface (see `review_surfaces`)."""
+    """Review rows in surface order, followed by optional surface health rows."""
     import reviewlib
 
-    return [Check(f"{name} review", status, detail, fix)
-            for name, status, detail, fix in reviewlib.doctor_rows(vault_root)]
+    return ([Check(f"{name} review", status, detail, fix)
+             for name, status, detail, fix in reviewlib.doctor_rows(vault_root)]
+            + [Check(name, status, detail, fix)
+               for name, status, detail, fix in reviewlib.extra_doctor_rows(vault_root)])
 
 
 def _review_editor_check(vault_root):

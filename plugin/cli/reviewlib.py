@@ -1082,3 +1082,13 @@ def install(compass_vault, shipped_root=None, automatic=False):
 def doctor_rows(compass_vault):
     """`(name, status, detail, fix)` per surface, for `compass doctor`."""
     return [(s.NAME, *s.doctor(compass_vault)) for s in review_surfaces.SURFACES]
+
+
+def extra_doctor_rows(compass_vault):
+    """Optional surface health checks with complete labels, in surface order."""
+    rows = []
+    for surface in review_surfaces.SURFACES:
+        extra = getattr(surface, "extra_doctor_rows", None)
+        if extra is not None:
+            rows.extend(extra(compass_vault))
+    return rows

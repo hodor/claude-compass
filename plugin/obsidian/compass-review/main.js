@@ -229,6 +229,12 @@ const REVIEW_DIRS = ["tmp/review", ".compass/tmp/review"];
 const SURFACE = "obsidian";
 const PLUGIN_ID = "compass-review";
 const CARRIED_FILE = "carried-reviews.json";
+const RELOAD_REQUEST_FILE = "reload-request.json";
+const BUNDLED_PLUGIN_FILES = {
+  "compass-review": ["main.js", "manifest.json", "styles.css"],
+  fountain: ["main.js", "manifest.json", "styles.css", "LICENSE"],
+};
+const RELOAD_RECOVERY = 'Save your open files, trust the vault or enable community plugins, then run "Reload app without saving" before touching plugin switches. If the entry was dropped, switch Fountain on in Settings > Community plugins.';
 const VERDICTS = ["approved", "changes"];
 
 const RELOAD_RETRY_MS = 2000;
@@ -1701,6 +1707,9 @@ function pipelineFor(specPath, docs) {
 
 class CompassReview extends Plugin {
   async onload() {
+    this.startupReady = false;
+    this.reviewWrites = new Set();
+    this.reviewWriteErrors = new Map();
     // Review state a previous instance of this plugin saved before reloading itself,
     // request id -> saved entry; each is restored when its request is claimed.
     this.carried = await this.loadCarried();
@@ -1734,14 +1743,24 @@ class CompassReview extends Plugin {
     this.registerInterval(
       window.setInterval(() => this.recheck().catch((e) => console.error("[compass-review] recheck failed", e)), RECHECK_MS)
     );
-    this.app.workspace.onLayoutReady(() =>
-      this.scanPending()
-        .catch((e) => this.fail("scan", e))
-        .then(() => this.clearCarried())
-    );
+    this.app.workspace.onLayoutReady(async () => {
+      try {
+        await this.scanPending();
+        if (this.scanProblem) {
+          this.showReloadRecovery("Pending reviews could not be restored completely.");
+          return;
+        }
+        await this.clearCarried();
+        this.startupReady = true;
+      } catch (e) {
+        this.fail("scan", e);
+        this.showReloadRecovery("Pending reviews could not be restored completely.");
+      }
+    });
   }
 
   onunload() {
+    this.unloaded = true;
     document.querySelectorAll(".compass-review-bar").forEach((el) => el.remove());
   }
 
@@ -1763,6 +1782,7 @@ class CompassReview extends Plugin {
   // Requests written while Obsidian was closed, or before a reload, get their
   // card and bar without raising the window.
   async scanPending() {
+    this.scanProblem = false;
     const adapter = this.app.vault.adapter;
     for (const dir of REVIEW_DIRS) {
       if (!(await adapter.exists(dir))) continue;
@@ -1776,6 +1796,7 @@ class CompassReview extends Plugin {
           this.track(request, path);
           await this.restoreSent(this.pending.get(request.id));
         } catch (e) {
+          this.scanProblem = true;
           console.error("[compass-review] skipped", path, e);
         }
       }
@@ -1845,6 +1866,7 @@ class CompassReview extends Plugin {
   // answer's), so a card opened later shows them settled.
   async restoreSent(entry) {
     if (!entry) return;
+    const carriedNotes = entry.carriedNotes || new Set();
     const answered = new Set();
     const settle = (item) => {
       const target = Number.isInteger(item.index) ? entry.files[item.index] : null;
@@ -1854,7 +1876,7 @@ class CompassReview extends Plugin {
       state.sent = true;
       state.verdict = item.verdict;
       state.read = state.read || item.read === true;
-      if (typeof item.note === "string") state.note = item.note;
+      if (!carriedNotes.has(target.file) && typeof item.note === "string") state.note = item.note;
     };
     const adapter = this.app.vault.adapter;
     if (await adapter.exists(verdictPathFor(entry.path))) {
@@ -1883,8 +1905,11 @@ class CompassReview extends Plugin {
     for (const { i, answer } of await revisionAnswers(this.app.vault.adapter, entry.path)) {
       if (!answered.has(i)) continue;
       settle(answer.files[0]);
-      entry.states.get(entry.files[i].file).note = typeof answer.files[0].note === "string" ? answer.files[0].note : "";
+      if (!carriedNotes.has(entry.files[i].file)) {
+        entry.states.get(entry.files[i].file).note = typeof answer.files[0].note === "string" ? answer.files[0].note : "";
+      }
     }
+    delete entry.carriedNotes;
   }
 
   // Writes `<id>.seen` beside a request this plugin has just taken up, so
@@ -2103,17 +2128,30 @@ class CompassReview extends Plugin {
   // first and restored by the new instance when it claims the same requests.
   // True when a reload ran.
   async reloadWhenUpdated() {
+    if (this.reloadRequestWork || this.appReloadRequested) return false;
+    if (!this.startupReady && this.carriedOnDisk) return false;
     const version = await this.installedVersion();
+    if (this.reloadRequestWork || this.appReloadRequested || this.unloaded) return false;
     if (version === null || version === this.manifest.version || version === this.reloadedFor) return false;
     if (version === this.app[RELOAD_MARK]) return false;
     this.reloadedFor = version;
     this.app[RELOAD_MARK] = version;
+    this.versionReloading = true;
     const plugins = this.app.plugins;
     try {
-      await this.saveCarried();
+      do {
+        await this.finishReviewWrites();
+        if (!(await this.saveCarried())) {
+          this.versionReloading = false;
+          this.showReloadRecovery("The pending reviews could not be saved.");
+          return false;
+        }
+      } while (this.reviewWrites.size || this.reviewWriteErrors.size);
       await plugins.disablePlugin(PLUGIN_ID);
     } catch (e) {
+      this.versionReloading = false;
       console.error(`[compass-review] reload for version ${version} failed`, e);
+      this.showReloadRecovery((e && e.message) || String(e));
       return false;
     }
     try {
@@ -2123,8 +2161,10 @@ class CompassReview extends Plugin {
     }
     try {
       await plugins.enablePlugin(PLUGIN_ID);
+      this.versionReloading = false;
       return true;
     } catch (e) {
+      this.versionReloading = false;
       console.error(`[compass-review] enabling version ${version} failed, trying again`, e);
       this.retryEnable();
       return false;
@@ -2155,23 +2195,188 @@ class CompassReview extends Plugin {
   // Writes the state of every pending card to the plugin folder, keyed by request id.
   async saveCarried() {
     const target = this.carriedPath();
-    if (!target) return;
+    if (!target || this.carriedReadError) return false;
+    try {
+      let serialized;
+      do {
+        serialized = this.carriedState();
+        await this.app.vault.adapter.write(target, serialized);
+      } while (serialized !== this.carriedState());
+      return true;
+    } catch (e) {
+      console.error("[compass-review] could not save the pending reviews", e);
+      return false;
+    }
+  }
+
+  carriedState() {
     const saved = {};
     for (const [id, entry] of this.pending) {
       saved[id] = {
         states: [...entry.states],
         index: entry.index,
         comments: [...entry.comments],
+        carriedComments: [...entry.carriedComments],
         edited: [...entry.edited],
         choiceAnswers: [...entry.choiceAnswers],
         decisionAnswers: [...entry.decisionAnswers],
         arrivedUnfocused: entry.arrivedUnfocused === true,
       };
     }
+    return JSON.stringify(saved);
+  }
+
+  // Tracks review operations through their disk writes and state updates.
+  async reviewWrite(key, operation) {
+    const work = Promise.resolve().then(operation);
+    this.reviewWrites.add(work);
     try {
-      await this.app.vault.adapter.write(target, JSON.stringify(saved));
+      const result = await work;
+      this.reviewWriteErrors.delete(key);
+      return result;
     } catch (e) {
-      console.error("[compass-review] could not save the pending reviews", e);
+      this.reviewWriteErrors.set(key, e);
+      throw e;
+    } finally {
+      this.reviewWrites.delete(work);
+    }
+  }
+
+  async finishReviewWrites() {
+    while (this.reviewWrites.size) await Promise.all([...this.reviewWrites]);
+    if (this.reviewWriteErrors.size) throw this.reviewWriteErrors.values().next().value;
+  }
+
+  showReloadRecovery(problem) {
+    if (this.reloadRecoveryShown === problem) return;
+    this.reloadRecoveryShown = problem;
+    new Notice(`Compass Review: ${problem} ${RELOAD_RECOVERY}`, 0);
+  }
+
+  // Captures text buffers so changes during asynchronous persistence are saved too.
+  openEditorState() {
+    const workspace = this.app.workspace;
+    if (typeof workspace.iterateAllLeaves !== "function") throw new Error("Open editor saves cannot be confirmed.");
+    const views = new Set();
+    workspace.iterateAllLeaves((leaf) => {
+      if (leaf.view && leaf.view.file) views.add(leaf.view);
+    });
+    return [...views].map((view) => ({
+      view,
+      file: view.file.path,
+      text: typeof view.getViewData === "function" ? view.getViewData() :
+        view.editor && typeof view.editor.getValue === "function" ? view.editor.getValue() : null,
+    }));
+  }
+
+  editorsMatch(saved) {
+    const current = this.openEditorState();
+    return current.length === saved.length && current.every((state, i) =>
+      state.view === saved[i].view && state.file === saved[i].file && state.text === saved[i].text);
+  }
+
+  // TextFileView.save writes buffers immediately, including Fountain's editor.
+  async saveOpenEditors(editors) {
+    for (const { view } of editors) {
+      if (typeof view.save === "function") await view.save();
+      else if (view.editor || typeof view.requestSave === "function" || typeof view.getViewData === "function") {
+        throw new Error(`The editor for ${view.file.path} cannot confirm a save.`);
+      }
+    }
+  }
+
+  async persistForAppReload() {
+    let editors;
+    do {
+      await this.finishReviewWrites();
+      editors = this.openEditorState();
+      await this.saveOpenEditors(editors);
+      await this.finishReviewWrites();
+      if (!(await this.saveCarried())) throw new Error("The pending reviews could not be saved.");
+    } while (this.reviewWrites.size || this.reviewWriteErrors.size || !this.editorsMatch(editors));
+  }
+
+  // Serializes one-use requests until a reload is acknowledged or needs recovery.
+  async consumeReloadRequest() {
+    if (!this.startupReady || this.unloaded || this.versionReloading) return;
+    if (this.reloadRequestWork) return this.reloadRequestWork;
+    this.reloadRequestWork = this.readReloadRequest();
+    try {
+      await this.reloadRequestWork;
+    } finally {
+      this.reloadRequestWork = null;
+    }
+  }
+
+  async readReloadRequest() {
+    const dir = this.manifest && this.manifest.dir;
+    if (typeof dir !== "string" || !dir) return;
+    const target = `${dir}/${RELOAD_REQUEST_FILE}`;
+    const adapter = this.app.vault.adapter;
+    let request;
+    let serialized;
+    try {
+      if (!(await adapter.exists(target))) return;
+      serialized = await adapter.read(target);
+      request = JSON.parse(serialized);
+      if (!request || request.version !== 1 || !Array.isArray(request.plugins) || !request.plugins.length ||
+          new Set(request.plugins).size !== request.plugins.length ||
+          !request.plugins.every((id) => typeof id === "string" && Object.prototype.hasOwnProperty.call(BUNDLED_PLUGIN_FILES, id))) {
+        throw new Error("The bundled-plugin reload request is malformed.");
+      }
+      const configDir = this.app.vault.configDir;
+      if (typeof configDir !== "string" || !configDir) throw new Error("The vault configuration folder is unknown.");
+      const listed = JSON.parse(await adapter.read(`${configDir}/community-plugins.json`));
+      if (!Array.isArray(listed) || !listed.every((id) => typeof id === "string")) throw new Error("The enabled-plugin list is unreadable.");
+      if (!request.plugins.every((id) => listed.includes(id))) {
+        await adapter.remove(target);
+        return;
+      }
+      for (const id of request.plugins) {
+        const installed = `${configDir}/plugins/${id}`;
+        for (const file of BUNDLED_PLUGIN_FILES[id]) {
+          if (!(await adapter.exists(`${installed}/${file}`))) throw new Error(`The installed ${id} plugin is missing ${file}.`);
+        }
+        const manifest = JSON.parse(await adapter.read(`${installed}/manifest.json`));
+        if (!manifest || manifest.id !== id || typeof manifest.version !== "string" || !manifest.version) {
+          throw new Error(`The installed ${id} manifest is unreadable.`);
+        }
+      }
+      const running = this.app.plugins && this.app.plugins.enabledPlugins;
+      if (!running || typeof running.has !== "function") throw new Error("The running enabled plugins cannot be checked.");
+      if (request.plugins.every((id) => running.has(id))) {
+        await adapter.remove(target);
+        return;
+      }
+      if (typeof request.error === "string" && request.error) {
+        this.showReloadRecovery(request.error);
+        return;
+      }
+      if (serialized === this.reloadRequestTried) return;
+      this.reloadRequestTried = serialized;
+      const commands = this.app.commands;
+      if (!commands || typeof commands.executeCommandById !== "function") throw new Error("App reload is unavailable.");
+      await this.persistForAppReload();
+      const latest = JSON.parse(await adapter.read(`${configDir}/community-plugins.json`));
+      if (!Array.isArray(latest) || !latest.every((id) => typeof id === "string")) throw new Error("The enabled-plugin list is unreadable.");
+      if (!request.plugins.every((id) => latest.includes(id))) {
+        await adapter.remove(target);
+        return;
+      }
+      await adapter.remove(target);
+      await this.persistForAppReload();
+      if ((await commands.executeCommandById("app:reload")) !== true) throw new Error("App reload could not run.");
+      this.appReloadRequested = true;
+    } catch (e) {
+      const problem = (e && e.message) || String(e);
+      this.showReloadRecovery(problem);
+      if (request && request.version === 1 && Array.isArray(request.plugins)) {
+        try {
+          await adapter.write(target, JSON.stringify({ ...request, error: problem }));
+        } catch (writeError) {
+          console.error("[compass-review] could not record reload recovery", writeError);
+        }
+      }
     }
   }
 
@@ -2184,10 +2389,13 @@ class CompassReview extends Plugin {
       const adapter = this.app.vault.adapter;
       if (!(await adapter.exists(target))) return saved;
       const parsed = JSON.parse(await adapter.read(target));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [id, entry] of Object.entries(parsed)) if (entry && typeof entry === "object") saved.set(id, entry);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("The saved reviews are malformed.");
+      for (const [id, entry] of Object.entries(parsed)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("A saved review is malformed.");
+        saved.set(id, entry);
       }
     } catch (e) {
+      this.carriedReadError = e;
       console.error("[compass-review] could not read the saved reviews", e);
     }
     return saved;
@@ -2195,6 +2403,7 @@ class CompassReview extends Plugin {
 
   // Empties the saved state once the requests have been claimed.
   async clearCarried() {
+    if (this.carriedReadError) return;
     const target = this.carriedPath();
     const had = this.carriedOnDisk;
     this.carried = new Map();
@@ -2213,9 +2422,11 @@ class CompassReview extends Plugin {
     const saved = this.carried && this.carried.get(entry.request.id);
     if (!saved) return;
     this.carried.delete(entry.request.id);
+    entry.carriedNotes = new Set();
     const pairs = (list) => (Array.isArray(list) ? list.filter((p) => Array.isArray(p) && typeof p[0] === "string") : []);
     for (const [file, state] of pairs(saved.states)) {
       if (entry.states.has(file) && state && typeof state === "object") {
+        if (typeof state.note === "string") entry.carriedNotes.add(file);
         entry.states.set(file, {
           read: state.read === true,
           note: typeof state.note === "string" ? state.note : "",
@@ -2226,6 +2437,7 @@ class CompassReview extends Plugin {
     }
     if (Number.isInteger(saved.index)) entry.index = Math.max(0, Math.min(saved.index, entry.files.length - 1));
     for (const [file, note] of pairs(saved.comments)) if (typeof note === "string") entry.comments.set(file, note);
+    for (const [file, note] of pairs(saved.carriedComments)) if (typeof note === "string") entry.carriedComments.set(file, note);
     for (const file of Array.isArray(saved.edited) ? saved.edited : []) if (typeof file === "string") entry.edited.add(file);
     const listed = new Set(entry.files.map((f) => f.file));
     for (const [file, answers] of pairs(saved.choiceAnswers)) {
@@ -2240,7 +2452,10 @@ class CompassReview extends Plugin {
   // Reloads the plugin when it was updated on disk, then drops reviews whose
   // request file was removed or whose verdict another surface already wrote.
   async recheck() {
+    if (this.unloaded || this.versionReloading || this.appReloadRequested) return;
+    if (this.reloadRequestWork) return this.reloadRequestWork;
     if (await this.reloadWhenUpdated()) return;
+    await this.consumeReloadRequest();
     const adapter = this.app.vault.adapter;
     const dead = [];
     for (const [id, entry] of this.pending) {
@@ -2887,10 +3102,12 @@ class CompassReview extends Plugin {
   // request, as `compass review --close` does, and takes its card off the
   // panel. The answers already sent stay as they are.
   async closeReview(entry) {
-    await this.app.vault.adapter.write(closedPathFor(entry.path), "");
-    this.pending.delete(entry.request.id);
-    if (this.pending.size === 0) this.asideOwed = false;
-    this.refresh();
+    await this.reviewWrite(`close:${entry.path}`, async () => {
+      await this.app.vault.adapter.write(closedPathFor(entry.path), "");
+      this.pending.delete(entry.request.id);
+      if (this.pending.size === 0) this.asideOwed = false;
+      this.refresh();
+    });
   }
 
   refreshCardIn(root, entry) {
@@ -3615,7 +3832,7 @@ class CompassReview extends Plugin {
     if (verdict === "changes" && !this.hasFeedback(entry)) return;
     entry.sending = true;
     try {
-      await this.sendVerdict(entry, verdict);
+      await this.reviewWrite(`answer:${entry.path}`, () => this.sendVerdict(entry, verdict));
     } finally {
       entry.sending = false;
     }
@@ -3637,7 +3854,7 @@ class CompassReview extends Plugin {
     if (verdict === "changes" && !open.every((i) => this.fileHasFeedback(entry, entry.files[i].file))) return;
     entry.sending = true;
     try {
-      await this.writeRows(entry, open, verdict);
+      await this.reviewWrite(`answer:${entry.path}`, () => this.writeRows(entry, open, verdict));
     } finally {
       entry.sending = false;
     }
@@ -3655,7 +3872,7 @@ class CompassReview extends Plugin {
     if (verdict === "changes" && !feedback) return;
     entry.sending = true;
     try {
-      await this.writeRevision(entry, i, verdict);
+      await this.reviewWrite(`revision:${entry.path}:${i}`, () => this.writeRevision(entry, i, verdict));
     } finally {
       entry.sending = false;
     }
