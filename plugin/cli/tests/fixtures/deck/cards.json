@@ -1,0 +1,85 @@
+{
+  "record": ".compass/plans/page.md",
+  "title": "Cache layout study",
+  "cards": [
+    {
+      "id": "c-overview",
+      "part": "overview",
+      "headline": "You decide which cache layout the nightly import should use.",
+      "picture": "<svg id=\"pic-overview\" role=\"img\" aria-label=\"Two boxes labelled flat and nested\" viewBox=\"0 0 40 20\"><title>Two boxes labelled flat and nested</title><rect x=\"1\" y=\"1\" width=\"16\" height=\"16\"/><rect x=\"22\" y=\"1\" width=\"16\" height=\"16\"/></svg>",
+      "text": [
+        "This study compares two cache layouts for the nightly import.",
+        "Which layout reads faster for the nightly import?",
+        "The flat layout read 400 files in 12 seconds. [guess: the disk was idle]",
+        "The nested layout read the same files in 31 seconds. [guess]"
+      ],
+      "lines": "3,4,7,8",
+      "sources": []
+    },
+    {
+      "id": "c-question",
+      "part": "question",
+      "headline": "The study asks which cache layout reads faster for the nightly import.",
+      "picture": "<svg id=\"pic-question\" role=\"img\" aria-label=\"A question mark beside two boxes\" viewBox=\"0 0 40 20\"><title>A question mark beside two boxes</title><rect x=\"1\" y=\"1\" width=\"16\" height=\"16\"/><rect x=\"22\" y=\"1\" width=\"16\" height=\"16\"/></svg>",
+      "text": [
+        "Both layouts hold the same files, so the only difference is how the folders are arranged."
+      ],
+      "lines": "3-4",
+      "sources": []
+    },
+    {
+      "id": "c-finding",
+      "part": "finding",
+      "headline": "The flat layout read 400 files in 12 seconds while the nested layout took 31 seconds.",
+      "picture": "<svg id=\"pic-finding\" role=\"img\" aria-label=\"The flat layout points to a faster read than the nested layout\" viewBox=\"0 0 40 20\"><title>The flat layout points to a faster read than the nested layout</title><g class=\"node\" id=\"node-flat\"><rect x=\"1\" y=\"1\" width=\"12\" height=\"12\"/></g><g class=\"node\" id=\"node-nested\"><rect x=\"26\" y=\"1\" width=\"12\" height=\"12\"/></g><g class=\"edge\" id=\"edge-compare\"><line x1=\"13\" y1=\"7\" x2=\"26\" y2=\"7\"/></g></svg>",
+      "text": [
+        {
+          "label": "What was done.",
+          "text": "We timed both layouts on the same 400 files."
+        },
+        {
+          "label": "What was found.",
+          "text": "The flat layout took 12 seconds and the nested layout took 31 seconds, so the flat layout is about 2.6 times faster."
+        },
+        {
+          "label": "Why it matters to this project.",
+          "text": "The nightly import must finish inside its time window."
+        }
+      ],
+      "lines": "6-8",
+      "sources": [
+        {
+          "label": "Benchmark log",
+          "href": "https://example.test/bench-log"
+        }
+      ]
+    },
+    {
+      "id": "c-idea",
+      "part": "idea",
+      "headline": "A packed archive layout could read faster than both layouts.",
+      "picture": "<svg id=\"pic-idea\" role=\"img\" aria-label=\"A single box holding many small boxes\" viewBox=\"0 0 40 20\"><title>A single box holding many small boxes</title><rect x=\"1\" y=\"1\" width=\"38\" height=\"18\"/></svg>",
+      "text": [
+        "Packing the files into one archive would replace 400 file opens with one."
+      ],
+      "lines": "10-11",
+      "sources": []
+    },
+    {
+      "id": "c-sources",
+      "part": "sources",
+      "headline": "The benchmark log of the nightly import holds the raw timings.",
+      "picture": "<svg id=\"pic-sources\" role=\"img\" aria-label=\"A page of timings\" viewBox=\"0 0 40 20\"><title>A page of timings</title><rect x=\"8\" y=\"1\" width=\"24\" height=\"18\"/></svg>",
+      "text": [
+        "The log lists one line per file read."
+      ],
+      "lines": "13-14",
+      "sources": [
+        {
+          "label": "Benchmark log",
+          "href": "https://example.test/bench-log"
+        }
+      ]
+    }
+  ]
+}
