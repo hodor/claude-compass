@@ -954,17 +954,18 @@ RELATIONSHIPS = ("direct", "coupling", "cocitation", "text")
 
 class _Candidates:
     """The records each relationship found for one seed. `strength` keeps the
-    best value one service gave a work under one relationship, so the two
-    services' counts are never added together."""
+    best value one service gave a work under one relationship; `parents`
+    holds the distinct shared works behind a coupling or co-citation count,
+    so the merge can count them across both services."""
 
     def __init__(self):
         self.entries = {}
 
     def _slot(self, relationship, service, rec, direction, parent):
         return self.entries.setdefault(
-            (relationship, service, rec["id"]),
+            (relationship, service, (rec["id"], direction)),
             {"rec": rec, "strength": 0, "direction": direction,
-             "parent": parent})
+             "parent": parent, "parents": set()})
 
     def add(self, relationship, service, rec, strength, direction, parent):
         slot = self._slot(relationship, service, rec, direction, parent)
@@ -972,8 +973,10 @@ class _Candidates:
             slot["strength"] = strength
 
     def bump(self, relationship, service, rec, direction, parent):
-        self._slot(relationship, service, rec, direction, parent)[
-            "strength"] += 1
+        slot = self._slot(relationship, service, rec, direction, parent)
+        if parent not in slot["parents"]:
+            slot["parents"].add(parent)
+            slot["strength"] += 1
 
     def found(self, relationship):
         return any(key[0] == relationship for key in self.entries)
@@ -993,11 +996,11 @@ def _is_seed(rec, seed_recs):
     return False
 
 
-def _gather(client, found, limit, tally, state):
+def _gather(client, found, seed_recs, limit, tally, state):
     """Fill `tally` with the candidates of the four relationships, calling
-    services through `client`. `state` records which relationships cannot
-    apply to this seed."""
-    seed_recs = list(found.values())
+    services through `client`. `seed_recs` holds the records of every seed of
+    the run, none of which is a candidate. `state` records which
+    relationships cannot apply to this seed."""
     seed_key = _seed_key(found)
     citing_seen = False
     cites_seen = False
@@ -1058,19 +1061,27 @@ def _merge_candidates(tally):
     for index, (key, slot) in enumerate(entries):
         clusters.setdefault(union.find(index), []).append((key, slot))
 
+    counted = []
     best = {name: 0 for name in RELATIONSHIPS}
     for members in clusters.values():
-        for (relationship, _, _), slot in members:
-            best[relationship] = max(best[relationship], slot["strength"])
-
-    merged = []
-    for members in clusters.values():
         relationships, services = {}, []
+        shared = {}
         for (relationship, service, _), slot in members:
             relationships[relationship] = max(
                 relationships.get(relationship, 0), slot["strength"])
+            shared.setdefault(relationship, set()).update(slot["parents"])
             if service not in services:
                 services.append(service)
+        for relationship in ("coupling", "cocitation"):
+            if relationship in relationships:
+                relationships[relationship] = max(
+                    relationships[relationship], len(shared[relationship]))
+        for relationship, value in relationships.items():
+            best[relationship] = max(best[relationship], value)
+        counted.append((members, relationships, services))
+
+    merged = []
+    for members, relationships, services in counted:
         first = members[0][1]["rec"]
         rec = {"doi": None, "arxiv": None, "title": "", "year": None,
                "venue": ""}
@@ -1122,9 +1133,8 @@ def find_similar(client, ledger, seeds, limit, run, say):
         ledger.add({"kind": "work", "run": run, "date": date,
                     "key": record_key(rec), **rec})
 
+    resolved = []
     for kind, value in seeds:
-        if stopped:
-            break
         try:
             found = resolve_seed(client, kind, value)
         except BudgetExhausted as exc:
@@ -1138,14 +1148,20 @@ def find_similar(client, ledger, seeds, limit, run, say):
             continue
         for rec in found.values():
             emit_work(rec)
+        resolved.append(found)
+    seed_recs = [rec for found in resolved for rec in found.values()]
+
+    for found in resolved:
+        if stopped:
+            break
         seed_key = _seed_key(found)
         tally = _Candidates()
         state = {"not_applicable": []}
         reached = True
         try:
-            _gather(client, found, limit, tally, state)
+            _gather(client, found, seed_recs, limit, tally, state)
         except BudgetExhausted:
-            stopped = reached = False
+            stopped, reached = True, False
 
         candidates = _merge_candidates(tally)
         for candidate in candidates:
@@ -1153,8 +1169,8 @@ def find_similar(client, ledger, seeds, limit, run, say):
                     candidate["_keys"], candidate["_members"]):
                 rec = slot["rec"]
                 emit_work(rec)
-                mark = (record_key(rec), slot["direction"], service,
-                        slot["parent"])
+                mark = (seed_key, record_key(rec), slot["direction"],
+                        service, slot["parent"])
                 if mark in emitted_paths:
                     continue
                 emitted_paths.add(mark)
