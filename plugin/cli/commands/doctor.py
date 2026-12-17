@@ -814,7 +814,7 @@ def _family_checks(vault_root):
         return [Check("model families", WARN,
                       f"routing policy scan failed: {_flatten(exc)}")]
     checks = []
-    for row in rows:
+    for index, row in enumerate(rows):
         family = row["family"]
         cli = row["cli"]
         enabled = bool(row["enabled"])
