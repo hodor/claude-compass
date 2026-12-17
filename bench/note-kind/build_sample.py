@@ -7,9 +7,13 @@ gitignored, so the human's note text never reaches a tracked file.
   python build_sample.py SOURCE.json [SOURCE.json ...] [--contexts FILE]
                          [--carry FILE] [--out DIR]
 
-With a contexts file (see build_contexts.py) a card shows what the note
+The page is a deck of slides: an intro, one slide per note and a final save
+slide. A note slide is a flow of boxes (what Compass asked, the passage the
+note was written on, the note itself), five choice cards and a comment box.
+
+With a contexts file (see build_contexts.py) a slide shows what the note
 answered, and only notes whose question Compass had asked is known are drawn.
-The folder then also holds context-report.txt, which lists what each drawn card
+The folder then also holds context-report.txt, which lists what each drawn slide
 shows and why any note was left out.
 
 With a carry file (a labels file, or the storage dump shaped like
@@ -34,11 +38,11 @@ SCRATCH_PARTS = (".compass", "tmp", "note-kind")
 CHOICES = ("needs research", "idea", "instruction", "correction")
 CANNOT_TELL = "cannot tell"
 ALL_CHOICES = CHOICES + (CANNOT_TELL,)
-PASSAGE_LINES = 6
-PASSAGE_CHARS = 500
+ASKED_CHARS = 110
+PASSAGE_CHARS = 140
+TITLE_CHARS = 80
+AFTER_CHARS = 160
 REPORT_CHARS = 100
-DOC_CHARS = 160
-MORE_BUTTON = '<button class="more" type="button">show more</button>'
 
 ICON_PATHS = {
     "research": '<circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/>',
@@ -57,74 +61,71 @@ CHOICE_INFO = {
 }
 CHOICE_WORDS = {"cannot tell": "I cannot tell"}
 
-FLOW_SVG = """<svg class="flow" viewBox="0 0 560 96" role="img" aria-label="Your label, then three methods guess, then compared with you">
-<rect class="bx" x="4" y="22" width="150" height="52" rx="10"/>
-<text x="79" y="53" text-anchor="middle">Your label</text>
-<path class="ln" d="M154 48h50"/><path class="hd" d="M204 48l-9-6v12z"/>
-<rect class="bx" x="205" y="22" width="150" height="52" rx="10"/>
-<text x="280" y="53" text-anchor="middle">Three methods guess</text>
-<path class="ln" d="M355 48h50"/><path class="hd" d="M405 48l-9-6v12z"/>
-<rect class="bx" x="406" y="22" width="150" height="52" rx="10"/>
-<text x="481" y="53" text-anchor="middle">Compared with you</text>
-</svg>"""
+ARROW = (
+    '<svg class="ar" viewBox="0 0 36 20" aria-hidden="true">'
+    '<path class="ln" d="M2 10h26"/><path class="hd" d="M34 10l-8-5v10z"/></svg>'
+)
+
+INTRO_BOXES = (
+    ("b-ask", "You pick a kind"),
+    ("b-page", "Three guessing methods try"),
+    ("b-ok", "The cheapest one that matches you is kept"),
+)
 
 CSS = """
-:root { --bg:#0f1115; --panel:#181b22; --raise:#232833; --ink:#e8eaf0; --muted:#9aa1b2; --line:#2b303b; --warn:#feca57; }
+:root { --bg:#0f1115; --panel:#181b22; --raise:#232833; --ink:#e8eaf0; --muted:#9aa1b2; --line:#2b303b;
+        --violet:#7c5cff; --amber:#ff9f43; --blue:#2e86de; --green:#10ac84; --red:#ee5253; --ok:#1dd1a1; --warn:#feca57; }
 * { box-sizing:border-box; }
-html, body { margin:0; min-height:100%; background:#0f1115; color:var(--ink); font:18px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
-body { background-color:#0f1115; padding-bottom:150px; }
-.slide { display:none; max-width:60rem; margin:0 auto; padding:48px 32px 24px; }
+html,body { margin:0; height:100%; background:var(--bg); color:var(--ink); font:18px/1.45 -apple-system,"Segoe UI",Roboto,sans-serif; }
+.slide { display:none; position:absolute; inset:0; padding:30px 64px 76px; overflow:auto; }
 .slide.on { display:block; }
-h1 { font-size:42px; margin:0 0 18px; letter-spacing:-.5px; line-height:1.15; }
-h2 { font-size:30px; margin:0 0 10px; letter-spacing:-.3px; }
-.kicker { color:var(--muted); text-transform:uppercase; letter-spacing:2px; font-size:13px; margin:0 0 10px; padding:0; }
-.line { font-size:21px; margin:0 0 8px; color:#cfd3dc; }
-.flow { display:block; width:100%; max-width:560px; height:auto; margin:26px 0 30px; background:#13161c; border-radius:12px; }
-.flow .bx { fill:#232833; stroke:#3a4150; stroke-width:1; }
-.flow .ln { stroke:#9aa1b2; stroke-width:2; fill:none; }
-.flow .hd { fill:#9aa1b2; }
-.flow text { fill:#e8eaf0; font:600 15px -apple-system, "Segoe UI", Roboto, sans-serif; }
-.go { background:#7c5cff; color:#fff; border:0; border-radius:10px; padding:12px 28px; font-size:19px; font-weight:700; cursor:pointer; }
-.go:disabled { opacity:.5; cursor:default; }
-fieldset { display:none; margin:0; min-width:0; border:1px solid var(--line); border-radius:14px; background:var(--panel); padding:28px 30px 30px; }
-fieldset.on { display:block; }
-legend.kicker { float:left; width:100%; margin-bottom:6px; }
-.src { clear:both; color:var(--muted); font-size:14px; margin:0 0 12px; overflow-wrap:anywhere; }
-fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
-.choices { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:14px; }
-.choice { position:relative; display:block; background:var(--raise); border:2px solid var(--c); border-radius:14px; padding:16px 16px 16px 16px; cursor:pointer; }
-.choice:hover { background:#2a303d; }
+h1 { font-size:40px; margin:0 0 10px; letter-spacing:-.5px; line-height:1.15; }
+.kicker { display:flex; align-items:center; gap:10px; color:var(--muted); text-transform:uppercase; letter-spacing:2px; font-size:13px; margin-bottom:8px; }
+.qn { display:inline-block; min-width:30px; height:24px; border-radius:12px; background:var(--violet); color:#0f1115; font-weight:800; text-align:center; line-height:24px; font-size:13px; padding:0 8px; letter-spacing:0; }
+.pill { display:inline-block; padding:2px 10px; border-radius:99px; font-size:13px; font-weight:600; letter-spacing:1px; background:var(--c, var(--muted)); color:#0f1115; }
+.fs { border-left:4px solid var(--warn); padding:4px 0 4px 12px; margin:0 0 16px; font-size:17px; line-height:1.4; color:var(--ink); }
+.fs b { color:var(--warn); }
+.line { color:var(--muted); font-size:16px; margin:0 0 12px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px 20px; }
 .sr { position:absolute; opacity:0; width:1px; height:1px; }
-.choice:focus-within { outline:3px solid #e8eaf0; outline-offset:2px; }
-.choice .ic { width:34px; height:34px; color:var(--c); display:block; margin-bottom:8px; }
-.choice .word { display:block; font-size:22px; font-weight:700; }
-.choice .why { display:block; color:#cfd3dc; font-size:15px; margin-top:4px; line-height:1.35; }
-.choice .key { position:absolute; top:12px; right:14px; min-width:28px; height:28px; border-radius:8px; background:#0f1115; color:var(--muted); font:700 15px/28px sans-serif; text-align:center; }
+fieldset { margin:0; padding:0; border:0; min-width:0; }
+.flow { display:flex; align-items:center; gap:8px; margin:0 0 10px; }
+.bx { flex:1.2 1 0; min-width:0; background:var(--raise); border:1px solid #3a4150; border-radius:14px; padding:14px 16px; }
+.bx .pill { margin-bottom:8px; }
+.bx-text { font-size:17px; line-height:1.35; overflow-wrap:anywhere; }
+.bx-sub { color:var(--muted); font-size:14px; margin-top:6px; overflow-wrap:anywhere; }
+.b-ask { --c:var(--blue); background:#172a44; border-color:#2f6db3; }
+.b-page { --c:var(--amber); background:#3d2e17; border-color:#b9772f; }
+.b-ok { --c:var(--green); background:#123b32; border-color:#0e8a6b; }
+.b-wrote { --c:var(--violet); flex:2.6 1 0; display:flex; flex-direction:column; align-items:flex-start; background:#2c2563; border-color:var(--violet); border-width:2px; padding:16px 22px 18px; max-height:clamp(150px, calc(100vh - 540px), 400px); }
+.b-wrote.alone { flex:1 1 0; }
+.wrote { margin:0; width:100%; min-height:0; overflow:auto; font-size:26px; line-height:1.35; white-space:pre-wrap; overflow-wrap:anywhere; }
+.ar { flex:none; width:34px; height:20px; }
+.ar .ln { stroke:var(--muted); stroke-width:2; fill:none; }
+.ar .hd { fill:var(--muted); }
+.intro-flow .bx { flex:1 1 0; padding:26px 22px; text-align:center; }
+.intro-flow .bx-text { font-size:24px; font-weight:700; }
+.src, .then { color:var(--muted); font-size:14px; margin:0 0 12px; overflow-wrap:anywhere; }
+.choices { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; }
+.choice { position:relative; display:block; background:var(--panel); border:1px solid var(--line); border-top:4px solid var(--c); border-radius:14px; padding:10px 12px 12px; cursor:pointer; }
+.choice:hover { background:var(--raise); }
+.choice:focus-within { outline:3px solid var(--ink); outline-offset:2px; }
+.choice .ic { width:26px; height:26px; color:var(--c); display:block; margin-bottom:4px; }
+.choice .word { display:block; font-size:19px; font-weight:700; }
+.choice .why { display:block; color:#cfd3dc; font-size:14px; margin-top:2px; line-height:1.35; }
+.choice .key { position:absolute; top:10px; right:12px; min-width:26px; height:26px; border-radius:8px; background:var(--bg); color:var(--muted); font:700 14px/26px sans-serif; text-align:center; }
 .choice.on { background:var(--c); }
 .choice.on .ic, .choice.on .word, .choice.on .why { color:#0f1115; }
 .choice.on .key { background:#0f1115; color:var(--c); }
 .choice.on .word::after { content:" \\2713"; }
-.say { display:block; margin-top:16px; }
-.say .cmt-label { display:block; color:var(--muted); font-size:15px; margin-bottom:6px; }
+.say { display:block; margin-top:10px; }
+.say .cmt-label { display:block; color:var(--muted); font-size:14px; margin-bottom:4px; }
 .say.need .cmt-label { color:#ff8a8a; font-weight:700; }
-.cmt { display:block; width:100%; min-height:4.2em; resize:vertical; background:var(--raise); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font:inherit; font-size:18px; line-height:1.4; }
-.cmt:focus { outline:3px solid #e8eaf0; outline-offset:2px; }
-.say.need .cmt { border:2px solid #ee5253; }
+.cmt { display:block; width:100%; height:40px; max-height:96px; resize:none; background:var(--raise); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:8px 12px; font:inherit; font-size:17px; line-height:1.4; }
+.cmt:focus { outline:3px solid var(--ink); outline-offset:2px; }
+.say.need .cmt { border:2px solid var(--red); }
 .c-research { --c:#2e86de; } .c-idea { --c:#feca57; } .c-instruction { --c:#10ac84; } .c-correction { --c:#ee5253; } .c-cannot { --c:#8b92a3; }
-.aside { clear:both; color:var(--muted); font-size:15px; margin:0 0 14px; }
-.ctx { clear:both; margin:0 0 16px; }
-.ctx-label { color:var(--muted); font-size:14px; text-transform:uppercase; letter-spacing:1.5px; margin:0 0 6px; }
-.ctx-body { font-size:22px; line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
-.ctx-doc { color:var(--muted); font-size:16px; margin-top:6px; white-space:pre-wrap; overflow-wrap:anywhere; }
-.ctx-doc b { color:#cfd3dc; }
-.ctx-doc details { margin-top:4px; }
-.ctx-doc summary { cursor:pointer; color:var(--muted); font-size:14px; }
-.quote { margin:0; padding:10px 16px; border-left:4px solid #3a4150; background:#13161c; border-radius:0 10px 10px 0; font-size:18px; line-height:1.45; color:#cfd3dc; white-space:pre-wrap; overflow-wrap:anywhere; }
-.quote.collapsed { max-height:9.5em; overflow:hidden; }
-.more { margin-top:8px; background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:8px; padding:4px 14px; font-size:14px; cursor:pointer; }
-.ctx-wrote .ctx-label { color:var(--ink); }
-.ctx-wrote p { margin:0; }
-.ctx-after .ctx-body { font-size:17px; color:#cfd3dc; }
+.go { background:var(--violet); color:#fff; border:0; border-radius:10px; padding:12px 28px; font-size:19px; font-weight:700; cursor:pointer; margin-top:22px; }
 .bar { display:flex; height:34px; border-radius:10px; overflow:hidden; background:var(--line); margin:22px 0 18px; }
 .bar .seg { background:var(--c); flex:0 0 0; }
 .bar .seg.c-open { background:#3a4150; }
@@ -134,54 +135,46 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .legend .n { margin-left:auto; font-size:22px; }
 .legend .c-open, .legend .c-sum { --c:#596070; }
 .ic { fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
-.note-line { color:var(--muted); font-size:15px; margin:14px 0 0; }
+.note-line { color:var(--muted); font-size:15px; margin:14px 0 0; max-width:60rem; }
 #status { color:var(--warn); margin-left:14px; font-size:16px; }
-.nav { position:fixed; left:0; right:0; bottom:0; padding:12px 16px 16px; background:#0f1115ee; border-top:1px solid var(--line); }
-.nav .row { max-width:60rem; margin:0 auto; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
-.nav .step { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px 16px; font-size:15px; cursor:pointer; }
+.top { position:fixed; top:12px; right:14px; z-index:9; background:#181b22ee; border:1px solid var(--line); border-radius:10px; padding:6px 12px; font-size:13px; color:var(--muted); }
+.nav { position:fixed; bottom:18px; left:0; right:0; display:flex; justify-content:center; gap:10px; align-items:center; color:var(--muted); font-size:14px; }
+.nav .step { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; font-size:14px; }
 .nav .step:disabled { opacity:.4; cursor:default; }
-.strip { flex:1 1 320px; display:flex; flex-wrap:wrap; gap:4px; }
-.cell { flex:1 1 20px; min-width:20px; height:28px; padding:0; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--muted); font-size:12px; cursor:pointer; }
-.cell[data-l] { background:var(--c); border-color:var(--c); color:#0f1115; font-weight:700; }
-.cell.need { min-width:34px; background-image:repeating-linear-gradient(135deg, #0f1115 0 3px, transparent 3px 7px); }
-.cell.need::after { content:"!"; }
-.cell.here { outline:3px solid #e8eaf0; outline-offset:1px; }
-.count { color:var(--muted); font-size:14px; min-width:8rem; text-align:right; }
-.key-hint { max-width:60rem; margin:8px auto 0; color:var(--muted); font-size:13px; }
+.dots { display:flex; align-items:center; gap:6px; }
+.dot { display:inline-block; width:10px; height:10px; padding:0; border:0; border-radius:50%; background:var(--line); cursor:pointer; }
+.dot[data-l] { background:var(--c); }
+.dot.on { background:var(--ink); outline:2px solid var(--ink); outline-offset:2px; }
+.dot[data-l].on { background:var(--c); }
+.dot.need { width:14px; border-radius:3px; background-image:repeating-linear-gradient(135deg, #0f1115 0 2px, transparent 2px 4px); box-shadow:0 0 0 2px var(--red); }
 @media (min-width: 1100px) {
-  .slide { max-width:76rem; }
   .choices { grid-template-columns:repeat(5, minmax(0, 1fr)); }
-  .choice { padding:14px 12px; }
-  .choice .word { font-size:19px; }
-  .choice .why { font-size:14px; }
 }
-@media (max-width: 640px) {
-  .slide { padding:28px 16px 16px; }
+@media (max-width: 900px) {
+  .slide { padding:24px 20px 76px; }
   h1 { font-size:30px; }
-  .line { font-size:18px; }
-  fieldset { padding:20px 16px 20px; }
-  fieldset p { font-size:22px; }
-  .count { text-align:left; min-width:0; }
+  .flow { flex-direction:column; align-items:stretch; }
+  .flow .ar { align-self:center; transform:rotate(90deg); }
+  .b-wrote { max-height:none; }
 }
 """
 
 SCRIPT = """
 (function () {
+  var slides = [].slice.call(document.querySelectorAll(".slide"));
   var cards = [].slice.call(document.querySelectorAll("fieldset[data-id]"));
-  var cells = [].slice.call(document.querySelectorAll(".cell"));
-  var intro = document.getElementById("intro");
-  var notes = document.getElementById("notes");
-  var done = document.getElementById("done");
+  var dots = [].slice.call(document.querySelectorAll(".dot"));
   var back = document.getElementById("back");
   var next = document.getElementById("next");
   var start = document.getElementById("start");
   var count = document.getElementById("count");
+  var where = document.getElementById("pos");
   var status = document.getElementById("status");
   var total = cards.length;
   var ids = cards.map(function (card) { return card.dataset.id; });
   var kinds = ["needs research", "idea", "instruction", "correction", "cannot tell"];
   var pos = 0;
-  var PLAIN_LABEL = "Your comment for Compass (optional)";
+  var PLAIN_LABEL = "Comment for Compass, optional";
   var NEED_LABEL = "What needs to be corrected? (required)";
 
   function hash(text) {
@@ -247,24 +240,24 @@ SCRIPT = """
     if (box.scrollHeight > 0) { box.style.height = box.scrollHeight + 2 + "px"; }
   }
 
-  function paintCell(index) {
-    var cell = cells[index];
+  function paintDot(index) {
+    var dot = dots[index + 1];
     var id = ids[index];
     var label = labels[id];
     var need = needsText(id);
     if (label) {
-      cell.dataset.l = label;
-      cell.className = "cell c-" + slug(label) + (need ? " need" : "");
+      dot.dataset.l = label;
+      dot.className = "dot c-" + slug(label) + (need ? " need" : "");
     } else {
-      delete cell.dataset.l;
-      cell.className = "cell";
+      delete dot.dataset.l;
+      dot.className = "dot";
     }
-    cell.title = need ? "needs text" : "";
-    cell.setAttribute(
+    dot.title = need ? "needs text" : "";
+    dot.setAttribute(
       "aria-label",
       "Note " + (index + 1) + ", " + (label || "not labelled") + (need ? ", needs text" : "")
     );
-    if (index === pos - 1) { cell.classList.add("here"); }
+    if (index + 1 === pos) { dot.classList.add("on"); }
   }
 
   function slug(label) {
@@ -329,17 +322,14 @@ SCRIPT = """
 
   function show(target) {
     pos = Math.max(0, Math.min(total + 1, target));
-    intro.classList.toggle("on", pos === 0);
-    notes.classList.toggle("on", pos >= 1 && pos <= total);
-    done.classList.toggle("on", pos === total + 1);
-    cards.forEach(function (card, index) { card.classList.toggle("on", index === pos - 1); });
-    cells.forEach(function (cell, index) { cell.classList.toggle("here", index === pos - 1); });
+    slides.forEach(function (slide, index) { slide.classList.toggle("on", index === pos); });
+    dots.forEach(function (dot, index) { dot.classList.toggle("on", index === pos); });
     if (pos >= 1 && pos <= total) { paintCard(pos - 1); }
     if (pos === total + 1) { paintDone(); }
     paintCount();
     back.disabled = pos === 0;
     next.disabled = pos === total + 1;
-    window.scrollTo(0, 0);
+    where.textContent = (pos + 1) + " / " + slides.length;
   }
 
   function advance() {
@@ -355,7 +345,7 @@ SCRIPT = """
     var index = pos - 1;
     labels[ids[index]] = kind;
     store();
-    paintCell(index);
+    paintDot(index);
     if (kind === "correction") {
       paintCard(index);
       paintCount();
@@ -372,19 +362,13 @@ SCRIPT = """
     boxOf(index).addEventListener("input", function () {
       comments[ids[index]] = boxOf(index).value;
       storeComments();
-      paintCell(index);
+      paintDot(index);
       paintCard(index);
       paintCount();
     });
   });
-  cells.forEach(function (cell, index) {
-    cell.addEventListener("click", function () { show(index + 1); });
-  });
-  [].forEach.call(document.querySelectorAll(".more"), function (button) {
-    button.addEventListener("click", function () {
-      var collapsed = button.previousElementSibling.classList.toggle("collapsed");
-      button.textContent = collapsed ? "show more" : "show less";
-    });
+  dots.forEach(function (dot, index) {
+    dot.addEventListener("click", function () { show(index); });
   });
   back.addEventListener("click", function () { show(pos - 1); });
   next.addEventListener("click", advance);
@@ -403,11 +387,12 @@ SCRIPT = """
       }
       return;
     }
+    var control = event.target && (event.target.tagName === "BUTTON" || event.target.tagName === "INPUT");
     if (key >= "1" && key <= "4") {
       if (pos >= 1 && pos <= total) { event.preventDefault(); pick(kinds[Number(key) - 1]); }
     } else if (key === "5") {
       if (pos >= 1 && pos <= total) { event.preventDefault(); pick(kinds[4]); }
-    } else if (key === "ArrowRight" || key === "PageDown") {
+    } else if (key === "ArrowRight" || key === "PageDown" || (key === " " && !control)) {
       event.preventDefault(); advance();
     } else if (key === "ArrowLeft" || key === "PageUp") {
       event.preventDefault(); show(pos - 1);
@@ -428,42 +413,50 @@ SCRIPT = """
     status.textContent = "labels.json saved";
   });
 
-  for (var i = 0; i < total; i += 1) { paintCell(i); }
+  for (var i = 0; i < total; i += 1) { paintDot(i); }
   if (Object.keys(labels).length || Object.keys(comments).length) { start.textContent = "Continue"; }
   show(0);
   start.focus();
 }());
 """
 
-INTRO_LINES = (
-    "Compass wants to learn which of your notes need new research and which are ideas or instructions.",
-    "These are {count} notes you wrote on earlier reviews.",
-    "Pick what each one was.",
-    "Nothing here is being approved. You only say what kind of note each one was.",
-    "Compass then tests three ways of guessing and keeps the cheapest one that matches you.",
+INTRO_SENTENCE = (
+    "Compass is learning which notes need new research. "
+    "For each old note, pick what kind it was; nothing here is approved or changed."
+)
+NOTE_SENTENCE = (
+    "You wrote this note when Compass asked you a question. "
+    "Pick what kind of note it was; nothing is being approved."
+)
+KEY_HINT = (
+    "Keys 1 to 5 pick a label and move on, except correction, which waits for your text. "
+    "Enter in the comment box moves on. Arrow keys go back and forward. "
+    "Your picks and comments are kept in this browser."
 )
 
 PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Label @@COUNT@@ notes</title>
+<title>Sort @@COUNT@@ old notes</title>
 <style>@@CSS@@</style>
 </head>
 <body>
+<div class="top"><span id="count"></span></div>
 <section class="slide on" id="intro">
-<p class="kicker">Note kinds</p>
-<h1>What kind of note is each one?</h1>
-@@INTRO@@
+<div class="kicker"><span class="qn">@@COUNT@@ notes</span> SORT YOUR OLD NOTES</div>
+<h1>Sort @@COUNT@@ of your old notes</h1>
+<p class="fs"><b>In one sentence:</b> @@INTRO_SENTENCE@@</p>
+@@INTRO@@<div class="flow intro-flow">
 @@FLOW@@
+</div>
 <button class="go" id="start" type="button">Start</button>
+<p class="note-line">@@KEY_HINT@@</p>
 </section>
-<section class="slide" id="notes">
 @@NOTES@@
-</section>
 <section class="slide" id="done">
-<p class="kicker">Your labels</p>
-<h2 id="done-title">All @@COUNT@@ notes labelled</h2>
+<div class="kicker">YOUR LABELS</div>
+<h1 id="done-title">All @@COUNT@@ notes labelled</h1>
 <div class="bar" aria-hidden="true">@@SEGMENTS@@</div>
 <ul class="legend">
 @@LEGEND@@
@@ -472,33 +465,36 @@ PAGE = """<!DOCTYPE html>
 <p class="note-line">The file goes to your Downloads folder and Compass picks it up by itself.</p>
 </section>
 <div class="nav">
-<div class="row">
-<button class="step" id="back" type="button">Back</button>
-<div class="strip" role="group" aria-label="Progress, one cell per note">
-@@CELLS@@
+<button class="step" id="back" type="button" aria-label="Back">&larr;</button>
+<div class="dots" role="group" aria-label="Progress, one dot per slide">
+@@DOTS@@
 </div>
-<button class="step" id="next" type="button">Next</button>
-<span class="count" id="count"></span>
-</div>
-<div class="key-hint">Keys 1 to 5 pick a label and move on, except correction, which waits for your text. Enter in the comment box moves on. Arrow keys go back and forward. Your picks and comments are kept in this browser.</div>
+<button class="step" id="next" type="button" aria-label="Next">&rarr;</button>
+<span id="pos"></span>
 </div>
 <script>@@SCRIPT@@</script>
 </body>
 </html>
 """
 
-NOTE = """<fieldset data-id="{id}">
-<legend class="kicker">Note {position} of {count}</legend>
-<div class="aside">An old note of yours. Nothing here is being approved; you are only telling Compass what kind of note it was.</div>
-{source}{before}<div class="ctx ctx-wrote"><div class="ctx-label">You wrote:</div><p>{text}</p></div>
-{after}<div class="choices">
+NOTE = """<section class="slide">
+<div class="kicker"><span class="qn">{position} / {count}</span> SORT YOUR OLD NOTES</div>
+<h1>What kind of note was this?</h1>
+<p class="fs"><b>In one sentence:</b> {sentence}</p>
+<fieldset data-id="{id}">
+<legend class="sr">Kind of note {position} of {count}</legend>
+<div class="flow">
+{flow}
+</div>
+{then}<div class="choices">
 {choices}
 </div>
-<label class="say"><span class="cmt-label">Your comment for Compass (optional)</span><textarea class="cmt" rows="3"></textarea></label>
-</fieldset>"""
+<label class="say"><span class="cmt-label">Comment for Compass, optional</span><textarea class="cmt" rows="1"></textarea></label>
+</fieldset>
+</section>"""
 
 CHOICE = (
-    '<label class="choice c-{slug}"><input class="sr" type="radio" name="{id}" value="{choice}">'
+    '<label class="choice card c-{slug}"><input class="sr" type="radio" name="{id}" value="{choice}">'
     '<span class="key">{key}</span>{icon}<span class="word">{word}</span>'
     '<span class="why">{why}</span></label>'
 )
@@ -521,60 +517,65 @@ def has_context(context):
     return bool(known_text(context, "asked"))
 
 
-def first_sentence(text, width=DOC_CHARS):
-    """The first sentence of a text, cut at a word within `width` characters."""
+def cut(text, width):
+    """A text on one line of at most `width` characters, cut at a word and ended with "..."."""
     text = " ".join(text.split())
-    match = re.search(r"[.!?](\s|$)", text)
-    if match:
-        text = text[: match.start() + 1]
     if len(text) <= width:
         return text
-    return text[:width].rsplit(" ", 1)[0].rstrip(",;:") + "..."
+    limit = width - 3
+    head = text[:limit]
+    if text[limit] != " " and " " in head:
+        head = head.rsplit(" ", 1)[0]
+    return head.rstrip(" ,;:.") + "..."
 
 
-def render_document(title, about):
-    """The small line naming the document, its first sentence, and the rest behind show more."""
-    if not (title or about):
-        return ""
-    lead = f"In <b>{html.escape(title)}</b>" if title else ""
-    short = first_sentence(about)
-    joined = ": ".join(part for part in (lead, html.escape(short)) if part)
-    more = ""
-    if " ".join(about.split()) != short:
-        more = f"<details><summary>show more</summary>{html.escape(about)}</details>"
-    return f'<div class="ctx-doc">{joined}{more}</div>'
+def flow_box(css, label, inner, tip=""):
+    """One coloured box of a flow: an optional label pill and its content."""
+    pill = f'<span class="pill">{label}</span>' if label else ""
+    title = f' title="{html.escape(tip)}"' if tip else ""
+    return f'<div class="bx {css}"{title}>{pill}{inner}</div>'
 
 
-def render_before(context):
-    """The blocks above the note: the question Compass had asked, then the passage."""
+def render_flow(context, text):
+    """The boxes joined by arrows: what Compass asked, the passage, and the note itself."""
+    boxes = []
     asked = known_text(context, "asked")
-    title = known_text(context, "about_title", "about")
-    about = known_text(context, "about")
-    blocks = []
     if asked:
-        blocks.append(
-            f'<div class="ctx ctx-asked"><div class="ctx-label">Compass had asked you:</div>'
-            f'<div class="ctx-body">{html.escape(asked)}</div>{render_document(title, about)}</div>'
+        title = cut(known_text(context, "about_title", "about"), TITLE_CHARS)
+        sub = f'<div class="bx-sub">{html.escape(title)}</div>' if title else ""
+        boxes.append(
+            flow_box(
+                "b-ask",
+                "COMPASS ASKED",
+                f'<div class="bx-text">{html.escape(cut(asked, ASKED_CHARS))}</div>{sub}',
+                asked,
+            )
         )
     passage = known_text(context, "passage")
     if passage:
-        long = passage.count("\n") + 1 > PASSAGE_LINES or len(passage) > PASSAGE_CHARS
-        blocks.append(
-            '<div class="ctx ctx-passage"><div class="ctx-label">You were answering this part:</div>'
-            f'<blockquote class="quote{" collapsed" if long else ""}">{html.escape(passage)}</blockquote>'
-            f'{MORE_BUTTON if long else ""}</div>'
+        boxes.append(
+            flow_box(
+                "b-page",
+                "YOU WERE ON",
+                f'<div class="bx-text">{html.escape(cut(passage, PASSAGE_CHARS))}</div>',
+                passage,
+            )
         )
-    return "".join(blocks)
+    alone = " alone" if not boxes else ""
+    boxes.append(
+        flow_box(f"b-wrote{alone}", "YOU WROTE", f'<p class="wrote">{html.escape(text)}</p>')
+    )
+    return ARROW.join(boxes)
 
 
-def render_after(context):
-    """The block below the note saying what happened next, empty when it is not known."""
+def render_then(context):
+    """The small line saying what happened next, empty when it is not known."""
     after = known_text(context, "after")
     if not after:
         return ""
     return (
-        '<div class="ctx ctx-after"><div class="ctx-label">What happened next:</div>'
-        f'<div class="ctx-body">{html.escape(after)}</div></div>\n'
+        f'<div class="then" title="{html.escape(after)}">'
+        f"Then: {html.escape(cut(after, AFTER_CHARS))}</div>\n"
     )
 
 
@@ -675,15 +676,15 @@ def carried_for(notes, carry):
 
 
 def render_page(notes, contexts=None, left_out=0, carry=None):
-    """The page HTML: an intro, one card per note with five choices, and a final save screen.
+    """The page HTML: an intro slide, one slide per note and a final save slide.
 
-    With contexts (note id to record) each card shows what its note answered;
-    left_out is how many notes had no known question and were not drawn. carry
-    is a (labels, comments) pair that starts the page's state for notes with no
-    value saved in the browser.
+    With contexts (note id to record) each note slide shows what its note
+    answered; left_out is how many notes had no known question and were not
+    drawn. carry is a (labels, comments) pair that starts the page's state for
+    notes with no value saved in the browser.
     """
     count = len(notes)
-    blocks, cells = [], []
+    blocks, dots = [], ['<button class="dot" type="button" aria-label="Start"></button>']
     for position, note in enumerate(notes, start=1):
         note_id = html.escape(note["id"])
         choices = "\n".join(
@@ -699,33 +700,36 @@ def render_page(notes, contexts=None, left_out=0, carry=None):
             for key, choice in enumerate(ALL_CHOICES, start=1)
         )
         name = file_name(note.get("doc"))
-        source = ""
-        before = after = ""
         if contexts is None:
-            source = f'<div class="src">Written in {html.escape(name)}</div>\n' if name else ""
+            context = None
+            then = f'<div class="src">Written in {html.escape(name)}</div>\n' if name else ""
         else:
             context = contexts.get(note["id"])
-            before, after = render_before(context), render_after(context)
+            then = render_then(context)
         blocks.append(
             NOTE.format(
                 id=note_id,
                 position=position,
                 count=count,
-                source=source,
-                before=before,
-                after=after,
-                text=html.escape(note["text"]),
+                sentence=NOTE_SENTENCE,
+                flow=render_flow(context, note["text"]),
+                then=then,
                 choices=choices,
             )
         )
-        cells.append(f'<button class="cell" type="button">{position}</button>')
-    lines = [line.format(count=count) for line in INTRO_LINES]
+        dots.append('<button class="dot" type="button"></button>')
+    dots.append('<button class="dot" type="button" aria-label="Save"></button>')
+    intro = ""
     if contexts is not None and left_out:
         noun = "note was" if left_out == 1 else "notes were"
-        lines.insert(
-            2, f"{left_out} other {noun} left out because the question Compass had asked could not be found."
+        intro = (
+            f'<p class="line">{left_out} other {noun} left out because '
+            "the question Compass had asked could not be found.</p>\n"
         )
-    intro = "\n".join(f'<p class="line">{line}</p>' for line in lines)
+    flow = ARROW.join(
+        flow_box(css, "", f'<div class="bx-text">{html.escape(text)}</div>')
+        for css, text in INTRO_BOXES
+    )
     segments = "".join(
         f'<span class="seg c-{CHOICE_INFO[c][0]}" data-kind="{c}"></span>' for c in ALL_CHOICES
     ) + '<span class="seg c-open" data-kind="open"></span>'
@@ -742,12 +746,14 @@ def render_page(notes, contexts=None, left_out=0, carry=None):
         "CSS": CSS,
         "SCRIPT": script_with_carry(carried_for(notes, carry) if carry else None),
         "COUNT": str(count),
+        "INTRO_SENTENCE": INTRO_SENTENCE,
+        "KEY_HINT": KEY_HINT,
         "INTRO": intro,
-        "FLOW": FLOW_SVG,
+        "FLOW": flow,
         "NOTES": "\n".join(blocks),
         "SEGMENTS": segments,
         "LEGEND": legend,
-        "CELLS": "\n".join(cells),
+        "DOTS": "\n".join(dots),
     }
     return re.sub(r"@@(\w+)@@", lambda match: values[match.group(1)], PAGE)
 
@@ -766,7 +772,7 @@ def one_line(text, width=REPORT_CHARS):
 
 
 def render_report(chosen, left, contexts, eligible, carried=None):
-    """Plain text listing what each drawn card shows and why each note without a known question was left out.
+    """Plain text listing what each drawn slide shows and why each note without a known question was left out.
 
     eligible is how many notes had a known question, of which `chosen` were
     drawn; carried is the (labels, comments) pair the page starts from.

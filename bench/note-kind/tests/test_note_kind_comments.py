@@ -19,7 +19,7 @@ from note_kind_helpers import NOTE_KIND_DIR, build_calls, build_gold, load_modul
 from test_note_kind_page import build, parse
 
 PRIVATE = "PRIVATE-COMMENT-4417 the figure is wrong"
-PLAIN_LABEL = "Your comment for Compass (optional)"
+PLAIN_LABEL = "Comment for Compass, optional"
 NEED_LABEL = "What needs to be corrected? (required)"
 GOLD = build_gold()
 CALLS = build_calls()
@@ -78,7 +78,7 @@ class BoxParser:
         P().feed(page)
 
 
-def test_every_note_card_has_one_comment_box_labelled_optional_and_the_page_keeps_one_script_tag(tmp_path):
+def test_every_note_slide_has_one_comment_box_labelled_optional_and_the_page_keeps_one_script_tag(tmp_path):
     """Adversarial where: a card lacks its box, a box sits outside its card so a
     comment lands on another note, the label text differs between cards, a
     second script tag or an inline handler appears, or a box arrives filled."""
@@ -116,16 +116,17 @@ def test_a_correction_asks_for_text_takes_focus_and_does_not_move_on_while_the_o
     assert "need ? NEED_LABEL : PLAIN_LABEL" in card
 
 
-def test_a_correction_without_text_is_open_in_the_strip_with_a_mark_that_is_not_colour_alone(tmp_path):
-    """Adversarial where: the progress cell of a correction with no text looks
+def test_a_correction_without_text_is_open_in_the_dots_with_a_mark_that_is_not_colour_alone(tmp_path):
+    """Adversarial where: the progress dot of a correction with no text looks
     finished, or differs from a finished correction by colour alone."""
     _, page = build(tmp_path, make_notes("g", 30))
     script = script_of(page)
-    cell = function_body(script, "paintCell")
+    cell = function_body(script, "paintDot")
     assert '" need"' in cell
     assert 'needs text' in cell
     css = page.split("</style>")[0]
-    assert ".cell.need::after { content:\"!\"; }" in css
+    assert ".dot.need { width:14px; border-radius:3px;" in css
+    assert "box-shadow:0 0 0 2px var(--red)" in css
     assert "repeating-linear-gradient" in css
     assert 'function needsText(id) { return labels[id] === "correction" && !hasText(id); }' in script
     assert 'function hasText(id) { return (comments[id] || "").trim() !== ""; }' in script

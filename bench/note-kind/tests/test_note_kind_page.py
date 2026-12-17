@@ -118,97 +118,148 @@ def test_the_page_saves_labels_and_comments_as_one_object_under_the_name_the_ste
     assert "JSON.stringify(out, null, 2)" in page
 
 
-class StructureParser(HTMLParser):
-    """Collects the intro lines, the progress cells and, per card, the source line and the choices."""
+VOID_TAGS = {"meta", "input", "br", "img", "link", "hr"}
+CAPTURED = {
+    "qn": "position", "kicker": "kicker", "fs": "bar", "pill": "label", "bx-text": "text",
+    "bx-sub": "sub", "wrote": "wrote", "then": "then", "src": "src", "word": "word",
+    "why": "why", "key": "key", "cmt-label": "comment_label", "line": "line",
+}
+
+
+class SlideParser(HTMLParser):
+    """Per slide: the kicker, the h1, the bar, the flow boxes with their arrows, the choices and the comment label."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.lines = []
-        self.cells = 0
-        self.cards = []
-        self.body_style = ""
-        self._stack = []
-        self._card = None
+        self.slides = []
+        self.dots = 0
+        self.top = ""
+        self._slide = None
+        self._box = None
         self._choice = None
-        self._capture = None
+        self._stack = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         classes = (a.get("class") or "").split()
-        self._stack.append((tag, classes))
-        if tag == "p" and "line" in classes:
-            self._capture = ("line", "")
-        if tag == "button" and "cell" in classes:
-            self.cells += 1
-        if tag == "fieldset":
-            self._card = {"source": None, "choices": []}
-            self.cards.append(self._card)
-        if tag == "div" and "src" in classes and self._card is not None:
-            self._capture = ("source", "")
-        if tag == "label" and "choice" in classes and self._card is not None:
-            self._choice = {"svg": False, "word": "", "why": "", "classes": classes}
-            self._card["choices"].append(self._choice)
-        if self._choice is not None:
-            if tag == "svg":
+        if tag == "button" and "dot" in classes:
+            self.dots += 1
+        if tag in VOID_TAGS:
+            return
+        kind = closer = None
+        if tag == "section" and "slide" in classes:
+            self._slide = {"id": a.get("id"), "boxes": [], "choices": [], "arrows": 0, "fieldset": None,
+                           "src": None, "then": None, "comment_label": None, "line": None}
+            self.slides.append(self._slide)
+        elif self._slide is not None:
+            if tag == "h1":
+                kind = "h1"
+            elif tag == "fieldset":
+                self._slide["fieldset"] = a.get("data-id")
+            elif tag == "div" and "bx" in classes:
+                self._box = {"classes": classes, "title": a.get("title"), "label": None, "text": None,
+                             "sub": None, "wrote": None}
+                self._slide["boxes"].append(self._box)
+                closer = "box"
+            elif tag == "svg" and "ar" in classes:
+                self._slide["arrows"] += 1
+            elif tag == "svg" and self._choice is not None:
                 self._choice["svg"] = True
-            if tag == "span" and "word" in classes:
-                self._capture = ("word", "")
-            if tag == "span" and "why" in classes:
-                self._capture = ("why", "")
+            elif tag == "label" and "choice" in classes:
+                self._choice = {"classes": classes, "svg": False, "word": "", "why": "", "key": ""}
+                self._slide["choices"].append(self._choice)
+                closer = "choice"
+            else:
+                kind = next((CAPTURED[c] for c in classes if c in CAPTURED), None)
+        self._stack.append({"kind": kind, "closer": closer, "buf": "", "tag": tag, "classes": classes})
 
     def handle_endtag(self, tag):
-        if self._capture is not None and tag in ("p", "div", "span"):
-            kind, text = self._capture
-            self._capture = None
-            if kind == "line":
-                self.lines.append(text)
-            elif kind == "source":
-                self._card["source"] = text
-            else:
+        if tag in VOID_TAGS or not self._stack:
+            return
+        entry = self._stack.pop()
+        if entry["kind"] and self._slide is not None:
+            kind, text = entry["kind"], entry["buf"]
+            if kind in ("label", "text", "sub", "wrote") and self._box is not None:
+                self._box[kind] = text
+            elif kind in ("word", "why", "key") and self._choice is not None:
                 self._choice[kind] = text
-        if tag == "label":
+            else:
+                self._slide[kind] = text
+        if entry["closer"] == "box":
+            self._box = None
+        elif entry["closer"] == "choice":
             self._choice = None
-        if tag == "fieldset":
-            self._card = None
-        if self._stack:
-            self._stack.pop()
+        if entry["tag"] == "section":
+            self._slide = None
 
     def handle_data(self, data):
-        if self._capture is not None:
-            self._capture = (self._capture[0], self._capture[1] + data)
+        for entry in self._stack:
+            if entry["kind"]:
+                entry["buf"] += data
 
 
 def structure(page):
-    parser = StructureParser()
+    parser = SlideParser()
     parser.feed(page)
     return parser
 
 
-def test_the_first_screen_says_in_five_plain_lines_what_the_page_is_for_and_shows_the_flow(tmp_path):
-    """Adversarial where: the intro grows past five lines, names a different count
-    than the notes shown, drops the line saying nothing is approved, or loses the
-    picture of the flow."""
+def note_slides(page):
+    """The slides that hold a note: every slide with a fieldset."""
+    return [s for s in structure(page).slides if s["fieldset"] is not None]
+
+
+NOTE_BAR = (
+    "In one sentence: You wrote this note when Compass asked you a question. "
+    "Pick what kind of note it was; nothing is being approved."
+)
+
+
+def test_the_first_slide_says_in_one_sentence_what_the_page_is_for_and_draws_the_three_step_flow(tmp_path):
+    """Adversarial where: the intro names a different count than the notes shown,
+    loses the one-sentence bar saying nothing is approved, or loses the picture
+    of the flow."""
     _, page = build(tmp_path, make_notes("g", 30))
     parsed = structure(page)
-    assert parsed.lines == [
-        "Compass wants to learn which of your notes need new research and which are ideas or instructions.",
-        "These are 30 notes you wrote on earlier reviews.",
-        "Pick what each one was.",
-        "Nothing here is being approved. You only say what kind of note each one was.",
-        "Compass then tests three ways of guessing and keeps the cheapest one that matches you.",
+    intro = parsed.slides[0]
+    assert intro["id"] == "intro"
+    assert intro["position"] == "30 notes"
+    assert intro["kicker"].endswith("SORT YOUR OLD NOTES")
+    assert intro["h1"] == "Sort 30 of your old notes"
+    assert intro["bar"] == (
+        "In one sentence: Compass is learning which notes need new research. "
+        "For each old note, pick what kind it was; nothing here is approved or changed."
+    )
+    assert [b["text"] for b in intro["boxes"]] == [
+        "You pick a kind", "Three guessing methods try", "The cheapest one that matches you is kept",
     ]
-    intro = page[page.index('id="intro"') : page.index('id="notes"')]
-    assert "<svg" in intro
-    for step in ("Your label", "Three methods guess", "Compared with you"):
-        assert step in intro
+    assert intro["arrows"] == 2
+    assert intro["line"] is None
 
 
-def test_every_note_has_one_card_with_five_choices_each_holding_an_icon_a_word_and_a_one_line_explanation(tmp_path):
+def test_every_note_slide_has_the_kicker_the_same_h1_the_one_sentence_bar_and_a_flow_ending_in_what_you_wrote(tmp_path):
+    """Adversarial where: a slide differs from the others in its question, bar or
+    kicker, the number of the slide is wrong, boxes are not joined by arrows, or
+    the box holding the note is missing or not the last."""
+    chosen, page = build(tmp_path, make_notes("g", 30))
+    slides = note_slides(page)
+    assert len(slides) == 30 and len(structure(page).slides) == 32
+    for position, (note, slide) in enumerate(zip(chosen, slides), start=1):
+        assert slide["fieldset"] == note["id"]
+        assert slide["position"] == f"{position} / 30"
+        assert slide["kicker"] == f"{position} / 30 SORT YOUR OLD NOTES"
+        assert slide["h1"] == "What kind of note was this?"
+        assert slide["bar"] == NOTE_BAR
+        assert [b["label"] for b in slide["boxes"]] == ["YOU WROTE"]
+        assert slide["boxes"][0]["wrote"] == note["text"]
+        assert "alone" in slide["boxes"][0]["classes"]
+        assert slide["arrows"] == len(slide["boxes"]) - 1 == 0
+
+
+def test_every_note_has_five_choice_cards_each_holding_an_icon_a_word_a_one_line_meaning_and_a_key(tmp_path):
     """Adversarial where: a choice is told apart by colour alone, loses its
-    explanation, or a card offers a different set of choices than the others."""
+    explanation or key, or a slide offers a different set of choices than the others."""
     _, page = build(tmp_path, make_notes("g", 30))
-    parsed = structure(page)
-    assert len(parsed.cards) == 30
     explanations = {
         "needs research": "Compass must go and find something out",
         "idea": "Something to keep and maybe do later",
@@ -216,21 +267,60 @@ def test_every_note_has_one_card_with_five_choices_each_holding_an_icon_a_word_a
         "correction": "This is wrong, fix it",
         "I cannot tell": "Not enough here to judge",
     }
-    for card in parsed.cards:
-        assert [c["word"] for c in card["choices"]] == list(explanations)
-        assert all(c["svg"] for c in card["choices"])
-        assert [c["why"] for c in card["choices"]] == list(explanations.values())
-        colours = [next(k for k in c["classes"] if k.startswith("c-")) for c in card["choices"]]
+    for slide in note_slides(page):
+        choices = slide["choices"]
+        assert [c["word"] for c in choices] == list(explanations)
+        assert all(c["svg"] for c in choices)
+        assert [c["why"] for c in choices] == list(explanations.values())
+        assert [c["key"] for c in choices] == ["1", "2", "3", "4", "5"]
+        assert all("card" in c["classes"] for c in choices)
+        colours = [next(k for k in c["classes"] if k.startswith("c-")) for c in choices]
         assert len(set(colours)) == 5
+        assert slide["comment_label"] == "Comment for Compass, optional"
 
 
-def test_the_progress_strip_has_one_cell_per_note(tmp_path):
-    """Adversarial where: the strip drops or doubles a cell so a jump lands on the wrong note."""
+def test_the_navigation_has_one_dot_per_slide_between_a_back_and_a_next_arrow(tmp_path):
+    """Adversarial where: the dots drop or double one so a jump lands on the wrong slide."""
     _, page = build(tmp_path, make_notes("g", 30))
-    assert structure(page).cells == 30
+    parsed = structure(page)
+    assert parsed.dots == len(parsed.slides) == 32
+    nav = page[page.index('<div class="nav">') : page.index("<script>")]
+    assert nav.index('id="back"') < nav.index('class="dots"') < nav.index('id="next"') < nav.index('id="pos"')
+    assert "&larr;" in nav and "&rarr;" in nav
 
 
-def test_a_card_names_only_the_file_name_of_its_source_document(tmp_path):
+def test_each_dot_takes_the_colour_of_the_label_chosen_and_the_keys_move_between_slides(tmp_path):
+    """Adversarial where: a dot keeps the grey of an unlabelled note after a pick,
+    the dot of the slide shown is not marked, or the arrow, page and space keys
+    do not move."""
+    _, page = build(tmp_path, make_notes("g", 30))
+    script = script_text(page)
+    assert 'dot.className = "dot c-" + slug(label) + (need ? " need" : "");' in script
+    assert 'dot.classList.toggle("on", index === pos)' in script
+    assert 'key === "ArrowRight" || key === "PageDown" || (key === " " && !control)' in script
+    assert 'key === "ArrowLeft" || key === "PageUp"' in script
+    css = page.split("</style>")[0]
+    assert ".dot[data-l] { background:var(--c); }" in css
+    assert ".dot.on { background:var(--ink);" in css
+
+
+def test_a_slide_fits_the_window_so_only_the_box_holding_the_note_scrolls_and_it_is_capped(tmp_path):
+    """Adversarial where: a long note or a text cap that is not honoured pushes
+    the choices or the comment box off the window, or the page scrolls as a whole."""
+    _, page = build(tmp_path, make_notes("g", 30))
+    css = page.split("</style>")[0]
+    assert ".slide { display:none; position:absolute; inset:0;" in css
+    assert ".b-wrote { " in css and "max-height:clamp(150px, calc(100vh - 540px), 400px)" in css
+    assert ".wrote { margin:0; width:100%; min-height:0; overflow:auto;" in css
+    assert ".cmt { display:block; width:100%; height:40px; max-height:96px;" in css
+    assert "window.scrollTo" not in script_text(page)
+
+
+def script_text(page):
+    return page[page.index("<script>") : page.index("</script>")]
+
+
+def test_a_slide_names_only_the_file_name_of_its_source_document(tmp_path):
     """Adversarial where: the folder of the source shows, a note with no source
     shows an empty line, or a hostile file name breaks out of its element."""
     notes = make_notes("g", 30)
@@ -239,7 +329,7 @@ def test_a_card_names_only_the_file_name_of_its_source_document(tmp_path):
     notes[2]["doc"] = ""
     notes[3]["doc"] = "a/<script>alert(1)<b>&.md"
     chosen, page = build(tmp_path, notes)
-    by_id = {n["id"]: card["source"] for n, card in zip(chosen, structure(page).cards)}
+    by_id = {n["id"]: slide["src"] for n, slide in zip(chosen, note_slides(page))}
     sources = [by_id[n["id"]] for n in notes]
     assert sources[0] == "Written in PLAN-027-seed-order.md"
     assert sources[1] == "Written in REVIEW-x.md"
@@ -253,8 +343,8 @@ def test_the_page_is_dark_has_no_table_and_uses_no_dash_characters(tmp_path):
     """Adversarial where: a white page, a plain table, or an em or en dash in any text."""
     _, page = build(tmp_path, make_notes("g", 30))
     assert "<table" not in page.lower()
-    assert "body { background-color:#0f1115;" in page
-    assert "background:#0f1115" in page
+    assert "--bg:#0f1115" in page
+    assert "html,body { margin:0; height:100%; background:var(--bg);" in page
     assert "#fff;" not in page.split("</style>")[0].replace("color:#fff;", "")
     assert "\u2014" not in page and "\u2013" not in page
 

@@ -1,24 +1,20 @@
 """The labelling page when each note comes with what it answered.
 
-Adversarial themes: a card that shows the parts in the wrong order or drops one,
+Adversarial themes: a slide that shows the parts in the wrong order or drops one,
 a note with no context that is still drawn, a page that hides how many notes
 were left out, a fifth choice that demands a comment or is scored, a long
-passage that fills the screen, context text that breaks out of its element, and
+question or passage that fills the screen, context text that breaks out of its element, and
 a field marked "not found" that is shown anyway. Every text here is invented.
 """
 
 import json
 import re
-from html.parser import HTMLParser
 
 import pytest
 
 from note_kind_helpers import load_module, make_notes, write_notes_file
 from test_note_kind_comments import script_of
-from test_note_kind_page import parse
-
-BLOCKS = ("aside", "choices", "ctx-asked", "ctx-passage", "ctx-wrote", "ctx-after")
-
+from test_note_kind_page import note_slides, parse, structure
 
 def record(asked="", title="", about="", passage="", after="", **levels):
     """A context record; a field with text is "found", one without is "not found"."""
@@ -33,65 +29,6 @@ def record(asked="", title="", about="", passage="", after="", **levels):
     }
 
 
-class CardParser(HTMLParser):
-    """Per card: the ordered block classes, the label of each block and its texts."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.cards = []
-        self._card = None
-        self._text = None
-        self._depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        classes = (a.get("class") or "").split()
-        if tag == "fieldset":
-            self._card = {"blocks": [], "labels": [], "body": {}, "quote": None, "wrote": "",
-                          "more": 0, "quote_classes": [], "doc": ""}
-            self.cards.append(self._card)
-            return
-        if self._card is None:
-            return
-        blocks = [c for c in classes if c in BLOCKS]
-        if tag == "div" and blocks:
-            self._card["blocks"].append(blocks[0])
-        if "ctx-label" in classes:
-            self._text = ("labels", None)
-        elif "ctx-body" in classes:
-            self._text = ("body", self._card["blocks"][-1])
-        elif "ctx-doc" in classes:
-            self._text = ("doc", None)
-        elif tag == "blockquote":
-            self._card["quote_classes"] = classes
-            self._text = ("quote", None)
-        elif tag == "p":
-            self._text = ("wrote", None)
-        elif tag == "button" and "more" in classes:
-            self._card["more"] += 1
-
-    def handle_endtag(self, tag):
-        if tag in ("div", "blockquote", "p"):
-            self._text = None
-        if tag == "fieldset":
-            self._card = None
-
-    def handle_data(self, data):
-        if self._card is None or self._text is None:
-            return
-        kind, key = self._text
-        if kind == "labels":
-            self._card["labels"].append(data)
-        elif kind == "body":
-            self._card["body"][key] = self._card["body"].get(key, "") + data
-        elif kind == "quote":
-            self._card["quote"] = (self._card["quote"] or "") + data
-        elif kind == "wrote":
-            self._card["wrote"] += data
-        elif kind == "doc":
-            self._card["doc"] += data
-
-
 def build_with(tmp_path, notes, contexts):
     sample = load_module("build_sample")
     source = write_notes_file(tmp_path / "source.json", notes)
@@ -100,12 +37,6 @@ def build_with(tmp_path, notes, contexts):
     out = tmp_path / ".compass" / "tmp" / "note-kind"
     chosen = sample.build_sample([source], out, contexts_path)
     return chosen, (out / "page.html").read_text(encoding="utf-8"), out
-
-
-def cards_of(page):
-    parser = CardParser()
-    parser.feed(page)
-    return parser.cards
 
 
 def full_contexts(notes):
@@ -118,32 +49,35 @@ def full_contexts(notes):
     }
 
 
-def test_a_card_reads_the_aside_the_question_the_passage_the_note_and_what_happened_next_in_that_order(tmp_path):
-    """Adversarial where: the note comes before what it answered, a part is
-    missing, or the labels differ from the words the human is told."""
+def test_a_slide_flows_from_what_compass_asked_to_the_passage_to_the_note_and_ends_with_what_happened_next(tmp_path):
+    """Adversarial where: the note comes before what it answered, a box is
+    missing, the labels differ from the words the human is told, the document
+    summary sentence returns, or the boxes are not joined by arrows."""
     notes = make_notes("g", 30)
     chosen, page, _ = build_with(tmp_path, notes, full_contexts(notes))
-    for note, card in zip(chosen, cards_of(page)):
-        assert card["blocks"] == ["aside", "ctx-asked", "ctx-passage", "ctx-wrote", "ctx-after", "choices"]
-        assert [l for l in card["labels"]] == [
-            "Compass had asked you:", "You were answering this part:", "You wrote:", "What happened next:",
-        ]
-        assert card["body"]["ctx-asked"] == f"Question for {note['id']}?"
-        assert card["quote"] == f"Passage of {note['id']}"
-        assert card["wrote"] == note["text"]
-        assert "Invented doc" in card["doc"] and "an invented sentence" in card["doc"]
-    assert page.count("An old note of yours. Nothing here is being approved; you are only telling Compass what kind of note it was.") == 30
+    for note, slide in zip(chosen, note_slides(page)):
+        asked, passage, wrote = slide["boxes"]
+        assert [b["label"] for b in slide["boxes"]] == ["COMPASS ASKED", "YOU WERE ON", "YOU WROTE"]
+        assert [next(c for c in b["classes"] if c.startswith("b-")) for b in slide["boxes"]] == ["b-ask", "b-page", "b-wrote"]
+        assert slide["arrows"] == 2
+        assert asked["text"] == f"Question for {note['id']}?" and asked["sub"] == "Invented doc"
+        assert passage["text"] == f"Passage of {note['id']}" and passage["sub"] is None
+        assert wrote["wrote"] == note["text"]
+        assert slide["then"] == 'Then: The next change: "Invented subject".'
+    assert "an invented sentence" not in page
 
 
-def test_a_card_with_no_after_text_has_no_after_block_and_no_bare_label(tmp_path):
-    """Adversarial where: a blank after block shows a bare label."""
+def test_a_slide_with_no_after_text_has_no_then_line_and_a_slide_with_no_passage_has_two_boxes(tmp_path):
+    """Adversarial where: a blank after text shows a bare "Then:", or a missing
+    passage leaves an empty box or a dangling arrow."""
     notes = make_notes("g", 30)
-    contexts = {n["id"]: record(asked="A question?", title="Invented doc", about="an invented sentence", passage="a passage")
+    contexts = {n["id"]: record(asked="A question?", title="Invented doc", about="an invented sentence")
                 for n in notes}
     _, page, _ = build_with(tmp_path, notes, contexts)
-    card = cards_of(page)[0]
-    assert card["blocks"] == ["aside", "ctx-asked", "ctx-passage", "ctx-wrote", "choices"]
-    assert "What happened next" not in page
+    slide = note_slides(page)[0]
+    assert [b["label"] for b in slide["boxes"]] == ["COMPASS ASKED", "YOU WROTE"]
+    assert slide["arrows"] == 1 and slide["then"] is None
+    assert "Then:" not in page and "YOU WERE ON" not in page
 
 
 def test_a_field_marked_not_found_is_not_shown_even_when_it_holds_text(tmp_path):
@@ -170,22 +104,9 @@ def test_a_note_whose_question_is_not_known_is_not_drawn_even_with_a_passage_and
     left = {n["id"] for n in notes[32:]}
     assert len(chosen) == 30
     assert not left & {n["id"] for n in chosen}
-    lines = []
-
-    class Lines(HTMLParser):
-        on = False
-
-        def handle_starttag(self, tag, attrs):
-            self.on = tag == "p" and "line" in (dict(attrs).get("class") or "").split()
-
-        def handle_data(self, data):
-            if self.on:
-                lines.append(data)
-                self.on = False
-
-    Lines().feed(page)
-    assert "These are 30 notes you wrote on earlier reviews." in lines
-    assert "4 other notes were left out because the question Compass had asked could not be found." in lines
+    intro = structure(page).slides[0]
+    assert intro["h1"] == "Sort 30 of your old notes"
+    assert intro["line"] == "4 other notes were left out because the question Compass had asked could not be found."
     report = (out / "context-report.txt").read_text(encoding="utf-8")
     assert report.splitlines()[0] == "30 notes drawn of 32 with a known question, 4 left out for lack of it"
     for note in notes[32:34]:
@@ -201,9 +122,9 @@ def test_fewer_than_thirty_notes_with_context_are_all_drawn_and_the_page_says_th
     chosen, page, _ = build_with(tmp_path, notes, full_contexts(notes[:12]))
     assert len(chosen) == 12
     assert {n["id"] for n in chosen} == {n["id"] for n in notes[:12]}
-    assert "These are 12 notes you wrote on earlier reviews." in page
+    assert "Sort 12 of your old notes" in page
     assert "28 other notes were left out" in page
-    assert page.count("<fieldset") == 12
+    assert page.count("<fieldset") == 12 and structure(page).dots == 14
 
 
 def test_one_note_left_out_is_said_in_the_singular_and_none_left_out_adds_no_line(tmp_path):
@@ -237,7 +158,7 @@ def test_every_card_offers_a_fifth_grey_choice_that_needs_no_comment_and_key_fiv
     for card in parse(page).fieldsets:
         values = [r[2] for r in card["radios"]]
         assert values[-1] == "cannot tell" and len(values) == 5
-    assert page.count('class="choice c-cannot"') == 30
+    assert page.count('class="choice card c-cannot"') == 30
     assert page.count('<span class="word">I cannot tell</span>') == 30
     assert page.count('<span class="why">Not enough here to judge</span>') == 30
     assert ".c-cannot { --c:#8b92a3; }" in page
@@ -249,25 +170,45 @@ def test_every_card_offers_a_fifth_grey_choice_that_needs_no_comment_and_key_fiv
     assert 'data-count="cannot tell"' in page
 
 
-def test_a_long_passage_is_collapsed_with_a_show_more_button_and_a_short_one_is_not(tmp_path):
-    """Adversarial where: a long passage fills the card, a short one gets a
-    needless button, or the button is wired with an inline handler."""
+def test_every_text_in_the_flow_is_cut_at_a_word_within_its_cap_and_the_full_text_is_in_the_tooltip(tmp_path):
+    """Adversarial where: a long question, passage, title or after text fills the
+    slide, the cut falls inside a word or overshoots its cap, a short text gets
+    an ellipsis, or the tooltip loses the full text."""
     notes = make_notes("g", 30)
     contexts = full_contexts(notes)
-    long_lines = "\n".join(f"line {n} of an invented passage" for n in range(1, 10))
-    contexts[notes[0]["id"]]["passage"] = long_lines
-    contexts[notes[1]["id"]]["passage"] = "word " * 200
+    long_asked = "alpha " * 40
+    long_passage = "bravo\n" * 60
+    long_title = "charlie " * 30
+    long_after = "delta " * 60
+    contexts[notes[0]["id"]].update(asked=long_asked, passage=long_passage, about_title=long_title, after=long_after)
+    contexts[notes[1]["id"]].update(asked="x" * 300)
     chosen, page, _ = build_with(tmp_path, notes, contexts)
-    by_id = {n["id"]: c for n, c in zip(chosen, cards_of(page))}
-    for index in (0, 1):
-        card = by_id[notes[index]["id"]]
-        assert "collapsed" in card["quote_classes"] and card["more"] == 1
-    short = by_id[notes[2]["id"]]
-    assert "collapsed" not in short["quote_classes"] and short["more"] == 0
-    assert ".quote.collapsed { max-height:" in page
-    script = script_of(page)
-    assert 'querySelectorAll(".more")' in script
-    assert not [a for a in parse(page).attrs if a[1].startswith("on")]
+    by_id = {n["id"]: s for n, s in zip(chosen, note_slides(page))}
+    asked, passage, wrote = by_id[notes[0]["id"]]["boxes"]
+    assert len(asked["text"]) <= 110 and asked["text"].endswith("alpha...")
+    assert asked["title"] == long_asked.strip()
+    assert len(passage["text"]) <= 140 and passage["text"].endswith("bravo...")
+    assert passage["title"] == long_passage.strip()
+    assert len(asked["sub"]) <= 80 and asked["sub"].endswith("charlie...")
+    then = by_id[notes[0]["id"]]["then"]
+    assert then.startswith("Then: delta") and len(then) <= len("Then: ") + 160 and then.endswith("delta...")
+    solid = by_id[notes[1]["id"]]["boxes"][0]
+    assert len(solid["text"]) <= 110 and solid["text"].endswith("...")
+    short = by_id[notes[2]["id"]]["boxes"]
+    assert short[0]["text"] == f"Question for {notes[2]['id']}?" and short[1]["text"] == f"Passage of {notes[2]['id']}"
+
+
+def test_a_very_long_note_is_shown_in_full_inside_the_one_box_that_scrolls(tmp_path):
+    """Adversarial where: a long note is cut, or its box grows past the window
+    instead of scrolling."""
+    notes = make_notes("g", 30)
+    notes[0]["text"] = "word " * 800
+    chosen, page, _ = build_with(tmp_path, notes, full_contexts(notes))
+    slide = note_slides(page)[[n["id"] for n in chosen].index(notes[0]["id"])]
+    assert slide["boxes"][2]["wrote"] == notes[0]["text"]
+    css = page.split("</style>")[0]
+    assert ".wrote { margin:0; width:100%; min-height:0; overflow:auto;" in css
+    assert "max-height:clamp(" in css
 
 
 def test_hostile_context_text_stays_inert_and_the_page_keeps_one_script(tmp_path):
@@ -286,12 +227,15 @@ def test_hostile_context_text_stays_inert_and_the_page_keeps_one_script(tmp_path
     assert not [a for a in parsed.attrs if a[1] in ("src", "href", "action")]
     assert len(parsed.fieldsets) == 30
     assert "&lt;script&gt;evil()" in page
-    card = cards_of(page)[0]
-    assert card["body"]["ctx-asked"] == hostile and card["quote"] == hostile
+    slide = note_slides(page)[0]
+    asked, passage, _ = slide["boxes"]
+    assert asked["title"] == hostile and passage["title"] == hostile
+    assert asked["text"].startswith("</div></blockquote></fieldset><script>evil()")
+    assert "<img" not in page
     assert "\u2014" not in page and "\u2013" not in page
 
 
-def test_the_page_without_contexts_keeps_its_source_line_and_shows_no_context_blocks(tmp_path):
+def test_the_page_without_contexts_keeps_its_source_line_and_shows_no_context_boxes(tmp_path):
     """Adversarial where: the plain build gains empty context blocks or loses its 'Written in' line."""
     sample = load_module("build_sample")
     notes = make_notes("g", 30)
@@ -300,7 +244,7 @@ def test_the_page_without_contexts_keeps_its_source_line_and_shows_no_context_bl
     sample.build_sample([write_notes_file(tmp_path / "s.json", notes)], out)
     page = (out / "page.html").read_text(encoding="utf-8")
     assert "Written in PLAN-001.md" in page
-    assert 'class="ctx ctx-asked"' not in page and 'class="ctx ctx-after"' not in page
+    assert "COMPASS ASKED" not in page and "YOU WERE ON" not in page and "Then:" not in page
     assert not (out / "context-report.txt").exists()
 
 
@@ -318,34 +262,19 @@ def test_the_report_lists_the_first_hundred_characters_of_the_question_and_the_p
     assert report[start + 2].startswith("    passage: Passage of g01")
 
 
-def test_the_document_line_shows_the_first_sentence_within_160_characters_and_keeps_the_rest_behind_show_more(tmp_path):
-    """Adversarial where: the whole summary sits under the question, the cut
-    falls inside a word, or a short summary gets a needless show more."""
-    notes = make_notes("g", 30)
-    sentence = "word " * 60
-    contexts = full_contexts(notes)
-    contexts[notes[0]["id"]]["about"] = "First sentence ends here. A second sentence follows."
-    contexts[notes[1]["id"]]["about"] = sentence.strip()
-    chosen, page, _ = build_with(tmp_path, notes, contexts)
-    by_id = {n["id"]: c for n, c in zip(chosen, cards_of(page))}
-    two = by_id[notes[0]["id"]]["doc"]
-    assert two.startswith("In Invented doc: First sentence ends here.") and "A second sentence" in two
-    assert "<details><summary>show more</summary>First sentence ends here. A second sentence follows.</details>" in page
-    visible = re.search(r'<div class="ctx-doc">In <b>Invented doc</b>: (word[^<]*?)<details>', page).group(1)
-    assert len(visible) <= 163 and visible.endswith("...") and not visible.endswith("wor...")
-    assert page.count("<details>") == 2
-    assert "show more</summary>an invented sentence" not in page
+
 
 
 def test_at_1100_pixels_and_up_the_five_choices_share_one_row_and_below_that_they_wrap(tmp_path):
     """Adversarial where: the choice grid stays at a column width that wraps the
-    fifth button on a wide window, or the wide rule leaks to narrow windows."""
+    fifth card on a wide window, or the wide rule leaks to narrow windows."""
     _, page, _ = build_with(tmp_path, make_notes("g", 30), full_contexts(make_notes("g", 30)))
     css = page.split("</style>")[0]
-    wide = css[css.index("@media (min-width: 1100px)") :].split("@media (max-width: 640px)")[0]
+    wide = css[css.index("@media (min-width: 1100px)") :].split("@media (max-width: 900px)")[0]
     assert "grid-template-columns:repeat(5, minmax(0, 1fr))" in wide and ".choices" in wide
     assert "repeat(auto-fit, minmax(210px, 1fr))" in css.split("@media (min-width: 1100px)")[0]
-    assert ".slide { max-width:76rem; }" in wide
+    narrow = css[css.index("@media (max-width: 900px)") :]
+    assert ".flow { flex-direction:column;" in narrow
 
 
 def test_the_draw_rule_is_the_known_question_for_any_note_whatever_its_id_or_source(tmp_path):
