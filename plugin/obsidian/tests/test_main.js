@@ -9026,7 +9026,11 @@ describe("page: notes written to the review files", () => {
         const realRename = ad.rename;
         ad.rename = async (from, to) => { const out = await realRename.call(ad, from, to); if (to === PG_NOTES) flag.renamed = true; return out; };
         row.arm(ad, flag);
+        const noticed = notices.length;
         await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n0"), note]));
+        if (row.name === "the rename fails") {
+          await pgUntil(() => notices.slice(noticed).some((m) => /saving notes failed/.test(m)), "the failed save, after the rename was tried again", 3000);
+        }
         assert.deepEqual(pgSavedRevs(frame), [], "no saved while the file is not what was written");
         if (row.name === "the rename fails") {
           assert.equal(app.store.get(PG_NOTES), before, "the old file is untouched");
@@ -9038,6 +9042,30 @@ describe("page: notes written to the review files", () => {
         assert.deepEqual(pgIds(pgRead(app)).sort(), ["n0", "n1"]);
       });
     }
+  });
+
+  // Adversarial where: a rename the file system refuses twice is given up on at
+  // once, or tried again without ever counting, or leaves a temporary file, a
+  // lock or a second notes file behind once it works.
+  test("page: a rename that fails twice and then works ends saved, with one notes file and no temporary file", async () => {
+    const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n0")])));
+    const ad = app.vault.adapter;
+    const realRename = ad.rename;
+    const tries = [];
+    ad.rename = async (from, to) => {
+      if (to !== PG_NOTES) return realRename.call(ad, from, to);
+      tries.push(to);
+      if (tries.length <= 2) throw new Error("EBUSY");
+      return realRename.call(ad, from, to);
+    };
+    const noticed = notices.length;
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n0"), pgNote("n1")]));
+    await pgUntil(() => pgSavedRevs(frame).includes(1), "saved after the rename worked", 3000);
+    assert.equal(tries.length, 3, "the rename was tried three times");
+    assert.deepEqual(pgIds(pgRead(app)).sort(), ["n0", "n1"]);
+    assert.deepEqual([...app.store.keys()].filter((k) => /\.notes\./.test(k)), [PG_NOTES], "one notes file");
+    assert.deepEqual(pgLeftovers(app), [], "no temporary or lock file stays");
+    assert.deepEqual(notices.slice(noticed).filter((m) => /failed/.test(m)), [], "the human is not told the save failed");
   });
 
   // Adversarial where: two writes that follow each other at once overlap, so the
@@ -9343,5 +9371,838 @@ describe("page: messages the add-on refuses", () => {
     const touched = [...new Set(history.map((h) => h.path))].filter((p) => !p.startsWith(`${PG_DIR}/`) || /\.(verdict|revision|closed)\b|\.request\.json$/.test(p));
     assert.deepEqual(touched, [], "nothing outside the review's notes and send files is written");
     assert.deepEqual([...app.store.keys()].filter((k) => k.includes("evil")), []);
+  });
+});
+
+// ---- page adversarial: what only the written add-on can get wrong ----
+//
+// Themes: a notes file read while another write lands (an older state posted
+// after a newer one), a page in the view panel that has no review to save into,
+// two frames of one page writing into one notes file, a closed panel that is
+// still driven, a frame that shows white before its page's own style loads,
+// the add-on's turn on the notes file against the command line's turn, and the
+// real `compass review` reading and writing the files the add-on writes.
+
+const pxChild = require("node:child_process");
+const pxOs = require("node:os");
+
+const PX_CLI_DIR = path.join(__dirname, "..", "..", "cli");
+const PX_COMPASS = path.join(PX_CLI_DIR, "compass");
+const PX_PYTHON = process.env.PYTHON || "python";
+const PX_STALE_LOCK_SECONDS = 30;
+const pxAt = (i) => `2026-03-04T11:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000+00:00`;
+const pxTexts = (message) => (message.notes || []).flatMap((n) => (n.messages || []).map((m) => m.text));
+
+// A vault adapter over a real folder, with the semantics of Node's file system:
+// a rename replaces its target and fails while another process holds it open
+// without share-delete access on Windows.
+function pxAdapter(root) {
+  const abs = (p) => path.join(root, p);
+  return {
+    async read(p) { return fs.promises.readFile(abs(p), "utf8"); },
+    async write(p, d) { await fs.promises.writeFile(abs(p), d, "utf8"); },
+    async remove(p) { await fs.promises.unlink(abs(p)); },
+    async exists(p) { return fs.existsSync(abs(p)); },
+    async rename(from, to) { await fs.promises.rename(abs(from), abs(to)); },
+    async stat(p) { const s = await fs.promises.stat(abs(p)); return { mtime: s.mtimeMs, ctime: s.ctimeMs, size: s.size, type: "file" }; },
+    async list(dir) {
+      const names = fs.existsSync(abs(dir)) ? await fs.promises.readdir(abs(dir)) : [];
+      const files = names.filter((n) => fs.statSync(abs(`${dir}/${n}`)).isFile()).map((n) => `${dir}/${n}`);
+      return { files, folders: [] };
+    },
+  };
+}
+
+// A project folder holding a `.compass` vault that is also the Obsidian vault,
+// with the record, its page, the layer and the review's request.
+function pxVault(t) {
+  const base = fs.mkdtempSync(path.join(pxOs.tmpdir(), "compass-page-adv-"));
+  t.after(() => { try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) { /* a child process may still hold a file */ } });
+  const project = path.join(base, "project");
+  const vault = path.join(project, ".compass");
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(vault, rel)), { recursive: true }); fs.writeFileSync(path.join(vault, rel), text); };
+  put(PG_REC, "# Probe record\n");
+  put(PG_PAGE, PG_DECK);
+  put(`${PLUGIN_DIR}/notes.js`, PG_LAYER);
+  put(`${PG_DIR}/1.request.json`, JSON.stringify({ id: "1", surface: "obsidian", file: PG_REC, files: [{ file: PG_REC }, { file: PG_PAGE }], title: "T", return: true, revisable: true }));
+  fs.mkdirSync(path.join(vault, ".obsidian"), { recursive: true });
+  fs.writeFileSync(path.join(project, ".gitignore"), ".compass/tmp/\n.compass/.obsidian/\n");
+  const env = { ...process.env, CLAUDE_PROJECT_DIR: project, COMPASS_OBSIDIAN_CONFIG: path.join(base, "obsidian.json"), GIT_CEILING_DIRECTORIES: base, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" };
+  delete env.CLAUDE_CODE_SESSION_ID;
+  const git = (...args) => {
+    const r = pxChild.spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false", ...args], { cwd: project, env, encoding: "utf8" });
+    assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  };
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-q", "-m", "first");
+  return { base, project, vault, env };
+}
+
+// Runs a Python command in the project; resolves to {code, out, err}.
+function pxSpawn(v, argv) {
+  return new Promise((resolve, reject) => {
+    const child = pxChild.spawn(PX_PYTHON, argv, { cwd: v.project, env: v.env });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, out, err }));
+  });
+}
+const pxReview = (v, ...args) => pxSpawn(v, [PX_COMPASS, "review", ...args]);
+// Runs a Python program with the command line's folder as its first argument.
+const pxPython = (v, source, args) => pxSpawn(v, ["-c", source, PX_CLI_DIR, ...args]);
+
+// The review panel over a real folder, walked to the page; `seed` is a notes file body.
+async function pxOpenReal(t, seed = null) {
+  pgFresh();
+  const v = pxVault(t);
+  const notes = path.join(v.vault, PG_NOTES);
+  if (seed) fs.writeFileSync(notes, JSON.stringify(seed, null, 2));
+  const app = makeApp({ [PG_REC]: "# Probe record\n", [PG_PAGE]: PG_DECK });
+  app.vault.adapter = pxAdapter(v.vault);
+  const plugin = new CompassReview(app);
+  await plugin.onload();
+  await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+  await click(button(cardFor(app, "1"), "Next"));
+  await sleep();
+  const frame = await pgUntil(() => pgFrameIn(panelEl(app)), "the page frame in the review panel");
+  await pgLoad(frame);
+  await pgQuiet();
+  return { ...v, app, plugin, frame, notes, lock: `${notes}.lock` };
+}
+const pxRead = (ctx) => JSON.parse(fs.readFileSync(ctx.notes, "utf8"));
+const pxModified = (ctx) => ctx.app.listeners.modify(pgNotesFile(PG_NOTES));
+const pxNote = (id, text, i, over = {}) => pgNote(id, { messages: [{ author: "human", at: pxAt(i), text }], ...over });
+const pxFresh = (frame, base) => frame.contentWindow.posted.slice(base).map((p) => p.message);
+const pxFailed = () => notices.filter((m) => /failed/.test(m));
+// An app whose adapter renames over an existing file, as Obsidian's does.
+async function pxLoaded(files) {
+  const r = await loaded(files);
+  pgTrack(r.app);
+  return r;
+}
+
+describe("page adversarial: the page's own writes and Compass's side arrive in order", () => {
+  // Adversarial where: a notes file read that began before a newer change (a
+  // poll that waits on the disk while the vault's modify event delivers the
+  // newer file) resolves last and posts its older status over the newer one, so
+  // the page shows "working" again after "done" until the next poll.
+  test("page adversarial: a slow read of the notes file cannot turn the page's status back after a newer one", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const ad = app.vault.adapter;
+    const realRead = ad.read;
+    const gate = { armed: true, held: false, release: null };
+    ad.read = async (p) => {
+      const out = await realRead.call(ad, p);
+      if (p === PG_NOTES && gate.armed && !gate.held) {
+        gate.held = true;
+        await new Promise((resolve) => { gate.release = resolve; });
+      }
+      return out;
+    };
+    const base = frame.contentWindow.posted.length;
+    const working = { state: "working", text: "Reading", step: 1, of: 2, after_send: 1 };
+    const done = { state: "done", text: "Finished", step: null, of: null, after_send: 1 };
+    const file = (status, reply) => JSON.stringify(pgBody([pgNote("n1", { messages: [pgMsg("human", 0, "words of n1"), pgMsg("compass", 1, reply)] })], { status }));
+    app.store.set(PG_NOTES, file(working, "REPLY-OLD"));
+    const poll = plugin.recheck();
+    await pgUntil(() => gate.held, "the poll holding its read of the older file");
+    app.store.set(PG_NOTES, file(done, "REPLY-NEW"));
+    await app.listeners.modify(pgNotesFile(PG_NOTES));
+    gate.armed = false;
+    gate.release();
+    await poll;
+    await pgQuiet();
+    const states = pxFresh(frame, base).filter((m) => m.type === "status").map((m) => m.status.state);
+    assert.ok(states.includes("done"), "the newer status reached the page");
+    assert.equal(states[states.length - 1], "done", `the page's last status is the newest one, got ${states.join(", ")}`);
+  });
+
+  // Adversarial where: the add-on's own write is read back by the vault's modify
+  // event or by the next poll and posted to the page as if Compass had written
+  // it, so every save is followed by replies, a status or a tour the page has.
+  test("page adversarial: a save is not echoed back to the page by the modify event or the poll", async () => {
+    const status = { state: "working", text: "Reading", step: 1, of: 3, after_send: 0 };
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")], { status, tour: [{ note: "n1", text: "Look here." }] })));
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+    await pgUntil(() => pgSavedRevs(frame).includes(1), "saved");
+    const base = frame.contentWindow.posted.length;
+    await app.listeners.modify(pgNotesFile(PG_NOTES));
+    await plugin.recheck();
+    await pgQuiet();
+    assert.deepEqual(pxFresh(frame, base), [], "nothing is posted for a file the page already has");
+  });
+});
+
+describe("page adversarial: a page in the view panel with no review listing it", () => {
+  const says = /\bnot\s+(?:being\s+)?(?:saved|kept|stored)\b|(?:isn't|is not|aren't|are not|won't be|will not be|cannot be|can't be)\s+(?:saved|kept|stored)\b|\bnothing\s+(?:is\s+|will be\s+)?(?:saved|kept|stored)\b/i;
+
+  // Adversarial where: the layer is drawn in a frame whose notes go nowhere (no
+  // review lists the record, or a review lists the record but not the page), the
+  // human writes notes, the layer shows "Saving" for ever, and the notes vanish
+  // with nothing on screen saying they are not kept.
+  test("page adversarial: a page whose notes cannot be saved either offers no note-taking or says they are not saved", async (t) => {
+    const rows = [
+      { name: "no review lists the record", request: false },
+      { name: "a review lists the record but not its page", request: true },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, async () => {
+        pgFresh();
+        const { app, plugin } = await pxLoaded({
+          "docs/a.md": "# A\n", "docs/a.html": PG_DECK, [`${PLUGIN_DIR}/notes.js`]: PG_LAYER,
+          ...(row.request ? reviewFiles("1", "docs/a.md") : {}),
+        });
+        if (row.request) await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+        await openDoc(app, "docs/a.md");
+        await plugin.openViewPanel();
+        await settle();
+        const frame = await pgUntil(() => pgFrameIn(viewEl(app)), "the page in the view panel");
+        await pgLoad(frame);
+        await pgQuiet();
+        await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n1")]));
+        assert.deepEqual([...app.store.keys()].filter((k) => /\.(notes|send)\./.test(k)), [], "nothing is saved");
+        const offered = pgDoc(frame).includes(PG_LAYER_MARK);
+        const hostText = viewEl(app).all().filter((e) => e !== frame).map((e) => e.text).join(" ");
+        const frameText = pgOutsideScripts(pgDoc(frame)).replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]*>/g, " ");
+        assert.ok(!offered || says.test(`${hostText} ${frameText}`), "the layer is offered and no words on screen tell the human that notes are not saved here");
+      });
+    }
+  });
+
+  // Adversarial where: the view panel's page of a record that a review lists
+  // writes into another document's notes file, or into none, or into a file named
+  // after a position no review gave it.
+  test("page adversarial: a page the review lists saves into the notes file of its own position", async () => {
+    pgFresh();
+    const { app, plugin } = await pxLoaded(pgFiles());
+    await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+    await openDoc(app, PG_REC);
+    await plugin.openViewPanel();
+    await settle();
+    const frame = await pgUntil(() => pgFrameIn(viewEl(app)), "the page in the view panel");
+    await pgLoad(frame);
+    await pgQuiet();
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n1")]));
+    await pgUntil(() => pgSavedRevs(frame).includes(1), "saved from the view panel");
+    assert.deepEqual([...app.store.keys()].filter((k) => /\.notes\./.test(k)), [PG_NOTES]);
+    assert.deepEqual(pgRead(app).notes.map((n) => n.id), ["n1"]);
+  });
+
+  // Adversarial where: the view panel shows a page and the review panel shows the
+  // same page at once, each layer numbers its notes from its own list, and the
+  // second frame's "n1" replaces the anchor of the first frame's "n1" when the
+  // add-on merges them, so two notes become one under the later anchor; or a
+  // frame holding an older copy of a note takes back what the other one resolved.
+  test("page adversarial: two frames of one page keep what each one wrote", async (t) => {
+    const twoFrames = async () => {
+      const opened = await pgOpen();
+      await openDoc(opened.app, PG_REC);
+      await opened.plugin.openViewPanel();
+      await settle();
+      const viewFrame = await pgUntil(() => pgFrameIn(viewEl(opened.app)), "the page in the view panel");
+      await pgLoad(viewFrame);
+      await pgQuiet();
+      return { ...opened, reviewFrame: opened.frame, viewFrame };
+    };
+    await t.test("each frame's first note is its own note", async () => {
+      const { app, reviewFrame, viewFrame } = await twoFrames();
+      const first = pgNote("n1", { anchor: { card_id: "c-finding", card: "Findings", quote: "FIRST-QUOTE" }, messages: [pgMsg("human", 0, "FIRST-WORDS")] });
+      const second = pgNote("n1", { anchor: { card_id: "c-idea", card: "Ideas", quote: "SECOND-QUOTE" }, messages: [pgMsg("human", 1, "SECOND-WORDS")] });
+      await pgFromFrame(reviewFrame, pgNotesMsg(1, [first]));
+      await pgFromFrame(viewFrame, pgNotesMsg(1, [second]));
+      await pgUntil(() => pgSavedRevs(viewFrame).includes(1), "the second frame saved");
+      const holding = (word) => pgRead(app).notes.filter((n) => JSON.stringify(n.messages).includes(word));
+      assert.equal(holding("FIRST-WORDS").length, 1);
+      assert.equal(holding("SECOND-WORDS").length, 1);
+      assert.notEqual(holding("FIRST-WORDS")[0], holding("SECOND-WORDS")[0], "the two thoughts are two notes");
+      assert.equal(holding("FIRST-WORDS")[0].anchor.quote, "FIRST-QUOTE", "the first note keeps its own anchor");
+      assert.equal(holding("SECOND-WORDS")[0].anchor.quote, "SECOND-QUOTE");
+    });
+    await t.test("a frame holding an older copy of a note does not take back what the other frame resolved", async () => {
+      const { app, reviewFrame, viewFrame } = await twoFrames();
+      const open = pgNote("n7", { resolved: false, messages: [pgMsg("human", 2, "SHARED-WORDS")] });
+      await pgFromFrame(reviewFrame, pgNotesMsg(1, [open]));
+      await pgFromFrame(viewFrame, pgNotesMsg(1, [open]));
+      await pgFromFrame(reviewFrame, pgNotesMsg(2, [{ ...open, resolved: true }]));
+      await pgUntil(() => pgSavedRevs(reviewFrame).includes(2), "resolved and saved");
+      await pgFromFrame(viewFrame, pgNotesMsg(2, [{ ...open, messages: [...open.messages, pgMsg("human", 3, "A LATER LINE")] }]));
+      await pgUntil(() => pgSavedRevs(viewFrame).includes(2), "the older copy saved");
+      assert.equal(pgRead(app).notes.find((n) => n.id === "n7").resolved, true);
+    });
+  });
+});
+
+describe("page adversarial: the accepted move and what it leaves in the note", () => {
+  // Adversarial where: an accepted move deletes a proposal that names another
+  // card than the one moved to (a newer proposal Compass wrote meanwhile), or
+  // deletes what the proposal said (the question to the human) from the thread,
+  // or leaves the proposal so a reload offers the move the note already made.
+  test("page adversarial: an accepted move drops only the proposal it carried out and keeps the question in the thread", async (t) => {
+    const question = pgMsg("compass", 1, "Should this note move to the card c-idea? Accept the move on the page and it moves; until then it stays where it is.");
+    const other = pgMsg("compass", 2, "Should this note move to the card c-sources?");
+    const note = (proposal, messages) => pgNote("n1", { proposal, messages: [pgMsg("human", 0, "move me"), ...messages] });
+    const rows = [
+      { name: "the proposal names the card moved to", file: note({ card_id: "c-idea", at: pgAt(1) }, [question]), keeps: null },
+      { name: "a newer proposal names another card", file: note({ card_id: "c-sources", at: pgAt(2) }, [question, other]), keeps: { card_id: "c-sources", at: pgAt(2) } },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, async () => {
+        const { app, frame } = await pgOpen(pgSeed(pgBody([row.file])));
+        await pgFromFrame(frame, { type: "move-accepted", note: "n1", card_id: "c-idea" });
+        await pgUntil(() => pgRead(app).notes[0].anchor.card_id === "c-idea", "the anchor moved");
+        const held = pgRead(app).notes[0];
+        assert.deepEqual(held.proposal === undefined ? null : held.proposal, row.keeps);
+        assert.deepEqual(held.messages, row.file.messages, "the thread, with the question, is whole");
+        pgFresh();
+        const again = await loaded(Object.fromEntries(app.store));
+        await again.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+        await click(button(cardFor(again.app, "1"), "Next"));
+        const reloaded = await pgUntil(() => pgFrameIn(panelEl(again.app)), "the frame after a reload");
+        const state = JSON.parse(/<script type="application\/json" id="compass-notes-state">([\s\S]*?)<\/script>/.exec(pgDoc(reloaded))[1]);
+        const proposal = state.saved.notes[0].proposal;
+        assert.deepEqual(proposal === undefined ? null : proposal, row.keeps, "a reload offers only a move the note has not made");
+      });
+    }
+  });
+});
+
+describe("page adversarial: closing a panel", () => {
+  // Adversarial where: a review panel closed and opened five times leaves a
+  // `message` listener on the window, a `load` listener on the frame, a second
+  // frame or a timer behind each time.
+  test("page adversarial: five open and close cycles add no listener, frame or timer", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+    await pgQuiet();
+    const listeners = pageState.listeners.message.length;
+    const before = timers();
+    for (let i = 0; i < 5; i++) {
+      await closePanel(app);
+      await plugin.openPanel();
+      await pgQuiet();
+    }
+    assert.equal(pgFramesIn(panelEl(app)).length, 1, "one frame in the reopened panel");
+    assert.equal(pageState.listeners.message.length, listeners, "no message listener is added by a cycle");
+    assert.ok((frame.handlers.load || []).length <= 1, "the frame's load listener is not stacked");
+    assert.ok(timers() <= before, "no timer is left running by a cycle");
+  });
+
+  // Adversarial where: the review panel is closed while its review stays pending,
+  // and the periodic recheck keeps reading the notes file for a frame no one can
+  // see, for as long as the review stays open.
+  test("page adversarial: a closed review panel's notes file is not read again by the recheck", async () => {
+    const { app, plugin } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    await closePanel(app);
+    plugin.refresh();
+    const reads = [];
+    const ad = app.vault.adapter;
+    const realRead = ad.read;
+    ad.read = async (p) => { if (p === PG_NOTES) reads.push(p); return realRead.call(ad, p); };
+    await plugin.recheck();
+    await plugin.recheck();
+    await pgQuiet();
+    assert.equal(reads.length, 0, `a closed panel's notes file is not read again, ${reads.length} reads`);
+  });
+
+  // Adversarial where: the view panel's frame outlives its leaf, so a recheck keeps
+  // reading the notes file for a page no one sees.
+  test("page adversarial: a closed view panel's page is not read or driven again", async () => {
+    pgFresh();
+    const { app, plugin } = await loaded(pgFiles(pgSeed(pgBody([pgNote("n1")]))));
+    await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+    await openDoc(app, PG_REC);
+    let frame = null;
+    for (let i = 0; i < 5; i++) {
+      await plugin.openViewPanel();
+      await settle();
+      frame = await pgUntil(() => pgFrameIn(viewEl(app)), "the page in the view panel");
+      await closePanel(app);
+      plugin.refresh();
+    }
+    const reads = [];
+    const ad = app.vault.adapter;
+    const realRead = ad.read;
+    ad.read = async (p) => { if (p === PG_NOTES) reads.push(p); return realRead.call(ad, p); };
+    const base = frame.contentWindow.posted.length;
+    app.store.set(PG_NOTES, JSON.stringify(pgBody([pgNote("n1", { messages: [pgMsg("human", 0, "words of n1"), pgMsg("compass", 1, "REPLY-AFTER-CLOSE")] })])));
+    await app.listeners.modify(pgNotesFile(PG_NOTES));
+    await plugin.recheck();
+    await pgQuiet();
+    assert.deepEqual(pxFresh(frame, base), [], "a closed view panel's frame is handed nothing");
+    assert.equal(reads.length, 0, `its notes file is not read again, ${reads.length} reads`);
+  });
+
+  // Adversarial where: a message from the frame of a review that was answered (or
+  // whose frame was taken away) is still written, so a late save recreates a
+  // notes file for a review the human closed.
+  test("page adversarial: a message from the frame of an answered review writes nothing", async () => {
+    const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n0")])));
+    await click(button(cardFor(app, "1"), "Approve all"));
+    await sleep();
+    const before = app.store.get(PG_NOTES);
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n0"), pgNote("n-late")]));
+    await pgFromFrame(frame, { type: "send", n: 1, at: pgAt(5), notes: ["n0"] });
+    await pgFromFrame(frame, { type: "draft", note: "n0", text: "LATE-DRAFT" });
+    assert.equal(app.store.get(PG_NOTES), before, "the notes file is as the answer left it");
+    assert.deepEqual([...app.store.keys()].filter((k) => /\.send\./.test(k)), []);
+    assert.deepEqual(pgErrors, []);
+  });
+});
+
+describe("page adversarial: the frame before the page's own style loads", () => {
+  const luminance = (hex) => {
+    const h = hex.replace("#", "");
+    const full = h.length === 3 ? [...h].map((c) => c + c).join("") : h.slice(0, 6);
+    const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16) / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  // The page as the browser's parser sees its markup: comments and script bodies removed.
+  const live = (html) => pgOutsideScripts(html).replace(/<!--[\s\S]*?-->/g, "");
+
+  // Adversarial where: the dark background rule is placed after the page's own
+  // style (so the page's white shows first), lands inside a comment or script
+  // string that holds the text "<head>" (so it never applies), or is missing for
+  // a page with no head.
+  test("page adversarial: a dark background rule comes first in the live markup of the frame, whatever the page's head looks like", async (t) => {
+    const own = "<style>body{background:#fff}</style>";
+    const rows = [
+      { name: "the deck page", page: PG_DECK },
+      { name: "a comment that mentions the head tag comes first", page: `<!doctype html><!-- the <head> follows --><html><head>${own}</head><body><p data-card-id="c1">Alpha</p></body></html>` },
+      { name: "a script string that mentions the head tag comes first", page: `<!doctype html><script>var a = "<head>";</script><html><head>${own}</head><body><p>Alpha</p></body></html>` },
+      { name: "no head and no html tag", page: `${own}<p data-card-id="c1">Alpha</p>` },
+      { name: "a head tag with attributes in capitals", page: `<HTML><HEAD profile="x">${own}</HEAD><BODY><p>Alpha</p></BODY></HTML>` },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, async () => {
+        const { frame } = await pgOpen({}, { page: row.page });
+        const markup = live(pgDoc(frame));
+        const firstStyle = /<style[^>]*>([\s\S]*?)<\/style>/i.exec(markup);
+        assert.ok(firstStyle, "a style element is in the live markup");
+        const colour = /background(?:-color)?\s*:\s*(#[0-9a-f]{3,8})\b/i.exec(firstStyle[1]);
+        assert.ok(colour, `the first style sets a background, got ${firstStyle[1].slice(0, 80)}`);
+        assert.ok(luminance(colour[1]) < 0.2, `the first background is dark, got ${colour[1]}`);
+        const ownAt = markup.indexOf("background:#fff");
+        assert.ok(ownAt < 0 || markup.indexOf(firstStyle[0]) < ownAt, "the dark rule comes before the page's own style");
+      });
+    }
+  });
+
+  // Adversarial where: the frame element and the slots around it have no dark
+  // background, so before the srcdoc paints the panel shows a white rectangle.
+  test("page adversarial: the frame and its slots are dark before anything loads", () => {
+    const css = fs.readFileSync(path.join(__dirname, "..", "compass-review", "styles.css"), "utf8");
+    const blocks = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => ({ selectors: m[1].split(",").map((s) => s.trim()), body: m[2] }));
+    const bodyOf = (selector) => blocks.filter((b) => b.selectors.includes(selector)).map((b) => b.body).join("\n");
+    const variable = /--compass-page-bg:\s*(#[0-9a-f]{3,8})/i.exec(css);
+    assert.ok(variable && luminance(variable[1]) < 0.2, "the page background variable is dark");
+    for (const selector of [".compass-page-frame", ".compass-review-page-slot", ".compass-view-page-frame"]) {
+      assert.match(bodyOf(selector), /background:\s*(?:var\(--compass-page-bg\)|#[0-9a-f]{3,6})/i, `${selector} paints a background`);
+    }
+    assert.match(bodyOf(".compass-page-frame"), /color-scheme:\s*dark/);
+  });
+
+  // Adversarial where: a reload of the frame (its second load, a redraw of the
+  // panel) changes the sandbox, adds a `src`, or builds the new document without
+  // the dark rule or from a stale notes file.
+  test("page adversarial: after reloads the frame is still sandboxed to allow-scripts only and the new document is built from the file", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")], { draft: "OLD-DRAFT", draft_note: "n1" })));
+    await pgFromFrame(frame, { type: "draft", note: "n1", text: "NEWEST-DRAFT" });
+    await pgUntil(() => pgRead(app).draft === "NEWEST-DRAFT", "the draft in the file");
+    await pgLoad(frame);
+    await pgQuiet();
+    app.wsListeners["layout-change"]();
+    await plugin.recheck();
+    await pgQuiet();
+    assert.deepEqual(pgFramesIn(panelEl(app)), [frame]);
+    assert.equal(pgAttr(frame, "sandbox"), "allow-scripts");
+    assert.equal(pgAttr(frame, "src"), undefined);
+    assert.ok(pgDoc(frame).includes("NEWEST-DRAFT") && !pgDoc(frame).includes("OLD-DRAFT"), "the reloaded page holds the draft as the file holds it");
+    assert.ok(/background:#12161c/.test(pgDoc(frame)), "the reloaded document carries the dark rule");
+    pgAssertSandboxed(frame);
+  });
+});
+
+describe("page adversarial: a page posting forged messages", () => {
+  // Adversarial where: fields inside the notes a page sends (a path as a note id,
+  // a `file` or `path` key inside a note or its anchor, a `rev` that is a path or
+  // not a number, a send naming ids that are paths) steer a write outside the
+  // review's notes file, name another document, or are answered "saved".
+  test("page adversarial: nothing a page puts inside its notes or numbers can write another file", async () => {
+    const { app, history, frame } = await pgOpen(pgSeed(pgBody([pgNote("n0")])));
+    const hostile = pgNote("../../evil", { file: PG_REC, path: "../../evil.json", target: `${PG_DIR}/1.verdict.json`, anchor: { card_id: "c-finding", card: "Findings", quote: "q", file: PG_REC, path: "../x" }, messages: [{ author: "human", at: pgAt(1), text: "x", file: PG_REC }] });
+    const rows = [
+      { type: "notes", rev: "../../evil", notes: [hostile] },
+      { type: "notes", rev: { toString: "x" }, notes: [hostile] },
+      { type: "notes", rev: -1, notes: [hostile] },
+      { type: "notes", rev: 1.5, notes: [hostile] },
+      { type: "send", n: "../../evil", at: "../../evil", notes: ["../../evil", { path: "x" }, null] },
+      { type: "draft", note: "../../evil", text: "t" },
+      { type: "tour", seen: true, round: "../x" },
+      { type: "move-accepted", note: "../../evil", card_id: "../x" },
+    ];
+    for (const row of rows) await pgFromFrame(frame, row);
+    await pgQuiet();
+    const own = (p) => p === PG_NOTES || p.startsWith(`${PG_NOTES}.`) || p === `${PG_DIR}/1.seen` || /^tmp\/review\/1\.send\.1\.json(\.[a-z0-9]+\.tmp)?$/.test(p);
+    const touched = [...new Set(history.map((h) => h.path))].filter((p) => !own(p));
+    assert.deepEqual(touched, [], "only the review's notes file, its send file and their temporary files are written");
+    assert.deepEqual([...app.store.keys()].filter((k) => /evil|verdict/.test(k)), []);
+    assert.deepEqual([...app.store.keys()].filter((k) => /\.send\.\d+\.json$/.test(k)), [`${PG_DIR}/1.send.1.json`], "a send takes the next number whatever number the page names");
+    assert.deepEqual(Object.keys(JSON.parse(app.store.get(`${PG_DIR}/1.send.1.json`))).sort(), ["at", "file", "id", "index", "n"]);
+    const body = pgRead(app);
+    assert.deepEqual([body.id, body.index, body.file], ["1", 1, PG_PAGE]);
+    assert.ok(pgSavedRevs(frame).every((r) => Number.isInteger(r)), `saved answers carry integer revs, got ${JSON.stringify(pgSavedRevs(frame))}`);
+  });
+});
+
+describe("page adversarial: notes saved in quick succession", () => {
+  // Adversarial where: twenty saves sent without waiting (each listing every
+  // earlier note, as the layer does, or only its own) lose a note when two writes
+  // overlap or the queue drops one on an error, or "saved" is posted for a
+  // revision before its notes are on disk, or out of order.
+  test("page adversarial: twenty notes sent at once all end on disk and each is answered saved in order", async (t) => {
+    for (const mode of ["each message lists every note so far", "each message lists only its own note"]) {
+      await t.test(mode, async () => {
+        const { app, frame } = await pgOpen();
+        const all = Array.from({ length: 20 }, (_, i) => pxNote(`n${i + 1}`, `WORDS-${i + 1}`, i));
+        await Promise.all(all.map((note, i) => pgDeliver(frame, pgNotesMsg(i + 1, mode.includes("every") ? all.slice(0, i + 1) : [note]))));
+        await pgUntil(() => pgSavedRevs(frame).includes(20), "saved 20", 5000);
+        await pgQuiet();
+        assert.deepEqual(pgRead(app).notes.map((n) => n.id).sort(), all.map((n) => n.id).sort());
+        assert.deepEqual(pgSavedRevs(frame), Array.from({ length: 20 }, (_, i) => i + 1), "every revision answered, in order");
+        assert.deepEqual(pgLeftovers(app), [], "no temporary or lock file stays");
+        assert.deepEqual(pgErrors, []);
+      });
+    }
+  });
+});
+
+describe("page adversarial: the real command line and the add-on over one notes file", () => {
+  // Adversarial where: the notes file the add-on writes is not one `compass review`
+  // reads (a field missing or renamed, a deleted or resolved note counted as open,
+  // the send not handed on), a reply, status, tour or move proposal the command
+  // line writes does not reach the page, or the command line can no longer read
+  // the file after the add-on has moved a note.
+  test("page adversarial: compass review reads every note the add-on wrote and its replies, status, tour and proposal reach the page", async (t) => {
+    const ctx = await pxOpenReal(t);
+    const open = pxNote("n1", "first words of n1", 0);
+    const resolved = pxNote("n2", "resolved words", 1, { resolved: true });
+    const deleted = pxNote("n3", "deleted words", 2, { deleted: true });
+    const bad = pxNote("n4", "second open words", 3, { kind: "bad", anchor: { card_id: "c-idea", card: "Ideas", quote: "a quote" } });
+    await pgFromFrame(ctx.frame, pgNotesMsg(1, [open, resolved, deleted, bad]));
+    await pgFromFrame(ctx.frame, { type: "draft", note: "n1", text: "HALF-TYPED" });
+    await pgFromFrame(ctx.frame, { type: "send", n: 1, at: pxAt(10), notes: ["n1", "n4"] });
+    await pgUntil(() => fs.existsSync(path.join(ctx.vault, PG_DIR, "1.send.1.json")), "the send file");
+
+    const waited = await pxReview(ctx, "--wait", "1", "--timeout", "10");
+    assert.equal(waited.code, 0, waited.out + waited.err);
+    assert.match(waited.out, /^sent 1 1: specs\/probe\.html: 2 open notes$/m);
+    assert.match(waited.out, /^note n1 note card "Findings": "400 files in 12 seconds"$/m);
+    assert.match(waited.out, /^note n4 bad card "Ideas": "a quote"$/m);
+    for (const left of ["n2", "n3", "resolved words", "deleted words"]) assert.ok(!waited.out.includes(left), `${left} is not handed on`);
+    assert.ok(waited.out.includes("first words of n1") && waited.out.includes("second open words"));
+
+    const base = ctx.frame.contentWindow.posted.length;
+    const replied = await pxReview(ctx, "--reply", "1", "n1", "REPLY-FROM-CLI");
+    assert.equal(replied.code, 0, replied.err);
+    await pxModified(ctx);
+    const seen = await pgUntil(() => pxFresh(ctx.frame, base).find((m) => m.type === "replies" && pxTexts(m).includes("REPLY-FROM-CLI")), "the reply on the page");
+    assert.equal(seen.notes.find((n) => n.id === "n1").messages.at(-1).author, "compass");
+    assert.equal(pxRead(ctx).draft, "HALF-TYPED", "the command line's write keeps the draft");
+    assert.equal(pxRead(ctx).draft_note, "n1");
+
+    const progressed = await pxReview(ctx, "--progress", "1", "working", "On it", "--step", "2", "--of", "5");
+    assert.equal(progressed.code, 0, progressed.err);
+    await pxModified(ctx);
+    const status = await pgUntil(() => pxFresh(ctx.frame, base).find((m) => m.type === "status"), "the status on the page");
+    assert.deepEqual(status.status, { state: "working", text: "On it", step: 2, of: 5, after_send: 1 });
+
+    const steps = path.join(ctx.base, "steps.json");
+    fs.writeFileSync(steps, JSON.stringify([{ note: "n1", text: "The card now names the gate." }]));
+    const toured = await pxReview(ctx, "--tour", "1", steps);
+    assert.equal(toured.code, 0, toured.err);
+    await ctx.plugin.recheck();
+    const tour = await pgUntil(() => pxFresh(ctx.frame, base).find((m) => m.type === "tour"), "the tour on the page, through the poll");
+    assert.deepEqual(tour.steps, [{ note: "n1", text: "The card now names the gate." }]);
+
+    const proposed = await pxReview(ctx, "--propose-move", "1", "n1", "c-idea");
+    assert.equal(proposed.code, 0, proposed.err);
+    await pxModified(ctx);
+    const proposal = await pgUntil(() => pxFresh(ctx.frame, base).filter((m) => m.type === "replies").map((m) => m.notes.find((n) => n.id === "n1")).find((n) => n && n.proposal), "the proposal on the page");
+    assert.equal(proposal.proposal.card_id, "c-idea");
+
+    await pgFromFrame(ctx.frame, { type: "move-accepted", note: "n1", card_id: "c-idea" });
+    await pgUntil(() => pxRead(ctx).notes[0].anchor.card_id === "c-idea", "the anchor moved");
+    const moved = pxRead(ctx).notes[0];
+    assert.ok(moved.messages.some((m) => m.author === "compass" && m.text.includes("c-idea")), "the question stays in the thread");
+    const after = await pxReview(ctx, "--reply", "1", "n1", "REPLY-AFTER-MOVE");
+    assert.equal(after.code, 0, `the command line still reads the file after the move: ${after.err}`);
+    assert.ok(pxRead(ctx).notes[0].messages.some((m) => m.text === "REPLY-AFTER-MOVE"));
+    const again = await pxReview(ctx, "--wait", "1", "--timeout", "2");
+    assert.doesNotMatch(again.out, /^sent /m, "the send is handed on once");
+    assert.deepEqual(pxFailed(), []);
+  });
+
+  // Adversarial where: the add-on writes while the command line holds its turn on
+  // the file, or the command line writes while the add-on holds its own, because
+  // the two do not take the same lock file, so one write replaces the other.
+  test("page adversarial: the add-on and compass review take the same lock file and a write made while one holds it is kept", async (t) => {
+    const ctx = await pxOpenReal(t, pgBody([pgNote("n1")]));
+    const ad = ctx.app.vault.adapter;
+    const realRename = ad.rename.bind(ad);
+    const gate = { reached: false, release: null, lockSeen: null };
+    ad.rename = async (from, to) => {
+      if (to === PG_NOTES) {
+        gate.lockSeen = fs.existsSync(ctx.lock);
+        gate.reached = true;
+        await new Promise((resolve) => { gate.release = resolve; });
+      }
+      return realRename(from, to);
+    };
+    await pgDeliver(ctx.frame, pgNotesMsg(1, [pgNote("n1", { messages: [pgMsg("human", 0, "words of n1"), pgMsg("human", 2, "PAGE-LINE")] }), pgNote("n2")]));
+    await pgUntil(() => gate.reached, "the add-on at its rename");
+    assert.equal(gate.lockSeen, true, "the add-on holds <notes file>.lock while it writes");
+    let finished = false;
+    const cli = pxReview(ctx, "--reply", "1", "n1", "REPLY-WHILE-LOCKED").then((r) => { finished = true; return r; });
+    await pgSleep(900);
+    assert.equal(finished, false, "the command line waits for the add-on's turn");
+    assert.ok(!fs.readFileSync(ctx.notes, "utf8").includes("REPLY-WHILE-LOCKED"));
+    gate.release();
+    const out = await cli;
+    assert.equal(out.code, 0, out.err);
+    await pgUntil(() => pgSavedRevs(ctx.frame).includes(1), "saved");
+    const body = pxRead(ctx);
+    assert.deepEqual(pgIds(body).sort(), ["n1", "n2"]);
+    const texts = body.notes.find((n) => n.id === "n1").messages.map((m) => m.text);
+    assert.ok(texts.includes("PAGE-LINE") && texts.includes("REPLY-WHILE-LOCKED"), `both writes survive, got ${texts.join(" | ")}`);
+    assert.equal(fs.existsSync(ctx.lock), false, "no lock file stays");
+  });
+
+  // Adversarial where: the add-on writes while a lock the command line holds is in
+  // place (it takes no turn), or it removes a lock that is not its own.
+  test("page adversarial: the add-on waits for a lock the command line holds and leaves that lock alone", async (t) => {
+    const ctx = await pxOpenReal(t, pgBody([pgNote("n1")]));
+    fs.writeFileSync(ctx.lock, "");
+    const before = fs.readFileSync(ctx.notes, "utf8");
+    await pgDeliver(ctx.frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+    await pgSleep(400);
+    assert.equal(fs.readFileSync(ctx.notes, "utf8"), before, "nothing is written while the other writer holds the lock");
+    assert.deepEqual(pgSavedRevs(ctx.frame), []);
+    assert.equal(fs.existsSync(ctx.lock), true, "the add-on does not remove a lock it does not hold");
+    fs.unlinkSync(ctx.lock);
+    await pgUntil(() => pgSavedRevs(ctx.frame).includes(1), "saved once the lock is gone", 3000);
+    assert.deepEqual(pgIds(pxRead(ctx)).sort(), ["n1", "n2"]);
+  });
+
+  // Adversarial where: a lock a dead writer left (older than the command line's
+  // thirty seconds) holds the add-on for the whole wait, though the command line
+  // takes such a lock over at once, so the page shows "Saving" for half a minute.
+  test("page adversarial: a lock older than the command line's stale limit is taken over at once", async (t) => {
+    const ctx = await pxOpenReal(t, pgBody([pgNote("n1")]));
+    fs.writeFileSync(ctx.lock, "");
+    const old = new Date(Date.now() - 4 * PX_STALE_LOCK_SECONDS * 1000);
+    fs.utimesSync(ctx.lock, old, old);
+    try {
+      await pgDeliver(ctx.frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+      await pgUntil(() => pgSavedRevs(ctx.frame).includes(1), "saved over a lock that is 2 minutes old", 3000);
+    } finally {
+      fs.rmSync(ctx.lock, { force: true });
+      await pgQuiet();
+    }
+    assert.deepEqual(pgIds(pxRead(ctx)).sort(), ["n1", "n2"]);
+  });
+
+  // Adversarial where: the add-on checks that no lock exists and then writes its
+  // own, so a lock the command line creates between the check and the write is
+  // overwritten, both writers hold the turn at once and one write replaces the
+  // other's.
+  test("page adversarial: a lock another writer creates just after the add-on's check is not overwritten", async (t) => {
+    const ctx = await pxOpenReal(t, pgBody([pgNote("n1")]));
+    const ad = ctx.app.vault.adapter;
+    const realExists = ad.exists.bind(ad);
+    const realRename = ad.rename.bind(ad);
+    const seen = { injected: false, released: false, renamedBeforeRelease: null };
+    ad.exists = async (p) => {
+      const there = await realExists(p);
+      if (p === PG_NOTES + ".lock" && !there && !seen.injected) {
+        seen.injected = true;
+        fs.writeFileSync(ctx.lock, "");
+        setTimeout(() => { seen.released = true; fs.rmSync(ctx.lock, { force: true }); }, 400);
+      }
+      return there;
+    };
+    ad.rename = async (from, to) => {
+      if (to === PG_NOTES && seen.renamedBeforeRelease === null) seen.renamedBeforeRelease = !seen.released;
+      return realRename(from, to);
+    };
+    await pgDeliver(ctx.frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+    await pgUntil(() => pgSavedRevs(ctx.frame).includes(1), "saved", 5000);
+    assert.equal(seen.injected, true, "the other writer took its turn");
+    assert.equal(seen.renamedBeforeRelease, false, "the add-on wrote while another writer held the turn");
+  });
+
+  // Adversarial where: the add-on's rename over the notes file fails once or twice
+  // because another process has the file open for a moment (Windows refuses a
+  // rename over an open file, and `compass review --wait` reads the file every
+  // half second), the save is abandoned with a notice, and the human's last note
+  // stays unsaved until another change; the command line retries such a rename.
+  test("page adversarial: a rename that fails while another process holds the file is tried again", async () => {
+    const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n0")])));
+    const ad = app.vault.adapter;
+    const realRename = ad.rename;
+    let failures = 2;
+    ad.rename = async (from, to) => {
+      if (to === PG_NOTES && failures > 0) { failures -= 1; throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); }
+      return realRename.call(ad, from, to);
+    };
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n0"), pgNote("n1")]));
+    await pgQuiet();
+    await pgSleep(300);
+    assert.deepEqual(pgSavedRevs(frame), [1], "the save is answered once the file is free");
+    assert.deepEqual(pgIds(pgRead(app)).sort(), ["n0", "n1"]);
+    assert.deepEqual(pgLeftovers(app), [], "no temporary or lock file stays");
+    assert.deepEqual(pxFailed(), [], "the human is not told the save failed");
+  });
+});
+
+describe("page adversarial: the measuring script the frame runs", () => {
+  // The page-side script is the last plain `<script>` of the frame document. It
+  // runs here against a small stand-in for a browser page, with a spy for the layer.
+  const box = (x, y, w, h) => ({ left: x, top: y, width: w, height: h });
+  const textNode = (value, holder = "p", inLayer = false) => ({ nodeValue: value, parentNode: { nodeName: holder.toUpperCase(), closest: (sel) => (inLayer && sel === ".cn-layer" ? {} : null) } });
+  // An element with attributes `map`, a rectangle and, for an element inside an svg, `svg: true`.
+  const element = (name, map, rect, svg = false) => ({ nodeName: name, id: map.id || "", getAttribute: (k) => (k in map ? map[k] : null), getBoundingClientRect: () => rect, closest: (sel) => (svg && sel === "svg" ? {} : null) });
+
+  function pxPage({ stateText, icons, cards, withDeck = true }) {
+    const calls = { mounts: [], posted: [], listeners: { window: {}, document: {} }, goTo: [], received: [] };
+    const attr = (map) => ({ getAttribute: (k) => (k in map ? map[k] : null) });
+    const cardEls = cards.map((c) => ({
+      ...attr({ "data-card-id": c.id }),
+      getBoundingClientRect: () => c.rect,
+      querySelector: (sel) => (sel === "h1,h2,h3,h4" ? (c.heading === undefined ? null : { textContent: c.heading }) : null),
+      querySelectorAll: (sel) => (sel === "[id]" ? c.withIds || [] : []),
+      textNodes: c.nodes || [],
+    }));
+    const slideEl = { ...attr({ "data-slide-id": "s1" }), querySelector: () => null, querySelectorAll: (sel) => (sel === "[data-card-id]" ? cardEls : []) };
+    const api = { mount(options) { calls.mounts.push(options); return { receive: (m) => calls.received.push(m), viewSlide() {}, refresh() {} }; } };
+    const win = {
+      CompassNotes: api,
+      addEventListener: (type, fn) => { calls.listeners.window[type] = fn; },
+      ...(withDeck ? { deckCurrent: () => "s1", deckGoTo: (id) => calls.goTo.push(id) } : {}),
+    };
+    const parent = { postMessage: (m, target) => calls.posted.push({ m, target }) };
+    const doc = {
+      getElementById: (id) => (id === "compass-notes-state" ? { textContent: stateText } : null),
+      body: attr({ "data-icons": icons }),
+      documentElement: { getBoundingClientRect: () => box(0, 0, 1000, 800) },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === "[data-slide-id]" ? [slideEl] : []),
+      addEventListener: (type, fn) => { calls.listeners.document[type] = fn; },
+      createTreeWalker: (card) => {
+        let at = 0;
+        return { nextNode: () => card.textNodes[at++] || null };
+      },
+      createRange: () => {
+        const r = { setStart(node, i) { r.node = node; r.start = i; }, setEnd(node, i) { r.end = i; }, getBoundingClientRect: () => box(r.start * 10, 5, (r.end - r.start) * 10, 12) };
+        return r;
+      },
+    };
+    return { calls, win, parent, doc };
+  }
+
+  async function pxBootstrapped(page, state = [pgNote("n1")]) {
+    const { frame } = await pgOpen(pgSeed(pgBody(state)));
+    const scripts = [...pgDoc(frame).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const run = new Function("window", "document", "parent", "NodeFilter", scripts[scripts.length - 1]);
+    run(page.win, page.doc, page.parent, { SHOW_TEXT: 4 });
+    return page.calls.mounts[0];
+  }
+
+  // Adversarial where: the layer is mounted with the notes file's state read from
+  // the wrong place (nothing when the file holds notes), a page with no deck
+  // navigation breaks the mount, an icon map that is absent or broken stops the
+  // layer from starting, or the layer posts to a target other than the parent.
+  test("page adversarial: the layer is mounted with the state of the notes file, the page's icons and its parent as host", async (t) => {
+    const card = { id: "c1", rect: box(10, 20, 300, 100), heading: "Alpha" };
+    const rows = [
+      { name: "an icon map and a deck", icons: '{"note":"x"}', withDeck: true, want: { note: "x" } },
+      { name: "no icon attribute", icons: null, withDeck: true, want: {} },
+      { name: "a broken icon attribute", icons: "{not json", withDeck: true, want: {} },
+      { name: "a page with no deck navigation", icons: "{}", withDeck: false, want: {} },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, async () => {
+        const state = JSON.stringify({ saved: { notes: [{ id: "n9" }], draft: "D" }, sends: 7, seen_round: 4 });
+        const page = pxPage({ stateText: state, icons: row.icons, cards: [card], withDeck: row.withDeck });
+        const options = await pxBootstrapped(page);
+        assert.deepEqual(options.icons, row.want);
+        assert.deepEqual(options.saved, { notes: [{ id: "n9" }], draft: "D" });
+        assert.equal(options.sends, 7);
+        assert.equal(options.seenRound, 4);
+        assert.equal(options.slide, row.withDeck ? "s1" : null);
+        options.goTo("s2");
+        assert.deepEqual(page.calls.goTo, row.withDeck ? ["s2"] : []);
+        options.host.post({ type: "draft", note: "n9", text: "t" });
+        assert.deepEqual(page.calls.posted, [{ m: { type: "draft", note: "n9", text: "t" }, target: "*" }]);
+      });
+    }
+  });
+
+  // Adversarial where: the state block is not whole JSON and the script throws
+  // before the layer mounts, so the page has no notes at all; or a message to the
+  // page from any window but its parent, or one that is not an object, reaches
+  // the layer.
+  test("page adversarial: a broken state block still mounts the layer and only the parent's object messages reach it", async () => {
+    const page = pxPage({ stateText: '{"saved": {"notes": [', icons: "{}", cards: [{ id: "c1", rect: box(0, 0, 100, 50), heading: "Alpha" }] });
+    const options = await pxBootstrapped(page);
+    assert.deepEqual(options.saved, {});
+    assert.equal(options.sends, 0);
+    const listener = page.calls.listeners.window.message;
+    listener({ source: { not: "the parent" }, data: { type: "saved", rev: 1 } });
+    listener({ source: page.parent, data: "a string" });
+    listener({ source: page.parent, data: null });
+    assert.deepEqual(page.calls.received, [], "nothing reached the layer");
+    listener({ source: page.parent, data: { type: "saved", rev: 1 } });
+    assert.deepEqual(page.calls.received, [{ type: "saved", rev: 1 }]);
+  });
+
+  // Adversarial where: the words of a card are measured with offsets that do not
+  // line up with the text (runs of spaces or line breaks counted as characters),
+  // text of the layer itself, a script or a style joins the card's words, a card
+  // that is not drawn gets word boxes, or a diagram part is given the wrong kind,
+  // so a quote anchors to the wrong words and a mark lands on the wrong shape.
+  test("page adversarial: a card's words, their boxes and its pictures are measured so that offsets slice the text", async () => {
+    const withIds = [
+      element("IMG", { id: "fig" }, box(30, 40, 50, 50)),
+      element("svg", { id: "diagram" }, box(30, 100, 200, 80)),
+      element("path", { id: "edge-1", class: "line" }, box(40, 110, 80, 4), true),
+      element("g", { id: "gate", class: "box" }, box(40, 120, 60, 30), true),
+      element("path", { id: "arrow-2", class: "" }, box(40, 160, 60, 4), true),
+      element("g", { class: "no-id" }, box(0, 0, 1, 1), true),
+      element("DIV", { id: "plain-div" }, box(0, 0, 1, 1)),
+      element("SPAN", { id: "inside-nothing" }, box(0, 0, 1, 1)),
+    ];
+    const cards = [
+      { id: "c-shown", rect: box(10, 20, 300, 100), heading: "  A   long\n title ", withIds, nodes: [textNode("  Alpha   beta\n"), textNode("var hidden = 1", "script"), textNode("body{x:1}", "style"), textNode("LAYER TEXT", "div", true), textNode("\n\tdelta"), textNode("   ")] },
+      { id: "c-hidden", rect: box(0, 0, 0, 0), heading: undefined, nodes: [textNode("only words")] },
+    ];
+    const page = pxPage({ stateText: "{}", icons: "{}", cards });
+    const options = await pxBootstrapped(page);
+    const model = options.measure();
+    assert.equal(model.slides.length, 1);
+    assert.equal(model.slides[0].id, "s1");
+    const [shown, hidden] = model.slides[0].cards;
+    assert.equal(shown.id, "c-shown");
+    assert.equal(shown.title, "A long title");
+    assert.equal(shown.text, "Alpha beta delta");
+    assert.deepEqual(shown.runs.map((r) => shown.text.slice(r.start, r.end)), ["Alpha", "beta", "delta"], "each run's offsets slice its own word");
+    assert.deepEqual(shown.box, { x: 10, y: 20, w: 300, h: 100 }, "boxes are relative to the page origin");
+    assert.deepEqual(shown.elements.map((e) => [e.id, e.kind]), [["fig", "picture"], ["diagram", "picture"], ["edge-1", "edge"], ["gate", "node"], ["arrow-2", "edge"]]);
+    assert.equal(hidden.text, "only words");
+    assert.deepEqual(hidden.runs, [], "a card that is not drawn has no word boxes");
+    assert.equal(hidden.title, "c-hidden", "a card with no heading is named by its id");
   });
 });
