@@ -87,6 +87,7 @@ COMMAND_SPECS = [
     ("citations", "follow | view | rank - follow seeds backward and forward on OpenAlex and Semantic Scholar into an append-only record file that keeps each work's path and both services' counts, view one row per work, and rank by relevance, normalised percentile, then year; stops cleanly at a call budget or a 429."),
     ("terms", "Grow, count and check candidate field words for a research search."),
     ("icons", "list | check [file...] - print the icon meaning list with each word, or hold SVG icon files to the 24 px template and name each failing file; exit 1 on any failure."),
+    ("deck", "check <page> [--json] [--units sections|plan] - check a review page beside its record: one file that opens from disk, ids on every slide and card, a picture and a source note on every card, no plain table, ideas last, every guess on the overview."),
 ]
 
 
