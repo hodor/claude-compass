@@ -1,0 +1,16 @@
+{
+  "tags": [
+    "$group:dashed",
+    "pending",
+    "dot",
+    "progress",
+    "issue",
+    "draft",
+    "code",
+    "coding",
+    "version control"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/circle-dashed.svg"
+}

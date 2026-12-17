@@ -1,0 +1,17 @@
+{
+  "tags": [
+    "$group:x",
+    "incorrect",
+    "wrong",
+    "mistake",
+    "failure",
+    "linter",
+    "multiply",
+    "multiplication"
+  ],
+  "aliases": [
+    "x-circle"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/circle-x.svg"
+}

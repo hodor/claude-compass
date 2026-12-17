@@ -1,0 +1,8 @@
+{
+  "tags": [
+    "$group:check"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/check.svg"
+}

@@ -1,0 +1,12 @@
+{
+  "tags": [
+    "$extends:pencil",
+    "biro",
+    "ink",
+    "marker",
+    "felt tip"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/pencil-line.svg"
+}

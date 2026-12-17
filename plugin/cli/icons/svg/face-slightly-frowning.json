@@ -1,0 +1,14 @@
+{
+  "tags": [
+    "$group:emoticon",
+    "bad",
+    "sadness",
+    "concern",
+    "disappointment"
+  ],
+  "aliases": [
+    "frown"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/face-slightly-frowning.svg"
+}

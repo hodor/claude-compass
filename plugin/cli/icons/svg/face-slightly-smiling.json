@@ -1,0 +1,19 @@
+{
+  "tags": [
+    "$group:emoticon",
+    "smile",
+    "happy",
+    "happiness",
+    "good",
+    "positive",
+    "friendly",
+    "patronizing",
+    "passive aggressive",
+    "ironic"
+  ],
+  "aliases": [
+    "smile"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/face-slightly-smiling.svg"
+}
