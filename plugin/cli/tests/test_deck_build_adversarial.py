@@ -711,8 +711,8 @@ def test_hostile_card_text_stays_text_and_the_page_still_passes_the_check(
 def test_the_embedded_card_list_cannot_be_broken_out_of(hostile):
     """Adversarial where: the JSON block keeps a raw `</script>`, `<!--` or
     `<script` from a card, a raw U+2028, or a raw ampersand, so the block ends
-    early, a comment swallows the page, or the block reads back different
-    from the list."""
+    early, a comment swallows the page (the only comment is the sprite's own
+    licence notice), or the block reads back different from the list."""
     html = read_html(hostile["project"])
     start = html.index('id="deck-cards">') + len('id="deck-cards">')
     end = html.index("</script>", start)
@@ -721,7 +721,10 @@ def test_the_embedded_card_list_cannot_be_broken_out_of(hostile):
     assert "\u2028" not in block and "\u2029" not in block
     assert json.loads(block)["title"] == HOSTILE_TITLE
     assert html.lower().count("</script") == 2
-    assert html.count("<!--") == 0
+    sprite = (Path(__file__).resolve().parent.parent / "icons" / "build" /
+              "sprite.svg").read_text(encoding="utf-8")
+    assert html.count("<!--") == sprite.count("<!--")
+    assert html.count("-->") == sprite.count("-->")
     assert len(re.findall(r"<script\b", html, re.I)) == 2
 
 

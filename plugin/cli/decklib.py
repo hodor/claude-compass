@@ -1162,6 +1162,7 @@ CARDS_BLOCK = re.compile(
     r'<script type="application/json" id="deck-cards">(.*?)</script>', re.S)
 SLOT = re.compile(r"@@(\w+)@@")
 PICTURE_START = re.compile(r"\s*<(?:svg|img)\b", re.I)
+ICONS_BUILD_COMMAND = "compass icons build"
 SYMBOL_ID = re.compile(r"<symbol\b[^>]*?\bid=\"([^\"]+)\"")
 DECIDE_LABEL = "You decide"
 DECIDE_PREFIX = re.compile(r"\s*you decide\b[\s,:;.-]*", re.I)
@@ -1367,25 +1368,37 @@ def _slide_id(card):
 
 
 def _sprite_and_icons():
-    """The sprite text, the ids it holds, and a function naming a meaning's
-    icon id; all empty when `iconlib` has no sprite."""
+    """The sprite text, the ids it holds, a function naming a meaning's icon
+    id, and a warning line or None. A meaning the icon list lacks or shows as
+    its word alone has no icon id. The sprite is empty, with a warning, when
+    `iconlib` cannot give a current built sprite."""
+    def no_icons(warning=None):
+        return "", set(), (lambda meaning: None), warning
     try:
         import iconlib
     except ImportError:
-        return "", set(), (lambda meaning: None)
+        return no_icons()
     make = getattr(iconlib, "sprite", None)
-    sprite = make() if callable(make) else ""
+    if not callable(make):
+        return no_icons()
+    try:
+        sprite = make()
+    except (ValueError, OSError) as exc:
+        reason = str(exc).strip() or type(exc).__name__
+        if ICONS_BUILD_COMMAND not in reason:
+            reason = "%s; run `%s`" % (reason, ICONS_BUILD_COMMAND)
+        return no_icons("no icons on the page, words alone: " + reason)
     if not sprite or not sprite.strip():
-        return "", set(), (lambda meaning: None)
+        return no_icons()
     held = set(SYMBOL_ID.findall(sprite))
 
     def name(meaning):
         try:
             found = iconlib.icon_id(meaning)
-        except (KeyError, ValueError, TypeError, AttributeError):
+        except (LookupError, ValueError, TypeError, AttributeError):
             return None
         return found if found in held else None
-    return sprite.strip(), held, name
+    return sprite.strip(), held, name, None
 
 
 def _icon(name, meaning):
@@ -1636,7 +1649,7 @@ def build_page(cards_path, since=None):
     if len(set(slide_ids)) != len(slide_ids):
         raise DeckError("a card id makes a slide id that another slide holds")
 
-    sprite, _, icon_name = _sprite_and_icons()
+    sprite, _, icon_name, icon_warning = _sprite_and_icons()
     slides, nav = [], []
     for card in ordered:
         slide = ['<section class="slide" data-slide-id="%s">'
@@ -1701,7 +1714,8 @@ def build_page(cards_path, since=None):
     return {
         "page": page_relative, "cards": len(cards), "round": rounds + 1,
         "size": report["size"], "problems": report["problems"],
-        "warnings": report["warnings"], "commit": since,
+        "warnings": report["warnings"] + (
+            [icon_warning] if icon_warning else []), "commit": since,
         "since": None if difference is None else {
             k: len(difference[k]) for k in ("new", "changed", "removed")},
         "pictures": [] if difference is None else [
