@@ -24,6 +24,14 @@ similarity. Candidates join the ledger as `work` events and `path` events
 whose `direction` is `backward`, `forward`, `coupling`, `cocitation` or
 `text`.
 
+`lookup_title` matches a paper named by its full title through Semantic
+Scholar's title match, then arXiv's title search, then OpenAlex's search; only
+an equal normalised title is a match, and every id it reports is one a
+service returned. `verify_sources` checks the numbered source lines of a
+document against the record retrieved for each DOI or arXiv id (Crossref or
+arXiv first, Semantic Scholar second) and caches those records under the
+vault's `tmp/` folder.
+
 Keys come from the environment through `sourceslib.api_key` and go only into
 the request. No exception text and no request URL is written to the ledger or
 printed. Tests inject the opener and the clock; a call made through them
@@ -32,6 +40,7 @@ never touches the network.
 
 import datetime
 import email.utils
+import hashlib
 import http.client
 import json
 import math
@@ -42,6 +51,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.etree import ElementTree
 
 import sourceslib
 
@@ -56,6 +66,8 @@ except ImportError:
 
 OPENALEX = "openalex"
 SEMANTIC = "semantic_scholar"
+ARXIV = "arxiv"
+CROSSREF = "crossref"
 SERVICES = (OPENALEX, SEMANTIC)
 
 OPENALEX_ENV = "OPENALEX_API_KEY"
@@ -65,12 +77,22 @@ DIRECTIONS = ("backward", "forward", "both")
 DEFAULT_LIMIT = 25
 DEFAULT_MAX_CALLS = 200
 SEMANTIC_INTERVAL = 1.0
+ARXIV_INTERVAL = 3.0
 START_SET = (5, 10)
 
 OPENALEX_ROOT = "https://api.openalex.org/works"
 SEMANTIC_ROOT = "https://api.semanticscholar.org/graph/v1/paper"
 SEMANTIC_RECOMMEND_ROOT = (
     "https://api.semanticscholar.org/recommendations/v1/papers/forpaper")
+ARXIV_ROOT = "https://export.arxiv.org/api/query"
+CROSSREF_ROOT = "https://api.crossref.org/works"
+TITLE_RESULTS = 5
+MAX_CANDIDATES = 3
+TITLE_CHAIN = (SEMANTIC, ARXIV, OPENALEX)
+RETRIEVAL_ORDER = {"doi": (CROSSREF, SEMANTIC), "arxiv": (ARXIV, SEMANTIC)}
+RECORD_SEMANTIC_FIELDS = "paperId,externalIds,title,year,venue,authors"
+RECORD_OPENALEX_FIELDS = (
+    "id,doi,title,display_name,publication_year,authorships,primary_location")
 OPENALEX_PAGE_MAX = 200
 SEMANTIC_PAGE_MAX = 1000
 OPENALEX_FIELDS = ",".join((
@@ -121,10 +143,9 @@ def normalise_arxiv(value):
     return re.sub(r"v\d+$", "", text).strip()
 
 
-def normalise_title(value):
-    """A title lower-cased, with accents removed from Latin letters, reduced
-    to letters and digits of any script with single spaces, and without a
-    trailing arXiv version token (`v2`)."""
+def _fold(value):
+    """`value` lower-cased, with accents removed from Latin letters, reduced
+    to letters and digits of any script with single spaces."""
     kept, base = [], ""
     for ch in unicodedata.normalize("NFKD", value or ""):
         if unicodedata.combining(ch) and base.isascii():
@@ -132,8 +153,14 @@ def normalise_title(value):
         if not unicodedata.combining(ch):
             base = ch
         kept.append(ch)
-    text = re.sub(r"[\W_]+", " ", "".join(kept).lower()).strip()
-    return re.sub(r"\s+v\d+$", "", text)
+    return re.sub(r"[\W_]+", " ", "".join(kept).lower()).strip()
+
+
+def normalise_title(value):
+    """A title lower-cased, with accents removed from Latin letters, reduced
+    to letters and digits of any script with single spaces, and without a
+    trailing arXiv version token (`v2`)."""
+    return re.sub(r"\s+v\d+$", "", _fold(value))
 
 
 _ARXIV_DOI_PREFIX = "10.48550/arxiv."
@@ -296,11 +323,18 @@ class Client:
         self.calls = 0
         self.stopped = set()
         self._last_semantic = None
+        self._last_arxiv = None
         self._neighbors = {}
 
     # -- transport
 
     def _json(self, service, request):
+        return self._request(service, request, json.loads)
+
+    def _atom(self, service, request):
+        return self._request(service, request, parse_atom_feed)
+
+    def _request(self, service, request, decode):
         if service in self.stopped:
             return None
         if self.calls >= self.max_calls:
@@ -310,13 +344,19 @@ class Client:
                 self.clock.monotonic() - self._last_semantic)
             if wait > 0:
                 self.clock.sleep(wait)
+        if service == ARXIV and self._last_arxiv is not None:
+            wait = ARXIV_INTERVAL - (self.clock.monotonic() - self._last_arxiv)
+            if wait > 0:
+                self.clock.sleep(wait)
         self.calls += 1
         if service == SEMANTIC:
             self._last_semantic = self.clock.monotonic()
+        if service == ARXIV:
+            self._last_arxiv = self.clock.monotonic()
         try:
             with self.opener(request) as response:
                 raw = response.read()
-            return json.loads(raw)
+            return decode(raw)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
@@ -419,6 +459,51 @@ class Client:
         results = body.get("results") if isinstance(body, dict) else None
         by_id = {r["id"]: r for r in map(parse_openalex, results or []) if r}
         return [by_id[i] for i in ids if i in by_id]
+
+    # -- title search and record retrieval
+
+    def search_title(self, service, title, limit=TITLE_RESULTS):
+        """Up to `limit` records the service lists for a title search, in its
+        order; `[]` when it lists none or has stopped."""
+        if service == SEMANTIC:
+            request = self._semantic_request("/search/match", {
+                "query": title, "fields": RECORD_SEMANTIC_FIELDS})
+            body = self._json(SEMANTIC, request)
+            items = body.get("data") if isinstance(body, dict) else None
+            records = [record_from_semantic(o) for o in items or []]
+        elif service == ARXIV:
+            query = 'ti:"' + title.replace('"', " ") + '"'
+            request = sourceslib._get_request(ARXIV_ROOT, params={
+                "search_query": query, "max_results": str(limit)})
+            records = self._atom(ARXIV, request) or []
+        else:
+            request = self._openalex_request("", {
+                "search": title, "per-page": str(limit),
+                "select": RECORD_OPENALEX_FIELDS})
+            body = self._json(OPENALEX, request)
+            items = body.get("results") if isinstance(body, dict) else None
+            records = [record_from_openalex(o) for o in items or []]
+        return [r for r in records if r][:limit]
+
+    def retrieve(self, service, kind, ident):
+        """The record `service` holds for a DOI (`kind` `doi`) or an arXiv id
+        (`kind` `arxiv`); `None` when it holds none or has stopped."""
+        if service == CROSSREF:
+            request = sourceslib._get_request(
+                CROSSREF_ROOT + "/" + urllib.parse.quote(ident, safe="/"))
+            body = self._json(CROSSREF, request)
+            message = body.get("message") if isinstance(body, dict) else None
+            return record_from_crossref(message)
+        if service == ARXIV:
+            request = sourceslib._get_request(ARXIV_ROOT, params={
+                "id_list": ident, "max_results": "1"})
+            records = self._atom(ARXIV, request) or []
+            return records[0] if records else None
+        prefix = "DOI:" if kind == "doi" else "ARXIV:"
+        request = self._semantic_request(
+            "/" + urllib.parse.quote(prefix + ident, safe=":/"),
+            {"fields": RECORD_SEMANTIC_FIELDS})
+        return record_from_semantic(self._json(SEMANTIC, request))
 
     def _openalex_neighbors(self, rec, direction, limit, found):
         relation = "cited_by" if direction == "backward" else "cites"
@@ -1200,3 +1285,400 @@ def find_similar(client, ledger, seeds, limit, run, say):
                         "unavailable": unavailable,
                         "not_applicable": not_applicable})
     return {"results": results, "missing": missing, "stopped": stopped}
+
+
+# --- bibliographic records -------------------------------------------------
+
+def _year_of(value):
+    """A four-digit year from an int or a string, else `None`."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, int) and 1000 <= value <= 2999:
+        return value
+    return None
+
+
+def _author(given="", family="", name=""):
+    given = given if isinstance(given, str) else ""
+    family = family if isinstance(family, str) else ""
+    name = name if isinstance(name, str) else ""
+    return {"given": given.strip(), "family": family.strip(),
+            "name": (name or f"{given} {family}").strip()}
+
+
+def _record(title, authors, year, venue, doi="", arxiv="", service=""):
+    """A bibliographic record: the fields lookup and verify compare."""
+    doi = normalise_doi(doi)
+    return {"title": " ".join((title or "").split()),
+            "authors": [a for a in authors if a["name"]],
+            "year": _year_of(year), "venue": " ".join((venue or "").split()),
+            "doi": doi, "arxiv": normalise_arxiv(arxiv) or
+            extract_arxiv_from_doi(doi), "service": service}
+
+
+def record_from_semantic(obj):
+    """A record from one Semantic Scholar paper object; `None` when `obj` is
+    not an object."""
+    if not isinstance(obj, dict):
+        return None
+    external = obj.get("externalIds")
+    external = external if isinstance(external, dict) else {}
+    authors = [_author(name=a.get("name")) for a in obj.get("authors") or []
+               if isinstance(a, dict)]
+    venue = obj.get("venue")
+    return _record(obj.get("title") if isinstance(obj.get("title"), str)
+                   else "", authors, obj.get("year"),
+                   venue if isinstance(venue, str) else "",
+                   external.get("DOI"), external.get("ArXiv"), SEMANTIC)
+
+
+def record_from_openalex(obj):
+    """A record from one OpenAlex work object; `None` when `obj` is not an
+    object."""
+    if not isinstance(obj, dict):
+        return None
+    title = obj.get("display_name") or obj.get("title")
+    authors = []
+    for entry in obj.get("authorships") or []:
+        person = entry.get("author") if isinstance(entry, dict) else None
+        if isinstance(person, dict):
+            authors.append(_author(name=person.get("display_name")))
+    location = obj.get("primary_location")
+    source = location.get("source") if isinstance(location, dict) else None
+    venue = source.get("display_name") if isinstance(source, dict) else ""
+    return _record(title if isinstance(title, str) else "", authors,
+                   obj.get("publication_year"),
+                   venue if isinstance(venue, str) else "", obj.get("doi"),
+                   "", OPENALEX)
+
+
+def record_from_crossref(message):
+    """A record from the `message` object of one Crossref work; `None` when
+    it is not an object."""
+    if not isinstance(message, dict):
+        return None
+    titles = message.get("title")
+    venues = message.get("container-title")
+    entries = [e for e in message.get("author") or [] if isinstance(e, dict)]
+    entries.sort(key=lambda e: e.get("sequence") != "first")
+    authors = [_author(e.get("given"), e.get("family"), e.get("name"))
+               for e in entries]
+    year = None
+    for field in ("issued", "published", "published-print",
+                  "published-online"):
+        parts = message.get(field)
+        parts = parts.get("date-parts") if isinstance(parts, dict) else None
+        if parts and isinstance(parts[0], list) and parts[0]:
+            year = _year_of(parts[0][0])
+            if year:
+                break
+    return _record(titles[0] if isinstance(titles, list) and titles and
+                   isinstance(titles[0], str) else "", authors, year,
+                   venues[0] if isinstance(venues, list) and venues and
+                   isinstance(venues[0], str) else "", message.get("DOI"),
+                   "", CROSSREF)
+
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_ARXIV_NS = "{http://arxiv.org/schemas/atom}"
+
+
+def parse_atom_feed(raw):
+    """The records of an arXiv Atom feed, in feed order. An entry without an
+    `/abs/` id (the one-entry feed arXiv sends as an error) is skipped.
+    Raises `ValueError` for text that is not an Atom feed."""
+    try:
+        root = ElementTree.fromstring(raw)
+    except ElementTree.ParseError as exc:
+        raise ValueError("unreadable Atom feed") from exc
+    records = []
+    for entry in root.iter(_ATOM + "entry"):
+        ident = (entry.findtext(_ATOM + "id") or "").strip()
+        if "/abs/" not in ident:
+            continue
+        authors = [_author(name=a.findtext(_ATOM + "name"))
+                   for a in entry.findall(_ATOM + "author")]
+        published = entry.findtext(_ATOM + "published") or ""
+        records.append(_record(
+            entry.findtext(_ATOM + "title") or "", authors, published[:4], "",
+            entry.findtext(_ARXIV_NS + "doi") or "",
+            ident.split("/abs/", 1)[1], ARXIV))
+    return records
+
+
+def _first_author_text(record):
+    """The full name of a record's first author; `""` when it lists none."""
+    authors = record.get("authors") or []
+    return authors[0].get("name") or "" if authors else ""
+
+
+def _surname_key(text):
+    """The folded last word of a name; two names agree when their keys
+    do."""
+    words = _fold(text).split()
+    return words[-1] if words else ""
+
+
+# --- title lookup ----------------------------------------------------------
+
+def _merge_candidate(pool, record):
+    """Add `record` to `pool`, keyed by folded title and year; a record of
+    the same work fills the ids the pooled one lacks."""
+    key = (_fold(record["title"]), record["year"])
+    if key not in pool:
+        pool[key] = {"doi": "", "arxiv": "", "title": record["title"],
+                     "year": record["year"]}
+    for field in ("doi", "arxiv"):
+        pool[key][field] = pool[key][field] or record[field]
+
+
+def lookup_title(client, title, year=None):
+    """Match a paper by its full title. Services are asked in `TITLE_CHAIN`
+    order and the chain ends at the first record whose title equals `title`
+    once case, accents, punctuation and spacing are ignored and, when `year`
+    is given, whose year equals it. Returns `{"match": record or None,
+    "candidates": [...], "stopped": bool}`; candidates are up to
+    `MAX_CANDIDATES` other records the services listed, the best of each
+    service first. `stopped` is true when the call budget ended the chain."""
+    wanted = _fold(title)
+    listed = []
+    for service in TITLE_CHAIN:
+        try:
+            records = client.search_title(service, title)
+        except BudgetExhausted:
+            return {"match": None, "candidates": _pick(listed),
+                    "stopped": True}
+        for record in records:
+            folded = _fold(record["title"])
+            if wanted and folded == wanted and (
+                    year is None or record["year"] == year):
+                return {"match": record, "candidates": [], "stopped": False}
+        listed.append([r for r in records if _fold(r["title"])])
+    return {"match": None, "candidates": _pick(listed), "stopped": False}
+
+
+def _pick(listed):
+    """Up to `MAX_CANDIDATES` distinct works from the per-service lists,
+    taking each service's first record, then each one's second, and so on."""
+    pool = {}
+    depth = max((len(records) for records in listed), default=0)
+    for rank in range(depth):
+        for records in listed:
+            if rank < len(records):
+                _merge_candidate(pool, records[rank])
+    return list(pool.values())[:MAX_CANDIDATES]
+
+
+# --- source lines of a document --------------------------------------------
+
+_SOURCE_LINE = re.compile(r"^\s*(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$")
+_DOI_AT = re.compile(r"10\.\d{4,9}/[^\s\"<>|]+", re.I)
+_ARXIV_AT = re.compile(
+    r"arxiv(?:\.org/(?:abs|pdf)/|:|\s+)\s*(\d{4}\.\d{4,5})(?:v\d+)?", re.I)
+_URL_AT = re.compile(r"https?://[^\s\"<>]+", re.I)
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                   r"[0-9a-f]{12}$", re.I)
+_YEAR_AT = re.compile(r"(?<![\d.])(?:19|20)\d{2}(?!\d)")
+
+
+def _clean_doi(text):
+    text = text.strip()
+    while text:
+        if text[-1] in ".,;:'":
+            text = text[:-1]
+        elif text[-1] == ")" and text.count("(") < text.count(")"):
+            text = text[:-1]
+        elif text[-1] == "]" and text.count("[") < text.count("]"):
+            text = text[:-1]
+        else:
+            break
+    return text
+
+
+def _sentence_end(text):
+    """The index of the first full stop that ends a sentence: followed by
+    space or the end, and not the stop after a one-letter initial."""
+    for match in re.finditer(r"\.(?=\s|$)", text):
+        word = re.search(r"([^\W\d_]+)$", text[:match.start()])
+        if word and len(word.group(1)) == 1:
+            continue
+        return match.start()
+    return None
+
+
+def parse_source_line(line):
+    """`None` for a line that is not `N. **Title.** rest`, else a dict with
+    `number`, `title`, `ident` (`(kind, id)` or `None`), `uuids`,
+    `doi_in_line` (the DOI the line carries, else `""`), and the
+    line's `author` (first author's text), `year` and `venue` where they can
+    be read."""
+    match = _SOURCE_LINE.match(line)
+    if not match:
+        return None
+    number, title, rest = int(match.group(1)), match.group(2), match.group(3)
+    title = title.strip().rstrip(".").strip()
+    urls = [u.rstrip(".,;)") for u in _URL_AT.findall(rest)]
+    uuids = []
+    for url in urls:
+        for segment in urllib.parse.urlsplit(url).path.split("/"):
+            if _UUID.match(segment):
+                uuids.append(segment.lower())
+    ident = None
+    doi = _DOI_AT.search(rest)
+    arxiv = _ARXIV_AT.search(rest)
+    if doi and _clean_doi(doi.group(0)):
+        ident = ("doi", normalise_doi(_clean_doi(doi.group(0))))
+    elif arxiv:
+        ident = ("arxiv", arxiv.group(1))
+    text = _URL_AT.sub(" ", rest)
+    text = _DOI_AT.sub(" ", text)
+    text = _ARXIV_AT.sub(" ", text)
+    text = re.split(r"\bRelevance\b", text)[0].strip()
+    source = {"number": number, "title": title, "ident": ident,
+              "uuids": uuids, "doi_in_line": ident[1] if ident and
+              ident[0] == "doi" else "", "author": "", "year": None,
+              "venue": ""}
+    end = _sentence_end(text)
+    head = text[:end] if end is not None else text
+    if head.strip() and not re.search(r"\d", head):
+        source["author"] = _first_author_of(head)
+        text = text[end + 1:] if end is not None else ""
+    year = _YEAR_AT.search(text)
+    if year:
+        source["year"] = int(year.group(0))
+        chunk = re.split(r"\.\s+", text[:year.start()].strip())[-1]
+        source["venue"] = chunk.strip(" ,;:()")
+    return source
+
+
+def _first_author_of(authors_text):
+    first = re.split(r"\s*(?:,|;|&|\band\b|\bet al\b)\s*", authors_text)[0]
+    return re.sub(r"\(.*?\)", " ", first).strip(" .")
+
+
+def _titles_agree(line_title, record_title):
+    a, b = _fold(line_title), _fold(record_title)
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short.split()) >= 3 and long_.startswith(short + " ")
+
+
+def _venues_agree(line_venue, record_venue):
+    a, b = _fold(line_venue), _fold(record_venue)
+    return f" {a} " in f" {b} " or f" {b} " in f" {a} "
+
+
+def check_source(source, record):
+    """The details of `source` that differ from `record`, as
+    `(field, line value, record value)` tuples in the order author, year,
+    venue, title. A detail either side lacks is not compared."""
+    found = []
+    record_author = _first_author_text(record)
+    if source["author"] and record_author and (
+            _surname_key(source["author"]) != _surname_key(record_author)):
+        found.append(("author", source["author"], record_author))
+    if source["year"] and record["year"] and source["year"] != record["year"]:
+        found.append(("year", str(source["year"]), str(record["year"])))
+    if source["venue"] and record["venue"] and not _venues_agree(
+            source["venue"], record["venue"]):
+        found.append(("venue", source["venue"], record["venue"]))
+    if source["title"] and record["title"] and not _titles_agree(
+            source["title"], record["title"]):
+        found.append(("title", source["title"], record["title"]))
+    return found
+
+
+# --- retrieved-record cache ------------------------------------------------
+
+class RecordCache:
+    """Records stored one file per identifier under `directory`; `None` for
+    `directory` turns storing off. The file name is a hash of the
+    identifier, so no identifier needs to be a legal file name. A file that
+    is unreadable or not a record is ignored."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def _path(self, key):
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:40]
+        return os.path.join(self.directory, digest + ".json")
+
+    def get(self, key):
+        if not self.directory:
+            return None
+        try:
+            with open(self._path(key), encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        record = data.get("record") if isinstance(data, dict) else None
+        if (not isinstance(record, dict) or data.get("key") != key
+                or not isinstance(record.get("title"), str)
+                or not isinstance(record.get("venue"), str)
+                or not isinstance(record.get("authors"), list)
+                or not all(isinstance(a, dict) for a in record["authors"])
+                or _year_of(record.get("year")) != record.get("year")):
+            return None
+        return record
+
+    def put(self, key, record):
+        if not self.directory:
+            return
+        try:
+            os.makedirs(self.directory, exist_ok=True)
+            path = self._path(key)
+            temporary = path + ".part"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump({"key": key, "record": record}, handle)
+            os.replace(temporary, path)
+        except OSError:
+            pass
+
+
+def verify_sources(client, cache, sources):
+    """Check each source against the record retrieved for its identifier.
+    Returns `{"events": [...], "stopped": bool}`; an event is one of
+    `uuid` (a URL path segment shaped like a UUID, with the line's DOI),
+    `no_identifier`, `unretrieved` (no service returned a record, or the
+    call budget ended first) and `mismatch` (`field`, `line`, `record`)."""
+    events = []
+    memo = {}
+    stopped = False
+    for source in sources:
+        base = {"number": source["number"], "title": source["title"]}
+        for uuid in source["uuids"]:
+            events.append({**base, "kind": "uuid", "uuid": uuid,
+                           "doi": source["doi_in_line"]})
+        if source["ident"] is None:
+            events.append({**base, "kind": "no_identifier"})
+            continue
+        kind, ident = source["ident"]
+        key = f"{kind}:{ident}"
+        if key not in memo:
+            memo[key] = None
+            if not stopped:
+                record = cache.get(key)
+                if record is None:
+                    try:
+                        for service in RETRIEVAL_ORDER[kind]:
+                            record = client.retrieve(service, kind, ident)
+                            if record and (record["title"]
+                                           or record["authors"]):
+                                cache.put(key, record)
+                                break
+                            record = None
+                    except BudgetExhausted:
+                        stopped = True
+                memo[key] = record
+        record = memo[key]
+        if record is None:
+            events.append({**base, "kind": "unretrieved", "id": ident,
+                           "budget": stopped})
+            continue
+        for field, line_value, record_value in check_source(source, record):
+            events.append({**base, "kind": "mismatch", "field": field,
+                           "line": line_value, "record": record_value})
+    return {"events": events, "stopped": stopped}

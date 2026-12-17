@@ -9,15 +9,20 @@ Subcommands:
 - `rank --ledger LEDGER [--scores FILE]` orders those rows.
 - `similar --seed ID... --out LEDGER` finds works related to each seed by
   direct citation, bibliographic coupling, co-citation and text similarity.
+- `lookup --title TITLE [--year Y]` matches a paper by its full title.
+- `verify DOCUMENT` checks the numbered source lines of a document against
+  the record retrieved for each DOI or arXiv id.
 
 Every bad input exits 1, before any request is made.
 """
 
 import argparse
 import json
+import os
 import sys
 
 import citelib
+import vaultlib
 
 USAGE = """\
 usage: compass citations <subcommand> [options]
@@ -48,11 +53,29 @@ usage: compass citations <subcommand> [options]
       as unavailable. Candidates are appended to LEDGER. Defaults: 25 works
       per listing, 200 calls.
 
+  lookup --title TITLE [--year Y] [--max-calls N] [--json]
+      Ask Semantic Scholar's title match, then arXiv's title search, then
+      OpenAlex's search, and stop at the first record whose title equals TITLE
+      once case, accents, punctuation and spacing are ignored (and whose year
+      equals Y, when given). Exit 0 prints that record's ids. Otherwise exit 1
+      and up to 3 candidates marked unmatched; an id is only ever one a
+      service returned. A talk's short name is unmatched: give the full
+      title. With --json, slashes are written as \\/.
+  verify DOCUMENT [--max-calls N]
+      Read each numbered line `N. **Title.** Authors. Venue, Year. ...` that
+      carries a DOI or arXiv id, retrieve its record (Crossref or arXiv, then
+      Semantic Scholar) and print one line per differing author (first
+      author's surname), year, venue or title with the retrieved value. Also
+      prints a line per source with no identifier, per URL path segment shaped
+      like a UUID (with the line's DOI to cite instead) and per id no service
+      returned. Exit 1 when any mismatch, UUID URL or unretrieved id is
+      found. Records are cached under the vault's tmp/citations folder.
+
 Keys: OPENALEX_API_KEY and SEMANTIC_SCHOLAR_API_KEY, read from the
 environment only.
 """
 
-SUBCOMMANDS = ("follow", "view", "rank", "similar")
+SUBCOMMANDS = ("follow", "view", "rank", "similar", "lookup", "verify")
 
 
 class UsageError(Exception):
@@ -237,6 +260,137 @@ def _run_similar(args, opener, clock):
     return 0
 
 
+def _year_number(text):
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "year must be a whole number") from None
+
+
+def _lookup_parser():
+    parser = _Parser(prog="compass citations lookup", add_help=False)
+    parser.add_argument("--title")
+    parser.add_argument("--year", type=_year_number)
+    parser.add_argument("--max-calls", type=_positive,
+                        default=citelib.DEFAULT_MAX_CALLS)
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def _verify_parser():
+    parser = _Parser(prog="compass citations verify", add_help=False)
+    parser.add_argument("document", nargs="?")
+    parser.add_argument("--max-calls", type=_positive,
+                        default=citelib.DEFAULT_MAX_CALLS)
+    return parser
+
+
+def _warn_incomplete(service, retry_after, http_status, error):
+    print(citelib.incomplete_line({
+        "service": service, "retry_after": retry_after,
+        "http_status": http_status, "error": error}), file=sys.stderr)
+
+
+def _id_fields(record):
+    return {"doi": record["doi"] or None, "arxiv": record["arxiv"] or None,
+            "title": record["title"], "year": record["year"]}
+
+
+def _record_line(label, record):
+    parts = [label]
+    if record["doi"]:
+        parts.append(f"doi {record['doi']}")
+    if record["arxiv"]:
+        parts.append(f"arxiv {record['arxiv']}")
+    parts.append(f"year {record['year']}")
+    parts.append(record["title"])
+    return " | ".join(parts)
+
+
+def _run_lookup(args, opener, clock):
+    options = _lookup_parser().parse_args(args)
+    if options.title is None:
+        raise UsageError("lookup needs --title TITLE")
+    if not options.title.strip():
+        raise UsageError("--title must not be blank")
+    client = citelib.Client(opener=opener, clock=clock,
+                            max_calls=options.max_calls,
+                            on_incomplete=_warn_incomplete)
+    outcome = citelib.lookup_title(client, options.title.strip(), options.year)
+    if outcome["stopped"]:
+        print(f"stopped: --max-calls {options.max_calls} reached",
+              file=sys.stderr)
+    match = outcome["match"]
+    candidates = [dict(_id_fields(c), status="unmatched")
+                  for c in outcome["candidates"]]
+    if options.json:
+        payload = {"matched": match is not None,
+                   "match": _id_fields(match) if match else None,
+                   "candidates": candidates}
+        print(json.dumps(payload, indent=2).replace("/", "\\/"))
+    elif match:
+        print(_record_line("matched", match))
+    else:
+        print(f"unmatched: no service lists a work titled "
+              f"{options.title.strip()!r}"
+              + (f" from {options.year}" if options.year else ""))
+        for candidate in outcome["candidates"]:
+            print("  " + _record_line("unmatched", candidate))
+    return 0 if match else 1
+
+
+def _verify_line(event):
+    head = f"source {event['number']} ({event['title']!r})"
+    kind = event["kind"]
+    if kind == "mismatch":
+        return (f"{head}: {event['field']}: the line has "
+                f"{event['line']!r}, the record has {event['record']!r}")
+    if kind == "no_identifier":
+        return f"{head}: no DOI or arXiv id, so nothing to check"
+    if kind == "unretrieved":
+        reason = ("the call budget ended before it was asked"
+                  if event["budget"] else "no service returned a record")
+        return f"{head}: {event['id']} could not be checked: {reason}"
+    cite = (f"; cite DOI {event['doi']} instead" if event["doi"]
+            else "; give a DOI or an arXiv id")
+    return f"{head}: a URL path holds a UUID ({event['uuid']}){cite}"
+
+
+def _run_verify(args, opener, clock):
+    options = _verify_parser().parse_args(args)
+    if not options.document:
+        raise UsageError("verify needs a DOCUMENT path")
+    try:
+        with open(options.document, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read document {options.document}: "
+                         f"{type(exc).__name__}")
+    sources = [s for s in map(citelib.parse_source_line, text.splitlines())
+               if s]
+    try:
+        vault = vaultlib.find_vault_root(
+            start=os.path.dirname(os.path.abspath(options.document)))
+        cache = citelib.RecordCache(
+            os.path.join(str(vault), "tmp", "citations"))
+    except FileNotFoundError:
+        cache = citelib.RecordCache(None)
+    client = citelib.Client(opener=opener, clock=clock,
+                            max_calls=options.max_calls,
+                            on_incomplete=_warn_incomplete)
+    outcome = citelib.verify_sources(client, cache, sources)
+    if outcome["stopped"]:
+        print(f"stopped: --max-calls {options.max_calls} reached",
+              file=sys.stderr)
+    for event in outcome["events"]:
+        print(_verify_line(event))
+    failed = [e for e in outcome["events"]
+              if e["kind"] in ("mismatch", "uuid", "unretrieved")]
+    print(f"{len(sources)} sources read, {len(failed)} to fix")
+    return 1 if failed else 0
+
+
 def _load_view(options):
     if not options.ledger:
         raise UsageError("needs --ledger LEDGER")
@@ -321,6 +475,10 @@ def run(args, opener=None, clock=None):
             return _run_follow(rest, opener, clock)
         if name == "similar":
             return _run_similar(rest, opener, clock)
+        if name == "lookup":
+            return _run_lookup(rest, opener, clock)
+        if name == "verify":
+            return _run_verify(rest, opener, clock)
         if name == "view":
             return _run_view(rest)
         return _run_rank(rest)
