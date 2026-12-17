@@ -270,6 +270,24 @@ class SyncAndDoctorAgreeTests(ConventionsDoctorBase):
         self.assertIn("5 active", row["detail"])
 
 
+class UndecodableIndexTests(ConventionsDoctorBase):
+    def test_the_sync_doctor_names_repairs_an_index_that_is_not_utf8(self):
+        """Adversarial where: doctor reports an index holding bytes that are
+        not UTF-8 and names `compass sync` as the fix, and sync then stops
+        on the same bytes, so the fix doctor prints cannot be carried out."""
+        self.register_hook()
+        self.write_entry("CONV-001")
+        self.sync_index()
+        (self.store / "index.md").write_bytes(b"\xff\xfe not utf-8 \x80\n")
+        row = self.read_store_row()
+        self.assertEqual(row["status"], "FAIL", row)
+        self.assertIn("compass sync", row.get("fix", ""))
+        self.sync_index()
+        row = self.read_store_row()
+        self.assertEqual(row["status"], "OK", row)
+        self.assertIn("1 active", row["detail"])
+
+
 class UnreadableEntryTests(ConventionsDoctorBase):
     def setUp(self):
         super().setUp()

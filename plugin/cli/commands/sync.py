@@ -1029,7 +1029,7 @@ def _sync_conventions_index(vault_root):
     if path.is_file():
         try:
             current = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             current = None
         if current is not None:
             data, _ = vaultlib.parse_frontmatter_text(current)
