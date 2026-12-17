@@ -17,6 +17,15 @@
 //     the request.
 //   <dir>/<id>.seen   written here, empty, when a request addressed to this
 //     surface (or to none) is first taken up; tells Compass the plugin holds it
+//   <dir>/<id>.notes.<i>.json   written here, whole, for the listed `.html` page
+//     at position <i> (the review panel draws the page in a sandboxed frame
+//     with the note layer `notes.js`): {"id", "index", "file", "notes", "draft",
+//     "status", "tour"}, read back before the page is told "saved"; `compass
+//     review --reply`, `--progress` and `--tour` write into it too, and the
+//     page receives what they wrote.
+//   <dir>/<id>.send.<n>.json   written here when the human sends his notes on
+//     the page: {"id", "n", "index", "file", "at"}, `n` one past the highest
+//     send on disk.
 //   obsidian://compass-review?vault=<vault id>&request=<dir>/<id>.request.json
 //   <dir>/<id>.verdict.json   written here when a button is clicked:
 //     {"id", "file", "verdict": "approved"|"changes", "notes",
@@ -1815,6 +1824,281 @@ function pipelineFor(specPath, docs) {
   return { stages, waits, next, plans, research };
 }
 
+// ---- the page beside its record ----
+//
+// A listed `.html` page (a deck built from the record beside it) is drawn in a
+// `srcdoc` frame that runs scripts without same-origin access. The frame holds
+// the page, the note layer (`notes.js` in the plugin folder), the state of the
+// page's notes file and a small script that measures the page for the layer.
+// The layer and the add-on talk through `postMessage`; the add-on writes each
+// note into `<id>.notes.<i>.json` beside the request, where `compass review`
+// reads it, and each send into `<id>.send.<n>.json`.
+
+const NOTES_LAYER_FILE = "notes.js";
+const PAGE_BACKGROUND = "#12161c";
+const PAGE_SANDBOX = "allow-scripts";
+const NOTES_LOCK_WAIT_MS = 30000;
+const NOTES_LOCK_POLL_MS = 20;
+const NOTES_READ_TRIES = 5;
+const NOTES_READ_RETRY_MS = 20;
+
+function isPagePath(path) {
+  return /\.html?$/i.test(path);
+}
+
+function isPlain(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function notesPathFor(requestPath, i) {
+  return requestPath.replace(/\.request\.json$/, `.notes.${i}.json`);
+}
+
+function sendStemFor(requestPath) {
+  return requestPath.replace(/\.request\.json$/, ".send.");
+}
+
+// The notes file's text as an object, or null when it is not whole JSON or holds no notes list.
+function parseNotesBody(text) {
+  const body = parseObject(text);
+  return body !== null && Array.isArray(body.notes) ? body : null;
+}
+
+function parseObject(text) {
+  try {
+    const body = JSON.parse(text);
+    return isPlain(body) ? body : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function messageKey(message) {
+  return `${message.author}\u0000${message.at}`;
+}
+
+// The union of message lists in time order; a message already held (same author
+// and time) is kept as first seen, and messages of one time keep their order.
+function unionMessages(...lists) {
+  const seen = new Set();
+  const merged = [];
+  for (const list of lists) {
+    for (const message of Array.isArray(list) ? list : []) {
+      if (!isPlain(message) || seen.has(messageKey(message))) continue;
+      seen.add(messageKey(message));
+      merged.push(message);
+    }
+  }
+  const time = (m) => {
+    const t = Date.parse(m.at);
+    return Number.isNaN(t) ? null : t;
+  };
+  return merged
+    .map((message, i) => ({ message, i }))
+    .sort((a, b) => {
+      const ta = time(a.message);
+      const tb = time(b.message);
+      if (ta === tb) return a.i - b.i;
+      if (ta === null) return -1;
+      if (tb === null) return 1;
+      return ta - tb;
+    })
+    .map((x) => x.message);
+}
+
+// The notes of the file with the page's notes applied: a note keeps every field
+// the file holds (a proposal, fields added by a newer writer), takes the page's
+// values, keeps every message of both and, once deleted, stays deleted.
+function mergeNotes(fileNotes, pageNotes) {
+  const out = Array.isArray(fileNotes) ? fileNotes.slice() : [];
+  const at = new Map();
+  out.forEach((n, i) => {
+    if (isPlain(n) && typeof n.id === "string") at.set(n.id, i);
+  });
+  for (const note of pageNotes) {
+    if (!at.has(note.id)) {
+      at.set(note.id, out.length);
+      out.push(note);
+      continue;
+    }
+    const have = out[at.get(note.id)];
+    out[at.get(note.id)] = {
+      ...have,
+      ...note,
+      deleted: have.deleted === true || note.deleted === true,
+      messages: unionMessages(have.messages, note.messages),
+    };
+  }
+  return out;
+}
+
+// Whether `whole` (a notes file as read back) holds every note of `notes` with every one of its messages.
+function holdsNotes(whole, notes) {
+  return notes.every((n) => {
+    const got = whole.notes.find((x) => isPlain(x) && x.id === n.id);
+    if (!got) return false;
+    const held = new Set((Array.isArray(got.messages) ? got.messages : []).filter(isPlain).map(messageKey));
+    return (Array.isArray(n.messages) ? n.messages : []).every((m) => !isPlain(m) || held.has(messageKey(m)));
+  });
+}
+
+// Whether `fileNotes` holds a note, or a message of one, that `pageNotes` lacks.
+function holdsMoreThan(fileNotes, pageNotes) {
+  return fileNotes.some((n) => {
+    if (!isPlain(n)) return false;
+    const there = pageNotes.find((p) => p.id === n.id);
+    if (!there) return true;
+    const known = new Set((Array.isArray(there.messages) ? there.messages : []).filter(isPlain).map(messageKey));
+    return (Array.isArray(n.messages) ? n.messages : []).some((m) => isPlain(m) && !known.has(messageKey(m)));
+  });
+}
+
+// JSON that sits safely inside a script element: no `<`, `>` or `&` can end the element or open a comment.
+function jsonForScript(value) {
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function scriptSafe(source) {
+  return source.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
+}
+
+// The script that runs in the frame: it measures the page for the layer (slides,
+// cards, the words of each card and where they are drawn, the pictures and
+// diagram parts with an id) and wires the layer to the page's own slide
+// navigation and to the add-on. It reads nothing from this file's scope.
+function pageBootstrap() {
+  var api = window.CompassNotes;
+  if (!api || typeof api.mount !== "function") return;
+  var state = {};
+  try {
+    state = JSON.parse(document.getElementById("compass-notes-state").textContent) || {};
+  } catch (e) {
+    state = {};
+  }
+  var icons = {};
+  try {
+    icons = JSON.parse(document.body.getAttribute("data-icons") || "{}") || {};
+  } catch (e) {
+    icons = {};
+  }
+  var skipped = /^(script|style|noscript|title)$/i;
+
+  function boxOf(target, origin) {
+    var r = target.getBoundingClientRect();
+    return { x: r.left - origin.left, y: r.top - origin.top, w: r.width, h: r.height };
+  }
+
+  function headingOf(el, fallback) {
+    var h = el.querySelector("h1,h2,h3,h4");
+    var text = (h ? h.textContent : el.getAttribute("aria-label")) || "";
+    text = text.replace(/\s+/g, " ").trim();
+    return text || fallback;
+  }
+
+  function measureCard(card, origin) {
+    var id = card.getAttribute("data-card-id");
+    var box = boxOf(card, origin);
+    var drawn = box.w > 0 && box.h > 0;
+    var text = "";
+    var runs = [];
+    var walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null);
+    var node;
+    while ((node = walker.nextNode())) {
+      var holder = node.parentNode;
+      if (!holder || skipped.test(holder.nodeName) || (holder.closest && holder.closest(".cn-layer"))) continue;
+      var words = /\S+/g;
+      var hit;
+      while ((hit = words.exec(node.nodeValue))) {
+        var start = text.length ? text.length + 1 : 0;
+        text += (text.length ? " " : "") + hit[0];
+        if (!drawn) continue;
+        var range = document.createRange();
+        range.setStart(node, hit.index);
+        range.setEnd(node, hit.index + hit[0].length);
+        var wordBox = boxOf(range, origin);
+        if (wordBox.w > 0 && wordBox.h > 0) runs.push({ start: start, end: start + hit[0].length, box: wordBox });
+      }
+    }
+    var elements = [];
+    var withIds = card.querySelectorAll("[id]");
+    for (var i = 0; i < withIds.length; i++) {
+      var el = withIds[i];
+      var tag = el.nodeName.toLowerCase();
+      var inSvg = !!(el.closest && el.closest("svg"));
+      if (!el.id || (tag !== "svg" && tag !== "img" && !inSvg)) continue;
+      var kind = tag === "svg" || tag === "img" ? "picture" : /edge|arrow|link/i.test(el.id + " " + (el.getAttribute("class") || "")) ? "edge" : "node";
+      elements.push({ id: el.id, kind: kind, box: boxOf(el, origin) });
+    }
+    return { id: id, title: headingOf(card, id), text: text, box: box, runs: runs, elements: elements };
+  }
+
+  function measure() {
+    var layer = document.querySelector(".cn-layer");
+    var origin = (layer || document.documentElement).getBoundingClientRect();
+    var slides = [];
+    var found = document.querySelectorAll("[data-slide-id]");
+    for (var i = 0; i < found.length; i++) {
+      var inner = found[i].querySelectorAll("[data-card-id]");
+      var cards = [];
+      for (var j = 0; j < inner.length; j++) cards.push(measureCard(inner[j], origin));
+      slides.push({ id: found[i].getAttribute("data-slide-id"), title: headingOf(found[i], ""), number: i + 1, cards: cards });
+    }
+    return { slides: slides };
+  }
+
+  var layer = api.mount({
+    doc: document,
+    root: document.body,
+    measure: measure,
+    host: {
+      post: function (message) {
+        try {
+          parent.postMessage(message, "*");
+        } catch (e) {
+          /* a frame with no parent has no host to tell */
+        }
+      },
+    },
+    now: function () {
+      return Date.now();
+    },
+    icons: icons,
+    slide: typeof window.deckCurrent === "function" ? window.deckCurrent() : null,
+    goTo: function (id) {
+      if (typeof window.deckGoTo === "function") window.deckGoTo(id);
+    },
+    saved: state.saved || {},
+    sends: state.sends || 0,
+    seenRound: state.seen_round || 0,
+  });
+  window.addEventListener("message", function (event) {
+    if (event.source === parent && event.data && typeof event.data === "object") layer.receive(event.data);
+  });
+  document.addEventListener("deck:slide", function (event) {
+    layer.viewSlide(event.detail && event.detail.id);
+  });
+  window.addEventListener("resize", function () {
+    layer.refresh();
+  });
+}
+
+// The text of the frame: `pageText` with a dark background rule at the top of
+// its head, so the frame never shows white while it loads, and the state, the
+// layer and the measuring script before its last closing body tag.
+function pageDocument(pageText, layerSource, state) {
+  const dark = `<style>html{color-scheme:dark;background:${PAGE_BACKGROUND}}</style>`;
+  const tail =
+    `<script type="application/json" id="compass-notes-state">${jsonForScript(state)}</script>` +
+    `<script>${scriptSafe(layerSource)}</script>` +
+    `<script>(${pageBootstrap.toString()})();</script>`;
+  const closes = [...pageText.matchAll(/<\/body\s*>/gi)];
+  const end = closes.length ? closes[closes.length - 1].index : pageText.length;
+  const opener = /<head(\s[^>]*)?>/i.exec(pageText) || /<html(\s[^>]*)?>/i.exec(pageText);
+  const top = opener ? opener.index + opener[0].length : 0;
+  if (top > end) return pageText.slice(0, end) + tail + pageText.slice(end);
+  return pageText.slice(0, top) + dark + pageText.slice(top, end) + tail + pageText.slice(end);
+}
+
 class CompassReview extends Plugin {
   async onload() {
     this.startupReady = false;
@@ -1832,6 +2116,11 @@ class CompassReview extends Plugin {
     // decisionAnswers: Map(file -> {D-NN -> {state, note}})}
     // in arrival order; the panel lists it newest first.
     this.pending = new Map();
+    // The page frames in the review panel and the view panel, each
+    // {entry, i, file, notesPath, frame, ...}, and the writes of each notes
+    // file, which follow one another.
+    this.pages = new Set();
+    this.noteQueues = new Map();
     for (const [id, svg] of Object.entries(COMPASS_ICONS)) {
       try {
         addIcon(id, svg);
@@ -1857,6 +2146,7 @@ class CompassReview extends Plugin {
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onRename(file, oldPath)));
     this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
     this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => this.onEditorChange(info)));
+    this.registerDomEvent(window, "message", (event) => this.onPageMessage(event));
     this.registerInterval(
       window.setInterval(() => this.recheck().catch((e) => console.error("[compass-review] recheck failed", e)), RECHECK_MS)
     );
@@ -2114,7 +2404,8 @@ class CompassReview extends Plugin {
     if (!target) return;
     this.visiting = entry;
     try {
-      await this.showFile(target.file, focus);
+      if (isPagePath(target.file)) this.reachPage(entry, target.file);
+      else await this.showFile(target.file, focus);
     } catch (e) {
       if (!(e instanceof UnindexedError)) throw e;
       entry.unindexed.add(target.file);
@@ -2586,6 +2877,7 @@ class CompassReview extends Plugin {
     }
     for (const id of dead) this.pending.delete(id);
     if (this.pending.size === 0) this.asideOwed = false;
+    await this.pollPages();
     this.refresh();
   }
 
@@ -2630,6 +2922,7 @@ class CompassReview extends Plugin {
   }
 
   refresh() {
+    this.sweepPages();
     this.decorate();
     this.renderPanel();
     this.renderViewPanel();
@@ -2640,6 +2933,8 @@ class CompassReview extends Plugin {
   // the plans and research that link the spec feed its strip.
   onModify(file) {
     if (!file) return;
+    const pushed = this.pushNotesOf(file.path);
+    if (pushed) return pushed;
     const active = this.app.workspace.getActiveFile();
     if (active && file.path === active.path) {
       this.renderViewPanel();
@@ -2657,6 +2952,465 @@ class CompassReview extends Plugin {
     }
     const specInView = this.app.workspace.getLeavesOfType(VIEW_TYPE).some((leaf) => leaf.view && leaf.view.specPath);
     if (specInView && /\.md$/.test(file.path)) this.renderViewPanel();
+  }
+
+  // ---- the page beside its record ----
+
+  // Walking onto a page whose earlier read failed tries it again.
+  reachPage(entry, file) {
+    const rec = entry.pages && entry.pages.get(file);
+    if (rec && rec.failed) this.dropPage(rec);
+  }
+
+  // The review panel's page of listed file `i`: read, with the layer and the
+  // notes file's state, then shown in the card by `syncPage`.
+  startPage(entry, i) {
+    const file = entry.files[i].file;
+    if (!entry.pages) entry.pages = new Map();
+    const rec = this.newPageRecord(entry, i, file, null);
+    entry.pages.set(file, rec);
+    this.pages.add(rec);
+    this.loadPage(rec)
+      .then(
+        () => this.refreshCard(entry),
+        (e) => {
+          rec.failed = true;
+          console.warn(`[compass-review] the page ${file} could not be shown`, e);
+        }
+      )
+      .catch((e) => console.error("[compass-review] drawing the page failed", e));
+    return rec;
+  }
+
+  newPageRecord(entry, i, file, view) {
+    return {
+      entry,
+      i,
+      file,
+      view,
+      notesPath: entry ? notesPathFor(entry.path, i) : null,
+      doc: null,
+      frame: null,
+      slot: null,
+      failed: false,
+      loaded: false,
+      refreshing: false,
+      dirty: false,
+      lastText: null,
+      lastStatus: "null",
+      lastTour: "[]",
+    };
+  }
+
+  async loadPage(rec) {
+    const text = await this.app.vault.adapter.read(rec.file);
+    rec.doc = await this.pageSrcdoc(rec, text);
+  }
+
+  // The text of a notes file, null when there is no such file; a read that fails throws.
+  async readNotesText(path) {
+    const adapter = this.app.vault.adapter;
+    return (await adapter.exists(path)) ? adapter.read(path) : null;
+  }
+
+  // The highest number among the review's `<id>.send.<n>.json` files, 0 for none.
+  async lastSendNumber(entry) {
+    const stem = sendStemFor(entry.path);
+    const cut = stem.lastIndexOf("/");
+    const dir = cut < 0 ? "/" : stem.slice(0, cut);
+    let last = 0;
+    try {
+      const listed = await this.app.vault.adapter.list(dir);
+      for (const name of (listed && listed.files) || []) {
+        if (!name.startsWith(stem)) continue;
+        const hit = /^(\d+)\.json$/.exec(name.slice(stem.length));
+        if (hit) last = Math.max(last, Number(hit[1]));
+      }
+    } catch (e) {
+      last = 0;
+    }
+    return last;
+  }
+
+  // The text of the frame for `rec`: the page, the layer and the state of the
+  // notes file of the review the page is listed in.
+  async pageSrcdoc(rec, pageText) {
+    let layer = "";
+    try {
+      layer = await this.app.vault.adapter.read(`${this.manifest.dir}/${NOTES_LAYER_FILE}`);
+    } catch (e) {
+      console.warn(`[compass-review] the note layer ${NOTES_LAYER_FILE} could not be read`, e);
+    }
+    let saved = { notes: [], draft: "", status: null, tour: [] };
+    let seenRound = 0;
+    let sends = 0;
+    rec.lastText = null;
+    rec.lastStatus = "null";
+    rec.lastTour = "[]";
+    if (rec.entry) {
+      let text = null;
+      try {
+        text = await this.readNotesText(rec.notesPath);
+      } catch (e) {
+        console.warn(`[compass-review] ${rec.notesPath} could not be read`, e);
+      }
+      const body = text === null ? null : parseNotesBody(text);
+      if (body) {
+        saved = {
+          notes: body.notes,
+          draft: typeof body.draft === "string" ? body.draft : "",
+          draft_note: typeof body.draft_note === "string" ? body.draft_note : null,
+          status: isPlain(body.status) ? body.status : null,
+          tour: Array.isArray(body.tour) ? body.tour : [],
+        };
+        seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
+        rec.lastText = text;
+        rec.lastStatus = JSON.stringify(saved.status);
+        rec.lastTour = JSON.stringify(saved.tour);
+      }
+      sends = await this.lastSendNumber(rec.entry);
+    }
+    return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound });
+  }
+
+  // Puts the page of `rec` into `slot`: the frame is made once and moved when
+  // the card around it is built again.
+  placeFrame(rec, slot) {
+    if (!rec.frame) {
+      const frame = slot.createEl("iframe", {
+        cls: "compass-page-frame",
+        attr: { sandbox: PAGE_SANDBOX, srcdoc: rec.doc, title: "Page of the record under review" },
+      });
+      frame.addEventListener("load", () => this.onPageLoad(rec));
+      rec.frame = frame;
+      rec.slot = slot;
+      return;
+    }
+    if (rec.slot !== slot) {
+      slot.insertBefore(rec.frame, null);
+      rec.slot = slot;
+    }
+  }
+
+  // Shows the frame of the page the walk is on, in the card's slot, and keeps
+  // the frames of the other pages out of sight; a settled review has none.
+  syncPage(entry, card) {
+    const slot = card.compassParts.pageSlot;
+    const settled = this.settled(entry);
+    let open = false;
+    entry.files.forEach((f, i) => {
+      if (!isPagePath(f.file)) return;
+      let rec = entry.pages && entry.pages.get(f.file);
+      if (settled) {
+        if (rec) this.dropPage(rec);
+        return;
+      }
+      if (!rec && i === entry.index) rec = this.startPage(entry, i);
+      if (!rec || rec.failed || rec.doc === null) return;
+      this.placeFrame(rec, slot);
+      const shown = i === entry.index;
+      rec.frame.style.display = shown ? "" : "none";
+      if (shown) open = true;
+    });
+    setClass(slot, "is-open", open);
+  }
+
+  dropPage(rec) {
+    this.pages.delete(rec);
+    if (rec.frame) rec.frame.remove();
+    rec.frame = null;
+    rec.slot = null;
+    if (rec.entry && rec.entry.pages && rec.entry.pages.get(rec.file) === rec) rec.entry.pages.delete(rec.file);
+  }
+
+  // Drops the frames of reviews that left the panel and of views drawn over.
+  sweepPages() {
+    for (const rec of [...this.pages]) {
+      const gone = rec.view
+        ? !rec.frame ||
+          !rec.view.contentEl.contains(rec.frame) ||
+          !this.app.workspace.getLeavesOfType(VIEW_TYPE).some((leaf) => leaf.view === rec.view)
+        : this.pending.get(rec.entry.request.id) !== rec.entry;
+      if (gone) this.dropPage(rec);
+    }
+  }
+
+  post(rec, message) {
+    try {
+      if (rec.frame && rec.frame.contentWindow) rec.frame.contentWindow.postMessage(message, "*");
+    } catch (e) {
+      console.warn("[compass-review] a message to the page was not delivered", e);
+    }
+  }
+
+  // The first load of the frame, and the load that follows a new srcdoc, make
+  // the page ready for messages. Any other load is the browser drawing the frame
+  // again after it moved in the panel, with the srcdoc it was made with; the
+  // frame is then given a srcdoc built from the notes file as it reads now.
+  onPageLoad(rec) {
+    if (rec.loaded && !rec.refreshing) {
+      this.reloadPage(rec).catch((e) => {
+        rec.refreshing = false;
+        rec.loaded = true;
+        console.warn("[compass-review] the page could not be redrawn", e);
+      });
+      return;
+    }
+    rec.refreshing = false;
+    rec.loaded = true;
+    if (!rec.dirty) return;
+    rec.dirty = false;
+    this.pushNotes(rec, true).catch((e) => console.warn("[compass-review] reading the notes failed", e));
+  }
+
+  async reloadPage(rec) {
+    rec.refreshing = true;
+    rec.loaded = false;
+    rec.doc = await this.pageSrcdoc(rec, await this.app.vault.adapter.read(rec.file));
+    if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
+  }
+
+  // Tells the pages of the review file at `path` what Compass wrote there.
+  // Returns the work, or null when no page has that file.
+  pushNotesOf(path) {
+    const recs = [...this.pages].filter((r) => r.entry && r.notesPath === path);
+    if (recs.length === 0) return null;
+    return Promise.all(recs.map((r) => this.pushNotes(r, false))).catch((e) =>
+      console.warn("[compass-review] reading the notes failed", e)
+    );
+  }
+
+  async pollPages() {
+    for (const rec of [...this.pages]) {
+      if (!rec.entry || !rec.frame) continue;
+      try {
+        await this.pushNotes(rec, false);
+      } catch (e) {
+        console.warn("[compass-review] reading the notes failed", e);
+      }
+    }
+  }
+
+  // Posts the replies, status and tour of the notes file to the page. A file
+  // that is not whole, or is the one the page already has, posts nothing.
+  async pushNotes(rec, force) {
+    if (!rec.entry || !rec.frame) return;
+    const text = await this.readNotesText(rec.notesPath);
+    if (text === null || (!force && text === rec.lastText)) return;
+    const body = parseNotesBody(text);
+    if (!body) return;
+    rec.lastText = text;
+    if (!rec.loaded) {
+      rec.dirty = true;
+      return;
+    }
+    this.post(rec, { type: "replies", notes: body.notes });
+    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
+      rec.lastStatus = JSON.stringify(body.status);
+      this.post(rec, { type: "status", status: body.status });
+    }
+    if (Array.isArray(body.tour) && body.tour.length > 0 && JSON.stringify(body.tour) !== rec.lastTour) {
+      rec.lastTour = JSON.stringify(body.tour);
+      this.post(rec, { type: "tour", steps: body.tour });
+    }
+  }
+
+  // A message from a page frame. Only the frames this add-on drew are heard,
+  // and only the documented types; the file written is always the notes file of
+  // the frame's own review and page.
+  onPageMessage(event) {
+    try {
+      const data = event && event.data;
+      const source = event && event.source;
+      if (!source || !isPlain(data) || typeof data.type !== "string") return;
+      const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
+      if (!rec || !rec.entry) return;
+      if (data.type === "notes") {
+        if (!Array.isArray(data.notes)) return;
+        const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");
+        const rev = Number.isInteger(data.rev) ? data.rev : null;
+        this.enqueueNotes(rec, async () => {
+          const whole = await this.writeNotes(rec, (body) => {
+            body.notes = mergeNotes(body.notes, notes);
+          }, (read) => holdsNotes(read, notes));
+          if (!whole) return;
+          if (rev !== null) this.post(rec, { type: "saved", rev });
+          if (holdsMoreThan(whole.notes, notes)) this.post(rec, { type: "replies", notes: whole.notes });
+        });
+      } else if (data.type === "draft") {
+        if (typeof data.note !== "string" || typeof data.text !== "string") return;
+        const { note, text } = data;
+        let kept;
+        this.enqueueNotes(rec, () =>
+          this.writeNotes(rec, (body) => {
+            if (text === "") {
+              if (body.draft_note && body.draft_note !== note) return false;
+              body.draft = "";
+              delete body.draft_note;
+            } else {
+              body.draft = text;
+              body.draft_note = note;
+            }
+            kept = body.draft;
+            return true;
+          }, (read) => read.draft === kept)
+        );
+      } else if (data.type === "send") {
+        const at = data.at;
+        const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string") : [];
+        this.enqueueNotes(rec, () => this.writeSend(rec, at, named));
+      } else if (data.type === "tour") {
+        if (data.seen !== true || !Number.isInteger(data.round) || data.round < 1) return;
+        const round = data.round;
+        this.enqueueNotes(rec, () =>
+          this.writeNotes(rec, (body) => {
+            body.tour_seen = Math.max(Number.isInteger(body.tour_seen) ? body.tour_seen : 0, round);
+            return true;
+          }, (read) => read.tour_seen >= round)
+        );
+      } else if (data.type === "move-accepted") {
+        if (typeof data.note !== "string" || typeof data.card_id !== "string" || data.card_id === "") return;
+        const { note, card_id: cardId } = data;
+        this.enqueueNotes(rec, () =>
+          this.writeNotes(rec, (body) => {
+            const held = body.notes.find((n) => isPlain(n) && n.id === note);
+            if (!held) return false;
+            held.anchor = { ...(isPlain(held.anchor) ? held.anchor : {}), card_id: cardId };
+            if (isPlain(held.proposal) && held.proposal.card_id === cardId) delete held.proposal;
+            return true;
+          }, (read) => {
+            const held = read.notes.find((n) => isPlain(n) && n.id === note);
+            return !!held && isPlain(held.anchor) && held.anchor.card_id === cardId;
+          })
+        );
+      }
+    } catch (e) {
+      this.fail("page message", e);
+    }
+  }
+
+  // Runs `work` after the writes already waiting on the same review.
+  enqueueNotes(rec, work) {
+    const key = rec.entry.path;
+    const before = this.noteQueues.get(key) || Promise.resolve();
+    const next = before
+      .then(() => this.reviewWrite(`notes:${key}:${rec.i}`, work))
+      .catch((e) => this.fail("saving notes", e));
+    this.noteQueues.set(key, next);
+    return next;
+  }
+
+  // Takes the turn on a notes file: the lock file `compass review` also takes,
+  // holding a token only this writer knows. A lock older than the wait is a
+  // dead writer's and is taken over. Returns the token.
+  async takeTurn(lock) {
+    const adapter = this.app.vault.adapter;
+    const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    const end = Date.now() + NOTES_LOCK_WAIT_MS;
+    for (;;) {
+      const late = Date.now() >= end;
+      if (late || !(await adapter.exists(lock))) {
+        await adapter.write(lock, token);
+        if (late || (await adapter.read(lock)) === token) return token;
+      }
+      await new Promise((resolve) => setTimeout(resolve, NOTES_LOCK_POLL_MS));
+    }
+  }
+
+  async releaseTurn(lock, token) {
+    const adapter = this.app.vault.adapter;
+    if ((await adapter.exists(lock)) && (await adapter.read(lock)) === token) await adapter.remove(lock);
+  }
+
+  // Puts `text` at `target` whole: a temporary file beside it, then a rename.
+  async putWhole(target, text) {
+    const adapter = this.app.vault.adapter;
+    const tmp = `${target}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      await adapter.write(tmp, text);
+      await adapter.rename(tmp, target);
+    } finally {
+      try {
+        if (await adapter.exists(tmp)) await adapter.remove(tmp);
+      } catch (e) {
+        console.warn("[compass-review] a temporary file was left behind", e);
+      }
+    }
+  }
+
+  // Reads the page's notes file under its turn (the lock file `compass review`
+  // also takes), lets `change(body)` edit it (a return of false leaves the file
+  // alone), writes it whole and reads it back. Returns the body read back when
+  // `verify` accepts it, else false.
+  async writeNotes(rec, change, verify) {
+    const adapter = this.app.vault.adapter;
+    const target = rec.notesPath;
+    const lock = `${target}.lock`;
+    const token = await this.takeTurn(lock);
+    try {
+      let held = null;
+      const text = await this.readNotesText(target);
+      if (text !== null) {
+        held = parseObject(text);
+        for (let tries = 1; held === null && tries < NOTES_READ_TRIES; tries++) {
+          await new Promise((resolve) => setTimeout(resolve, NOTES_READ_RETRY_MS));
+          held = parseObject((await this.readNotesText(target)) || "");
+        }
+        if (held === null) throw new Error(`${target} is not whole`);
+      }
+      const id = String(rec.entry.request.id);
+      const body = { id, index: rec.i, file: rec.file, notes: [], draft: "", status: null, tour: [], ...held, id, index: rec.i, file: rec.file };
+      if (!Array.isArray(body.notes)) body.notes = [];
+      if (change(body) === false) return false;
+      await this.putWhole(target, JSON.stringify(body, null, 2));
+      const back = await adapter.read(target);
+      const whole = parseNotesBody(back);
+      if (!whole || !verify(whole)) return false;
+      rec.lastText = back;
+      return whole;
+    } finally {
+      try {
+        await this.releaseTurn(lock, token);
+      } catch (e) {
+        console.warn("[compass-review] the notes lock could not be removed", e);
+      }
+    }
+  }
+
+  // Writes the next `<id>.send.<n>.json`, `n` one past the highest on disk,
+  // once the notes file holds every note the send names.
+  async writeSend(rec, at, named) {
+    const { entry } = rec;
+    const adapter = this.app.vault.adapter;
+    const text = await this.readNotesText(rec.notesPath);
+    const held = text === null ? null : parseNotesBody(text);
+    const ids = new Set(((held && held.notes) || []).filter(isPlain).map((n) => n.id));
+    if (named.some((id) => !ids.has(id))) throw new Error("the notes of this send are not saved, so it was not sent");
+    let n = (await this.lastSendNumber(entry)) + 1;
+    while (await adapter.exists(`${sendStemFor(entry.path)}${n}.json`)) n += 1;
+    const when = typeof at === "string" && !Number.isNaN(Date.parse(at)) ? at : new Date().toISOString();
+    const body = { id: String(entry.request.id), n, index: rec.i, file: rec.file, at: when };
+    await this.putWhole(`${sendStemFor(entry.path)}${n}.json`, JSON.stringify(body, null, 2));
+  }
+
+  // The page at the top of the view panel for the record in view, in a frame of
+  // its own; the notes it holds go to the review that lists the page.
+  drawViewPage(root, view, rec) {
+    const holder = root.createDiv({ cls: "compass-view-page" });
+    const bar = holder.createDiv({ cls: "compass-view-page-bar" });
+    const wide = bar.createEl("button", { text: "Open wide" });
+    wide.onclick = () => this.openWide().catch((e) => this.fail("open wide", e));
+    const slot = holder.createDiv({ cls: "compass-view-page-frame" });
+    view.pageRecords = [rec];
+    this.pages.add(rec);
+    this.placeFrame(rec, slot);
+  }
+
+  // Opens the view panel, with the page at its top, in a tab of the main area.
+  async openWide() {
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
   }
 
   // The vault's markdown documents as [{path, text}] for the strip of the spec
@@ -2903,6 +3657,7 @@ class CompassReview extends Plugin {
     };
 
     const several = entry.files.length > 1;
+    parts.pageSlot = card.createDiv({ cls: "compass-review-page-slot" });
     const rows = card.createDiv({ cls: "compass-review-rows" });
     entry.files.forEach((f, i) => {
       const row = rows.createDiv({ cls: "compass-review-row" });
@@ -3108,6 +3863,7 @@ class CompassReview extends Plugin {
     const n = entry.files.length;
     const current = entry.files[entry.index];
     parts.question.setText(this.questionOf(entry));
+    this.syncPage(entry, card);
     parts.pos.setText(`File ${entry.index + 1} of ${n}`);
     parts.prev.disabled = entry.index === 0;
     parts.next.disabled = entry.index >= n - 1;
@@ -3338,6 +4094,16 @@ class CompassReview extends Plugin {
       if (seq !== view.drawSeq) return;
     }
     const entry = file && (kind === "plan" || kind === "spec") ? this.entryFor(file.path) : null;
+    const pagePath = file ? file.path.replace(/\.md$/i, ".html") : null;
+    let pageText = null;
+    if (pagePath && pagePath !== file.path) {
+      try {
+        pageText = (await this.app.vault.adapter.exists(pagePath)) ? await this.app.vault.adapter.read(pagePath) : null;
+      } catch (e) {
+        pageText = null;
+      }
+      if (seq !== view.drawSeq) return;
+    }
     const saved = file && kind && kind !== "custom" ? await this.savedChanges(file.path) : null;
     let pipeline = null;
     if (kind === "spec") {
@@ -3359,11 +4125,28 @@ class CompassReview extends Plugin {
       pipeline,
       ledgerText === null ? null : textHash(ledgerText),
       script && (script.error ? "unreadable" : textHash(script.source)),
+      pageText === null ? null : textHash(pageText),
     ]);
     if (root.dataset.signature === signature) return;
+    let pageRec = null;
+    if (pageText !== null) {
+      const owner = this.entryFor(file.path);
+      const at = owner ? owner.files.findIndex((f) => f.file === pagePath) : -1;
+      pageRec = this.newPageRecord(at >= 0 ? owner : null, at, pagePath, view);
+      try {
+        pageRec.doc = await this.pageSrcdoc(pageRec, pageText);
+      } catch (e) {
+        console.warn(`[compass-review] the page ${pagePath} could not be shown`, e);
+        pageRec = null;
+      }
+      if (seq !== view.drawSeq) return;
+    }
     root.dataset.signature = signature;
     const focus = focusedField(root);
+    for (const old of view.pageRecords || []) this.dropPage(old);
+    view.pageRecords = [];
     root.empty();
+    if (pageRec) this.drawViewPage(root, view, pageRec);
     view.chartToken = null;
     const token = (view.runToken = {});
     const changes = saved ? parseChanges(saved.diff, text, file.path) : [];

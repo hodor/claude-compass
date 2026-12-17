@@ -30,10 +30,11 @@ from review_surfaces import foreground
 NAME = "obsidian"
 label = "Obsidian"
 PLUGIN_ID = "compass-review"
-PLUGIN_FILES = ("main.js", "manifest.json", "styles.css")
+PLUGIN_FILES = ("main.js", "manifest.json", "styles.css", "notes.js")
+FOUNTAIN_FILES = ("main.js", "manifest.json", "styles.css", "LICENSE")
 BUNDLED_PLUGINS = (
     {"id": PLUGIN_ID, "files": PLUGIN_FILES, "review": True},
-    {"id": "fountain", "files": (*PLUGIN_FILES, "LICENSE"), "review": False},
+    {"id": "fountain", "files": FOUNTAIN_FILES, "review": False},
 )
 UNVERSIONED_FILES = ("LICENSE",)
 REINSTALL_STEPS = "reinstall Fountain from Obsidian's community plugins (Settings, Community plugins, Browse)"
