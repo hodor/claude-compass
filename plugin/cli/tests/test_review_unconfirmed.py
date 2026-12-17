@@ -792,14 +792,14 @@ class Contract(unittest.TestCase):
         (so an editor holding 0.1.0 is never offered the update and the check
         compares equal), the Obsidian manifest or the plugin version is not
         bumped, or the `.vsix` is not rebuilt under the new version."""
-        self.assertEqual(shipped_version(), "0.5.0")
+        self.assertEqual(shipped_version(), "0.6.0")
         manifest = json.loads((REPO_PLUGIN / "obsidian" / "compass-review" / "manifest.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(tuple(int(n) for n in manifest["version"].split(".")), (0, 9, 0))
         plugin = json.loads((REPO_PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertRegex(plugin["version"], r"^\d+\.\d+\.\d+$")
         self.assertGreaterEqual(tuple(int(n) for n in plugin["version"].split(".")), (0, 34, 5))
         packed = [p.name for p in (REPO_PLUGIN / "vscode").rglob("*.vsix") if "node_modules" not in p.parts]
-        self.assertEqual(packed, ["compass-review-0.5.0.vsix"])
+        self.assertEqual(packed, ["compass-review-0.6.0.vsix"])
 
 
 if __name__ == "__main__":

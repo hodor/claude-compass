@@ -580,6 +580,7 @@ class CompassReview {
 </head>
 <body>
 <div id="root"></div>
+<script nonce="${nonce}" src="${asset("icons.js")}"></script>
 <script nonce="${nonce}" src="${asset("card.js")}"></script>
 </body>
 </html>`;

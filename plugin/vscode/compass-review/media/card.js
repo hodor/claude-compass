@@ -19,6 +19,68 @@
     return node;
   }
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const SHAPE_TAGS = new Set(["path", "circle", "ellipse", "line", "polyline", "polygon", "rect"]);
+  const GEOMETRY_ATTRS = new Set(["d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "points", "width", "height"]);
+  const STROKE_ATTRS = new Set(["stroke-width", "stroke-linecap", "stroke-linejoin"]);
+  const ROOT_ATTRS = new Set(["xmlns", "viewBox"]);
+  const PAINT_WORDS = new Set(["currentColor", "none"]);
+
+  function attributeAllowed(tag, name, value) {
+    if (name === "fill" || name === "stroke") return PAINT_WORDS.has(value);
+    if (STROKE_ATTRS.has(name)) return true;
+    return tag === "svg" ? ROOT_ATTRS.has(name) : GEOMETRY_ATTRS.has(name);
+  }
+
+  // Builds the icon `name` from the markup in media/icons.js with createElementNS,
+  // one element per tag, so no markup is ever parsed into the page. Only the svg
+  // root and the shape elements an icon template uses are built, each with the
+  // geometry and stroke attributes the template uses and paint limited to
+  // currentColor or none; any other element is dropped with everything inside it.
+  // Returns null when the icon is not defined or is not a string.
+  function icon(name, size) {
+    const table = globalThis.COMPASS_ICONS;
+    const markup = table && typeof table === "object" ? table[name] : null;
+    if (typeof markup !== "string" || !markup) return null;
+    let svg = null;
+    const stack = [];
+    for (const tag of markup.matchAll(/<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g)) {
+      if (tag[1]) {
+        stack.pop();
+        continue;
+      }
+      const parent = stack.length ? stack[stack.length - 1] : null;
+      const wanted = svg === null && stack.length === 0 ? tag[2] === "svg" : parent !== null && SHAPE_TAGS.has(tag[2]);
+      let node = null;
+      if (wanted) {
+        node = document.createElementNS(SVG_NS, tag[2]);
+        for (const attr of tag[3].matchAll(/([\w:-]+)="([^"]*)"/g)) {
+          if (attributeAllowed(tag[2], attr[1], attr[2])) node.setAttribute(attr[1], attr[2]);
+        }
+        if (parent) parent.append(node);
+        else svg = node;
+      }
+      if (!tag[4]) stack.push(node);
+    }
+    if (!svg) return null;
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    return svg;
+  }
+
+  // Fills `target` with the icon `name` beside `word`; the word alone when the icon is missing.
+  function iconWord(target, name, word) {
+    target.textContent = "";
+    const unit = el("span", "icon-word");
+    const drawn = icon(name, 14);
+    if (drawn) unit.append(drawn, " ");
+    unit.append(word);
+    target.append(unit);
+  }
+
   function button(label, cls, onClick) {
     const b = el("button", cls, label);
     b.type = "button";
@@ -188,8 +250,14 @@
       mark.classList.toggle("is-read", f.read);
       row.classList.toggle("is-current", i === card.index);
       row.classList.toggle("is-sent", f.sent);
-      count.textContent = f.hasNote ? "1 note" : "no note";
-      sentMark.textContent = f.sent ? `sent: ${f.verdict === "approved" ? "approved" : "needs changes"}` : "";
+      if (f.hasNote) iconWord(count, "compass-message-square", "1 note");
+      else count.textContent = "no note";
+      if (f.sent) {
+        const approved = f.verdict === "approved";
+        iconWord(sentMark, approved ? "compass-thumbs-up" : "compass-pencil-line", `sent: ${approved ? "approved" : "needs changes"}`);
+      } else {
+        sentMark.textContent = "";
+      }
       if (choice) {
         choice.approved.classList.toggle("is-chosen", f.verdict === "approved");
         choice.changes.classList.toggle("is-chosen", f.verdict === "changes");

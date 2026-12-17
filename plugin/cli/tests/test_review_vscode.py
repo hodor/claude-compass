@@ -1141,5 +1141,340 @@ class CardIcons(unittest.TestCase):
         self.assertIn("--vscode-icon-foreground", css)
 
 
+
+# ---- post-build probes for the VS Code icon work: a damaged icon file, a hostile one, the page
+# policy, colour, reading order, the counts, and the package as a whole ----
+
+ALLOWED_ICON_TAGS = {"svg", *SHAPE_TAGS}
+ALLOWED_ROOT_ATTRIBUTES = {"xmlns", "width", "height", "viewBox", "viewbox", "fill", "stroke", "stroke-width",
+                           "stroke-linecap", "stroke-linejoin", "aria-hidden", "focusable", "class"}
+ALLOWED_SHAPE_ATTRIBUTES = {*GEOMETRY_ATTRIBUTES, "fill", "stroke", "stroke-width", "stroke-linecap",
+                            "stroke-linejoin"}
+PAINT_WORDS = {"currentColor", "none"}
+TABBABLE_TAGS = ("button", "a", "textarea", "input", "select")
+PACKED_NAMES = ("package.json", "extension.js", "media/card.js", "media/card.css", "media/icon.svg",
+                "media/icons.js", "LICENSE-lucide.txt")
+FIXED_STAMP = (2020, 1, 1, 0, 0, 0)
+
+COUNT_SCENARIO = {
+    "files": [".compass/a.md", ".compass/b.md", ".compass/c.md"],
+    "steps": [
+        {"name": "one_note", "type": {"index": 0, "text": "first note"}},
+        {"name": "two_notes", "type": {"index": 1, "text": "second note"}},
+        {"name": "note_cleared", "type": {"index": 0, "text": ""}},
+        {"name": "note_again", "type": {"index": 0, "text": "again"}},
+        {"name": "approved", "click": {"sel": "button.row-approved", "index": 0}},
+        {"name": "changes", "click": {"sel": "button.row-changes", "index": 1}},
+    ],
+}
+
+
+def run_probe_with_icons(icons_source, scenario=None):
+    """Runs the card probe against a copy of the extension whose `media/icons.js` is `icons_source`,
+    and returns what the probe printed; `icons_source=None` leaves the shipped icon file as it is."""
+    with tempfile.TemporaryDirectory() as raw:
+        folder = Path(raw) / "compass-review"
+        shutil.copytree(EXTENSION_DIR, folder, ignore=shutil.ignore_patterns("*.vsix"))
+        if icons_source is not None:
+            (folder / "media" / "icons.js").write_text(icons_source, encoding="utf-8")
+        script = Path(raw) / "card_probe.js"
+        script.write_text(CARD_PROBE, encoding="utf-8")
+        result = subprocess.run(["node", str(script), str(folder), json.dumps(scenario or COUNT_SCENARIO)],
+                                capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise AssertionError(f"the card probe failed: {result.stderr[-3000:]}")
+    return json.loads(result.stdout)
+
+
+def icons_source_for(table):
+    return "globalThis.COMPASS_ICONS = Object.freeze(%s);\n" % json.dumps(table)
+
+
+def rows_of(probe, step):
+    root = parse_markup(probe["snapshots"][step])
+    return [node for node in root.walk() if "row" in node.attrs.get("class", "").split()]
+
+
+def part_of(row, cls):
+    found = [node for node in row.walk() if cls in node.attrs.get("class", "").split()]
+    assert found, f"row has no {cls}"
+    return found[0]
+
+
+def drawings_in(node):
+    return [n for n in node.walk() if n.tag == "svg"]
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CardWithDamagedIcons(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.real = run_probe_with_icons(None)["icons"]
+
+    def test_every_word_shows_and_nothing_throws_when_the_icon_table_is_absent_empty_or_one_short(self):
+        """Adversarial where: `window.COMPASS_ICONS` is absent (icons.js empty, blocked or failed to
+        load), `null`, an empty table, lacks just the approved icon, or holds a non-string entry, and the card throws on the
+        missing entry, drops the word with the icon, or loses the other rows' icons because one was
+        missing."""
+        without_thumbs = {k: v for k, v in self.real.items() if k != "compass-thumbs-up"}
+        cases = [
+            ("icons.js is empty", "", 0, 0),
+            ("table is null", "globalThis.COMPASS_ICONS = null;\n", 0, 0),
+            ("table is empty", icons_source_for({}), 0, 0),
+            ("the approved icon is missing", icons_source_for(without_thumbs), 1, 2),
+            ("the approved entry is not a string", icons_source_for({**self.real, "compass-thumbs-up": 5}), 1, 2),
+        ]
+        for name, source, row0_drawings, row1_drawings in cases:
+            with self.subTest(case=name):
+                probe = run_probe_with_icons(source)
+                self.assertEqual(probe["errors"], [])
+                rows = rows_of(probe, "changes")
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(part_of(rows[0], "row-count").text(), "1 note")
+                self.assertEqual(part_of(rows[0], "row-sent").text(), "sent: approved")
+                self.assertEqual(part_of(rows[1], "row-count").text(), "1 note")
+                self.assertEqual(part_of(rows[1], "row-sent").text(), "sent: needs changes")
+                self.assertEqual(part_of(rows[2], "row-count").text(), "no note")
+                self.assertEqual(part_of(rows[2], "row-sent").text(), "")
+                self.assertEqual(len(drawings_in(rows[0])), row0_drawings)
+                self.assertEqual(len(drawings_in(rows[1])), row1_drawings)
+
+    def test_a_hostile_icon_entry_builds_only_the_shapes_and_attributes_the_template_allows(self):
+        """Adversarial where: icons.js holds an entry with a `script` element, event-handler
+        attributes (`onload`), a `href`, a `style`, a `tabindex`, a fixed colour, an `a`, an `image`
+        and a `foreignObject`, and card.js builds each of them into the page because it makes one
+        element per tag and copies every attribute, so the entry reaches the DOM as live markup."""
+        hostile = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" '
+            'stroke="currentColor" onload="evil(1)" style="color:#f00" href="javascript:evil(2)" tabindex="0">'
+            '<script>evil(3)</script>'
+            '<path d="M0 0h4" onclick="evil(4)" href="https://evil.test/x" style="stroke:#f00" fill="red" stroke="#00ff00"/>'
+            '<foreignObject><iframe src="https://evil.test"></iframe></foreignObject>'
+            '<image href="https://evil.test/p.png"/>'
+            '<a href="javascript:evil(5)"><circle cx="1" cy="1" r="1" onmouseover="evil(6)"/></a></svg>')
+        table = {**self.real, "compass-thumbs-up": hostile, "compass-message-square": hostile,
+                 "compass-pencil-line": hostile}
+        probe = run_probe_with_icons(icons_source_for(table))
+        self.assertEqual(probe["errors"], [])
+        problems = []
+        for step in ("approved", "changes"):
+            rows = rows_of(probe, step)
+            self.assertEqual(part_of(rows[0], "row-sent").text(), "sent: approved", "the word must survive")
+            for root in (n for row in rows for n in drawings_in(row)):
+                for node in root.walk():
+                    if node.tag not in ALLOWED_ICON_TAGS:
+                        problems.append(f"{step}: element <{node.tag}> was built")
+                        continue
+                    allowed = ALLOWED_ROOT_ATTRIBUTES if node.tag == "svg" else ALLOWED_SHAPE_ATTRIBUTES
+                    for name, value in node.attrs.items():
+                        if name not in allowed:
+                            problems.append(f"{step}: <{node.tag}> carries {name}={value!r}")
+                        elif name in ("fill", "stroke") and value not in PAINT_WORDS:
+                            problems.append(f"{step}: <{node.tag}> paints {name}={value!r}")
+        self.assertEqual(sorted(set(problems)), [])
+
+    def test_every_icon_beside_a_word_is_hidden_and_adds_no_tab_stop(self):
+        """Adversarial where: an icon is announced by a screen reader, can take keyboard focus
+        (`tabindex`, `focusable="true"`, a link or button around it), or its presence changes which
+        elements of the card are tab stops compared with the same card drawn without icons."""
+        with_icons = run_probe_with_icons(None)
+        without_icons = run_probe_with_icons("")
+        for step in ("one_note", "two_notes", "note_again", "approved", "changes"):
+            rows = rows_of(with_icons, step)
+            for row in rows:
+                for svg in drawings_in(row):
+                    with self.subTest(step=step, where="icon"):
+                        self.assertEqual(svg.attrs.get("aria-hidden"), "true")
+                        self.assertNotIn("tabindex", svg.attrs)
+                        self.assertNotEqual(svg.attrs.get("focusable"), "true")
+                        self.assertTrue(re.search(r"[A-Za-z]{3}", svg.parent.text()),
+                                        "an icon stands without its word")
+                        self.assertNotIn(svg.parent.tag, TABBABLE_TAGS)
+            def stops(probe):
+                card = parse_markup(probe["snapshots"][step])
+                tags = sorted(n.tag for n in card.walk() if n.tag in TABBABLE_TAGS)
+                return tags, sum(1 for n in card.walk() if "tabindex" in n.attrs)
+            with self.subTest(step=step, where="tab stops"):
+                self.assertEqual(stops(with_icons), stops(without_icons))
+
+    def test_a_note_count_and_a_sent_mark_follow_the_rows_state_through_every_redraw(self):
+        """Adversarial where: the icon of a note stays after the note is cleared, a row collects a
+        second icon each time the card is redrawn, an unsent row shows a sent mark, or the sent mark
+        of a needs-changes row carries the approved row's drawing."""
+        probe = run_probe_with_icons(None)
+        icons = probe["icons"]
+        note = parse_markup(icons[read_meaning("note")[1]]).shapes()
+        approved = parse_markup(icons[read_meaning("approved")[1]]).shapes()
+        changes = parse_markup(icons[read_meaning("needs-changes")[1]]).shapes()
+        self.assertNotEqual(approved, changes)
+        expectations = [
+            ("initial", [("no note", None, "", None)] * 3),
+            ("one_note", [("1 note", note, "", None), ("no note", None, "", None), ("no note", None, "", None)]),
+            ("two_notes", [("1 note", note, "", None), ("1 note", note, "", None), ("no note", None, "", None)]),
+            ("note_cleared", [("no note", None, "", None), ("1 note", note, "", None), ("no note", None, "", None)]),
+            ("note_again", [("1 note", note, "", None), ("1 note", note, "", None), ("no note", None, "", None)]),
+            ("approved", [("1 note", note, "sent: approved", approved), ("1 note", note, "", None),
+                          ("no note", None, "", None)]),
+            ("changes", [("1 note", note, "sent: approved", approved),
+                         ("1 note", note, "sent: needs changes", changes), ("no note", None, "", None)]),
+        ]
+        for step, wanted_rows in expectations:
+            rows = rows_of(probe, step)
+            self.assertEqual(len(rows), 3, step)
+            for index, (count_word, count_shapes, sent_word, sent_shapes) in enumerate(wanted_rows):
+                with self.subTest(step=step, row=index):
+                    count, sent = part_of(rows[index], "row-count"), part_of(rows[index], "row-sent")
+                    self.assertEqual(count.text(), count_word)
+                    self.assertEqual(sent.text(), sent_word)
+                    self.assertEqual(len(drawings_in(count)), 0 if count_shapes is None else 1)
+                    self.assertEqual(len(drawings_in(sent)), 0 if sent_shapes is None else 1)
+                    if count_shapes is not None:
+                        self.assertEqual(count.shapes(), count_shapes)
+                    if sent_shapes is not None:
+                        self.assertEqual(sent.shapes(), sent_shapes)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PagePolicyAndColour(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.probe = run_card_probe()
+
+    def test_the_page_policy_forbids_inline_script_and_remote_sources_and_every_script_is_a_nonced_local_file(self):
+        """Adversarial where: adding the icon script loosened the policy (`unsafe-inline`, a remote
+        or `data:` source, a wildcard), a script tag was added inline or without the nonce the
+        policy holds, or a page element carries an event-handler attribute."""
+        html = self.probe["html"]
+        meta = next(m for m in re.findall(r"<meta\b[^>]*>", html) if "Content-Security-Policy" in m)
+        policy = re.search(r'content="([^"]*)"', meta).group(1)
+        directives = {d.split()[0]: d.split()[1:] for d in policy.split(";") if d.strip()}
+        self.assertEqual(directives["default-src"], ["'none'"])
+        self.assertEqual(len(directives["script-src"]), 1)
+        nonce = re.fullmatch(r"'nonce-([^']+)'", directives["script-src"][0]).group(1)
+        for token in re.findall(r"\S+", policy):
+            self.assertNotRegex(token, r"(?i)unsafe-|^\*$|^https?:|^wss?:|^data:|^blob:|^ftp:")
+        self.assertNotIn("unsafe-", (EXTENSION_DIR / "extension.js").read_text(encoding="utf-8"))
+        scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, re.S)
+        self.assertEqual(len(scripts), 2)
+        for attrs, body in scripts:
+            self.assertEqual(body.strip(), "", "an inline script body")
+            self.assertEqual(re.findall(r'\bnonce="([^"]+)"', attrs), [nonce])
+            self.assertRegex(re.search(r'\bsrc="([^"]+)"', attrs).group(1), r"^webview-resource://")
+        self.assertNotRegex(html, r"(?i)\son[a-z]+\s*=|javascript:|<script[^>]*\bsrc=\"https?:")
+
+    def test_no_icon_has_a_fixed_colour_and_the_icon_colour_variable_has_a_fallback(self):
+        """Adversarial where: an icon in icons.js paints a fixed colour (`#fff`, `rgb(...)`, a named
+        colour, a `style`), which the high-contrast themes cannot recolour, or the stylesheet reads
+        `--vscode-icon-foreground` with no fallback so a host that does not define it leaves the
+        icon without a colour of the theme's choosing."""
+        for name, markup in sorted(self.probe["icons"].items()):
+            with self.subTest(icon=name):
+                self.assertNotRegex(markup, r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\bstyle=")
+                for attr, value in re.findall(r'\b(fill|stroke|color|stop-color)="([^"]*)"', markup):
+                    self.assertIn(value, PAINT_WORDS, f"{name} paints {attr}={value}")
+        css = (MEDIA_DIR / "card.css").read_text(encoding="utf-8")
+        blocks = re.findall(r"(?m)^([^{}\n]*\.icon[^{}\n]*)\{([^}]*)\}", css)
+        self.assertTrue(blocks, "card.css styles no .icon")
+        colours = [value for _sel, body in blocks for value in re.findall(r"(?<![-\w])color\s*:\s*([^;]+);", body)]
+        self.assertTrue(colours, "no .icon rule sets a colour")
+        for value in colours:
+            self.assertNotRegex(value, r"#[0-9a-fA-F]{3,8}\b|rgb|hsl")
+            self.assertRegex(value, r"var\(\s*--vscode-icon-foreground\s*,\s*[^)\s]+")
+
+
+def archive_members(path):
+    with zipfile.ZipFile(path) as archive:
+        return {info.filename: (archive.read(info.filename), info.date_time) for info in archive.infolist()}
+
+
+class ShippedPackageAsAWhole(unittest.TestCase):
+    def shipped(self):
+        packed = sorted(EXTENSION_DIR.glob("*.vsix"))
+        self.assertEqual(len(packed), 1, [p.name for p in packed])
+        return packed[0]
+
+    def test_the_package_holds_exactly_the_listed_files_with_no_stray_or_machine_specific_content(self):
+        """Adversarial where: the archive carries a test file, a source map, a directory entry, a
+        backslash or absolute member name, a variable timestamp, or text that names an absolute path,
+        the repository checkout or the packer's home folder."""
+        members = archive_members(self.shipped())
+        expected = {"[Content_Types].xml", "extension.vsixmanifest", *(f"extension/{n}" for n in PACKED_NAMES)}
+        self.assertEqual(sorted(members), sorted(expected))
+        home = os.path.expanduser("~")
+        for name, (data, stamp) in members.items():
+            with self.subTest(member=name):
+                self.assertNotRegex(name, r"\\|^/|\.\.|\.map$|(?i:test)")
+                self.assertEqual(stamp, FIXED_STAMP)
+                text = data.decode("utf-8")
+                for needle in (str(PLUGIN.parent), str(PLUGIN.parent).replace("\\", "/"), home, home.replace("\\", "/")):
+                    self.assertNotIn(needle, text)
+                self.assertNotRegex(text, r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?!/)|/Users/|/home/|\\Users\\")
+
+    def test_packing_the_same_sources_gives_the_same_bytes_whatever_the_clock_folder_or_line_endings(self):
+        """Adversarial where: the archive depends on file modification times, the folder it was packed
+        from, or CRLF line endings of a Windows checkout, so two packs of one source differ and the
+        committed package is not the one the sources produce."""
+        builder = VSCODE_DIR / "build_vsix.py"
+
+        def pack(folder_name, mtime, crlf):
+            with tempfile.TemporaryDirectory() as raw:
+                folder = Path(raw) / folder_name
+                shutil.copytree(EXTENSION_DIR, folder)
+                for name in PACKED_NAMES:
+                    file = folder / name
+                    if crlf:
+                        file.write_bytes(file.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                    os.utime(file, (mtime, mtime))
+                result = subprocess.run([sys.executable, str(builder), str(folder)], capture_output=True,
+                                        text=True, cwd=raw, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                made = sorted(folder.glob("*.vsix"))
+                self.assertEqual([p.name for p in made], [self.shipped().name])
+                return made[0].read_bytes(), archive_members(made[0])
+
+        first, first_members = pack("one", 946684800, False)
+        second, _ = pack("another-folder-name", 1893456000, False)
+        crlf, _ = pack("crlf", 1500000000, True)
+        self.assertEqual(first, second)
+        self.assertEqual(first, crlf)
+        self.assertEqual(first_members, archive_members(self.shipped()))
+
+    def test_the_installer_finds_the_package_by_its_new_name_and_no_other_file_still_names_the_old_one(self):
+        """Adversarial where: `shipped_vsix` still resolves a 0.5.0 package or none, the version the
+        installer compares against the editor's listing is not the packed one, or a test, doc or
+        skill still names the 0.5.0 package by its file name."""
+        module = importlib.import_module("review_surfaces.vscode")
+        package = json.loads((EXTENSION_DIR / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(module.shipped_vsix().name, f"{package['name']}-{package['version']}.vsix")
+        self.assertEqual(module.shipped_vsix().name, "compass-review-0.6.0.vsix")
+        self.assertEqual(module.extension_version(), "0.6.0")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            shutil.copytree(EXTENSION_DIR, root / "vscode" / "compass-review")
+            self.assertEqual(module.shipped_vsix(root).name, "compass-review-0.6.0.vsix")
+            self.assertEqual(module.extension_version(root), "0.6.0")
+        tracked = subprocess.run(["git", "ls-files", "plugin", "README.md", "docs"], cwd=PLUGIN.parent,
+                                 capture_output=True, text=True).stdout.split()
+        old_package = "compass-review-0." + "5.0"
+        stale = []
+        for name in tracked:
+            path = PLUGIN.parent / name
+            if path.suffix in (".vsix", ".png", ".gif", ".ico") or not path.is_file():
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if old_package in line:
+                    stale.append(f"{name}:{number}: {line.strip()[:100]}")
+                elif "0." + "5.0" in line and "tests" not in Path(name).parts and re.search(r"(?i)vsix|vscode|vs code|extension", line):
+                    stale.append(f"{name}:{number}: {line.strip()[:100]}")
+        self.assertEqual(stale, [])
+
+    def test_icons_build_check_still_agrees_with_the_shipped_outputs(self):
+        """Adversarial where: the shipped `media/icons.js`, `media/icon.svg` or the card's licence
+        file drifted from what `compass icons build` makes from the icon folder."""
+        result = subprocess.run([sys.executable, str(CLI / "compass"), "icons", "build", "--check"],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
