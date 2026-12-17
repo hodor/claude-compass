@@ -51,7 +51,8 @@ class El {
   // Focus is held by one element at a time; a text field keeps a caret or selection.
   focus() { document.activeElement = this; }
   setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
-  setText(t) { this.text = t; }
+  // Setting the text of an element replaces everything in it, an icon included.
+  setText(t) { this.text = t; this.children.forEach((c) => { c.parent = null; }); this.children = []; }
   appendText(t) { this.text += t; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
@@ -98,7 +99,20 @@ class Plugin {
   registerObsidianProtocolHandler(name, fn) { this.handler = fn; }
   registerView(type, factory) { this.app.viewFactories[type] = factory; }
   addCommand() {}
-  addRibbonIcon() { return new El("div"); }
+  // Each ribbon button asked for is kept with the icon id it names.
+  addRibbonIcon(icon, title) { (this.ribbons = this.ribbons || []).push({ icon, title }); return new El("div"); }
+}
+// Obsidian's icon registry. `addIcon(id, svg)` stores the body of a 100 by 100
+// icon; `setIcon(el, id)` empties the element, as Obsidian does, and draws the
+// icon in it, leaving the id on the element for a test to read.
+const iconState = { added: [], set: [] };
+function addIcon(id, svg) { iconState.added.push({ id, svg }); }
+function setIcon(el, id) {
+  el.empty();
+  el.text = "";
+  el.iconId = id;
+  el.createSvg("svg", { cls: "svg-icon" });
+  iconState.set.push({ el, id });
 }
 // A view in a sidebar leaf: containerEl.children[0] is the header, children[1] the content.
 class ItemView {
@@ -133,7 +147,7 @@ async function loadMermaid() {
   return mermaidStub;
 }
 const stubs = {
-  obsidian: { Plugin, ItemView, MarkdownView, loadMermaid, Notice: class { constructor(m, duration) { notices.push(m); noticeDetails.push({ message: m, duration }); } } },
+  obsidian: { Plugin, ItemView, MarkdownView, loadMermaid, addIcon, setIcon, Notice: class { constructor(m, duration) { notices.push(m); noticeDetails.push({ message: m, duration }); } } },
   electron: { remote: { getCurrentWindow: () => win, app: { hide() { win.minimized++; } } } },
 };
 const origResolve = Module._resolveFilename;
@@ -7642,4 +7656,404 @@ test("a verdict note written meanwhile shows on a carried card that had no note"
   const state = plugin.pending.get("411").states.get("a.md");
   assert.equal(state.sent, true);
   assert.equal(state.note, "checked on another surface");
+});
+
+// ---- icons: Compass icons registered by id and shown beside their words ----
+//
+// The add-on registers every icon of the generated region of main.js with
+// `addIcon` under its `compass-<picture>` id, and draws an icon with `setIcon`
+// beside the word of the meaning it stands for. The stub `obsidian` module
+// above records each `addIcon` call in `iconState.added`, and `setIcon` leaves
+// the id it was given on the element as `iconId`, after emptying the element as
+// Obsidian does. Which icon a meaning has is read from meanings.yaml, so a
+// redrawn icon changes no test.
+//
+//   meaning          where the add-on shows it
+//   review           review panel tab
+//   view             view panel tab, ribbon button
+//   waiting-on-you   the review panel heading, the strip's "Waits on you" label
+//   approved         Approve and Agree buttons, the "sent: approved" mark
+//   needs-changes    Needs changes and Change buttons, the "sent: needs changes" mark
+//   note             the note count of a review row
+//   done, ready, waiting-on-another-task, intent-only
+//                    the legend and the status cell of the plan board
+//   done, current, ready  the pipeline stages
+//   info, warning    the view panel's plain notes
+
+const { describe } = require("node:test");
+
+const ICON_SOURCE = fs.readFileSync(path.join(__dirname, "..", "compass-review", "main.js"), "utf8");
+const ICON_REGION = (/\/\/ BEGIN COMPASS ICONS[^\n]*\n([\s\S]*?)\/\/ END COMPASS ICONS/.exec(ICON_SOURCE) || [])[1] || "";
+// id -> body of every icon in the generated region.
+const BUILT_ICONS = new Map();
+for (const m of ICON_REGION.matchAll(/^ {2}"(compass-[a-z0-9-]+)": ("(?:[^"\\]|\\.)*"),\r?$/gm)) BUILT_ICONS.set(m[1], JSON.parse(m[2]));
+
+// meaning id -> icon id and word, read from meanings.yaml.
+const MEANING_ICON = {};
+const MEANING_WORD = {};
+{
+  let current = null;
+  const yaml = fs.readFileSync(path.join(__dirname, "..", "..", "cli", "icons", "meanings.yaml"), "utf8");
+  for (const line of yaml.split(/\r?\n/)) {
+    const id = /^ {2}- id: "([^"]+)"/.exec(line);
+    if (id) { current = id[1]; continue; }
+    const field = /^ {4}(word|icon): "([^"]*)"/.exec(line);
+    if (!field || !current) continue;
+    if (field[1] === "word") MEANING_WORD[current] = field[2];
+    else MEANING_ICON[current] = `compass-${field[2].replace(/\.svg$/, "")}`;
+  }
+}
+const ICON_OF_STATUS = { done: "done", ready: "ready", waiting: "waiting-on-another-task", later: "intent-only" };
+
+const iconsIn = (el) => el.all().filter((e) => e.iconId !== undefined);
+const iconIdsIn = (el) => iconsIn(el).map((e) => e.iconId);
+const wordsOf = (el) => textOf(el).replace(/\s+/g, " ").trim();
+// The icons beside a word: inside the element that holds it, or in a sibling
+// that holds an icon and no words.
+function iconsBeside(wordEl) {
+  const own = iconsIn(wordEl);
+  if (own.length) return own;
+  return (wordEl.parent ? wordEl.parent.children : []).filter((s) => s !== wordEl && iconsIn(s).length && wordsOf(s) === "").flatMap(iconsIn);
+}
+// Whether a screen reader skips the icon: the icon, the drawing inside it or an
+// element around it says aria-hidden, and that element holds no words.
+function hiddenFromReaders(icon) {
+  const chain = [icon, ...icon.children];
+  for (let n = icon.parent; n; n = n.parent) chain.push(n);
+  return chain.some((e) => e.attrs["aria-hidden"] === "true" && wordsOf(e) === "");
+}
+const wordAround = (icon) => [icon.parent, icon.parent && icon.parent.parent].some((e) => e && wordsOf(e) !== "");
+const freshIcons = () => { iconState.added.length = 0; iconState.set.length = 0; };
+
+describe("icons: registration and the places that name an icon", () => {
+  // Adversarial where: one icon of the built set is never registered, one is
+  // registered twice, one goes in under Obsidian's own name or a name outside
+  // `compass-`, or the registered drawing is not the generated one.
+  test("icons: onload registers every built icon once under its compass- id with its generated body", async () => {
+    assert.ok(BUILT_ICONS.size >= 13, `fixture error: ${BUILT_ICONS.size} icons found in the generated region`);
+    assert.equal(Object.keys(MEANING_ICON).length >= 13, true, "fixture error: meanings.yaml icons");
+    freshIcons();
+    await loaded({});
+    const ids = iconState.added.map((a) => a.id);
+    assert.deepEqual([...ids].sort(), [...BUILT_ICONS.keys()].sort(), "every built id, once each");
+    assert.equal(new Set(ids).size, ids.length, "no id twice");
+    assert.ok(ids.every((id) => id.startsWith("compass-")), "every id is in the compass- namespace");
+    for (const { id, svg } of iconState.added) assert.equal(svg, BUILT_ICONS.get(id), `${id}: the body`);
+  });
+
+  // Adversarial where: the review panel, the view panel or the ribbon button
+  // still asks for Obsidian's built-in `check-circle` or `layout-dashboard`, asks
+  // for a compass id that was never registered, or a new call site passes a
+  // built-in name as a literal.
+  test("icons: the panels and the ribbon ask for registered compass- ids, and no call names a built-in icon", async (t) => {
+    freshIcons();
+    const { app, plugin } = await loaded({});
+    const registered = new Set(iconState.added.map((a) => a.id));
+    const rows = [
+      ["review panel tab", app.viewFactories["compass-review-panel"]({ app }).getIcon(), MEANING_ICON.review],
+      ["view panel tab", app.viewFactories[VIEW_TYPE]({ app }).getIcon(), MEANING_ICON.view],
+      ["ribbon button", (plugin.ribbons || []).map((r) => r.icon).join(","), MEANING_ICON.view],
+    ];
+    for (const [name, got, want] of rows) {
+      await t.test(name, () => {
+        assert.equal(got, want);
+        assert.ok(registered.has(want), `${want} is registered`);
+      });
+    }
+    await t.test("no literal built-in name at a call site", () => {
+      const outside = ICON_SOURCE.replace(ICON_REGION, "");
+      const named = [...outside.matchAll(/(?:setIcon\([^,()]+,|addRibbonIcon\()\s*"([^"]*)"/g)].map((m) => m[1]);
+      assert.deepEqual(named.filter((n) => !n.startsWith("compass-")), []);
+      assert.doesNotMatch(outside, /return "(?:check-circle|layout-dashboard)"/);
+    });
+  });
+
+  // Adversarial where: the version stays at 0.8.x, so Obsidian is not offered the
+  // build that holds the icons.
+  test("icons: the manifest version is 0.9.0", () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "compass-review", "manifest.json"), "utf8"));
+    assert.equal(manifest.version, "0.9.0");
+  });
+});
+
+describe("icons: verdict buttons, sent marks and the note count", () => {
+  // Adversarial where: a verdict button shows only its word (an icon forgotten
+  // on one surface), carries another meaning's icon (Approve with the pencil),
+  // draws two icons, loses its word to the icon, or loses its icon when the
+  // card redraws after an answer.
+  test("icons: every Approve, Needs changes, Agree and Change button holds its meaning's icon and keeps its word", async (t) => {
+    const approved = MEANING_ICON.approved;
+    const changes = MEANING_ICON["needs-changes"];
+    const holds = (btn, label, id) => {
+      assert.ok(btn, `${label}: button missing`);
+      assert.equal(btn.text, label, "the word stays on the button");
+      assert.deepEqual(iconIdsIn(btn), [id], `${label}: its icon, once`);
+    };
+    await t.test("the card's Approve and Needs changes", async () => {
+      const { app } = await openOne();
+      holds(cardBtn(app, "1", "Approve"), "Approve", approved);
+      holds(cardBtn(app, "1", "Needs changes"), "Needs changes", changes);
+    });
+    await t.test("each row's Approve and Needs changes, before and after an answer", async () => {
+      const { app } = await openSet();
+      for (let i = 0; i < SET.length; i++) {
+        holds(rowButton(app, i, "Approve"), "Approve", approved);
+        holds(rowButton(app, i, "Needs changes"), "Needs changes", changes);
+      }
+      await decide(app, 0, "Approve");
+      for (let i = 0; i < SET.length; i++) {
+        holds(rowButton(app, i, "Approve"), "Approve", approved);
+        holds(rowButton(app, i, "Needs changes"), "Needs changes", changes);
+      }
+    });
+    await t.test("a decision's Agree and Change, before and after an answer", async () => {
+      const { app } = await pendingDoc("review-first", SP, CALLOUT);
+      const ids = decisionCards(app).map((c) => c.dataset.id);
+      assert.ok(ids.length >= 2, "fixture error: decision cards");
+      for (const id of ids) {
+        holds(button(decisionCard(app, id), "Agree"), "Agree", approved);
+        holds(button(decisionCard(app, id), "Change"), "Change", changes);
+      }
+      await click(button(decisionCard(app, ids[0]), "Agree"));
+      await changeDecision(app, ids[1], "reword it");
+      for (const id of ids) {
+        holds(button(decisionCard(app, id), "Agree"), "Agree", approved);
+        holds(button(decisionCard(app, id), "Change"), "Change", changes);
+      }
+    });
+    await t.test("a plan choice's Agree and Change, before and after an answer", async () => {
+      const { app } = await pendingPlan("review-first");
+      assert.equal(choiceRows(app).length, 15, "fixture error: choice rows");
+      for (const row of choiceRows(app)) {
+        holds(button(row, "Agree"), "Agree", approved);
+        holds(button(row, "Change"), "Change", changes);
+      }
+      await click(button(choiceRow(app, "Bed notes in place"), "Agree"));
+      await answerChange(app, "Job table", "different");
+      for (const row of choiceRows(app)) {
+        holds(button(row, "Agree"), "Agree", approved);
+        holds(button(row, "Change"), "Change", changes);
+      }
+    });
+  });
+
+  // Adversarial where: an unsent row draws an icon with no words beside it, the
+  // mark shows an icon that does not match the verdict, a second verdict stacks
+  // its icon on the first, or the sent text loses its icon on redraw.
+  test("icons: a sent mark shows the verdict's icon beside its words, and an unsent mark shows none", async (t) => {
+    const markIn = (app, i) => rowsIn(cardFor(app, "1"))[i].querySelector(".compass-review-row-sent");
+    await t.test("rows of a several-file review", async () => {
+      const { app } = await openSet();
+      for (let i = 0; i < SET.length; i++) assert.deepEqual(iconIdsIn(markIn(app, i)), [], `row ${i}: nothing sent, no icon`);
+      await decide(app, 0, "Approve");
+      typeInto(rowNoteIn(cardFor(app, "1"), 1), "reorder");
+      await decide(app, 1, "Needs changes");
+      assert.equal(markIn(app, 0).text, "sent: approved");
+      assert.deepEqual(iconIdsIn(markIn(app, 0)), [MEANING_ICON.approved]);
+      assert.equal(markIn(app, 1).text, "sent: needs changes");
+      assert.deepEqual(iconIdsIn(markIn(app, 1)), [MEANING_ICON["needs-changes"]]);
+      for (const i of [2, 3]) assert.deepEqual(iconIdsIn(markIn(app, i)), [], `row ${i}: still unsent`);
+    });
+    await t.test("a revised verdict replaces the icon", async () => {
+      const { app } = await openOne();
+      await click(cardBtn(app, "1", "Approve"));
+      await sleep();
+      assert.deepEqual(iconIdsIn(markIn(app, 0)), [MEANING_ICON.approved]);
+      typeInto(notesIn(cardFor(app, "1")), "the scope is too wide");
+      await click(cardBtn(app, "1", "Needs changes"));
+      await sleep();
+      assert.equal(markIn(app, 0).text, "sent: needs changes");
+      assert.deepEqual(iconIdsIn(markIn(app, 0)), [MEANING_ICON["needs-changes"]], "one icon, the new verdict's");
+    });
+  });
+
+  // Adversarial where: the note count refreshes through setText, which drops an
+  // icon placed inside it, so the icon is there on the first draw and gone after
+  // the first keystroke; or the icon shows only when there is a note.
+  test("icons: the note count keeps the note icon beside its words as the note is typed, emptied and blanked", async () => {
+    const { app } = await openSet();
+    const countIn = () => rowsIn(cardFor(app, "1"))[0].all().find((e) => /^(1 note|no note)$/.test(e.text.trim()));
+    const rows = [
+      ["before any note", null, "no note"],
+      ["a note typed", "reword the title", "1 note"],
+      ["the note emptied", "", "no note"],
+      ["a whitespace-only note", "   ", "no note"],
+    ];
+    for (const [name, typed, word] of rows) {
+      if (typed !== null) typeInto(rowNoteIn(cardFor(app, "1"), 0), typed);
+      const count = countIn();
+      assert.ok(count, `${name}: count missing`);
+      assert.equal(count.text.trim(), word, name);
+      assert.deepEqual(iconsBeside(count).map((e) => e.iconId), [MEANING_ICON.note], `${name}: the note icon, once`);
+    }
+  });
+});
+
+describe("icons: the plan board, the strip and the plain notes", () => {
+  // Adversarial where: the legend keeps its colour dots only, shows one item
+  // without an icon, or gives a state another state's icon (the lock on "intent
+  // only").
+  test("icons: each task-state legend item holds its state's icon beside its words", async () => {
+    const { app, plugin } = await loaded({ [P24]: PLAN_24 });
+    await openDoc(app, P24);
+    await plugin.openViewPanel();
+    await settle();
+    const items = viewEl(app).querySelectorAll(".compass-legend-item");
+    assert.equal(items.length, 4);
+    for (const [status, meaning] of Object.entries(ICON_OF_STATUS)) {
+      const word = MEANING_WORD[meaning];
+      const item = items.find((i) => wordsOf(i).includes(word));
+      assert.ok(item, `${status}: no legend item with "${word}"`);
+      assert.deepEqual(iconIdsIn(item), [MEANING_ICON[meaning]], `${status}: its icon, once`);
+    }
+  });
+
+  // Adversarial where: only some task rows get an icon (the first draw but not a
+  // row of another status), the status cell shows an icon for the wrong state,
+  // or the chip's word is replaced by the icon.
+  test("icons: every task row's status cell holds its state's icon beside its state word", async () => {
+    const { app, plugin } = await loaded({ [P24]: PLAN_24 });
+    await openDoc(app, P24);
+    await plugin.openViewPanel();
+    await settle();
+    const rows = taskRows(app);
+    assert.deepEqual([...new Set(rows.map((r) => r.dataset.status))].sort(), ["done", "later", "ready", "waiting"], "fixture error: every state is on the board");
+    for (const row of rows) {
+      const cell = cellsOf(row)[3];
+      const meaning = ICON_OF_STATUS[row.dataset.status];
+      assert.deepEqual(iconIdsIn(cell), [MEANING_ICON[meaning]], `${row.dataset.id} (${row.dataset.status}): its icon, once`);
+      const words = wordsOf(cell);
+      assert.ok(words.includes(row.dataset.status) || words.includes(MEANING_WORD[meaning]), `${row.dataset.id}: a state word beside the icon, got "${words}"`);
+    }
+  });
+
+  // Adversarial where: a stage draws no icon, draws another state's icon, loses
+  // its name to the icon, or the "Waits on you" label has no icon; the states
+  // covered are done, current, ready and the two that wait.
+  test("icons: every pipeline stage holds an icon beside its name, and the waits label holds the waiting icon", async (t) => {
+    const stages = (app) => pipeStages(app);
+    // A stage that has begun, is waiting or is finished holds one icon; a stage
+    // not yet started or not written holds at most one, and any it holds is a
+    // registered Compass icon.
+    const everyStageHasOne = (app) => {
+      for (const s of stages(app)) {
+        const ids = iconIdsIn(s);
+        const required = ["done", "current", "ready", "waiting"].includes(s.dataset.state);
+        assert.ok(required ? ids.length === 1 : ids.length <= 1, `${s.dataset.key} (${s.dataset.state}): ${ids.length} icons`);
+        for (const id of ids) assert.ok(BUILT_ICONS.has(id), `${s.dataset.key}: ${id} is a registered compass icon`);
+        assert.ok(wordsOf(s.querySelector(".compass-pipe-name")).length > 0, `${s.dataset.key}: its name stays`);
+      }
+    };
+    const stateIcon = (app, key) => iconIdsIn(pipeStage(app, key));
+    await t.test("done stages and a current build", async () => {
+      const { app } = await stripView(SV_FILES, PS_SPEC);
+      everyStageHasOne(app);
+      for (const key of ["spec", "research", "plan"]) assert.deepEqual(stateIcon(app, key), [MEANING_ICON.done], key);
+      assert.equal(pipeStage(app, "build").dataset.state, "current");
+      assert.deepEqual(stateIcon(app, "build"), [MEANING_ICON.current]);
+      const label = viewEl(app).querySelector(".compass-pipe-label");
+      assert.equal(label.text, "Waits on you");
+      assert.deepEqual(iconsBeside(label).map((e) => e.iconId), [MEANING_ICON["waiting-on-you"]]);
+    });
+    await t.test("a build that is ready", async () => {
+      const files = { [PS_SPEC]: PS_SPEC_TEXT, [PS_PLAN]: psPlan("approved", psTasks([" ", " "])) };
+      const { app } = await stripView(files, PS_SPEC);
+      assert.equal(pipeStage(app, "build").dataset.state, "ready");
+      everyStageHasOne(app);
+      assert.deepEqual(stateIcon(app, "build"), [MEANING_ICON.ready]);
+    });
+    await t.test("a plan that waits for approval", async () => {
+      const draft = PLAN_24.replace("status: approved", "status: draft");
+      const { app } = await stripView({ ...SV_FILES, [PS_PLAN]: draft }, PS_SPEC);
+      assert.equal(pipeStage(app, "plan").dataset.state, "waiting");
+      assert.equal(pipeStage(app, "build").dataset.state, "todo");
+      everyStageHasOne(app);
+    });
+  });
+
+  // Adversarial where: the panel heading keeps its words only, or each refresh
+  // adds another icon to it.
+  test("icons: the review panel heading holds the waiting icon once, however many reviews arrive", async () => {
+    const { app, plugin } = await loaded({
+      "a.md": "x", "b.md": "y",
+      "tmp/review/1.request.json": req("1", "a.md"), "tmp/review/2.request.json": req("2", "b.md"),
+    });
+    const heading = () => panelEl(app).querySelector(".compass-review-heading");
+    await plugin.handler({ request: "tmp/review/1.request.json" });
+    assert.equal(heading().text, "Reviews waiting on you");
+    assert.deepEqual(iconsBeside(heading()).map((e) => e.iconId), [MEANING_ICON["waiting-on-you"]]);
+    await plugin.handler({ request: "tmp/review/2.request.json" });
+    assert.deepEqual(cardIds(app).sort(), ["1", "2"], "fixture error: two cards");
+    assert.deepEqual(iconsBeside(heading()).map((e) => e.iconId), [MEANING_ICON["waiting-on-you"]]);
+  });
+
+  // Adversarial where: the "open a document" note or the "could not read every
+  // decision" note keeps its words only, shows the other note's icon, or loses
+  // the icon on the next draw of the panel.
+  test("icons: the view panel's info note and warning note each hold their icon beside their words", async (t) => {
+    const noteWith = (app, pattern) => viewEl(app).querySelectorAll(".compass-view-note").find((n) => pattern.test(n.text));
+    await t.test("no document open: info", async () => {
+      const { plugin, app } = await loaded({});
+      await plugin.openViewPanel();
+      await settle();
+      const note = noteWith(app, /Open a document to see its view\./);
+      assert.ok(note, "the note is drawn");
+      assert.deepEqual(iconsBeside(note).map((e) => e.iconId), [MEANING_ICON.info]);
+    });
+    await t.test("a spec whose decisions could not all be read: warning", async () => {
+      const text = "---\ntype: spec\n---\n# S\n\n## Problem\nSee D-03 in the old spec.\n";
+      const { app, plugin } = await loaded({ [SP]: text });
+      await openDoc(app, SP);
+      await plugin.openViewPanel();
+      await settle();
+      const note = noteWith(app, /could not read every decision/);
+      assert.ok(note, "the note is drawn");
+      assert.deepEqual(iconsBeside(note).map((e) => e.iconId), [MEANING_ICON.warning]);
+    });
+  });
+});
+
+describe("icons: every icon is hidden from screen readers and sits beside words", () => {
+  // Adversarial where: an icon beside a word is read out by a screen reader (no
+  // aria-hidden), the aria-hidden sits on an element that also holds the word
+  // and hides it, an icon stands with no word around it, an unregistered id is
+  // drawn, or a surface draws no icon at all and the checks pass on nothing.
+  test("icons: on the card, the plan board, the choices, the decisions, the strip and the notes", async (t) => {
+    const surfaces = [
+      ["a several-file card after two verdicts", async () => {
+        const { app } = await openSet();
+        await decide(app, 0, "Approve");
+        typeInto(rowNoteIn(cardFor(app, "1"), 1), "reorder");
+        await decide(app, 1, "Needs changes");
+        return cardFor(app, "1");
+      }],
+      ["the review panel with a pending review", async () => {
+        const { app } = await openSet();
+        return panelEl(app);
+      }],
+      ["a plan board with its choices", async () => (viewEl((await pendingPlan("review-first")).app))],
+      ["a spec with decisions under review", async () => (viewEl((await pendingDoc("review-first", SP, CALLOUT)).app))],
+      ["a spec with its strip", async () => (viewEl((await stripView(SV_FILES, PS_SPEC)).app))],
+      ["the view panel with no document", async () => {
+        const { plugin, app } = await loaded({});
+        await plugin.openViewPanel();
+        await settle();
+        return viewEl(app);
+      }],
+    ];
+    for (const [name, build] of surfaces) {
+      await t.test(name, async () => {
+        freshIcons();
+        const root = await build();
+        const icons = iconsIn(root);
+        assert.ok(icons.length > 0, "the surface draws icons");
+        for (const icon of icons) {
+          assert.ok(BUILT_ICONS.has(icon.iconId), `${icon.iconId} is a registered compass icon`);
+          assert.ok(hiddenFromReaders(icon), `${icon.iconId}: hidden from screen readers without hiding a word`);
+          assert.ok(wordAround(icon), `${icon.iconId}: a word beside it`);
+        }
+        for (const { id } of iconState.set) assert.ok(BUILT_ICONS.has(id), `${id} passed to setIcon is a registered compass icon`);
+      });
+    }
+  });
 });
