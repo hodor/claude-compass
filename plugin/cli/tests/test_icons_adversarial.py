@@ -64,18 +64,18 @@ def place(path, snippet):
 
 # (meaning word, place, text the plan quotes at that place)
 PLAN_PLACES = [
-    ("review", place(f"{OBSIDIAN}/main.js", 'return "check-circle";'), "check-circle"),
+    ("review", place(f"{OBSIDIAN}/main.js", 'review: "compass-circle-check"'), "circle-check"),
     ("review", place(f"{VSCODE}/package.json", '"icon": "media/icon.svg"'), "media/icon.svg"),
-    ("view", place(f"{OBSIDIAN}/main.js", 'return "layout-dashboard";'), "layout-dashboard"),
-    ("view", place(f"{OBSIDIAN}/main.js", 'this.addRibbonIcon("layout-dashboard"'), "layout-dashboard"),
+    ("view", place(f"{OBSIDIAN}/main.js", 'view: "compass-layout-dashboard"'), "layout-dashboard"),
+    ("view", place(f"{OBSIDIAN}/main.js", 'this.addRibbonIcon(ICON.view,'), "ICON.view"),
     ("waiting on you", place(f"{OBSIDIAN}/main.js", 'text: "Reviews waiting on you"'), "Reviews waiting on you"),
     ("waiting on you", place(f"{VSCODE}/package.json", '"name": "Reviews waiting on you"'), "Reviews waiting on you"),
     ("waiting on you", place(f"{OBSIDIAN}/main.js", 'text: "Waits on you"'), "Waits on you"),
     ("approved", place(f"{OBSIDIAN}/main.js", '[["approved", "Approve"]'), "Approve"),
     ("approved", place(f"{OBSIDIAN}/main.js", 'state.sent ? `sent:'), "approved"),
     ("approved", place(f"{VSCODE}/media/card.js", 'sentMark.textContent = f.sent'), "approved"),
-    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n      const change = buttons.createEl("button", { text: "Change" });\n      const note = act.createEl("textarea", {\n        cls: "compass-choice-note"'), "Agree"),
-    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n    const change = buttons.createEl("button", { text: "Change" });\n    const note = act.createEl("textarea", {\n      cls: "compass-decision-note"'), "Agree"),
+    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n      withIcon(agree, ICON.approved);\n      const change = buttons.createEl("button", { text: "Change" });\n      withIcon(change, ICON.needsChanges);\n      const note = act.createEl("textarea", {\n        cls: "compass-choice-note"'), "Agree"),
+    ("approved", place(f"{OBSIDIAN}/main.js", 'const agree = buttons.createEl("button", { text: "Agree" });\n    withIcon(agree, ICON.approved);\n    const change = buttons.createEl("button", { text: "Change" });\n    withIcon(change, ICON.needsChanges);\n    const note = act.createEl("textarea", {\n      cls: "compass-decision-note"'), "Agree"),
     ("note", place(f"{OBSIDIAN}/main.js", '"1 note" : "no note"'), "1 note"),
     ("note", place(f"{VSCODE}/media/card.js", 'f.hasNote ? "1 note"'), "1 note"),
     ("confidence high", place(f"{OBSIDIAN}/main.js", 'const CONFIDENCES ='), "high"),
