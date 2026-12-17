@@ -71,12 +71,12 @@ meanings:
     terminal: null
   - id: "good"
     word: "good"
-    icon: "smile.svg"
+    icon: "face-slightly-smiling.svg"
     shows: []
     terminal: null
   - id: "bad"
     word: "bad"
-    icon: "frown.svg"
+    icon: "face-slightly-frowning.svg"
     shows: []
     terminal: null
   - id: "resolved"
@@ -91,7 +91,7 @@ meanings:
     terminal: {char: "\u2713", fallback: "+"}
   - id: "warning"
     word: "warning"
-    icon: "triangle-alert.svg"
+    icon: "triangle-exclamation-point.svg"
     shows: ["plugin/cli/commands/doctor.py:50", "plugin/obsidian/compass-review/main.js:3635"]
     terminal: {char: "!", fallback: "!"}
   - id: "failed"

@@ -1,0 +1,9 @@
+{
+  "tags": [
+    "$group:clock",
+    "sandglass"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/hourglass.svg"
+}

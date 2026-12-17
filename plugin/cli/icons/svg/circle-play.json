@@ -1,0 +1,11 @@
+{
+  "tags": [
+    "$group:play",
+    "music"
+  ],
+  "aliases": [
+    "play-circle"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/circle-play.svg"
+}

@@ -1,0 +1,12 @@
+{
+  "tags": [
+    "$group:exclamation-mark",
+    "linter"
+  ],
+  "aliases": [
+    "alert-triangle",
+    "triangle-alert"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/triangle-exclamation-point.svg"
+}

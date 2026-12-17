@@ -1,0 +1,11 @@
+{
+  "tags": [
+    "$extends:loader",
+    "circle"
+  ],
+  "aliases": [
+    "loader-2"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/loader-circle.svg"
+}

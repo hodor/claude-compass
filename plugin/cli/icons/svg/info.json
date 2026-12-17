@@ -1,0 +1,21 @@
+{
+  "tags": [
+    "$group:letter",
+    "about",
+    "advice",
+    "clue",
+    "details",
+    "help",
+    "hint",
+    "indicator",
+    "information",
+    "knowledge",
+    "notice",
+    "status",
+    "support",
+    "tooltip"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/info.svg"
+}

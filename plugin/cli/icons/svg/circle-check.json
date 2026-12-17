@@ -1,0 +1,10 @@
+{
+  "tags": [
+    "$group:check"
+  ],
+  "aliases": [
+    "check-circle-2"
+  ],
+  "changes": [],
+  "source": "lucide@4efd784:icons/circle-check.svg"
+}
