@@ -86,6 +86,7 @@ COMMAND_SPECS = [
     ("session-state", "Automatic step around a compaction, and the handoff's mechanical sections: print the session's open tasks, files touched, decisions and git state, built from the transcript, vault and git with no model call."),
     ("citations", "follow | view | rank - follow seeds backward and forward on OpenAlex and Semantic Scholar into an append-only record file that keeps each work's path and both services' counts, view one row per work, and rank by relevance, normalised percentile, then year; stops cleanly at a call budget or a 429."),
     ("terms", "Grow, count and check candidate field words for a research search."),
+    ("icons", "list | check [file...] - print the icon meaning list with each word, or hold SVG icon files to the 24 px template and name each failing file; exit 1 on any failure."),
 ]
 
 

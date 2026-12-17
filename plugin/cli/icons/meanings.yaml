@@ -1,0 +1,141 @@
+# The meanings Compass shows, each with its word, icon file, places and terminal character.
+# Read by iconlib.load. Icon files sit in the svg folder beside this file; an
+# entry with `icon: null` is shown as its word alone. `terminal` is a character
+# with its plain fallback, or null.
+
+meanings:
+  - id: "review"
+    word: "review"
+    icon: "circle-check.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:482", "plugin/vscode/compass-review/package.json:19"]
+    terminal: null
+  - id: "view"
+    word: "view"
+    icon: "layout-dashboard.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:574", "plugin/obsidian/compass-review/main.js:1732"]
+    terminal: null
+  - id: "waiting-on-you"
+    word: "waiting on you"
+    icon: "hourglass.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:2651", "plugin/vscode/compass-review/package.json:24", "plugin/obsidian/compass-review/main.js:3669"]
+    terminal: null
+  - id: "approved"
+    word: "approved"
+    icon: "thumbs-up.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:2815", "plugin/obsidian/compass-review/main.js:3005", "plugin/vscode/compass-review/media/card.js:192", "plugin/obsidian/compass-review/main.js:3560", "plugin/obsidian/compass-review/main.js:3705"]
+    terminal: null
+  - id: "needs-changes"
+    word: "needs changes"
+    icon: "pencil-line.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:2815", "plugin/obsidian/compass-review/main.js:3560"]
+    terminal: null
+  - id: "note"
+    word: "note"
+    icon: "message-square.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:3003", "plugin/vscode/compass-review/media/card.js:191"]
+    terminal: null
+  - id: "needs-research"
+    word: "needs research"
+    icon: "flask-conical.svg"
+    shows: []
+    terminal: null
+  - id: "just-an-idea"
+    word: "just an idea"
+    icon: "lightbulb.svg"
+    shows: []
+    terminal: null
+  - id: "done"
+    word: "done"
+    icon: "square-check.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:1321", "plugin/obsidian/compass-review/main.js:1652"]
+    terminal: null
+  - id: "current"
+    word: "current"
+    icon: "loader-circle.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:1321", "plugin/obsidian/compass-review/main.js:1652"]
+    terminal: null
+  - id: "ready"
+    word: "ready"
+    icon: "circle-play.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:1321", "plugin/obsidian/compass-review/main.js:1652"]
+    terminal: null
+  - id: "waiting-on-another-task"
+    word: "waiting on another task"
+    icon: "lock.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:1321", "plugin/obsidian/compass-review/main.js:1687"]
+    terminal: null
+  - id: "intent-only"
+    word: "intent only"
+    icon: "circle-dashed.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:1321", "plugin/obsidian/compass-review/main.js:1687"]
+    terminal: null
+  - id: "good"
+    word: "good"
+    icon: "smile.svg"
+    shows: []
+    terminal: null
+  - id: "bad"
+    word: "bad"
+    icon: "frown.svg"
+    shows: []
+    terminal: null
+  - id: "resolved"
+    word: "resolved"
+    icon: "check-check.svg"
+    shows: []
+    terminal: null
+  - id: "passed"
+    word: "passed"
+    icon: "check.svg"
+    shows: ["plugin/cli/commands/doctor.py:50", "plugin/cli/commands/coverage.py:291"]
+    terminal: {char: "\u2713", fallback: "+"}
+  - id: "warning"
+    word: "warning"
+    icon: "triangle-alert.svg"
+    shows: ["plugin/cli/commands/doctor.py:50", "plugin/obsidian/compass-review/main.js:3635"]
+    terminal: {char: "!", fallback: "!"}
+  - id: "failed"
+    word: "failed"
+    icon: "circle-x.svg"
+    shows: ["plugin/cli/commands/doctor.py:50", "plugin/cli/commands/coverage.py:291"]
+    terminal: {char: "\u2717", fallback: "x"}
+  - id: "info"
+    word: "info"
+    icon: "info.svg"
+    shows: ["plugin/obsidian/compass-review/main.js:3247"]
+    terminal: {char: "i", fallback: "i"}
+  - id: "confidence-high"
+    word: "confidence high"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/main.js:1146"]
+    terminal: null
+  - id: "confidence-medium"
+    word: "confidence medium"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/main.js:1146"]
+    terminal: null
+  - id: "confidence-low"
+    word: "confidence low"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/main.js:1146"]
+    terminal: null
+  - id: "read"
+    word: "read"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/main.js:2999"]
+    terminal: null
+  - id: "unread"
+    word: "unread"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/main.js:2999"]
+    terminal: null
+  - id: "added-line"
+    word: "added line"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/styles.css:856"]
+    terminal: null
+  - id: "removed-line"
+    word: "removed line"
+    icon: null
+    shows: ["plugin/obsidian/compass-review/styles.css:862"]
+    terminal: null
