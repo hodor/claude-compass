@@ -797,6 +797,123 @@ class InstallDshBundleTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Automatic steps for the non-dsh families
+# ---------------------------------------------------------------------------
+
+class CodexHookMaterializerTests(unittest.TestCase):
+    """Codex reads a project `.codex/hooks.json`. The writer carries only the
+    guard entry, bakes the project path in, regenerates identically, and
+    never overwrites a file it did not write."""
+
+    def setUp(self):
+        self.project = make_project(self)
+        self.dest = self.project / ".codex" / "hooks.json"
+
+    def materialize(self):
+        return hostlib.materialize_codex_hooks(self.project, MANIFEST)
+
+    def data(self):
+        return json.loads(self.dest.read_text(encoding="utf-8"))
+
+    def test_writes_one_guard_entry_with_the_project_path_baked_in(self):
+        result = self.materialize()
+        self.assertEqual(result, self.dest)
+        self.assertTrue(self.dest.is_file())
+        data = self.data()
+        self.assertIn(hostlib.COMPASS_HOOKS_MARK, data["description"])
+        self.assertEqual(set(data["hooks"]), {"PreToolUse"})
+        groups = data["hooks"]["PreToolUse"]
+        self.assertEqual(len(groups), 1, groups)
+        group = groups[0]
+        self.assertEqual(group["matcher"], hostlib.CODEX_GUARD_MATCHER)
+        self.assertIn("Bash", group["matcher"])
+        self.assertIn("Write", group["matcher"])
+        self.assertEqual(len(group["hooks"]), 1, group)
+        command = group["hooks"][0]["command"]
+        self.assertTrue(command.startswith('python "'), command)
+        self.assertTrue(command.endswith(' guard --hook'), command)
+        self.assertIn(self.project.resolve().as_posix(), command)
+        for leftover in ("command -v", "; then", "case ", "printf",
+                         "${CLAUDE_PROJECT_DIR}", "input=$(cat)"):
+            self.assertNotIn(leftover, command)
+        self.assertNotIn("if", group["hooks"][0])
+        self.assertNotIn("onFailure", group["hooks"][0])
+
+    def test_a_second_apply_changes_nothing(self):
+        self.materialize()
+        first = self.dest.read_bytes()
+        self.materialize()
+        self.assertEqual(self.dest.read_bytes(), first)
+
+    def test_a_user_file_is_left_alone(self):
+        self.dest.parent.mkdir(parents=True)
+        user = {"description": "My own hooks.", "hooks": {"Stop": []}}
+        self.dest.write_text(json.dumps(user), encoding="utf-8")
+        before = self.dest.read_bytes()
+        self.assertIsNone(self.materialize())
+        self.assertEqual(self.dest.read_bytes(), before)
+
+    def test_a_malformed_user_file_is_left_alone(self):
+        self.dest.parent.mkdir(parents=True)
+        self.dest.write_text("{not json", encoding="utf-8")
+        before = self.dest.read_bytes()
+        self.assertIsNone(self.materialize())
+        self.assertEqual(self.dest.read_bytes(), before)
+
+    def test_a_marked_file_is_regenerated_not_appended(self):
+        self.materialize()
+        data = self.data()
+        data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "stale"
+        self.dest.write_text(json.dumps(data), encoding="utf-8")
+        self.materialize()
+        self.assertNotEqual(
+            self.data()["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "stale")
+
+    def test_a_manifest_without_a_guard_removes_a_marked_file(self):
+        self.materialize()
+        source = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, source, True)
+        manifest = source / "hooks.json"
+        manifest.write_text(json.dumps({"hooks": {"PreToolUse": []}}),
+                            encoding="utf-8")
+        self.assertIsNone(
+            hostlib.materialize_codex_hooks(self.project, manifest))
+        self.assertFalse(self.dest.exists())
+
+    def test_family_materializer_dispatches_and_kimi_writes_nothing(self):
+        written = hostlib.materialize_family_hooks(
+            self.project, MANIFEST, families=["kimi", "chatgpt"])
+        self.assertIsNone(written["kimi"])
+        self.assertEqual(written["chatgpt"], self.dest)
+        self.assertFalse((self.project / ".kimi-code").exists())
+        self.assertFalse((self.project / ".dsh").exists())
+
+    def test_absent_family_is_not_attempted(self):
+        written = hostlib.materialize_family_hooks(
+            self.project, MANIFEST, families=["claude"])
+        self.assertEqual(written, {})
+        self.assertFalse(self.dest.exists())
+
+    def test_family_hook_families_reads_the_machine(self):
+        def which(name):
+            return "/fake/bin/kimi" if name == "kimi" else None
+        self.assertEqual(hostlib.family_hook_families(which=which), ["kimi"])
+
+        def boom(name):
+            raise RuntimeError("finder failed")
+        self.assertEqual(hostlib.family_hook_families(which=boom), [])
+
+    def test_update_skill_names_the_family_install(self):
+        text = (Path(__file__).resolve().parents[2]
+                / "skills" / "update" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("materialize_family_hooks", text)
+        self.assertIn(".codex/hooks.json", text)
+        self.assertIn("no project-level hooks file", text)
+        self.assertIn("Kimi stays uncleared", text)
+
+
+# ---------------------------------------------------------------------------
 # Local additions in the dsh materializations
 # ---------------------------------------------------------------------------
 
@@ -1393,3 +1510,50 @@ class SessionStateHostBoundaryTests(unittest.TestCase):
         self.assertEqual(
             {g.get("matcher") for g in data["hooks"]["SessionStart"]},
             {"startup", None})
+
+
+class DshConventionsHookTests(unittest.TestCase):
+    """The conventions fetch hook in the generated `.dsh/hooks.json`."""
+
+    def _find_groups(self, project):
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        data = json.loads(
+            (project / ".dsh" / "hooks.json").read_text(encoding="utf-8"))
+        return [g for g in data["hooks"]["PostToolUse"]
+                if any("conventions --hook" in h["command"] for h in g["hooks"])]
+
+    def test_the_conventions_group_carries_a_bare_absolute_command(self):
+        # Adversarial where: the manifest's store-folder prelude
+        # (`[ -d ... ] || exit 0`), its `$CLAUDE_PROJECT_DIR` token or the
+        # stdin pipe survive into the dsh form, where no sh expands them, or
+        # the group is dropped from the PostToolUse event altogether.
+        project = make_project(self)
+        groups = self._find_groups(project)
+        self.assertEqual(len(groups), 1, groups)
+        hooks = groups[0]["hooks"]
+        self.assertEqual(len(hooks), 1, hooks)
+        command = hooks[0]["command"]
+        absolute = project.resolve().as_posix() + "/.claude/cli/compass"
+        self.assertEqual(command, f'python "{absolute}" conventions --hook')
+        self.assertNotIn("if", hooks[0])
+
+    def test_the_file_is_the_same_with_and_without_the_store_folder(self):
+        # Adversarial where: the materializer reads the project's vault and
+        # drops or adds the conventions group by whether the store folder
+        # exists, so a project that gains its first rule has a hooks file
+        # that no longer matches the one a fresh install wrote. The store
+        # is created, filled and removed between generations.
+        project = make_project(self)
+        out = project / ".dsh" / "hooks.json"
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        without_store = out.read_bytes()
+
+        store = project / ".compass" / "conventions"
+        store.mkdir()
+        (store / "index.md").write_text("# conventions\n", encoding="utf-8")
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        self.assertEqual(out.read_bytes(), without_store, "store folder present")
+
+        shutil.rmtree(store)
+        hostlib.materialize_dsh_hooks(project, MANIFEST)
+        self.assertEqual(out.read_bytes(), without_store, "store folder removed")

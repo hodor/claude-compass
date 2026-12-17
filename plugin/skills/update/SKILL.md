@@ -1,6 +1,6 @@
 ---
 name: update
-description: Update an existing Compass install in this project from GitHub - refreshes agents, rules, skills, the compass CLI, and hooks. Pulls from the canonical git repository, never from a local copy. Does not touch the .compass vault.
+description: Update an existing Compass install in this project from GitHub - refreshes agents, rules, skills, the compass CLI, and hooks. Pulls from the canonical git repository, never from a local copy. Does not touch the .compass vault except install metadata and the generated conventions/index.md.
 version: 1.0.0
 allowed-tools: [Read, Write, Bash, AskUserQuestion]
 argument-hint: "[--repository <url>]"
@@ -9,7 +9,8 @@ when_to_use: "Use to pull the latest Compass plugin into a project that already 
 
 # /compass:update - Update a Compass install from GitHub
 
-Refreshes the installed plugin files in `.claude/` (agents, rules, skills, the `compass` CLI, hooks) from the canonical GitHub repository. The `.compass/` vault is never touched.
+Refresh the installed plugin files in `.claude/` from the canonical GitHub repository.
+Preserve vault documents except the generated `.compass/conventions/index.md`.
 
 **Always pulls from git, never from a local install folder.** A developer's local copy may be stale, hand-edited, or on a branch; the repository is the single source of truth for releases. The whole update copies from the clone - no filesystem rediscovery of a local plugin.
 
@@ -38,6 +39,8 @@ Read `$SRC/.claude-plugin/plugin.json` `version` and the project's `.compass/met
 
 Never put several questions in one message or one call. If the clone is newer, proceed.
 
+The release also carries the routing policy behind `compass dispatch`. A project's optional `routing:` block in `.compass/meta/models.yaml` sets the cost order dispatch walks: `order` lists the model families cheapest first, and `enabled` names the ones dispatch may run. The shipped order is DeepSeek, Kimi, Gemini, ChatGPT, Claude. DeepSeek and Claude are enabled. A project that omits the block gets that default. The update never rewrites the block. Kimi, Gemini and ChatGPT ship named in the order but switched off. None is cleared for work that writes. `compass doctor` prints one row per family naming its CLI, whether the project enables it, whether it is cleared for work that writes, and the reason. It warns when a project enables a present family without that clearance.
+
 ### 4. Copy everything from the clone (one Bash call)
 
 ```bash
@@ -62,14 +65,12 @@ for retired in bootstrap taxonomize tree; do
 done
 
 # The compass CLI the PostToolUse/Stop/SubagentStop hooks run
-rm -rf .claude/cli
-cp -r "$SRC/cli" .claude/cli
+python "$SRC/cli/compass" self-update --install-tree "$SRC/cli" .claude/cli
 
 # The Compass Review Obsidian plugin, and its copy into the project's
 # Obsidian vault when Obsidian has opened one (never creates .obsidian/); the
 # VS Code and Cursor extensions are installed only for the project's review editor
-rm -rf .claude/obsidian
-cp -r "$SRC/obsidian" .claude/obsidian
+python "$SRC/cli/compass" self-update --install-tree "$SRC/obsidian" .claude/obsidian
 if command -v python3 >/dev/null 2>&1; then
   python3 .claude/cli/compass review --install --selected
 else
@@ -119,6 +120,16 @@ The skills and rules build from the clone's shipped files, so a project's own sk
 
 A machine without dsh makes this a no-op - zero dsh-shaped writes.
 
+A machine with `kimi` or `codex` on PATH also runs the family automatic-step writer from the same manifest. Codex gets a project hooks file; Kimi has no project-level file to write, and the writer reports that:
+
+```bash
+if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
+"$PYBIN" -c "import sys; sys.path.insert(0,'.claude/cli'); import hostlib
+print('automatic steps:', hostlib.materialize_family_hooks('.', '.claude/hooks/hooks.json'))"
+```
+
+Codex reads the step from `.codex/hooks.json`; the writer is idempotent, leaves a `.codex/hooks.json` without the Compass marker alone, and regenerates a marked file. Codex stays uncleared for work that writes: its PreToolUse event carries no agent identity for the guard to judge and project hooks need a trust review. Kimi reads hook rules only from its user-level `config.toml` or an installed plugin and has no project-level hooks file, so Compass writes no Kimi step and reports `None`; Kimi stays uncleared until its CLI offers a project-level automatic step that the guard is shown to deny. `compass doctor` prints the clearance and the reason per family.
+
 ### 4b. Re-apply project-local overlays
 
 ```bash
@@ -144,6 +155,27 @@ Re-running this is idempotent: it replaces only the hook groups Compass register
 
 The same merge sets `includeGitInstructions: false` when `settings.json` lacks the key. Claude Code then leaves its git snapshot (the branch, `git status` and recent commits) and its built-in commit and pull-request instructions out of each session and subagent start; the snapshot changes between sessions, so leaving it out lets the next session reuse the cached start. Compass's own commit rules live in the `methodology` skill and the builder agent, and the agents that need git state run git themselves. A project that wants the snapshot sets the key to `true`; the merge never changes a value already there. The first session after the key appears rewrites the cache once.
 
+### 5b. Regenerate the conventions index
+
+Create `.compass/conventions/` if the folder is missing.
+Regenerate `.compass/conventions/index.md` on every update with the conventions index writer used by `compass sync`.
+Leave all convention entry files unchanged.
+Never write or remove a convention entry file.
+
+```bash
+if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
+"$PYBIN" -c "import sys; sys.path.insert(0, '.claude/cli')
+from pathlib import Path
+from commands import sync
+vault = Path('.compass')
+(vault / 'conventions').mkdir(exist_ok=True)
+count = sync._sync_conventions_index(vault)
+print(f'conventions: {count} active')"
+```
+
+Verify `conventions --hook` covers Read, Edit, Write and MultiEdit in each effective host's PostToolUse entries.
+Check `.claude/settings.json` for Claude Code and `.dsh/hooks.json` for dsh.
+
 ### 6. Record the new version
 
 Update `.compass/meta/plugin.yaml`: set `version` to the clone's version, `commit: $(git -C "$TMP/clone" rev-parse HEAD)`, `installed_at: <today>`, `installed_mode: update`. Preserve `repository:` and `source:` (the latter documents the original install, not the update channel). If `plugin.yaml` does not exist, create it with the fields from [[setup]] step 2's template.
@@ -151,6 +183,8 @@ Update `.compass/meta/plugin.yaml`: set `version` to the clone's version, `commi
 `commit:` is the sha gate `compass self-update` compares against `git ls-remote` at every session start - after this update lands, the install keeps itself current automatically (SessionStart hook, mandatory per SPEC-020) and this skill is only needed to force a refresh or repair a broken install.
 
 ### 7. Verify with `compass doctor`, clean up, and report
+
+Include step 5b's `conventions: N active` line in the update report.
 
 ```bash
 if command -v python3 >/dev/null 2>&1; then
@@ -169,7 +203,8 @@ Report: version delta (old -> new), counts of files refreshed, whether the pytho
 
 ## What this does NOT do
 
-- Touch the `.compass/` vault (specs, plans, research, lessons, index). Only `.compass/meta/plugin.yaml` is updated, and `.compass/meta/local/` is read but never written.
+- Change a vault document. The one exception is the generated `.compass/conventions/index.md`.
+- Write or remove a convention entry file.
 - Modify `CLAUDE.md`. A project's own instructions are its own; nothing in Compass reads, writes, or moves that file.
 - Run vision/spec scaffolding. That is `/compass:setup` territory.
 

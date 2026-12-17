@@ -35,6 +35,21 @@ HOST_CATALOGS = {
         "balanced": "deepseek-official/deepseek-v4-flash",
         "cheap": "deepseek-official/deepseek-v4-flash",
     },
+    # Kimi Code aliases as its managed provider defines them. The coding
+    # alias is the balanced route, the high-speed variant the cheap one, and
+    # the strongest configured model the strong one.
+    "kimi-code": {
+        "strong": "kimi-code/k3.1-pro",
+        "balanced": "kimi-code/kimi-for-coding",
+        "cheap": "kimi-code/kimi-for-coding-highspeed",
+    },
+    # Codex accepts the same model on every tier today; the catalog names it
+    # explicitly so a project override can pin a different one.
+    "codex": {
+        "strong": "gpt-6-astra",
+        "balanced": "gpt-6-astra",
+        "cheap": "gpt-6-astra",
+    },
 }
 
 # Built-in tier per agent. `index-summary` and `capture-worker` are detached
@@ -103,6 +118,10 @@ def parse_models_yaml(text):
             tier: balanced
             effort: medium
 
+    A top-level `routing:` block belongs to `routinglib`, which reads the
+    policy from it, so this parser treats it as known and skips its indented
+    lines silently.
+
     Unparseable or unknown lines are skipped with a warning; the function
     never raises.
     """
@@ -115,6 +134,8 @@ def parse_models_yaml(text):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
+        if section == "routing" and indent > 0:
+            continue
         match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", raw.strip())
         if not match:
             warnings.append(f"models.yaml:{lineno}: unparseable line skipped")
@@ -123,7 +144,7 @@ def parse_models_yaml(text):
         if indent == 0:
             agent = None
             agent_indent = None
-            if key in ("tiers", "agents"):
+            if key in ("tiers", "agents", "routing"):
                 section = key
             else:
                 section = None

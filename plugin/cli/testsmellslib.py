@@ -50,12 +50,15 @@ decided with no judgment. Five checks, three gate and two advisory:
   check is advisory permanently: its presence never changes the exit
   code, with or without `--advisory-only`.
 
-File discovery: a file argument is always checked, regardless of content,
-even when it also appears inside a directory argument scanned in the same
-run. A directory argument is walked, and a `.py` file inside it is checked
-only when it carries a content signal - it defines at least one top-level
-(or top-level-class-method) `test_*` function, or a top-level class whose
-base list contains a name ending in `TestCase` - never merely because it
+File discovery: a Python file argument is always checked, regardless of
+content, even when it also appears inside a directory argument scanned in
+the same run. Files whose suffix is not `.py` (case-insensitive) are
+reported as `non-python` findings (advisory) and skipped without reading
+or parsing them. A directory argument is walked, and a `.py` file inside
+it is checked only when it carries a content signal - it defines at
+least one top-level (or top-level-class-method) `test_*` function, or a
+top-level class whose base list contains a name ending in `TestCase` -
+never merely because it
 sits under a directory shaped like `tests/` (a test directory commonly also holds fixtures and
 helpers that are not themselves test files). The content signal uses the
 same top-level scope the checks below use, so a file admitted as a test
@@ -169,24 +172,43 @@ def _parse_error_finding(file, detail):
     return entry
 
 
+# Suffixes of JavaScript and TypeScript sources, and the name markers their
+# test runners look for (`frame.test.js`, `frame.spec.ts`).
+SCRIPT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"})
+SCRIPT_TEST_MARKERS = (".test.", ".spec.")
+
+
+def _names_script_test_file(path):
+    """True when `path` is named the way a JavaScript or TypeScript test
+    file is: a script suffix and a `.test.` or `.spec.` marker before it."""
+    name = path.name.lower()
+    return (path.suffix.lower() in SCRIPT_SUFFIXES
+            and any(marker in name for marker in SCRIPT_TEST_MARKERS))
+
+
 def discover(paths):
     """Resolve CLI path arguments to the parsed test files to check.
 
     Returns `(parsed, findings)`. `parsed` is a list of `(path, tree)`
     pairs, one per file that will be checked. `findings` carries one
-    `parse-error` entry (gate, `test` is `None`) per path that does not
-    exist or fails to parse - explicit file arguments and directory-
-    discovered files are treated identically here, since a broken file is
-    reported either way rather than silently skipped.
+    `parse-error` entry (gate, `test` is `None`) per missing path or Python
+    file that cannot be read or parsed. Non-Python files produce one
+    `non-python` entry (advisory, `test` is `None`) and are skipped without
+    reading or parsing them. Python files have a `.py` suffix, matched
+    case-insensitively. Explicit file arguments and directory-discovered
+    files use the same file-type and error reporting.
 
-    A file named directly as a path argument is always parsed and checked,
-    even when a directory argument scanned in the same run also reaches
-    it and would otherwise have rejected it for lacking a content signal:
-    every path argument is collected and classified as explicit-or-not
-    before any file is skipped, so argument order never changes the
-    result. A directory argument is walked recursively; each `.py` file
-    found is parsed and kept only when `_has_content_signal` is true for
-    it - the directory walk itself applies no path-shape heuristic.
+    A Python file named directly as a path argument is always parsed and
+    checked, even when a directory argument scanned in the same run also
+    reaches it and would otherwise have rejected it for lacking a content
+    signal: every path argument is collected and classified as
+    explicit-or-not before any file is skipped, so argument order never
+    changes the result. A directory argument is walked recursively; each
+    `.py` file found is parsed and kept only when `_has_content_signal` is
+    true for it. Of the other files in a directory, only those named as
+    JavaScript or TypeScript test files (`_names_script_test_file`) get a
+    `non-python` entry; data files, caches and documents inside a directory
+    are passed over without a finding.
     """
     explicit_keys = set()
     candidates = []
@@ -194,7 +216,12 @@ def discover(paths):
     for given in paths:
         base = Path(given)
         if base.is_dir():
-            for candidate in sorted(base.rglob("*.py")):
+            for candidate in sorted(base.rglob("*")):
+                if candidate.is_dir():
+                    continue
+                if (candidate.suffix.lower() != ".py"
+                        and not _names_script_test_file(candidate)):
+                    continue
                 key = str(candidate)
                 if key not in seen_candidates:
                     seen_candidates.add(key)
@@ -213,6 +240,11 @@ def discover(paths):
         explicit = key in explicit_keys
         if not candidate.is_file():
             findings.append(_parse_error_finding(key, "path not found"))
+            continue
+        if candidate.suffix.lower() != ".py":
+            entry = _finding(None, None, 1, "non-python", ADVISORY, "not a Python file; not checked")
+            entry["file"] = key
+            findings.append(entry)
             continue
         try:
             text = candidate.read_text(encoding="utf-8")

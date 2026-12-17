@@ -175,6 +175,50 @@ class StationsRowFieldTests(unittest.TestCase):
         self.assertEqual(group_counts(out, "S", "modelalpha", "builder")[0], 1)
 
 
+class StationsFamilyFieldTests(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_vault(self)
+        write_plan(self.vault, "PLAN-001-a.md", plan("- [ ] TASK-1: a - complexity: S\n"))
+
+    def family_cells(self, output):
+        """The family cell of each report line after the header."""
+        lines = [line for line in output.splitlines() if line.strip()]
+        header = lines[0].split()
+        index = header.index("family")
+        return [line.split()[index] for line in lines[1:]]
+
+    def test_a_family_of_the_wrong_kind_prints_the_missing_value(self):
+        """Adversarial where: a list, object, number or null family raises on
+        the sort or hits the table raw, so one damaged row hides the report."""
+        bad = {"list": ["alpha"], "dict": {"name": "alpha"}, "int": 7,
+               "float": 1.5, "bool": True, "null": None, "blank": "   "}
+        lines = [log_row("st-" + name, "TASK-1", family=value)
+                 for name, value in bad.items()]
+        write_log(self.vault, lines)
+        code, out = run_stations()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), len(bad) + 1)
+        self.assertEqual(self.family_cells(out), ["-"] * len(bad))
+
+    def test_a_family_text_cannot_forge_a_report_line_or_leave_its_cell(self):
+        """Adversarial where: a family holding a newline or a tab splits one
+        group into two report lines, or pushes the later columns out of
+        alignment."""
+        write_log(self.vault, [
+            log_row("builder", "TASK-1", family="evil\nL forged builder 99 99"),
+            log_row("builder", "TASK-1", family="two words\tand-tab"),
+        ])
+        code, out = run_stations()
+        self.assertEqual(code, 0)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 3)
+        for line in lines[1:]:
+            self.assertEqual(len(line.split()), len(lines[0].split()))
+            self.assertEqual(line.split()[0], "S")
+        self.assertEqual(self.family_cells(out), [
+            "evil_L_forged_builder_99_99", "two_words_and-tab"])
+
+
 class StationsLogBytesTests(unittest.TestCase):
     def setUp(self):
         self.vault = make_vault(self)

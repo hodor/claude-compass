@@ -8,7 +8,10 @@ to questions put to the human, and the D-NN decisions of every vault document th
 edited), the files edited and read, the uncommitted changes outside
 `.compass/`, the last test run, and the branch with its short commit. Each
 comes from the session transcript (and its subagent transcripts), the vault
-or git, so a missing source leaves its section out and nothing else.
+or git, so a missing source leaves its section out and nothing else. The
+block also names the convention ids the session has seen injected, and the
+compact clears that once-per-session memory, so the first touch of a
+governed file after the compaction injects again.
 
     compass session-state [--transcript PATH] [--format block|handoff]
                           [--until INDEX] [--at COMMIT]
@@ -43,6 +46,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import convlib
 import decisionslib
 import sessionslib
 import vaultlib
@@ -69,9 +73,10 @@ WHOLE = None
 FLOORS = {
     "Last human request": WHOLE, "Task in progress": WHOLE, "Open tasks": 2000, "Decisions": 1200,
     "Files edited": 3000, "Files read": 300, "Uncommitted changes": 300, "Last test run": 400, "Branch": WHOLE,
+    "Conventions": WHOLE,
 }
 FLOOR_ORDER = (
-    "Last human request", "Task in progress", "Branch", "Files edited", "Open tasks", "Decisions",
+    "Last human request", "Task in progress", "Branch", "Conventions", "Files edited", "Open tasks", "Decisions",
     "Last test run", "Files read", "Uncommitted changes",
 )
 EXTEND_ORDER = (
@@ -462,6 +467,7 @@ def block_sections(state):
         ("Uncommitted changes", _capped(state["dirty"], CAPS["dirty"])),
         ("Last test run", _test_lines(state["test_run"])),
         ("Branch", state["branch"]),
+        ("Conventions", [f"- {conv_id}" for conv_id in state.get("conventions") or []]),
     ]
     return [(name, lines) for name, lines in sections if lines]
 
@@ -654,7 +660,16 @@ def _hook(options, root):
         return _pre_compact_text(_event_transcript(options, event, root), root)
     if name != "SessionStart" or event.get("source") != "compact":
         return ""
-    context = render_block(gather(root, _event_transcript(options, event, root)))
+    seen = []
+    session_id = event.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        try:
+            seen = convlib.clear_session_injected(vaultlib.find_vault_root(), session_id)
+        except FileNotFoundError:
+            seen = []
+    state = gather(root, _event_transcript(options, event, root))
+    state["conventions"] = seen
+    context = render_block(state)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}})
 
 

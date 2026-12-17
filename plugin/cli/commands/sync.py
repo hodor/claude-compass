@@ -4,7 +4,8 @@ Reproduces the mechanical half of the former index-sync skill: heal the root
 index in both directions (append missing entries, prune lines that relocation
 made stale - never a line whose text exists nowhere else), append missing
 lesson rows to the catalog (aggregating unit `lessons/` dirs), fully regenerate
-the tag index, check hot-path caps, and prune old extraction logs.
+the tag index and the conventions identity index, check hot-path caps, and
+prune old extraction logs.
 
 Root artifacts are indexed under per-type sections with bare-stem wikilinks;
 unit artifacts under one section per unit with path-qualified wikilinks. Every
@@ -26,6 +27,7 @@ import time
 from pathlib import Path
 
 import capturelib
+import convlib
 import idealib
 import lessonslib
 import vaultlib
@@ -45,9 +47,11 @@ def section_for(type_dir):
 # these still syncs (the hook fires only on the agent's own tool calls, so
 # sync's writes never re-fire it) but records no capture signal, since the
 # edit is bookkeeping rather than a new artifact. Exact matches only: a
-# nested folder's index.md is an artifact.
+# nested folder's index.md is an artifact, except the conventions store's,
+# which sync regenerates from the entries.
 GENERATED_OUTPUTS = {
     "index.md",
+    "conventions/index.md",
     "meta/tag-index.yaml",
     "meta/lessons-catalog.yaml",
     "meta/working-set.yaml",
@@ -359,6 +363,11 @@ def _sync_index(vault_root, records):
         # a second per-lesson listing here would put every summary in the
         # hot path twice. The index's Lessons section is a pointer.
         if record["type_dir"] == "lessons":
+            continue
+        # Conventions are indexed by conventions/index.md, which loads with
+        # the hot path; a per-entry listing here would put every summary in
+        # the hot path twice. The index's Conventions section is a pointer.
+        if record["type_dir"] == "conventions":
             continue
         # Idea files are listed by their category index; the root index keeps
         # the category folder lines.
@@ -768,7 +777,9 @@ def _hot_path_marker(breakdown, total):
 def _hot_path_breakdown(vault_root, index_text):
     """Per-file token counts for the hot path. index.md's text comes from the
     caller so the count excludes any marker already prepended to it; counting
-    a marker would let it hold itself above the cap."""
+    a marker would let it hold itself above the cap. A capped file that does
+    not exist yet counts 0, so the marker names every member of the set even
+    before its file exists, and no member can hide its share of the total."""
     breakdown = []
     for rel in hot_path.HOT_PATH_FILES:
         if rel == "index.md":
@@ -777,15 +788,17 @@ def _hot_path_breakdown(vault_root, index_text):
         path = vault_root / rel
         if path.is_file():
             breakdown.append((rel, vaultlib.count_tokens(path.read_text(encoding="utf-8"))))
+        else:
+            breakdown.append((rel, 0))
     return breakdown
 
 
 def _check_hot_path_cap(vault_root, index_path):
     """Write, refresh, or clear index.md's aggregate hot-path marker.
 
-    Every component cap can pass while the three hot-path files together
-    breach the budget each turn pays for. This measures the total and records
-    the per-file breakdown that names which file to cut. The marker is
+    Every component cap can pass while the hot-path files together breach
+    the budget each turn pays for. This measures the total and records the
+    per-file breakdown that names which file to cut. The marker is
     regenerated from current numbers and removed once the total is back under
     the cap; index.md is rewritten only when its text actually changes."""
     if not index_path.is_file():
@@ -959,6 +972,88 @@ def _sync_lessons_indexes(vault_root, records):
 
 def _is_idea_file(record):
     return bool(idealib.FILE_PATTERN.match(record["path"].name))
+
+
+CONVENTIONS_INDEX_HEAD = (
+    "---\n"
+    'title: "conventions"\n'
+    "type: domain\n"
+    "status: active\n"
+    "tags: [conventions]\n"
+    'summary: "project conventions - one identity line per active rule; '
+    'compass conventions list reads the store"\n'
+    "created: {created}\n"
+    "updated: {updated}\n"
+    "---\n\n"
+)
+
+# The generated file's fixed tail, shared by the template and the check that
+# recognizes the generated shape.
+CONVENTIONS_INDEX_TAIL = "# conventions\n\n## Active\n\n"
+
+CONVENTIONS_INDEX_TEXT = CONVENTIONS_INDEX_HEAD + CONVENTIONS_INDEX_TAIL
+
+
+def _convention_sort_key(entry):
+    """Sort key for convention entries: the id's number first, then the id
+    itself, so CONV-002 follows CONV-001 and CONV-010 follows CONV-009."""
+    match = re.search(r"\d+$", entry["id"])
+    number = int(match.group(0)) if match else 0
+    return (number, entry["id"])
+
+
+def _sync_conventions_index(vault_root):
+    """Regenerate `conventions/index.md` from the store: one identity line
+    per active entry (id, tier, summary), sorted by id. Draft and retired
+    entries never appear. The file is generated, never hand edited: the
+    whole body comes from this function, so a hand edit is replaced on the
+    next run, and the file is rewritten only when its bytes change. The
+    header's `created` date survives from the existing file, and `updated`
+    keeps its value while the identity lines stay the same, so a sync on a
+    later day over unchanged entries reproduces the file byte for byte; a
+    change to the lines stamps `updated` with the day of the change. A
+    vault with no conventions store is left alone. Returns the number of
+    identity lines written."""
+    store = convlib.store_dir(vault_root)
+    if not store.is_dir():
+        return 0
+    entries, _ = convlib.load_store(vault_root)
+    active = [entry for entry in entries if entry["status"] == "active"]
+    active.sort(key=_convention_sort_key)
+    lines = [convlib.render_identity_line(entry) for entry in active]
+    body = ("\n".join(lines) + "\n") if lines else ""
+    path = store / "index.md"
+    created = ""
+    updated = ""
+    unchanged = False
+    if path.is_file():
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            current = None
+        if current is not None:
+            data, _ = vaultlib.parse_frontmatter_text(current)
+            created = str(data.get("created") or "")
+            updated = str(data.get("updated") or "")
+            if created:
+                kept_text = CONVENTIONS_INDEX_TEXT.format(
+                    created=created, updated=updated or created
+                ) + body
+                if kept_text == current:
+                    # The entries are unchanged and the existing header
+                    # already carries its dates, so the file is byte for
+                    # byte what sync would write: touch nothing, even on a
+                    # later day.
+                    return len(lines)
+            unchanged = current.endswith(CONVENTIONS_INDEX_TAIL + body)
+    today = datetime.date.today().isoformat()
+    if not unchanged:
+        updated = today
+    text = CONVENTIONS_INDEX_TEXT.format(
+        created=created or today, updated=updated or today
+    ) + body
+    vaultlib.write_text_lf(path, text)
+    return len(lines)
 
 
 def _idea_excerpt(words):
@@ -1246,6 +1341,7 @@ def sync(vault_root):
     ideas_changed, ideas_unresolved = _sync_idea_adoption(vault_root, records)
     lessons_indexes = _sync_lessons_indexes(vault_root, records)
     ideas_indexes = _sync_ideas_indexes(vault_root, records)
+    conventions_index = _sync_conventions_index(vault_root)
     logs_deleted, capture_log_pruned = _clean_logs(vault_root)
     return {
         "active_swept": active_swept,
@@ -1263,6 +1359,7 @@ def sync(vault_root):
         "ideas_changed": ideas_changed,
         "ideas_unresolved": ideas_unresolved,
         "ideas_indexes": ideas_indexes,
+        "conventions_index": conventions_index,
         "tags": _sync_tag_index(vault_root, records),
         "caps": _check_caps(vault_root, records),
         "logs_deleted": logs_deleted,
@@ -1310,6 +1407,9 @@ def format_report(report):
         parts.append(f"idea link broken: {problem}")
     if report.get("ideas_indexes"):
         parts.append(f"ideas indexes refreshed: {report['ideas_indexes']}")
+    parts.append(
+        f"conventions index: {report['conventions_index']} active rule(s)"
+    )
     parts.append(f"tags indexed: {report['tags']}")
     if report["caps"]:
         parts.append(f"caps exceeded (warning written): {', '.join(report['caps'])}")

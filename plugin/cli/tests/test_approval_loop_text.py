@@ -25,6 +25,8 @@ BUILD_SKILL = REPO / "plugin" / "skills" / "build" / "SKILL.md"
 # Line counts of the edited files before the approval-loop change, plus a
 # margin of four lines for the two skills that gain a multi-file review: an
 # edit may remove more lines than it adds, never grow a file beyond its ceiling.
+# The build skill gains the dispatch branch in step 4 and the fix-loop spawn in
+# step 5, so its ceiling carries those lines beside the review margin.
 LINE_CEILINGS = {
     PIPELINE: 141,
     SPEC_SKILL: 126,
@@ -32,7 +34,7 @@ LINE_CEILINGS = {
     RESEARCH_SKILL: 84,
     PLANNER: 172,
     RESEARCH_CODEBASE_SKILL: 212,
-    BUILD_SKILL: 109,
+    BUILD_SKILL: 113,
 }
 
 # A phrase that qualifies text as belonging to the case with no review surface.

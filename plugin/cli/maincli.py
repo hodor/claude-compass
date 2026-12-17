@@ -7,11 +7,16 @@ clamp, and the dispatch catch-all returns 1 on any exception.
 """
 
 import argparse
+import errno
 import os
 import sys
 
 EXIT_OK = 0
 EXIT_ERROR = 1
+
+# Error numbers a write to stdout reports when its reader is gone. A POSIX
+# pipe raises EPIPE (BrokenPipeError); a Windows pipe raises EINVAL instead.
+_READER_GONE_ERRNOS = (errno.EINVAL, errno.EPIPE)
 
 # (name, help) for every subcommand. Handlers live in `commands/<name>.py`
 # and expose `run(args)`; a command whose module is absent reports
@@ -47,6 +52,8 @@ COMMAND_SPECS = [
     ("resolve-model", "Print an agent's resolved model and effort (result on stdout, warnings on stderr)."),
     ("models", "Print the full resolved model/effort roster with the winning source per agent."),
     ("apply-models", "Rewrite model:/effort: frontmatter of the installed Compass agent files from the resolved table."),
+    ("dispatch", "Choose the cheapest model family that fits one task: --explain prints the size letter, the families enabled on this machine, the starting family with its resolved model, the families it may climb to and the reason, and runs nothing."),
+    ("routing", "Report what ran and what it cost: one line per family, model and agent with the task count, tokens and dollars, naming every model it cannot price; --json for programs."),
     ("decisions", "List a document's D-NN decisions with flags for which the plan must cover; exit 1 on a format mismatch."),
     ("coverage", "Check a plan carries every decision of its sources that it must cover; exit 1 on any gap."),
     ("requirements", "List a spec's numbered requirements (O-n outcomes, C-n constraints) with their tags; --for-task shows those a plan task covers; --json for programs."),
@@ -56,17 +63,18 @@ COMMAND_SPECS = [
     ("capture-signal", "Record a subagent-captures file and a hint that a lesson is worth recording from SubagentStop event JSON. Automatic-step entry point."),
     ("capture-note", "Record an agent's in-flight observation as lesson evidence and a strong hint; the background helper judges it at the next Stop."),
     ("capture-check", "Bump the turn counter, evaluate due(), and emit the Stop block contract when it is a moment to record a lesson. Automatic-step entry point."),
-    ("context-check", "Automatic step after a tool runs: measure the main session's context from its transcript and halt once at 80%% and once more at 95%% of the window, suggesting /compass:handoff."),
+    ("context-check", "Automatic step after a tool runs: measure the main session's context from its transcript and show one note at 80%% and once more at 95%% of the window, naming /compass:handoff; work carries on."),
     ("capture-stats", "Report moments to record a lesson opened, fire rate, write rate, and per-trigger breakdown from the lesson recording trace log."),
     ("capture-close", "Close a moment to record a lesson with an outcome and candidate/written/recurrence/rejected/revised/archived/error counts."),
     ("capture-worker", "Run the extract-lessons pass against a moment to record a lesson in a spawned headless child; writes only worker-finished/worker-failed run log rows. Background helper entry point."),
     ("doctor", "Diagnose install drift: plugin.yaml, automatic step registration, CLI completeness, agents/skills, lessons catalog. Exit 1 on any FAIL."),
     ("lessons", "Ranked catalog rows for an area, tag set, free text, or a document. Exit 1 on a malformed catalog row or missing catalog."),
+    ("conventions", "List and show the project's conventions (one file per rule) with status and tier filters."),
     ("lesson-check", "Check an edited lesson against its committed version: body within 5 lines, no body or Record text lost, no seen, tags or score taken away."),
     ("lesson-coverage", "Report cited, relevant-but-not-cited, and unresolvable lesson citations for a plan's `lessons:` fields. Advisory: exit 1 only on an unresolvable citation."),
     ("test-checkpoint", "record | verify | open-ids | cycle for pre-build failing-test checkpoints, tamper-evident against git. Never exits 2."),
     ("test-smells", "AST-based test-smell checks over test files: empty test, duplicate assert, literal-only assertion (gate), assertion-free (advisory). Exit 1 on any gate finding, never 2."),
-    ("stations", "Per complexity letter, model and station: spawns, bugs found, FAIL items, fix cycles and unparsed rows, joined from the station log to the plans; --plan PLAN-NNN limits it to one plan (read-only)."),
+    ("stations", "Per complexity letter, family, model and station: spawns, bugs found, FAIL items, fix cycles and unparsed rows, joined from the station log to the plans; --plan PLAN-NNN limits it to one plan (read-only)."),
     ("sizing","stats reports the sizing-log.yaml decision/correction record: by shape, by provenance, and a qualified correction rate."),
     ("sources", "Print the curated research-source catalog; --check classifies each scripted entry by response body shape (--live to probe for real)."),
     ("sessions", "list | show | record - rank the project's past sessions that finished a feature (read from Claude Code's transcripts in place), print a kept clone as text, log a clone run's outcome."),
@@ -162,6 +170,48 @@ def _escape_unencodable_output():
             pass
 
 
+class _GuardedOutput:
+    """Text stream proxy that raises BrokenPipeError when the reader of the
+    output is gone, whatever error number the platform reports for it.
+    Attribute reads pass through, so `.buffer`, `.encoding`, `.fileno` and
+    `.isatty` answer from the stream underneath."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def _translate(self, exc):
+        if exc.errno in _READER_GONE_ERRNOS:
+            return BrokenPipeError(exc.errno, exc.strerror)
+        return exc
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except OSError as exc:
+            raise self._translate(exc) from None
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        try:
+            return self._stream.flush()
+        except OSError as exc:
+            raise self._translate(exc) from None
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _guard_output():
+    """Point stdout and stderr at the guarded proxies, once per stream."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if not isinstance(stream, _GuardedOutput):
+            setattr(sys, name, _GuardedOutput(stream))
+
+
 def _reader_closed():
     """Exit quietly when stdout's reader has gone, as `| head -1` does after
     its line. Output still buffered is pointed at the null device, so the
@@ -176,6 +226,7 @@ def _reader_closed():
 
 def main(argv=None):
     _escape_unencodable_output()
+    _guard_output()
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         build_parser().print_help()

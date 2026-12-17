@@ -12,8 +12,9 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `project`, the name of the folder holding the vault. `return` asks the
   surface to step aside after the verdict, set when it did not have focus
   as the request was made. `commit` is the full sha of the git HEAD the
-  document was committed at when the request went out; the changes made
-  during the review are everything that differs from it.
+  request was sent at; the changes made during the review are everything that
+  differs from it. A document git ignores has no commit of its own, so its
+  request still records HEAD and its report simply differs from it in nothing.
 - `<id>.verdict.json`, written by the surface on the human's answer:
   `{"id", "file", "verdict": "approved"|"changes", "notes", "at"}`, plus
   three optional lists: `comments`, `{"file", "note"}` entries for notes the
@@ -53,6 +54,14 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
 
 - `<id>.closed`, an empty file written by `compass review --close <id>`: the
   review is closed. Nothing beside the request is removed to close it.
+  `--close` writes it only once no document of the review waits on the
+  human: a document he has not answered keeps the review open, for as long
+  as he leaves it.
+
+- `<id>.moved.<i>`, an empty file written when a newer review lists document
+  `<i>` of a several-document review while it is still unanswered there: that
+  document is answered in the newer review, and in this one it counts as
+  settled with no verdict. The other documents of this review stay open.
 
 A review is open from its request until it closes. Every review closes when
 its request file is removed (withdrawn) or `<id>.closed` exists. A request
@@ -360,12 +369,40 @@ def closed_path(request_path):
 
 def close(compass_vault, request_id):
     """Close the review whose id is exactly `request_id` by writing its
-    `<id>.closed`; True when such a request exists. Nothing is removed."""
+    `<id>.closed`. Returns None when no such request exists, else the list of
+    its documents still waiting on the human: empty when the review closed;
+    otherwise the review stays open. Nothing is removed."""
     found = find_request(compass_vault, request_id)
     if found is None:
+        return None
+    path, request = found
+    names = request_files(request)
+    waiting = [names[i] for i in sorted(waiting_indexes(path, request))]
+    if not waiting:
+        closed_path(path).write_bytes(b"")
+    return waiting
+
+
+def move_out(compass_vault, request, target):
+    """For a several-document `request` that lists `target` unanswered, write
+    `<id>.moved.<i>` for it, so a newer review answers that document while the
+    request's other documents stay open. True when a marker was written."""
+    if request is None or len(request_files(request)) < 2:
         return False
-    closed_path(found[0]).write_bytes(b"")
-    return True
+    found = find_request(compass_vault, request.get("id"))
+    if found is None:
+        return False
+    path = found[0]
+    target = Path(target).resolve()
+    surface = review_surfaces.named(request.get("surface"))
+    names = request_files(request)
+    for i in sorted(waiting_indexes(path, request)):
+        for candidate in [surface] if surface else review_surfaces.SURFACES:
+            listed = candidate.resolve({**request, "file": names[i]}, compass_vault)
+            if listed is not None and _same_path(Path(listed).resolve(), target):
+                moved_path(path, i).write_bytes(b"")
+                return True
+    return False
 
 
 def seen_path(request_path):
@@ -463,17 +500,23 @@ def repo_of(document, label=None):
 
 
 def committed_head(root, rel, label=None):
-    """The full sha of HEAD when `rel` (a path from `root`) is tracked and
-    equals its committed content in both the index and the worktree; raises
-    `GitUnavailable` naming the problem otherwise, `label` being how it
-    names the document."""
+    """The full sha of HEAD for `rel` (a path from `root`) when it is tracked
+    and equals its committed content in both the index and the worktree, or
+    when git ignores it: an ignored path has no commit of its own, so it is
+    reviewed as it is and the sha is only the baseline the review report
+    diffs against. Raises `GitUnavailable` naming the problem otherwise,
+    `label` being how it names the document."""
     status = _git(root, "--literal-pathspecs", "status", "--porcelain", "-z",
                   "--untracked-files=all", "--", rel)
     if status.returncode != 0:
         raise GitUnavailable(f"git status failed: {_text(status.stderr).strip()}")
-    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
-    if status.stdout or tracked.returncode != 0:
+    if status.stdout:
         raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
+    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
+    if tracked.returncode != 0:
+        ignored = _git(root, "check-ignore", "--quiet", "--", "./" + rel)
+        if ignored.returncode != 0:
+            raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
     head = _git(root, "rev-parse", "--verify", "HEAD")
     sha = _text(head.stdout).strip()
     if head.returncode != 0 or not sha:
@@ -687,6 +730,27 @@ def covered_indexes(verdict):
     return {entry["index"] for entry in verdict["files"]}
 
 
+def moved_path(request_path, index):
+    """The `<id>.moved.<index>` marker beside a request file."""
+    name = Path(request_path).name.replace(".request.json", f".moved.{index}")
+    return Path(request_path).with_name(name)
+
+
+def moved_indexes(request_path, request):
+    """The positions a newer review took over (their `<id>.moved.<i>` exists)."""
+    return {i for i in range(len(request_files(request)))
+            if moved_path(request_path, i).exists()}
+
+
+def waiting_indexes(request_path, request):
+    """The positions that still wait on the human: neither answered, in the
+    whole `<id>.verdict.json` or a `<id>.verdict.<n>.json`, nor moved."""
+    if verdict_path(request_path).exists():
+        return set()
+    count = len(request_files(request))
+    return set(range(count)) - answered_indexes(request_path, request) - moved_indexes(request_path, request)
+
+
 def answered_indexes(request_path, request):
     """The positions, among the request's documents, that the human has
     answered in `<id>.verdict.<n>.json` files."""
@@ -702,7 +766,7 @@ def is_answered(request_path, request):
     if verdict_path(request_path).exists():
         return True
     count = len(request_files(request))
-    return count > 1 and len(answered_indexes(request_path, request)) >= count
+    return count > 1 and not waiting_indexes(request_path, request)
 
 
 def whole_verdict(request_path, request):
@@ -984,9 +1048,9 @@ def under_review(compass_vault, target):
     target = Path(target).resolve()
     for path, request in _pending_entries(compass_vault):
         surface = review_surfaces.named(request.get("surface"))
-        answered = answered_indexes(path, request)
+        waiting = waiting_indexes(path, request)
         for i, name in enumerate(request_files(request)):
-            if i in answered:
+            if i not in waiting:
                 continue
             for candidate in [surface] if surface else review_surfaces.SURFACES:
                 listed = candidate.resolve({**request, "file": name}, compass_vault)

@@ -640,6 +640,9 @@ def unit_check_doc(type_, deps):
     )
 
 
+# The two conventions rows (store and automatic step) that every run carries.
+CONVENTIONS_ROWS = {"conventions store", "conventions automatic step"}
+
 # The check names `compass doctor` emits today, established by actually
 # running `doctor.run(["--json"])` against a fully-passing install with an
 # empty `.compass/` (no vault content) before TASK-082 exists: plugin.yaml,
@@ -660,11 +663,13 @@ KNOWN_BASELINE_CHECKS = {
 
 
 def non_baseline_rows(payload):
-    """The rows beyond the baseline set and the `drift scan` row, which every
-    install carries and whose status depends on a log the fixtures do not
-    write."""
+    """The rows beyond the baseline set, the two conventions rows and the
+    `drift scan` row. Every install carries the conventions rows and the
+    drift scan row; the drift scan status depends on a log the fixtures do
+    not write."""
     return [row for row in payload["checks"]
-            if row["check"] not in KNOWN_BASELINE_CHECKS and row["check"] != "drift scan"]
+            if row["check"] not in KNOWN_BASELINE_CHECKS | CONVENTIONS_ROWS
+            and row["check"] != "drift scan"]
 
 
 def git_in(project, *args):
@@ -786,10 +791,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 18 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, review-editor row, host-roster row and drift scan row
-        # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 18)
+        # 25 rows: the baseline checks (session retention, the review-surface rows,
+        # the Fountain row, the review-editor row, the host-roster row, the two
+        # conventions rows and the drift scan row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 25)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -818,10 +823,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 18 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, review-editor row, host-roster row and drift scan row
-        # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 18)
+        # 25 rows: the baseline checks (session retention, the review-surface rows,
+        # the Fountain row, the review-editor row, the host-roster row, the two
+        # conventions rows and the drift scan row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 25)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -879,10 +884,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 18 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, review-editor row, host-roster row and drift scan row
-        # included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 18)
+        # 25 rows: the baseline checks (session retention, the review-surface rows,
+        # the Fountain row, the review-editor row, the host-roster row, the two
+        # conventions rows and the drift scan row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 25)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1011,13 +1016,23 @@ PRE_TASK_093_CHECKS.add("session retention")
 for _surface_row in ("obsidian review", "vscode review", "cursor review", "review editor", "obsidian fountain"):
     KNOWN_BASELINE_CHECKS.add(_surface_row)
     PRE_TASK_093_CHECKS.add(_surface_row)
+# The model-family clearance rows appear in every run, one per family in the
+# routing policy's cost order.
+for _family_row in ("family deepseek", "family kimi", "family gemini",
+                    "family chatgpt", "family claude"):
+    KNOWN_BASELINE_CHECKS.add(_family_row)
+    PRE_TASK_093_CHECKS.add(_family_row)
+# The two conventions rows (store and automatic step) appear in every run.
+# A complete install without the store reports them as WARN, so they sit
+# outside the all-OK sets above and the row helpers skip them by name.
 
 
 def ledger_rows(payload):
     """The worker-ledger rows: every row outside the baseline set and the
     `drift scan` row, which every run carries and `DriftScanRowTests` covers."""
     return [row for row in payload["checks"]
-            if row["check"] not in PRE_TASK_093_CHECKS and row["check"] != "drift scan"]
+            if row["check"] not in PRE_TASK_093_CHECKS | CONVENTIONS_ROWS
+            and row["check"] != "drift scan"]
 
 
 def capture_root(project_root):
@@ -1662,7 +1677,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 18)
+                self.assertEqual(len(payload["checks"]), 25)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1733,7 +1748,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 18)
+                self.assertEqual(len(payload["checks"]), 25)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1754,7 +1769,7 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 18)
+        self.assertEqual(len(checks), 25)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
@@ -1989,3 +2004,493 @@ class LocalAdditionsRowTests(unittest.TestCase):
             self.assertTrue(row["detail"].startswith("local additions scan failed"), row)
             self.assertIn("denied", row["detail"])
             self.assertEqual(code, 0)
+
+
+def pin_clis(test_case, *commands):
+    """Make `shutil.which` find exactly these CLIs, so a family row's CLI
+    path and absence are the fixture's and not the machine's."""
+    available = {Path(str(command)).stem.lower() for command in commands}
+    real_which = shutil.which
+
+    def which(name, *args, **kwargs):
+        if Path(str(name)).stem.lower() in available:
+            return f"/fake/bin/{name}"
+        return None
+
+    test_case.addCleanup(setattr, shutil, "which", real_which)
+    shutil.which = which
+
+
+def write_routing(project_root, text):
+    path = project_root / ".compass" / "meta" / "models.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def family_rows(payload):
+    return [row for row in payload["checks"]
+            if row["check"].startswith("family ")]
+
+
+class ModelFamilyClearanceTests(unittest.TestCase):
+    """The model-family rows: one per family in the routing policy's cost
+    order, naming the family, its CLI or absent, whether the project enables
+    it, whether the shipped clearance table clears it for work that writes,
+    and the reason. An enabled family without the guard is a WARN."""
+
+    def setUp(self):
+        self.project = make_project(self)
+        with_project_env(self, self.project)
+        build_complete_install(self.project)
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        with_env(self, "DSH_HOME", str(self.home))
+
+    def doctor(self):
+        code, out = run_doctor(["--json"])
+        payload = json.loads(out)
+        return code, payload, family_rows(payload)
+
+    def row(self, rows, family):
+        matches = [row for row in rows if row["check"] == f"family {family}"]
+        self.assertEqual(len(matches), 1, rows)
+        return matches[0]
+
+    def test_shipped_policy_gets_one_row_per_family_cheapest_first(self):
+        """Adversarial where: a family is missing from the rows, the rows come
+        in another order than the cost order, or a shipped family that is
+        disabled or absent is reported as a problem."""
+        pin_clis(self, "dsh", "claude")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family deepseek", "family kimi",
+                          "family gemini", "family chatgpt", "family claude"])
+        self.assertEqual([row["status"] for row in rows],
+                         ["OK", "OK", "OK", "OK", "OK"])
+        for row in rows:
+            self.assertNotIn("\n", row["detail"])
+
+    def test_prints_a_gemini_row_with_presence_enabled_state_and_clearance(self):
+        for present in (False, True):
+            for enabled in (False, True):
+                with self.subTest(present=present, enabled=enabled):
+                    pin_clis(self, "gemini" if present else "claude")
+                    write_routing(self.project, (
+                        "routing:\n  order: [gemini, claude]\n"
+                        f"  enabled: [{'gemini' if enabled else 'claude'}]\n"))
+                    _code, output = run_doctor([])
+                    rows = [line for line in output.splitlines()
+                            if line.startswith(("OK ", "WARN "))
+                            and "family gemini" in line]
+                    self.assertEqual(len(rows), 1, output)
+                    row = rows[0]
+                    self.assertIn("/fake/bin/gemini" if present else "absent", row)
+                    self.assertIn("enabled" if enabled else "disabled", row)
+                    self.assertIn("not cleared", row)
+                    self.assertIn("Compass installs no automatic step", row)
+                    self.assertIn("no probe has shown the guard denying", row)
+                    self.assertIn("WARN" if present and enabled else "OK", row)
+
+    def test_a_present_enabled_family_names_its_cli_and_clearance(self):
+        """Adversarial where: the row names the family but not the CLI a
+        reader needs, hides whether it is enabled or cleared, or reports
+        DeepSeek as uncleared although the scope check stands in for the
+        guard there."""
+        pin_clis(self, "dsh", "claude")
+        code, payload, rows = self.doctor()
+        deepseek = self.row(rows, "deepseek")
+        self.assertEqual(deepseek["status"], "OK")
+        self.assertIn("/fake/bin/dsh", deepseek["detail"])
+        self.assertIn("enabled", deepseek["detail"])
+        self.assertIn("cleared", deepseek["detail"])
+        self.assertNotIn("not cleared", deepseek["detail"])
+        self.assertIn("scope check", deepseek["detail"])
+        claude = self.row(rows, "claude")
+        self.assertEqual(claude["status"], "OK")
+        self.assertIn("/fake/bin/claude", claude["detail"])
+        self.assertIn("automatic step", claude["detail"])
+
+    def test_an_enabled_uncleared_family_warns_and_names_the_missing_guard(self):
+        """Adversarial where: a project enables ChatGPT, whose CLI has no
+        Compass automatic step, and doctor reports OK anyway, or warns without
+        naming the guard the reader must install first."""
+        pin_clis(self, "dsh", "codex", "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        chatgpt = self.row(rows, "chatgpt")
+        self.assertEqual(chatgpt["status"], "WARN")
+        self.assertIn("not cleared", chatgpt["detail"])
+        self.assertIn("guard", chatgpt["detail"])
+        self.assertIn("automatic step", chatgpt["detail"])
+        self.assertIn("guard", chatgpt["fix"])
+        self.assertIn("automatic step", chatgpt["fix"])
+        self.assertNotIn("\n", chatgpt["detail"])
+        self.assertEqual(self.row(rows, "kimi")["status"], "OK")
+
+    def test_an_absent_family_is_named_absent_and_is_not_a_warn(self):
+        """Adversarial where: a family whose CLI is not on PATH is reported as
+        a WARN (nothing is broken on this machine) or named enabled without
+        saying it cannot run here."""
+        pin_clis(self, "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        deepseek = self.row(rows, "deepseek")
+        self.assertEqual(deepseek["status"], "OK")
+        self.assertIn("absent", deepseek["detail"])
+        chatgpt = self.row(rows, "chatgpt")
+        self.assertEqual(chatgpt["status"], "OK")
+        self.assertIn("absent", chatgpt["detail"])
+        self.assertIn("not on PATH", chatgpt["detail"])
+        self.assertNotIn("fix", chatgpt)
+
+    def test_a_projects_own_order_changes_the_row_order(self):
+        """Adversarial where: the rows always follow the shipped order, so a
+        project that writes its own routing block never sees the order it
+        set."""
+        pin_clis(self, "dsh", "kimi", "codex", "claude")
+        write_routing(self.project, (
+            "routing:\n"
+            "  order: [claude, kimi, deepseek, chatgpt]\n"
+            "  enabled: [claude, kimi, deepseek, chatgpt]\n"))
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family claude", "family kimi",
+                          "family deepseek", "family chatgpt"])
+
+    def test_a_disabled_uncleared_family_is_ok(self):
+        """Adversarial where: Kimi or ChatGPT is reported as a WARN although
+        the project never enabled it, so a healthy install nags forever."""
+        pin_clis(self, "dsh", "kimi", "codex", "claude")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        for family in ("kimi", "chatgpt"):
+            with self.subTest(family=family):
+                row = self.row(rows, family)
+                self.assertEqual(row["status"], "OK")
+                self.assertIn("disabled", row["detail"])
+                self.assertIn("not cleared", row["detail"])
+                self.assertNotIn("fix", row)
+
+    def test_a_malformed_block_falls_back_to_the_shipped_order_once(self):
+        """Adversarial where: a malformed routing block crashes the rows,
+        rearranges them, or repeats its warning on every family row."""
+        pin_clis(self, "dsh", "claude")
+        write_routing(self.project,
+                      "routing:\n  order: [deepseek, kimi\n")
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["check"] for row in rows],
+                         ["family deepseek", "family kimi",
+                          "family gemini", "family chatgpt", "family claude"])
+        details = " ".join(row["detail"] for row in rows)
+        self.assertEqual(details.count("malformed"), 1, details)
+
+    def test_the_rows_never_fail_and_write_nothing(self):
+        """Adversarial where: an enabled and uncleared family turns the run
+        red, or the rows rewrite the policy file or the vault they read."""
+        pin_clis(self, "dsh", "codex", "claude")
+        path = write_routing(self.project, (
+            "routing:\n"
+            "  order: [deepseek, kimi, chatgpt, claude]\n"
+            "  enabled: [deepseek, chatgpt, claude]\n"))
+        before = path.read_bytes()
+        code, payload, rows = self.doctor()
+        self.assertEqual(code, 0)
+        self.assertFalse([row for row in payload["checks"]
+                          if row["status"] == "FAIL"])
+        self.assertIn("WARN", [row["status"] for row in rows])
+        self.assertEqual(path.read_bytes(), before)
+
+
+def collect_rows(test_case, cases):
+    """Run every named row, gather each failure, and fail the test method
+    once at the end with all of them, so one bad row cannot hide the rest
+    and the method itself reports the failure."""
+    failures = []
+    for name, run in cases.items():
+        try:
+            run()
+        except AssertionError as exc:
+            failures.append(f"{name}: {exc}")
+    test_case.assertEqual(failures, [], "; ".join(failures))
+
+
+class ConventionsStoreRowTests(unittest.TestCase):
+    """The two rows doctor adds for the conventions store: one for the
+    folder and its generated index, one for the hook registration on every
+    effective host. Rows are found by the word `convention` in the row name
+    so the tests bind the behavior, not the exact label."""
+
+    HOOK_COMMAND = (
+        '[ -d "$CLAUDE_PROJECT_DIR/.compass/conventions" ] || exit 0; '
+        'python "$CLAUDE_PROJECT_DIR/.claude/cli/compass" conventions --hook'
+    )
+    ALL_TOOLS = "Read|Edit|Write|MultiEdit"
+
+    def setUp(self):
+        self.project = make_project(self)
+        with_project_env(self, self.project)
+        build_complete_install(self.project)
+        self.vault = self.project / ".compass"
+        self.store = self.vault / "conventions"
+
+    def register_hook(self, event="PostToolUse", matcher=None, command=None):
+        path = self.project / ".claude" / "settings.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["hooks"].setdefault(event, []).append({
+            "matcher": matcher or self.ALL_TOOLS,
+            "hooks": [{"type": "command", "command": command or self.HOOK_COMMAND}],
+        })
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def write_entry(self, conv_id, status="active", tier="mechanical",
+                    summary="Shell scripts quote every expansion"):
+        self.store.mkdir(parents=True, exist_ok=True)
+        path = self.store / f"{conv_id}-rule.md"
+        path.write_text(
+            f"---\ntitle: Rule {conv_id}\ntype: convention\nid: {conv_id}\n"
+            f"status: {status}\ntier: {tier}\npaths: [plugin/cli/**]\n"
+            f'area: cli\ntags: [naming]\nsummary: "{summary}"\n'
+            f"created: 2026-12-05\nupdated: 2026-12-05\n---\n\n{summary}.\n",
+            encoding="utf-8")
+        return path
+
+    def seed_index(self):
+        """The generated index, written by the real sync run."""
+        from commands import sync
+        sync.sync(self.vault)
+        return self.store / "index.md"
+
+    def read_rows(self):
+        _, out = run_doctor(["--json"])
+        return [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+
+    def find_non_ok(self, rows):
+        return [r for r in rows if r["status"] != "OK"]
+
+    def test_a_healthy_store_reports_ok_with_its_active_count(self):
+        """Adversarial where: the store row counts every file in the folder
+        (drafts, retired, the index itself) instead of the active entries,
+        or reports a bare OK for an empty store without the `0 active`
+        count. Rows: a seeded empty store, and a store of two active, one
+        draft and one retired entry."""
+        self.register_hook()
+        def check(entries, expected):
+            shutil.rmtree(self.store, ignore_errors=True)
+            self.store.mkdir()
+            for conv_id, status in entries:
+                self.write_entry(conv_id, status, summary=f"Rule text for {conv_id}")
+            self.seed_index()
+            rows = self.read_rows()
+            self.assertTrue(rows, "doctor printed no conventions row")
+            self.assertEqual(self.find_non_ok(rows), [], rows)
+            self.assertIn(expected, " ".join(r["detail"] for r in rows))
+
+        collect_rows(self, {
+            "empty store": lambda: check([], "0 active"),
+            "mixed statuses": lambda: check(
+                [("CONV-001", "active"), ("CONV-002", "draft"),
+                 ("CONV-003", "active"), ("CONV-004", "retired")],
+                "2 active"),
+        })
+
+    def test_an_absent_folder_with_the_hook_registered_fails_with_the_write_fix(self):
+        """Adversarial where: the hook is live but its store folder is
+        gone, so every Read and Edit starts Python for nothing and no rule
+        loads; doctor reports OK or WARN instead of FAIL, or names no
+        command that writes the folder."""
+        self.register_hook()
+        code, out = run_doctor(["--json"])
+        rows = [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+        failing = [r for r in rows if r["status"] == "FAIL"]
+        self.assertTrue(failing, rows)
+        fixes = " ".join(r.get("fix", "") for r in failing)
+        self.assertTrue("compass sync" in fixes or "/compass:setup" in fixes, fixes)
+        self.assertEqual(code, 1)
+
+    def test_an_absent_folder_without_the_hook_warns_and_never_fails(self):
+        """Adversarial where: an older install that never got the store is
+        reported FAIL (the existing complete-install run turns red), or
+        reported OK so the missing store never surfaces. The pre-existing
+        complete install carries no conventions hook and no folder."""
+        code, out = run_doctor(["--json"])
+        rows = [r for r in json.loads(out)["checks"]
+                if "convention" in r["check"].lower()]
+        self.assertIn("WARN", [r["status"] for r in rows], rows)
+        self.assertNotIn("FAIL", [r["status"] for r in rows], rows)
+        self.assertEqual(code, 0)
+
+    def test_a_stale_index_fails_naming_the_id_and_the_sync_fix(self):
+        """Adversarial where: doctor compares only line counts, only ids,
+        or only the first line, so an index that differs from the active
+        entries by a missing line, an extra line, a changed summary or a
+        changed tier still reads OK. Rows: an entry added after the last
+        sync, an entry retired after it, a summary edited after it, a tier
+        flipped after it, and a line for an id that has no entry."""
+        self.register_hook()
+
+        def add_entry():
+            self.write_entry("CONV-002", summary="Second rule text")
+
+        def retire_entry():
+            self.write_entry("CONV-001", "retired", summary="First rule text")
+
+        def edit_summary():
+            self.write_entry("CONV-001", summary="First rule text, reworded")
+
+        def flip_tier():
+            self.write_entry("CONV-001", "active", "judgment",
+                             summary="First rule text")
+
+        def add_ghost_line():
+            index = self.store / "index.md"
+            index.write_text(
+                index.read_text(encoding="utf-8")
+                + "- CONV-099 mechanical - A rule with no entry\n",
+                encoding="utf-8")
+
+        cases = {
+            "missing line": (add_entry, "CONV-002"),
+            "extra line from a retired entry": (retire_entry, "CONV-001"),
+            "changed summary": (edit_summary, "CONV-001"),
+            "changed tier": (flip_tier, "CONV-001"),
+            "line with no entry": (add_ghost_line, "CONV-099"),
+        }
+        def check(mutate, conv_id):
+            shutil.rmtree(self.store, ignore_errors=True)
+            self.write_entry("CONV-001", summary="First rule text")
+            self.seed_index()
+            clean = self.read_rows()
+            self.assertTrue(clean, "doctor printed no conventions row")
+            self.assertEqual(self.find_non_ok(clean), [], "fixture not clean")
+            mutate()
+            code, _ = run_doctor([])
+            failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+            self.assertTrue(failing, "stale index reported no FAIL")
+            text = " ".join(r["detail"] + " " + r.get("fix", "") for r in failing)
+            self.assertIn(conv_id, text)
+            self.assertIn("compass sync", " ".join(r.get("fix", "") for r in failing))
+            self.assertEqual(code, 1)
+
+        collect_rows(self, {
+            name: (lambda m=mutate, c=conv_id: check(m, c))
+            for name, (mutate, conv_id) in cases.items()
+        })
+
+    def test_doctor_reports_a_stale_index_without_writing_the_store(self):
+        """Adversarial where: doctor repairs what it reports, regenerating
+        the index or creating the missing folder, so the diagnosis hides
+        the drift it found and mutates the vault it only reads. Rows: a
+        stale index and an absent folder, each compared byte for byte (or
+        by existence) before and after the run."""
+        self.register_hook()
+        self.write_entry("CONV-001", summary="First rule text")
+        index = self.seed_index()
+        self.write_entry("CONV-002", summary="Second rule text")
+        before = {p: p.read_bytes() for p in self.store.iterdir()}
+        run_doctor([])
+        self.assertTrue([r for r in self.read_rows() if r["status"] == "FAIL"],
+                        "stale index reported no FAIL")
+        self.assertEqual({p: p.read_bytes() for p in self.store.iterdir()}, before)
+        self.assertEqual(index.read_bytes(), before[index])
+
+        shutil.rmtree(self.store)
+        run_doctor([])
+        self.assertTrue([r for r in self.read_rows() if r["status"] == "FAIL"],
+                        "absent folder reported no FAIL")
+        self.assertFalse(self.store.exists(), "doctor created the folder")
+
+    def test_a_claude_host_without_the_conventions_entry_fails_with_the_update_fix(self):
+        """Adversarial where: the hook row passes on any command containing
+        the words (a Stop entry, a matcher that skips MultiEdit) or on a
+        missing entry, so a store with no live fetch hook looks healthy.
+        Rows: no entry at all, the entry under Stop, the entry under
+        PostToolUse with a matcher that lacks MultiEdit."""
+        self.store.mkdir()
+        self.seed_index()
+        cases = {
+            "no entry": lambda: None,
+            "wrong event": lambda: self.register_hook(event="Stop"),
+            "matcher without MultiEdit": lambda: self.register_hook(
+                matcher="Read|Edit|Write"),
+        }
+        settings = self.project / ".claude" / "settings.json"
+        pristine = settings.read_text(encoding="utf-8")
+        def check(install):
+            settings.write_text(pristine, encoding="utf-8")
+            install()
+            failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+            self.assertTrue(failing, "missing hook entry reported no FAIL")
+            fixes = " ".join(r.get("fix", "") for r in failing)
+            self.assertTrue(
+                "self-update" in fixes or "/compass:update" in fixes, fixes)
+
+        collect_rows(self, {
+            name: (lambda i=install: check(i)) for name, install in cases.items()
+        })
+
+    def install_dsh_hooks(self, with_entry):
+        import hostlib
+        hostlib.dsh_available = lambda: True
+        with_env(self, "DSH_HOME", str(self.project / "dsh-home"))
+        manifest = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
+        out = hostlib.materialize_dsh_hooks(self.project, manifest)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        if not with_entry:
+            for event, groups in data["hooks"].items():
+                data["hooks"][event] = [
+                    g for g in groups
+                    if not any("conventions --hook" in h["command"]
+                               for h in g["hooks"])]
+        out.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_a_dsh_host_without_the_conventions_entry_fails_with_the_update_fix(self):
+        """Adversarial where: the hook row reads only `.claude/settings.json`,
+        so a dsh host whose generated `.dsh/hooks.json` lacks the entry
+        (an install from before the store) never loads a rule and doctor
+        stays green. The Claude side is registered; only dsh is short. A
+        dsh file that carries the entry is the control."""
+        self.register_hook()
+        self.store.mkdir()
+        self.seed_index()
+
+        self.install_dsh_hooks(with_entry=True)
+        carrying = self.read_rows()
+        self.assertTrue(carrying, "doctor printed no conventions row")
+        self.assertEqual(self.find_non_ok(carrying), [], carrying)
+
+        self.install_dsh_hooks(with_entry=False)
+        failing = [r for r in self.read_rows() if r["status"] == "FAIL"]
+        self.assertTrue(failing, "dsh host lacking the entry reported no FAIL")
+        text = " ".join(r["detail"] + " " + r.get("fix", "") for r in failing)
+        self.assertIn("dsh", text.lower())
+        self.assertTrue("self-update" in text or "/compass:update" in text, text)
+
+    def test_a_host_outside_the_effective_set_is_not_checked(self):
+        """Adversarial where: the hook row checks `.dsh/hooks.json` whenever
+        the file exists, so a machine without dsh fails on a leftover file
+        of a host it no longer serves. Detection pins dsh off; the leftover
+        file lacks the entry; the Claude side is fully registered."""
+        self.register_hook()
+        self.store.mkdir()
+        self.seed_index()
+        dsh_file = self.project / ".dsh" / "hooks.json"
+        dsh_file.parent.mkdir()
+        dsh_file.write_text(json.dumps({"hooks": {"PostToolUse": []}}),
+                            encoding="utf-8")
+        rows = self.read_rows()
+        self.assertTrue(rows, "doctor printed no conventions row")
+        self.assertEqual(self.find_non_ok(rows), [], rows)

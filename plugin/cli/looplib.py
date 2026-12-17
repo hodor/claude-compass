@@ -3,8 +3,9 @@ file, the ledger and the run lock.
 
 A loop is a folder (`.compass/loops/LOOP-NNN-name/`) holding `loop.json` (the
 machine definition), `state.json` (the current state) and `ledger.jsonl` (the
-append-only record of transitions, runs and reviews). The run lock is a file
-under `.compass/tmp/loops/`.
+append-only record of transitions, runs and reviews). The run lock is an
+exclusive OS lock on a file under `.compass/tmp/loops/`; the file stays on disk
+and its leading bytes hold the holder's pid and start time.
 
 `loop.json` may carry a `judge` object (an agent that reads a rules file and
 reports violations, advisory only); `load_definition` validates it and reads
@@ -75,16 +76,16 @@ TRANSITIONS = {
 }
 EVENTS = frozenset(event for (_state, event) in TRANSITIONS)
 
-# A run's lock outlives its wall-clock timeout by this margin before it counts
-# as left behind by a crash. A lock whose recorded start lies further ahead of
-# the clock than this margin is not trusted and is aged by file modification
-# time instead.
-LOCK_GRACE_SECONDS = 600
+# The run lock is one byte taken with a non-blocking exclusive OS lock, far
+# past any content the file holds. On Windows byte-range locks are mandatory,
+# so the locked byte must sit away from the pid and start time at offset 0,
+# which other processes read.
+LOCK_OFFSET = 1 << 30
 
-# Removing the lock file is retried when the system refuses it because another
-# process has the file open.
-RELEASE_ATTEMPTS = 500
-RELEASE_RETRY_SECONDS = 0.01
+# Open handles of the run locks this process holds, keyed by the resolved lock
+# path, so release_lock can unlock and close them.
+_LOCK_HANDLES = {}
+_LOCK_HANDLES_GUARD = threading.Lock()
 
 # A state file is rewritten in place on filesystems that refuse an atomic
 # replace, so a reader meeting an empty or partial file reads again briefly.
@@ -157,7 +158,7 @@ class StateError(ValueError):
 
 
 class LockHeld(RuntimeError):
-    """The run lock exists, or belongs to a run that is still live."""
+    """Another live holder has the run lock, or it cannot be taken."""
 
 
 def transition(state, event):
@@ -622,124 +623,123 @@ def fold(rows):
     }
 
 
-def acquire_lock(lock_path, timeout_s, now=None):
-    """Create the lock file atomically, holding the pid and start time.
+def _lock_key(lock_path):
+    """The registry key of a lock path: its resolved, case-normalised form."""
+    return os.path.normcase(os.path.realpath(os.fspath(lock_path)))
 
-    `timeout_s` is the run's wall-clock limit; the same value passed to
-    `is_stale` decides when the lock counts as abandoned.
+
+def _lock_file(fd):
+    """Take the non-blocking exclusive lock on the lock byte of `fd`."""
+    if msvcrt:
+        os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(fd):
+    """Drop the lock `_lock_file` took on `fd`."""
+    if msvcrt:
+        os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _write_lock_info(fd, started):
+    """Write the holder's pid and start time at offset 0 and trim the file to
+    that text, leaving the locked byte far beyond it untouched."""
+    info = json.dumps({"pid": os.getpid(), "started": started}).encode("utf-8")
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, info)
+    os.ftruncate(fd, len(info))
+    os.fsync(fd)
+
+
+def acquire_lock(lock_path, timeout_s, now=None):
+    """Take the run lock and record this process as its holder.
+
+    The lock file is opened, created when absent, and one byte far past its
+    content is locked with a non-blocking OS lock. On success the pid and start
+    time are written at offset 0, where any process can read them, and the open
+    handle is kept in a module-level registry keyed by the resolved path.
+
+    The file is never deleted. `timeout_s` is the run's wall-clock limit, kept
+    for callers; the OS lock alone decides liveness. `now` is the recorded
+    start, defaulting to time.time().
+
+    Raises LockHeld when the lock cannot be taken: another handle holds it,
+    including a second acquire of the same path in this process, or the file
+    cannot be opened.
     """
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise LockHeld(f"run lock {lock_path} is held") from None
-    except PermissionError as exc:
-        # Windows refuses to create a file that another process is reading or
-        # deleting; the lock is in use by that process.
-        raise LockHeld(f"run lock {lock_path} is in use: {exc}") from None
+        fd = os.open(
+            lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666
+        )
+    except OSError as exc:
+        raise LockHeld(f"run lock {lock_path} cannot be opened: {exc}") from None
+    try:
+        _lock_file(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise LockHeld(f"run lock {lock_path} is held: {exc}") from None
     started = time.time() if now is None else now
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-        handle.write(json.dumps({"pid": os.getpid(), "started": started}))
+    try:
+        _write_lock_info(fd, started)
+    except BaseException:
+        try:
+            _unlock_file(fd)
+        finally:
+            os.close(fd)
+        raise
+    with _LOCK_HANDLES_GUARD:
+        _LOCK_HANDLES[_lock_key(lock_path)] = fd
 
 
 def release_lock(lock_path):
-    """Remove the lock file. On Windows a process reading the file blocks the
-    removal for a moment, so a refused removal is retried for a few seconds
-    before the error is raised."""
-    lock_path = Path(lock_path)
-    for attempt in range(RELEASE_ATTEMPTS):
-        try:
-            lock_path.unlink(missing_ok=True)
-            return
-        except PermissionError:
-            if attempt == RELEASE_ATTEMPTS - 1:
-                raise
-            time.sleep(RELEASE_RETRY_SECONDS)
-
-
-def _lock_started(lock_path, now):
-    """When the lock's run began: the recorded start when it is a finite
-    number no further ahead of `now` than the grace margin, otherwise the
-    file's modification time. None when the file is gone. A file the system
-    refuses to open for reading is in use by another process and counts as
-    started `now`."""
+    """Release the OS lock this process holds on `lock_path` and close its
+    handle. The lock file stays on disk; removing it would reopen a race
+    between a remover and a new opener. Releasing a path this process does not
+    hold is a no-op."""
+    key = _lock_key(lock_path)
+    with _LOCK_HANDLES_GUARD:
+        fd = _LOCK_HANDLES.pop(key, None)
+    if fd is None:
+        return
     try:
-        started = json.loads(lock_path.read_text(encoding="utf-8"))["started"]
-        if _is_number(started) and started <= now + LOCK_GRACE_SECONDS:
-            return started
-    except FileNotFoundError:
-        return None
-    except PermissionError:
-        return now
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    try:
-        return lock_path.stat().st_mtime
-    except FileNotFoundError:
-        return None
-    except PermissionError:
-        return now
+        _unlock_file(fd)
+    finally:
+        os.close(fd)
 
 
 def is_stale(lock_path, timeout_s, now=None):
-    """True when the lock is older than `timeout_s` plus the grace margin, or
-    gone. A lock whose recorded start is unusable (a holder between creating
-    and writing it, a corrupt file) is aged by its modification time."""
-    now = time.time() if now is None else now
-    started = _lock_started(Path(lock_path), now)
-    if started is None:
-        return True
-    return now - started > timeout_s + LOCK_GRACE_SECONDS
+    """True when no process holds the OS lock on the file, or the file is
+    absent.
 
+    `timeout_s` is kept for callers and does not decide liveness: only a held
+    OS lock keeps a run live, so a process that hangs while still alive keeps
+    its lock past the timeout and a dead process frees it at once.
 
-def take_stale_lock(lock_path, timeout_s, now=None):
-    """Clear a lock judged stale without ever removing one another runner
-    just created. True when the lock is gone afterwards because it was stale
-    or already absent; False when it is live or was replaced meanwhile.
-
-    The lock file is renamed to a tombstone unique to this process, so only
-    one of several callers moves it; a failed rename means another caller took
-    it first. The tombstone is then compared with the content judged stale: a
-    different content is a fresh lock that slipped in, and it goes back.
+    The check opens a separate handle and tries a non-blocking lock on it,
+    releasing it at once. A file that cannot be opened counts as held.
     """
-    lock_path = Path(lock_path)
     try:
-        judged = lock_path.read_bytes()
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not is_stale(lock_path, timeout_s, now):
-        return False
-    tombstone = lock_path.with_name(
-        f"{lock_path.name}.stale-{os.getpid()}-{secrets.token_hex(4)}"
-    )
-    try:
-        os.rename(lock_path, tombstone)
+        fd = os.open(Path(lock_path), os.O_RDWR | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         return True
     except OSError:
         return False
     try:
-        moved = tombstone.read_bytes()
-    except OSError:
-        moved = None
-    if moved == judged:
-        _drop_tombstone(tombstone)
+        try:
+            _lock_file(fd)
+        except OSError:
+            return False
+        _unlock_file(fd)
         return True
-    try:
-        os.rename(tombstone, lock_path)
-    except OSError:
-        _drop_tombstone(tombstone)
-    return False
-
-
-def _drop_tombstone(tombstone):
-    try:
-        release_lock(tombstone)
-    except OSError:
-        pass
+    finally:
+        os.close(fd)
 
 
 def _already_recorded_crash(loop_dir, run_id):
@@ -756,16 +756,18 @@ def recover(loop_dir, lock_path, definition, now=None, lock_held=False):
     """Return a loop left in a working state by a crashed run to `idle`.
 
     A resting state is left alone (False). A working state whose lock is
-    absent or stale is recovered (True): the earlier run is recorded as
-    crashed, charged its full run budget (`run_budget`, the judge's included),
-    the state returns to idle and the lock is removed. A run already recorded
-    as crashed is not charged again, which makes a recovery that failed
-    partway safe to retry. A live lock raises LockHeld and changes nothing.
+    absent, or present with no process holding it, is recovered (True): the
+    earlier run is recorded as crashed, charged its full run budget
+    (`run_budget`, the judge's included), and the state returns to idle. The
+    lock file itself is never removed; a free lock file is the place the next
+    run takes the lock. A run already recorded as crashed is not charged
+    again, which makes a recovery that failed partway safe to retry. A lock a
+    live process holds raises LockHeld and changes nothing.
 
     `lock_held` says the caller already holds the run lock, which makes it
-    the only process that can be recovering: the lock is neither judged nor
-    removed here. Two callers that each judge the lock themselves can both
-    pass the check and then overwrite one another's state.
+    the only process that can be recovering: the lock is not judged here. Two
+    callers that each judge the lock themselves can both pass the check and
+    then overwrite one another's state.
     """
     lock_path = Path(lock_path)
     state = read_state(loop_dir)
@@ -803,6 +805,4 @@ def recover(loop_dir, lock_path, definition, now=None, lock_held=False):
             ),
         },
     )
-    if lock_present:
-        take_stale_lock(lock_path, timeout_s, now)
     return True

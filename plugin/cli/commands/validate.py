@@ -2,9 +2,13 @@
 
 Reports two severities. Errors are things that break machine-readability (a
 file with no frontmatter, or missing a core field title/type/status) and make
-the command exit 1. Warnings are advisory (dangling wikilinks, ambiguous
-wikilinks, unclassified root folders, missing recommended fields, hot-path cap
-breaches, unreconciled sizing decisions) and do not fail the command -
+the command exit 1. A scanned file that is not UTF-8 is such an error too,
+reported with its file. Convention entries add their own errors through
+`convlib.check_store`: an unknown status or tier, a missing summary, an empty
+paths list, or a duplicate id, each naming its file. Warnings are advisory
+(dangling wikilinks, ambiguous wikilinks, unclassified root folders, missing
+recommended fields, hot-path cap breaches, unreconciled sizing decisions) and
+do not fail the command -
 dangling links are valid stubs in an Obsidian vault. Wikilinks resolve through
 `vaultlib.resolvable_names_map`, the same resolution `sync` emits against,
 covering every markdown file in the vault including archive/ and custom type
@@ -27,6 +31,7 @@ names a report, one `drift_open` warning names that report.
 import re
 import sys
 
+import convlib
 import decisionslib
 import vaultlib
 from commands import drift
@@ -150,7 +155,10 @@ def _check_sizing_id(name, path, known_ids, warnings):
     own `index.md`. A frontmatter parse error is skipped rather than
     warned on here - a broken artifact is already reported once, as
     `frontmatter_error`, by `check_vault`'s main loop."""
-    data, error = vaultlib.parse_frontmatter(path)
+    try:
+        data, error = vaultlib.parse_frontmatter(path)
+    except (OSError, UnicodeDecodeError):
+        return
     if error:
         return
     sizing_id = data.get("sizing_id")
@@ -248,7 +256,10 @@ def _taxonomy_checks(vault_root, records, warnings):
     for record in records:
         data = record.get("_v_data")
         if data is None:
-            data, error = vaultlib.parse_frontmatter(record["path"])
+            try:
+                data, error = vaultlib.parse_frontmatter(record["path"])
+            except (OSError, UnicodeDecodeError):
+                continue
             if error:
                 continue
         if data.get("type") == "domain":
@@ -309,7 +320,11 @@ def check_vault(vault_root):
     for record in records:
         path = record["path"]
         rel = str(path.relative_to(vault_root)).replace("\\", "/")
-        data, error = vaultlib.parse_frontmatter(path)
+        try:
+            data, error = vaultlib.parse_frontmatter(path)
+        except UnicodeDecodeError as exc:
+            errors.append(f"frontmatter_error: {rel}: not UTF-8: {exc}")
+            continue
         if error:
             errors.append(f"frontmatter_error: {rel}: {error}")
             continue
@@ -329,6 +344,10 @@ def check_vault(vault_root):
             continue
         _check_links(rel, path.read_text(encoding="utf-8"), resolve, warnings,
                      attachments, vault_root)
+
+    # Convention entry checks: every failure names its file, and a duplicate
+    # id names both files sharing it.
+    errors.extend(convlib.check_store(vault_root))
 
     index_path = vault_root / "index.md"
     if index_path.is_file():
@@ -484,6 +503,17 @@ def _drift_open_sentence(details):
             f"matches the file or code it describes; read this report and fix them.")
 
 
+def _convention_entry_sentence(details):
+    location, rest = _split_location(details)
+    why = f": {rest}" if rest else ""
+    return f"{location}: a convention entry cannot be read{why}."
+
+
+def _duplicate_convention_sentence(details):
+    conv_id, _, names = details.partition(": ")
+    return f"{names}: two convention files share the id {conv_id}."
+
+
 # Each known code maps to a function turning its details into the sentence a
 # person reads. The sentence leads with the location; `plain_finding` appends
 # the code in brackets.
@@ -504,6 +534,8 @@ PLAIN_SENTENCES = {
     "broken_block_link": _block_link_sentence,
     "lesson_body_over_cap": _lesson_cap_sentence,
     "drift_open": _drift_open_sentence,
+    "convention_error": _convention_entry_sentence,
+    "duplicate_convention_id": _duplicate_convention_sentence,
 }
 
 

@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ablatelib  # noqa: E402
 from test_ablatelib import (  # noqa: E402
     BASE_CALC, DEPENDENT_TESTS, FIXED_CALC, PYTEST_CMD,
-    ablate_dirs, build_repo, git, worktree_list, write_files,
+    ablate_dirs, build_repo, count_worktrees, git, write_files,
 )
 
 OLD_TAUTOLOGY = "def test_old_tautology():\n    assert 1 + 1 == 2\n"
@@ -144,7 +144,7 @@ def test_a_leftover_scratch_worktree_does_not_block_the_next_run(tmp_path, lefto
     assert (result["verdict"], result["reason"]) == ("PASS", None)
     assert result["flipped"] == ["TestCalc.test_class_add", "test_add"]
     assert ablate_dirs(repo) == []
-    assert "ablate-" not in worktree_list(repo)
+    assert count_worktrees(repo) == 1
 
 
 def test_a_merge_with_no_parent_is_a_skip_naming_git_not_a_crash(tmp_path):

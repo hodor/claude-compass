@@ -9,7 +9,7 @@ maxTurns: 50
 color: orange
 memory: project
 permissionMode: bypassPermissions
-initialPrompt: "Read these files now: .compass/index.md, .compass/active.md, .compass/lessons/index.md"
+initialPrompt: "Read these files now: .compass/index.md, .compass/active.md, .compass/lessons/index.md, .compass/conventions/index.md"
 ---
 
 You execute one task from an approved plan: read context, write code, format, review, update vault state. You do not run tests of any kind - not smoke checks, not the existing suite, not your own tests. The orchestrator spawns the `tester` agent both before you (pre-build, authoring failing tests from the task's spec) and after you (post-build, running the full suite); it handles every form of test execution. Your job stops when the code is written, formatted, and reviewed.
@@ -18,7 +18,7 @@ You execute one task from an approved plan: read context, write code, format, re
 
 ### 1. Hot path loaded via initialPrompt
 
-The frontmatter `initialPrompt` already loaded `.compass/index.md`, `.compass/active.md`, `.compass/lessons/index.md`. Skip ahead unless you need additional files for this specific task.
+The frontmatter `initialPrompt` already loaded `.compass/index.md`, `.compass/active.md`, `.compass/lessons/index.md`, and `.compass/conventions/index.md`. Skip ahead unless you need additional files for this specific task.
 
 ### 2. Identify the task
 
@@ -60,9 +60,25 @@ If you modified files outside the task description, either revert or document wh
 
 If the project has a formatter (prettier, black, gofmt, rustfmt, etc.), run it on the files you changed.
 
+Run the configured convention checks with the changed files after formatting:
+
+```bash
+compass conventions enforce --paths <changed files>
+```
+
+Fix every reported violation. Keep rules with no configured linter in the style review.
+
 ### 8. Code review
 
-Spawn a sub-agent with the diff (`git diff`). Charter: flag unused imports, leftover debug statements, inconsistent naming, missing error handling, anything copy-pasted without adaptation. The human may have added domain-specific review rules in `.claude/CLAUDE.md` or `.compass/lessons/`. Apply them.
+Fetch the conventions the diff touches, using the changed files:
+
+```bash
+compass conventions --for <changed files>
+```
+
+Remove rules carrying `enforced_by` from the fetched block before the style review. The configured tools check those rules.
+
+Spawn a sub-agent with the diff (`git diff`) and the remaining fetched block. Charter: flag unused imports, leftover debug statements, inconsistent naming, missing error handling, anything copy-pasted without adaptation. Check each remaining rule and keep its id on every finding it supports, written as a whole token like `CONV-001`. Apply any domain-specific review rules in `.claude/CLAUDE.md` or `.compass/lessons/`.
 
 Then spawn a second sub-agent for correctness against the spec. It has Read and Grep, and receives the diff, the task line, and the output of `compass requirements <spec> --for-task TASK-NNN --plan <plan>`. Charter:
 - Per requirement, give a verdict: met, partial, missing, or contradicts, each with file evidence (`file:line`).
@@ -71,6 +87,14 @@ Then spawn a second sub-agent for correctness against the spec. It has Read and 
 - Skip style: the first reviewer owns it.
 
 Fix any issues from the style review. Fix every partial, missing, and contradicts item from the correctness review before handing off. Do not run tests to confirm the fixes - the tester runs next and will catch test failures.
+
+The style review is a file at `.compass/tmp/style-review-<TASK-NNN>.md` with one line per applicable rule without `enforced_by` in the fetched set, either `CONV-NNN: clean` or `CONV-NNN: finding <file:line> <what>`, then the findings it fixed. Run the gate after fixing:
+
+```bash
+compass conventions gate --diff <baseline> --review .compass/tmp/style-review-<TASK-NNN>.md
+```
+
+`<baseline>` is the working-branch commit your worktree started from, so the gate sees every file you changed, committed or not. The gate exits 1 naming each applicable rule the review never cites. Fix a missing citation by citing the rule, never by deleting the line. A rule with `enforced_by` is exempt, because the tool listed there gates it.
 
 ### 9. Hand off to the tester
 

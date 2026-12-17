@@ -1,91 +1,122 @@
 ---
 name: extract-lessons
-description: Retrospectively extract lessons from a capture opportunity. Reads opportunity.json from .compass/tmp/capture-opportunities/OPP-<UTC>/, checks the binary triggers against its kind and evidence, applies the anti-list, hands survivors to lesson-write (also to revise or archive a lesson the evidence contradicts), writes an audit log of every candidate (aged into archive/logs/ after 30 days) and closes the opportunity via `compass capture-close`. Never invoked directly by humans.
+description: Extract lessons and project conventions from a capture opportunity, record each outcome, and close the opportunity.
 version: 2.0.0
 allowed-tools: [Read, Glob, Grep, Write, Edit, Bash]
-when_to_use: "Invoked against a capture opportunity directory - most often the one named in the Stop hook's block decision. /compass:build's phase-completion path builds the same opportunity shape from its phase report. Not user-facing."
+when_to_use: "Read this file for the capture opportunity named by the Stop hook or build skill."
 ---
 
 # Extract Lessons
 
-Retrospective lesson capture at a capture opportunity. No introspection prompts. The triggers are binary; the anti-list is the filter; `lesson-write` is the writer.
+Capture lessons and project conventions from the evidence in a capture opportunity.
 
-This skill is consumed as a file: the agent reads this document and follows its steps in place. A Skill-tool invocation hangs when the caller is a subagent or a headless worker, so no prompt ever routes here through the Skill tool.
+- Read this file and follow its steps in place.
+- Keep Skill-tool calls out of this pass to avoid hangs in subagents and headless workers.
+- Run the pass in a spawned subagent.
+- Return the report lines defined in `report-and-close.md`.
+- Keep candidate details in the extraction log.
 
-The pass runs in a SPAWNED SUBAGENT, never in the main conversation's context. The subagent's entire report back is step 9's one `extracted:` line; the orchestrator relays that line and nothing else. Why the pass is isolated and what the report excludes: `report-and-close.md` in this skill's folder, section "Why the pass runs in a subagent".
+## Read the inputs
 
-## Inputs
-
-This skill takes one argument: the path to a capture opportunity directory, e.g. `.compass/tmp/capture-opportunities/OPP-20260805T142200123456Z`. If no argument is given, it reads the most recently modified `.compass/tmp/capture-opportunities/*/opportunity.json` whose `outcome` field is still `null`.
-
-The directory holds `opportunity.json` (`kind`, fired `triggers`, `evidence` paths, `outcome`). Its fields and which evidence paths each `kind` (`phase`, `signal`, `interval`) carries: `opportunity-format.md` in this skill's folder; read it before step 2.
-
-If `opportunity.json` does not exist or is malformed, halt and write a single-line extraction log entry: `error: opportunity.json missing or malformed at <path>`. Do not improvise.
-
-## Phase-summary.yaml structure
-
-For a `phase` kind opportunity, read `phase-summary.yaml` from the phase-report directory in `evidence`; its schema and the halt rule when it is missing or malformed are in `phase-summary.md`, in this skill's folder.
+- Use the supplied capture opportunity directory.
+- Use the newest open `.compass/tmp/capture-opportunities/*/opportunity.json` when no directory is supplied.
+- Select an open opportunity by its `null` outcome.
+- Read `opportunity-format.md` for the fields and evidence paths.
+- Halt on a missing or malformed `opportunity.json`.
+- Log that failure as `error: opportunity.json missing or malformed at <path>`.
+- Read `phase-summary.md` for a phase opportunity's summary schema and error rules.
 
 ## Protocol
 
-### 1. Mutex check
+### 1. Check the mutex
 
-If `opportunity.json`'s `outcome` field is already set (not `null`), exit silently - a prior pass already closed this opportunity. The extra `.processed` check for a `phase` kind opportunity: `phase-marker.md` in this skill's folder; read it before this step.
+- Exit silently when the opportunity's `outcome` is already set.
+- Read `phase-marker.md` for the phase opportunity's `.processed` check.
+- Apply that check before reading the evidence.
 
 ### 2. Read the opportunity
 
-Parse `opportunity.json` for `kind`, `triggers`, and `evidence`. For a `phase` kind, also read `phase-summary.yaml` from the evidence directory (see structure above). For `signal` and `interval` kinds, `triggers` already names the fired signal kinds directly - there is no separate structured signal file to parse.
+- Read `kind`, `triggers` and `evidence` from `opportunity.json`.
+- Read `phase-summary.yaml` from the evidence directory for a phase opportunity.
+- Use the opportunity's trigger list directly for signal and interval opportunities.
 
-### 3. Binary trigger check
+### 3. Check binary triggers
 
-For a `phase` kind opportunity, the five phase triggers (checked against `phase-summary.yaml`; any one firing sets `triggered: true`, none sets `triggered: false`) and the table of every trigger with its evidence are in `triggers.md`, in this skill's folder; read it before this step.
-
-For a `signal` or `interval` kind opportunity, `triggered` is always `true`: `compass capture-check` only opens one of these when its own arithmetic already found a due condition (a strong signal, or the interval reached with at least one signal in the window), so the opportunity's existence is the trigger.
-
-If `triggered: false` (only possible for a `phase` kind opportunity whose `phase-summary.yaml` carries no fired condition), there are zero candidates: proceed straight to step 7's "no candidates" log entry, then steps 8 and 9.
+- Read `triggers.md` for the trigger checks and evidence table.
+- Read `failure-modes.md` before running the checks.
+- Set `triggered: true` when any phase trigger fires.
+- Set `triggered: false` when no phase trigger fires.
+- Set `triggered: true` for signal and interval opportunities opened by `compass capture-check`.
+- Skip to step 7 with zero candidates when `triggered: false`.
 
 ### 4. Gather candidate findings
 
-For each fired trigger, read the evidence the table in `triggers.md` names. What to scan for under each trigger (fix-loop, validator deviation, debug, STOP-and-report, plan revised, handoff, agent noted, interval): `candidate-gathering.md` in this skill's folder; read it before gathering.
+- Read `candidate-gathering.md` before gathering findings.
+- Read each fired trigger's evidence.
+- Split distinct findings into separate candidates.
+- Draft each payload using that file's rules.
+- Classify each candidate as lesson-shaped or convention-shaped.
 
-A candidate is a discrete finding: one rule, one why. Do not group multiple findings into one. If the evidence has 3 findings, emit 3 candidates.
+### 4a. Check contradictions
 
-The payload draft prepared for each candidate (summary, body, category, area, tags): `candidate-gathering.md`, section "Payload draft".
+- Read `contradiction-check.md` before checking lessons.
+- Check each lesson candidate against active lessons.
+- Check evidence that produced no candidate against active lessons too.
+- Route lesson revisions and archives through `lesson-write` in step 6.
+- Count those outcomes using the contradiction check's rules.
+- Check convention candidates against the conventions store in step 6.
 
-### 4a. Contradiction check
+### 5. Filter candidates
 
-For each candidate, and for evidence that produced none, check whether it shows an existing active lesson to be wrong, and route a revise or archive through lesson-write. The procedure and the rule for counting `revised` and `archived`: `contradiction-check.md` in this skill's folder; read it before this step.
+- Read the Anti-list section of `lesson-write/SKILL.md`.
+- Apply the anti-list to lesson-shaped candidates.
+- Reject each lesson candidate that matches a bucket.
+- Keep supported standing rules about project artifacts for the conventions step.
+- Read `prior-passes.md` before checking prior judgments.
+- Check lesson candidates against those prior judgments.
+- Use `conventions.md` to compare convention candidates with prior sightings and entries.
+- Record each anti-list outcome as `passed` or `matched bucket <name>`.
+- Record a convention candidate's filter outcome as `routed to conventions`.
 
-### 5. Anti-list filter
+### 6. Write lessons and grow conventions
 
-For each candidate, apply the anti-list (the buckets are listed once, in the "Anti-list" section of `lesson-write/SKILL.md`; read that section before this step). Reject candidates that fall in any bucket.
-
-Then check the memory of prior passes: `prior-passes.md` in this skill's folder; read it before this step.
-
-For each candidate, record the anti-list outcome: passed, or matched bucket `<name>`.
-
-### 6. Hand survivors to lesson-write
-
-For each candidate that passed the anti-list, read `.claude/skills/lesson-write/SKILL.md` and follow its steps with the candidate's payload - in place, never through the Skill tool. Record the return value.
+- Read `.claude/skills/lesson-write/SKILL.md` for each surviving lesson candidate.
+- Follow its steps in place with the lesson payload.
+- Record its return value.
+- Read and follow `conventions.md` after the lesson candidates.
+- Send each surviving convention candidate through that step only.
+- Keep each candidate in one store.
 
 ### 7. Write the extraction log
 
-Write the extraction log to `.compass/tmp/extraction-log-YYYY-MM-DD.md`. Its format (headers, triggers checklist, candidate entries, the no-candidates entry, signal and interval headers, contradiction outcomes) is in `extraction-log.md` in this skill's folder; read it before writing.
+- Read `extraction-log.md` for headers, triggers and candidate fields.
+- Append the pass to `.compass/tmp/extraction-log-YYYY-MM-DD.md`.
+- Record lesson and convention outcomes.
+- Record lone convention sightings with their dates and evidence.
+- Include the five convention counts.
+- Write the no-candidates entry when no trigger fired.
 
-### 8. Mutex marker
+### 8. Write the mutex marker
 
-For a `phase` kind opportunity, write the `.processed` marker so the backstop path skips this phase; a `signal` or `interval` kind has none and is closed by step 9. Details: `phase-marker.md` in this skill's folder; read it before this step.
+- Follow `phase-marker.md` for a phase opportunity's `.processed` marker.
+- Close signal and interval opportunities through step 9.
 
-### 9. Report to caller
+### 9. Report to the caller
 
-Return one structured line to the calling skill (build or the Stop hook):
+Read `report-and-close.md` for count definitions and the closing command.
+Close the opportunity before returning this line:
 
 ```
-extracted: opportunity=<opp-id> kind=<phase|signal|interval> triggered=<bool> candidates=<N> created=<C> recurrence=<U> refined=<F> revised=<V> archived=<A> rejected=<R> errors=<E>
+extracted: opportunity=<opp-id> kind=<phase|signal|interval> triggered=<bool> candidates=<N> created=<C> recurrence=<U> refined=<F> revised=<V> archived=<A> rejected=<R> errors=<E> conventions=<added>/<seen>/<refined>/<retired>/<escalated>
 ```
 
-What each count means and the `compass capture-close` call that closes the opportunity so nothing re-opens it: `report-and-close.md` in this skill's folder; read it before reporting.
+Append each newly reported `escalated: CONV-NNN` line once.
+Relay the report and new escalation lines to the human.
 
 ## Failure modes worth naming
 
-The failure modes to avoid (introspection prompts, bypassing `lesson-write`, a missing extraction log, invented candidates, a missing `.processed` marker, a missing `compass capture-close`): `failure-modes.md` in this skill's folder; read it before step 3.
+- Use binary triggers instead of introspection prompts.
+- Route every lesson write through `lesson-write`.
+- Log every pass, including passes with no changes.
+- Close every processed opportunity through `compass capture-close`.
+- Follow `conventions.md` to preserve rule details and defer escalated changes to the human.

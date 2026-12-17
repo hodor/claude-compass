@@ -425,7 +425,7 @@ class JudgeLaunchTests(JudgeHarness):
             self.assertEqual(Path(env["CLAUDE_PROJECT_DIR"]).resolve(), self.project)
             self.assertEqual(env.get("XTEST_INHERITED"), "kept-through-the-runner")
             self.assertEqual(Path(call["cwd"]).resolve(), self.project)
-            self.assertTrue(call["lock_exists"])
+            self.assertTrue(call["lock_held"])
 
     def test_judge_prompt_is_the_rules_and_a_checklist_and_states_no_count(self):
         """Adversarial where: the judge is handed the actuator's prompt, the
@@ -502,7 +502,7 @@ class JudgeLaunchTests(JudgeHarness):
         row, record = self.judge_row()
         self.assertEqual((record["valid_runs"], record["invalid_runs"]), (2, 1))
         self.assertEqual(self.state(), "idle")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_dry_run_launches_no_judge_and_writes_nothing(self):
         """Adversarial where: a dry run spends on the judge, or records a
@@ -690,7 +690,7 @@ class JudgeRecordTests(JudgeHarness):
                 self.assertLessEqual(record["cost_usd"], upper + 1e-9)
                 self.assertAlmostEqual(row["cost_usd"], ACTUATOR_COST + record["cost_usd"],
                                        places=9)
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_run_that_never_reached_the_judge_has_no_judge_record(self):
         """Adversarial where: the judge is launched and charged after an
@@ -785,7 +785,7 @@ class JudgeSpendTests(JudgeHarness):
                 (row,) = self.new_run_rows()
                 self.assertEqual(row["outcome"], "halted" if ending.startswith("total") else "throttled")
                 self.assertEqual(row.get("cost_usd", 0), 0)
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_crashed_run_is_charged_the_actuator_and_the_whole_judge_budget(self):
         """Adversarial where: crash recovery charges the actuator budget only,
@@ -809,7 +809,7 @@ class JudgeSpendTests(JudgeHarness):
                 self.assertEqual((crashed["run_id"], crashed["outcome"]), ("RUN-OLD", "crashed"))
                 self.assertAlmostEqual(crashed["cost_usd"], charge, places=9)
                 self.assertIn("crash-recovered", self.events())
-                self.assert_no_lock()
+                self.assert_lock_free()
 
 
 class AdvisoryTests(JudgeHarness):
@@ -910,7 +910,7 @@ class AdvisoryTests(JudgeHarness):
                 (row,) = self.run_rows()
                 self.assertEqual(row["cost_usd"], ACTUATOR_COST)
                 self.assertFalse(row.get("judge"))
-                self.assert_no_lock()
+                self.assert_lock_free()
 
 
 if __name__ == "__main__":

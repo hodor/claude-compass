@@ -22,6 +22,25 @@ The test binds everything an agent writes, not only vault documents: code commen
 
 Compass documents should be a pleasure to read. Easy to read, short, sweet. Long only when needed. Never verbose. The forms (opening picture, callouts, embeds) are in the `obsidian` skill, file `documents.md`, section "Documents the human reads"; the plain words a human reads are in the same skill, file `documents.md`, section "Plain words".
 
+## Simplified Technical English
+
+The last message of a turn, the one that explains a result, a finding or a choice to the human, follows Simplified Technical English (ASD-STE100). Documents, reports, review pages and agent output follow the other principles in this file. The rules:
+
+- One topic per sentence. One instruction per sentence.
+- An instruction has 20 words or fewer. A description has 25 words or fewer.
+- A paragraph has one topic and six sentences or fewer.
+- Use the active voice. Name who or what does the action.
+- Use simple tenses: present, simple past, simple future.
+- Write instructions as commands: "Run the tests", not "The tests should be run".
+- One word has one meaning. Use the same word for the same thing in the whole text.
+- Use common words. Prefer "use" to "utilize", "start" to "initiate", "help" to "facilitate".
+- Keep the articles and the small words: "Run the test on the file", not "Run test on file".
+- A noun group has three words or fewer. Break a longer group with "of", "for" or a clause.
+- Put a list of steps or conditions in a vertical list.
+- A warning starts with the command, then gives the reason: "Stop the pilot first. A running pilot writes to the file."
+
+Some text keeps its own words: the human's captured words, quotations, code, commands, file paths, identifiers and the terms a program reads (`documents.md`, section "Plain words").
+
 ## Fresh-eyes check
 
 Before presenting any document, have fresh eyes read it: a cheap sub-agent holding only the document and these rules, never the conversation. A sentence the fresh reader cannot justify from the document alone is conversation residue; it goes.

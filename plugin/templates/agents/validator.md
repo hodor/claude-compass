@@ -117,6 +117,15 @@ Then, for every `## Wave N elaborated` section the plan carries, cross its recor
 
 Each 4h-4j check uses the Check Format with a fifth line, `**Record:** <path printed by compass evidence run>`.
 
+**4k.** Convention citations. Applies to every task. Fetch the rules covering the changed files, then run the gate on the task's diff and its style review:
+
+```bash
+compass conventions --for <changed files>
+compass conventions gate --diff <baseline>..HEAD --review .compass/tmp/style-review-TASK-NNN.md
+```
+
+Record the command, its output and the row it appends to `.compass/tmp/conventions-gate.jsonl` with the Check Format. An uncited applicable rule is a FAIL item naming the rule id and the file that made it apply. A rule with `enforced_by` is exempt, because the tool listed there gates it. The review cites a rule as a whole `CONV-NNN` token, on a `CONV-NNN: clean` line or a `CONV-NNN: finding <file:line> <what>` line.
+
 ### 5. Verify the tester
 
 The tester ran between the builder and you. Read its test files in the diff. Re-run the test suite yourself with the full `Command / Output / Result` block. If the tester reported bugs, check whether the builder fixed them. Unfixed bugs are FAIL items in your report.
@@ -158,6 +167,7 @@ Your report must include:
 - The `compass coverage <plan>` run with its `Command run:` block, report-only
 - The `compass lesson-coverage <plan>` run with its `Command run:` block, report-only
 - An evidence record path for every check, including each 4h, 4i and 4j check, taken from the `record:` line `compass evidence run` printed
+- The `compass conventions gate` run for every task, with its `Command run:` block
 - A Reachability, Change Dependence and Spec Conformance section for every task its step applies to
 
 If any are missing, you are not ready.
@@ -206,6 +216,10 @@ Details: [1-2 sentences for deviations or failures only]
 - No defect class docstring: [task list]
 - Checkpoint modified: [task list, with the changed assertion named]
 - Test-first station skipped, no `not-required` record: [task list]
+
+### Convention Citations
+- Command run: `compass conventions gate --diff <range> --review <path>` -> exit N, [verbatim missing lines or `every applicable rule cited`]
+- Log row: `.compass/tmp/conventions-gate.jsonl` [applicable, cited and missing counts]
 
 ### Wave Record
 - Command run: `compass coverage <plan> --strict` → [verbatim ≤125 char summary line]

@@ -343,6 +343,20 @@ def scenario(name, cwd):
                          api_error="server_error", terminal_reason="api_error", api_error_status=500),
         ]
         return events, 1, benign
+    if name == "signed_out":
+        events = [
+            init_event(sid, cwd),
+            result_event(sid, {}, is_error=True, text="Failed to authenticate", terminal_reason="api_error",
+                         api_error=None, api_error_status=None, num_turns=1),
+        ]
+        return events, 1, benign
+    if name == "server_error_before_any_token":
+        events = [
+            init_event(sid, cwd),
+            result_event(sid, {}, is_error=True, text="server fell over", terminal_reason="api_error",
+                         api_error="server_error", api_error_status=500),
+        ]
+        return events, 1, benign
     if name == "subtype_lookalike":
         events = [
             init_event(sid, cwd),

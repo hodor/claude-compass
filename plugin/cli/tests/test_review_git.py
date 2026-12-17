@@ -259,6 +259,41 @@ class GitReview(GitReviewBase):
                 self.assertEqual(self.requests(), [])
                 self.assertEqual(self.opened, [])
 
+    def test_a_proposal_under_a_gitignored_folder_is_reviewed_as_it_is(self):
+        """Adversarial where: a proposal written under the vault's gitignored
+        `tmp/proposals/` is refused as uncommitted, although an ignored path can
+        never be committed the normal way; or it is accepted with no commit for
+        its report to diff against, or with a change record git cannot make."""
+        proposal = self.vault / "tmp" / "proposals" / "PROP-001-x.md"
+        self.put(proposal, "# Proposal\n\nBody.\n")
+        self.assertEqual(subprocess.run(
+            ["git", "check-ignore", "-q", self.rel(proposal)], cwd=self.root).returncode, 0,
+            "fixture error: the proposal is not gitignored")
+        before = self.head()
+        code, out, _ = self.run_review(files=[proposal])
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("requested "), out)
+        rel = proposal.relative_to(self.vault).as_posix()
+        self.assertIn(f"--- {rel} as the human left it ---", lines, out)
+        headers = [line for line in lines if HEADER.match(line)]
+        self.assertEqual(len(headers), 1, out)
+        self.assertTrue(before.startswith(HEADER.match(headers[0]).group(1)), out)
+        request_path = self.requests()[-1]
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        self.assertEqual(request["commit"], before)
+        self.assertEqual(request["file"], rel)
+        self.put(proposal, "# Proposal\n\nBody changed.\n")
+        known = set(self.requests())
+        code, out, _ = self.review(str(proposal), "--no-wait")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0].split()[0], "requested")
+        fresh = [p for p in self.requests() if p not in known]
+        self.assertEqual(len(fresh), 1, fresh)
+        newest = fresh[0]
+        self.assertNotEqual(newest, request_path)
+        self.assertFalse(reviewlib.changes_path(newest).exists())
+
     def test_git_missing_from_the_path_refuses_without_a_request(self):
         """Adversarial where: an absent git executable raises FileNotFoundError
         out of the command (exit 2 or a traceback) instead of refusing."""

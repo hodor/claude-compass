@@ -132,15 +132,26 @@ STUB_BODY = textwrap.dedent(
     stdin_bytes = sys.stdin.buffer.read()
     with open(os.environ["STUB_PLAN"], encoding="utf-8") as fh:
         plan = json.load(fh)
+    sys.path.insert(0, plan["cli_dir"])
+    import looplib
 
     calls = os.environ["STUB_CALLS"]
     os.makedirs(calls, exist_ok=True)
     n = len(os.listdir(calls))
     while True:
         n += 1
+        final = os.path.join(calls, "call-%03d.json" % n)
+        # Reserve the call number with a partial file, then publish the complete
+        # record by renaming it into place. A reader globbing call-*.json never
+        # sees an empty or partial record, however slowly the disk writes. A
+        # number already published is skipped, so a later call never overwrites
+        # an earlier record.
+        if os.path.exists(final):
+            continue
+        partial = final + ".partial"
         try:
             fd = os.open(
-                os.path.join(calls, "call-%03d.json" % n),
+                partial,
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
             )
             break
@@ -153,10 +164,11 @@ STUB_BODY = textwrap.dedent(
                 "cwd": os.getcwd(),
                 "env": dict(os.environ),
                 "stdin_b64": base64.b64encode(stdin_bytes).decode("ascii"),
-                "lock_exists": os.path.exists(plan["lock_path"]),
+                "lock_held": not looplib.is_stale(plan["lock_path"], 0),
             },
             fh,
         )
+    os.replace(partial, final)
 
     spec = dict(plan.get("default", {}))
     scripted = plan.get("calls", [])
@@ -382,6 +394,7 @@ class RunnerHarness(unittest.TestCase):
         plan = {
             "reading_file": str(self.reading_file),
             "lock_path": str(self.lock),
+            "cli_dir": CLI_DIR,
             "default": {"stdout_file": str(R2_SUCCESS), **(default or {})},
             "calls": list(scripted),
         }
@@ -429,8 +442,8 @@ class RunnerHarness(unittest.TestCase):
     def state(self):
         return looplib.read_state(self.loop_dir)["state"]
 
-    def assert_no_lock(self):
-        self.assertFalse(self.lock.exists(), "the run lock was left behind")
+    def assert_lock_free(self):
+        self.assertTrue(looplib.is_stale(self.lock, 91), "the run lock is still held")
 
     def assert_nothing_launched(self):
         self.assertEqual(self.calls(), [])
@@ -525,7 +538,7 @@ class ActuatorInvocationTests(RunnerHarness):
         self.new_loop()
         self.assertEqual(self.iterate()[0], 0)
         (call,) = self.calls()
-        self.assertTrue(call["lock_exists"])
+        self.assertTrue(call["lock_held"])
         logged = self.cwd_log.read_text(encoding="utf-8").splitlines()
         self.assertGreaterEqual(len(logged), 2)
         for line in logged:
@@ -625,7 +638,7 @@ class RunRecordTests(RunnerHarness):
         sent = self.stdin_of(self.calls()[0]).decode("utf-8")
         self.assertTrue(any(sent.strip() == t.strip() for t in texts), "no prompt file")
         self.assertTrue(any('"total_cost_usd"' in t for t in texts), "no actuator output")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_change_judgment_rows(self):
         """Adversarial where: the runner judges on the value alone and calls
@@ -661,7 +674,7 @@ class GateTests(RunnerHarness):
         self.assertEqual(row.get("cost_usd", 0), 0)
         self.assertEqual(row["reading_before"], {"value": 10, "items_count": 3})
         self.assertIsNone(row["reading_after"])
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_daily_budget_gate_rows(self):
         """Adversarial where: the daily check is off by one at the exact fit
@@ -727,7 +740,7 @@ class GateTests(RunnerHarness):
                                      ["start", "off-set-point", "total-budget-spent"])
                     (row,) = self.new_run_rows()
                     self.assertEqual(row.get("cost_usd", 0), 0)
-                    self.assert_no_lock()
+                    self.assert_lock_free()
 
     def test_a_throttled_loop_runs_again_on_the_next_utc_day(self):
         """Adversarial where: throttled behaves like halted and never starts
@@ -799,7 +812,7 @@ class GateTests(RunnerHarness):
                 else:
                     self.assertEqual(len(self.calls()), 1)
                     self.assertEqual(self.state(), "idle")
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_invalid_reading_halts_without_launching(self):
         """Adversarial where: unparseable, valid:false, non-numeric, empty or
@@ -825,7 +838,7 @@ class GateTests(RunnerHarness):
                 self.assertEqual(len(self.run_rows()), 1)
                 reason = [r for r in self.ledger() if r.get("event") == "invalid-reading"][0]
                 self.assertTrue(str(reason.get("reason", "")).strip())
-                self.assert_no_lock()
+                self.assert_lock_free()
 
 
 class FailureAndLimitTests(RunnerHarness):
@@ -858,7 +871,7 @@ class FailureAndLimitTests(RunnerHarness):
                     self.assertEqual(row[key], value)
                 self.assertEqual(self.state(), "idle")
                 self.assertEqual(self.events()[-1], "failed")
-                self.assert_no_lock()
+                self.assert_lock_free()
         with self.subTest(name="binary that cannot launch"):
             self.new_loop()
             os.environ["COMPASS_CLAUDE_BIN"] = str(self.base / "no-such-binary")
@@ -867,7 +880,7 @@ class FailureAndLimitTests(RunnerHarness):
             self.assertEqual(row["outcome"], "failed")
             self.assertEqual(row["cost_usd"], full)
             self.assertEqual(self.state(), "idle")
-            self.assert_no_lock()
+            self.assert_lock_free()
 
     def test_consecutive_failure_limit_rows(self):
         """Adversarial where: the limit is hardcoded to 3 instead of read
@@ -897,7 +910,7 @@ class FailureAndLimitTests(RunnerHarness):
                 self.assertEqual(len(self.calls()), 1)
                 self.assertEqual(self.state(), "halted" if halts else "idle")
                 self.assertEqual(self.events()[-1], "failed-limit" if halts else "failed")
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_two_worsening_runs_in_a_row_halt(self):
         """Adversarial where: the second harmful run does not halt the loop
@@ -912,7 +925,7 @@ class FailureAndLimitTests(RunnerHarness):
         self.assertEqual(self.state(), "halted")
         self.assertEqual(self.run_rows()[1]["outcome"], "harmful")
         self.assertEqual(self.events()[-1], "harmful-limit")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_harmful_run_limit_rows(self):
         """Adversarial where: the limit is hardcoded to 2, the current harmful
@@ -984,7 +997,7 @@ class IsolationTests(RunnerHarness):
         self.assertEqual(row["outcome"], "failed")
         self.assertEqual(row["cost_usd"], 2.75)
         self.assertEqual(self.state(), "idle")
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_actuator_that_edits_the_controls_halts_the_loop(self):
         """Adversarial where: an actuator that rewrites loop.json (valid or
@@ -1014,7 +1027,7 @@ class IsolationTests(RunnerHarness):
                 self.assertNotIn("finished", events)
                 row = [r for r in self.run_rows() if r.get("run_id") != "forged"][-1]
                 self.assertEqual(row["cost_usd"], 0.0429617)
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_lock_is_released_in_every_resting_ending(self):
         """Adversarial where: an early return (done, halted, throttled, a
@@ -1036,17 +1049,18 @@ class IsolationTests(RunnerHarness):
                 self.new_loop(**kwargs)
                 self.iterate()
                 self.assertIn(self.state(), looplib.RESTING)
-                self.assert_no_lock()
+                self.assert_lock_free()
         with self.subTest(name="lock exists while the actuator runs"):
             self.new_loop()
             self.iterate()
-            self.assertTrue(self.calls()[0]["lock_exists"])
+            self.assertTrue(self.calls()[0]["lock_held"])
 
     def test_a_live_lock_refuses_the_run_and_survives_it(self):
         """Adversarial where: a second run starts while one is live, or the
-        refused run deletes the lock the live run still holds."""
+        refused run changes the lock the live run still holds."""
         self.new_loop()
         looplib.acquire_lock(self.lock, 91)
+        self.addCleanup(looplib.release_lock, self.lock)
         before = (self.lock.read_bytes(), files_under(self.loop_dir))
         code, _out, err = self.iterate(now=None)
         self.assertEqual(code, 1)
@@ -1058,8 +1072,8 @@ class IsolationTests(RunnerHarness):
         """Adversarial where: a loop found in a working state is refused
         forever, the crashed run is not charged its full budget, or the
         recovery happens after the new run has already started."""
-        stale = '{"pid": 1, "started": 1000.0}'
-        rows = [("no lock file", None), ("stale lock file", stale)]
+        free = '{"pid": 1, "started": 1000.0}'
+        rows = [("no lock file", None), ("free lock file", free)]
         for name, lock_text in rows:
             with self.subTest(name=name):
                 self.new_loop(
@@ -1079,7 +1093,7 @@ class IsolationTests(RunnerHarness):
                 events = self.events()
                 self.assertIn("crash-recovered", events)
                 self.assertLess(events.index("crash-recovered"), events.index("start"))
-                self.assert_no_lock()
+                self.assert_lock_free()
 
 
 class ControllerTests(RunnerHarness):
@@ -1124,7 +1138,7 @@ class ControllerTests(RunnerHarness):
                 self.assert_nothing_launched()
                 self.assertEqual(self.state(), "halted")
                 self.assertEqual(self.events()[-1], "nothing-selected")
-                self.assert_no_lock()
+                self.assert_lock_free()
 
     def test_command_controller_output_is_the_control_signal(self):
         """Adversarial where: the command controller's output is ignored in
@@ -1179,7 +1193,7 @@ class RefusalAndDryRunTests(RunnerHarness):
         self.assertIn(ITEMS[0], out)
         self.assert_nothing_launched()
         self.assertEqual(files_under(self.loop_dir), before)
-        self.assert_no_lock()
+        self.assert_lock_free()
 
     def test_dry_run_prints_exactly_the_prompt_a_real_run_sends(self):
         """Adversarial where: the dry run assembles a different prompt than
@@ -1193,7 +1207,7 @@ class RefusalAndDryRunTests(RunnerHarness):
         self.assertEqual((self.loop_dir / "state.json").read_bytes(), state_before)
         self.assertEqual((self.loop_dir / "ledger.jsonl").read_bytes(), ledger_before)
         self.assertEqual([r for r in self.run_rows() if r["run_id"] != "RUN-1"], [])
-        self.assert_no_lock()
+        self.assert_lock_free()
         self.assertEqual(self.iterate()[0], 0)
         sent = self.stdin_of(self.calls()[0]).decode("utf-8")
         self.assertIn(sent, out)

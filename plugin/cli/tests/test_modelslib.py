@@ -68,7 +68,7 @@ class BuiltinResolutionTests(unittest.TestCase):
 
     def test_unknown_host_all_tiers_inherit(self):
         for agent in modelslib.DEFAULT_ROSTER:
-            model, _effort, _source = resolve(agent, host="kimi-code")
+            model, _effort, _source = resolve(agent, host="no-such-host")
             self.assertEqual(model, "inherit", agent)
 
 

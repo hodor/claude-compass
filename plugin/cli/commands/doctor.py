@@ -38,8 +38,12 @@ import importlib.util
 import json
 import re
 import sys
+from collections import Counter
 
 import capturelib
+import convlib
+import hostlib
+import routinglib
 import vaultlib
 from commands import drift, retention, unit_check
 
@@ -285,6 +289,121 @@ def _hooks_checks(project_root):
             "so this is informational, not a defect",
         ))
     return checks
+
+
+CONVENTION_TOOLS = ("Read", "Edit", "Write", "MultiEdit")
+CONVENTION_HOOK_FILES = {
+    "claude-code": ".claude/settings.json",
+    "dsh": ".dsh/hooks.json",
+}
+
+
+def _collect_convention_tools(data):
+    """Collect tools covered by PostToolUse convention command matchers."""
+    hooks = data.get("hooks")
+    groups = hooks.get("PostToolUse") if isinstance(hooks, dict) else None
+    covered = set()
+    if not isinstance(groups, list):
+        return covered
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        entries = group.get("hooks")
+        if not isinstance(entries, list) or not any(
+            isinstance(entry, dict) and entry.get("type") == "command"
+            and isinstance(entry.get("command"), str)
+            and "conventions --hook" in entry["command"].replace('"', "").replace("'", "")
+            for entry in entries
+        ):
+            continue
+        matcher = group.get("matcher", "")
+        if not isinstance(matcher, str):
+            continue
+        if matcher in ("", "*"):
+            covered.update(CONVENTION_TOOLS)
+            continue
+        try:
+            pattern = re.compile(matcher)
+        except re.error:
+            continue
+        covered.update(tool for tool in CONVENTION_TOOLS if pattern.fullmatch(tool))
+    return covered
+
+
+def _check_convention_store(vault_root, hook_registered):
+    """Compare stored index bullets with the active entries without writing."""
+    name = "conventions store"
+    store = convlib.store_dir(vault_root)
+    if not store.is_dir():
+        return Check(name, FAIL if hook_registered else WARN,
+                     f"{store} is missing", "run /compass:setup to seed the store")
+
+    entries, errors = convlib.load_store(vault_root)
+    by_id = {}
+    for entry in entries:
+        by_id.setdefault(entry["id"], []).append(entry["path"])
+    for conv_id, paths in by_id.items():
+        if len(paths) > 1:
+            errors.append(f"duplicate {conv_id}: {', '.join(paths)}")
+    if errors:
+        return Check(name, FAIL, _one_line("; ".join(errors)),
+                     "repair the named convention entries, then run `compass sync`")
+
+    active = [entry for entry in entries if entry["status"] == "active"]
+    path = store / "index.md"
+    fix = "run `compass sync` to regenerate the conventions index"
+    if not path.is_file():
+        return Check(name, FAIL, f"{path} is missing; {len(active)} active", fix)
+    try:
+        text = vaultlib.read_vault_text(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return Check(name, FAIL, f"{path} is unreadable: {_one_line(exc)}", fix)
+    expected = Counter(convlib.render_identity_line(entry) for entry in active)
+    actual = Counter(line for line in text.splitlines() if line.lstrip().startswith("- "))
+    missing = list((expected - actual).elements())
+    extra = list((actual - expected).elements())
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append("missing: " + "; ".join(missing))
+        if extra:
+            parts.append("extra: " + "; ".join(extra))
+        return Check(name, FAIL, _one_line(f"{path} is stale; " + "; ".join(parts)), fix)
+    return Check(name, OK, f"{len(active)} active; index matches")
+
+
+def _check_conventions(vault_root, project_root):
+    """Check the store and hook coverage for each effective supported host."""
+    hosts = hostlib.effective_hosts(vault_root)
+    problems, registered = [], []
+    hook_registered = False
+    for host, relative_path in CONVENTION_HOOK_FILES.items():
+        if host not in hosts:
+            continue
+        path = project_root / relative_path
+        try:
+            data, error = _load_json_best_effort(path)
+        except OSError as exc:
+            data, error = {}, str(exc)
+        covered = _collect_convention_tools(data)
+        hook_registered = hook_registered or bool(covered)
+        missing = [tool for tool in CONVENTION_TOOLS if tool not in covered]
+        if error:
+            problems.append(f"{host}: {path} is unreadable: {_one_line(error)}")
+        elif missing:
+            problems.append(
+                f"{host}: {path} lacks PostToolUse conventions --hook for {', '.join(missing)}")
+        else:
+            registered.append(host)
+    if problems:
+        status = FAIL if convlib.store_dir(vault_root).is_dir() else WARN
+        hook_check = Check("conventions automatic step", status, "; ".join(problems),
+                           "run /compass:update to register the conventions automatic step")
+    else:
+        detail = (f"{', '.join(registered)}: {', '.join(CONVENTION_TOOLS)} registered"
+                  if registered else "no effective host supports the conventions hook")
+        hook_check = Check("conventions automatic step", OK, detail)
+    return [_check_convention_store(vault_root, hook_registered), hook_check]
 
 
 def _cli_completeness_check(project_root):
@@ -670,6 +789,52 @@ def _review_editor_check(vault_root):
     return Check("review editor", *reviewlib.editor_report(vault_root))
 
 
+FAMILY_WARN_FIX = (
+    "install a Compass automatic step for the {family} CLI and show that the "
+    "guard denies a call there before enabling it (see the clearance table in "
+    "routinglib)"
+)
+
+
+def _family_checks(vault_root):
+    """One row per model family the routing policy orders, cheapest first:
+    the family, its CLI path or `absent`, whether the project enables it,
+    whether the shipped clearance table clears it for work that writes, and
+    the one-line reason. An enabled family whose CLI is absent is named
+    absent and is not a WARN. An enabled family the clearance table does not
+    clear is a WARN naming the missing guard, because its CLI carries no
+    Compass automatic step the guard could deny through. A disabled family is
+    OK. Read-only."""
+    try:
+        policy, warnings = routinglib.load_policy(vault_root)
+        rows = routinglib.clearance_rows(policy)
+    except Exception as exc:
+        return [Check("model families", WARN,
+                      f"routing policy scan failed: {_flatten(exc)}")]
+    checks = []
+    for index, row in enumerate(rows):
+        family = row["family"]
+        cli = row["cli"]
+        enabled = bool(row["enabled"])
+        cleared = bool(row["cleared"])
+        detail = (
+            f"{family}: CLI {cli or 'absent'}; "
+            f"{'enabled' if enabled else 'disabled'}; "
+            f"{'cleared' if cleared else 'not cleared'}; {row['reason']}")
+        if index == 0 and warnings:
+            detail += "".join(f"; {_one_line(warning)}" for warning in warnings)
+        if enabled and cli is None:
+            status, fix = OK, None
+            detail += "; not on PATH, so dispatch leaves it out of the choice"
+        elif enabled and not cleared:
+            status = WARN
+            fix = FAMILY_WARN_FIX.format(family=family)
+        else:
+            status, fix = OK, None
+        checks.append(Check(f"family {family}", status, detail, fix))
+    return checks
+
+
 def _run_checks():
     try:
         vault_root = vaultlib.find_vault_root()
@@ -679,6 +844,7 @@ def _run_checks():
     project_root = vault_root.parent
     checks = [_plugin_yaml_check(vault_root)]
     checks.extend(_hooks_checks(project_root))
+    checks.extend(_check_conventions(vault_root, project_root))
     checks.append(_cli_completeness_check(project_root))
     checks.append(_dir_check(
         "agents", project_root / ".claude" / "agents",
@@ -698,6 +864,7 @@ def _run_checks():
     checks.extend(_review_surface_checks(vault_root))
     checks.append(_review_editor_check(vault_root))
     checks.extend(_host_checks(vault_root, project_root))
+    checks.extend(_family_checks(vault_root))
     return checks
 
 

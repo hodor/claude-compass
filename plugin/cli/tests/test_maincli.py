@@ -1,5 +1,6 @@
 """Tests for CLI dispatch and the never-exit-2 policy."""
 
+import errno
 import io
 import os
 import sys
@@ -11,6 +12,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import maincli  # noqa: E402
 
 ALL_COMMANDS = [name for name, _ in maincli.COMMAND_SPECS]
+
+
+class _FailingOutput(io.StringIO):
+    """stdout whose every write fails with a fixed OSError."""
+
+    def __init__(self, number, message):
+        super().__init__()
+        self._number = number
+        self._message = message
+
+    def write(self, text):
+        raise OSError(self._number, self._message)
 
 
 class HelpTests(unittest.TestCase):
@@ -113,6 +126,47 @@ class ExitCodePolicyTests(unittest.TestCase):
         self.assertNotIn(b"Broken pipe", err)
         self.assertNotIn(b"BrokenPipeError", err)
         self.assertEqual(bugs.load_all(tmp / ".compass"), [])
+
+    def test_an_output_write_that_lost_its_reader_is_not_a_crash(self):
+        """Adversarial where: a Windows pipe reports its closed reader as
+        OSError EINVAL, which a BrokenPipeError handler does not match, so the
+        report is captured as a crash instead of ending the output quietly."""
+        captured = []
+        original_capture = maincli._try_capture
+        original_dispatch = maincli.dispatch
+        maincli._try_capture = lambda command, exc: captured.append((command, exc))
+        maincli.dispatch = lambda name, args: sys.stdout.write("report\n" * 1000)
+        err = io.StringIO()
+        try:
+            with redirect_stdout(_FailingOutput(errno.EINVAL, "Invalid argument")), \
+                    redirect_stderr(err):
+                code = maincli.main(["placement", "--hints"])
+        finally:
+            maincli.dispatch = original_dispatch
+            maincli._try_capture = original_capture
+        self.assertEqual(captured, [])
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(code, 1)
+
+    def test_an_output_error_that_is_not_a_gone_reader_is_still_reported(self):
+        """Adversarial where: treating every output OSError as a gone reader
+        would hide a real failure such as a full disk on a redirected file."""
+        captured = []
+        original_capture = maincli._try_capture
+        original_dispatch = maincli.dispatch
+        maincli._try_capture = lambda command, exc: captured.append((command, exc))
+        maincli.dispatch = lambda name, args: sys.stdout.write("report\n")
+        err = io.StringIO()
+        try:
+            with redirect_stdout(_FailingOutput(errno.ENOSPC, "No space left on device")), \
+                    redirect_stderr(err):
+                code = maincli.main(["placement", "SPEC-001"])
+        finally:
+            maincli.dispatch = original_dispatch
+            maincli._try_capture = original_capture
+        self.assertEqual(len(captured), 1)
+        self.assertIn("No space left on device", err.getvalue())
+        self.assertEqual(code, 1)
 
     def test_help_flag_prints_the_command_usage_and_returns_0(self):
         # `compass sessions --help` and `compass clone --help` answered

@@ -7,7 +7,7 @@ visual md interface and wait for the verdict.
 
 `review <file>...` writes one request (see `reviewlib`) for the files in the
 order given, delivers it to the review surface selected for the vault (see
-`reviewlib.selected_surface` and `review_surfaces`), and waits. Every file must be committed, sit in the same
+`reviewlib.selected_surface` and `review_surfaces`), and waits. Every file must be committed or ignored by git, sit in the same
 `.compass` vault and the same git repository, and be shown by the same
 surface; the first file that fails names the refusal. A repeated path counts
 once. With several files the request also carries `session` (the
@@ -80,10 +80,19 @@ with nothing left to hand on, prints a message on stderr and exits 1.
 
 `compass review --close <id>` closes the review by writing the empty
 `<id>.closed` beside its request; nothing is removed. Its waiters end with
-`closed <id>` and the surface drops the review. An id that names no review
-prints a message on stderr and exits 1.
+`closed <id>` and the surface drops the review. A review with a document the
+human has not answered stays open: the command names those documents on
+stderr and exits 1. An id that names no review prints a message on stderr and
+exits 1.
 
-A document goes out only when it is committed: one with uncommitted changes,
+A new review of a document still unanswered in a several-document review
+moves only that document: `<id>.moved.<i>` marks it settled there, and the
+review's other documents stay open.
+
+A document goes out when it is committed, and a document git ignores goes out
+as it is, since an ignored path has no commit of its own and cannot acquire
+one the normal way; the request then records HEAD as the commit its report
+diffs against. One with uncommitted changes, one untracked and not ignored,
 one outside a git repository, a repository with no commits, and a machine
 without git all print `not configured: <why>`.
 
@@ -309,8 +318,13 @@ def _close(request_id):
     except FileNotFoundError:
         sys.stderr.write("compass review: no .compass vault found\n")
         return 1
-    if not reviewlib.close(vault, request_id):
+    waiting = reviewlib.close(vault, request_id)
+    if waiting is None:
         sys.stderr.write(f"compass review: no review with id {request_id!r}\n")
+        return 1
+    if waiting:
+        sys.stderr.write(f"compass review: review {request_id} stays open; the human has not "
+                         f"answered {', '.join(map(_one_line, waiting))}\n")
         return 1
     return 0
 
@@ -470,6 +484,7 @@ def _print_open(request, request_path, documents):
     on: unanswered, answered but not handed on, or with a revision not handed
     on. Nothing is printed once the review is closed."""
     handed = reviewlib.handed_indexes(request_path, request) - reviewlib.untaken_revisions(request_path, request)
+    handed |= reviewlib.moved_indexes(request_path, request)
     waiting = [rel for i, (rel, _) in enumerate(documents) if i not in handed]
     if waiting and Path(request_path).exists():
         print(f"still open {request['id']}: {', '.join(waiting)}", flush=True)
@@ -663,10 +678,14 @@ def run(args):
         print(f"not configured: {exc}")
         return 1
 
-    # A newer request for a document replaces the pending one; its waiter
-    # sees the request file gone and reports it withdrawn.
+    # A newer request for a document replaces the pending one. A one-document
+    # request is withdrawn, and its waiter reports it withdrawn; in a
+    # several-document request only that document moves to the new review,
+    # and the others stay open.
     for document in documents:
         while (older := reviewlib.under_review(compass_vault, document)) is not None:
+            if reviewlib.move_out(compass_vault, older, document):
+                continue
             if not reviewlib.cancel(compass_vault, older.get("id")):
                 break
         for path, _ in reviewlib.open_answered(compass_vault, document):

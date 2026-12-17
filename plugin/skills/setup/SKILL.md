@@ -19,7 +19,7 @@ Sets up Compass in a project for the first time:
 6. Proposes CLAUDE.md additions - human approves before any write.
 7. Kicks off vision capture for new projects.
 
-Updating an existing install is a separate command: **`/compass:update`** - it pulls the latest from GitHub, refreshes `.claude/`, and leaves the vault untouched. This skill is for first-time setup only.
+Use **`/compass:update`** to refresh an existing install from GitHub and regenerate its conventions index.
 
 ## Modes
 
@@ -81,17 +81,14 @@ done
 echo "Skills copied: $(ls -d .claude/skills/*/ | wc -l) directories"
 
 # CLI (the compass binary the PostToolUse hook runs; makes the project self-contained)
-rm -rf .claude/cli
-cp -r "$PLUGIN_ROOT/cli" .claude/cli
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/cli" .claude/cli
 echo "CLI copied: $(ls .claude/cli/commands/*.py | wc -l) command modules"
 
 # The Compass Review Obsidian plugin (copied into the vault by `compass review --editor obsidian`, step 4b)
-rm -rf .claude/obsidian
-cp -r "$PLUGIN_ROOT/obsidian" .claude/obsidian
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/obsidian" .claude/obsidian
 
 # The Compass Review extension for VS Code and Cursor (its .vsix is installed into the editor by `compass review --editor`, step 4b)
-rm -rf .claude/vscode
-cp -r "$PLUGIN_ROOT/vscode" .claude/vscode
+python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/vscode" .claude/vscode
 
 # The PostToolUse hook runs the CLI via `python3` if present, else `python`
 # (python3 is canonical on POSIX; Windows often only has `python`). Verify one exists.
@@ -116,6 +113,18 @@ Run as one Bash call. Verify 13 agents, 4 rules files, and that `.claude/cli/com
 After this, the project is self-contained - anyone who clones gets agents, skills, and rules without installing the plugin.
 
 `compass apply-models` writes the model policy (which model and effort each agent runs on) into the copied agent frontmatter. The defaults ship in the CLI; a project retunes them via `.compass/meta/models.yaml` (remap a tier or pin a single agent), then re-runs `compass apply-models`. Claude Code hot-reloads `.claude/agents/`, so a re-apply takes effect without restarting the session. Inspect the resolved roster with `compass models`. The host env var `CLAUDE_CODE_SUBAGENT_MODEL`, when set, overrides all subagent frontmatter and masks the table.
+
+#### The cost order across model families
+
+`.compass/meta/models.yaml` also carries an optional `routing:` block, which sets the order `compass dispatch` walks when it runs one agent task on the cheapest model family that fits:
+
+```yaml
+routing:
+  order: [deepseek, kimi, gemini, chatgpt, claude]
+  enabled: [deepseek, claude]
+```
+
+`order` is the cost order, cheapest first, and `enabled` is the set this project lets dispatch run. Omit the block to keep the shipped policy shown above. `compass dispatch --explain <agent> --task TASK-NNN --plan <plan file>` prints the starting family, its resolved model and the reason, and runs nothing. `compass doctor` prints one row per family naming its CLI path or `absent`, whether the project enables it, whether it is cleared for work that writes, and the reason. Kimi, Gemini and ChatGPT ship named in the order but switched off. None is cleared for work that writes. `doctor` warns when a project enables a present family without that clearance. A malformed `routing:` block falls back to the shipped policy with one warning.
 
 **Record the plugin source.** After the copy succeeds, write `.compass/meta/plugin.yaml`:
 
@@ -147,6 +156,10 @@ Never batch several questions in one message or one call. Refreshing an existing
 ### 2b. Hooks and permissions
 
 Hooks install as a manifest at `.claude/hooks/hooks.json`, then get registered into `.claude/settings.json`, which is where Claude Code actually reads hooks from. Permissions also go in `.claude/settings.json`.
+
+After the merge below, verify a PostToolUse entry containing `conventions --hook` in `.claude/settings.json`.
+Check that its matcher covers Read, Edit, Write and MultiEdit.
+Report the result in the setup report.
 
 ```bash
 # Hooks manifest: PostToolUse runs `compass sync`, Stop runs `compass
@@ -190,6 +203,7 @@ Then write the permission allowlist into the same `.claude/settings.json`. The J
   plans/
   decisions/
   lessons/
+  conventions/              # project convention entries and generated index
   handoffs/
   prs/
   loops/                    # control loops, one LOOP-NNN-name/ folder each
@@ -197,6 +211,19 @@ Then write the permission allowlist into the same `.claude/settings.json`. The J
 ```
 
 Setup does NOT create `vision.md` - `/compass:vision` does that. Setup does NOT create specs - `/compass:spec` does that. Setup does NOT create a counter file - numbering is computed JIT from the filesystem. Setup does NOT create `meta/models.yaml` - it is the optional model-policy override (see step 2), added only when a project retunes the defaults.
+
+Create `.compass/conventions/` as an empty folder.
+Run `compass sync` once to generate `.compass/conventions/index.md` from the empty store.
+Leave convention entry files and rule frontmatter unwritten.
+
+```bash
+mkdir -p .compass/conventions
+if command -v python3 >/dev/null 2>&1; then
+  python3 .claude/cli/compass sync
+else
+  python .claude/cli/compass sync
+fi
+```
 
 `lessons-catalog.yaml`:
 ```yaml
@@ -242,6 +269,7 @@ A repository that already has commits is left as it is. When the commit fails be
 3. Human approves line by line.
 4. Execute approved migrations.
 5. Update `index.md`.
+6. Seed a missing `.compass/conventions/` folder and run `compass sync` as in step 3A.
 
 ### 4. Propose CLAUDE.md addition
 
@@ -341,6 +369,8 @@ Only skip vision if the human explicitly requests it.
 
 ## Output format
 
+List the conventions hook registration and the generated conventions index among the installed items.
+
 ```markdown
 ## Setup Report
 
@@ -354,6 +384,8 @@ New project / Existing project with N existing documents
 - [x] git repository with a first commit
 - [x] review editor set (`review_editor` in plugin.yaml)
 - [x] Hooks registered in .claude/settings.json
+- [x] conventions --hook registered for Read, Edit, Write and MultiEdit
+- [x] .compass/conventions/index.md generated by compass sync
 - [x] compass doctor: 0 FAIL
 
 ### Review editor
