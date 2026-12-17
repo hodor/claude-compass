@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cache layout study</title>
+<style>
+.slide{display:none}
+.slide.on{display:block}
+</style>
+</head>
+<body>
+<nav><a href="#s-overview">Overview</a> <a href="#s-sources">Sources</a></nav>
+
+<section class="slide on" data-slide-id="s-overview">
+<article data-card-id="c-overview" data-part="overview" data-src="page@{COMMIT}:3,4,7,8">
+<h2>You decide which cache layout the nightly import should use.</h2>
+<svg id="pic-overview" role="img" aria-label="Two boxes labelled flat and nested" viewBox="0 0 40 20"><title>Two boxes labelled flat and nested</title><rect x="1" y="1" width="16" height="16"/><rect x="22" y="1" width="16" height="16"/></svg>
+<p>Which layout reads faster for the nightly import?</p>
+<p>The flat layout read 400 files in 12 seconds. [guess: the disk was idle]</p>
+<p>The nested layout read the same files in 31 seconds. [guess]</p>
+</article>
+</section>
+
+<section class="slide" data-slide-id="s-question">
+<article data-card-id="c-question" data-part="question" data-src="page@{COMMIT}:3-4">
+<h2>The study asks which cache layout reads faster for the nightly import.</h2>
+<svg id="pic-question" role="img" aria-label="A question mark beside two boxes" viewBox="0 0 40 20"><title>A question mark beside two boxes</title><rect x="1" y="1" width="16" height="16"/><rect x="22" y="1" width="16" height="16"/></svg>
+<p>Section: Question</p>
+</article>
+</section>
+
+<section class="slide" data-slide-id="s-finding">
+<article data-card-id="c-finding" data-part="finding" data-src="page@{COMMIT}:6-8">
+<h2>The flat layout read 400 files in 12 seconds while the nested layout took 31 seconds.</h2>
+<svg id="pic-finding" role="img" aria-label="The flat layout points to a faster read than the nested layout" viewBox="0 0 40 20"><title>The flat layout points to a faster read than the nested layout</title><g class="node" id="node-flat"><rect x="1" y="1" width="12" height="12"/></g><g class="node" id="node-nested"><rect x="26" y="1" width="12" height="12"/></g><g class="edge" id="edge-compare"><line x1="13" y1="7" x2="26" y2="7"/></g></svg>
+<p>Section: Findings</p>
+<p><strong>What was done.</strong> We timed both layouts on the same 400 files.</p>
+<p><strong>What was found.</strong> The flat layout took 12 seconds and the nested layout took 31 seconds, so the flat layout is about 2.6 times faster.</p>
+<p><strong>Why it matters to this project.</strong> The nightly import must finish inside its time window.</p>
+</article>
+</section>
+
+<section class="slide" data-slide-id="s-idea">
+<article data-card-id="c-idea" data-part="idea" data-src="page@{COMMIT}:10-11">
+<h2>A packed archive layout could read faster than both layouts.</h2>
+<svg id="pic-idea" role="img" aria-label="A single box holding many small boxes" viewBox="0 0 40 20"><title>A single box holding many small boxes</title><rect x="1" y="1" width="38" height="18"/></svg>
+<p>Section: Ideas</p>
+</article>
+</section>
+
+<section class="slide" data-slide-id="s-sources">
+<article data-card-id="c-sources" data-part="sources" data-src="page@{COMMIT}:13-14">
+<h2>The benchmark log of the nightly import holds the raw timings.</h2>
+<svg id="pic-sources" role="img" aria-label="A page of timings" viewBox="0 0 40 20"><title>A page of timings</title><rect x="8" y="1" width="24" height="18"/></svg>
+<p>Section: Sources</p>
+</article>
+</section>
+
+<script>
+var slides = document.querySelectorAll(".slide");
+for (var i = 0; i < slides.length; i += 1) {
+  slides[i].setAttribute("data-position", String(i));
+}
+</script>
+</body>
+</html>
