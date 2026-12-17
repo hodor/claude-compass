@@ -525,5 +525,101 @@ class UnderReviewSendRoundTests(GuardFixture):
         self.assertEqual(decisions(), (0, "deny", main_agent), "after done")
 
 
+class UnderReviewSendRoundHolesTests(GuardFixture):
+    """A send round opens the documents of the one review whose send was
+    handed on, for a subagent, until Compass reports done; the files that open
+    it are the surface's and the waiter's, never a subagent's."""
+
+    def setUp(self):
+        super().setUp()
+        (self.vault / ".obsidian").mkdir()
+        (self.vault / "plans").mkdir()
+        self.listed = [self.vault / "plans" / "PLAN-001-z.md",
+                       self.vault / "specs" / "SPEC-001-x.md",
+                       self.vault / "specs" / "SPEC-002-y.md"]
+        self.rels = [path.relative_to(self.vault).as_posix() for path in self.listed]
+        for path in self.listed:
+            path.write_text("# T\n\nbody\n", encoding="utf-8")
+        self.review_dir = self.vault / "tmp" / "review"
+        self.review_dir.mkdir(parents=True)
+        self.write_request("r7", self.rels)
+
+    def write_request(self, rid, rels):
+        request = {"id": rid, "surface": "obsidian", "file": rels[0], "title": None, "return": True,
+                   "commit": "abc", "revisable": True}
+        if len(rels) > 1:
+            request["files"] = [{"file": rel, "why": None} for rel in rels]
+        (self.review_dir / f"{rid}.request.json").write_text(json.dumps(request), encoding="utf-8")
+
+    def send(self, rid, n, taken):
+        (self.review_dir / f"{rid}.send.{n}.json").write_text(
+            json.dumps(make_send_body(rid, n, 0, self.rels[0])), encoding="utf-8")
+        if taken:
+            (self.review_dir / f"{rid}.send.{n}.taken").write_bytes(b"")
+
+    def report(self, rid, state):
+        status = {"state": state, "text": "the note changes", "step": None, "of": None}
+        for index, rel in enumerate(self.rels):
+            (self.review_dir / f"{rid}.notes.{index}.json").write_text(
+                json.dumps(make_notes_body(rid, index, rel, [make_note("n1")], status=status)), encoding="utf-8")
+
+    def edit(self, path):
+        rel = path.relative_to(self.project).as_posix()
+        return self.decide("Edit", {"file_path": rel, "old_string": "body", "new_string": "BODY"})
+
+    def test_a_second_round_opens_the_documents_as_soon_as_its_send_is_taken(self):
+        """Adversarial where: the status `done` of the first round stays in the
+        notes file, so the second round's taken send opens nothing until
+        Compass reports `working` again, and the subagent asked to answer the
+        second send is refused its first edit."""
+        self.send("r7", 1, taken=True)
+        self.report("r7", "done")
+        self.assert_denied(self.edit(self.listed[1]), "under review")
+        self.send("r7", 2, taken=True)
+        for path in self.listed:
+            with self.subTest(path.name):
+                self.assert_allowed(self.edit(path))
+
+    def test_a_taken_marker_without_a_whole_send_opens_nothing(self):
+        """Adversarial where: a `.taken` marker alone, or beside a send that is
+        torn, has a string for `n` or an index that is not a whole number,
+        counts as a handed-on send and opens the documents."""
+        rows = {"marker alone": None,
+                "torn send": '{"id": "r7", "n": 2, "ind',
+                "n is a string": json.dumps({"id": "r7", "n": "3", "index": 0, "file": self.rels[0], "at": "t"}),
+                "index is a bool": json.dumps({"id": "r7", "n": 4, "index": True, "file": self.rels[0], "at": "t"})}
+        for number, (name, body) in enumerate(rows.items(), 1):
+            with self.subTest(name):
+                (self.review_dir / f"r7.send.{number}.taken").write_bytes(b"")
+                if body is not None:
+                    (self.review_dir / f"r7.send.{number}.json").write_text(body, encoding="utf-8")
+                self.assert_denied(self.edit(self.listed[1]), "under review")
+
+    def test_a_subagent_cannot_open_its_own_round_by_writing_a_send_or_its_marker(self):
+        """Adversarial where: the send file and its `.taken` marker sit in
+        `.compass/tmp/`, which the guard leaves open, so a subagent writes both
+        with the Write tool and then edits the document the human is
+        reviewing."""
+        body = json.dumps(make_send_body("r7", 1, 0, self.rels[0]))
+        rows = {"the send file": ("r7.send.1.json", body), "the taken marker": ("r7.send.1.taken", "x")}
+        for name, (file, content) in rows.items():
+            with self.subTest(name):
+                self.assert_denied(self.decide("Write", {"file_path": str(self.review_dir / file),
+                                                         "content": content}))
+
+    def test_a_document_a_newer_review_took_over_is_not_opened_by_the_older_reviews_round(self):
+        """Adversarial where: the older review's round opens every document it
+        ever listed, so the document now waiting on the human in a newer
+        review is edited under him; the older review's other documents are
+        still open."""
+        self.send("r7", 1, taken=True)
+        self.report("r7", "working")
+        (self.review_dir / "r7.moved.1").write_bytes(b"")
+        self.write_request("r9", [self.rels[1]])
+        self.assert_denied(self.edit(self.listed[1]), "r9")
+        self.assert_allowed(self.edit(self.listed[0]))
+        self.assert_allowed(self.edit(self.listed[2]))
+
+
 if __name__ == "__main__":
     unittest.main()

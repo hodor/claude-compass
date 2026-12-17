@@ -1,6 +1,10 @@
 """`compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S]
 [--no-wait]` and `compass review --status`, `compass review --wait <id>`,
 `compass review --cancel <id>`, `compass review --close <id>`,
+`compass review --reply <id> <note> <text>`,
+`compass review --progress <id> working|done <text> [--step K --of M]`,
+`compass review --tour <id> <steps.json>`,
+`compass review --propose-move <id> <note> <card-id>`,
 `compass review --install` and
 `compass review --editor <name>` - put documents in front of the human in a
 visual md interface and wait for the verdict.
@@ -84,6 +88,28 @@ with nothing left to hand on, prints a message on stderr and exits 1.
 human has not answered stays open: the command names those documents on
 stderr and exits 1. An id that names no review prints a message on stderr and
 exits 1.
+
+Notes travel through the files beside the request (the shapes are in
+`reviewlib`). A waiter that finds a send (`<id>.send.<n>.json`) whose
+document's notes file is whole hands it on and ends, the review staying open:
+`sent <id> <n>: <file>: <N> open notes`, then per open note a line
+`note <note-id> <kind> card "<card title>": "<quoted text>"` and an indented
+line with the note's last message; it writes `<id>.send.<n>.taken`. A send
+whose notes file is not yet whole stays for a later look. An answer or a
+revision is handed on first. With a verdict or an answer, one
+`note ...` line per note of the answered documents that is not deleted
+follows the printed documents (a resolved note ends `(resolved)`); a review
+with no notes file prints as before.
+
+Compass's side: `--reply <id> <note> <text>` adds a message from Compass to
+the note; `--progress <id> working|done <text> [--step K --of M]` stores the
+status in every notes file of the review (a send round ends at `done`);
+`--tour <id> <steps.json>` stores the steps, a JSON list of `{"note", "text"}`,
+refusing the whole tour when a step runs past two sentences or names no note;
+`--propose-move <id> <note> <card-id>` asks in the note whether it should move,
+leaving its anchor. Each exits 0 when written and 1, with a message on stderr
+and nothing changed, for an unknown review or note, a state other than
+working or done, or a refused tour.
 
 A new review of a document still unanswered in a several-document review
 moves only that document: `<id>.moved.<i>` marks it settled there, and the
@@ -187,6 +213,10 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --wait <id> [--timeout S]\n"
          "       compass review --cancel <id>\n"
          "       compass review --close <id>\n"
+         "       compass review --reply <id> <note> <text>\n"
+         "       compass review --progress <id> <working|done> <text> [--step K --of M]\n"
+         "       compass review --tour <id> <steps.json>\n"
+         "       compass review --propose-move <id> <note> <card-id>\n"
          "       compass review --install [--selected]\n"
          "       compass review --editor <obsidian|vscode|cursor>\n")
 
@@ -194,7 +224,8 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
 def _parse(args):
     opts = {"files": [], "whys": [], "title": None, "timeout": None, "wait": True,
             "status": False, "install": False, "cancel": None, "rewait": None, "close": None,
-            "editor": None, "selected": False}
+            "editor": None, "selected": False, "reply": None, "progress": None,
+            "tour": None, "propose": None, "step": None, "of": None}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -219,6 +250,22 @@ def _parse(args):
                 raise ValueError("--wait needs a request id")
             i += 1
             opts["rewait"] = args[i]
+        elif arg in ("--reply", "--progress", "--tour", "--propose-move"):
+            width = {"--reply": 3, "--progress": 3, "--tour": 2, "--propose-move": 3}[arg]
+            if i + width >= len(args):
+                raise ValueError(f"{arg} needs {width} values")
+            key = {"--reply": "reply", "--progress": "progress", "--tour": "tour",
+                   "--propose-move": "propose"}[arg]
+            opts[key] = args[i + 1:i + 1 + width]
+            i += width
+        elif arg in ("--step", "--of"):
+            if i + 1 >= len(args):
+                raise ValueError(f"{arg} needs a number")
+            i += 1
+            try:
+                opts[arg[2:]] = int(args[i])
+            except ValueError:
+                raise ValueError(f"{arg} needs a whole number, got {args[i]!r}")
         elif arg == "--editor":
             if i + 1 >= len(args):
                 raise ValueError("--editor needs an editor name")
@@ -247,9 +294,13 @@ def _parse(args):
             opts["files"].append(arg)
         i += 1
     modes = [opts["status"], opts["install"], opts["cancel"] is not None, opts["rewait"] is not None,
-             opts["editor"] is not None, opts["close"] is not None]
+             opts["editor"] is not None, opts["close"] is not None, opts["reply"] is not None,
+             opts["progress"] is not None, opts["tour"] is not None, opts["propose"] is not None]
     if sum(modes) > 1:
-        raise ValueError("--status, --cancel, --close, --install, --wait and --editor are separate runs")
+        raise ValueError("--status, --cancel, --close, --install, --wait, --editor, --reply, --progress, "
+                         "--tour and --propose-move are separate runs")
+    if (opts["step"] is not None or opts["of"] is not None) and opts["progress"] is None:
+        raise ValueError("--step and --of go with --progress")
     if opts["rewait"] is not None and (opts["files"] or opts["whys"] or opts["title"] is not None or not opts["wait"]):
         raise ValueError("--wait takes the request id and --timeout only")
     if opts["selected"] and not opts["install"]:
@@ -386,15 +437,45 @@ def _print_changes(root, commit, show, skip):
 
 
 def _print_document(rel, path, newline):
+    """Print the document under its header; True when what was printed ends
+    on a line break."""
     print(f"--- {rel} as the human left it ---")
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         print(f"(the document can no longer be read: {exc})")
-        return
+        return True
     print(text, end="")
     if newline and text and not text.endswith("\n"):
         print()
+        return True
+    return not text or text.endswith("\n")
+
+
+def _note_line(note):
+    anchor = note.get("anchor") if isinstance(note.get("anchor"), dict) else {}
+    return (f'note {_one_line(note.get("id", ""))} {_one_line(note.get("kind", ""))} '
+            f'card "{_one_line(anchor.get("card", ""))}": "{_one_line(anchor.get("quote", ""))}"')
+
+
+def _last_message(note):
+    last = note["messages"][-1]
+    return f"  {_one_line(last.get('author', ''))}: {_one_line(last.get('text', ''))}"
+
+
+def _print_note_lines(request_path, indexes, after_break=True):
+    """One `note` line per note that is not deleted, for each document
+    position in `indexes` that has a whole notes file; a resolved note ends
+    `(resolved)`. Nothing is printed for a review with no notes file."""
+    for index in indexes:
+        body = reviewlib.read_notes(reviewlib.notes_path(request_path, index))
+        if body is None:
+            continue
+        for note in reviewlib.shown_notes(body):
+            if not after_break:
+                print()
+                after_break = True
+            print(_note_line(note) + (" (resolved)" if note.get("resolved") else ""))
 
 
 def _shown_paths(verdict, documents, root, surface_root):
@@ -407,6 +488,7 @@ def _shown_paths(verdict, documents, root, surface_root):
 
 
 def _print_answer(request, verdict, documents, root, vault, surface_root, covered=None):
+    request_path = reviewlib.review_dir(vault) / f"{request['id']}.request.json"
     print(json.dumps(verdict, indent=2))
     _print_carried(verdict)
     several = len(documents) > 1
@@ -418,13 +500,16 @@ def _print_answer(request, verdict, documents, root, vault, surface_root, covere
     shown = answered + [(rel, path) for rel, path, old_rel in walked if old_rel]
     _print_changes(root, request["commit"], _shown_paths(verdict, shown, root, surface_root),
                    reviewlib.review_dir(vault))
+    indexes = sorted(covered) if covered is not None else range(len(documents))
     if not several:
-        _print_document(request["file"], documents[0][1], newline=False)
+        clean = _print_document(request["file"], documents[0][1], newline=False)
+        _print_note_lines(request_path, indexes, clean)
         return
     edited = {path for path in verdict.get("edited", []) if isinstance(path, str)}
     for rel, path, _ in walked:
         if _one_line(marks.get(rel, (False, "", ""))[1]) or rel in edited:
             _print_document(rel, path, newline=True)
+    _print_note_lines(request_path, indexes)
 
 
 def _next_answer(request, request_path, several):
@@ -516,6 +601,30 @@ def _hand_on(request, request_path, documents, root, vault, surface_root):
     return True
 
 
+def _hand_send(request, request_path, documents):
+    """Print and mark handed on the earliest send no waiter has handed on:
+    the `sent` line and one `note` line, with the note's last message, per
+    open note of the send's document. False when there is no send, or its
+    notes file is not yet whole."""
+    send = reviewlib.next_send(request_path)
+    if send is None:
+        return False
+    n, path, body = send
+    notes = reviewlib.read_notes(reviewlib.notes_path(request_path, body["index"]))
+    if notes is None:
+        return False
+    open_notes = [note for note in notes["notes"] if reviewlib.is_open_note(note)]
+    name = body.get("file") if isinstance(body.get("file"), str) else (
+        documents[body["index"]][0] if 0 <= body["index"] < len(documents) else "")
+    print(f"sent {request['id']} {n}: {name}: {len(open_notes)} open notes")
+    for note in open_notes:
+        print(_note_line(note))
+        print(_last_message(note))
+    sys.stdout.flush()
+    reviewlib.marker_of(path).write_bytes(b"")
+    return True
+
+
 def _wait(request, request_path, documents, timeout, root, vault, surface_root, surface):
     claim = reviewlib.seen_path(request_path)
     started = time.monotonic()
@@ -524,6 +633,8 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
     hinted = False
     while deadline is None or time.monotonic() < deadline:
         if _hand_on(request, request_path, documents, root, vault, surface_root):
+            return 0
+        if _hand_send(request, request_path, documents):
             return 0
         if not Path(request_path).exists():
             print(f"withdrawn {request['id']}")
@@ -574,6 +685,36 @@ def _rewait(request_id, timeout):
         sys.stderr.write(f"compass review: every document of review {request_id!r} was already answered and handed on\n")
         return 1
     return _wait(request, request_path, documents, timeout, root, vault, surface_root, surface)
+
+
+def _notes_command(request_id, action):
+    """Run `action(request_path)` from `reviewlib` on the review `request_id`;
+    exit 1 with a message on stderr when it cannot be carried out."""
+    try:
+        vault = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        sys.stderr.write("compass review: no .compass vault found\n")
+        return 1
+    found = reviewlib.find_request(vault, request_id)
+    if found is None:
+        sys.stderr.write(f"compass review: no review with id {request_id!r}\n")
+        return 1
+    try:
+        action(found[0])
+    except (reviewlib.NotesError, OSError) as exc:
+        sys.stderr.write(f"compass review: {exc}\n")
+        return 1
+    return 0
+
+
+def _tour(request_id, steps_file):
+    def action(request_path):
+        try:
+            steps = json.loads(Path(steps_file).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise reviewlib.NotesError(f"cannot read the steps from {steps_file}: {exc}")
+        reviewlib.set_tour(request_path, steps)
+    return _notes_command(request_id, action)
 
 
 def _editor(name):
@@ -660,6 +801,17 @@ def run(args):
         return _close(opts["close"])
     if opts["rewait"] is not None:
         return _rewait(opts["rewait"], opts["timeout"])
+    if opts["reply"] is not None:
+        rid, note, text = opts["reply"]
+        return _notes_command(rid, lambda path: reviewlib.reply(path, note, text))
+    if opts["progress"] is not None:
+        rid, state, text = opts["progress"]
+        return _notes_command(rid, lambda path: reviewlib.set_progress(path, state, text, opts["step"], opts["of"]))
+    if opts["tour"] is not None:
+        return _tour(*opts["tour"])
+    if opts["propose"] is not None:
+        rid, note, card = opts["propose"]
+        return _notes_command(rid, lambda path: reviewlib.propose_move(path, note, card))
     if opts["install"]:
         try:
             vault = vaultlib.find_vault_root()
