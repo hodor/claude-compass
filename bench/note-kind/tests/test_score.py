@@ -314,13 +314,12 @@ def test_building_writes_no_file_outside_the_scratch_folder(tmp_path, monkeypatc
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
-    sources_before = list_files(tmp_path / "sources")
     _, out = run_build(tmp_path, [make_notes("g", 40)])
     after = list_files(tmp_path)
     new_files = {p for p in after if not p.startswith("sources/")}
     assert new_files, "nothing was written"
     assert all(p.startswith(".compass/tmp/note-kind/") for p in new_files), new_files
-    assert list_files(tmp_path / "sources") == sources_before
+    assert list_files(tmp_path / "sources") == {"source0.json"}
     assert list_files(work) == set()
 
 
