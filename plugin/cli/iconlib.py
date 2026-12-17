@@ -47,6 +47,7 @@ beside it. `probe_lines` lists every candidate character the terminal place
 was measured with, each between two bars, for checking a host by eye.
 """
 
+import codecs
 import datetime
 import functools
 import html
@@ -1159,31 +1160,40 @@ PROBE_CANDIDATES = (
 
 
 def is_utf8_terminal(stream):
-    """True when `stream` is a terminal whose encoding is UTF-8. A missing
-    stream, a missing or failing `isatty`, a closed handle and an absent
-    encoding all answer False."""
+    """True when `stream` is a terminal whose encoding is UTF-8. A stream that
+    cannot answer (missing, a missing, uncallable or failing `isatty`, a
+    closed handle, an absent or unreadable encoding) is not a terminal and
+    answers False. An encoding counts as UTF-8 when the codec lookup resolves
+    it to `utf-8`, so a byte-order-mark codec does not."""
     if stream is None:
         return False
     try:
         if not stream.isatty():
             return False
-        encoding = getattr(stream, "encoding", None)
-    except (AttributeError, OSError, ValueError):
+        encoding = stream.encoding
+        if not isinstance(encoding, str):
+            return False
+        return codecs.lookup(encoding.strip()).name == "utf-8"
+    except Exception:
         return False
-    if not isinstance(encoding, str):
-        return False
-    return encoding.strip().lower().replace("_", "-") in ("utf-8", "utf8")
+
+
+def _mark_character(meaning, entry, key):
+    text = entry.get(key) if isinstance(entry, dict) else None
+    if not isinstance(text, str) or len(text) != 1:
+        raise ValueError(f"meaning {meaning!r}: terminal {key} must be "
+                         f"one character, not {text!r}")
+    return text
 
 
 def mark(meaning, stream):
     """The terminal character of `meaning` for a UTF-8 terminal `stream`, the
-    plain fallback for any other stream."""
+    plain fallback for any other stream. Each is exactly one character."""
     terminal = _icon_entry(meaning).get("terminal")
     if not terminal:
         raise LookupError(f"meaning {meaning!r} has no terminal character")
-    if is_utf8_terminal(stream):
-        return terminal["char"]
-    return terminal["fallback"]
+    key = "char" if is_utf8_terminal(stream) else "fallback"
+    return _mark_character(meaning, terminal, key)
 
 
 def probe_lines():

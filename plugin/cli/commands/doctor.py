@@ -874,14 +874,17 @@ def _format_table(checks, stream=None):
     """The check table. When `stream` is a UTF-8 terminal each status word
     follows its mark and a space, and the other columns shift right by those
     two characters; for every other stream the text carries no mark. A
-    meaning list that cannot be read leaves the table unmarked."""
-    marked = iconlib.is_utf8_terminal(stream)
-    if marked:
-        try:
+    meaning list that cannot be read, or any error while choosing marks,
+    leaves the table unmarked."""
+    marked = False
+    symbols = {}
+    try:
+        if iconlib.is_utf8_terminal(stream):
             symbols = {status: iconlib.mark(meaning, stream)
                        for status, meaning in STATUS_MEANING.items()}
-        except (LookupError, ValueError, OSError, iconlib.IconListError):
-            marked = False
+            marked = True
+    except Exception:
+        marked = False
     rows = [("status", "check", "detail")]
     for check in checks:
         rows.append((check.status, check.name, check.detail))
