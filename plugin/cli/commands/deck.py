@@ -1,6 +1,8 @@
-"""`compass deck` - checks for the review page that sits beside a record.
+"""`compass deck` - the review page that sits beside a record.
 
   check <page> [--json] [--units sections|plan]
+  build <cards.json> [--since <commit>]
+  cards <page>
 
 `check` prints one line per problem and exits 1 when there is any; warnings
 (shorthand with no explanation, a script call whose address cannot be read)
@@ -9,19 +11,33 @@ a document with `ok` false. The
 page size in bytes prints on every run. `--units sections` also requires that
 every `##` section of the record is named by a card; `--units plan` requires
 a card for each part of a plan page.
+
+`build` reads the agent's card list, writes the page beside its record with
+the record's name and `.html`, runs `check` on it and exits 1 when the check
+fails, leaving any earlier page in place. `--since` names the commit of the
+human's last review and adds the "Since your last review" slide. `cards`
+prints the card list a page stores, with its round and record commit.
 """
 
+import json
 import sys
 
 import decklib
 
 USAGE = """\
 usage: compass deck check <page> [--json] [--units sections|plan]
+       compass deck build <cards.json> [--since <commit>]
+       compass deck cards <page>
 
-  Check a review page against the rules of its record. Exit 1 on any problem.
-  --json            print one JSON document instead of lines
-  --units sections  every `##` section of the record is named by a card
-  --units plan      every part of a plan page has a card
+  check   Check a review page against the rules of its record. Exit 1 on any
+          problem.
+    --json            print one JSON document instead of lines
+    --units sections  every `##` section of the record is named by a card
+    --units plan      every part of a plan page has a card
+  build   Build the page for a card list beside its record, then check it.
+    --since <commit>  the commit of the last review: lists what is new,
+                      changed and removed since then on the second slide
+  cards   Print the card list a page stores, as JSON.
 """
 
 UNITS = ("sections", "plan")
@@ -51,7 +67,71 @@ def _parse(args):
     return page, units, as_json
 
 
+def _fail(command, message):
+    sys.stderr.write("compass deck %s: %s\n" % (command, message))
+    return 1
+
+
+def _run_build(args):
+    cards = since = None
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--since":
+            if not rest:
+                return _fail("build", "--since takes a commit")
+            since = rest.pop(0)
+        elif arg.startswith("-"):
+            return _fail("build", "unknown option " + arg)
+        elif cards is None:
+            cards = arg
+        else:
+            return _fail("build", "one card list at a time")
+    if cards is None:
+        return _fail("build", "no card list given")
+    try:
+        report = decklib.build_page(cards, since)
+    except decklib.DeckError as exc:
+        return _fail("build", str(exc))
+    for problem in report["problems"]:
+        sys.stdout.write("problem: %s\n" % problem)
+    for warning in report["warnings"]:
+        sys.stdout.write("warning: %s\n" % warning)
+    if report["problems"]:
+        sys.stdout.write("failed: %d problems; no page written\n"
+                         % len(report["problems"]))
+        return 1
+    sys.stdout.write("built %s: %d cards, round %d, %d bytes\n" % (
+        report["page"], report["cards"], report["round"], report["size"]))
+    if report["since"] is not None:
+        sys.stdout.write("since %s: %d new, %d changed, %d removed\n" % (
+            (report["commit"] or "")[:7], report["since"]["new"],
+            report["since"]["changed"], report["since"]["removed"]))
+    for card_id, headline in report["pictures"]:
+        sys.stdout.write("picture replaced on card %s (%s): check the notes "
+                         "marked on it\n" % (card_id, headline))
+    return 0
+
+
+def _run_cards(args):
+    if len(args) != 1 or args[0].startswith("-"):
+        return _fail("cards", "give one page")
+    try:
+        stored = decklib.read_stored_cards(args[0])
+    except OSError as exc:
+        return _fail("cards", "cannot read %s: %s" % (
+            args[0], exc.strerror or exc))
+    except decklib.DeckError as exc:
+        return _fail("cards", str(exc))
+    sys.stdout.write(json.dumps(stored, indent=2) + "\n")
+    return 0
+
+
 def run(args):
+    if args and args[0] == "build":
+        return _run_build(args[1:])
+    if args and args[0] == "cards":
+        return _run_cards(args[1:])
     if not args or args[0] != "check":
         sys.stderr.write(USAGE)
         return 1
