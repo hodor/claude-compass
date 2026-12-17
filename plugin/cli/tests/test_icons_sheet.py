@@ -859,7 +859,7 @@ def test_save_guesses_writes_each_answer_with_its_size(tmp_path):
         {"meaning": "note", "size": 12, "scale": 2, "guess": "speech bubble"},
         {"meaning": "done", "size": 10, "scale": 1,
          "guess": "caf\u00e9 \u6ce8\u610f"},
-        {"meaning": "lock", "size": 12, "scale": 1, "guess": ""},
+        {"meaning": "waiting-on-another-task", "size": 12, "scale": 1, "guess": ""},
     ]
     folder = tmp_path / "answers"
     folder.mkdir()

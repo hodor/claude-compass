@@ -12,12 +12,28 @@ Subcommands:
   card icons. The file check runs first and nothing is written when a file
   fails. `build --check` writes nothing; it names each output that differs
   from the folder and exits 1 when any does.
+- `sheet` writes one self-contained page showing every icon beside its word
+  at the sizes the places draw, in a light and a dark half with the contrast
+  of icon against background under each, and opens it in the browser.
+  `--guess` hides the words, shuffles the icons and offers an input per
+  icon; `--sizes` replaces the sizes, each at 1x and 2x. Without `--out` the
+  page lands in the project's `.compass/tmp/` folder.
+- `guesses <file>` reads the answers file a guess page downloads, checks
+  every answer against the icon list and stores it as one new file under the
+  project's `.compass/meta/icon-guesses/`. A damaged file exits 1 and stores
+  nothing.
 """
 
+import json
 import sys
+import tempfile
+import webbrowser
 from pathlib import Path
 
 import iconlib
+import vaultlib
+
+GUESSES_FOLDER = ("meta", "icon-guesses")
 
 USAGE = """\
 usage: compass icons <subcommand> [file ...]
@@ -32,7 +48,22 @@ usage: compass icons <subcommand> [file ...]
       Write the sprite, the json, the Obsidian icon region and the VS Code
       icons from the icon folder. With --check, write nothing and exit 1
       when an output no longer matches the folder.
+  sheet [--guess] [--sizes 10,12] [--out FILE] [--no-open]
+      Write one page with every icon beside its word, light and dark, and
+      open it in the browser. --guess hides the words, shuffles the icons
+      and offers an input for each. --sizes replaces the sizes (whole
+      numbers), each shown at 1x and 2x. --out names the page. --no-open
+      leaves the browser alone. Without --out the page is written under
+      .compass/tmp/ of the project.
+  guesses <file>
+      Store the answers file a guess page downloaded (icon-guesses-*.json)
+      under .compass/meta/icon-guesses/, one file per sitting, after
+      checking every answer against the icon list. Exit 1 and store nothing
+      when the file is damaged.
 """
+
+SHEET_OPTIONS = {"--out", "--sizes"}
+SHEET_SWITCHES = {"--guess", "--no-open"}
 
 
 def _terminal_text(terminal):
@@ -113,6 +144,97 @@ def _build(flags):
     return 0
 
 
+def _parse_sizes(text):
+    sizes = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part.isascii() or not part.isdigit() or int(part) < 1:
+            raise ValueError(
+                f"sizes must be whole numbers of 1 or more, separated by "
+                f"commas; got {text!r}")
+        sizes.append(int(part))
+    return sizes
+
+
+def _scratch_folder():
+    """The project's `.compass/tmp` folder, or the system temp folder when
+    the working directory is in no project."""
+    try:
+        return vaultlib.find_vault_root() / "tmp"
+    except FileNotFoundError:
+        return Path(tempfile.gettempdir())
+
+
+def _guesses(args):
+    if len(args) != 1 or args[0].startswith("--"):
+        sys.stderr.write(f"compass icons guesses: give the one answers file "
+                         f"to store\n{USAGE}")
+        return 1
+    path = Path(args[0])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        sys.stderr.write(f"compass icons guesses: {path}: cannot be read as "
+                         f"an answers file ({error})\n")
+        return 1
+    answers = data.get("answers") if isinstance(data, dict) else data
+    try:
+        vault = vaultlib.find_vault_root()
+        stored = iconlib.save_guesses(vault.joinpath(*GUESSES_FOLDER),
+                                      answers)
+    except (FileNotFoundError, ValueError, TypeError, OSError,
+            iconlib.IconListError, iconlib.IconBuildError) as error:
+        sys.stderr.write(f"compass icons guesses: {path}: {error}\n")
+        return 1
+    sys.stdout.write(f"stored {len(answers)} answers in {stored}\n")
+    return 0
+
+
+def _sheet(args):
+    options, switches = {}, set()
+    position = 0
+    while position < len(args):
+        flag = args[position]
+        if flag in SHEET_SWITCHES:
+            switches.add(flag)
+            position += 1
+        elif flag in SHEET_OPTIONS:
+            value = args[position + 1] if position + 1 < len(args) else None
+            if value is None or value.startswith("--"):
+                sys.stderr.write(f"compass icons sheet: {flag} needs a "
+                                 f"value\n{USAGE}")
+                return 1
+            options[flag] = value
+            position += 2
+        else:
+            sys.stderr.write(f"compass icons sheet: unknown option "
+                             f"{flag}\n{USAGE}")
+            return 1
+    guess = "--guess" in switches
+    try:
+        sizes = (_parse_sizes(options["--sizes"])
+                 if "--sizes" in options else None)
+        page = iconlib.build_sheet(guess=guess, sizes=sizes)
+    except (ValueError, iconlib.IconListError, iconlib.IconBuildError,
+            OSError) as error:
+        sys.stderr.write(f"compass icons sheet: {error}\n")
+        return 1
+    name = "compass-icon-guess.html" if guess else "compass-icon-sheet.html"
+    target = Path(options.get("--out")
+                  or _scratch_folder() / name).resolve()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(page.encode("utf-8"))
+    except OSError as error:
+        sys.stderr.write(f"compass icons sheet: {error}\n")
+        return 1
+    sys.stdout.write(f"wrote {target}\n")
+    if "--no-open" not in switches and not webbrowser.open(target.as_uri()):
+        sys.stderr.write(f"compass icons sheet: no browser opened; open "
+                         f"{target} yourself\n")
+    return 0
+
+
 def run(args):
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(USAGE)
@@ -123,5 +245,9 @@ def run(args):
         return _check(args[1:])
     if args[0] == "build":
         return _build(args[1:])
+    if args[0] == "sheet":
+        return _sheet(args[1:])
+    if args[0] == "guesses":
+        return _guesses(args[1:])
     sys.stderr.write(f"compass icons: unknown subcommand {args[0]}\n{USAGE}")
     return 1

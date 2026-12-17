@@ -28,10 +28,24 @@ web sprite and json under `icons/build`, the Obsidian add-on's `main.js` (the
 text between two marker lines) and the VS Code `media/icon.svg` and
 `media/icons.js`. Source text is read with LF line endings, so an output does
 not depend on how the checkout stores its files.
+
+The web seam lets any page draw the set: `icon_id(meaning)` names a meaning's
+sprite symbol, `sprite()` returns the built sprite to embed once in a page,
+and `inline(meaning, size)` returns one icon as an `<svg>` of its own. All
+draw with `currentColor` and `aria-hidden`; the caller places the word.
+`build_sheet` renders `icons/sheet.html` into the page `compass icons sheet`
+writes: every icon beside its word at each size, in a light and a dark half,
+with the contrast of icon against background under each half. In guess mode
+the words are hidden, the icons shuffled and each gets a text input;
+`save_guesses` writes the typed answers, each with its size.
 """
 
+import datetime
+import functools
+import html
 import json
 import os
+import random
 import re
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -416,7 +430,7 @@ class IconBuildError(ValueError):
     """The icon folder cannot be built; the message names the cause."""
 
 
-def icon_id(icon_file):
+def _file_id(icon_file):
     """The id every format uses for an icon file such as `lock.svg`."""
     return ICON_ID_PREFIX + icon_file.rsplit("/", 1)[-1].removesuffix(".svg")
 
@@ -568,18 +582,23 @@ def _card_svg(shapes):
         f"{_shapes_markup(shapes)}</svg>")
 
 
+def _symbol_markup(name, shapes):
+    """The sprite's `<symbol>` of one icon, from its first tag to its last."""
+    lines = [f'<symbol id="{name}" viewBox="0 0 24 24" fill="none" '
+             'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+             'stroke-linejoin="round">']
+    lines += [f"    {_shape_markup(tag, attributes)}"
+              for tag, attributes in shapes]
+    lines.append("  </symbol>")
+    return "\n".join(lines)
+
+
 def _sprite(notice, drawings):
     lines = [f"<!--\n{_xml_comment_text(notice)}\n-->",
              '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" '
              'aria-hidden="true" focusable="false">']
     for name, shapes in drawings:
-        lines.append(
-            f'  <symbol id="{name}" viewBox="0 0 24 24" fill="none" '
-            'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
-            'stroke-linejoin="round">')
-        lines += [f"    {_shape_markup(tag, attributes)}"
-                  for tag, attributes in shapes]
-        lines.append("  </symbol>")
+        lines.append(f"  {_symbol_markup(name, shapes)}")
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -686,7 +705,7 @@ def build_outputs(list_path=None):
     files = _icon_files(entries)
     owners = {}
     for icon in files:
-        name = icon_id(icon)
+        name = _file_id(icon)
         if not ICON_ID_PATTERN.fullmatch(name):
             raise IconBuildError(
                 f"icon file {icon}: the id {name!r} may hold only letters, "
@@ -696,7 +715,7 @@ def build_outputs(list_path=None):
                 f"icon files {owners[name]} and {icon} both give the id "
                 f"{name}; rename one")
         owners[name] = icon
-    drawings = [(icon_id(icon), _read_shapes(svg_dir / icon))
+    drawings = [(_file_id(icon), _read_shapes(svg_dir / icon))
                 for icon in files]
     review = next((e for e in entries if e["id"] == "review"), None)
     if review is None or not review.get("icon"):
@@ -782,3 +801,340 @@ def output_name(path):
         return Path(path).relative_to(REPO_ROOT).as_posix()
     except ValueError:
         return str(path)
+
+
+# ------------------------------------------------------------- the web seam
+
+SHEET_TEMPLATE = ICONS_DIR / "sheet.html"
+DEFAULT_SHEET_SIZES = (14, 16, 18, 24, 32)
+LARGEST_SHEET_SIZE = 512
+CONTRAST_FLOOR = 3.0
+DEFAULT_COLORS = {
+    "light": {"foreground": "#1f2430", "background": "#ffffff"},
+    "dark": {"foreground": "#eceef4", "background": "#07070a"},
+}
+THEMES = ("light", "dark")
+_HEX_COLOUR = re.compile(r"#[0-9a-fA-F]{6}")
+_SLOT = re.compile(r"<!--@(\w+)@-->|/\*@(\w+)@\*/")
+CELL_PADDING = 16
+
+
+@functools.lru_cache(maxsize=1)
+def _meaning_table():
+    return {entry["id"]: entry for entry in load(check_places=False)}
+
+
+def _icon_entry(meaning):
+    if not isinstance(meaning, str):
+        raise ValueError(f"meaning must be a string, not {meaning!r}")
+    entry = _meaning_table().get(meaning)
+    if entry is None:
+        raise LookupError(f"no meaning {meaning!r} in the icon list")
+    return entry
+
+
+_SYMBOL_BLOCK = re.compile(r'<symbol id="([^"]*)".*?</symbol>', re.S)
+
+
+def _sprite_symbols(text):
+    return {found.group(1): found.group(0)
+            for found in _SYMBOL_BLOCK.finditer(text)}
+
+
+def _symbol_problem(icon, symbols):
+    """Why the sprite's symbol for the icon file `icon` is missing or does
+    not draw the svg file, or None."""
+    name = _file_id(icon)
+    if name not in symbols:
+        return (f"{SPRITE_FILE.name} has no symbol {name} for {icon}; "
+                "run `compass icons build`")
+    drawing = _read_shapes(Path(DEFAULT_LIST).parent / SVG_FOLDER / icon)
+    if symbols[name] != _symbol_markup(name, drawing):
+        return (f"{SPRITE_FILE.name} draws {name} differently from {icon}; "
+                "run `compass icons build`")
+    return None
+
+
+def icon_id(meaning):
+    """The sprite symbol id of a meaning, or None for a meaning shown as its
+    word alone. Raises LookupError for an id the list does not hold and
+    IconBuildError when the sprite lacks the icon's symbol or draws it
+    differently from its svg file."""
+    icon = _icon_entry(meaning).get("icon")
+    if not icon:
+        return None
+    problem = _symbol_problem(icon, _sprite_symbols(_read_lf(SPRITE_FILE)))
+    if problem:
+        raise IconBuildError(problem)
+    return _file_id(icon)
+
+
+def sprite():
+    """The built sprite: one `<symbol>` per icon, to embed once in a page.
+    Raises IconBuildError when the file cannot be read, holds no symbol, or
+    lacks or mis-draws the symbol of an icon file of the list."""
+    text = _read_lf(SPRITE_FILE)
+    symbols = _sprite_symbols(text)
+    if not symbols:
+        raise IconBuildError(f"{SPRITE_FILE.name} holds no symbol; "
+                             "run `compass icons build`")
+    for icon in _icon_files(_meaning_table().values()):
+        problem = _symbol_problem(icon, symbols)
+        if problem:
+            raise IconBuildError(problem)
+    return text
+
+
+def _size_value(size):
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ValueError(f"size must be a whole number of 1 or more, "
+                         f"not {size!r}")
+    return size
+
+
+def inline(meaning, size=16):
+    """One icon as inline SVG of `size` px, drawn with `currentColor`."""
+    size = _size_value(size)
+    icon = _icon_entry(meaning).get("icon")
+    if not icon:
+        raise LookupError(f"meaning {meaning!r} has no icon; show its word")
+    shapes = _read_shapes(ICONS_DIR / SVG_FOLDER / icon)
+    return (
+        f'<svg xmlns="{SVG_NAMESPACE}" width="{size}" height="{size}" '
+        'viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+        f'aria-hidden="true" focusable="false">{_shapes_markup(shapes)}</svg>')
+
+
+def _luminance(colour):
+    channels = []
+    for start in (1, 3, 5):
+        value = int(colour[start:start + 2], 16) / 255
+        channels.append(value / 12.92 if value <= 0.03928
+                        else ((value + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(first, second):
+    """The WCAG contrast ratio of two `#rrggbb` colours, 1 to 21."""
+    for colour in (first, second):
+        if not isinstance(colour, str) or not _HEX_COLOUR.fullmatch(colour):
+            raise ValueError(f"colour must be #rrggbb, not {colour!r}")
+    high, low = sorted((_luminance(first), _luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def _sheet_sizes(sizes):
+    if sizes is None:
+        return list(DEFAULT_SHEET_SIZES), (1,)
+    sizes = [_size_value(size) for size in sizes]
+    if not sizes:
+        raise ValueError("sizes must name at least one size")
+    if max(sizes) > LARGEST_SHEET_SIZE:
+        raise ValueError(f"sizes must be {LARGEST_SHEET_SIZE} or less")
+    return list(dict.fromkeys(sizes)), (1, 2)
+
+
+def _sheet_colors(colors):
+    merged = {theme: dict(DEFAULT_COLORS[theme]) for theme in THEMES}
+    if colors is not None and not isinstance(colors, dict):
+        raise ValueError(f"colors must map a half to its colours, "
+                         f"not {colors!r}")
+    for theme, pair in (colors or {}).items():
+        if theme not in merged:
+            raise ValueError(f"no half named {theme!r}")
+        if not isinstance(pair, dict):
+            raise ValueError(f"the {theme} half's colours must be a map of "
+                             f"foreground and background, not {pair!r}")
+        unknown = sorted(set(pair) - set(DEFAULT_COLORS[theme]), key=str)
+        if unknown:
+            raise ValueError(f"the {theme} half has no colour "
+                             f"{unknown[0]!r}; use foreground or background")
+        merged[theme].update(pair)
+    for pair in merged.values():
+        contrast_ratio(pair["foreground"], pair["background"])
+    return merged
+
+
+def _attribute(value):
+    return html.escape(value, quote=True)
+
+
+def _icon_svg(entry, size, scale):
+    drawn = size * scale
+    return (f'<svg data-icon="{_attribute(entry["id"])}" '
+            f'data-size="{size}" data-scale="{scale}" '
+            f'width="{drawn}" height="{drawn}" '
+            'aria-hidden="true" focusable="false">'
+            f'<use href="#{_attribute(_file_id(entry["icon"]))}"/></svg>')
+
+
+def _column_label(size, scale):
+    return f"{size} px" if scale == 1 else f"{size} px at 2x"
+
+
+def _contrast_line(pair):
+    ratio = contrast_ratio(pair["foreground"], pair["background"])
+    status = "pass" if ratio >= CONTRAST_FLOOR else "fail"
+    floor = f"{CONTRAST_FLOOR:g} to 1 needed"
+    return (
+        f'<p class="contrast" data-contrast="{ratio:.2f}" '
+        f'data-contrast-status="{status}" '
+        f'data-foreground="{pair["foreground"]}" '
+        f'data-background="{pair["background"]}">'
+        f'Icon against background <b>{ratio:.2f} to 1</b> '
+        f'<span class="verdict">{status}</span> '
+        f'<span class="floor">({floor})</span></p>')
+
+
+def _word_half(theme, pair, entries, columns):
+    head = "".join(f"<span>{_column_label(size, scale)}</span>"
+                   for size, scale in columns)
+    rows = []
+    for entry in entries:
+        cells = "".join(_icon_svg(entry, size, scale)
+                        for size, scale in columns)
+        rows.append(f'<li class="row"><span class="word">{html.escape(entry["word"])}'
+                    f"</span>{cells}</li>")
+    return (f'<section class="half" data-theme="{theme}">'
+            f'<h2>{theme.capitalize()}</h2>'
+            f'<div class="head"><span></span>{head}</div>'
+            f'<ul class="rows">{"".join(rows)}</ul>'
+            f"{_contrast_line(pair)}</section>")
+
+
+def _guess_half(theme, pair, entries, columns, shuffler):
+    cards = [(entry, size, scale) for entry in entries
+             for size, scale in columns]
+    list_order = [entry["id"] for entry in entries]
+    shuffler.shuffle(cards)
+    for _ in range(100):
+        if len(entries) < 2 or _first_seen(cards) != list_order:
+            break
+        shuffler.shuffle(cards)
+    items = []
+    for entry, size, scale in cards:
+        items.append(
+            '<li class="card">'
+            f"{_icon_svg(entry, size, scale)}"
+            f'<span class="size">{_column_label(size, scale)}</span>'
+            f'<input type="text" autocomplete="off" spellcheck="false" '
+            f'aria-label="Your guess" data-half="{theme}" '
+            f'data-meaning="{_attribute(entry["id"])}" data-size="{size}" '
+            f'data-scale="{scale}"/></li>')
+    return (f'<section class="half" data-theme="{theme}">'
+            f'<h2>{theme.capitalize()}</h2>'
+            f'<ul class="cards">{"".join(items)}</ul>'
+            f"{_contrast_line(pair)}</section>")
+
+
+def _first_seen(cards):
+    return list(dict.fromkeys(entry["id"] for entry, _, _ in cards))
+
+
+def build_sheet(guess=False, sizes=None, colors=None):
+    """The text of the icon sheet page: one self-contained HTML file."""
+    shown_sizes, scales = _sheet_sizes(sizes)
+    palette = _sheet_colors(colors)
+    entries = [entry for entry in load(check_places=False)
+               if entry.get("icon")]
+    columns = [(size, scale) for size in shown_sizes for scale in scales]
+    shuffler = random.Random()
+    halves = []
+    for theme in THEMES:
+        if guess:
+            halves.append(_guess_half(theme, palette[theme], entries,
+                                      columns, shuffler))
+        else:
+            halves.append(_word_half(theme, palette[theme], entries, columns))
+    styles = "".join(
+        f'[data-theme="{theme}"]{{--fg:{palette[theme]["foreground"]};'
+        f'--bg:{palette[theme]["background"]}}}' for theme in THEMES)
+    if guess:
+        title = "Compass icon guessing"
+        intro = ("Type what each icon means. Each icon is drawn at the "
+                 "size shown; nothing is named. Save when you are finished.")
+    else:
+        title = "Compass icons"
+        intro = ("Every icon beside its word, at the sizes the places draw, "
+                 "in a light and a dark half.")
+    template = SHEET_TEMPLATE.read_text(encoding="utf-8").replace("\r\n", "\n")
+    cell = max(size * scale for size, scale in columns) + CELL_PADDING
+    fills = {"title": title, "intro": intro, "body": "".join(halves),
+             "sprite": sprite(), "mode": "guess" if guess else "sheet",
+             "colors": styles,
+             "columns": f"--n:{len(columns)};--cell:{cell}px"}
+    return _SLOT.sub(
+        lambda found: fills[found.group(1) or found.group(2)], template)
+
+
+SHEET_SCALES = (1, 2)
+ANSWER_KEYS = ("meaning", "size", "scale", "guess")
+
+
+def _answer_meaning(meaning):
+    """Raise unless `meaning` names a meaning with an icon, the things a
+    guess page draws."""
+    entry = _meaning_table().get(meaning)
+    if entry is None:
+        raise ValueError(f"no meaning {meaning!r} in the icon list")
+    if not entry.get("icon"):
+        raise ValueError(f"meaning {meaning!r} has no icon, so no guess "
+                         "page draws it")
+
+
+def checked_answers(answers):
+    """The answers as rows of meaning, size, scale, guess and, when given,
+    theme. Raises ValueError or TypeError at the first answer that cannot be
+    placed on a drawn icon, and for a sitting with no answer."""
+    if not isinstance(answers, (list, tuple)) or not answers:
+        raise ValueError("a sitting needs at least one answer")
+    rows = []
+    for answer in answers:
+        if not isinstance(answer, dict):
+            raise TypeError(f"an answer must be a mapping, not {answer!r}")
+        for key in ANSWER_KEYS:
+            if key not in answer:
+                raise ValueError(f"answer {answer!r} has no {key}")
+        if not isinstance(answer["meaning"], str) or not answer["meaning"]:
+            raise ValueError(f"answer meaning must be text: {answer!r}")
+        _answer_meaning(answer["meaning"])
+        if _size_value(answer["size"]) > LARGEST_SHEET_SIZE:
+            raise ValueError(f"answer size must be {LARGEST_SHEET_SIZE} or "
+                             f"less: {answer!r}")
+        if _size_value(answer["scale"]) not in SHEET_SCALES:
+            raise ValueError(f"answer scale must be one of {SHEET_SCALES}: "
+                             f"{answer!r}")
+        if not isinstance(answer["guess"], str):
+            raise ValueError(f"answer guess must be text: {answer!r}")
+        row = {key: answer[key] for key in ANSWER_KEYS}
+        if "theme" in answer:
+            if answer["theme"] not in THEMES:
+                raise ValueError(f"answer theme must be one of {THEMES}: "
+                                 f"{answer!r}")
+            row["theme"] = answer["theme"]
+        rows.append(row)
+    return rows
+
+
+def save_guesses(folder, answers):
+    """Write `answers` to a new file in `folder`, one file per sitting, and
+    return its path. Each answer carries its meaning, size, scale and guess;
+    nothing is written when one cannot be placed on a drawn icon."""
+    rows = checked_answers(answers)
+    moment = datetime.datetime.now(datetime.timezone.utc)
+    text = json.dumps({"saved": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "answers": rows}, indent=2, ensure_ascii=False) + "\n"
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = moment.strftime("%Y%m%dT%H%M%S")
+    for number in range(1, 10000):
+        suffix = "" if number == 1 else f"-{number}"
+        path = folder / f"icon-guesses-{stamp}{suffix}.json"
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+        except FileExistsError:
+            continue
+        return str(path)
+    raise OSError(f"{folder}: no free answers file name")
