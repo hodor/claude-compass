@@ -35,7 +35,8 @@
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
 // { note, text }, tour { seen, round }, move-accepted { note, card_id }.
-// Messages from the host: saved { rev }, replies { notes }, status { status },
+// Messages from the host: saved { rev }, replies { notes }, status { status }
+// (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps }, move-proposal { note, card_id }.
 //
 // A saved note is { id, kind, anchor, resolved, deleted, messages } with
@@ -325,6 +326,13 @@
   const MIN_MARK = 12;
   const DRAG_SLOP = 4;
   const NAME_WORDS = 8;
+  const NAME_CHARS = 80;
+  const NAME_SCAN = 2000;
+  // The width of a thread (26rem) and the height it needs before it is measured.
+  const THREAD_WIDTH = 416;
+  const THREAD_MIN_HEIGHT = 120;
+  const THREAD_GAP = 8;
+  const mounted = new WeakMap();
 
   const LAYER_CSS = [
     ".cn-layer{position:absolute;inset:0;pointer-events:none;z-index:2147483000;font:14px/1.45 var(--font-interface,system-ui,sans-serif);",
@@ -427,12 +435,29 @@
     return null;
   }
 
-  // A message reduced to author, time and text, or null when it is not one.
+  // A message with a named author, a time and a text, keeping every other field
+  // it carries, or null when it is not one.
   function cleanMessage(raw) {
     if (!isObject(raw)) return null;
-    const author = authorOf(raw.author);
+    const author = authorOf(raw.author) || (nonEmptyString(raw.author) ? raw.author : null);
     if (!author || !nonEmptyString(raw.at) || typeof raw.text !== "string") return null;
-    return { author, at: raw.at, text: raw.text };
+    const extra = {};
+    for (const key of Object.keys(raw)) if (key !== "author" && key !== "at" && key !== "text") extra[key] = cloneData(raw[key]);
+    return { author, at: raw.at, text: raw.text, ...extra };
+  }
+
+  function authorLabel(author) {
+    return author === "human" ? "You" : author === "compass" ? "Compass" : author;
+  }
+
+  // The latest stamp among messages, in microseconds, or 0.
+  function latestStamp(messages) {
+    let latest = 0;
+    for (const m of messages) {
+      const micro = parseStamp(m.at);
+      if (Number.isFinite(micro) && micro > latest) latest = micro;
+    }
+    return latest;
   }
 
   function messageKey(m) {
@@ -449,7 +474,10 @@
       seen.add(messageKey(m));
       added.push(m);
     }
-    return { messages: current.concat(added).sort(compareMessages), added };
+    const joined = current.concat(added);
+    const last = current[current.length - 1];
+    const inOrder = added.every((m, i) => compareMessages(i === 0 ? last || m : added[i - 1], m) <= 0);
+    return { messages: inOrder ? joined : joined.sort(compareMessages), added };
   }
 
   function recordOf(anchor) {
@@ -486,14 +514,24 @@
     return allCards(page).find((e) => e.card.id === cardId) || null;
   }
 
+  // The first words of a text, in at most NAME_CHARS characters.
   function firstWords(text) {
-    const words = String(text).split(/\s+/).filter(Boolean);
-    return words.slice(0, NAME_WORDS).join(" ") + (words.length > NAME_WORDS ? "..." : "");
+    const words = String(text.length > NAME_SCAN ? text.slice(0, NAME_SCAN) : text).split(/\s+/).filter(Boolean);
+    let out = words.slice(0, NAME_WORDS).join(" ");
+    let cut = words.length > NAME_WORDS || text.length > NAME_SCAN;
+    if (out.length > NAME_CHARS) {
+      let end = NAME_CHARS;
+      if (isHigh(out.charCodeAt(end - 1))) end -= 1;
+      out = out.slice(0, end);
+      cut = true;
+    }
+    return out + (cut ? "..." : "");
   }
 
   function validStatus(raw) {
     if (!isObject(raw) || (raw.state !== "working" && raw.state !== "done")) return null;
-    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null };
+    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null };
+    if (Number.isInteger(raw.after_send) && raw.after_send >= 0) out.afterSend = raw.after_send;
     if (Number.isInteger(raw.step) && Number.isInteger(raw.of) && raw.step >= 1 && raw.of >= raw.step) {
       out.step = raw.step;
       out.of = raw.of;
@@ -510,7 +548,9 @@
     if (!isObject(raw) || !nonEmptyString(raw.id)) return null;
     const extra = {};
     for (const key of Object.keys(raw)) if (!NOTE_FIELDS.includes(key)) extra[key] = cloneData(raw[key]);
-    const messages = (Array.isArray(raw.messages) ? raw.messages : []).map(cleanMessage).filter(Boolean).sort(compareMessages);
+    const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
+    const messages = rawMessages.map(cleanMessage).filter(Boolean).sort(compareMessages);
+    const stray = rawMessages.filter((m) => m !== undefined && cleanMessage(m) === null).map(cloneData);
     const proposal = isObject(raw.proposal) && nonEmptyString(raw.proposal.card_id)
       ? { card_id: raw.proposal.card_id, at: typeof raw.proposal.at === "string" ? raw.proposal.at : null }
       : null;
@@ -521,6 +561,8 @@
       resolved: raw.resolved === true,
       deleted: raw.deleted === true,
       messages,
+      stray,
+      floor: latestStamp(messages),
       proposal,
       extra,
       open: false,
@@ -556,10 +598,11 @@
     let tourActive = false;
     let lastMicro = 0;
     let page = { slides: [] };
+    let disposed = false;
     const dismissed = new Set();
 
     function post(message) {
-      if (host && typeof host.post === "function") host.post(message);
+      if (!disposed && host && typeof host.post === "function") host.post(message);
     }
 
     function el(tag, className, text) {
@@ -635,6 +678,8 @@
     statusEl.setAttribute("aria-live", "polite");
     statusEl.hidden = true;
     const hintEl = el("span", "cn-hint");
+    hintEl.setAttribute("role", "status");
+    hintEl.setAttribute("aria-live", "polite");
     hintEl.hidden = true;
     const modeButtons = {};
     for (const kind of KINDS) {
@@ -668,7 +713,18 @@
     tourBar.appendChild(tourDone);
 
     for (const child of [styleEl, surface, marksEl, tray, threadsEl, bar, tourBar]) layerEl.appendChild(child);
+    const earlier = mounted.get(root);
+    if (earlier) earlier();
+    mounted.set(root, () => {
+      disposed = true;
+      layerEl.remove();
+    });
     root.appendChild(layerEl);
+
+    function layerBounds() {
+      const r = layerEl.getBoundingClientRect();
+      return { w: r.width || 0, h: r.height || 0 };
+    }
 
     function layerOrigin() {
       const r = layerEl.getBoundingClientRect();
@@ -680,15 +736,17 @@
       if (ev.pointerId !== undefined && typeof target.setPointerCapture === "function") {
         try { target.setPointerCapture(ev.pointerId); } catch { /* the pointer is already gone */ }
       }
-      const up = (e) => {
+      const finish = (e, cancelled) => {
         target.removeEventListener("pointermove", onMove);
-        target.removeEventListener("pointerup", up);
-        target.removeEventListener("pointercancel", up);
-        onEnd(e);
+        target.removeEventListener("pointerup", release);
+        target.removeEventListener("pointercancel", cancel);
+        onEnd(e, cancelled);
       };
+      const release = (e) => finish(e, false);
+      const cancel = (e) => finish(e, true);
       target.addEventListener("pointermove", onMove);
-      target.addEventListener("pointerup", up);
-      target.addEventListener("pointercancel", up);
+      target.addEventListener("pointerup", release);
+      target.addEventListener("pointercancel", cancel);
     }
 
     function setBox(target, box) {
@@ -719,8 +777,9 @@
         const y1 = e.clientY - origin.y;
         return { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
       };
-      trackPointer(surface, ev, (e) => setBox(rubber, areaAt(e)), (e) => {
+      trackPointer(surface, ev, (e) => setBox(rubber, areaAt(e)), (e, cancelled) => {
         rubber.remove();
+        if (cancelled) return;
         const area = areaAt(e);
         if (area.w >= MIN_DRAWN && area.h >= MIN_DRAWN) drawOnPage(area);
       });
@@ -750,24 +809,25 @@
     // ---- stamps ----
     // A stamp after every stamp the layer gave and every message of `note`.
     function stampFor(note) {
-      const earlier = note ? note.messages.map((m) => parseStamp(m.at)).filter(Number.isFinite) : [];
-      const floor = Math.max(lastMicro, ...earlier);
+      const floor = Math.max(lastMicro, note ? note.floor : 0);
       let micro = Math.floor(nowMs()) * 1000;
       if (micro <= floor) micro = floor + 1;
       lastMicro = micro;
+      if (note) note.floor = micro;
       return formatStamp(micro);
     }
 
     // ---- saving ----
     function serialize(n) {
-      const out = Object.assign({}, cloneData(n.extra), {
+      const out = {
+        ...cloneData(n.extra),
         id: n.id,
         kind: n.kind,
         anchor: cloneData(n.anchor),
         resolved: n.resolved,
         deleted: n.deleted,
-        messages: n.messages.map((m) => ({ author: m.author, at: m.at, text: m.text })),
-      });
+        messages: n.messages.map((m) => ({ ...m })).concat(n.stray.map(cloneData)),
+      };
       if (n.proposal) out.proposal = { card_id: n.proposal.card_id, at: n.proposal.at };
       return out;
     }
@@ -805,6 +865,39 @@
       return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
     }
 
+    // Whether the note's mark is on the slide in view and the marks are shown.
+    function markShown(n) {
+      const noteSlideId = noteSlide(n);
+      return !marksHidden && (noteSlideId === null || slide === null || noteSlideId === slide);
+    }
+
+    function threadShown(n) {
+      return n.open && markShown(n);
+    }
+
+    // Where a thread sits: at its mark's left edge and below it, moved to stay
+    // inside the layer, above the mark when there is no room below.
+    function placeThread(v, box, bounds) {
+      let left = 12;
+      let top = 64;
+      if (box) {
+        left = Math.max(0, box.x);
+        top = box.y + box.h + THREAD_GAP;
+        const size = v.thread.hidden ? { width: 0, height: 0 } : v.thread.getBoundingClientRect();
+        if (bounds.w > 0) {
+          const width = Math.min(size.width || THREAD_WIDTH, bounds.w);
+          left = Math.max(0, Math.min(left, bounds.w - width));
+        }
+        if (bounds.h > 0) {
+          const height = Math.min(size.height || THREAD_MIN_HEIGHT, bounds.h);
+          const above = box.y - THREAD_GAP - height;
+          if (top + height > bounds.h) top = above >= 0 ? above : bounds.h - height;
+        }
+      }
+      v.thread.style.left = pixels(left);
+      v.thread.style.top = pixels(top);
+    }
+
     function placeNote(n) {
       try {
         n.place = findAnchor(page, recordOf(n.anchor));
@@ -833,13 +926,13 @@
 
     function refreshView() {
       const list = live();
+      const bounds = layerBounds();
       for (let i = 0; i < list.length; i++) {
         const n = list[i];
         const v = n.view;
         const placed = !!placedBox(n);
         const state = placed ? "placed" : n.place ? n.place.status : "removed";
-        const noteSlideId = noteSlide(n);
-        const visible = !marksHidden && (noteSlideId === null || slide === null || noteSlideId === slide);
+        const visible = markShown(n);
         if (v.inTray === placed || v.inTray === null) {
           (placed ? marksEl : tray).appendChild(v.mark);
           v.inTray = !placed;
@@ -847,11 +940,6 @@
         const box = placedBox(n);
         if (box) {
           setBox(v.mark, box);
-          v.thread.style.left = pixels(Math.max(0, box.x));
-          v.thread.style.top = pixels(box.y + box.h + 8);
-        } else {
-          v.thread.style.left = "12px";
-          v.thread.style.top = "64px";
         }
         v.mark.setAttribute("data-kind", n.kind);
         v.thread.setAttribute("data-kind", n.kind);
@@ -872,6 +960,7 @@
         if (n.unread) v.badge.setAttribute("data-unread", "true");
         else v.badge.removeAttribute("data-unread");
         v.thread.hidden = !(n.open && visible);
+        placeThread(v, box, bounds);
         v.thread.setAttribute("aria-label", `Note ${i + 1} on ${titleOf(n)}${n.kind === "note" ? "" : ` (${KIND_LABEL[n.kind]})`}`);
         v.title.textContent = `Note ${i + 1} on ${titleOf(n)}`;
         v.resolve.textContent = n.resolved ? "Reopen" : "Resolve";
@@ -906,15 +995,29 @@
       return sendPending || (!!status && status.state === "working");
     }
 
+    function messageRow(m) {
+      const row = el("div", "cn-msg");
+      row.setAttribute("data-author", m.author);
+      row.appendChild(el("div", "cn-who", authorLabel(m.author)));
+      row.appendChild(el("div", "cn-text", m.text));
+      return row;
+    }
+
+    // Rows already drawn stay; only messages after them are added, unless the
+    // list changed before its end.
     function renderMessages(n) {
-      const items = n.messages.map((m) => {
-        const row = el("div", "cn-msg");
-        row.setAttribute("data-author", m.author);
-        row.appendChild(el("div", "cn-who", m.author === "human" ? "You" : "Compass"));
-        row.appendChild(el("div", "cn-text", m.text));
-        return row;
-      });
-      n.view.list.replaceChildren(...items);
+      const v = n.view;
+      const shown = v.shown;
+      const unchanged = shown.length <= n.messages.length && shown.every((m, i) => m === n.messages[i]);
+      if (!unchanged) {
+        v.list.replaceChildren(...n.messages.map(messageRow));
+        v.shown = n.messages.slice();
+        return;
+      }
+      for (let i = shown.length; i < n.messages.length; i++) {
+        v.list.appendChild(messageRow(n.messages[i]));
+        shown.push(n.messages[i]);
+      }
     }
 
     function sizeField(ta) {
@@ -1003,7 +1106,7 @@
       grip.addEventListener("pointerdown", (ev) => beginMove(n, grip, ev, "resize"));
 
       threadsEl.appendChild(thread);
-      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, sig: "", inTray: null };
+      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, sig: "", inTray: null, shown: [] };
     }
 
     function isHiddenByAncestor(element) {
@@ -1032,9 +1135,17 @@
         if (!moved && Math.hypot(e.clientX - x0, e.clientY - y0) < DRAG_SLOP) return;
         moved = true;
         setBox(n.view.mark, areaAt(e));
-      }, (e) => {
+      }, (e, cancelled) => {
         if (!moved) return;
-        n.suppressClick = true;
+        if (cancelled) {
+          refreshView();
+          return;
+        }
+        // A drag that began on the badge ends in a click on it, which is not a toggle.
+        if (how === "move") {
+          n.suppressClick = true;
+          if (typeof setTimeout === "function") setTimeout(() => { n.suppressClick = false; }, 0);
+        }
         placeMark(n.id, areaAt(e));
       });
     }
@@ -1073,6 +1184,7 @@
       for (const part of [n.view.mark, n.view.thread]) part.remove();
       n.view = null;
       refreshView();
+      pruneTour();
       commit();
       startTourIfReady();
     }
@@ -1249,10 +1361,33 @@
         marksHidden = false;
         openNote(n, false);
       }
+      renderTourBar();
+    }
+
+    function renderTourBar() {
       tourLabel.textContent = `Step ${tourIdx + 1} of ${tourList.length}`;
       tourBack.disabled = tourIdx === 0;
       tourNext.hidden = tourIdx >= tourList.length - 1;
       tourBar.hidden = false;
+    }
+
+    // Drops the steps whose note was deleted; the step in view moves on to the
+    // next one when its own note is the one deleted.
+    function pruneTour() {
+      if (!tourActive) return;
+      const kept = tourList.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
+      if (kept.length === tourList.length) return;
+      const current = tourList[tourIdx];
+      const stays = kept.includes(current);
+      const before = tourList.slice(0, tourIdx).filter((s) => kept.includes(s)).length;
+      if (kept.length === 0) {
+        endTour();
+        return;
+      }
+      tourList = kept;
+      tourIdx = Math.min(before, kept.length - 1);
+      if (stays) renderTourBar();
+      else showTourStep();
     }
 
     function stepTour(by) {
@@ -1275,7 +1410,8 @@
       const merged = unionMessages(n.messages, entry.messages);
       if (merged.added.length > 0) {
         n.messages = merged.messages;
-        if (!n.deleted && !n.open && merged.added.some((m) => m.author === "compass")) n.unread = true;
+        n.floor = Math.max(n.floor, latestStamp(merged.added));
+        if (!n.deleted && !threadShown(n) && merged.added.some((m) => m.author !== "human")) n.unread = true;
         if (!n.deleted) renderMessages(n);
       }
       if (isObject(entry.proposal)) setProposal(n, entry.proposal.card_id, entry.proposal.at);
@@ -1298,6 +1434,8 @@
         else {
           const next = validStatus(message.status);
           if (!next) return;
+          // A done written before the latest send belongs to an earlier round.
+          if (next.state === "done" && next.afterSend !== null && next.afterSend < sends) return;
           status = next;
           if (next.state === "done") sendPending = false;
         }
