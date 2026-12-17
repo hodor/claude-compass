@@ -1,0 +1,24 @@
+{
+  "paperId": "0961e2650b3a62a1d198a046bef5f0700ab8c08f",
+  "externalIds": {
+    "MAG": "1975675278",
+    "DBLP": "conf/ease/Wohlin14",
+    "DOI": "10.1145/2601248.2601268",
+    "CorpusId": 3348787
+  },
+  "title": "Guidelines for snowballing in systematic literature studies and a replication in software engineering",
+  "year": 2014,
+  "fieldsOfStudy": [
+    "Computer Science"
+  ],
+  "s2FieldsOfStudy": [
+    {
+      "category": "Computer Science",
+      "source": "external"
+    },
+    {
+      "category": "Computer Science",
+      "source": "s2-fos-model"
+    }
+  ]
+}
