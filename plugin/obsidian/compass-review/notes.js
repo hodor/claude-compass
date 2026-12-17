@@ -1,6 +1,6 @@
-// Note layer of the Compass Review add-on: anchoring functions.
+// Note layer of the Compass Review add-on.
 //
-// A mark is recorded against a plain-data model of a page:
+// Anchoring: a mark is recorded against a plain-data model of a page:
 //
 //   page    = { slides: [slide] }
 //   slide   = { id, title, number, cards: [card] }
@@ -13,6 +13,34 @@
 // slideTitle, cardTitle, byHand }. `share` is the area as fractions of the
 // element's box (the card's box when elementId is null). Slide and card titles
 // are kept for the agent's check and never place a mark.
+//
+// Interactive layer: mount(options) draws marks, threads, the Send button, the
+// status line and the tour into the DOM it is given and returns the layer.
+//
+//   options.doc        the document the layer builds elements with
+//   options.root       the element the layer draws into
+//   options.measure()  the page model above, read again on every view
+//   options.host       { post(message) }
+//   options.now()      milliseconds since the epoch
+//   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
+//   options.slide      id of the slide in view
+//   options.goTo(id)   the page's own navigation to a slide
+//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour }
+//   options.sends      how many sends earlier sessions made
+//   options.seenRound  the highest round whose tour was already shown
+//
+// Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
+// placeMark(noteId, area), markBox(noteId), viewSlide(slideId), refresh(),
+// receive(message).
+//
+// Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
+// { note, text }, tour { seen, round }, move-accepted { note, card_id }.
+// Messages from the host: saved { rev }, replies { notes }, status { status },
+// tour { steps }, move-proposal { note, card_id }.
+//
+// A saved note is { id, kind, anchor, resolved, deleted, messages } with
+// messages { author: "human" | "compass", at, text }. Colours come from the
+// page's CSS variables.
 
 (function (root, factory) {
   const api = factory();
@@ -283,5 +311,1032 @@
     return { ...record, share: { x: share.x, y: share.y, w: share.w, h: share.h }, byHand: true };
   }
 
-  return { recordAnchor, findAnchor, moveAnchor };
+  // ======================================================================
+  // The interactive layer
+  // ======================================================================
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const KINDS = ["note", "good", "bad"];
+  const KIND_LABEL = { note: "Note", good: "Good", bad: "Bad" };
+  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "proposal"];
+  // Where a note with no recorded area sits on its card, as fractions of the card.
+  const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
+  const MIN_DRAWN = 6;
+  const MIN_MARK = 12;
+  const DRAG_SLOP = 4;
+  const NAME_WORDS = 8;
+
+  const LAYER_CSS = [
+    ".cn-layer{position:absolute;inset:0;pointer-events:none;z-index:2147483000;font:14px/1.45 var(--font-interface,system-ui,sans-serif);",
+    "--cn-bg:var(--background-primary,var(--bg,var(--background,Canvas)));",
+    "--cn-bg2:var(--background-secondary,var(--surface,var(--bg-2,var(--cn-bg))));",
+    "--cn-fg:var(--text-normal,var(--fg,var(--text,var(--foreground,CanvasText))));",
+    "--cn-muted:var(--text-muted,var(--muted,var(--cn-fg)));",
+    "--cn-line:var(--background-modifier-border,var(--border,var(--line,GrayText)));",
+    "--cn-accent:var(--interactive-accent,var(--accent,Highlight));",
+    "--cn-on-accent:var(--text-on-accent,HighlightText);",
+    "--cn-good:var(--color-green,var(--good,#2ea043));--cn-bad:var(--color-red,var(--bad,#f85149));",
+    "color:var(--cn-fg)}",
+    ".cn-layer *{box-sizing:border-box}",
+    ".cn-layer [hidden]{display:none !important}",
+    ".cn-layer [data-kind]{--cn-kind:var(--cn-accent)}",
+    ".cn-layer [data-kind=good]{--cn-kind:var(--cn-good)}",
+    ".cn-layer [data-kind=bad]{--cn-kind:var(--cn-bad)}",
+    ".cn-layer button{font:inherit;color:var(--cn-fg);background:var(--cn-bg2);border:1px solid var(--cn-line);border-radius:6px;padding:4px 10px;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;gap:6px}",
+    ".cn-layer button:hover:not(:disabled){border-color:var(--cn-accent)}",
+    ".cn-layer button:disabled{opacity:.55;cursor:not-allowed}",
+    ".cn-layer button[aria-pressed=true]{background:var(--cn-accent);color:var(--cn-on-accent);border-color:var(--cn-accent)}",
+    ".cn-layer button:focus-visible,.cn-layer textarea:focus-visible,.cn-thread:focus-visible{outline:2px solid var(--cn-accent);outline-offset:2px}",
+    ".cn-icon{width:1em;height:1em;fill:currentColor;flex:none}",
+    ".cn-bar,.cn-tour{position:fixed;left:50%;transform:translateX(-50%);display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:calc(100vw - 24px);padding:8px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.35);pointer-events:auto}",
+    ".cn-bar{bottom:12px}",
+    ".cn-tour{top:12px;border-color:var(--cn-accent)}",
+    ".cn-status{font-weight:600}",
+    ".cn-surface{position:absolute;inset:0;pointer-events:none}",
+    ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
+    ".cn-rubber{position:absolute;border:2px dashed var(--cn-kind);background:transparent;pointer-events:none}",
+    ".cn-mark{position:absolute;pointer-events:none}",
+    ".cn-outline{position:absolute;inset:0;border:2px solid var(--cn-kind);border-radius:4px;background:transparent}",
+    ".cn-badge{position:absolute;left:-2px;top:-2px;transform:translateY(-100%);white-space:nowrap;border:2px solid var(--cn-kind);background:var(--cn-bg2);color:var(--cn-fg);padding:1px 8px;font-size:12px;font-weight:600}",
+    ".cn-badge[data-unread=true]{background:var(--cn-kind);color:var(--cn-bg2)}",
+    ".cn-grip{position:absolute;right:-6px;bottom:-6px;width:12px;height:12px;background:var(--cn-kind);border:2px solid var(--cn-bg2);border-radius:3px;cursor:nwse-resize;pointer-events:auto}",
+    ".cn-tray{position:fixed;left:12px;top:12px;display:flex;flex-direction:column;gap:6px;pointer-events:none}",
+    ".cn-tray .cn-mark{position:static}",
+    ".cn-tray .cn-badge{position:static;transform:none}",
+    ".cn-thread{position:absolute;width:min(26rem,calc(100vw - 24px));display:flex;flex-direction:column;gap:8px;padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-left:5px solid var(--cn-kind);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
+    ".cn-head{display:flex;justify-content:space-between;gap:8px;font-weight:600}",
+    ".cn-save{font-weight:400;color:var(--cn-muted)}",
+    ".cn-list{display:flex;flex-direction:column;gap:6px;max-height:45vh;overflow-y:auto}",
+    ".cn-msg{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-line);background:var(--cn-bg)}",
+    ".cn-msg[data-author=compass]{border-left:3px solid var(--cn-accent)}",
+    ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted)}",
+    ".cn-text{white-space:pre-wrap;overflow-wrap:anywhere}",
+    ".cn-callout,.cn-proposal{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-accent);background:var(--cn-bg)}",
+    ".cn-thread textarea{width:100%;font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-line);border-radius:6px;padding:6px 8px;resize:vertical}",
+    ".cn-actions{display:flex;flex-wrap:wrap;gap:6px}"
+  ].join("\n");
+
+  function cloneData(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function isObject(value) {
+    return !!value && typeof value === "object";
+  }
+
+  function nonEmptyString(value) {
+    return typeof value === "string" && value !== "";
+  }
+
+  function pixels(value) {
+    return `${Math.round(value * 100) / 100}px`;
+  }
+
+  function intersection(a, b) {
+    const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    return w > 0 && h > 0 ? w * h : 0;
+  }
+
+  // ---- message stamps: `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, sortable as text ----
+  function parseStamp(text) {
+    const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?/.exec(String(text));
+    if (!m) return NaN;
+    const base = Date.parse(`${m[1]}Z`);
+    if (!Number.isFinite(base)) return NaN;
+    return base * 1000 + Number((m[2] || "").padEnd(6, "0"));
+  }
+
+  function formatStamp(micro) {
+    const ms = Math.floor(micro / 1000);
+    return `${new Date(ms).toISOString().slice(0, -1)}${String(micro - ms * 1000).padStart(3, "0")}+00:00`;
+  }
+
+  function compareMessages(a, b) {
+    const ua = parseStamp(a.at);
+    const ub = parseStamp(b.at);
+    if (Number.isFinite(ua) && Number.isFinite(ub) && ua !== ub) return ua - ub;
+    if (a.at !== b.at) return a.at < b.at ? -1 : 1;
+    if (a.author !== b.author) return a.author < b.author ? -1 : 1;
+    return a.text < b.text ? -1 : a.text > b.text ? 1 : 0;
+  }
+
+  function authorOf(value) {
+    if (value === "human" || value === "you") return "human";
+    if (value === "compass" || value === "agent") return "compass";
+    return null;
+  }
+
+  // A message reduced to author, time and text, or null when it is not one.
+  function cleanMessage(raw) {
+    if (!isObject(raw)) return null;
+    const author = authorOf(raw.author);
+    if (!author || !nonEmptyString(raw.at) || typeof raw.text !== "string") return null;
+    return { author, at: raw.at, text: raw.text };
+  }
+
+  function messageKey(m) {
+    return `${m.author}|${m.at}`;
+  }
+
+  // The union of two message lists keyed by author and time, in time order.
+  function unionMessages(current, incoming) {
+    const seen = new Set(current.map(messageKey));
+    const added = [];
+    for (const raw of incoming) {
+      const m = cleanMessage(raw);
+      if (!m || seen.has(messageKey(m))) continue;
+      seen.add(messageKey(m));
+      added.push(m);
+    }
+    return { messages: current.concat(added).sort(compareMessages), added };
+  }
+
+  function recordOf(anchor) {
+    return {
+      slideId: nonEmptyString(anchor.slide_id) ? anchor.slide_id : null,
+      cardId: nonEmptyString(anchor.card_id) ? anchor.card_id : null,
+      elementId: nonEmptyString(anchor.element_id) ? anchor.element_id : null,
+      share: isShare(anchor.share) ? anchor.share : DEFAULT_SHARE,
+      quote: typeof anchor.quote === "string" ? anchor.quote : "",
+      prefix: anchor.prefix,
+      suffix: anchor.suffix,
+      slideTitle: anchor.slide,
+      cardTitle: anchor.card,
+      byHand: !!anchor.by_hand,
+    };
+  }
+
+  function anchorFields(record) {
+    return {
+      slide_id: record.slideId,
+      card_id: record.cardId,
+      element_id: record.elementId,
+      card: record.cardTitle,
+      slide: record.slideTitle,
+      quote: record.quote,
+      prefix: record.prefix,
+      suffix: record.suffix,
+      share: { x: record.share.x, y: record.share.y, w: record.share.w, h: record.share.h },
+      by_hand: !!record.byHand,
+    };
+  }
+
+  function cardEntry(page, cardId) {
+    return allCards(page).find((e) => e.card.id === cardId) || null;
+  }
+
+  function firstWords(text) {
+    const words = String(text).split(/\s+/).filter(Boolean);
+    return words.slice(0, NAME_WORDS).join(" ") + (words.length > NAME_WORDS ? "..." : "");
+  }
+
+  function validStatus(raw) {
+    if (!isObject(raw) || (raw.state !== "working" && raw.state !== "done")) return null;
+    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null };
+    if (Number.isInteger(raw.step) && Number.isInteger(raw.of) && raw.step >= 1 && raw.of >= raw.step) {
+      out.step = raw.step;
+      out.of = raw.of;
+    }
+    return out;
+  }
+
+  function validSteps(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((s) => isObject(s) && nonEmptyString(s.note) && nonEmptyString(s.text)).map((s) => ({ note: s.note, text: s.text }));
+  }
+
+  function normalizeNote(raw) {
+    if (!isObject(raw) || !nonEmptyString(raw.id)) return null;
+    const extra = {};
+    for (const key of Object.keys(raw)) if (!NOTE_FIELDS.includes(key)) extra[key] = cloneData(raw[key]);
+    const messages = (Array.isArray(raw.messages) ? raw.messages : []).map(cleanMessage).filter(Boolean).sort(compareMessages);
+    const proposal = isObject(raw.proposal) && nonEmptyString(raw.proposal.card_id)
+      ? { card_id: raw.proposal.card_id, at: typeof raw.proposal.at === "string" ? raw.proposal.at : null }
+      : null;
+    return {
+      id: raw.id,
+      kind: KINDS.includes(raw.kind) ? raw.kind : "note",
+      anchor: isObject(raw.anchor) ? cloneData(raw.anchor) : {},
+      resolved: raw.resolved === true,
+      deleted: raw.deleted === true,
+      messages,
+      proposal,
+      extra,
+      open: false,
+      unread: false,
+      place: null,
+      view: null,
+      suppressClick: false,
+    };
+  }
+
+  function mount(options) {
+    if (!options || !options.doc || !options.root) throw new Error("mount needs a doc and a root element");
+    const doc = options.doc;
+    const root = options.root;
+    const host = options.host || null;
+    const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+    const iconIds = isObject(options.icons) ? options.icons : {};
+    const saved = isObject(options.saved) ? options.saved : {};
+
+    const notes = [];
+    let rev = 0;
+    let savedRev = 0;
+    let slide = nonEmptyString(options.slide) ? options.slide : null;
+    let marksHidden = false;
+    let mode = null;
+    let status = validStatus(saved.status);
+    let sendPending = false;
+    let sends = Number.isInteger(options.sends) && options.sends > 0 ? options.sends : 0;
+    let seenRound = Number.isInteger(options.seenRound) && options.seenRound > 0 ? options.seenRound : 0;
+    let tourSteps = validSteps(saved.tour);
+    let tourList = [];
+    let tourIdx = 0;
+    let tourActive = false;
+    let lastMicro = 0;
+    let page = { slides: [] };
+    const dismissed = new Set();
+
+    function post(message) {
+      if (host && typeof host.post === "function") host.post(message);
+    }
+
+    function el(tag, className, text) {
+      const e = doc.createElement(tag);
+      if (className) e.className = className;
+      if (text !== undefined) e.textContent = text;
+      return e;
+    }
+
+    function button(label, onClick, extra) {
+      const b = el("button", extra || "", label);
+      b.setAttribute("type", "button");
+      b.addEventListener("click", onClick);
+      return b;
+    }
+
+    function iconFor(meaning) {
+      const id = iconIds[meaning];
+      if (!nonEmptyString(id)) return null;
+      const svg = doc.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("class", "cn-icon");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("focusable", "false");
+      const use = doc.createElementNS(SVG_NS, "use");
+      use.setAttribute("href", `#${id}`);
+      svg.appendChild(use);
+      return svg;
+    }
+
+    function withIcon(meaning, label) {
+      const parts = [];
+      const icon = iconFor(meaning);
+      if (icon) parts.push(icon);
+      parts.push(el("span", "", label));
+      return parts;
+    }
+
+    function measurePage() {
+      let measured = null;
+      try {
+        measured = typeof options.measure === "function" ? options.measure() : null;
+      } catch {
+        measured = null;
+      }
+      return measured && Array.isArray(measured.slides) ? measured : { slides: [] };
+    }
+
+    function find(id) {
+      return notes.find((n) => n.id === id) || null;
+    }
+
+    function live() {
+      return notes.filter((n) => !n.deleted);
+    }
+
+    // ---- elements the layer owns ----
+    const layerEl = el("div", "cn-layer");
+    const styleEl = el("style", "", LAYER_CSS);
+    styleEl.hidden = true;
+    const surface = el("div", "cn-surface");
+    const marksEl = el("div", "cn-marks");
+    const tray = el("div", "cn-tray");
+    const threadsEl = el("div", "cn-threads");
+    const bar = el("div", "cn-bar");
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "Review notes");
+    const tourBar = el("div", "cn-tour");
+    tourBar.setAttribute("role", "region");
+    tourBar.setAttribute("aria-label", "Changes since your last review");
+    tourBar.hidden = true;
+    const statusEl = el("span", "cn-status");
+    statusEl.setAttribute("role", "status");
+    statusEl.setAttribute("aria-live", "polite");
+    statusEl.hidden = true;
+    const hintEl = el("span", "cn-hint");
+    hintEl.hidden = true;
+    const modeButtons = {};
+    for (const kind of KINDS) {
+      const b = el("button", "cn-mode");
+      b.setAttribute("type", "button");
+      b.setAttribute("aria-pressed", "false");
+      b.setAttribute("data-kind", kind);
+      for (const part of withIcon(kind, KIND_LABEL[kind])) b.appendChild(part);
+      b.addEventListener("click", () => setMode(mode === kind ? null : kind));
+      modeButtons[kind] = b;
+      bar.appendChild(b);
+    }
+    const marksToggle = button("Hide marks", () => {
+      marksHidden = !marksHidden;
+      refreshView();
+    });
+    marksToggle.setAttribute("aria-pressed", "false");
+    const sendBtn = button("Send to Compass", () => send());
+    bar.appendChild(marksToggle);
+    bar.appendChild(sendBtn);
+    bar.appendChild(statusEl);
+    bar.appendChild(hintEl);
+
+    const tourLabel = el("span", "cn-tour-label");
+    const tourBack = button("Back", () => stepTour(-1));
+    const tourNext = button("Next", () => stepTour(1));
+    const tourDone = button("Done", () => endTour());
+    tourBar.appendChild(tourLabel);
+    tourBar.appendChild(tourBack);
+    tourBar.appendChild(tourNext);
+    tourBar.appendChild(tourDone);
+
+    for (const child of [styleEl, surface, marksEl, tray, threadsEl, bar, tourBar]) layerEl.appendChild(child);
+    root.appendChild(layerEl);
+
+    function layerOrigin() {
+      const r = layerEl.getBoundingClientRect();
+      return { x: r.left, y: r.top };
+    }
+
+    // Pointer events follow the element until the button comes up.
+    function trackPointer(target, ev, onMove, onEnd) {
+      if (ev.pointerId !== undefined && typeof target.setPointerCapture === "function") {
+        try { target.setPointerCapture(ev.pointerId); } catch { /* the pointer is already gone */ }
+      }
+      const up = (e) => {
+        target.removeEventListener("pointermove", onMove);
+        target.removeEventListener("pointerup", up);
+        target.removeEventListener("pointercancel", up);
+        onEnd(e);
+      };
+      target.addEventListener("pointermove", onMove);
+      target.addEventListener("pointerup", up);
+      target.addEventListener("pointercancel", up);
+    }
+
+    function setBox(target, box) {
+      target.style.left = pixels(box.x);
+      target.style.top = pixels(box.y);
+      target.style.width = pixels(box.w);
+      target.style.height = pixels(box.h);
+    }
+
+    function setMode(next) {
+      mode = next;
+      for (const kind of KINDS) modeButtons[kind].setAttribute("aria-pressed", kind === mode ? "true" : "false");
+      if (mode) layerEl.setAttribute("data-mode", mode);
+      else layerEl.removeAttribute("data-mode");
+    }
+
+    surface.addEventListener("pointerdown", (ev) => {
+      if (!mode || (ev.button !== undefined && ev.button !== 0)) return;
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const origin = layerOrigin();
+      const x0 = ev.clientX - origin.x;
+      const y0 = ev.clientY - origin.y;
+      const rubber = el("div", "cn-rubber");
+      rubber.setAttribute("data-kind", mode);
+      layerEl.appendChild(rubber);
+      const areaAt = (e) => {
+        const x1 = e.clientX - origin.x;
+        const y1 = e.clientY - origin.y;
+        return { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
+      };
+      trackPointer(surface, ev, (e) => setBox(rubber, areaAt(e)), (e) => {
+        rubber.remove();
+        const area = areaAt(e);
+        if (area.w >= MIN_DRAWN && area.h >= MIN_DRAWN) drawOnPage(area);
+      });
+    });
+
+    // The card on the slide in view that the drawn area covers most.
+    function drawOnPage(area) {
+      const fresh = measurePage();
+      const slides = fresh.slides.filter((s) => slide === null || s.id === slide);
+      let best = null;
+      let bestArea = 0;
+      for (const s of slides.length ? slides : fresh.slides) {
+        for (const card of s.cards) {
+          const covered = intersection(card.box, area);
+          if (covered > bestArea) { best = card; bestArea = covered; }
+        }
+      }
+      const kind = mode;
+      setMode(null);
+      if (best) draw({ cardId: best.id, area, kind });
+      else {
+        hintEl.textContent = "Draw the mark over a card";
+        hintEl.hidden = false;
+      }
+    }
+
+    // ---- stamps ----
+    // A stamp after every stamp the layer gave and every message of `note`.
+    function stampFor(note) {
+      const earlier = note ? note.messages.map((m) => parseStamp(m.at)).filter(Number.isFinite) : [];
+      const floor = Math.max(lastMicro, ...earlier);
+      let micro = Math.floor(nowMs()) * 1000;
+      if (micro <= floor) micro = floor + 1;
+      lastMicro = micro;
+      return formatStamp(micro);
+    }
+
+    // ---- saving ----
+    function serialize(n) {
+      const out = Object.assign({}, cloneData(n.extra), {
+        id: n.id,
+        kind: n.kind,
+        anchor: cloneData(n.anchor),
+        resolved: n.resolved,
+        deleted: n.deleted,
+        messages: n.messages.map((m) => ({ author: m.author, at: m.at, text: m.text })),
+      });
+      if (n.proposal) out.proposal = { card_id: n.proposal.card_id, at: n.proposal.at };
+      return out;
+    }
+
+    function commit() {
+      rev += 1;
+      hintEl.hidden = true;
+      post({ type: "notes", rev, notes: notes.map(serialize) });
+      updateSaveState();
+    }
+
+    function updateSaveState() {
+      const isSaved = savedRev >= rev;
+      for (const n of live()) {
+        n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
+        n.view.save.textContent = isSaved ? "Saved" : "Saving";
+      }
+    }
+
+    // ---- geometry and what is shown ----
+    function placedBox(n) {
+      return n.place && n.place.status === "placed" ? n.place.box : null;
+    }
+
+    function noteSlide(n) {
+      if (n.place && n.place.status === "placed") return n.place.slideId;
+      return nonEmptyString(n.anchor.slide_id) ? n.anchor.slide_id : null;
+    }
+
+    function titleOf(n) {
+      if (n.place && n.place.status === "placed") {
+        const hit = cardEntry(page, n.place.cardId);
+        if (hit) return hit.card.title;
+      }
+      return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
+    }
+
+    function placeNote(n) {
+      try {
+        n.place = findAnchor(page, recordOf(n.anchor));
+      } catch {
+        n.place = unplaced("removed");
+      }
+    }
+
+    function relayout() {
+      page = measurePage();
+      for (const n of live()) placeNote(n);
+      refreshView();
+    }
+
+    function badgeName(n, num, state) {
+      const kind = n.kind === "note" ? "" : ` (${KIND_LABEL[n.kind]})`;
+      const extra = [];
+      if (n.resolved) extra.push("resolved");
+      if (state === "removed") extra.push("content removed");
+      if (state === "ambiguous") extra.push("place unclear");
+      if (n.unread) extra.push("new reply");
+      const tail = extra.length ? ` (${extra.join(", ")})` : "";
+      const first = n.messages.length ? firstWords(n.messages[0].text) : "no message yet";
+      return `Note ${num} on ${titleOf(n)}${kind}${tail}: ${first}`;
+    }
+
+    function refreshView() {
+      const list = live();
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i];
+        const v = n.view;
+        const placed = !!placedBox(n);
+        const state = placed ? "placed" : n.place ? n.place.status : "removed";
+        const noteSlideId = noteSlide(n);
+        const visible = !marksHidden && (noteSlideId === null || slide === null || noteSlideId === slide);
+        if (v.inTray === placed || v.inTray === null) {
+          (placed ? marksEl : tray).appendChild(v.mark);
+          v.inTray = !placed;
+        }
+        const box = placedBox(n);
+        if (box) {
+          setBox(v.mark, box);
+          v.thread.style.left = pixels(Math.max(0, box.x));
+          v.thread.style.top = pixels(box.y + box.h + 8);
+        } else {
+          v.thread.style.left = "12px";
+          v.thread.style.top = "64px";
+        }
+        v.mark.setAttribute("data-kind", n.kind);
+        v.thread.setAttribute("data-kind", n.kind);
+        v.mark.hidden = !visible;
+        v.outline.hidden = n.resolved || !placed;
+        v.grip.hidden = n.resolved || !placed;
+        const sig = `${n.kind}|${n.resolved}|${state}`;
+        if (v.sig !== sig) {
+          v.sig = sig;
+          let label = n.resolved ? "Resolved" : KIND_LABEL[n.kind];
+          if (state === "removed") label += ": content removed";
+          if (state === "ambiguous") label += ": place unclear";
+          v.badge.replaceChildren(...withIcon(n.resolved ? "resolved" : n.kind, label));
+        }
+        v.badge.setAttribute("data-kind", n.kind);
+        v.badge.setAttribute("aria-label", badgeName(n, i + 1, state));
+        v.badge.setAttribute("aria-expanded", n.open ? "true" : "false");
+        if (n.unread) v.badge.setAttribute("data-unread", "true");
+        else v.badge.removeAttribute("data-unread");
+        v.thread.hidden = !(n.open && visible);
+        v.thread.setAttribute("aria-label", `Note ${i + 1} on ${titleOf(n)}${n.kind === "note" ? "" : ` (${KIND_LABEL[n.kind]})`}`);
+        v.title.textContent = `Note ${i + 1} on ${titleOf(n)}`;
+        v.resolve.textContent = n.resolved ? "Reopen" : "Resolve";
+        const target = n.proposal ? cardEntry(page, n.proposal.card_id) : null;
+        v.proposal.hidden = !target;
+        if (target) v.proposalText.textContent = `Compass proposes moving this note to the card "${target.card.title}".`;
+      }
+      marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
+      marksToggle.setAttribute("aria-pressed", marksHidden ? "true" : "false");
+      renderStatus();
+    }
+
+    function renderStatus() {
+      sendBtn.disabled = busy();
+      if (!status) {
+        statusEl.hidden = true;
+        statusEl.textContent = "";
+        return;
+      }
+      let text;
+      if (status.state === "done") text = "Compass is done: ready for your review";
+      else {
+        text = "Compass is working";
+        if (status.text) text += `: ${status.text}`;
+        if (status.step !== null) text += ` (step ${status.step} of ${status.of})`;
+      }
+      statusEl.textContent = text;
+      statusEl.hidden = false;
+    }
+
+    function busy() {
+      return sendPending || (!!status && status.state === "working");
+    }
+
+    function renderMessages(n) {
+      const items = n.messages.map((m) => {
+        const row = el("div", "cn-msg");
+        row.setAttribute("data-author", m.author);
+        row.appendChild(el("div", "cn-who", m.author === "human" ? "You" : "Compass"));
+        row.appendChild(el("div", "cn-text", m.text));
+        return row;
+      });
+      n.view.list.replaceChildren(...items);
+    }
+
+    function sizeField(ta) {
+      const lines = ta.value.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 48)), 0);
+      ta.setAttribute("rows", String(Math.max(2, lines)));
+    }
+
+    // ---- building a note's elements ----
+    function buildView(n) {
+      const mark = el("div", "cn-mark");
+      const outline = el("div", "cn-outline");
+      outline.setAttribute("aria-hidden", "true");
+      const badge = el("button", "cn-badge");
+      badge.setAttribute("type", "button");
+      badge.setAttribute("data-note-id", n.id);
+      const grip = el("span", "cn-grip");
+      grip.setAttribute("aria-hidden", "true");
+      mark.appendChild(outline);
+      mark.appendChild(badge);
+      mark.appendChild(grip);
+
+      const thread = el("div", "cn-thread");
+      thread.setAttribute("role", "comment");
+      thread.setAttribute("tabindex", "0");
+      thread.setAttribute("data-note-id", n.id);
+      thread.hidden = true;
+      const title = el("span", "cn-title");
+      const save = el("span", "cn-save");
+      const head = el("div", "cn-head");
+      head.appendChild(title);
+      head.appendChild(save);
+      const callout = el("div", "cn-callout");
+      callout.hidden = true;
+      const proposalText = el("div", "cn-proposal-text");
+      const proposal = el("div", "cn-proposal");
+      proposal.hidden = true;
+      proposal.appendChild(proposalText);
+      proposal.appendChild(button("Accept move", () => acceptMove(n)));
+      proposal.appendChild(button("Keep here", () => declineMove(n)));
+      const list = el("div", "cn-list");
+      const ta = el("textarea", "cn-field");
+      ta.setAttribute("aria-label", "Write a message in this note");
+      ta.setAttribute("placeholder", "Write a message");
+      ta.setAttribute("rows", "2");
+      ta.style.setProperty("field-sizing", "content");
+      ta.addEventListener("input", () => {
+        sizeField(ta);
+        post({ type: "draft", note: n.id, text: ta.value });
+        startTourIfReady();
+      });
+      ta.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          say(n.id, ta.value);
+        }
+      });
+      const resolve = button("Resolve", () => setResolved(n, !n.resolved));
+      const actions = el("div", "cn-actions");
+      actions.appendChild(button("Add message", () => say(n.id, ta.value)));
+      actions.appendChild(resolve);
+      actions.appendChild(button("Delete note", () => deleteNote(n)));
+      for (const child of [head, callout, proposal, list, ta, actions]) thread.appendChild(child);
+      thread.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.stopPropagation();
+          closeNote(n);
+          badge.focus();
+        }
+      });
+
+      badge.addEventListener("click", () => {
+        if (n.suppressClick) { n.suppressClick = false; return; }
+        if (n.open) closeNote(n);
+        else openNote(n, true);
+      });
+      badge.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") { if (n.open) closeNote(n); return; }
+        const step = ev.key === "ArrowRight" || ev.key === "ArrowDown" ? 1 : ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 0;
+        if (!step) return;
+        ev.preventDefault();
+        const shown = live().filter((o) => !isHiddenByAncestor(o.view.mark));
+        const at = shown.indexOf(n) + step;
+        if (at >= 0 && at < shown.length) shown[at].view.badge.focus();
+      });
+      badge.addEventListener("pointerdown", (ev) => beginMove(n, badge, ev, "move"));
+      grip.addEventListener("pointerdown", (ev) => beginMove(n, grip, ev, "resize"));
+
+      threadsEl.appendChild(thread);
+      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, sig: "", inTray: null };
+    }
+
+    function isHiddenByAncestor(element) {
+      for (let node = element; node && node.nodeType === 1; node = node.parentNode) if (node.hidden) return true;
+      return false;
+    }
+
+    // Dragging a badge moves the mark; dragging its grip resizes it. A press that
+    // does not travel is a click.
+    function beginMove(n, target, ev, how) {
+      n.suppressClick = false;
+      const box = placedBox(n);
+      if (!box || (ev.button !== undefined && ev.button !== 0)) return;
+      if (how === "resize" && typeof ev.preventDefault === "function") ev.preventDefault();
+      const x0 = ev.clientX;
+      const y0 = ev.clientY;
+      let moved = false;
+      const areaAt = (e) => {
+        const dx = e.clientX - x0;
+        const dy = e.clientY - y0;
+        return how === "move"
+          ? { x: box.x + dx, y: box.y + dy, w: box.w, h: box.h }
+          : { x: box.x, y: box.y, w: Math.max(MIN_MARK, box.w + dx), h: Math.max(MIN_MARK, box.h + dy) };
+      };
+      trackPointer(target, ev, (e) => {
+        if (!moved && Math.hypot(e.clientX - x0, e.clientY - y0) < DRAG_SLOP) return;
+        moved = true;
+        setBox(n.view.mark, areaAt(e));
+      }, (e) => {
+        if (!moved) return;
+        n.suppressClick = true;
+        placeMark(n.id, areaAt(e));
+      });
+    }
+
+    function boxesOverlap(a, b) {
+      return !!a && !!b && overlaps(a, b);
+    }
+
+    function openNote(n, focus) {
+      n.open = true;
+      n.unread = false;
+      const mine = placedBox(n);
+      for (const o of live()) {
+        if (o !== n && o.open && boxesOverlap(mine, placedBox(o))) o.open = false;
+      }
+      refreshView();
+      if (focus && !n.view.thread.hidden) n.view.ta.focus();
+    }
+
+    function closeNote(n) {
+      n.open = false;
+      refreshView();
+    }
+
+    function setResolved(n, value) {
+      n.resolved = value;
+      if (value) n.open = false;
+      refreshView();
+      commit();
+    }
+
+    function deleteNote(n) {
+      n.deleted = true;
+      n.open = false;
+      post({ type: "draft", note: n.id, text: "" });
+      for (const part of [n.view.mark, n.view.thread]) part.remove();
+      n.view = null;
+      refreshView();
+      commit();
+      startTourIfReady();
+    }
+
+    function acceptMove(n) {
+      if (!n.proposal) return;
+      const target = cardEntry(measurePage(), n.proposal.card_id);
+      if (!target) return;
+      const record = {
+        slideId: target.slide.id,
+        cardId: target.card.id,
+        elementId: null,
+        share: DEFAULT_SHARE,
+        quote: "",
+        prefix: "",
+        suffix: "",
+        slideTitle: target.slide.title,
+        cardTitle: target.card.title,
+        byHand: false,
+      };
+      Object.assign(n.anchor, anchorFields(record));
+      dismissed.add(`${n.id}|${n.proposal.card_id}`);
+      post({ type: "move-accepted", note: n.id, card_id: n.proposal.card_id });
+      n.proposal = null;
+      relayout();
+      commit();
+    }
+
+    function declineMove(n) {
+      if (!n.proposal) return;
+      dismissed.add(`${n.id}|${n.proposal.card_id}`);
+      n.proposal = null;
+      refreshView();
+      commit();
+    }
+
+    function setProposal(n, cardId, at) {
+      if (n.deleted || !nonEmptyString(cardId) || dismissed.has(`${n.id}|${cardId}`)) return;
+      n.proposal = { card_id: cardId, at: typeof at === "string" ? at : null };
+    }
+
+    // ---- the layer's calls ----
+    function newId() {
+      let counter = 0;
+      for (const n of notes) {
+        const m = /^n(\d+)$/.exec(n.id);
+        if (m) counter = Math.max(counter, Number(m[1]));
+      }
+      do { counter += 1; } while (find(`n${counter}`));
+      return `n${counter}`;
+    }
+
+    function draw(spec) {
+      const kind = spec && KINDS.includes(spec.kind) ? spec.kind : "note";
+      const fresh = measurePage();
+      const record = recordAnchor(fresh, { cardId: spec && spec.cardId, area: spec && spec.area });
+      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(record), messages: [] });
+      n.view = buildView(n);
+      notes.push(n);
+      renderMessages(n);
+      relayout();
+      openNote(n, true);
+      commit();
+      return n.id;
+    }
+
+    function say(noteId, text) {
+      const n = find(noteId);
+      if (!n || n.deleted || typeof text !== "string" || text.trim() === "") return;
+      n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text }]);
+      n.view.ta.value = "";
+      sizeField(n.view.ta);
+      post({ type: "draft", note: n.id, text: "" });
+      renderMessages(n);
+      refreshView();
+      commit();
+      startTourIfReady();
+    }
+
+    function placeMark(noteId, area) {
+      const n = find(noteId);
+      if (!n || n.deleted) return;
+      const cardId = n.place && n.place.status === "placed" ? n.place.cardId : n.anchor.card_id;
+      let record;
+      try {
+        record = recordAnchor(measurePage(), { cardId, area });
+      } catch {
+        return;
+      }
+      record = moveAnchor(record, record.share, "you");
+      Object.assign(n.anchor, anchorFields(record));
+      relayout();
+      commit();
+    }
+
+    function markBox(noteId) {
+      const n = find(noteId);
+      if (!n || n.deleted) return null;
+      let found;
+      try {
+        found = findAnchor(measurePage(), recordOf(n.anchor));
+      } catch {
+        return null;
+      }
+      return found.status === "placed" ? found.box : null;
+    }
+
+    function viewSlide(slideId) {
+      if (!nonEmptyString(slideId)) return;
+      slide = slideId;
+      relayout();
+    }
+
+    // ---- Send to Compass ----
+    function openNotes() {
+      return live().filter((n) => !n.resolved && n.messages.length > 0 && n.messages[n.messages.length - 1].author === "human");
+    }
+
+    function send() {
+      if (busy()) return;
+      const ids = openNotes().map((n) => n.id);
+      if (ids.length === 0) {
+        hintEl.textContent = "Nothing to send: no open notes";
+        hintEl.hidden = false;
+        return;
+      }
+      hintEl.hidden = true;
+      sends += 1;
+      const at = stampFor(null);
+      sendPending = true;
+      tourSteps = [];
+      if (tourActive) endTour();
+      post({ type: "send", n: sends, at, notes: ids });
+      renderStatus();
+    }
+
+    // ---- the tour ----
+    function typing() {
+      return live().some((n) => n.view.ta.value.trim() !== "");
+    }
+
+    function startTourIfReady() {
+      if (tourActive || !status || status.state !== "done" || sends < 1 || sends <= seenRound) return;
+      if (typing()) return;
+      const list = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
+      if (list.length === 0) return;
+      seenRound = sends;
+      tourList = list;
+      tourIdx = 0;
+      tourActive = true;
+      post({ type: "tour", seen: true, round: sends });
+      showTourStep();
+    }
+
+    function clearCallouts() {
+      for (const n of live()) {
+        n.view.callout.hidden = true;
+        n.view.callout.textContent = "";
+      }
+    }
+
+    function showTourStep() {
+      clearCallouts();
+      const step = tourList[tourIdx];
+      const n = find(step.note);
+      if (n && !n.deleted) {
+        const target = noteSlide(n);
+        if (target && target !== slide) {
+          viewSlide(target);
+          if (typeof options.goTo === "function") options.goTo(target);
+        }
+        n.view.callout.textContent = `What changed: ${step.text}`;
+        n.view.callout.hidden = false;
+        marksHidden = false;
+        openNote(n, false);
+      }
+      tourLabel.textContent = `Step ${tourIdx + 1} of ${tourList.length}`;
+      tourBack.disabled = tourIdx === 0;
+      tourNext.hidden = tourIdx >= tourList.length - 1;
+      tourBar.hidden = false;
+    }
+
+    function stepTour(by) {
+      const next = tourIdx + by;
+      if (!tourActive || next < 0 || next >= tourList.length) return;
+      tourIdx = next;
+      showTourStep();
+    }
+
+    function endTour() {
+      tourActive = false;
+      tourBar.hidden = true;
+      clearCallouts();
+    }
+
+    // ---- messages from the host ----
+    function mergeReplies(entry) {
+      const n = isObject(entry) ? find(entry.id) : null;
+      if (!n || !Array.isArray(entry.messages)) return false;
+      const merged = unionMessages(n.messages, entry.messages);
+      if (merged.added.length > 0) {
+        n.messages = merged.messages;
+        if (!n.deleted && !n.open && merged.added.some((m) => m.author === "compass")) n.unread = true;
+        if (!n.deleted) renderMessages(n);
+      }
+      if (isObject(entry.proposal)) setProposal(n, entry.proposal.card_id, entry.proposal.at);
+      return true;
+    }
+
+    function receive(message) {
+      if (!isObject(message)) return;
+      if (message.type === "saved") {
+        if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
+          savedRev = Math.max(savedRev, message.rev);
+          updateSaveState();
+        }
+      } else if (message.type === "replies") {
+        if (!Array.isArray(message.notes)) return;
+        for (const entry of message.notes) mergeReplies(entry);
+        refreshView();
+      } else if (message.type === "status") {
+        if (message.status === null) status = null;
+        else {
+          const next = validStatus(message.status);
+          if (!next) return;
+          status = next;
+          if (next.state === "done") sendPending = false;
+        }
+        renderStatus();
+        startTourIfReady();
+      } else if (message.type === "tour") {
+        if (!Array.isArray(message.steps) || tourActive) return;
+        tourSteps = validSteps(message.steps);
+        startTourIfReady();
+      } else if (message.type === "move-proposal") {
+        const n = nonEmptyString(message.note) ? find(message.note) : null;
+        if (n) setProposal(n, message.card_id, null);
+        refreshView();
+      }
+    }
+
+    // ---- start ----
+    for (const raw of Array.isArray(saved.notes) ? saved.notes : []) {
+      const n = normalizeNote(raw);
+      if (!n || find(n.id)) continue;
+      notes.push(n);
+      if (!n.deleted) {
+        n.view = buildView(n);
+        renderMessages(n);
+      }
+    }
+    relayout();
+    const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
+    if (draftNote && !draftNote.deleted && typeof saved.draft === "string" && saved.draft !== "") {
+      draftNote.view.ta.value = saved.draft;
+      sizeField(draftNote.view.ta);
+      openNote(draftNote, false);
+    }
+    updateSaveState();
+    renderStatus();
+    startTourIfReady();
+
+    return { draw, say, placeMark, markBox, viewSlide, refresh: relayout, receive };
+  }
+
+  return { recordAnchor, findAnchor, moveAnchor, mount };
 });
