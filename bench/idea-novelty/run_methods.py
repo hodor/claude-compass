@@ -504,7 +504,9 @@ def _main(argv=None, *, sleep=time.sleep):
                 "run again with the same --out to resume",
                 failure.rows,
             ) from failure
-        results[method] = score_method(ideas, predictions[method])
+        results[method] = score_method(
+            ideas, predictions[method], documents
+        )
         out.mkdir(parents=True, exist_ok=True)
         (out / f"scored-{args.family}-{method}.json").write_text(
             json.dumps(results[method], indent=2), encoding="utf-8"
