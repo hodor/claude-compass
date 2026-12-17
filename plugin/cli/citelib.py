@@ -25,7 +25,10 @@ never touches the network.
 """
 
 import datetime
+import email.utils
+import http.client
 import json
+import math
 import os
 import re
 import time
@@ -35,6 +38,15 @@ import urllib.parse
 import urllib.request
 
 import sourceslib
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 OPENALEX = "openalex"
 SEMANTIC = "semantic_scholar"
@@ -68,7 +80,13 @@ _ARXIV_PREFIXES = ("https://arxiv.org/abs/", "http://arxiv.org/abs/",
 
 
 class BudgetExhausted(Exception):
-    """The run's `--max-calls` is spent."""
+    """The run's `--max-calls` is spent. `partial` holds what the interrupted
+    step had already fetched: a `{service: record}` dict for a seed lookup, a
+    list of records for a listing."""
+
+    def __init__(self, partial=None):
+        super().__init__()
+        self.partial = partial
 
 
 class SeedError(ValueError):
@@ -96,12 +114,30 @@ def normalise_arxiv(value):
 
 
 def normalise_title(value):
-    """A title lower-cased, accent-free, reduced to letters and digits with
-    single spaces, and without a trailing arXiv version token (`v2`)."""
-    text = unicodedata.normalize("NFKD", value or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    """A title lower-cased, with accents removed from Latin letters, reduced
+    to letters and digits of any script with single spaces, and without a
+    trailing arXiv version token (`v2`)."""
+    kept, base = [], ""
+    for ch in unicodedata.normalize("NFKD", value or ""):
+        if unicodedata.combining(ch) and base.isascii():
+            continue
+        if not unicodedata.combining(ch):
+            base = ch
+        kept.append(ch)
+    text = re.sub(r"[\W_]+", " ", "".join(kept).lower()).strip()
     return re.sub(r"\s+v\d+$", "", text)
+
+
+_ARXIV_DOI_PREFIX = "10.48550/arxiv."
+
+
+def extract_arxiv_from_doi(doi):
+    """The arXiv id an arXiv-issued DOI (`10.48550/arXiv.<id>`) names; `""`
+    for any other DOI."""
+    text = normalise_doi(doi)
+    if text.startswith(_ARXIV_DOI_PREFIX):
+        return normalise_arxiv(text[len(_ARXIV_DOI_PREFIX):])
+    return ""
 
 
 _ARXIV_ID = re.compile(r"^\d{4}\.\d{4,5}(v\d+)?$")
@@ -201,6 +237,32 @@ def parse_semantic(obj):
 
 # --- service client --------------------------------------------------------
 
+def parse_retry_after(header, now=None):
+    """Whole seconds to wait from a `Retry-After` value, given as a number of
+    seconds or an HTTP date; `None` when the value is absent, unreadable,
+    not finite, negative or a date already past."""
+    if not isinstance(header, str) or not header.strip():
+        return None
+    text = header.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            moment = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        try:
+            seconds = math.ceil((moment - now).total_seconds())
+        except OverflowError:
+            return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return int(seconds)
+
+
 def _default_opener(request):
     return urllib.request.urlopen(request, timeout=30)
 
@@ -253,14 +315,11 @@ class Client:
             retry = None
             if exc.code == 429:
                 header = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    retry = int(float(header))
-                except (TypeError, ValueError):
-                    retry = None
+                retry = parse_retry_after(header)
             return self._stop(service, retry, exc.code, None)
         except ValueError:
             return self._stop(service, None, None, "UnreadableReply")
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
             return self._stop(service, None, None, type(exc).__name__)
 
     def _stop(self, service, retry_after, http_status, error):
@@ -303,12 +362,18 @@ class Client:
         if cache_key not in self._neighbors:
             fetch = (self._openalex_neighbors if service == OPENALEX
                      else self._semantic_neighbors)
-            self._neighbors[cache_key] = fetch(rec, direction, limit)
+            found = []
+            try:
+                fetch(rec, direction, limit, found)
+            except BudgetExhausted as exc:
+                exc.partial = found[:limit]
+                raise
+            self._neighbors[cache_key] = found[:limit]
         return self._neighbors[cache_key]
 
-    def _openalex_neighbors(self, rec, direction, limit):
+    def _openalex_neighbors(self, rec, direction, limit, found):
         relation = "cited_by" if direction == "backward" else "cites"
-        found, cursor = [], "*"
+        cursor = "*"
         while len(found) < limit:
             request = self._openalex_request("", {
                 "filter": f"{relation}:{rec['id']}",
@@ -324,14 +389,13 @@ class Client:
             cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
             if not page or not cursor:
                 break
-        return found[:limit]
 
-    def _semantic_neighbors(self, rec, direction, limit):
+    def _semantic_neighbors(self, rec, direction, limit, found):
         suffix, wrapper = (("references", "citedPaper")
                            if direction == "backward"
                            else ("citations", "citingPaper"))
         path = "/" + urllib.parse.quote(rec["id"], safe="") + "/" + suffix
-        found, offset = [], 0
+        offset = 0
         while len(found) < limit:
             size = min(limit - len(found), SEMANTIC_PAGE_MAX)
             request = self._semantic_request(path, {
@@ -346,10 +410,15 @@ class Client:
                     item.get(wrapper) if isinstance(item, dict) else None)
                 if parsed:
                     found.append(parsed)
-            offset += len(data)
-            if len(data) < size:
+            following = body.get("next")
+            if isinstance(following, int) and not isinstance(following, bool):
+                if following <= offset:
+                    break
+                offset = following
+            elif data and len(data) == size:
+                offset += len(data)
+            else:
                 break
-        return found[:limit]
 
 
 def _service_ident(service, kind, value):
@@ -377,27 +446,31 @@ def resolve_seed(client, kind, value):
     service's own id form is asked there first; the other service is then
     asked by the DOI or arXiv id the first record carries."""
     records = {}
-    for service in SERVICES:
-        ident = _service_ident(service, kind, value)
-        if ident is not None:
+    try:
+        for service in SERVICES:
+            ident = _service_ident(service, kind, value)
+            if ident is not None:
+                rec = client.lookup(service, ident)
+                if rec:
+                    records[service] = rec
+        known = next(iter(records.values()), None)
+        for service in SERVICES:
+            if service in records or known is None:
+                continue
+            if _service_ident(service, kind, value) is not None:
+                continue
+            if known["doi"]:
+                ident = _service_ident(service, "doi", known["doi"])
+            elif known["arxiv"]:
+                ident = _service_ident(service, "arxiv", known["arxiv"])
+            else:
+                continue
             rec = client.lookup(service, ident)
             if rec:
                 records[service] = rec
-    known = next(iter(records.values()), None)
-    for service in SERVICES:
-        if service in records or known is None:
-            continue
-        if _service_ident(service, kind, value) is not None:
-            continue
-        if known["doi"]:
-            ident = _service_ident(service, "doi", known["doi"])
-        elif known["arxiv"]:
-            ident = _service_ident(service, "arxiv", known["arxiv"])
-        else:
-            continue
-        rec = client.lookup(service, ident)
-        if rec:
-            records[service] = rec
+    except BudgetExhausted as exc:
+        exc.partial = records
+        raise
     return records
 
 
@@ -408,31 +481,71 @@ def utc_stamp():
         "%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+_LOCK_OFFSET = 1 << 40
+
+
+def _lock_region(fd):
+    """Take the cross-process write lock: an exclusive byte-range lock on
+    one byte far beyond the end of the file, which no reader or writer
+    touches. Waits until the lock is free."""
+    os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+    while True:
+        try:
+            if msvcrt is not None:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1,
+                            _LOCK_OFFSET, os.SEEK_SET)
+            return
+        except OSError:
+            time.sleep(0.002)
+
+
+def _unlock_region(fd):
+    os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+    if msvcrt is not None:
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.lockf(fd, fcntl.LOCK_UN, 1, _LOCK_OFFSET, os.SEEK_SET)
+
+
 class Ledger:
     """Append-only JSON Lines file. Opening creates it and, when the last
-    line has no newline, ends that line first so no line is glued."""
+    line has no newline, ends that line first so no line is glued. Each
+    event is written as one whole line while holding a byte-range lock on the
+    file, so processes appending to one ledger never interleave their
+    lines."""
 
     def __init__(self, path):
         self.path = path
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
-        needs_newline = False
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            with open(path, "rb") as handle:
-                handle.seek(-1, os.SEEK_END)
-                needs_newline = handle.read(1) != b"\n"
         self._handle = open(path, "ab")
-        if needs_newline:
-            self._handle.write(b"\n")
-            self._handle.flush()
+        self._lock_fd = os.open(
+            path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        _lock_region(self._lock_fd)
+        try:
+            size = os.fstat(self._lock_fd).st_size
+            if size > 0:
+                os.lseek(self._lock_fd, size - 1, os.SEEK_SET)
+                if os.read(self._lock_fd, 1) != b"\n":
+                    self._handle.write(b"\n")
+                    self._handle.flush()
+        finally:
+            _unlock_region(self._lock_fd)
 
     def add(self, event):
-        line = json.dumps(event, sort_keys=True) + "\n"
-        self._handle.write(line.encode("utf-8"))
-        self._handle.flush()
+        line = (json.dumps(event, sort_keys=True) + "\n").encode("utf-8")
+        _lock_region(self._lock_fd)
+        try:
+            self._handle.write(line)
+            self._handle.flush()
+        finally:
+            _unlock_region(self._lock_fd)
 
     def close(self):
         self._handle.close()
+        os.close(self._lock_fd)
 
     def __enter__(self):
         return self
@@ -444,14 +557,17 @@ class Ledger:
 
 def read_events(path):
     """`(events, unreadable)`: the ledger's parsed lines and how many lines
-    did not parse. Raises `FileNotFoundError` for a missing ledger."""
+    did not parse or decode. A leading UTF-8 byte-order mark is ignored.
+    Raises `FileNotFoundError` for a missing ledger."""
     events, unreadable = [], 0
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
+    with open(path, "rb") as handle:
+        for number, raw in enumerate(handle):
+            if number == 0 and raw.startswith(b"\xef\xbb\xbf"):
+                raw = raw[3:]
+            if not raw.strip():
                 continue
             try:
-                event = json.loads(line)
+                event = json.loads(raw.decode("utf-8"))
             except ValueError:
                 unreadable += 1
                 continue
@@ -496,7 +612,12 @@ def follow(client, ledger, seeds, direction, depth, limit, run, say):
         counts["works"] += 1
 
     for kind, value in seeds:
-        found = resolve_seed(client, kind, value)
+        try:
+            found = resolve_seed(client, kind, value)
+        except BudgetExhausted as exc:
+            for rec in (exc.partial or {}).values():
+                emit_work(rec)
+            raise
         if not found:
             counts["missing"] += 1
             say(f"not found: {value}")
@@ -513,7 +634,13 @@ def follow(client, ledger, seeds, direction, depth, limit, run, say):
                     reached = []
                     for node in frontier:
                         parent = seed_key if step == 1 else record_key(node)
-                        for rec in client.neighbors(service, node, way, limit):
+                        stop = None
+                        try:
+                            listed = client.neighbors(
+                                service, node, way, limit)
+                        except BudgetExhausted as exc:
+                            listed, stop = exc.partial or [], exc
+                        for rec in listed:
                             if _identity(rec) in visited:
                                 continue
                             visited.add(_identity(rec))
@@ -525,6 +652,8 @@ def follow(client, ledger, seeds, direction, depth, limit, run, say):
                                 "parent": parent, "service": service})
                             counts["paths"] += 1
                             reached.append(rec)
+                        if stop is not None:
+                            raise stop
                     frontier = reached
     return counts
 
@@ -552,6 +681,12 @@ class _Union:
             self.parent[max(ra, rb)] = min(ra, rb)
 
 
+def find_arxiv_id(event):
+    """The arXiv id an event carries, given directly or by an arXiv DOI."""
+    return (normalise_arxiv(event.get("arxiv"))
+            or extract_arxiv_from_doi(event.get("doi")))
+
+
 def _cluster_works(works):
     """Group indexes of `works` that are one work: same DOI, same arXiv id,
     or the same normalised title when no DOI separates them. A title that
@@ -562,7 +697,7 @@ def _cluster_works(works):
         doi = normalise_doi(event.get("doi"))
         if doi:
             union.join(i, seen_doi.setdefault(doi, i))
-        arxiv = normalise_arxiv(event.get("arxiv"))
+        arxiv = find_arxiv_id(event)
         if arxiv:
             union.join(i, seen_arxiv.setdefault(arxiv, i))
     root_has_doi = {}
@@ -613,13 +748,14 @@ def build_view(events, unreadable=0):
                "citation_normalized_percentile": None, "fwci": None}
         for event in members:
             service = event.get("service")
+            if not isinstance(service, str) or not service:
+                service = "unknown"
             row["title"] = row["title"] or event.get("title") or ""
             if row["year"] is None:
                 row["year"] = event.get("year")
             row["venue"] = row["venue"] or event.get("venue") or ""
             row["doi"] = row["doi"] or normalise_doi(event.get("doi")) or None
-            row["arxiv"] = (row["arxiv"]
-                            or normalise_arxiv(event.get("arxiv")) or None)
+            row["arxiv"] = row["arxiv"] or find_arxiv_id(event) or None
             row["ids"][service] = event.get("id")
             row["counts"][service] = {"cited_by": event.get("cited_by"),
                                       "references": event.get("references")}
@@ -630,7 +766,9 @@ def build_view(events, unreadable=0):
                 row["citation_normalized_percentile"] = percentile
             if event.get("fwci") is not None:
                 row["fwci"] = event["fwci"]
-        row["found_by"].sort(key=SERVICES.index)
+        row["found_by"].sort(key=lambda name: (
+            SERVICES.index(name) if name in SERVICES else len(SERVICES),
+            name))
         row["disagree"] = _disagree(row["counts"])
         row["key"] = record_key({"doi": row["doi"], "arxiv": row["arxiv"],
                                  "title": row["title"], "service": "work",
@@ -708,9 +846,17 @@ def normalise_scores(raw):
     for name, score in raw.items():
         if isinstance(score, bool) or not isinstance(score, (int, float)):
             raise ValueError(f"score for {name!r} is not a number")
+        try:
+            finite = math.isfinite(score)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError(f"score for {name!r} is not a finite number")
         text = str(name).strip()
         forms = {text.lower(), normalise_doi(text), normalise_title(text)}
-        if text.lower().startswith("arxiv:"):
+        if text.lower().startswith(_ARXIV_PREFIXES) or \
+                _ARXIV_ID.match(text.lower()):
+            forms.add(normalise_arxiv(text))
             forms.add("arxiv:" + normalise_arxiv(text))
         if normalise_doi(text).startswith("10."):
             forms.add("doi:" + normalise_doi(text))
