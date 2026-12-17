@@ -1107,7 +1107,8 @@ describe("anchoring adversarial: loading the layer", () => {
 // Messages from the host:
 //   { type: "saved", rev }                   the file was read back
 //   { type: "replies", notes }               the notes file's notes
-//   { type: "status", status }               { state, text, step, of } or null
+//   { type: "status", status }               { state, text, step, of, after_send } or null; a done
+//                                            with an after_send below the latest send is of an earlier round
 //   { type: "tour", steps }                  [{ note, text }]
 //   { type: "move-proposal", note, card_id }
 //
@@ -2531,5 +2532,1225 @@ describe("layer: loading", () => {
     assert.ok(send, "a Send button");
     send.click();
     assert.deepEqual(host.of("send")[0].notes, [id]);
+  });
+});
+
+// ======================================================================
+// Layer adversarial tests: the open items of the build, loss of information,
+// hostile input, lifecycle, the tour, pointer gestures, keyboard and icons.
+// ======================================================================
+
+const layerElOf = (ctx) => ctx.root.firstElementChild;
+const surfaceOf = (ctx) => kit.descendants(ctx.root).find((e) => e.getAttribute("class") === "cn-surface");
+const gripOf = (ctx, id) => kit.descendants(badgeOf(ctx, id).parentNode).find((e) => e.getAttribute("class") === "cn-grip");
+// One pointer gesture on `target`: press at `from`, move to `to`, then end it.
+function gesture(target, from, to, opts = {}) {
+  const base = { bubbles: true, pointerId: opts.pointerId === undefined ? 1 : opts.pointerId };
+  target.dispatchEvent({ ...base, type: "pointerdown", clientX: from.x, clientY: from.y, button: opts.button === undefined ? 0 : opts.button });
+  target.dispatchEvent({ ...base, type: "pointermove", clientX: to.x, clientY: to.y });
+  target.dispatchEvent({ ...base, type: opts.end || "pointerup", clientX: to.x, clientY: to.y });
+}
+const isLive = (e) => {
+  for (let n = e; n && n.nodeType === 1; n = n.parentNode) {
+    if (["status", "alert"].includes(n.getAttribute("role")) || ["polite", "assertive"].includes(n.getAttribute("aria-live"))) return true;
+  }
+  return false;
+};
+const postedStamps = (ctx, id) => savedNote(ctx, id).messages.map((m) => m.at);
+const HOSTILE = '<img src=x onerror="alert(1)"></script><script>alert(2)</script><b>bold</b>&amp;';
+const DONE_STATUS = { state: "done", text: "Ready", step: null, of: null };
+const WORKING_STATUS = { state: "working", text: "Reading", step: null, of: null };
+
+// ---- the open items the builder reported ----
+describe("layer adversarial: the open items of the build", () => {
+  it("keeps a thread inside the layer when its mark sits at the right edge", () => {
+    /** Adversarial where: a thread is placed at its mark's left edge with a fixed width, so a mark near
+     *  the right edge of the page puts the text field off the screen where it cannot be read or typed in. */
+    const ctx = startLayer({ options: { slide: "s2" } });
+    layerElOf(ctx)._rect = { x: 0, y: 0, width: 700, height: 1300 };
+    const id = writeNote(ctx, "c3", { x: 600, y: 950, w: 90, h: 30 }, "a note at the right edge");
+    const thread = threadOf(ctx, id);
+    assert.ok(thread, "the thread is open");
+    const left = parseFloat(thread.style.left);
+    assert.ok(left + 416 <= 700 + 0.5, `the thread starts at ${left}px and is 26rem (416px) wide in a layer 700px wide`);
+  });
+
+  it("keeps a thread inside the layer when its mark sits at the bottom edge", () => {
+    /** Adversarial where: a thread is placed below its mark with no room check, so a mark at the foot of
+     *  the last card puts the whole thread below the page where the human cannot reach it. */
+    const ctx = startLayer({ options: { slide: "s2" } });
+    layerElOf(ctx)._rect = { x: 0, y: 0, width: 700, height: 1300 };
+    const id = writeNote(ctx, "c3", { x: 40, y: 1265, w: 90, h: 30 }, "a note at the bottom edge");
+    const thread = threadOf(ctx, id);
+    assert.ok(thread, "the thread is open");
+    const top = parseFloat(thread.style.top);
+    assert.ok(top + 120 <= 1300, `the thread starts at ${top}px; the head, one message and the field need 120px below it in a layer 1300px high`);
+  });
+
+  it("keeps Send off for a done line that belongs to an earlier round", () => {
+    /** Adversarial where: any `done` status, including one replayed from the previous round's file,
+     *  re-enables Send while Compass works on the round just sent, so a second send goes out mid-round.
+     *  The status carries `after_send`, the newest taken send when it was written. */
+    const ctx = startLayer({ options: { sends: 1, seenRound: 1, saved: { notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "", status: DONE_STATUS, tour: [] } } });
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 1);
+    ctx.layer.receive({ type: "status", status: { ...DONE_STATUS, after_send: 1 } });
+    assert.ok(isOff(sendButton(ctx)), "Send is on again before Compass has said it is working or finished this round");
+    ctx.layer.receive({ type: "status", status: { ...DONE_STATUS, after_send: 2 } });
+    assert.ok(!isOff(sendButton(ctx)), "the done of this round did not turn Send on");
+  });
+
+  it("lets a done with no after_send end the round, as an older writer's status does", () => {
+    /** Adversarial where: the guard against a stale done also blocks a status written without
+     *  `after_send`, so Send stays off for good after a round. */
+    const ctx = startLayer({ options: { sends: 1, seenRound: 1, saved: { notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "", status: null, tour: [] } } });
+    sendButton(ctx).click();
+    assert.ok(isOff(sendButton(ctx)));
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    assert.ok(!isOff(sendButton(ctx)));
+  });
+
+  it("ends a round with working then done and allows the next Send", () => {
+    /** Adversarial where: a guard against a stale done also blocks the real done, so Send stays off
+     *  for good after the first round. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "first");
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+    assert.ok(isOff(sendButton(ctx)));
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    assert.ok(!isOff(sendButton(ctx)));
+    ctx.layer.say(id, "one more thing");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send").map((m) => m.n), [1, 2]);
+  });
+
+  it("flags a reply that arrives for an open note while another slide is in view", () => {
+    /** Adversarial where: a reply is flagged unread only when the note's thread is closed, so a note left
+     *  open on a slide that is not in view takes the reply unseen and the badge shows nothing on return. */
+    const ctx = startLayer();
+    writeNote(ctx, "c1", AREA.first, "on slide one");
+    ctx.layer.viewSlide("s2");
+    const far = writeNote(ctx, "c3", AREA.c3text, "on slide two");
+    assert.equal(expanded(ctx, far), "true");
+    ctx.layer.viewSlide("s1");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(far, [msg("compass", "the card now names the gate", 3600)])] });
+    ctx.layer.viewSlide("s2");
+    assert.equal(badgeOf(ctx, far).getAttribute("data-unread"), "true");
+  });
+
+  it("flags a reply that arrives for an open note while the marks are hidden", () => {
+    /** Adversarial where: hiding the marks hides the open thread too, and a reply that arrives meanwhile
+     *  is taken as read although its thread was never shown. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    buttonNamed(ctx, /marks/i).click();
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "an answer", 3600)])] });
+    buttonNamed(ctx, /marks/i).click();
+    assert.equal(badgeOf(ctx, id).getAttribute("data-unread"), "true");
+  });
+
+  it("keeps the unread highlight of a closed note on another slide until its thread opens", () => {
+    /** Adversarial where: a slide change or a refresh clears the highlight, so a reply that arrived for
+     *  a note on another slide is lost when the human goes there. */
+    const ctx = startLayer();
+    ctx.layer.viewSlide("s2");
+    const far = writeNote(ctx, "c3", AREA.c3text, "on slide two");
+    badgeOf(ctx, far).click();
+    ctx.layer.viewSlide("s1");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(far, [msg("compass", "an answer", 3600)])] });
+    ctx.layer.refresh();
+    ctx.layer.viewSlide("s2");
+    assert.equal(badgeOf(ctx, far).getAttribute("data-unread"), "true");
+    badgeOf(ctx, far).click();
+    assert.equal(badgeOf(ctx, far).getAttribute("data-unread"), null);
+  });
+
+  it("announces whatever it says when Send is pressed with no open note, and posts no send", () => {
+    /** Adversarial where: the layer writes a hint nobody asked for into a node that is not a live
+     *  region, so a screen-reader user presses Send and hears nothing; or the empty press posts a send
+     *  and uses up a round number. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "answered", 3600)])] });
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0);
+    const spoken = kit.descendants(ctx.doc.body).filter((e) => !kit.isHidden(e) && /nothing to send/i.test(kit.visibleText(e)));
+    if (spoken.length) assert.ok(spoken.some(isLive), "the text is shown but is not in a live region");
+    ctx.layer.say(id, "a follow-up");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send").map((m) => m.n), [1], "the empty press used no round number");
+  });
+
+  it("announces the hint when a drag lands outside every card", () => {
+    /** Adversarial where: a drag over empty space makes no note and says why in a node a screen reader
+     *  never reads. */
+    const ctx = startLayer();
+    buttonNamed(ctx, /^Note$/).click();
+    gesture(surfaceOf(ctx), { x: 900, y: 10 }, { x: 960, y: 60 });
+    assert.equal(badges(ctx).length, 0);
+    const spoken = kit.descendants(ctx.doc.body).filter((e) => !kit.isHidden(e) && /draw the mark/i.test(kit.visibleText(e)) && e.children.length === 0);
+    if (spoken.length) assert.ok(spoken.some(isLive), "the text is shown but is not in a live region");
+  });
+});
+
+// ---- losing nothing ----
+describe("layer adversarial: nothing the human wrote is lost", () => {
+  it("keeps the draft, the caret and the focus of the note he types in when replies for that note arrive, however many", () => {
+    /** Adversarial where: a reply for the open note redraws the thread, so the half-typed text, the
+     *  selection or the focus is lost, or the host is told the draft is empty. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "first");
+    const field = textareaOf(ctx, id);
+    kit.type(field, "my half-written follow-up");
+    field.setSelectionRange(5, 9);
+    const drafts = ctx.host.of("draft").length;
+    for (let i = 0; i < 5; i++) {
+      ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", `answer ${i}`, 3600 + i)])] });
+      assert.equal(textareaOf(ctx, id), field, "the field is the same element");
+      assert.equal(field.value, "my half-written follow-up");
+      assert.equal(ctx.doc.activeElement, field);
+      assert.deepEqual([field.selectionStart, field.selectionEnd], [5, 9]);
+    }
+    assert.equal(ctx.host.of("draft").length, drafts, "no draft message was posted by a reply");
+    assert.equal(kit.descendants(threadOf(ctx, id)).filter((e) => e.getAttribute("data-author") === "compass").length, 5);
+  });
+
+  it("does not drop a note he created and the host has not yet seen saved when replies omit it or hold fewer of its messages", () => {
+    /** Adversarial where: `replies` is taken as the whole truth, so a note created after the file was
+     *  read vanishes, or a stale copy with fewer messages truncates a thread. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.first, "a one");
+    ctx.layer.say(a, "a two");
+    const b = writeNote(ctx, "c1", AREA.far, "b one");
+    ctx.layer.say(b, "b two");
+    for (const notesList of [[], [replyTo(a, [msg("compass", "an answer", 3600)])], [replyTo(b, [])], [replyTo(b, [savedNote(ctx, b).messages[0]])]]) {
+      ctx.layer.receive({ type: "replies", notes: notesList });
+    }
+    assert.deepEqual(badges(ctx).map((e) => e.getAttribute("data-note-id")).sort(), [a, b].sort());
+    ctx.layer.say(a, "a three");
+    assert.deepEqual(savedNote(ctx, b).messages.map((m) => m.text), ["b one", "b two"]);
+    assert.deepEqual(savedNote(ctx, a).messages.map((m) => m.text), ["a one", "a two", "an answer", "a three"]);
+  });
+
+  it("shows saved only for the newest revision it posted, after two changes before the first answer", () => {
+    /** Adversarial where: the first answer marks the page saved although a later change is still not
+     *  read back, a replayed older answer takes it back, or an answer for a revision never sent marks it
+     *  saved. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.say(id, "one");
+    ctx.layer.say(id, "two");
+    const revs = ctx.host.of("notes").map((m) => m.rev);
+    assert.equal(revs.length, 3);
+    assert.ok(revs[0] < revs[1] && revs[1] < revs[2], `revisions ${revs}`);
+    const state = () => threadOf(ctx, id).getAttribute("data-save");
+    ctx.layer.receive({ type: "saved", rev: revs[0] });
+    assert.equal(state(), "unsaved", "the first revision is not the newest");
+    ctx.layer.receive({ type: "saved", rev: revs[1] });
+    assert.equal(state(), "unsaved", "the second revision is not the newest");
+    ctx.layer.receive({ type: "saved", rev: revs[2] + 5 });
+    assert.equal(state(), "unsaved", "a revision never sent");
+    assert.ok(!/\bSaved\b/.test(kit.visibleText(threadOf(ctx, id))), kit.visibleText(threadOf(ctx, id)));
+    ctx.layer.receive({ type: "saved", rev: revs[2] });
+    assert.equal(state(), "saved");
+    ctx.layer.receive({ type: "saved", rev: revs[0] });
+    assert.equal(state(), "saved", "an older answer replayed later changes nothing");
+    ctx.layer.say(id, "three");
+    assert.equal(state(), "unsaved", "a new change makes it unsaved again");
+  });
+
+  it("keeps a deleted note, with its whole thread and fields the layer does not know, in every later notes message", () => {
+    /** Adversarial where: a deleted note drops out of the posted list at the next change of another
+     *  note, a later reply for it resurrects its badge, or fields the layer does not know are lost when
+     *  the whole file is written again. */
+    const stored = cliNote("n4", "c1", "Latency budget", [msg("human", "first", 0), msg("compass", "second", 1)]);
+    stored.agent_flag = { seen: true, tags: ["x"] };
+    stored.anchor.extra_anchor_field = 7;
+    const ctx = startLayer({ options: { saved: { notes: [stored, cliNote("n5", "c2", "Rollout plan", [msg("human", "other", 2)])], draft: "", status: null, tour: [] } } });
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, "n4")).click();
+    const fresh = writeNote(ctx, "c3", AREA.c3text, "after the delete");
+    ctx.layer.placeMark(fresh, { ...AREA.c3text, w: AREA.c3text.w / 2 });
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, "n5")).click();
+    ctx.layer.receive({ type: "replies", notes: [replyTo("n4", [msg("compass", "a late answer", 3600)])] });
+    ctx.layer.say(fresh, "again");
+    assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === "n4"), "a reply brought the deleted note back");
+    const kept = lastNotes(ctx).find((n) => n.id === "n4");
+    assert.ok(kept, "the deleted note left the posted list");
+    assert.equal(kept.deleted, true);
+    assert.deepEqual(kept.messages.map((m) => m.text), ["first", "second", "a late answer"]);
+    assert.deepEqual(kept.agent_flag, { seen: true, tags: ["x"] });
+    assert.equal(kept.anchor.extra_anchor_field, 7);
+  });
+
+  it("keeps fields of a stored message that the layer does not know when it writes the file again", () => {
+    /** Adversarial where: a message read from the file is rebuilt from author, time and text only, so a
+     *  field the command line or a newer page added to a message is erased by the next whole write. */
+    const stored = cliNote("n1", "c1", "Latency budget", [{ ...msg("human", "words", 0), edited_at: isoMicro(T0 + 5000), pinned: true }]);
+    const ctx = startLayer({ options: { saved: { notes: [stored], draft: "", status: null, tour: [] } } });
+    ctx.layer.say("n1", "a second message");
+    const first = savedNote(ctx, "n1").messages[0];
+    assert.equal(first.pinned, true, JSON.stringify(first));
+    assert.equal(first.edited_at, isoMicro(T0 + 5000));
+  });
+
+  it("keeps a stored message whose author the layer does not know when it writes the file again", () => {
+    /** Adversarial where: a message by an author other than you and Compass is dropped on load, so the
+     *  next whole write erases it from the file. */
+    const stored = cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0), { author: "reviewer-bot", at: isoMicro(T0 + 1000), text: "a third voice" }]);
+    const ctx = startLayer({ options: { saved: { notes: [stored], draft: "", status: null, tour: [] } } });
+    ctx.layer.say("n1", "more");
+    assert.ok(savedNote(ctx, "n1").messages.some((m) => m.text === "a third voice"), JSON.stringify(savedNote(ctx, "n1").messages));
+  });
+
+  it("restores a stored draft into its note and keeps unsent text when the note closes and reopens", () => {
+    /** Adversarial where: a draft read from the file is dropped for a note that starts closed, or closing
+     *  a thread with Escape empties the field or posts an empty draft. */
+    const saved = { notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "the half sentence", draft_note: "n1", status: null, tour: [] };
+    const ctx = startLayer({ options: { saved } });
+    assert.equal(textareaOf(ctx, "n1").value, "the half sentence");
+    kit.key(textareaOf(ctx, "n1"), "Escape");
+    assert.equal(expanded(ctx, "n1"), "false");
+    assert.deepEqual(ctx.host.of("draft"), [], "closing the thread posts no draft");
+    badgeOf(ctx, "n1").click();
+    assert.equal(textareaOf(ctx, "n1").value, "the half sentence");
+  });
+
+  it("keeps the text of a thread that an overlapping note closed", () => {
+    /** Adversarial where: opening a note closes an overlapping one whose typed text is then cleared, so
+     *  half a sentence disappears without a word. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.left, "note a");
+    kit.type(textareaOf(ctx, a), "unsent words");
+    writeNote(ctx, "c1", AREA.right, "note b");
+    assert.equal(expanded(ctx, a), "false");
+    badgeOf(ctx, a).click();
+    assert.equal(textareaOf(ctx, a).value, "unsent words");
+  });
+
+  it("changes resolved and deleted only on a human action, whatever the host sends, in any order", () => {
+    /** Adversarial where: a replies, tour or move-proposal message carrying flags in an unexpected shape
+     *  (strings, numbers, on the message) resolves, reopens or deletes a note. */
+    const stored = [
+      cliNote("n1", "c1", "Latency budget", [msg("human", "open", 0)]),
+      cliNote("n2", "c1", "Latency budget", [msg("human", "resolved", 1)], { resolved: true }),
+    ];
+    const ctx = startLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } });
+    const hostile = [
+      replyTo("n1", [{ ...msg("compass", "x", 10), resolved: true, deleted: true }], { resolved: "true", deleted: 1, state: "resolved", status: "deleted" }),
+      replyTo("n2", [msg("compass", "y", 11)], { resolved: false, deleted: false, reopened: true }),
+      { id: "n1", resolved: true, deleted: true },
+      { id: "n2", resolved: false },
+    ];
+    for (const order of [hostile, [...hostile].reverse()]) {
+      ctx.layer.receive({ type: "replies", notes: order });
+      ctx.layer.receive({ type: "tour", steps: [{ note: "n1", text: "x", resolved: true }] });
+      ctx.layer.receive({ type: "move-proposal", note: "n2", card_id: "c2", resolved: false });
+      ctx.layer.say("n1", "keep it going");
+      const out = lastNotes(ctx);
+      assert.deepEqual([out[0].resolved, out[0].deleted, out[1].resolved, out[1].deleted], [false, false, true, false]);
+    }
+    buttonNamed(ctx, /^Reopen$/, ensureOpen(ctx, "n2")).click();
+    assert.equal(savedNote(ctx, "n2").resolved, false, "the human reopens");
+    ctx.layer.receive({ type: "replies", notes: [replyTo("n2", [msg("compass", "z", 12)], { resolved: true })] });
+    assert.equal(savedNote(ctx, "n2").resolved, false);
+  });
+
+  it("sends exactly the open notes, each with his message last, after a posted copy of every one of them", () => {
+    /** Adversarial where: the send names a resolved, deleted, answered or empty note, leaves out an open
+     *  note on another slide, numbers a refused press, or goes out before the host has the notes it
+     *  names. */
+    const stored = [
+      cliNote("open-a", "c1", "Latency budget", [msg("human", "q", 0)]),
+      cliNote("open-b", "c3", "Cold start risk", [msg("human", "q", 1), msg("compass", "a", 2), msg("human", "again", 3)]),
+      cliNote("answered", "c1", "Latency budget", [msg("human", "q", 4), msg("compass", "a", 5)]),
+      cliNote("resolved", "c2", "Rollout plan", [msg("human", "q", 6)], { resolved: true }),
+      cliNote("deleted", "c2", "Rollout plan", [msg("human", "q", 7)], { deleted: true }),
+      cliNote("empty", "c2", "Rollout plan", []),
+    ];
+    const ctx = startLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } });
+    const made = writeNote(ctx, "c1", AREA.far, "new note");
+    sendButton(ctx).click();
+    const sent = ctx.host.of("send");
+    assert.equal(sent.length, 1);
+    assert.deepEqual([...sent[0].notes].sort(), ["open-a", "open-b", made].sort());
+    assert.equal(sent[0].n, 1);
+    assert.match(sent[0].at, STAMP_FORMAT);
+    const sendAt = ctx.host.log.findIndex((m) => m.type === "send");
+    const before = ctx.host.log.slice(0, sendAt).filter((m) => m.type === "notes").pop();
+    assert.ok(before, "no notes message before the send");
+    for (const id of sent[0].notes) {
+      const note = before.notes.find((n) => n.id === id);
+      assert.ok(note, `${id} was not in the notes posted before the send`);
+      assert.equal(note.messages[note.messages.length - 1].author, "human", id);
+      assert.ok(!note.resolved && !note.deleted, id);
+    }
+    const newest = Math.max(...before.notes.flatMap((n) => n.messages.filter((m) => n.id === made).map((m) => Date.parse(m.at.slice(0, 23) + "Z"))));
+    assert.ok(Date.parse(sent[0].at.slice(0, 23) + "Z") >= newest, "the send is stamped before his newest message");
+  });
+
+  it("gives a forced press on the switched-off Send button no effect", () => {
+    /** Adversarial where: only the disabled attribute guards the press, so an event that reaches the
+     *  handler anyway (a screen reader's activate, a script) sends while Compass works. */
+    const ctx = startLayer();
+    writeNote(ctx, "c1", AREA.first, "words");
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+    const button = sendButton(ctx);
+    assert.ok(isOff(button));
+    button.dispatchEvent({ type: "click", bubbles: true });
+    button.dispatchEvent({ type: "click", bubbles: true });
+    assert.equal(ctx.host.of("send").length, 1);
+  });
+
+  it("numbers sends after the sends of earlier sessions and keeps every number once", () => {
+    /** Adversarial where: the counter restarts at one after a reload, so the new send overwrites the
+     *  file of an earlier send. */
+    const ctx = startLayer({ options: { sends: 4 } });
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    ctx.layer.say(id, "more");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send").map((m) => m.n), [5, 6]);
+  });
+
+  it("never reuses the id of a deleted note and never overwrites a note whose id looks odd", () => {
+    /** Adversarial where: the next id is derived from the live notes only, so a deleted note's id is
+     *  taken again and the two notes merge in the file; ids like n07 or n999999999999 break the counter. */
+    const stored = [cliNote("n07", "c1", "Latency budget", [msg("human", "a", 0)]), cliNote("n999999999999", "c1", "Latency budget", [msg("human", "b", 1)], { deleted: true }), cliNote("n3", "c1", "Latency budget", [msg("human", "c", 2)], { deleted: true })];
+    const ctx = startLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } });
+    const seen = new Set(["n07", "n999999999999", "n3"]);
+    for (let i = 0; i < 4; i++) {
+      const id = writeNote(ctx, "c1", AREA.far, `new ${i}`);
+      assert.ok(!seen.has(id), `id ${id} was used before`);
+      seen.add(id);
+      buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, id)).click();
+    }
+    assert.equal(lastNotes(ctx).length, 7);
+  });
+});
+
+// ---- stamps ----
+describe("layer adversarial: message time stamps", () => {
+  it("gives 1,000 messages written in one millisecond strictly increasing stamps in the sortable format", () => {
+    /** Adversarial where: a clock that returns the same millisecond gives equal stamps, or a carry out
+     *  of the microsecond part breaks the format or the order. */
+    const ctx = startLayer({ options: { now: () => T0 } });
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    for (let i = 0; i < 1000; i++) ctx.layer.say(id, `m${i}`);
+    const stamps = postedStamps(ctx, id);
+    assert.equal(stamps.length, 1000);
+    for (let i = 0; i < stamps.length; i++) {
+      assert.match(stamps[i], STAMP_FORMAT, `message ${i}`);
+      if (i) assert.ok(stamps[i - 1] < stamps[i], `message ${i}: ${stamps[i - 1]} then ${stamps[i]}`);
+    }
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), Array.from({ length: 1000 }, (_, i) => `m${i}`));
+  });
+
+  it("keeps the order of messages written while the clock goes backward, jumps forward and back, or reads behind a reply", () => {
+    /** Adversarial where: a clock set back (a sleeping laptop, a time sync) gives a later message an
+     *  earlier stamp, so it sorts above the thread it answers, and the note is not open any more. */
+    let ms = T0;
+    const steps = [0, -5000, -5000, +86400000, -86400000 * 3, 0, +1];
+    let at = 0;
+    const ctx = startLayer({ options: { now: () => { ms += steps[at++ % steps.length]; return ms; } } });
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    for (let i = 0; i < 14; i++) {
+      ctx.layer.say(id, `m${i}`);
+      if (i === 6) ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "reply", 86400 * 40)])] });
+    }
+    const texts = savedNote(ctx, id).messages.map((m) => m.text);
+    const mine = texts.filter((t) => t !== "reply");
+    assert.deepEqual(mine, Array.from({ length: 14 }, (_, i) => `m${i}`), "his messages keep the order he wrote them");
+    assert.ok(texts.indexOf("reply") < texts.indexOf("m7"), `the reply sits before what he wrote after it: ${texts}`);
+    const stamps = postedStamps(ctx, id);
+    assert.deepEqual([...stamps].sort(), stamps, "the stamps sort the same as the thread");
+    assert.equal(new Set(stamps).size, stamps.length);
+  });
+
+  it("stamps a message after the last message of a note read from the file when the new session's clock is behind it", () => {
+    /** Adversarial where: the stamp floor starts at zero in each session, so a note whose last message
+     *  was stamped by a clock ahead of this one gets a new message sorted before it. */
+    const stored = cliNote("n1", "c1", "Latency budget", [msg("human", "q", 100000), msg("compass", "a", 100001)]);
+    const ctx = startLayer({ options: { saved: { notes: [stored], draft: "", status: null, tour: [] } } });
+    ctx.layer.say("n1", "follow-up");
+    assert.deepEqual(savedNote(ctx, "n1").messages.map((m) => m.text), ["q", "a", "follow-up"]);
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, ["n1"]);
+  });
+});
+
+// ---- host messages in any order ----
+describe("layer adversarial: host messages in any order", () => {
+  it("takes the same replies, status and tour any number of times, in any order, without a second copy or a throw", () => {
+    /** Adversarial where: a duplicated replies message doubles the thread or raises the unread flag
+     *  again after the thread was read, a repeated status restarts the tour, a stray field throws. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const closed = writeNote(ctx, "c2", AREA.c2text, "other");
+    badgeOf(ctx, closed).click();
+    const replies = { type: "replies", unknown_field: { a: [1, 2] }, notes: [replyTo(id, [msg("compass", "once", 3600)], { surprise: 1 }), replyTo(closed, [msg("compass", "closed one", 3601)])] };
+    const list = [replies, { type: "status", status: { state: "working", text: "x", step: 1, of: 2, extra: 1 }, extra: 1 }, replies, { type: "saved", rev: 1, extra: 1 }, replies, { type: "tour", steps: [], extra: 1 }];
+    for (const m of [...list, ...[...list].reverse()]) assert.doesNotThrow(() => ctx.layer.receive(m));
+    const shownBy = (noteId) => kit.descendants(ctx.doc.body).filter((e) => e.getAttribute("data-author") === "compass" && e.closest("[data-note-id]").getAttribute("data-note-id") === noteId);
+    assert.deepEqual(shownBy(id).map((e) => kit.visibleText(e)), ["Compass once"]);
+    assert.equal(badgeOf(ctx, closed).getAttribute("data-unread"), "true");
+    badgeOf(ctx, closed).click();
+    ctx.layer.receive(replies);
+    assert.equal(badgeOf(ctx, closed).getAttribute("data-unread"), null, "a replayed reply is not new");
+    assert.deepEqual(shownBy(closed).map((e) => kit.visibleText(e)), ["Compass closed one"]);
+  });
+
+  it("takes messages whose fields have the wrong type or are hostile without throwing or changing a note", () => {
+    /** Adversarial where: a field of the wrong type (a step as a string, a time as a number, an id that is
+     *  an object, a prototype key) reaches code that assumes the shape and throws, ends the layer, or
+     *  pollutes every object. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const before = JSON.stringify(lastNotes(ctx));
+    const rows = [
+      { type: "replies", notes: [{ id: { toString() { throw new Error("x"); } }, messages: [] }] },
+      { type: "replies", notes: [replyTo(id, [{ author: "compass", at: 5, text: "x" }, { author: "compass", at: "", text: "x" }, { author: "compass", at: "2026-01-05T10:00:00", text: null }, { author: ["compass"], at: "x", text: "x" }, null, [], "m"])] },
+      { type: "replies", notes: [JSON.parse('{"id":"__proto__","messages":[{"author":"compass","at":"2026-01-05T11:00:00.000000+00:00","text":"p"}]}')] },
+      { type: "replies", notes: [JSON.parse(`{"id":"${id}","__proto__":{"resolved":true},"constructor":{"prototype":{"deleted":true}},"messages":[]}`)] },
+      { type: "status", status: { state: "working", step: "2", of: "5", text: { a: 1 } } },
+      { type: "status", status: { state: "working", step: 9, of: 3, text: "x" } },
+      { type: "status", status: { state: "working", step: 1.5, of: 3, text: "x" } },
+      { type: "status", status: [] },
+      { type: "tour", steps: "abc" }, { type: "tour", steps: [{ note: id, text: 7 }, { note: 7, text: "x" }] },
+      { type: "saved", rev: 1.5 }, { type: "saved", rev: Infinity }, { type: "saved", rev: NaN }, { type: "saved", rev: 0 },
+      { type: "move-proposal", note: id, card_id: 7 }, { type: "move-proposal", note: id, card_id: { a: 1 } },
+      { type: ["replies"] }, { type: "REPLIES" },
+    ];
+    for (const row of rows) assert.doesNotThrow(() => ctx.layer.receive(row), JSON.stringify(row));
+    assert.equal(({}).resolved, undefined, "Object.prototype was polluted");
+    assert.equal(({}).deleted, undefined, "Object.prototype was polluted");
+    assert.equal(JSON.stringify(savedNote(ctx, id).messages), JSON.stringify(JSON.parse(before).find((n) => n.id === id).messages));
+    assert.deepEqual(badges(ctx).map((b) => b.getAttribute("data-note-id")), [id]);
+    assert.equal(threadOf(ctx, id).getAttribute("data-save"), "unsaved");
+  });
+
+  it("loads a notes file with malformed notes without throwing and keeps the notes that are well formed", () => {
+    /** Adversarial where: one bad entry in the file (a null, a note without messages, an anchor that is a
+     *  string, a kind that is a number) throws on load so no note of the file shows at all. */
+    const good = cliNote("good", "c1", "Latency budget", [msg("human", "fine", 0)]);
+    const saved = {
+      notes: [null, 5, "x", [], {}, { id: 5 }, { id: "noanchor", messages: null }, { id: "stranchor", anchor: "c1", kind: 7, messages: [msg("human", "m", 1)] }, good, { id: "good", messages: [] }],
+      draft: 7, draft_note: { a: 1 }, status: "working", tour: "x",
+    };
+    let ctx;
+    assert.doesNotThrow(() => { ctx = startLayer({ options: { saved } }); });
+    const ids = badges(ctx).map((b) => b.getAttribute("data-note-id"));
+    assert.ok(ids.includes("good") && ids.includes("noanchor") && ids.includes("stranchor"), ids.join(","));
+    assert.equal(ids.filter((i) => i === "good").length, 1);
+    ctx.layer.say("good", "still works");
+    assert.deepEqual(savedNote(ctx, "good").messages.map((m) => m.text), ["fine", "still works"]);
+  });
+});
+
+// ---- random sequences ----
+describe("layer adversarial: random sequences keep what was written", () => {
+  function lcg(seed) { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+
+  for (const seed of [1, 7, 42, 20261217]) {
+    it(`never loses a note or message and never lets the host change a flag (seed ${seed})`, () => {
+      /** Adversarial where: some order of drawing, saying, resolving, deleting, moving, replies, saved
+       *  answers, status lines, tours and slide changes loses a note or a message from the posted list,
+       *  repeats a revision, gives two messages one stamp, or lets a host message flip resolved or deleted. */
+      const rnd = lcg(seed);
+      const pick = (list) => list[Math.floor(rnd() * list.length)];
+      let tick = 0;
+      const ctx = startLayer({ options: { now: () => T0 + (rnd() < 0.3 ? 0 : (tick += Math.floor(rnd() * 3000) - 800)) } });
+      const humanResolved = new Set();
+      const humanDeleted = new Set();
+      const everSeen = new Map();
+      const slideOfNote = new Map();
+      let lastRev = 0;
+      const areas = [AREA.first, AREA.mid, AREA.far, AREA.left, AREA.right];
+      const ids = () => [...everSeen.keys()];
+      const liveIds = () => ids().filter((i) => !humanDeleted.has(i));
+      const check = (step) => {
+        const out = ctx.host.last("notes");
+        if (!out) return;
+        assert.ok(out.rev >= lastRev, `step ${step}: rev went back`);
+        lastRev = out.rev;
+        for (const id of ids()) assert.ok(out.notes.some((n) => n.id === id), `step ${step}: note ${id} left the list`);
+        for (const n of out.notes) {
+          const keys = new Set(n.messages.map((m) => `${m.author}|${m.at}`));
+          assert.equal(keys.size, n.messages.length, `step ${step}: ${n.id} has two messages at one time`);
+          for (const k of everSeen.get(n.id) || []) assert.ok(keys.has(k), `step ${step}: a message of ${n.id} was lost: ${k}`);
+          everSeen.set(n.id, keys);
+          assert.equal(n.resolved, humanResolved.has(n.id), `step ${step}: resolved of ${n.id}`);
+          assert.equal(n.deleted, humanDeleted.has(n.id), `step ${step}: deleted of ${n.id}`);
+          const sorted = [...n.messages].sort((a, b) => (a.at < b.at ? -1 : 1));
+          assert.deepEqual(n.messages.map((m) => m.at), sorted.map((m) => m.at), `step ${step}: ${n.id} out of order`);
+        }
+        assert.deepEqual(badges(ctx).map((b) => b.getAttribute("data-note-id")).sort(), liveIds().sort(), `step ${step}: badges`);
+      };
+      for (let step = 0; step < 220; step++) {
+        const roll = rnd();
+        const live = liveIds();
+        if (roll < 0.14 || live.length === 0) {
+          const cardId = pick(["c1", "c2", "c3"]);
+          const id = ctx.layer.draw({ cardId, area: cardId === "c3" ? AREA.c3text : pick(areas), kind: pick(["note", "good", "bad"]) });
+          everSeen.set(id, new Set());
+          slideOfNote.set(id, cardId === "c3" ? "s2" : "s1");
+        } else if (roll < 0.34) ctx.layer.say(pick(live), `text ${step}`);
+        else if (roll < 0.40) {
+          const id = pick(live);
+          ctx.layer.viewSlide(slideOfNote.get(id));
+          const t = ensureOpen(ctx, id);
+          const b = kit.descendants(t).find((e) => e.localName === "button" && /^(Resolve|Reopen)$/.test(kit.accName(e)));
+          const was = humanResolved.has(id);
+          b.click();
+          if (was) humanResolved.delete(id); else humanResolved.add(id);
+        } else if (roll < 0.44) {
+          const id = pick(live);
+          ctx.layer.viewSlide(slideOfNote.get(id));
+          buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, id)).click();
+          humanDeleted.add(id);
+        } else if (roll < 0.50) { const id = pick(live); ctx.layer.placeMark(id, slideOfNote.get(id) === "s2" ? AREA.c3text : pick(areas)); }
+        else if (roll < 0.70) {
+          const entries = ids().filter(() => rnd() < 0.5).map((id) => replyTo(id, rnd() < 0.2 ? [] : [msg(pick(["compass", "human"]), `r${step}`, Math.floor(rnd() * 5000))], rnd() < 0.5 ? { resolved: rnd() < 0.5, deleted: rnd() < 0.5 } : {}));
+          ctx.layer.receive({ type: "replies", notes: entries });
+        } else if (roll < 0.78) ctx.layer.receive({ type: "saved", rev: Math.floor(rnd() * (lastRev + 3)) });
+        else if (roll < 0.84) ctx.layer.receive({ type: "status", status: pick([{ state: "working", text: "w", step: 1, of: 3 }, { state: "done", text: "d" }, null]) });
+        else if (roll < 0.88) ctx.layer.receive({ type: "tour", steps: ids().slice(0, 3).map((id) => ({ note: id, text: `s ${step}` })) });
+        else if (roll < 0.94) ctx.layer.viewSlide(pick(["s1", "s2"]));
+        else ctx.layer.refresh();
+        check(step);
+      }
+    });
+  }
+});
+
+// ---- hostile text and cost ----
+describe("layer adversarial: hostile text and large pages", () => {
+  const MARKUP_TAGS = ["img", "script", "iframe", "object", "embed", "link", "a", "form", "input", "b", "i", "svg"];
+  // Everything the page holds apart from the layer's own style element and the sprite icons.
+  function assertInert(ctx, label) {
+    for (const e of kit.descendants(ctx.doc.body)) {
+      if (e.localName === "svg" || e.localName === "use") continue;
+      assert.ok(!MARKUP_TAGS.includes(e.localName), `${label}: a <${e.localName}> element exists`);
+      for (const name of e._attrs.keys()) assert.ok(!name.startsWith("on"), `${label}: ${e.localName} has the attribute ${name}`);
+    }
+    assert.ok(kit.descendants(ctx.doc.body).filter((e) => e.localName === "style").length <= 1, `${label}: more than the layer's own style`);
+  }
+
+  it("shows markup in a note, a reply, a card title, a status line and a tour step as text and builds no element from it", () => {
+    /** Adversarial where: any of the five places that carry foreign text is written with innerHTML or as
+     *  an attribute value that breaks out, so `<img onerror>` or `</script>` runs or the text shows
+     *  blank; the card title is the most exposed because it reaches an aria-label and a heading. */
+    const page = layerPage();
+    cardOf(page, "c1").title = HOSTILE;
+    const ctx = startLayer({ page });
+    const id = writeNote(ctx, "c1", AREA.first, HOSTILE);
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", HOSTILE, 3600)])] });
+    ctx.layer.receive({ type: "status", status: { state: "working", text: HOSTILE, step: 1, of: 2 } });
+    ctx.layer.receive({ type: "tour", steps: [{ note: id, text: HOSTILE }] });
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    assertInert(ctx, "after the tour started");
+    const thread = threadOf(ctx, id) || ensureOpen(ctx, id);
+    const text = kit.visibleText(thread);
+    assert.ok(text.includes(HOSTILE), "the note and reply texts show whole");
+    assert.ok(kit.visibleText(ctx.doc.body).includes("What changed: " + HOSTILE), "the tour step shows whole");
+    assert.ok(kit.accName(badgeOf(ctx, id)).includes(HOSTILE.split(/\s+/)[0]), kit.accName(badgeOf(ctx, id)));
+    ctx.layer.receive({ type: "status", status: { state: "working", text: HOSTILE, step: null, of: null } });
+    assert.ok(kit.visibleText(ctx.doc.body).includes(HOSTILE), "the status line shows whole");
+    assertInert(ctx, "after the status line");
+  });
+
+  it("writes no content with innerHTML, insertAdjacentHTML, outerHTML, document.write, eval or Function", () => {
+    /** Adversarial where: a content path added later uses a markup string; the stand-in DOM throws on
+     *  innerHTML, but a page's real one does not, so only the source can show it. */
+    const fs = require("node:fs");
+    const code = fs.readFileSync(NOTES_PATH, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    assert.doesNotMatch(code, /insertAdjacentHTML|outerHTML|document\.write|\beval\s*\(|new\s+Function|\bFunction\s*\(/);
+    for (const use of code.match(/innerHTML\s*=\s*[^;]*/g) || []) assert.match(use, /innerHTML\s*=\s*(""|'')\s*$/, use);
+  });
+
+  it("shows a 100 KB note, reply, single word and status line without throwing and names the badge in a bounded length", () => {
+    /** Adversarial where: a 100 KB text is processed a second time per refresh, a 100 KB word without a
+     *  space becomes the whole accessible name of the badge, or the textarea sizing loops on it. */
+    const big = "w".repeat(100 * 1024);
+    const spaced = "word ".repeat(20 * 1024);
+    const ctx = startLayer();
+    const started = Date.now();
+    const id = writeNote(ctx, "c1", AREA.first, big);
+    ctx.layer.say(id, spaced);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", big, 3600)])] });
+    ctx.layer.receive({ type: "status", status: { state: "working", text: big, step: 1, of: 2 } });
+    ctx.layer.refresh();
+    assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`);
+    assert.equal(savedNote(ctx, id).messages[0].text.length, big.length);
+    assert.ok(kit.accName(badgeOf(ctx, id)).length < 400, `the badge name is ${kit.accName(badgeOf(ctx, id)).length} characters long`);
+    assert.ok(kit.accName(threadOf(ctx, id)).length < 400, "the thread name is bounded");
+  });
+
+  it("takes a note id and a stored text full of selector and markup characters", () => {
+    /** Adversarial where: an id from the file is put into a selector or an attribute string unescaped, so
+     *  a quote or a bracket breaks the lookup of that note and the note cannot be opened or deleted. */
+    const weird = ['a"b', "a'b", "a]b", "a b", "<x>", "a\\b", "__proto__", "constructor"];
+    const stored = weird.map((id, i) => cliNote(id, "c1", "Latency budget", [msg("human", `t${i}`, i)]));
+    let ctx;
+    assert.doesNotThrow(() => { ctx = startLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } }); });
+    for (const id of weird) {
+      const b = badges(ctx).find((e) => e.getAttribute("data-note-id") === id);
+      assert.ok(b, `no badge for ${id}`);
+      b.click();
+      assert.ok(openThreads(ctx).some((e) => e.getAttribute("data-note-id") === id), `${id} did not open`);
+    }
+    ctx.layer.say("__proto__", "x");
+    assert.deepEqual(lastNotes(ctx).map((n) => n.id).sort(), [...weird].sort());
+    assert.equal(({}).t0, undefined);
+  });
+
+  it("mounts 300 notes on one slide and refreshes, changes slide and opens a note in well under a second", () => {
+    /** Adversarial where: placing, naming or showing a note walks every other note, so cost grows with
+     *  the square of the notes and a review with a few hundred marks stalls the page. */
+    const stored = Array.from({ length: 300 }, (_, i) => cliNote(`n${i + 1}`, "c1", "Latency budget", [msg("human", `note number ${i} about the budget`, i)]));
+    const t0 = Date.now();
+    const ctx = startLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } });
+    const mounted = Date.now() - t0;
+    const t1 = Date.now();
+    ctx.layer.refresh();
+    ctx.layer.viewSlide("s2");
+    ctx.layer.viewSlide("s1");
+    const refreshed = Date.now() - t1;
+    const t2 = Date.now();
+    badgeOf(ctx, "n150").click();
+    ctx.layer.say("n150", "one more");
+    const touched = Date.now() - t2;
+    assert.equal(badges(ctx).length, 300);
+    assert.ok(mounted < 500, `mount took ${mounted} ms`);
+    assert.ok(refreshed < 500, `a refresh and two slide changes took ${refreshed} ms`);
+    assert.ok(touched < 500, `opening and writing took ${touched} ms`);
+  });
+
+  it("draws 300 notes one after another in a few seconds", () => {
+    /** Adversarial where: each new note re-posts, re-places and renames every earlier note in a way that
+     *  grows faster than the number of notes. */
+    const ctx = startLayer();
+    const started = Date.now();
+    for (let i = 0; i < 300; i++) writeNote(ctx, "c1", i % 2 ? AREA.first : AREA.far, `note ${i}`);
+    const took = Date.now() - started;
+    assert.equal(badges(ctx).length, 300);
+    assert.ok(took < 3000, `${took} ms`);
+  });
+});
+
+// ---- mounting more than once ----
+describe("layer adversarial: mounting again", () => {
+  const saved = () => ({ notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)]), cliNote("n2", "c1", "Latency budget", [msg("human", "more", 1)])], draft: "", status: null, tour: [] });
+
+  it("leaves one layer, one badge per note and one Send button when it is mounted twice on the same root", () => {
+    /** Adversarial where: a second mount (a view panel drawn again, a page that injects the script twice)
+     *  adds a second layer on the first, so every note has two badges and two Send buttons that each post
+     *  to the host. */
+    const ctx = startLayer({ options: { saved: saved() } });
+    const options = { doc: ctx.doc, root: ctx.root, host: ctx.host, now: ctx.clock.now, slide: "s1", measure: () => ctx.page, goTo() {}, saved: saved() };
+    notes().mount(options);
+    assert.equal(kit.descendants(ctx.root).filter((e) => e.getAttribute("class") === "cn-layer").length, 1, "layers in the root");
+    assert.equal(badges(ctx).filter((b) => b.getAttribute("data-note-id") === "n1").length, 1, "badges of n1");
+    assert.equal(kit.descendants(ctx.doc.body).filter((e) => e.localName === "button" && /^Send to Compass/.test(kit.accName(e))).length, 1, "Send buttons");
+  });
+
+  it("works again, with one badge per note and one Send button, when the root was emptied and mounted again", () => {
+    /** Adversarial where: removing the layer's element leaves the first layer's state or listeners wired
+     *  to the root, so the second mount shows nothing, duplicates a badge or sends twice. */
+    const ctx = startLayer({ options: { saved: saved() } });
+    ctx.root.replaceChildren();
+    const host = kit.makeHost();
+    const layer = notes().mount({ doc: ctx.doc, root: ctx.root, host, now: ctx.clock.now, slide: "s1", measure: () => ctx.page, goTo() {}, saved: saved() });
+    assert.deepEqual(badges(ctx).map((b) => b.getAttribute("data-note-id")).sort(), ["n1", "n2"]);
+    layer.say("n1", "again");
+    const send = kit.descendants(ctx.doc.body).filter((e) => e.localName === "button" && /^Send to Compass/.test(kit.accName(e)));
+    assert.equal(send.length, 1);
+    send[0].click();
+    assert.equal(host.of("send").length, 1);
+    assert.equal(ctx.host.of("send").length, 0, "the first layer posted nothing");
+  });
+
+  it("starts two layers on two roots without one touching the other", () => {
+    /** Adversarial where: the layer keeps state or the stamp floor in a module variable, so a second page
+     *  shares notes, ids or stamps with the first. */
+    const a = startLayer();
+    const b = startLayer({ options: { now: () => T0 } });
+    const ida = writeNote(a, "c1", AREA.first, "in a");
+    const idb = writeNote(b, "c1", AREA.first, "in b");
+    assert.equal(ida, idb, "ids restart in each page");
+    assert.equal(savedNote(b, idb).messages[0].at, isoMicro(T0), "the second page's clock is its own");
+    assert.deepEqual(lastNotes(a).map((n) => n.messages[0].text), ["in a"]);
+  });
+});
+
+// ---- the tour ----
+describe("layer adversarial: the tour", () => {
+  const TOUR_NOTES = () => [
+    cliNote("n1", "c1", "Latency budget", [msg("human", "one", 0)]),
+    cliNote("n2", "c1", "Latency budget", [msg("human", "two", 1)]),
+    cliNote("n3", "c3", "Cold start risk", [msg("human", "three", 2)]),
+  ];
+  const stepsFor = (ids) => ids.map((note, i) => ({ note, text: `Change ${i + 1}.` }));
+  const label = (ctx) => (pageText(ctx).match(/step (\d+) of (\d+)/i) || []).slice(1).join("/") || null;
+  function runTour(steps, notesList = TOUR_NOTES(), extra = {}) {
+    const ctx = startLayer({ options: { saved: { notes: notesList, draft: "", status: null, tour: [] }, ...extra } });
+    // The notes are open in the file, so the human presses Send as the first thing.
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+    ctx.layer.receive({ type: "tour", steps });
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    return ctx;
+  }
+
+  it("counts only the steps that name a note on the page, and starts on the first of them", () => {
+    /** Adversarial where: unknown and repeated step ids stay in the count, so the tour says step 1 of 5
+     *  and shows nothing, or the first step of the tour is an empty one. */
+    const ctx = runTour(stepsFor(["ghost", "n2", "ghost2", "n3", "n2"]));
+    assert.equal(label(ctx), "1/3");
+    assert.ok(kit.visibleText(threadOf(ctx, "n2")).includes("Change 2."));
+  });
+
+  it("skips a step whose note he deleted during the tour, with the count and the callout still agreeing", () => {
+    /** Adversarial where: a note deleted after the tour started stays a step with nothing in it, so Next
+     *  lands on an empty step ("step 2 of 3" and no change shown) or the tour ends early. */
+    const ctx = runTour(stepsFor(["n1", "n2", "n3"]));
+    assert.equal(label(ctx), "1/3");
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, "n2")).click();
+    assert.ok(hasButton(ctx, /^Next$/), "the tour ended when a later step's note was deleted");
+    buttonNamed(ctx, /^Next$/).click();
+    const shown = openThreads(ctx).find((t) => /What changed/.test(kit.visibleText(t)));
+    assert.ok(shown, `no step is showing a change: ${label(ctx)}`);
+    assert.equal(shown.getAttribute("data-note-id"), "n3", "the deleted note's step was skipped");
+  });
+
+  it("leaves Back off at step 1 and Next off at the last step, whatever presses them", () => {
+    /** Adversarial where: Back at step 1 wraps or goes to step 0, Next at the last step goes past the
+     *  end, or a forced event on the hidden or switched-off button moves the tour out of range. */
+    const ctx = runTour(stepsFor(["n1", "n2"]));
+    const back = buttonNamed(ctx, /^Back$/);
+    assert.ok(isOff(back));
+    back.dispatchEvent({ type: "click", bubbles: true });
+    assert.equal(label(ctx), "1/2");
+    buttonNamed(ctx, /^Next$/).click();
+    assert.equal(label(ctx), "2/2");
+    assert.ok(!hasButton(ctx, /^Next$/), "Next is still offered at the last step");
+    const nextEl = kit.descendants(ctx.doc.body).find((e) => e.localName === "button" && e.textContent === "Next");
+    nextEl.dispatchEvent({ type: "click", bubbles: true });
+    assert.equal(label(ctx), "2/2");
+    buttonNamed(ctx, /^Done$/).click();
+    assert.equal(label(ctx), null);
+  });
+
+  it("offers only Done on a tour of one step and shows it", () => {
+    /** Adversarial where: a tour of one step offers a Next that goes nowhere or a Back that wraps. */
+    const ctx = runTour(stepsFor(["n3"]));
+    assert.equal(label(ctx), "1/1");
+    assert.ok(!hasButton(ctx, /^Next$/));
+    assert.ok(isOff(buttonNamed(ctx, /^Back$/)));
+    assert.equal(ctx.currentSlide, "s2");
+    buttonNamed(ctx, /^Done$/).click();
+    assert.equal(label(ctx), null);
+  });
+
+  it("never starts for a round whose steps all name notes that are gone, and starts later for a good tour", () => {
+    /** Adversarial where: a tour of nothing marks the round seen, so the real tour of the same round is
+     *  swallowed, or it throws on an empty list. */
+    const ctx = startLayer({ options: { saved: { notes: TOUR_NOTES(), draft: "", status: null, tour: [] } } });
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+    ctx.layer.receive({ type: "tour", steps: stepsFor(["ghost"]) });
+    assert.doesNotThrow(() => ctx.layer.receive({ type: "status", status: DONE_STATUS }));
+    assert.equal(label(ctx), null);
+    assert.deepEqual(ctx.host.of("tour").filter((m) => m.seen), [], "an empty tour was marked seen");
+    ctx.layer.receive({ type: "tour", steps: stepsFor(["n1"]) });
+    assert.equal(label(ctx), "1/1");
+  });
+
+  it("starts the tour once per round and marks the round seen once, whatever the host repeats", () => {
+    /** Adversarial where: each repeated done, tour or input event posts the seen message again or
+     *  restarts the tour at step 1 while the human is on step 2. */
+    const ctx = runTour(stepsFor(["n1", "n2", "n3"]));
+    buttonNamed(ctx, /^Next$/).click();
+    for (let i = 0; i < 3; i++) {
+      ctx.layer.receive({ type: "status", status: DONE_STATUS });
+      ctx.layer.receive({ type: "tour", steps: stepsFor(["n1", "n2", "n3"]) });
+    }
+    assert.equal(label(ctx), "2/3");
+    assert.deepEqual(ctx.host.of("tour").filter((m) => m.seen).map((m) => m.round), [1]);
+  });
+
+  it("starts after the typing ends by writing, by clearing the field or by deleting the note, and never over text", () => {
+    /** Adversarial where: the tour is checked only when the status changes, so clearing the field by hand
+     *  never lets it start, or it starts while a field still holds text. */
+    const rows = [
+      { name: "write the message", end: (ctx) => ctx.layer.say("n1", "typed") },
+      { name: "clear the field", end: (ctx) => kit.type(textareaOf(ctx, "n1"), "") },
+      { name: "delete the note", end: (ctx) => buttonNamed(ctx, /^Delete note$/, threadOf(ctx, "n1")).click() },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: { saved: { notes: TOUR_NOTES(), draft: "", status: null, tour: [] } } });
+      sendButton(ctx).click();
+      ensureOpen(ctx, "n1");
+      kit.type(textareaOf(ctx, "n1"), "half a thought");
+      ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+      ctx.layer.receive({ type: "tour", steps: stepsFor(["n2", "n3"]) });
+      ctx.layer.receive({ type: "status", status: DONE_STATUS });
+      assert.equal(label(ctx), null, `${row.name}: over text`);
+      row.end(ctx);
+      assert.equal(label(ctx), "1/2", row.name);
+    }
+  });
+
+  it("starts the next round's tour even when the last round's was never closed with Done", () => {
+    /** Adversarial where: an open tour blocks the next round's, or Send leaves the old callouts on the
+     *  notes. */
+    const ctx = runTour(stepsFor(["n1", "n2"]));
+    assert.equal(label(ctx), "1/2");
+    ctx.layer.say("n3", "another thought");
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    sendButton(ctx).click();
+    assert.equal(label(ctx), null, "pressing Send closes the old tour");
+    assert.ok(!/What changed/.test(pageText(ctx)), "an old callout stays");
+    ctx.layer.receive({ type: "status", status: WORKING_STATUS });
+    ctx.layer.receive({ type: "tour", steps: stepsFor(["n3"]) });
+    ctx.layer.receive({ type: "status", status: DONE_STATUS });
+    assert.equal(label(ctx), "1/1");
+    assert.deepEqual(ctx.host.of("tour").filter((m) => m.seen).map((m) => m.round), [1, 2]);
+  });
+});
+
+// ---- pointer gestures ----
+describe("layer adversarial: pointer gestures", () => {
+  function inMode(ctx, name) { buttonNamed(ctx, new RegExp(`^${name}$`)).click(); }
+
+  it("draws a mark by dragging in each mode, whichever corner the drag starts from, and leaves the mode", () => {
+    /** Adversarial where: a drag toward the top left gives a negative width and no note, the mode keeps
+     *  its kind after the mark is drawn so the next drag makes another, or the kind is not the mode's. */
+    for (const [mode, kind] of [["Note", "note"], ["Good", "good"], ["Bad", "bad"]]) {
+      for (const [from, to] of [[{ x: 50, y: 30 }, { x: 200, y: 70 }], [{ x: 200, y: 70 }, { x: 50, y: 30 }], [{ x: 200, y: 30 }, { x: 50, y: 70 }]]) {
+        const ctx = startLayer();
+        inMode(ctx, mode);
+        gesture(surfaceOf(ctx), from, to);
+        const made = badges(ctx);
+        assert.equal(made.length, 1, `${mode} ${JSON.stringify(from)}`);
+        assert.equal(made[0].getAttribute("data-kind"), kind);
+        const box = ctx.layer.markBox(made[0].getAttribute("data-note-id"));
+        assert.ok(box && box.w > 0 && box.h > 0, JSON.stringify(box));
+        gesture(surfaceOf(ctx), { x: 300, y: 100 }, { x: 400, y: 150 });
+        assert.equal(badges(ctx).length, 1, "a second drag after the mode ended drew another mark");
+        assert.equal(ctx.host.of("notes").length, 1);
+      }
+    }
+  });
+
+  it("draws nothing for a drag that is a click, for another mouse button, or with no mode chosen", () => {
+    /** Adversarial where: a click leaves a 0 by 0 mark, a right-button drag draws, or a drag draws before
+     *  any of Note, Good or Bad was chosen. */
+    const ctx = startLayer();
+    gesture(surfaceOf(ctx), { x: 50, y: 30 }, { x: 200, y: 70 });
+    assert.equal(badges(ctx).length, 0, "no mode");
+    inMode(ctx, "Note");
+    gesture(surfaceOf(ctx), { x: 50, y: 30 }, { x: 52, y: 31 });
+    assert.equal(badges(ctx).length, 0, "a click");
+    gesture(surfaceOf(ctx), { x: 50, y: 30 }, { x: 200, y: 70 }, { button: 2 });
+    assert.equal(badges(ctx).length, 0, "the right button");
+    assert.equal(kit.descendants(ctx.root).filter((e) => e.getAttribute("class") === "cn-rubber").length, 0, "a rubber band stays on the page");
+  });
+
+  it("puts a drag across two cards on the card it covers most and a drag over another slide's card on none", () => {
+    /** Adversarial where: the first card in the list wins, a card of a slide that is not in view takes
+     *  the mark, or a drag over empty space is given to the nearest card. */
+    const ctx = startLayer();
+    inMode(ctx, "Note");
+    gesture(surfaceOf(ctx), { x: 20, y: 350 }, { x: 300, y: 600 });
+    assert.equal(savedNote(ctx, badges(ctx)[0].getAttribute("data-note-id")).anchor.card_id, "c2");
+    const count = badges(ctx).length;
+    inMode(ctx, "Note");
+    gesture(surfaceOf(ctx), { x: 20, y: 950 }, { x: 300, y: 1100 });
+    assert.equal(badges(ctx).length, count, "a card of slide two took a mark made on slide one");
+    inMode(ctx, "Note");
+    gesture(surfaceOf(ctx), { x: 900, y: 10 }, { x: 960, y: 60 });
+    assert.equal(badges(ctx).length, count, "empty space took a mark");
+  });
+
+  it("makes no mark when the browser cancels the drag", () => {
+    /** Adversarial where: a cancelled pointer (a touch taken over by scrolling, a lost capture) is ended
+     *  like a release, so a mark appears under a gesture the human did not finish. */
+    const ctx = startLayer();
+    inMode(ctx, "Note");
+    gesture(surfaceOf(ctx), { x: 50, y: 30 }, { x: 200, y: 70 }, { end: "pointercancel" });
+    assert.equal(badges(ctx).length, 0);
+    assert.equal(ctx.host.of("notes").length, 0);
+    assert.equal(kit.descendants(ctx.root).filter((e) => e.getAttribute("class") === "cn-rubber").length, 0, "the rubber band stays");
+  });
+
+  it("makes no move when the browser cancels a drag of a badge or its grip", () => {
+    /** Adversarial where: a cancelled move or resize is committed at the cancel position, so the saved
+     *  anchor changes under a gesture the human did not finish. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const before = JSON.stringify(savedNote(ctx, id).anchor);
+    const posts = ctx.host.of("notes").length;
+    gesture(badgeOf(ctx, id), { x: 100, y: 30 }, { x: 160, y: 90 }, { end: "pointercancel" });
+    gesture(gripOf(ctx, id), { x: 100, y: 30 }, { x: 160, y: 90 }, { end: "pointercancel" });
+    assert.equal(JSON.stringify(savedNote(ctx, id).anchor), before);
+    assert.equal(ctx.host.of("notes").length, posts);
+  });
+
+  it("moves a mark by dragging its badge and resizes it by its grip, one saved change each, and opens on a click that did not travel", () => {
+    /** Adversarial where: a drag also toggles the thread, a click that moved a pixel counts as a drag, a
+     *  resize shrinks a mark below a size it can be grabbed by, or one gesture saves more than once. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const start = ctx.layer.markBox(id);
+    const posts = ctx.host.of("notes").length;
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "false");
+    gesture(badgeOf(ctx, id), { x: 100, y: 30 }, { x: 101, y: 31 });
+    badgeOf(ctx, id).click();
+    assert.equal(ctx.host.of("notes").length, posts, "a press that did not travel saved a change");
+    assert.equal(expanded(ctx, id), "true");
+    gesture(badgeOf(ctx, id), { x: 100, y: 30 }, { x: 260, y: 130 });
+    assert.equal(ctx.host.of("notes").length, posts + 1);
+    const moved = ctx.layer.markBox(id);
+    assert.ok(Math.abs(moved.x - (start.x + 160)) < 2 && Math.abs(moved.y - (start.y + 100)) < 2 && Math.abs(moved.w - start.w) < 2, JSON.stringify([start, moved]));
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "true", "the click that ends a drag was taken as a toggle");
+    gesture(gripOf(ctx, id), { x: 0, y: 0 }, { x: -5000, y: -5000 });
+    const shrunk = ctx.layer.markBox(id);
+    assert.ok(shrunk.w >= 6 && shrunk.h >= 6, JSON.stringify(shrunk));
+  });
+
+  it("opens a note with the next click on its badge after the mark was resized by its grip", () => {
+    /** Adversarial where: a resize leaves the next real click on the badge (a key press on it, a tap)
+     *  swallowed as the click that ended the drag, so the first press on the badge does nothing. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "false");
+    gesture(gripOf(ctx, id), { x: 100, y: 30 }, { x: 160, y: 60 });
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "true", "the first click after a resize did nothing");
+  });
+});
+
+// ---- keyboard and names ----
+describe("layer adversarial: keyboard and names", () => {
+  it("keeps Escape and the arrow keys in a text field from leaving it or changing the text, and closes only on Escape", () => {
+    /** Adversarial where: an arrow key typed in the field moves focus to another badge (so the caret
+     *  cannot move), preventDefault stops the caret, or Escape empties the field. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.first, "one");
+    writeNote(ctx, "c1", AREA.far, "two");
+    ensureOpen(ctx, a);
+    const field = textareaOf(ctx, a);
+    kit.type(field, "line one\nline two");
+    for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Tab", "Enter"]) {
+      const accepted = kit.key(field, key);
+      assert.ok(accepted, `${key} was cancelled in the field`);
+      assert.equal(ctx.doc.activeElement, field, `${key} moved the focus`);
+      assert.equal(field.value, "line one\nline two");
+      assert.equal(expanded(ctx, a), "true", `${key} closed the thread`);
+    }
+    kit.key(field, "Escape");
+    assert.equal(expanded(ctx, a), "false");
+    assert.equal(field.value, "line one\nline two", "Escape emptied the field");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, a));
+  });
+
+  it("writes the message only on Ctrl+Enter or Meta+Enter with text, and keeps an empty or blank field unwritten", () => {
+    /** Adversarial where: plain Enter submits half a line, Shift+Enter submits, or a blank field makes an
+     *  empty message that Send then hands to Compass. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const field = textareaOf(ctx, id);
+    kit.type(field, "a line");
+    for (const ev of [{ key: "Enter" }, { key: "Enter", shiftKey: true }, { key: "Enter", altKey: true }]) {
+      field.dispatchEvent({ type: "keydown", bubbles: true, ...ev });
+    }
+    assert.equal(savedNote(ctx, id).messages.length, 0);
+    for (const blank of ["", "   ", "\n\n"]) {
+      kit.type(field, blank);
+      field.dispatchEvent({ type: "keydown", bubbles: true, key: "Enter", ctrlKey: true });
+    }
+    assert.equal(savedNote(ctx, id).messages.length, 0, "a blank message was written");
+    kit.type(field, "the message");
+    field.dispatchEvent({ type: "keydown", bubbles: true, key: "Enter", metaKey: true });
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["the message"]);
+    assert.equal(field.value, "");
+  });
+
+  it("renumbers every badge and thread name and keeps aria-expanded true to its thread after a delete in the middle", () => {
+    /** Adversarial where: names are fixed when a note is made, so after a delete two notes are both
+     *  "Note 2" or the count has a hole, or aria-expanded stays from before the renumbering. */
+    const ctx = startLayer();
+    const ids = [writeNote(ctx, "c1", AREA.first, "alpha one"), writeNote(ctx, "c1", AREA.mid, "beta two"), writeNote(ctx, "c1", AREA.far, "gamma three")];
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, ids[1])).click();
+    const names = ids.filter((id) => id !== ids[1]).map((id) => kit.accName(badgeOf(ctx, id)));
+    assert.match(names[0], /^Note 1 on Latency budget: alpha one/);
+    assert.match(names[1], /^Note 2 on Latency budget: gamma three/);
+    for (const b of badges(ctx)) assert.equal(b.getAttribute("aria-expanded") === "true", threadOf(ctx, b.getAttribute("data-note-id")) !== null);
+    ensureOpen(ctx, ids[2]);
+    assert.match(kit.accName(threadOf(ctx, ids[2])), /Note 2 on Latency budget/);
+    assert.match(kit.visibleText(threadOf(ctx, ids[2])), /Note 2 on/);
+    assert.equal(badges(ctx).length, 2);
+  });
+
+  it("names a resolved note and a note whose content is gone, and keeps every badge reachable by Tab", () => {
+    /** Adversarial where: a resolved or removed note is a badge a screen reader reads as the same as an
+     *  open one, or sits in a hidden container that Tab skips. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.first, "settle this");
+    const b = writeNote(ctx, "c1", AREA.far, "this card goes");
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, a)).click();
+    ctx.page.slides[0].cards = ctx.page.slides[0].cards.filter((c) => c.id !== "c1");
+    ctx.layer.refresh();
+    assert.match(kit.accName(badgeOf(ctx, a)), /resolved/i);
+    assert.match(kit.accName(badgeOf(ctx, b)), /removed/i);
+    for (const id of [a, b]) {
+      const badge = badgeOf(ctx, id);
+      assert.ok(!kit.isHidden(badge), `${id} is hidden`);
+      badge.focus();
+      assert.equal(ctx.doc.activeElement, badge, `${id} cannot take focus`);
+      assert.equal(badge.tabIndex, 0, `${id} is out of the tab order`);
+    }
+  });
+
+  it("moves with the arrow keys over the notes that are shown only, and does not stop on a hidden or deleted one", () => {
+    /** Adversarial where: an arrow key goes to a badge on another slide or one that was deleted, so the
+     *  focus lands on an element nobody can see. */
+    const ctx = startLayer();
+    const first = writeNote(ctx, "c1", AREA.first, "one");
+    const mid = writeNote(ctx, "c1", AREA.mid, "two");
+    ctx.layer.viewSlide("s2");
+    writeNote(ctx, "c3", AREA.c3text, "other slide");
+    ctx.layer.viewSlide("s1");
+    const last = writeNote(ctx, "c1", AREA.far, "three");
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, mid)).click();
+    badgeOf(ctx, first).focus();
+    kit.key(ctx.doc.activeElement, "ArrowRight");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, last));
+    kit.key(ctx.doc.activeElement, "ArrowRight");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, last), "an arrow past the last shown badge moved the focus");
+    assert.ok(!kit.isHidden(ctx.doc.activeElement));
+  });
+
+  it("gives every control a name a screen reader can read", () => {
+    /** Adversarial where: an icon-only or empty button, a field with no label or a toolbar with no name
+     *  is added to the layer. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    addSprite(ctx);
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    ensureOpen(ctx, id);
+    for (const e of kit.descendants(ctx.root)) {
+      if (e.localName === "button" || e.localName === "textarea") assert.ok(kit.accName(e).trim().length > 0, `an unnamed ${e.localName}: ${e.getAttribute("class")}`);
+      if (["toolbar", "region", "comment"].includes(e.getAttribute("role"))) assert.ok(kit.accName(e).trim().length > 0, `an unnamed ${e.getAttribute("role")}`);
+    }
+  });
+});
+
+// ---- icons ----
+describe("layer adversarial: icons", () => {
+  it("shows the word and throws for a map that is partial, empty, mistyped or names a symbol the sprite lacks", () => {
+    /** Adversarial where: a value that is not a string, an id with quote or space characters, an array
+     *  map or a map naming a symbol that is not in the sprite throws, draws a broken reference with no
+     *  label, or takes the label away. */
+    const maps = [
+      null, undefined, [], "ic", 7, {}, { note: 5, good: null, bad: {}, resolved: [] }, { note: "", good: " " },
+      { note: 'a"b c', good: "x y", bad: "#already", resolved: "</use>" }, { note: "ic-missing", good: "ic-missing", bad: "ic-missing", resolved: "ic-missing" },
+      Object.assign(Object.create({ note: "inherited" }), {}),
+    ];
+    for (const icons of maps) {
+      let ctx;
+      assert.doesNotThrow(() => { ctx = startLayer({ options: { icons } }); }, JSON.stringify(icons));
+      addSprite(ctx, ["unrelated"]);
+      const n = writeNote(ctx, "c1", AREA.first, "n", "note");
+      const g = writeNote(ctx, "c1", AREA.far, "g", "good");
+      const bd = writeNote(ctx, "c2", AREA.c2text, "b", "bad");
+      buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, n)).click();
+      for (const [id, word] of [[n, "Resolved"], [g, "Good"], [bd, "Bad"]]) {
+        assert.ok(kit.visibleText(badgeOf(ctx, id)).includes(word), `${JSON.stringify(icons)}: ${word}`);
+        assert.ok(kit.accName(badgeOf(ctx, id)).length > 0);
+      }
+      for (const use of kit.descendants(ctx.doc.body).filter((e) => e.localName === "use")) assert.doesNotMatch(kit.useId(use), /undefined|null|^$/, JSON.stringify(icons));
+      for (const mode of ["Note", "Good", "Bad"]) assert.ok(kit.visibleText(buttonNamed(ctx, new RegExp(`^${mode}$`))).includes(mode));
+    }
+  });
+});
+
+// ---- move proposals ----
+describe("layer adversarial: move proposals", () => {
+  const propose = (ctx, id, cardId) => ctx.layer.receive({ type: "replies", notes: [replyTo(id, [], { proposal: { card_id: cardId, at: isoMicro(T0 + 1300000) } })] });
+  const offers = (ctx, id) => hasButton(ctx, /accept/i, threadOf(ctx, id) || ensureOpen(ctx, id));
+
+  it("does not offer a proposal again after it was accepted or declined, however often the host repeats it", () => {
+    /** Adversarial where: the host's copy of the file still holds the proposal until it reads the new
+     *  one, so a replayed replies message brings back a question the human already answered. */
+    for (const [answer, slide] of [[/accept/i, "s2"], [/keep here/i, "s1"]]) {
+      const ctx = startLayer();
+      const id = writeNote(ctx, "c1", AREA.first, "words");
+      propose(ctx, id, "c3");
+      assert.ok(offers(ctx, id), "the proposal is offered");
+      buttonNamed(ctx, answer, ensureOpen(ctx, id)).click();
+      for (let i = 0; i < 3; i++) {
+        propose(ctx, id, "c3");
+        ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+      }
+      ctx.layer.viewSlide(slide);
+      assert.ok(!offers(ctx, id), `${answer} was offered again`);
+      assert.equal(savedNote(ctx, id).proposal ?? null, null, "the answered proposal is still in the posted file");
+    }
+  });
+
+  it("keeps a declined note where it was and tells the host nothing about a move", () => {
+    /** Adversarial where: declining moves the anchor, or posts a move-accepted message the host would
+     *  act on. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const before = clone(savedNote(ctx, id).anchor);
+    propose(ctx, id, "c3");
+    buttonNamed(ctx, /keep here/i, ensureOpen(ctx, id)).click();
+    assert.deepEqual(savedNote(ctx, id).anchor, before);
+    assert.deepEqual(ctx.host.of("move-accepted"), []);
+  });
+
+  it("accepts a proposal once when the button is pressed twice and does nothing when the card has gone", () => {
+    /** Adversarial where: a second press posts a second move-accepted message, or accepting a move to a
+     *  card that was removed from the page points the anchor at nothing. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    propose(ctx, id, "c3");
+    const accept = buttonNamed(ctx, /accept/i, ensureOpen(ctx, id));
+    accept.dispatchEvent({ type: "click", bubbles: true });
+    accept.dispatchEvent({ type: "click", bubbles: true });
+    assert.equal(ctx.host.of("move-accepted").length, 1);
+    const gone = startLayer();
+    const other = writeNote(gone, "c1", AREA.first, "words");
+    propose(gone, other, "c3");
+    const press = buttonNamed(gone, /accept/i, ensureOpen(gone, other));
+    gone.page.slides[1].cards = [];
+    gone.layer.refresh();
+    press.dispatchEvent({ type: "click", bubbles: true });
+    assert.deepEqual(gone.host.of("move-accepted"), []);
+    assert.equal(savedNote(gone, other).anchor.card_id, "c1");
+  });
+
+  it("shows no offer and throws nothing for a proposal naming a card the page lacks or a note that is deleted", () => {
+    /** Adversarial where: a proposal for an unknown card shows a button that cannot work, or a proposal
+     *  for a deleted note brings the note back or is written into the file. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const dead = writeNote(ctx, "c1", AREA.far, "to delete");
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, dead)).click();
+    assert.doesNotThrow(() => propose(ctx, id, "no-such-card"));
+    assert.doesNotThrow(() => propose(ctx, dead, "c3"));
+    assert.doesNotThrow(() => ctx.layer.receive({ type: "move-proposal", note: dead, card_id: "c3" }));
+    assert.ok(!offers(ctx, id), "an offer for a card that does not exist");
+    ctx.layer.say(id, "go on");
+    assert.equal(lastNotes(ctx).find((n) => n.id === dead).proposal ?? null, null);
+    assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === dead));
   });
 });
