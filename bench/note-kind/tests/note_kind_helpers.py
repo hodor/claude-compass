@@ -15,8 +15,12 @@ score.py
     pick_answer(verdicts, cost_order) -> dict
         keys: method, missed
 build_sample.py
-    build_sample(source_paths, out_dir) -> [dict]
-        writes out_dir/sample.json and out_dir/page.html
+    build_sample(source_paths, out_dir, contexts_path=None) -> [dict]
+        writes out_dir/sample.json and out_dir/page.html; with a contexts file
+        also out_dir/context-report.txt
+build_contexts.py
+    build_contexts(notes, review_dir, repo, issue_text, pages) -> (pool, contexts)
+        contexts: note id to {asked, about_title, about, passage, after, confidence}
 
 Vocabulary: gold labels are "needs research", "idea", "instruction",
 "correction"; a method's call on a note is "research", "no research" or
@@ -47,6 +51,14 @@ def load_module(name):
     sys.modules[private] = module
     spec.loader.exec_module(module)
     return module
+
+
+def load_with_siblings(name):
+    """Import a module of the note-kind folder that imports its sibling modules by name."""
+    folder = str(NOTE_KIND_DIR)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    return load_module(name)
 
 
 def build_gold():

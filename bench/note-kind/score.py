@@ -10,6 +10,10 @@ The labels file is one of two shapes: the flat object of note id to label, or
 score a method. The comments are the human's private words: they are read
 only to check that every correction has one, and are never printed.
 
+A note the human labelled "cannot tell" had too little around it to judge. It is
+left out of the labels, and of every run's calls, before scoring; the ids left
+out are printed.
+
 A method passes when it was run twice and, in both runs, it calls research every note labelled needs research
 and calls research none of the notes labelled idea. Calls on instructions and
 corrections, and notes sent to the human as unsure, do not fail a method; they
@@ -26,6 +30,7 @@ CALLS = ("research", "no research", "unsure")
 RESEARCH_LABEL = "needs research"
 NON_RESEARCH_LABELS = ("idea", "instruction", "correction")
 RUNS_REQUIRED = 2
+CANNOT_TELL = "cannot tell"
 
 
 def _no_repeated_keys(pairs):
@@ -77,6 +82,27 @@ def labels_of(data):
     if bare:
         raise ValueError(f"correction without a comment: {', '.join(bare)}")
     return labels
+
+
+def leave_out_cannot_tell(gold, by_method):
+    """(gold, by_method, ids): the labels and calls without the notes labelled "cannot tell".
+
+    ids lists the notes left out in the order of the labels. A method's runs
+    that are not a list of objects are returned unchanged for the scorer to refuse.
+    """
+    if not isinstance(gold, dict):
+        return gold, by_method, []
+    left = [note_id for note_id, label in gold.items() if label == CANNOT_TELL]
+    if not left:
+        return gold, by_method, []
+    kept = {note_id: label for note_id, label in gold.items() if label != CANNOT_TELL}
+    calls = {}
+    for name, runs in by_method.items():
+        if isinstance(runs, list) and all(isinstance(run, dict) for run in runs):
+            calls[name] = [{n: c for n, c in run.items() if n not in left} for run in runs]
+        else:
+            calls[name] = runs
+    return kept, calls, left
 
 
 def _check(gold, calls):
@@ -203,6 +229,7 @@ def _main(argv=None):
     by_method = _read_json(args.calls)
     if not isinstance(by_method, dict):
         raise ValueError("calls must be a JSON object of method name to runs")
+    gold, by_method, left_out = leave_out_cannot_tell(gold, by_method)
     order = [name.strip() for name in args.cost_order.split(",")]
     absent = [name for name in order if name not in by_method]
     if absent:
@@ -212,13 +239,14 @@ def _main(argv=None):
         name: [score_run(gold, calls) for calls in by_method[name]] for name in order
     }
     answer = pick_answer(verdicts, order)
-    print(
-        json.dumps(
-            {"verdicts": verdicts, "measures": measures, "answer": answer}, indent=2
-        )
-    )
+    result = {"verdicts": verdicts, "measures": measures, "answer": answer}
+    if left_out:
+        result["left_out_cannot_tell"] = left_out
+    print(json.dumps(result, indent=2))
     print()
     print(answer_sentence(answer, verdicts))
+    if left_out:
+        print(f"Left out as cannot tell: {len(left_out)} ({', '.join(left_out)}).")
     return 0
 
 

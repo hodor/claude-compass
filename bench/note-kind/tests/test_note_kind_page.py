@@ -2,7 +2,7 @@
 
 Adversarial themes: note text or a note id that breaks out of its element or
 attribute, markup that adds a second script or a network address, a page that
-shows a note without four exclusive choices, and choices that the scorer does
+shows a note without five exclusive choices, and choices that the scorer does
 not accept.
 """
 
@@ -74,7 +74,7 @@ def build(tmp_path, notes):
     return chosen, (out / "page.html").read_text(encoding="utf-8")
 
 
-def test_every_note_gets_four_exclusive_choices_the_scorer_accepts_and_hostile_text_stays_inert(tmp_path):
+def test_every_note_gets_five_exclusive_choices_the_scorer_accepts_and_hostile_text_stays_inert(tmp_path):
     """Adversarial where: a note or id holding markup closes its element and adds
     a script, an attribute or a second fieldset; two notes share a radio group so
     one answer clears another; a choice value is one the scorer rejects; or the
@@ -95,10 +95,10 @@ def test_every_note_gets_four_exclusive_choices_the_scorer_accepts_and_hostile_t
     for note, fieldset in zip(chosen, parsed.fieldsets):
         assert fieldset["id"] == note["id"]
         assert fieldset["text"] == note["text"]
-        assert len(fieldset["radios"]) == 4
+        assert len(fieldset["radios"]) == 5
         assert {r[0] for r in fieldset["radios"]} == {"radio"}
         assert {r[1] for r in fieldset["radios"]} == {note["id"]}
-        assert sorted(r[2] for r in fieldset["radios"]) == sorted(score.LABELS)
+        assert sorted(r[2] for r in fieldset["radios"]) == sorted(score.LABELS + ("cannot tell",))
         names.add(note["id"])
     assert len(names) == 30
     for forbidden in ("http://", "https://", "//cdn", "@import", "url(", "fetch(", "XMLHttpRequest"):
@@ -184,15 +184,17 @@ def structure(page):
     return parser
 
 
-def test_the_first_screen_says_in_four_plain_lines_what_the_page_is_for_and_shows_the_flow(tmp_path):
-    """Adversarial where: the intro grows past four lines, names a different count
-    than the notes shown, or loses the picture of the flow."""
+def test_the_first_screen_says_in_five_plain_lines_what_the_page_is_for_and_shows_the_flow(tmp_path):
+    """Adversarial where: the intro grows past five lines, names a different count
+    than the notes shown, drops the line saying nothing is approved, or loses the
+    picture of the flow."""
     _, page = build(tmp_path, make_notes("g", 30))
     parsed = structure(page)
     assert parsed.lines == [
         "Compass wants to learn which of your notes need new research and which are ideas or instructions.",
         "These are 30 notes you wrote on earlier reviews.",
         "Pick what each one was.",
+        "Nothing here is being approved. You only say what kind of note each one was.",
         "Compass then tests three ways of guessing and keeps the cheapest one that matches you.",
     ]
     intro = page[page.index('id="intro"') : page.index('id="notes"')]
@@ -201,7 +203,7 @@ def test_the_first_screen_says_in_four_plain_lines_what_the_page_is_for_and_show
         assert step in intro
 
 
-def test_every_note_has_one_card_with_four_choices_each_holding_an_icon_a_word_and_a_one_line_explanation(tmp_path):
+def test_every_note_has_one_card_with_five_choices_each_holding_an_icon_a_word_and_a_one_line_explanation(tmp_path):
     """Adversarial where: a choice is told apart by colour alone, loses its
     explanation, or a card offers a different set of choices than the others."""
     _, page = build(tmp_path, make_notes("g", 30))
@@ -212,13 +214,14 @@ def test_every_note_has_one_card_with_four_choices_each_holding_an_icon_a_word_a
         "idea": "Something to keep and maybe do later",
         "instruction": "Do this",
         "correction": "This is wrong, fix it",
+        "I cannot tell": "Not enough here to judge",
     }
     for card in parsed.cards:
         assert [c["word"] for c in card["choices"]] == list(explanations)
         assert all(c["svg"] for c in card["choices"])
         assert [c["why"] for c in card["choices"]] == list(explanations.values())
         colours = [next(k for k in c["classes"] if k.startswith("c-")) for c in card["choices"]]
-        assert len(set(colours)) == 4
+        assert len(set(colours)) == 5
 
 
 def test_the_progress_strip_has_one_cell_per_note(tmp_path):

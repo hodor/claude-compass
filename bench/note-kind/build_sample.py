@@ -4,7 +4,18 @@ Each source is a JSON list of {"id", "text", ...} records. The sample and the
 page are written under a `.compass/tmp/note-kind` folder only, which is
 gitignored, so the human's note text never reaches a tracked file.
 
-  python build_sample.py SOURCE.json [SOURCE.json ...] [--out DIR]
+  python build_sample.py SOURCE.json [SOURCE.json ...] [--contexts FILE]
+                         [--carry FILE] [--out DIR]
+
+With a contexts file (see build_contexts.py) a card shows what the note
+answered, and only notes whose question Compass had asked is known are drawn.
+The folder then also holds context-report.txt, which lists what each drawn card
+shows and why any note was left out.
+
+With a carry file (a labels file, or the storage dump shaped like
+{"note-kind-labels-...": {id: label}, "...-comments": {id: text}}) the labels and
+comments of drawn notes become the page's starting state, used only for a note
+that has no saved value in the browser yet.
 """
 
 import argparse
@@ -21,12 +32,20 @@ SAMPLE_SIZE = 30
 SEED = 569
 SCRATCH_PARTS = (".compass", "tmp", "note-kind")
 CHOICES = ("needs research", "idea", "instruction", "correction")
+CANNOT_TELL = "cannot tell"
+ALL_CHOICES = CHOICES + (CANNOT_TELL,)
+PASSAGE_LINES = 6
+PASSAGE_CHARS = 500
+REPORT_CHARS = 100
+DOC_CHARS = 160
+MORE_BUTTON = '<button class="more" type="button">show more</button>'
 
 ICON_PATHS = {
     "research": '<circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/>',
     "idea": '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/>',
     "instruction": '<path d="M4 12h15M13 6l6 6-6 6"/>',
     "correction": '<path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/>',
+    "cannot": '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>',
 }
 
 CHOICE_INFO = {
@@ -34,7 +53,9 @@ CHOICE_INFO = {
     "idea": ("idea", "Something to keep and maybe do later"),
     "instruction": ("instruction", "Do this"),
     "correction": ("correction", "This is wrong, fix it"),
+    "cannot tell": ("cannot", "Not enough here to judge"),
 }
+CHOICE_WORDS = {"cannot tell": "I cannot tell"}
 
 FLOW_SVG = """<svg class="flow" viewBox="0 0 560 96" role="img" aria-label="Your label, then three methods guess, then compared with you">
 <rect class="bx" x="4" y="22" width="150" height="52" rx="10"/>
@@ -83,13 +104,27 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .choice.on .ic, .choice.on .word, .choice.on .why { color:#0f1115; }
 .choice.on .key { background:#0f1115; color:var(--c); }
 .choice.on .word::after { content:" \\2713"; }
-.say { display:block; margin-top:22px; }
+.say { display:block; margin-top:16px; }
 .say .cmt-label { display:block; color:var(--muted); font-size:15px; margin-bottom:6px; }
 .say.need .cmt-label { color:#ff8a8a; font-weight:700; }
 .cmt { display:block; width:100%; min-height:4.2em; resize:vertical; background:var(--raise); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font:inherit; font-size:18px; line-height:1.4; }
 .cmt:focus { outline:3px solid #e8eaf0; outline-offset:2px; }
 .say.need .cmt { border:2px solid #ee5253; }
-.c-research { --c:#2e86de; } .c-idea { --c:#feca57; } .c-instruction { --c:#10ac84; } .c-correction { --c:#ee5253; }
+.c-research { --c:#2e86de; } .c-idea { --c:#feca57; } .c-instruction { --c:#10ac84; } .c-correction { --c:#ee5253; } .c-cannot { --c:#8b92a3; }
+.aside { clear:both; color:var(--muted); font-size:15px; margin:0 0 14px; }
+.ctx { clear:both; margin:0 0 16px; }
+.ctx-label { color:var(--muted); font-size:14px; text-transform:uppercase; letter-spacing:1.5px; margin:0 0 6px; }
+.ctx-body { font-size:22px; line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
+.ctx-doc { color:var(--muted); font-size:16px; margin-top:6px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.ctx-doc b { color:#cfd3dc; }
+.ctx-doc details { margin-top:4px; }
+.ctx-doc summary { cursor:pointer; color:var(--muted); font-size:14px; }
+.quote { margin:0; padding:10px 16px; border-left:4px solid #3a4150; background:#13161c; border-radius:0 10px 10px 0; font-size:18px; line-height:1.45; color:#cfd3dc; white-space:pre-wrap; overflow-wrap:anywhere; }
+.quote.collapsed { max-height:9.5em; overflow:hidden; }
+.more { margin-top:8px; background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:8px; padding:4px 14px; font-size:14px; cursor:pointer; }
+.ctx-wrote .ctx-label { color:var(--ink); }
+.ctx-wrote p { margin:0; }
+.ctx-after .ctx-body { font-size:17px; color:#cfd3dc; }
 .bar { display:flex; height:34px; border-radius:10px; overflow:hidden; background:var(--line); margin:22px 0 18px; }
 .bar .seg { background:var(--c); flex:0 0 0; }
 .bar .seg.c-open { background:#3a4150; }
@@ -113,6 +148,13 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .cell.here { outline:3px solid #e8eaf0; outline-offset:1px; }
 .count { color:var(--muted); font-size:14px; min-width:8rem; text-align:right; }
 .key-hint { max-width:60rem; margin:8px auto 0; color:var(--muted); font-size:13px; }
+@media (min-width: 1100px) {
+  .slide { max-width:76rem; }
+  .choices { grid-template-columns:repeat(5, minmax(0, 1fr)); }
+  .choice { padding:14px 12px; }
+  .choice .word { font-size:19px; }
+  .choice .why { font-size:14px; }
+}
 @media (max-width: 640px) {
   .slide { padding:28px 16px 16px; }
   h1 { font-size:30px; }
@@ -137,7 +179,7 @@ SCRIPT = """
   var status = document.getElementById("status");
   var total = cards.length;
   var ids = cards.map(function (card) { return card.dataset.id; });
-  var kinds = ["needs research", "idea", "instruction", "correction"];
+  var kinds = ["needs research", "idea", "instruction", "correction", "cannot tell"];
   var pos = 0;
   var PLAIN_LABEL = "Your comment for Compass (optional)";
   var NEED_LABEL = "What needs to be corrected? (required)";
@@ -160,6 +202,7 @@ SCRIPT = """
       return kept;
     } catch (error) { return {}; }
   }
+  var carry = {labels: {}, comments: {}};
   var labels = load();
 
   function loadComments() {
@@ -173,6 +216,10 @@ SCRIPT = """
     } catch (error) { return {}; }
   }
   var comments = loadComments();
+  ids.forEach(function (id) {
+    if (!labels[id] && kinds.indexOf(carry.labels[id]) >= 0) { labels[id] = carry.labels[id]; }
+    if (typeof comments[id] !== "string" && typeof carry.comments[id] === "string") { comments[id] = carry.comments[id]; }
+  });
 
   function store() {
     try { localStorage.setItem(storeKey, JSON.stringify(labels)); } catch (error) { }
@@ -220,7 +267,10 @@ SCRIPT = """
     if (index === pos - 1) { cell.classList.add("here"); }
   }
 
-  function slug(label) { return label === "needs research" ? "research" : label; }
+  function slug(label) {
+    if (label === "needs research") { return "research"; }
+    return label === "cannot tell" ? "cannot" : label;
+  }
 
   function paintCard(index) {
     var card = cards[index];
@@ -330,6 +380,12 @@ SCRIPT = """
   cells.forEach(function (cell, index) {
     cell.addEventListener("click", function () { show(index + 1); });
   });
+  [].forEach.call(document.querySelectorAll(".more"), function (button) {
+    button.addEventListener("click", function () {
+      var collapsed = button.previousElementSibling.classList.toggle("collapsed");
+      button.textContent = collapsed ? "show more" : "show less";
+    });
+  });
   back.addEventListener("click", function () { show(pos - 1); });
   next.addEventListener("click", advance);
   start.addEventListener("click", function () {
@@ -349,6 +405,8 @@ SCRIPT = """
     }
     if (key >= "1" && key <= "4") {
       if (pos >= 1 && pos <= total) { event.preventDefault(); pick(kinds[Number(key) - 1]); }
+    } else if (key === "5") {
+      if (pos >= 1 && pos <= total) { event.preventDefault(); pick(kinds[4]); }
     } else if (key === "ArrowRight" || key === "PageDown") {
       event.preventDefault(); advance();
     } else if (key === "ArrowLeft" || key === "PageUp") {
@@ -381,6 +439,7 @@ INTRO_LINES = (
     "Compass wants to learn which of your notes need new research and which are ideas or instructions.",
     "These are {count} notes you wrote on earlier reviews.",
     "Pick what each one was.",
+    "Nothing here is being approved. You only say what kind of note each one was.",
     "Compass then tests three ways of guessing and keeps the cheapest one that matches you.",
 )
 
@@ -421,7 +480,7 @@ PAGE = """<!DOCTYPE html>
 <button class="step" id="next" type="button">Next</button>
 <span class="count" id="count"></span>
 </div>
-<div class="key-hint">Keys 1 to 4 pick a label and move on, except correction, which waits for your text. Enter in the comment box moves on. Arrow keys go back and forward. Your picks and comments are kept in this browser.</div>
+<div class="key-hint">Keys 1 to 5 pick a label and move on, except correction, which waits for your text. Enter in the comment box moves on. Arrow keys go back and forward. Your picks and comments are kept in this browser.</div>
 </div>
 <script>@@SCRIPT@@</script>
 </body>
@@ -430,8 +489,9 @@ PAGE = """<!DOCTYPE html>
 
 NOTE = """<fieldset data-id="{id}">
 <legend class="kicker">Note {position} of {count}</legend>
-{source}<p>{text}</p>
-<div class="choices">
+<div class="aside">An old note of yours. Nothing here is being approved; you are only telling Compass what kind of note it was.</div>
+{source}{before}<div class="ctx ctx-wrote"><div class="ctx-label">You wrote:</div><p>{text}</p></div>
+{after}<div class="choices">
 {choices}
 </div>
 <label class="say"><span class="cmt-label">Your comment for Compass (optional)</span><textarea class="cmt" rows="3"></textarea></label>
@@ -439,9 +499,83 @@ NOTE = """<fieldset data-id="{id}">
 
 CHOICE = (
     '<label class="choice c-{slug}"><input class="sr" type="radio" name="{id}" value="{choice}">'
-    '<span class="key">{key}</span>{icon}<span class="word">{choice}</span>'
+    '<span class="key">{key}</span>{icon}<span class="word">{word}</span>'
     '<span class="why">{why}</span></label>'
 )
+
+
+def known_text(context, field, confidence_field=None):
+    """The text of one context field, empty when it is blank or marked "not found"."""
+    if not isinstance(context, dict):
+        return ""
+    confidence = context.get("confidence")
+    confidence = confidence if isinstance(confidence, dict) else {}
+    if confidence.get(confidence_field or field) == "not found":
+        return ""
+    value = context.get(field)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def has_context(context):
+    """True when the question Compass had asked is known: without it a note cannot be judged."""
+    return bool(known_text(context, "asked"))
+
+
+def first_sentence(text, width=DOC_CHARS):
+    """The first sentence of a text, cut at a word within `width` characters."""
+    text = " ".join(text.split())
+    match = re.search(r"[.!?](\s|$)", text)
+    if match:
+        text = text[: match.start() + 1]
+    if len(text) <= width:
+        return text
+    return text[:width].rsplit(" ", 1)[0].rstrip(",;:") + "..."
+
+
+def render_document(title, about):
+    """The small line naming the document, its first sentence, and the rest behind show more."""
+    if not (title or about):
+        return ""
+    lead = f"In <b>{html.escape(title)}</b>" if title else ""
+    short = first_sentence(about)
+    joined = ": ".join(part for part in (lead, html.escape(short)) if part)
+    more = ""
+    if " ".join(about.split()) != short:
+        more = f"<details><summary>show more</summary>{html.escape(about)}</details>"
+    return f'<div class="ctx-doc">{joined}{more}</div>'
+
+
+def render_before(context):
+    """The blocks above the note: the question Compass had asked, then the passage."""
+    asked = known_text(context, "asked")
+    title = known_text(context, "about_title", "about")
+    about = known_text(context, "about")
+    blocks = []
+    if asked:
+        blocks.append(
+            f'<div class="ctx ctx-asked"><div class="ctx-label">Compass had asked you:</div>'
+            f'<div class="ctx-body">{html.escape(asked)}</div>{render_document(title, about)}</div>'
+        )
+    passage = known_text(context, "passage")
+    if passage:
+        long = passage.count("\n") + 1 > PASSAGE_LINES or len(passage) > PASSAGE_CHARS
+        blocks.append(
+            '<div class="ctx ctx-passage"><div class="ctx-label">You were answering this part:</div>'
+            f'<blockquote class="quote{" collapsed" if long else ""}">{html.escape(passage)}</blockquote>'
+            f'{MORE_BUTTON if long else ""}</div>'
+        )
+    return "".join(blocks)
+
+
+def render_after(context):
+    """The block below the note saying what happened next, empty when it is not known."""
+    after = known_text(context, "after")
+    if not after:
+        return ""
+    return (
+        '<div class="ctx ctx-after"><div class="ctx-label">What happened next:</div>'
+        f'<div class="ctx-body">{html.escape(after)}</div></div>\n'
+    )
 
 
 def icon(slug):
@@ -492,8 +626,62 @@ def read_pool(source_paths):
     return pool
 
 
-def render_page(notes):
-    """The page HTML: an intro, one card per note with four choices, and a final save screen."""
+def script_with_carry(carried):
+    """The page script, with the carried labels and comments as its starting state when given."""
+    if not carried or not (carried[0] or carried[1]):
+        return SCRIPT
+    start = "var carry = {labels: {}, comments: {}};"
+    state = inert_json({"labels": carried[0], "comments": carried[1]})
+    return SCRIPT.replace(start, f"var carry = {state};")
+
+
+def inert_json(value):
+    """JSON text safe to place inside a script element: no tag, comment or line-separator characters."""
+    text = json.dumps(value)
+    for char, escape in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
+        text = text.replace(char, escape)
+    return text
+
+
+def read_carry(path):
+    """(labels, comments) from a carry file: note id to label, and note id to comment text.
+
+    Accepts {"labels": {...}, "comments": {...}} or the browser storage dump
+    whose keys start with "note-kind-labels" and end with "-comments". Entries
+    that are not a known label, or are blank text, are dropped.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    labels, comments = {}, {}
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            continue
+        if key == "comments" or key.endswith("-comments"):
+            comments.update({i: t for i, t in value.items() if isinstance(t, str) and t.strip()})
+        elif key == "labels" or key.startswith("note-kind-labels"):
+            labels.update({i: lab for i, lab in value.items() if lab in ALL_CHOICES})
+    return labels, comments
+
+
+def carried_for(notes, carry):
+    """The (labels, comments) of a carry that belong to the given notes."""
+    ids = {n["id"] for n in notes}
+    labels, comments = carry
+    return (
+        {i: v for i, v in labels.items() if i in ids},
+        {i: v for i, v in comments.items() if i in ids},
+    )
+
+
+def render_page(notes, contexts=None, left_out=0, carry=None):
+    """The page HTML: an intro, one card per note with five choices, and a final save screen.
+
+    With contexts (note id to record) each card shows what its note answered;
+    left_out is how many notes had no known question and were not drawn. carry
+    is a (labels, comments) pair that starts the page's state for notes with no
+    value saved in the browser.
+    """
     count = len(notes)
     blocks, cells = [], []
     for position, note in enumerate(notes, start=1):
@@ -504,34 +692,47 @@ def render_page(notes):
                 choice=choice,
                 slug=CHOICE_INFO[choice][0],
                 why=CHOICE_INFO[choice][1],
+                word=CHOICE_WORDS.get(choice, choice),
                 icon=icon(CHOICE_INFO[choice][0]),
                 key=key,
             )
-            for key, choice in enumerate(CHOICES, start=1)
+            for key, choice in enumerate(ALL_CHOICES, start=1)
         )
         name = file_name(note.get("doc"))
-        source = f'<div class="src">Written in {html.escape(name)}</div>\n' if name else ""
+        source = ""
+        before = after = ""
+        if contexts is None:
+            source = f'<div class="src">Written in {html.escape(name)}</div>\n' if name else ""
+        else:
+            context = contexts.get(note["id"])
+            before, after = render_before(context), render_after(context)
         blocks.append(
             NOTE.format(
                 id=note_id,
                 position=position,
                 count=count,
                 source=source,
+                before=before,
+                after=after,
                 text=html.escape(note["text"]),
                 choices=choices,
             )
         )
         cells.append(f'<button class="cell" type="button">{position}</button>')
-    intro = "\n".join(
-        f'<p class="line">{line.format(count=count)}</p>' for line in INTRO_LINES
-    )
+    lines = [line.format(count=count) for line in INTRO_LINES]
+    if contexts is not None and left_out:
+        noun = "note was" if left_out == 1 else "notes were"
+        lines.insert(
+            2, f"{left_out} other {noun} left out because the question Compass had asked could not be found."
+        )
+    intro = "\n".join(f'<p class="line">{line}</p>' for line in lines)
     segments = "".join(
-        f'<span class="seg c-{CHOICE_INFO[c][0]}" data-kind="{c}"></span>' for c in CHOICES
+        f'<span class="seg c-{CHOICE_INFO[c][0]}" data-kind="{c}"></span>' for c in ALL_CHOICES
     ) + '<span class="seg c-open" data-kind="open"></span>'
     legend = "\n".join(
         f'<li class="c-{CHOICE_INFO[c][0]}">{icon(CHOICE_INFO[c][0])}<span>{c}</span>'
         f'<b class="n" data-count="{c}">0</b></li>'
-        for c in CHOICES
+        for c in ALL_CHOICES
     ) + (
         '\n<li class="c-open"><span>not labelled yet</span><b class="n" data-count="open">0</b></li>'
         '\n<li class="c-sum"><span>corrections without text</span><b class="n" data-count="needtext">0</b></li>'
@@ -539,7 +740,7 @@ def render_page(notes):
     )
     values = {
         "CSS": CSS,
-        "SCRIPT": SCRIPT,
+        "SCRIPT": script_with_carry(carried_for(notes, carry) if carry else None),
         "COUNT": str(count),
         "INTRO": intro,
         "FLOW": FLOW_SVG,
@@ -551,39 +752,110 @@ def render_page(notes):
     return re.sub(r"@@(\w+)@@", lambda match: values[match.group(1)], PAGE)
 
 
-def build_sample(source_paths, out_dir):
-    """Draw SAMPLE_SIZE notes and write out_dir/sample.json and out_dir/page.html.
+def read_contexts(path):
+    """The context records of a contexts file, a JSON object of note id to record."""
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object of note id to context")
+    return data
 
-    Returns the chosen notes. The draw is seeded, so the same sources give the
-    same sample. Refuses an output folder outside .compass/tmp/note-kind, a pool
-    smaller than the sample and a note that cannot be encoded, all before
-    writing anything.
+
+def one_line(text, width=REPORT_CHARS):
+    """The first `width` characters of a text on one line."""
+    return " ".join(str(text or "").split())[:width]
+
+
+def render_report(chosen, left, contexts, eligible, carried=None):
+    """Plain text listing what each drawn card shows and why each note without a known question was left out.
+
+    eligible is how many notes had a known question, of which `chosen` were
+    drawn; carried is the (labels, comments) pair the page starts from.
+    """
+    lines = [f"{len(chosen)} notes drawn of {eligible} with a known question, {len(left)} left out for lack of it"]
+    if carried is not None:
+        lines.append(f"carried into the page: {len(carried[0])} labels, {len(carried[1])} comments")
+    lines.append("")
+    for note in chosen:
+        context = contexts[note["id"]]
+        confidence = context.get("confidence") or {}
+        grades = " ".join(f"{f}={confidence.get(f, 'not found')}" for f in ("asked", "about", "passage", "after"))
+        lines.append(f"{note['id']}  {grades}")
+        for field in ("asked", "passage"):
+            lines.append(f"    {field}: {one_line(context.get(field))}")
+    lines += ["", "left out:"]
+    for note in left:
+        context = contexts.get(note["id"])
+        reason = "no context record" if not isinstance(context, dict) else "asked not found"
+        lines.append(f"{note['id']}  {reason}")
+    return "\n".join(lines) + "\n"
+
+
+def build_sample(source_paths, out_dir, contexts_path=None, carry_path=None):
+    """Draw notes and write out_dir/sample.json and out_dir/page.html.
+
+    Without a contexts file SAMPLE_SIZE notes are drawn from the sources. With
+    one, only notes whose question Compass had asked is known are drawn:
+    SAMPLE_SIZE of them, or all of them when fewer; the page says how many other
+    notes were left out, and out_dir/context-report.txt lists them. A carry file
+    (see read_carry) gives the page the labels and comments it starts from. The
+    draw is seeded, so the same sources give the same sample.
+    Returns the chosen notes. Refuses an output folder outside
+    .compass/tmp/note-kind, a pool smaller than the sample (a pool with no
+    context at all, when contexts are given) and a note that cannot be encoded,
+    all before writing anything.
     """
     out = check_out_dir(out_dir)
     pool = read_pool(source_paths)
-    if len(pool) < SAMPLE_SIZE:
-        raise ValueError(
-            f"{len(pool)} notes in the sources, {SAMPLE_SIZE} are needed"
-        )
-    chosen = random.Random(SEED).sample(pool, SAMPLE_SIZE)
+    contexts = left = None
+    if contexts_path is None:
+        if len(pool) < SAMPLE_SIZE:
+            raise ValueError(
+                f"{len(pool)} notes in the sources, {SAMPLE_SIZE} are needed"
+            )
+        size = SAMPLE_SIZE
+    else:
+        contexts = read_contexts(contexts_path)
+        left = [n for n in pool if not has_context(contexts.get(n["id"]))]
+        pool = [n for n in pool if has_context(contexts.get(n["id"]))]
+        if not pool:
+            raise ValueError("no note in the sources has context")
+        size = min(SAMPLE_SIZE, len(pool))
+    chosen = random.Random(SEED).sample(pool, size)
+    carry = read_carry(carry_path) if carry_path else None
     try:
         sample_bytes = json.dumps(chosen, indent=2).encode("utf-8")
-        page_bytes = render_page(chosen).encode("utf-8")
+        page_bytes = render_page(
+            chosen, contexts, len(left) if left is not None else 0, carry
+        ).encode("utf-8")
+        report_bytes = (
+            render_report(
+                chosen, left, contexts, len(pool), carried_for(chosen, carry) if carry else None
+            ).encode("utf-8")
+            if contexts is not None
+            else None
+        )
     except UnicodeEncodeError:
         raise ValueError("a note holds text that cannot be written as UTF-8") from None
     out.mkdir(parents=True, exist_ok=True)
     (out / "sample.json").write_bytes(sample_bytes)
     (out / "page.html").write_bytes(page_bytes)
+    if report_bytes is not None:
+        (out / "context-report.txt").write_bytes(report_bytes)
     return chosen
 
 
 def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="+", help="JSON lists of notes")
+    parser.add_argument("--contexts", help="JSON of note id to what the note answered")
+    parser.add_argument("--carry", help="JSON of earlier labels and comments to start the page from")
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     args = parser.parse_args(argv)
-    chosen = build_sample(args.sources, args.out)
+    chosen = build_sample(args.sources, args.out, args.contexts, args.carry)
     print(f"{len(chosen)} notes; open {Path(args.out).resolve() / 'page.html'}")
+    if args.carry:
+        labels, comments = carried_for(chosen, read_carry(args.carry))
+        print(f"carried into the page: {len(labels)} labels, {len(comments)} comments")
     return 0
 
 

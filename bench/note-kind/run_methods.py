@@ -10,12 +10,18 @@ A call is "research" (the note needs new evidence before anything is done),
 "unsure". A model is injected as `ask(prompt)` returning the reply text.
 
   python run_methods.py [--dir DIR] [--methods claude,second,both] [--second codex]
+                        [--contexts FILE]
+
+With a contexts file (see build_contexts.py) each prompt also carries what the
+note answered: the question Compass had asked, the document and the passage,
+the same things the human saw on the card. What happened next is never given.
 
 Reads DIR/sample.json and writes DIR/calls-<method>-run<n>.json per run and
 DIR/calls.json (method name to its two runs), all under the gitignored
 `.compass/tmp/note-kind` folder. Each model call is appended to
 DIR/saved-<family>.jsonl as it finishes, keyed by run, note id and a hash of
-the note text; a rerun asks a model only for the calls not saved there.
+the note text and its context; a rerun asks a model only for the calls not
+saved there.
 """
 
 import argparse
@@ -27,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from build_sample import DEFAULT_OUT, check_out_dir
 
@@ -45,6 +52,9 @@ NOTE:
 {text}
 """
 
+CONTEXT_INTRO = (
+    "The note was a reply to something. Here is what it replied to, so you can read it as the person meant it.\n\n"
+)
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
@@ -68,16 +78,49 @@ def parse_call(text):
     raise ValueError("reply holds no JSON object")
 
 
-def text_hash(text):
-    """A short fingerprint of a note's text."""
-    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+def context_parts(context):
+    """The (asked, document, passage) texts of a context record, each empty when unknown."""
+    if not isinstance(context, dict):
+        return "", "", ""
+    confidence = context.get("confidence")
+    confidence = confidence if isinstance(confidence, dict) else {}
+
+    def known(field, level=None):
+        value = context.get(field)
+        if confidence.get(level or field) == "not found" or not isinstance(value, str):
+            return ""
+        return value.strip()
+
+    title, about = known("about_title", "about"), known("about")
+    document = ": ".join(part for part in (title, about) if part)
+    return known("asked"), document, known("passage")
+
+
+def build_prompt(note, context=None):
+    """The prompt for one note, with the context it answered when there is any."""
+    parts = context_parts(context)
+    if not any(parts):
+        return PROMPT.format(text=note["text"])
+    head = PROMPT.split("NOTE:")[0].format()
+    labelled = zip(("COMPASS HAD ASKED:", "THE DOCUMENT:", "THE PASSAGE THE NOTE WAS ATTACHED TO:"), parts)
+    section = "".join(f"{label}\n{text}\n\n" for label, text in labelled if text)
+    return f"{head}{CONTEXT_INTRO}{section}NOTE:\n{note['text']}\n"
+
+
+def text_hash(text, context=None):
+    """A short fingerprint of a note's text and the context shown with it."""
+    raw = text.encode("utf-8", errors="surrogatepass")
+    parts = context_parts(context)
+    if any(parts):
+        raw += b"\0" + json.dumps(parts).encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 class CallLog:
     """The calls of one model family, appended to a JSON-lines file as each finishes.
 
-    A call is found again by run number, note id and the hash of the note text,
-    so a note whose text changed is asked again. A line cut short by a crash is
+    A call is found again by run number, note id and the hash of the note text
+    and its context, so a note whose text or context changed is asked again. A line cut short by a crash is
     ignored.
     """
 
@@ -98,11 +141,11 @@ class CallLog:
                 if call in ("research", "no research"):
                     self.calls[key] = call
 
-    def get(self, run, note):
-        return self.calls.get((run, note["id"], text_hash(note["text"])))
+    def get(self, run, note, context=None):
+        return self.calls.get((run, note["id"], text_hash(note["text"], context)))
 
-    def put(self, run, note, call):
-        key = (run, note["id"], text_hash(note["text"]))
+    def put(self, run, note, call, context=None):
+        key = (run, note["id"], text_hash(note["text"], context))
         line = json.dumps({"run": key[0], "id": key[1], "hash": key[2], "call": call})
         with open(self.path, "a", encoding="utf-8") as handle:
             if self._needs_newline:
@@ -140,22 +183,25 @@ def check_methods(methods):
         )
 
 
-def run_model(notes, ask, log=None, run=0):
+def run_model(notes, ask, log=None, run=0, contexts=None):
     """One run of one model: note id to its call.
 
-    With a log, a call already saved for the run, id and text is reused and each
-    new call is saved as soon as it is parsed.
+    contexts maps note id to the record of what the note answered. With a log, a
+    call already saved for the run, id, text and context is reused and each new
+    call is saved as soon as it is parsed.
     """
+    contexts = contexts or {}
     calls = {}
     for note in notes:
-        call = log.get(run, note) if log else None
+        context = contexts.get(note["id"])
+        call = log.get(run, note, context) if log else None
         if call is None:
             try:
-                call = parse_call(ask(PROMPT.format(text=note["text"])))
+                call = parse_call(ask(build_prompt(note, context)))
             except ValueError as error:
                 raise ValueError(f"note {note['id']}: {error}") from None
             if log:
-                log.put(run, note, call)
+                log.put(run, note, call, context)
         calls[note["id"]] = call
     return calls
 
@@ -167,24 +213,25 @@ def combine(first, second):
     return {n: first[n] if first[n] == second[n] else "unsure" for n in first}
 
 
-def run_all(notes, ask_claude, ask_second, methods=METHODS, logs=None):
+def run_all(notes, ask_claude, ask_second, methods=METHODS, logs=None, contexts=None):
     """Calls of the named methods, two runs each: {"claude": [...], "second": [...], "both": [...]}.
 
     Each model is run twice; run n of both pairs run n of claude with run n of
     the second family. A model no named method needs is not run. logs maps
-    "claude" and "second" to a CallLog that saves and resumes that model's calls.
+    "claude" and "second" to a CallLog that saves and resumes that model's calls;
+    contexts maps note id to the record of what the note answered.
     """
     check_methods(methods)
     logs = logs or {}
     claude = second = None
     if "claude" in methods or "both" in methods:
         claude = [
-            run_model(notes, ask_claude, logs.get("claude"), run)
+            run_model(notes, ask_claude, logs.get("claude"), run, contexts)
             for run in range(1, RUNS + 1)
         ]
     if "second" in methods or "both" in methods:
         second = [
-            run_model(notes, ask_second, logs.get("second"), run)
+            run_model(notes, ask_second, logs.get("second"), run, contexts)
             for run in range(1, RUNS + 1)
         ]
     results = {}
@@ -270,6 +317,7 @@ def _main(argv=None):
     parser.add_argument(
         "--second", default="codex", help="family of the second model; not claude"
     )
+    parser.add_argument("--contexts", help="JSON of note id to what the note answered")
     args = parser.parse_args(argv)
     if args.second == "claude":
         parser.error("--second must be a family other than claude")
@@ -278,6 +326,11 @@ def _main(argv=None):
     out = check_out_dir(args.dir)
     notes = json.loads((out / "sample.json").read_text(encoding="utf-8-sig"))
     check_notes(notes)
+    contexts = None
+    if args.contexts:
+        contexts = json.loads(Path(args.contexts).read_text(encoding="utf-8-sig"))
+        if not isinstance(contexts, dict):
+            raise ValueError("contexts must be a JSON object of note id to context")
     needs_claude = "claude" in methods or "both" in methods
     needs_second = "second" in methods or "both" in methods
     logs = {}
@@ -291,6 +344,7 @@ def _main(argv=None):
         make_ask(args.second) if needs_second else None,
         methods,
         logs,
+        contexts,
     )
     for method, runs in results.items():
         for n, calls in enumerate(runs, start=1):
@@ -299,6 +353,7 @@ def _main(argv=None):
             )
     (out / "calls.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"calls written to {out / 'calls.json'}")
+    print(f"prompts carry context: {'yes' if contexts is not None else 'no'}")
     return 0
 
 
