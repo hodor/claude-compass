@@ -1838,7 +1838,10 @@ const NOTES_LAYER_FILE = "notes.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
+const NOTES_LOCK_STALE_MS = 30000;
 const NOTES_LOCK_POLL_MS = 20;
+// Waits (ms) before each new try of a rename the file system refuses.
+const NOTES_RENAME_RETRY_MS = [0, 20, 50, 100, 200, 400];
 const NOTES_READ_TRIES = 5;
 const NOTES_READ_RETRY_MS = 20;
 
@@ -1908,8 +1911,77 @@ function unionMessages(...lists) {
 
 // The notes of the file with the page's notes applied: a note keeps every field
 // the file holds (a proposal, fields added by a newer writer), takes the page's
-// values, keeps every message of both and, once deleted, stays deleted.
-function mergeNotes(fileNotes, pageNotes) {
+// values for the fields the page changed since the copy in `bases` (all of them
+// for a note with no copy), keeps every message of both and, once deleted, stays
+// deleted.
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+// The key of a note's earliest message, null for a note with no message.
+function firstKey(note) {
+  const first = unionMessages(note.messages)[0];
+  return first ? messageKey(first) : null;
+}
+
+// Whether `note` (from a page) and `have` (from the file) are one note: the same
+// first message, or, when one of them has none yet, the same card and quote.
+function sameNote(have, note) {
+  const a = firstKey(have);
+  const b = firstKey(note);
+  if (a !== null && b !== null) return a === b;
+  const spot = (n) => {
+    const anchor = isPlain(n.anchor) ? n.anchor : {};
+    return JSON.stringify([anchor.card_id, anchor.quote]);
+  };
+  return spot(have) === spot(note);
+}
+
+// The id `n<k>` one past the highest number among `taken`.
+function freshNoteId(taken) {
+  let top = 0;
+  for (const id of taken) {
+    const hit = /^n(\d+)$/.exec(id);
+    if (hit) top = Math.max(top, Number(hit[1]));
+  }
+  return `n${top + 1}`;
+}
+
+// The notes of `fileNotes` as a frame whose renamed notes are `idMap` (the
+// frame's id -> the file's id) knows them: a note of the file under a renamed id
+// is given the frame's id, and a note of the file that holds an id the frame uses
+// for another note is left out.
+function notesForFrame(idMap, fileNotes) {
+  if (idMap.size === 0) return fileNotes;
+  const back = new Map([...idMap].map(([frameId, fileId]) => [fileId, frameId]));
+  return fileNotes
+    .filter((n) => !isPlain(n) || back.has(n.id) || !idMap.has(n.id))
+    .map((n) => (isPlain(n) && back.has(n.id) ? { ...n, id: back.get(n.id) } : n));
+}
+
+// Notes a frame sends under the file's ids. A note whose id the file holds for
+// another note (two frames number their notes alike) is given a fresh id, kept in
+// `idMap` for the frame's later messages. Returns the notes and, per file id, the
+// copy the frame last sent.
+function claimNoteIds(frame, notes, fileNotes) {
+  const taken = new Set([...frame.idMap.values(), ...notes.map((n) => n.id)]);
+  for (const n of fileNotes) if (isPlain(n) && typeof n.id === "string") taken.add(n.id);
+  const bases = new Map();
+  const claimed = notes.map((n) => {
+    let id = frame.idMap.get(n.id) || n.id;
+    const have = frame.idMap.has(n.id) ? null : fileNotes.find((f) => isPlain(f) && f.id === n.id);
+    if (have && !sameNote(have, n)) {
+      id = freshNoteId(taken);
+      taken.add(id);
+      frame.idMap.set(n.id, id);
+    }
+    bases.set(id, frame.base.get(n.id));
+    return id === n.id ? n : { ...n, id };
+  });
+  return { claimed, bases };
+}
+
+function mergeNotes(fileNotes, pageNotes, bases) {
   const out = Array.isArray(fileNotes) ? fileNotes.slice() : [];
   const at = new Map();
   out.forEach((n, i) => {
@@ -1922,9 +1994,14 @@ function mergeNotes(fileNotes, pageNotes) {
       continue;
     }
     const have = out[at.get(note.id)];
+    const base = bases && bases.get(note.id);
+    const changed = {};
+    for (const key of Object.keys(note)) {
+      if (!base || JSON.stringify(note[key]) !== JSON.stringify(base[key])) changed[key] = note[key];
+    }
     out[at.get(note.id)] = {
       ...have,
-      ...note,
+      ...changed,
       deleted: have.deleted === true || note.deleted === true,
       messages: unionMessages(have.messages, note.messages),
     };
@@ -2082,18 +2159,26 @@ function pageBootstrap() {
   });
 }
 
+// `text` with every comment and every script, style, textarea and title element
+// blanked to spaces of the same length, so a tag named inside one is not found.
+function maskInert(text) {
+  const blank = (m) => m.replace(/[^\n]/g, " ");
+  return text.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, blank);
+}
+
 // The text of the frame: `pageText` with a dark background rule at the top of
 // its head, so the frame never shows white while it loads, and the state, the
 // layer and the measuring script before its last closing body tag.
 function pageDocument(pageText, layerSource, state) {
   const dark = `<style>html{color-scheme:dark;background:${PAGE_BACKGROUND}}</style>`;
+  const live = maskInert(pageText);
   const tail =
     `<script type="application/json" id="compass-notes-state">${jsonForScript(state)}</script>` +
     `<script>${scriptSafe(layerSource)}</script>` +
     `<script>(${pageBootstrap.toString()})();</script>`;
-  const closes = [...pageText.matchAll(/<\/body\s*>/gi)];
+  const closes = [...live.matchAll(/<\/body\s*>/gi)];
   const end = closes.length ? closes[closes.length - 1].index : pageText.length;
-  const opener = /<head(\s[^>]*)?>/i.exec(pageText) || /<html(\s[^>]*)?>/i.exec(pageText);
+  const opener = /<head(\s[^>]*)?>/i.exec(live) || /<html(\s[^>]*)?>/i.exec(live);
   const top = opener ? opener.index + opener[0].length : 0;
   if (top > end) return pageText.slice(0, end) + tail + pageText.slice(end);
   return pageText.slice(0, top) + dark + pageText.slice(top, end) + tail + pageText.slice(end);
@@ -2877,6 +2962,7 @@ class CompassReview extends Plugin {
     }
     for (const id of dead) this.pending.delete(id);
     if (this.pending.size === 0) this.asideOwed = false;
+    this.sweepPages();
     await this.pollPages();
     this.refresh();
   }
@@ -2999,6 +3085,10 @@ class CompassReview extends Plugin {
       lastText: null,
       lastStatus: "null",
       lastTour: "[]",
+      pushTurn: 0,
+      deliveredTurn: 0,
+      idMap: new Map(),
+      base: new Map(),
     };
   }
 
@@ -3047,6 +3137,8 @@ class CompassReview extends Plugin {
     rec.lastText = null;
     rec.lastStatus = "null";
     rec.lastTour = "[]";
+    rec.idMap = new Map();
+    rec.base = new Map();
     if (rec.entry) {
       let text = null;
       try {
@@ -3067,6 +3159,7 @@ class CompassReview extends Plugin {
         rec.lastText = text;
         rec.lastStatus = JSON.stringify(saved.status);
         rec.lastTour = JSON.stringify(saved.tour);
+        for (const n of body.notes) if (isPlain(n) && typeof n.id === "string") rec.base.set(n.id, cloneJson(n));
       }
       sends = await this.lastSendNumber(rec.entry);
     }
@@ -3123,14 +3216,17 @@ class CompassReview extends Plugin {
     if (rec.entry && rec.entry.pages && rec.entry.pages.get(rec.file) === rec) rec.entry.pages.delete(rec.file);
   }
 
-  // Drops the frames of reviews that left the panel and of views drawn over.
+  // Drops the frames of reviews that left the panel, of panels that were closed
+  // and of views drawn over.
   sweepPages() {
     for (const rec of [...this.pages]) {
       const gone = rec.view
         ? !rec.frame ||
           !rec.view.contentEl.contains(rec.frame) ||
           !this.app.workspace.getLeavesOfType(VIEW_TYPE).some((leaf) => leaf.view === rec.view)
-        : this.pending.get(rec.entry.request.id) !== rec.entry;
+        : this.pending.get(rec.entry.request.id) !== rec.entry ||
+          (!!rec.frame &&
+            !this.app.workspace.getLeavesOfType(PANEL_TYPE).some((leaf) => leaf.view && leaf.view.contentEl && leaf.view.contentEl.contains(rec.frame)));
       if (gone) this.dropPage(rec);
     }
   }
@@ -3192,19 +3288,23 @@ class CompassReview extends Plugin {
   }
 
   // Posts the replies, status and tour of the notes file to the page. A file
-  // that is not whole, or is the one the page already has, posts nothing.
+  // that is not whole, or is the one the page already has, posts nothing, and a
+  // read that began before a newer read was posted is dropped.
   async pushNotes(rec, force) {
     if (!rec.entry || !rec.frame) return;
+    const turn = ++rec.pushTurn;
     const text = await this.readNotesText(rec.notesPath);
     if (text === null || (!force && text === rec.lastText)) return;
     const body = parseNotesBody(text);
     if (!body) return;
+    if (turn < rec.deliveredTurn) return;
     rec.lastText = text;
     if (!rec.loaded) {
       rec.dirty = true;
       return;
     }
-    this.post(rec, { type: "replies", notes: body.notes });
+    rec.deliveredTurn = turn;
+    this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
     if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
       rec.lastStatus = JSON.stringify(body.status);
       this.post(rec, { type: "status", status: body.status });
@@ -3230,16 +3330,22 @@ class CompassReview extends Plugin {
         const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");
         const rev = Number.isInteger(data.rev) ? data.rev : null;
         this.enqueueNotes(rec, async () => {
+          let claimed = notes;
           const whole = await this.writeNotes(rec, (body) => {
-            body.notes = mergeNotes(body.notes, notes);
-          }, (read) => holdsNotes(read, notes));
+            const claim = claimNoteIds(rec, notes, body.notes);
+            claimed = claim.claimed;
+            body.notes = mergeNotes(body.notes, claimed, claim.bases);
+          }, (read) => holdsNotes(read, claimed));
           if (!whole) return;
+          for (const n of notes) rec.base.set(n.id, cloneJson(n));
           if (rev !== null) this.post(rec, { type: "saved", rev });
-          if (holdsMoreThan(whole.notes, notes)) this.post(rec, { type: "replies", notes: whole.notes });
+          const shown = notesForFrame(rec.idMap, whole.notes);
+          if (holdsMoreThan(shown, notes)) this.post(rec, { type: "replies", notes: shown });
         });
       } else if (data.type === "draft") {
         if (typeof data.note !== "string" || typeof data.text !== "string") return;
-        const { note, text } = data;
+        const text = data.text;
+        const note = rec.idMap.get(data.note) || data.note;
         let kept;
         this.enqueueNotes(rec, () =>
           this.writeNotes(rec, (body) => {
@@ -3257,7 +3363,7 @@ class CompassReview extends Plugin {
         );
       } else if (data.type === "send") {
         const at = data.at;
-        const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string") : [];
+        const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string").map((id) => rec.idMap.get(id) || id) : [];
         this.enqueueNotes(rec, () => this.writeSend(rec, at, named));
       } else if (data.type === "tour") {
         if (data.seen !== true || !Number.isInteger(data.round) || data.round < 1) return;
@@ -3270,7 +3376,8 @@ class CompassReview extends Plugin {
         );
       } else if (data.type === "move-accepted") {
         if (typeof data.note !== "string" || typeof data.card_id !== "string" || data.card_id === "") return;
-        const { note, card_id: cardId } = data;
+        const { card_id: cardId } = data;
+        const note = rec.idMap.get(data.note) || data.note;
         this.enqueueNotes(rec, () =>
           this.writeNotes(rec, (body) => {
             const held = body.notes.find((n) => isPlain(n) && n.id === note);
@@ -3301,19 +3408,69 @@ class CompassReview extends Plugin {
   }
 
   // Takes the turn on a notes file: the lock file `compass review` also takes,
-  // holding a token only this writer knows. A lock older than the wait is a
-  // dead writer's and is taken over. Returns the token.
+  // holding a token only this writer knows. A lock older than the command line's
+  // limit is a dead writer's and is removed at once; a lock still there when the
+  // wait ends is replaced. Returns the token.
   async takeTurn(lock) {
     const adapter = this.app.vault.adapter;
     const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     const end = Date.now() + NOTES_LOCK_WAIT_MS;
     for (;;) {
-      const late = Date.now() >= end;
-      if (late || !(await adapter.exists(lock))) {
+      if (Date.now() >= end) {
         await adapter.write(lock, token);
-        if (late || (await adapter.read(lock)) === token) return token;
+        return token;
+      }
+      if (await this.createLock(lock, token)) return token;
+      if (await this.lockIsStale(lock)) {
+        try {
+          await adapter.remove(lock);
+        } catch (e) {
+          /* another writer removed it first */
+        }
+        continue;
       }
       await new Promise((resolve) => setTimeout(resolve, NOTES_LOCK_POLL_MS));
+    }
+  }
+
+  // Creates the lock file holding `token` when no lock exists; true once the
+  // file read back holds the token. A vault on the local file system creates it
+  // exclusively; any other adapter writes it after a second look for an existing
+  // lock, since its write replaces a file already there.
+  async createLock(lock, token) {
+    const adapter = this.app.vault.adapter;
+    let made = false;
+    try {
+      const full = typeof adapter.getFullPath === "function" ? adapter.getFullPath(lock) : null;
+      if (full) {
+        try {
+          await require("fs").promises.writeFile(full, token, { flag: "wx" });
+          made = true;
+        } catch (e) {
+          if (e && (e.code === "EEXIST" || e.code === "EPERM" || e.code === "EBUSY")) return false;
+        }
+      }
+    } catch (e) {
+      made = false;
+    }
+    if (!made) {
+      if ((await adapter.exists(lock)) || (await adapter.exists(lock))) return false;
+      await adapter.write(lock, token);
+    }
+    try {
+      return (await adapter.read(lock)) === token;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Whether the lock file is older than the command line's limit for a lock.
+  async lockIsStale(lock) {
+    try {
+      const stat = await this.app.vault.adapter.stat(lock);
+      return !!stat && Date.now() - stat.mtime > NOTES_LOCK_STALE_MS;
+    } catch (e) {
+      return false;
     }
   }
 
@@ -3322,13 +3479,23 @@ class CompassReview extends Plugin {
     if ((await adapter.exists(lock)) && (await adapter.read(lock)) === token) await adapter.remove(lock);
   }
 
-  // Puts `text` at `target` whole: a temporary file beside it, then a rename.
+  // Puts `text` at `target` whole: a temporary file beside it, then a rename that
+  // is tried again while another process holds the file.
   async putWhole(target, text) {
     const adapter = this.app.vault.adapter;
     const tmp = `${target}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
       await adapter.write(tmp, text);
-      await adapter.rename(tmp, target);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await adapter.rename(tmp, target);
+          break;
+        } catch (e) {
+          if (attempt >= NOTES_RENAME_RETRY_MS.length) throw e;
+          const wait = NOTES_RENAME_RETRY_MS[attempt];
+          await new Promise((resolve) => (wait === 0 ? resolve() : setTimeout(resolve, wait)));
+        }
+      }
     } finally {
       try {
         if (await adapter.exists(tmp)) await adapter.remove(tmp);
@@ -3398,6 +3565,7 @@ class CompassReview extends Plugin {
   drawViewPage(root, view, rec) {
     const holder = root.createDiv({ cls: "compass-view-page" });
     const bar = holder.createDiv({ cls: "compass-view-page-bar" });
+    if (!rec.entry) bar.createDiv({ cls: "compass-view-page-note", text: "Notes written here are not saved: no review lists this page." });
     const wide = bar.createEl("button", { text: "Open wide" });
     wide.onclick = () => this.openWide().catch((e) => this.fail("open wide", e));
     const slot = holder.createDiv({ cls: "compass-view-page-frame" });

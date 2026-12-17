@@ -1090,7 +1090,15 @@ button.compass-conf-filter.is-on {
 
 .compass-view-page-bar {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+.compass-view-page-note {
+  margin-right: auto;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
 
 .compass-view-page-frame {
