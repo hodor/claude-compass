@@ -271,7 +271,7 @@ def test_a_malformed_command_line_exits_1_with_a_message(
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), "deck", *argv],
         cwd=str(build_repo.root), env=clean_environment(build_repo.root),
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Traceback" not in result.stderr, result.stderr
     assert result.stderr.strip(), "no message on stderr"
@@ -877,6 +877,6 @@ def test_a_relative_page_path_and_flag_order_give_the_same_verdict(
         [sys.executable, str(LAUNCHER), "deck", "check", "--json",
          PAGE_PATH],
         cwd=str(build_repo.root), env=clean_environment(build_repo.root),
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["ok"] is True

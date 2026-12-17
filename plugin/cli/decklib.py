@@ -18,6 +18,8 @@ CSS), `CSS_LOADS` (CSS functions and rules that fetch an address) and
 one more row in one of them.
 """
 
+import copy
+import html
 import json
 import os
 import re
@@ -63,6 +65,8 @@ LOCAL_PATH = re.compile(
     r"[^\s\"'<>)]*")
 SHORTHAND = re.compile(r"(?<![\w-])(?:[A-Z]{1,3}\d{1,3}|[A-Z]{2,6})(?![\w-])")
 SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
+GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
+GUESS_LABEL = "Guess"
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
              "link", "meta", "param", "source", "track", "wbr"}
@@ -379,6 +383,7 @@ class _PageParser(HTMLParser):
         self._open_tables = []
         self._open_ids = []
         self._label_depth = 0
+        self._guess = None
 
     # ----- tags
 
@@ -394,7 +399,7 @@ class _PageParser(HTMLParser):
         if tag == "section" and "slide" in classes:
             self._slide = {"id": (attrs.get("data-slide-id") or "").strip()
                            or None, "line": line, "cards": [], "text": [],
-                           "legend": False}
+                           "legend": False, "guesses": []}
             self.slides.append(self._slide)
         elif tag == "article":
             self._card = _Card(attrs, line)
@@ -405,6 +410,7 @@ class _PageParser(HTMLParser):
             self._note_in_card(tag, attrs, classes, line)
         self._note_table(tag, attrs, classes, line)
         self._note_legend(attrs, classes)
+        self._note_guess(tag, classes)
 
         if tag in ("script", "style"):
             self._raw = tag
@@ -491,6 +497,17 @@ class _PageParser(HTMLParser):
                 and tag in SHAPE_TAGS):
             self._picture.shapes += 1
 
+    def _note_guess(self, tag, classes):
+        """An element with the class `guess` holds one marked guess; its text
+        is kept on the slide."""
+        if self._guess is not None:
+            if tag == self._guess["tag"]:
+                self._guess["depth"] += 1
+        elif "guess" in classes and self._slide is not None \
+                and tag not in VOID_TAGS:
+            self._guess = {"tag": tag, "depth": 1, "chunks": [],
+                           "slide": self._slide}
+
     def _note_legend(self, attrs, classes):
         if "legend" not in classes and "data-legend" not in attrs:
             return
@@ -521,6 +538,12 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         self._close_id(tag)
+        if self._guess is not None and tag == self._guess["tag"]:
+            self._guess["depth"] -= 1
+            if self._guess["depth"] == 0:
+                self._guess["slide"]["guesses"].append(
+                    " ".join("".join(self._guess["chunks"]).split()))
+                self._guess = None
         if tag in ("script", "style") and self._raw == tag:
             self._finish_raw(tag)
         elif tag == "abbr" and self._abbr_chunks is not None:
@@ -621,6 +644,8 @@ class _PageParser(HTMLParser):
             self._abbr_chunks.append(data)
         if self._label == "card":
             self._label_chunks.append(data)
+        if self._guess is not None:
+            self._guess["chunks"].append(data)
         self.texts.append(data)
         self.path_texts.append(data)
         if self._slide is not None:
@@ -959,6 +984,27 @@ def _note_of(card):
     return SOURCE_NOTE.match(card.src.strip())
 
 
+def _guess_is_marked(shown, first_text, marked):
+    """True when the first slide shows the record line's sentence and holds an
+    element marked as a guess carrying the guess's words (a bare `[guess]`
+    needs an element carrying only the label). The element is used up."""
+    found = GUESS_IN_TEXT.search(shown)
+    if not found:
+        return False
+    before = shown[:found.start()].strip()
+    after = shown[found.end():].strip()
+    if (before and before not in first_text) or (after and after not in
+                                                  first_text):
+        return False
+    words = " ".join((found.group(1) or "").split()).lower()
+    for held in marked:
+        text = held.lower()
+        if (words and words in text) or (not words and text == GUESS_LABEL.lower()):
+            marked.remove(held)
+            return True
+    return False
+
+
 def _check_overview(parser, records, problems):
     if not parser.slides:
         problems.append("the page has no slide")
@@ -983,11 +1029,13 @@ def _check_overview(parser, records, problems):
     lines = records.lines(note.group("stem"), note.group("commit"))
     if lines is None:
         return
+    marked = list(first["guesses"])
     for number, line in enumerate(lines, start=1):
         if "[guess" not in line:
             continue
         shown = " ".join(line.split())
-        if shown in first_text:
+        if shown in first_text or _guess_is_marked(
+                shown, first_text, marked):
             continue
         problems.append("the first slide does not show the guess on record "
                         "line %d: %s" % (number, shown))
@@ -1096,3 +1144,566 @@ def unreadable_report(message):
     """The report for a page that could not be read."""
     return {"size": 0, "slides": 0, "cards": 0, "problems": [message],
             "warnings": []}
+
+
+# ----- building a page from a card list
+
+PARTS = ("overview", "question", "finding", "constraint", "idea", "sources")
+PART_RANK = {"overview": 0, "question": 1, "finding": 1, "constraint": 1,
+             "idea": 2, "sources": 3}
+PART_WORDS = {"overview": "Overview", "question": "Question",
+              "finding": "Finding", "constraint": "Constraint",
+              "idea": "Idea", "sources": "Sources"}
+NOTE_ICON_MEANINGS = ("note", "good", "bad", "resolved")
+SINCE_TITLE = "Since your last review"
+SINCE_SLIDE_ID = "slide-since-last-review"
+TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"
+CARDS_BLOCK = re.compile(
+    r'<script type="application/json" id="deck-cards">(.*?)</script>', re.S)
+SLOT = re.compile(r"@@(\w+)@@")
+PICTURE_START = re.compile(r"\s*<(?:svg|img)\b", re.I)
+SYMBOL_ID = re.compile(r"<symbol\b[^>]*?\bid=\"([^\"]+)\"")
+DECIDE_LABEL = "You decide"
+DECIDE_PREFIX = re.compile(r"\s*you decide\b[\s,:;.-]*", re.I)
+FORBIDDEN_PICTURE_TAGS = {"script", "iframe", "frame", "frameset", "object",
+                          "embed", "applet", "foreignobject"}
+FORBIDDEN_PICTURE_SCHEMES = ("javascript:", "vbscript:")
+
+
+class DeckError(Exception):
+    """A card list, record or page the builder cannot use; the message names it."""
+
+
+def _run_git(cwd, args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.quotepath=off"] + args, cwd=str(cwd), env=env,
+            capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def _project_root():
+    chosen = os.environ.get("CLAUDE_PROJECT_DIR")
+    if chosen:
+        return Path(chosen)
+    top = _run_git(Path.cwd(), ["rev-parse", "--show-toplevel"])
+    return Path(top.strip()) if top and top.strip() else Path.cwd()
+
+
+def _record_path(root, record):
+    path = Path(record)
+    if path.is_absolute():
+        try:
+            path = path.resolve().relative_to(root.resolve())
+        except ValueError:
+            raise DeckError("record %s is outside the project" % path.name)
+    if ".." in path.parts or path.suffix != ".md":
+        raise DeckError("record %s is not a Markdown file inside the project"
+                        % record)
+    relative = path.as_posix()
+    if not (root / relative).is_file():
+        raise DeckError("record %s does not exist" % relative)
+    return relative
+
+
+def _record_commit(root, relative):
+    dirty = _run_git(root, ["status", "--porcelain", "--", relative])
+    if dirty is None:
+        raise DeckError("record %s is not in a git repository" % relative)
+    if dirty.strip():
+        raise DeckError("record %s has changes that are not committed; "
+                        "commit the record first" % relative)
+    commit = (_run_git(root, ["log", "-1", "--format=%H", "--", relative])
+              or "").strip()
+    if not commit:
+        raise DeckError("record %s is not committed" % relative)
+    return commit
+
+
+def _load_card_list(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DeckError("cannot read %s: %s" % (path, exc.strerror or exc))
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise DeckError("%s is not JSON: %s" % (Path(path).name, exc))
+    if (not isinstance(doc, dict) or not isinstance(doc.get("record"), str)
+            or not isinstance(doc.get("cards"), list)):
+        raise DeckError("%s needs a \"record\" and a \"cards\" list"
+                        % Path(path).name)
+    return doc
+
+
+class _InertScan(HTMLParser):
+    """Finds what makes a picture run code: a script-like element, an event
+    handler attribute, or a script address."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.found:
+            return
+        if tag in FORBIDDEN_PICTURE_TAGS:
+            self.found = "a <%s> element" % tag
+            return
+        for name, value in attrs:
+            plain = "".join(c for c in (value or "") if ord(c) > 32).lower()
+            if name.startswith("on") or name == "srcdoc":
+                self.found = "the attribute %s" % name
+            elif any(scheme in plain for scheme in FORBIDDEN_PICTURE_SCHEMES):
+                self.found = "a script address in %s" % name
+            if self.found:
+                return
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+
+def _check_picture_inert(picture, where):
+    scan = _InertScan()
+    scan.feed(picture)
+    scan.close()
+    if scan.found:
+        raise DeckError("%s: the picture holds %s; a picture is a drawing "
+                        "and runs no code" % (where, scan.found))
+
+
+def _check_card_shape(card, position):
+    where = "card %d" % (position + 1)
+    if not isinstance(card, dict):
+        raise DeckError("%s is not an object" % where)
+    if card.get("part") not in PARTS:
+        raise DeckError("%s: part must be one of %s" % (where, ", ".join(PARTS)))
+    if not isinstance(card.get("headline"), str) or not card["headline"].strip():
+        raise DeckError("%s has no headline" % where)
+    if "id" in card and not (isinstance(card["id"], str) and card["id"].strip()):
+        raise DeckError("%s has an empty id" % where)
+    picture = card.get("picture")
+    if picture is not None and not (isinstance(picture, str) and (
+            not picture.strip() or PICTURE_START.match(picture))):
+        raise DeckError("%s: the picture is not an svg or an img" % where)
+    if isinstance(picture, str):
+        _check_picture_inert(picture, where)
+    items = card.get("text", [])
+    if not isinstance(items, list):
+        raise DeckError("%s: text is not a list" % where)
+    for item in items:
+        if isinstance(item, str):
+            continue
+        if not (isinstance(item, dict) and isinstance(item.get("label"), str)
+                and isinstance(item.get("text"), str)):
+            raise DeckError("%s: a text item is not a string or a label with "
+                            "text" % where)
+    if not isinstance(card.get("lines", ""), str):
+        raise DeckError("%s: lines is not a string" % where)
+    for source in card.get("sources", []) or []:
+        href = source.get("href", "") if isinstance(source, dict) else ""
+        if not (isinstance(source, dict) and isinstance(
+                source.get("label"), str) and href.startswith("https://")):
+            raise DeckError("%s: a source needs a label and an https address"
+                            % where)
+
+
+def read_stored_cards(page):
+    """The card list stored in a built page. Raises OSError when the page is
+    unreadable and DeckError when it holds no list."""
+    text = Path(page).read_bytes().decode("utf-8", errors="replace")
+    return _stored_in(text, Path(page).name)
+
+
+def _stored_in(text, name):
+    found = CARDS_BLOCK.search(text)
+    if not found:
+        raise DeckError("%s holds no card list; it was not built by "
+                        "`compass deck build`" % name)
+    try:
+        return json.loads(found.group(1))
+    except ValueError:
+        raise DeckError("the card list in %s is not JSON" % name)
+
+
+def _assign_ids(cards, known, live=None):
+    """Give every card without an id a fresh one; return every id in use or
+    retired. `live` holds the ids of the cards on the previous page (None when
+    there is no previous page); a supplied id that is known but not live was
+    held by a removed card and is refused."""
+    seen = set()
+    for card in cards:
+        card_id = card.get("id")
+        if card_id is None:
+            continue
+        if card_id in seen:
+            raise DeckError("card id %s is used by more than one card" % card_id)
+        if live is not None and card_id in known and card_id not in live:
+            raise DeckError("card id %s was held by a card that was removed; "
+                            "a retired id is never reused" % card_id)
+        seen.add(card_id)
+    used = set(known) | seen
+    counter = 0
+    for card in cards:
+        if card.get("id") is not None:
+            continue
+        while True:
+            counter += 1
+            fresh = "c-%d" % counter
+            if fresh not in used:
+                break
+        card["id"] = fresh
+        used.add(fresh)
+    return used
+
+
+def _slide_id(card):
+    return "slide-" + card["id"]
+
+
+def _sprite_and_icons():
+    """The sprite text, the ids it holds, and a function naming a meaning's
+    icon id; all empty when `iconlib` has no sprite."""
+    try:
+        import iconlib
+    except ImportError:
+        return "", set(), (lambda meaning: None)
+    make = getattr(iconlib, "sprite", None)
+    sprite = make() if callable(make) else ""
+    if not sprite or not sprite.strip():
+        return "", set(), (lambda meaning: None)
+    held = set(SYMBOL_ID.findall(sprite))
+
+    def name(meaning):
+        try:
+            found = iconlib.icon_id(meaning)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return None
+        return found if found in held else None
+    return sprite.strip(), held, name
+
+
+def _icon(name, meaning):
+    found = name(meaning)
+    if not found:
+        return ""
+    return ('<svg class="icon" aria-hidden="true" focusable="false">'
+            '<use href="#%s"/></svg> ' % html.escape(found, quote=True))
+
+
+def _render_words(text):
+    """Escaped text; each `[guess: words]` of the record becomes its own marked
+    element with the word "Guess" and the guess's words."""
+    out, last = [], 0
+    for found in GUESS_IN_TEXT.finditer(text):
+        out.append(html.escape(text[last:found.start()]))
+        words = " ".join((found.group(1) or "").split())
+        out.append('<span class="guess"><strong>%s</strong>%s</span>' % (
+            GUESS_LABEL, " " + html.escape(words) if words else ""))
+        last = found.end()
+    out.append(html.escape(text[last:]))
+    return "".join(out)
+
+
+def _render_text(item):
+    if isinstance(item, dict):
+        return "<p><strong>%s</strong> %s</p>" % (
+            html.escape(item["label"]), _render_words(item["text"]))
+    return "<p>%s</p>" % _render_words(item)
+
+
+def _render_decide(headline):
+    """The block of the first slide that holds the question the human
+    decides."""
+    if not DECIDE_PREFIX.match(headline):
+        return ""
+    question = DECIDE_PREFIX.sub("", headline, count=1).strip() or headline
+    return ('<div class="decide"><span class="decide-label">%s</span> '
+            '<span class="decide-question">%s</span></div>'
+            % (DECIDE_LABEL, html.escape(question)))
+
+
+def _render_card(card, stem, commit, mark):
+    attrs = ['data-card-id="%s"' % html.escape(card["id"], quote=True),
+             'data-part="%s"' % card["part"]]
+    if card.get("lines"):
+        attrs.append('data-src="%s"' % html.escape(
+            "%s@%s:%s" % (stem, commit, card["lines"]), quote=True))
+    if mark:
+        attrs.append('data-mark="%s"' % mark)
+    parts = ["<article %s>" % " ".join(attrs),
+             "<h2>%s</h2>" % html.escape(card["headline"])]
+    if (card.get("picture") or "").strip():
+        parts.append('<div class="picture">%s</div>' % card["picture"].strip())
+    parts.append('<div class="body">')
+    if mark:
+        words = "New since your last review" if mark == "new" \
+            else "Changed since your last review"
+        parts.append('<p class="mark">%s</p>' % words)
+    parts.extend(_render_text(item) for item in card.get("text", []))
+    sources = card.get("sources") or []
+    if sources:
+        parts.append('<p class="src-title">Source</p><ul class="sources">')
+        for source in sources:
+            parts.append('<li><a href="%s" target="_blank" '
+                         'rel="noopener noreferrer">%s</a></li>' % (
+                             html.escape(source["href"], quote=True),
+                             html.escape(source["label"])))
+        parts.append("</ul>")
+    parts.append("</div></article>")
+    return "\n".join(parts)
+
+
+def _order(cards):
+    return sorted(cards, key=lambda card: PART_RANK[card["part"]])
+
+
+def _words(text):
+    return " ".join(text.split()) if isinstance(text, str) else text
+
+
+def _normal_text(items):
+    return [{"label": _words(i.get("label")), "text": _words(i.get("text"))}
+            if isinstance(i, dict) else _words(i) for i in items or []
+            if isinstance(i, (dict, str))]
+
+
+class _PictureShape(HTMLParser):
+    """Reduces a picture to its elements, their attributes in sorted order and
+    its words with whitespace collapsed, so the layout of the markup does not
+    count as a change."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.shape = []
+        self._words = []
+
+    def _flush(self):
+        text = " ".join("".join(self._words).split())
+        self._words = []
+        if text:
+            self.shape.append(("text", text))
+
+    def handle_starttag(self, tag, attrs):
+        self._flush()
+        self.shape.append(("start", tag, tuple(sorted(
+            (k, v if v is not None else "") for k, v in attrs))))
+
+    def handle_endtag(self, tag):
+        self._flush()
+        self.shape.append(("end", tag))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        self._words.append(data)
+
+
+def _picture_shape(picture):
+    if not isinstance(picture, str):
+        return picture
+    reader = _PictureShape()
+    reader.feed(picture)
+    reader.close()
+    reader._flush()
+    return reader.shape
+
+
+def _compare(old_cards, new_cards):
+    old = {c["id"]: c for c in old_cards}
+    new = {c["id"]: c for c in new_cards}
+    changed = []
+    for card_id, card in new.items():
+        before = old.get(card_id)
+        if before is None:
+            continue
+        picture = _picture_shape(before.get("picture")) != _picture_shape(
+            card.get("picture"))
+        if (picture
+                or _words(before.get("headline")) != _words(card.get("headline"))
+                or _normal_text(before.get("text")) != _normal_text(
+                    card.get("text"))):
+            changed.append((card, picture))
+    return {
+        "new": [c for i, c in new.items() if i not in old],
+        "changed": [c for c, _ in changed],
+        "picture": [c for c, picture in changed if picture],
+        "removed": [c for i, c in old.items() if i not in new],
+    }
+
+
+def _render_since(difference, commit, slide_of):
+    rows = []
+    for tag, key in (("New", "new"), ("Changed", "changed"),
+                     ("Removed", "removed")):
+        for card in difference[key]:
+            headline = html.escape(card["headline"])
+            if key != "removed" and card["id"] in slide_of:
+                headline = '<a href="#%s">%s</a>' % (
+                    html.escape(slide_of[card["id"]], quote=True), headline)
+            rows.append('<li><span class="since-tag">%s</span> %s</li>'
+                        % (tag, headline))
+    if not rows:
+        rows.append("<li>Nothing differs from your last review.</li>")
+    return "\n".join([
+        '<section class="slide" data-slide-id="%s">' % SINCE_SLIDE_ID,
+        '<h2 class="since-title">%s</h2>' % SINCE_TITLE,
+        '<p class="doc-what">Compared with the page at commit %s.</p>'
+        % html.escape(commit[:7]),
+        '<ul class="since-list">', "\n".join(rows), "</ul>", "</section>"])
+
+
+def _read_since_cards(root, page_relative, since):
+    """The commit `since` names, as its full hash, and the cards of the page
+    at that commit."""
+    if not since.strip():
+        raise DeckError("--since needs a commit, and it was empty")
+    if since.startswith("-"):
+        raise DeckError("--since takes a commit, not %s" % since)
+    resolved = (_run_git(root, ["rev-parse", "--verify", "--quiet",
+                                since + "^{commit}"]) or "").strip()
+    if not resolved:
+        raise DeckError("--since %s names no commit in this repository"
+                        % since)
+    text = _run_git(root, ["show", "%s:%s" % (resolved, page_relative)])
+    if text is None:
+        raise DeckError("no page %s at commit %s" % (page_relative, resolved))
+    return resolved, _stored_in(
+        text, "%s at %s" % (page_relative, resolved[:7])).get("cards", [])
+
+
+def _json_block(doc):
+    text = json.dumps(doc, indent=2, ensure_ascii=True)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace(
+        "&", "\\u0026")
+
+
+def build_page(cards_path, since=None):
+    """Build the page for a card list beside its record and run the check.
+
+    Returns `{"page", "cards", "round", "size", "since", "pictures",
+    "problems", "warnings"}`; the page is written only when the check finds
+    no problem. Raises DeckError for input the builder cannot use."""
+    doc = _load_card_list(cards_path)
+    root = _project_root()
+    record = _record_path(root, doc["record"])
+    commit = _record_commit(root, record)
+    stem = Path(record).stem
+    page_relative = record[:-3] + ".html"
+    page_file = root / page_relative
+    title = doc.get("title") if isinstance(doc.get("title"), str) \
+        and doc["title"].strip() else stem
+
+    previous = None
+    if page_file.is_file():
+        previous = _stored_in(
+            page_file.read_bytes().decode("utf-8", errors="replace"),
+            page_relative)
+    cards = copy.deepcopy(doc["cards"])
+    for position, card in enumerate(cards):
+        _check_card_shape(card, position)
+    known = list((previous or {}).get("used_ids", [])) + [
+        c["id"] for c in (previous or {}).get("cards", []) if "id" in c]
+    known += [i for i in doc.get("used_ids", []) if isinstance(i, str)]
+    live = None if previous is None else {
+        c["id"] for c in previous.get("cards", []) if "id" in c}
+    used = _assign_ids(cards, known, live)
+    rounds = previous.get("round", 0) if previous else 0
+    rounds = rounds if isinstance(rounds, int) else 0
+
+    difference = None
+    if since is not None:
+        since, earlier = _read_since_cards(root, page_relative, since)
+        difference = _compare(earlier, cards)
+    marks = {}
+    if difference:
+        marks = {c["id"]: "new" for c in difference["new"]}
+        marks.update({c["id"]: "changed" for c in difference["changed"]})
+
+    ordered = _order(cards)
+    slide_of = {c["id"]: _slide_id(c) for c in ordered}
+    slide_ids = list(slide_of.values()) + [SINCE_SLIDE_ID if difference
+                                           is not None else None]
+    slide_ids = [s for s in slide_ids if s]
+    if len(set(slide_ids)) != len(slide_ids):
+        raise DeckError("a card id makes a slide id that another slide holds")
+
+    sprite, _, icon_name = _sprite_and_icons()
+    slides, nav = [], []
+    for card in ordered:
+        slide = ['<section class="slide" data-slide-id="%s">'
+                 % html.escape(slide_of[card["id"]], quote=True)]
+        if card["part"] == "overview":
+            slide.append('<p class="doc-title">%s</p>' % html.escape(title))
+            slide.append(
+                '<p class="doc-what">This page shows the record &quot;%s&quot; '
+                'as one card for each point. Each card has its own picture; '
+                'ideas and sources come last.</p>' % html.escape(title))
+            decide = _render_decide(card["headline"])
+            if decide:
+                slide.append(decide)
+        slide.append('<p class="kicker">%s%s</p>' % (
+            _icon(icon_name, card["part"]), PART_WORDS[card["part"]]))
+        slide.append(_render_card(card, stem, commit, marks.get(card["id"])))
+        slide.append("</section>")
+        slides.append("\n".join(slide))
+        nav.append((slide_of[card["id"]], card["part"], card["headline"]))
+    if difference is not None:
+        at = 1 if slides else 0
+        slides.insert(at, _render_since(difference, since, slide_of))
+        nav.insert(at, (SINCE_SLIDE_ID, "changed", SINCE_TITLE))
+
+    nav_html = []
+    for number, (slide_id, meaning, label) in enumerate(nav, start=1):
+        nav_html.append(
+            '<a href="#%s" aria-label="%d: %s">%s<span class="num">%d</span>'
+            '<span class="nav-label"> %s</span></a>' % (
+                html.escape(slide_id, quote=True), number,
+                html.escape(label, quote=True), _icon(icon_name, meaning),
+                number, html.escape(label)))
+
+    stored = {"record": record, "title": title, "round": rounds + 1,
+              "commit": commit, "used_ids": sorted(used), "cards": cards}
+    icons_attr = ""
+    if sprite:
+        mapping = {m: icon_name(m) for m in NOTE_ICON_MEANINGS
+                   if icon_name(m)}
+        icons_attr = ' data-icons="%s"' % html.escape(
+            json.dumps(mapping), quote=True)
+    values = {
+        "TITLE": html.escape(title), "ICONS_ATTR": icons_attr,
+        "SPRITE": sprite,
+        "PREV": _icon(icon_name, "previous") + "Previous",
+        "NEXT": _icon(icon_name, "next") + "Next",
+        "NAV": "\n".join(nav_html), "SLIDES": "\n".join(slides),
+        "CARDS_JSON": _json_block(stored),
+    }
+    template = TEMPLATE.read_text(encoding="utf-8")
+    page_text = SLOT.sub(lambda m: values.get(m.group(1), ""), template)
+
+    scratch = page_file.with_name(page_file.name + ".tmp")
+    scratch.write_bytes(page_text.encode("utf-8"))
+    try:
+        report = check_page(scratch)
+        if not report["problems"]:
+            os.replace(str(scratch), str(page_file))
+    finally:
+        if scratch.exists():
+            scratch.unlink()
+    return {
+        "page": page_relative, "cards": len(cards), "round": rounds + 1,
+        "size": report["size"], "problems": report["problems"],
+        "warnings": report["warnings"], "commit": since,
+        "since": None if difference is None else {
+            k: len(difference[k]) for k in ("new", "changed", "removed")},
+        "pictures": [] if difference is None else [
+            (c["id"], c["headline"]) for c in difference["picture"]],
+    }

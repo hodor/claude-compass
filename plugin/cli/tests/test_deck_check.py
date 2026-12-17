@@ -50,6 +50,8 @@ Run = namedtuple("Run", "code stdout stderr out")
 def clean_environment(root=None):
     """The process environment minus every git variable, aimed at `root`."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if root is not None:
         env["CLAUDE_PROJECT_DIR"] = str(root)
     return env
@@ -60,7 +62,7 @@ def run_git(root, *args):
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
          "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
         cwd=str(root), env=clean_environment(), capture_output=True,
-        text=True, check=True, timeout=60)
+        text=True, encoding="utf-8", errors="replace", check=True, timeout=60)
     return result.stdout.strip()
 
 
@@ -112,7 +114,7 @@ def run_page(repo, page, *flags):
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), "deck", "check", str(page), *flags],
         cwd=str(repo.root), env=clean_environment(repo.root),
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     run = Run(result.returncode, result.stdout, result.stderr,
               result.stdout + "\n" + result.stderr)
     assert "unknown command" not in run.out, run.out
