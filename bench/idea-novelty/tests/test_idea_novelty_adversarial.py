@@ -424,7 +424,15 @@ def test_a_run_writes_only_inside_the_out_folder(monkeypatch, tmp_path):
     )
 
     assert {p for p in work.rglob("*")} == before
-    assert sorted(p.name for p in out.iterdir()) == ["predictions-claude.json", "results-claude.json"]
+    assert sorted(p.name for p in out.iterdir()) == [
+        "predictions-claude.json",
+        "results-claude.json",
+        "rows-claude-retrieve.jsonl",
+        "rows-claude-whole.jsonl",
+        "scored-claude-ranker.json",
+        "scored-claude-retrieve.json",
+        "scored-claude-whole.json",
+    ]
 
 
 def test_default_output_folders_sit_under_the_vault_tmp_of_this_checkout():

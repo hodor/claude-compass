@@ -10,6 +10,7 @@ paragraph of a document. A model is injected as `ask(prompt)` returning
 """
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -29,6 +31,7 @@ BM25_K1 = 1.5
 BM25_B = 0.75
 ASK_TIMEOUT_SECONDS = 900
 CHARS_PER_TOKEN = 4
+RETRY_WAITS = (5, 20)
 
 _WORD = re.compile(r"\w+")
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -189,8 +192,38 @@ class MethodFailed(ValueError):
         self.rows = rows
 
 
-def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
-    """Label every idea with one method; returns [{"id", "label", "passage", "tokens"}]."""
+def _ask_with_retries(ask, prompt, waits, sleep):
+    """One parsed reply; a failed call or reply is retried after each wait in turn."""
+    for attempt in range(len(waits) + 1):
+        try:
+            reply = ask(prompt)
+            return parse_reply(reply["text"]), reply["tokens"]
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired):
+            if attempt == len(waits):
+                raise
+            sleep(waits[attempt])
+
+
+def run_method(
+    method,
+    ideas,
+    documents,
+    ask,
+    *,
+    k=5,
+    cutoff=None,
+    done=None,
+    on_row=None,
+    sleep=time.sleep,
+    waits=(),
+):
+    """Label every idea with one method; returns [{"id", "label", "passage", "tokens"}].
+
+    `done` maps idea id to a row already labelled; those ideas are not asked
+    again. `on_row` receives each newly labelled row as soon as it is parsed.
+    A failed model call is retried after each wait in `waits`, none by default;
+    when the last retry fails the method stops with MethodFailed holding the rows labelled so far.
+    """
     if method not in METHODS:
         raise ValueError(
             f"unknown method {method!r}; known methods: {', '.join(METHODS)}"
@@ -199,8 +232,12 @@ def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
         raise ValueError("the ranker method needs a cut-off")
     if method == "retrieve" and k < 1:
         raise ValueError(f"retrieve needs at least one passage per idea, got k={k}")
+    done = done or {}
     rows = []
     for idea in ideas:
+        if idea["id"] in done:
+            rows.append(done[idea["id"]])
+            continue
         if method == "ranker":
             answer, tokens = ranker_label(idea["text"], documents, cutoff), 0
         else:
@@ -211,21 +248,131 @@ def run_method(method, ideas, documents, ask, *, k=5, cutoff=None):
                     idea, rank_passages(idea["text"], documents, k=k)
                 )
             try:
-                reply = ask(prompt)
-                answer, tokens = parse_reply(reply["text"]), reply["tokens"]
+                answer, tokens = _ask_with_retries(ask, prompt, waits, sleep)
             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 raise MethodFailed(
                     f"{method}, idea {idea['id']}: {error}", rows
                 ) from error
-        rows.append(
-            {
-                "id": idea["id"],
-                "label": answer["label"],
-                "passage": answer["passage"],
-                "tokens": tokens,
-            }
-        )
+        row = {
+            "id": idea["id"],
+            "label": answer["label"],
+            "passage": answer["passage"],
+            "tokens": tokens,
+        }
+        if on_row is not None:
+            on_row(row)
+        rows.append(row)
     return rows
+
+
+def hash_set_file(path):
+    """SHA-256 of the set file's bytes, as hex."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _read_lines(path):
+    text = Path(path).read_bytes().decode("utf-8", errors="replace")
+    return [line.lstrip("\ufeff") for line in text.splitlines()]
+
+
+def _is_row(data):
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("id"), str)
+        and data.get("label") in ("held", "new")
+    )
+
+
+def read_rows_file(path):
+    """(header, rows) of a rows file; a line that is not JSON is skipped."""
+    header, rows = None, []
+    for line in _read_lines(path):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and "set_hash" in data:
+            header = header or data
+        elif _is_row(data):
+            rows.append(data)
+    return header, rows
+
+
+def read_partial_file(path):
+    """Rows of a partial-<family>-<method>.json file, a JSON list of rows."""
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, list):
+        raise ValueError(f"{path} is not a JSON list of rows")
+    return [row for row in data if _is_row(row)]
+
+
+class RowLog:
+    """Appends labelled rows to a rows file, one flushed JSON line each."""
+
+    def __init__(self, path, header):
+        self.path = Path(path)
+        self.header = header
+
+    def append(self, row):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = ""
+        if self.path.exists() and self.path.stat().st_size:
+            with self.path.open("rb") as handle:
+                handle.seek(-1, 2)
+                if handle.read(1) not in (b"\n", b"\r"):
+                    prefix = "\n"
+        lines = [json.dumps(row)]
+        if self.header is not None:
+            lines.insert(0, json.dumps(self.header))
+            self.header = None
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(prefix + "\n".join(lines) + "\n")
+            handle.flush()
+
+
+def open_method_rows(out, family, method, ideas, set_hash, k):
+    """Saved rows for one method as ({id: row}, RowLog), refusing rows of another run.
+
+    Rows come from `rows-<family>-<method>.jsonl` and from an old-format
+    `partial-<family>-<method>.json`; the first row of an idea wins. Old-format
+    rows are copied into the rows file so it holds every saved row.
+    """
+    out = Path(out)
+    path = out / f"rows-{family}-{method}.jsonl"
+    partial = out / f"partial-{family}-{method}.json"
+    header = {"set_hash": set_hash, "family": family, "method": method}
+    if method == "retrieve":
+        header["k"] = k
+    saved_header, saved = (None, [])
+    if path.exists():
+        saved_header, saved = read_rows_file(path)
+    if saved_header is not None:
+        if saved_header.get("set_hash") != set_hash:
+            raise ValueError(
+                f"{path} holds rows made from a different set file; "
+                "use another --out or move that file aside"
+            )
+        if method == "retrieve" and saved_header.get("k") != k:
+            raise ValueError(
+                f"{path} holds rows made with k={saved_header.get('k')}, "
+                f"this run uses k={k}; use another --out or move that file aside"
+            )
+    old = read_partial_file(partial) if partial.exists() else []
+    known = {idea["id"] for idea in ideas}
+    stray = sorted({row["id"] for row in saved + old} - known)
+    if stray:
+        raise ValueError(
+            f"{method} rows hold ideas that are not in the set: {', '.join(stray)}"
+        )
+    done = {}
+    for row in saved:
+        done.setdefault(row["id"], row)
+    log = RowLog(path, None if saved_header is not None or saved else header)
+    for row in old:
+        if row["id"] not in done:
+            done[row["id"]] = row
+            log.append(row)
+    return done, log
 
 
 def _estimate_tokens(*texts):
@@ -299,7 +446,7 @@ def read_documents(paths):
     }
 
 
-def _main(argv=None):
+def _main(argv=None, *, sleep=time.sleep):
     from score import results_table, score_method, verdict_sentence
 
     parser = argparse.ArgumentParser(
@@ -327,27 +474,41 @@ def _main(argv=None):
         parser.error("--k must be at least 1")
 
     ideas = json.loads(Path(args.set).read_text(encoding="utf-8-sig"))
+    set_hash = hash_set_file(args.set)
     documents = read_documents(args.documents)
     cutoff = (
         args.cutoff if args.cutoff is not None else calibrate_cutoff(ideas, documents)
     )
-    ask = make_ask(args.family) if any(m != "ranker" for m in methods) else None
     out = Path(args.out)
+    saved = {
+        method: open_method_rows(out, args.family, method, ideas, set_hash, args.k)
+        for method in methods
+        if method != "ranker"
+    }
+    needs_model = any(
+        idea["id"] not in done for done, _ in saved.values() for idea in ideas
+    )
+    ask = make_ask(args.family) if needs_model else None
     results, predictions = {}, {}
     for method in methods:
+        done, log = saved.get(method, ({}, None))
         try:
             predictions[method] = run_method(
-                method, ideas, documents, ask, k=args.k, cutoff=cutoff
+                method, ideas, documents, ask, k=args.k, cutoff=cutoff,
+                done=done, on_row=log.append if log else None, sleep=sleep,
+                waits=RETRY_WAITS,
             )
         except MethodFailed as failure:
-            out.mkdir(parents=True, exist_ok=True)
-            partial = out / f"partial-{args.family}-{method}.json"
-            partial.write_text(json.dumps(failure.rows, indent=2), encoding="utf-8")
             raise MethodFailed(
-                f"{failure}; {len(failure.rows)} labelled ideas saved to {partial}",
+                f"{failure}; {len(failure.rows)} labelled ideas are saved in {log.path}; "
+                "run again with the same --out to resume",
                 failure.rows,
             ) from failure
         results[method] = score_method(ideas, predictions[method])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"scored-{args.family}-{method}.json").write_text(
+            json.dumps(results[method], indent=2), encoding="utf-8"
+        )
     out.mkdir(parents=True, exist_ok=True)
     (out / f"predictions-{args.family}.json").write_text(
         json.dumps(predictions, indent=2), encoding="utf-8"
