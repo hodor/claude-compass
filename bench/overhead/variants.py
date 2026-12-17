@@ -44,7 +44,7 @@ def default_variants_root():
 
 def _git(cwd, *args):
     return subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+        ["git", "-c", "core.longpaths=true", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
         env=launch.git_environment(), **launch.NO_WINDOW,
     )
 
