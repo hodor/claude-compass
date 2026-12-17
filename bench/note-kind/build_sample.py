@@ -128,8 +128,9 @@ def build_sample(source_paths, out_dir):
     """Draw SAMPLE_SIZE notes and write out_dir/sample.json and out_dir/page.html.
 
     Returns the chosen notes. The draw is seeded, so the same sources give the
-    same sample. Refuses an output folder outside .compass/tmp/note-kind before
-    writing anything, and a pool smaller than the sample.
+    same sample. Refuses an output folder outside .compass/tmp/note-kind, a pool
+    smaller than the sample and a note that cannot be encoded, all before
+    writing anything.
     """
     out = check_out_dir(out_dir)
     pool = read_pool(source_paths)
@@ -138,11 +139,14 @@ def build_sample(source_paths, out_dir):
             f"{len(pool)} notes in the sources, {SAMPLE_SIZE} are needed"
         )
     chosen = random.Random(SEED).sample(pool, SAMPLE_SIZE)
+    try:
+        sample_bytes = json.dumps(chosen, indent=2).encode("utf-8")
+        page_bytes = render_page(chosen).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("a note holds text that cannot be written as UTF-8") from None
     out.mkdir(parents=True, exist_ok=True)
-    (out / "sample.json").write_text(
-        json.dumps(chosen, indent=2), encoding="utf-8"
-    )
-    (out / "page.html").write_text(render_page(chosen), encoding="utf-8")
+    (out / "sample.json").write_bytes(sample_bytes)
+    (out / "page.html").write_bytes(page_bytes)
     return chosen
 
 

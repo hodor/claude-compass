@@ -23,9 +23,26 @@ NON_RESEARCH_LABELS = ("idea", "instruction", "correction")
 RUNS_REQUIRED = 2
 
 
+def _no_repeated_keys(pairs):
+    keys = [key for key, _ in pairs]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        raise ValueError(f"repeated id: {', '.join(repeated)}")
+    return dict(pairs)
+
+
+def _read_json(path):
+    """The JSON in a file, refused when an object repeats a key."""
+    return json.loads(
+        Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_no_repeated_keys
+    )
+
+
 def _check(gold, calls):
-    if not gold:
-        raise ValueError("no labelled notes")
+    if not isinstance(gold, dict) or not gold:
+        raise ValueError("labels must be a non-empty JSON object of note id to label")
+    if not isinstance(calls, dict):
+        raise ValueError("a run must be a JSON object of note id to call")
     missing = sorted(set(gold) - set(calls))
     extra = sorted(set(calls) - set(gold))
     if missing:
@@ -83,6 +100,8 @@ def judge_method(gold, runs):
     and ideas_called_research (ideas called research in any run), both in the
     order of the labels and without repeats.
     """
+    if not isinstance(runs, list):
+        raise ValueError("a method's calls must be a list of runs")
     scored = [score_run(gold, calls) for calls in runs]
     missed = {n for s in scored for n in s["missed"]}
     ideas = {n for s in scored for n in s["false_research"]["idea"]}
@@ -139,8 +158,10 @@ def _main(argv=None):
         "--cost-order", default="claude,second,both", help="methods, cheapest first"
     )
     args = parser.parse_args(argv)
-    gold = json.loads(Path(args.labels).read_text(encoding="utf-8-sig"))
-    by_method = json.loads(Path(args.calls).read_text(encoding="utf-8-sig"))
+    gold = _read_json(args.labels)
+    by_method = _read_json(args.calls)
+    if not isinstance(by_method, dict):
+        raise ValueError("calls must be a JSON object of method name to runs")
     order = [name.strip() for name in args.cost_order.split(",")]
     absent = [name for name in order if name not in by_method]
     if absent:
