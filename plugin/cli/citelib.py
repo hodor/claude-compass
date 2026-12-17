@@ -24,6 +24,14 @@ similarity. Candidates join the ledger as `work` events and `path` events
 whose `direction` is `backward`, `forward`, `coupling`, `cocitation` or
 `text`.
 
+`lookup_title` matches a paper named by its full title through Semantic
+Scholar's title match, then arXiv's title search, then OpenAlex's search; only
+an equal normalised title is a match, and every id it reports is one a
+service returned. `verify_sources` checks the numbered source lines of a
+document against the record retrieved for each DOI or arXiv id (Crossref or
+arXiv first, Semantic Scholar second) and caches those records under the
+vault's `tmp/` folder.
+
 Keys come from the environment through `sourceslib.api_key` and go only into
 the request. No exception text and no request URL is written to the ledger or
 printed. Tests inject the opener and the clock; a call made through them
@@ -32,6 +40,9 @@ never touches the network.
 
 import datetime
 import email.utils
+import functools
+import hashlib
+import html
 import http.client
 import json
 import math
@@ -42,6 +53,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.etree import ElementTree
 
 import sourceslib
 
@@ -56,6 +68,8 @@ except ImportError:
 
 OPENALEX = "openalex"
 SEMANTIC = "semantic_scholar"
+ARXIV = "arxiv"
+CROSSREF = "crossref"
 SERVICES = (OPENALEX, SEMANTIC)
 
 OPENALEX_ENV = "OPENALEX_API_KEY"
@@ -65,12 +79,22 @@ DIRECTIONS = ("backward", "forward", "both")
 DEFAULT_LIMIT = 25
 DEFAULT_MAX_CALLS = 200
 SEMANTIC_INTERVAL = 1.0
+ARXIV_INTERVAL = 3.0
 START_SET = (5, 10)
 
 OPENALEX_ROOT = "https://api.openalex.org/works"
 SEMANTIC_ROOT = "https://api.semanticscholar.org/graph/v1/paper"
 SEMANTIC_RECOMMEND_ROOT = (
     "https://api.semanticscholar.org/recommendations/v1/papers/forpaper")
+ARXIV_ROOT = "https://export.arxiv.org/api/query"
+CROSSREF_ROOT = "https://api.crossref.org/works"
+TITLE_RESULTS = 5
+MAX_CANDIDATES = 3
+TITLE_CHAIN = (SEMANTIC, ARXIV, OPENALEX)
+RETRIEVAL_ORDER = {"doi": (CROSSREF, SEMANTIC), "arxiv": (ARXIV, SEMANTIC)}
+RECORD_SEMANTIC_FIELDS = "paperId,externalIds,title,year,venue,authors"
+RECORD_OPENALEX_FIELDS = (
+    "id,doi,title,display_name,publication_year,authorships,primary_location")
 OPENALEX_PAGE_MAX = 200
 SEMANTIC_PAGE_MAX = 1000
 OPENALEX_FIELDS = ",".join((
@@ -121,10 +145,9 @@ def normalise_arxiv(value):
     return re.sub(r"v\d+$", "", text).strip()
 
 
-def normalise_title(value):
-    """A title lower-cased, with accents removed from Latin letters, reduced
-    to letters and digits of any script with single spaces, and without a
-    trailing arXiv version token (`v2`)."""
+def _fold(value):
+    """`value` lower-cased, with accents removed from Latin letters, reduced
+    to letters and digits of any script with single spaces."""
     kept, base = [], ""
     for ch in unicodedata.normalize("NFKD", value or ""):
         if unicodedata.combining(ch) and base.isascii():
@@ -132,8 +155,14 @@ def normalise_title(value):
         if not unicodedata.combining(ch):
             base = ch
         kept.append(ch)
-    text = re.sub(r"[\W_]+", " ", "".join(kept).lower()).strip()
-    return re.sub(r"\s+v\d+$", "", text)
+    return re.sub(r"[\W_]+", " ", "".join(kept).lower()).strip()
+
+
+def normalise_title(value):
+    """A title lower-cased, with accents removed from Latin letters, reduced
+    to letters and digits of any script with single spaces, and without a
+    trailing arXiv version token (`v2`)."""
+    return re.sub(r"\s+v\d+$", "", _fold(value))
 
 
 _ARXIV_DOI_PREFIX = "10.48550/arxiv."
@@ -296,11 +325,18 @@ class Client:
         self.calls = 0
         self.stopped = set()
         self._last_semantic = None
+        self._last_arxiv = None
         self._neighbors = {}
 
     # -- transport
 
     def _json(self, service, request):
+        return self._request(service, request, json.loads)
+
+    def _atom(self, service, request):
+        return self._request(service, request, parse_atom_feed)
+
+    def _request(self, service, request, decode):
         if service in self.stopped:
             return None
         if self.calls >= self.max_calls:
@@ -310,13 +346,19 @@ class Client:
                 self.clock.monotonic() - self._last_semantic)
             if wait > 0:
                 self.clock.sleep(wait)
+        if service == ARXIV and self._last_arxiv is not None:
+            wait = ARXIV_INTERVAL - (self.clock.monotonic() - self._last_arxiv)
+            if wait > 0:
+                self.clock.sleep(wait)
         self.calls += 1
         if service == SEMANTIC:
             self._last_semantic = self.clock.monotonic()
+        if service == ARXIV:
+            self._last_arxiv = self.clock.monotonic()
         try:
             with self.opener(request) as response:
                 raw = response.read()
-            return json.loads(raw)
+            return decode(raw)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
@@ -419,6 +461,51 @@ class Client:
         results = body.get("results") if isinstance(body, dict) else None
         by_id = {r["id"]: r for r in map(parse_openalex, results or []) if r}
         return [by_id[i] for i in ids if i in by_id]
+
+    # -- title search and record retrieval
+
+    def search_title(self, service, title, limit=TITLE_RESULTS):
+        """Up to `limit` records the service lists for a title search, in its
+        order; `[]` when it lists none or has stopped."""
+        if service == SEMANTIC:
+            request = self._semantic_request("/search/match", {
+                "query": title, "fields": RECORD_SEMANTIC_FIELDS})
+            body = self._json(SEMANTIC, request)
+            items = body.get("data") if isinstance(body, dict) else None
+            records = [record_from_semantic(o) for o in items or []]
+        elif service == ARXIV:
+            query = 'ti:"' + title.replace('"', " ") + '"'
+            request = sourceslib._get_request(ARXIV_ROOT, params={
+                "search_query": query, "max_results": str(limit)})
+            records = self._atom(ARXIV, request) or []
+        else:
+            request = self._openalex_request("", {
+                "search": title, "per-page": str(limit),
+                "select": RECORD_OPENALEX_FIELDS})
+            body = self._json(OPENALEX, request)
+            items = body.get("results") if isinstance(body, dict) else None
+            records = [record_from_openalex(o) for o in items or []]
+        return [r for r in records if r][:limit]
+
+    def retrieve(self, service, kind, ident):
+        """The record `service` holds for a DOI (`kind` `doi`) or an arXiv id
+        (`kind` `arxiv`); `None` when it holds none or has stopped."""
+        if service == CROSSREF:
+            request = sourceslib._get_request(
+                CROSSREF_ROOT + "/" + urllib.parse.quote(ident, safe="/"))
+            body = self._json(CROSSREF, request)
+            message = body.get("message") if isinstance(body, dict) else None
+            return record_from_crossref(message)
+        if service == ARXIV:
+            request = sourceslib._get_request(ARXIV_ROOT, params={
+                "id_list": ident, "max_results": "1"})
+            records = self._atom(ARXIV, request) or []
+            return records[0] if records else None
+        prefix = "DOI:" if kind == "doi" else "ARXIV:"
+        request = self._semantic_request(
+            "/" + urllib.parse.quote(prefix + ident, safe=":/"),
+            {"fields": RECORD_SEMANTIC_FIELDS})
+        return record_from_semantic(self._json(SEMANTIC, request))
 
     def _openalex_neighbors(self, rec, direction, limit, found):
         relation = "cited_by" if direction == "backward" else "cites"
@@ -1200,3 +1287,866 @@ def find_similar(client, ledger, seeds, limit, run, say):
                         "unavailable": unavailable,
                         "not_applicable": not_applicable})
     return {"results": results, "missing": missing, "stopped": stopped}
+
+
+# --- bibliographic records -------------------------------------------------
+
+def _year_of(value):
+    """A four-digit year from an int or a string, else `None`."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, int) and 1000 <= value <= 2999:
+        return value
+    return None
+
+
+def _author(given="", family="", name=""):
+    given = given if isinstance(given, str) else ""
+    family = family if isinstance(family, str) else ""
+    name = name if isinstance(name, str) else ""
+    return {"given": given.strip(), "family": family.strip(),
+            "name": (name or f"{given} {family}").strip()}
+
+
+_DOI_SHAPE = re.compile(r"^10\.\d{4,9}/\S+$")
+_ARXIV_SHAPE = re.compile(
+    r"^(?:\d{4}\.\d{4,5}|[a-z][a-z\-]*(?:\.[a-z]{2})?/\d{7})$")
+_MARKUP_TAG = re.compile(r"</?[A-Za-z][\w:.\-]*(?:\s[^<>]*)?/?>")
+
+
+def _strip_markup(value):
+    """`value` without HTML or XML tags and with character entities decoded."""
+    return html.unescape(_MARKUP_TAG.sub("", value or ""))
+
+
+def _record(title, authors, year, venue, doi="", arxiv="", service="",
+            years=()):
+    """A bibliographic record: the fields lookup and verify compare. A DOI or
+    arXiv id that is not shaped like one becomes `""`. `years` holds the
+    other years the service dates the work to (online, print)."""
+    doi = normalise_doi(doi)
+    arxiv = normalise_arxiv(arxiv) or extract_arxiv_from_doi(doi)
+    return {"title": " ".join(_strip_markup(title).split()),
+            "authors": [a for a in authors if a["name"]],
+            "year": _year_of(year),
+            "years": sorted({y for y in map(_year_of, years)
+                             if y and y != _year_of(year)}),
+            "venue": " ".join(_strip_markup(venue).split()),
+            "doi": doi if _DOI_SHAPE.match(doi) else "",
+            "arxiv": arxiv if _ARXIV_SHAPE.match(arxiv) else "",
+            "service": service}
+
+
+def record_from_semantic(obj):
+    """A record from one Semantic Scholar paper object; `None` when `obj` is
+    not an object."""
+    if not isinstance(obj, dict):
+        return None
+    external = obj.get("externalIds")
+    external = external if isinstance(external, dict) else {}
+    authors = [_author(name=a.get("name")) for a in obj.get("authors") or []
+               if isinstance(a, dict)]
+    venue = obj.get("venue")
+    return _record(obj.get("title") if isinstance(obj.get("title"), str)
+                   else "", authors, obj.get("year"),
+                   venue if isinstance(venue, str) else "",
+                   external.get("DOI"), external.get("ArXiv"), SEMANTIC)
+
+
+def record_from_openalex(obj):
+    """A record from one OpenAlex work object; `None` when `obj` is not an
+    object."""
+    if not isinstance(obj, dict):
+        return None
+    title = obj.get("display_name") or obj.get("title")
+    authors = []
+    for entry in obj.get("authorships") or []:
+        person = entry.get("author") if isinstance(entry, dict) else None
+        if isinstance(person, dict):
+            authors.append(_author(name=person.get("display_name")))
+    location = obj.get("primary_location")
+    source = location.get("source") if isinstance(location, dict) else None
+    venue = source.get("display_name") if isinstance(source, dict) else ""
+    return _record(title if isinstance(title, str) else "", authors,
+                   obj.get("publication_year"),
+                   venue if isinstance(venue, str) else "", obj.get("doi"),
+                   "", OPENALEX)
+
+
+def record_from_crossref(message):
+    """A record from the `message` object of one Crossref work; `None` when
+    it is not an object."""
+    if not isinstance(message, dict):
+        return None
+    titles = message.get("title")
+    subtitles = message.get("subtitle")
+    if (isinstance(titles, list) and titles and isinstance(titles[0], str)
+            and isinstance(subtitles, list) and subtitles
+            and isinstance(subtitles[0], str) and subtitles[0].strip()):
+        titles = [titles[0].rstrip(" :") + ": " + subtitles[0]]
+    venues = message.get("container-title")
+    entries = [e for e in message.get("author") or [] if isinstance(e, dict)]
+    entries.sort(key=lambda e: e.get("sequence") != "first")
+    authors = [_author(e.get("given"), e.get("family"), e.get("name"))
+               for e in entries]
+    year = None
+    years = []
+    for field in ("issued", "published-print", "published-online"):
+        parts = message.get(field)
+        parts = parts.get("date-parts") if isinstance(parts, dict) else None
+        if parts and isinstance(parts[0], list) and parts[0]:
+            dated = _year_of(parts[0][0])
+            if dated:
+                year = year or dated
+                years.append(dated)
+    return _record(titles[0] if isinstance(titles, list) and titles and
+                   isinstance(titles[0], str) else "", authors, year,
+                   venues[0] if isinstance(venues, list) and venues and
+                   isinstance(venues[0], str) else "", message.get("DOI"),
+                   "", CROSSREF, years)
+
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_ARXIV_NS = "{http://arxiv.org/schemas/atom}"
+
+
+def parse_atom_feed(raw):
+    """The records of an arXiv Atom feed, in feed order. An entry without an
+    `/abs/` id (the one-entry feed arXiv sends as an error) is skipped.
+    Raises `ValueError` for text that is not an Atom feed."""
+    try:
+        root = ElementTree.fromstring(raw)
+    except ElementTree.ParseError as exc:
+        raise ValueError("unreadable Atom feed") from exc
+    records = []
+    for entry in root.iter(_ATOM + "entry"):
+        ident = (entry.findtext(_ATOM + "id") or "").strip()
+        if "/abs/" not in ident:
+            continue
+        authors = [_author(name=a.findtext(_ATOM + "name"))
+                   for a in entry.findall(_ATOM + "author")]
+        published = entry.findtext(_ATOM + "published") or ""
+        records.append(_record(
+            entry.findtext(_ATOM + "title") or "", authors, published[:4], "",
+            entry.findtext(_ARXIV_NS + "doi") or "",
+            ident.split("/abs/", 1)[1], ARXIV))
+    return records
+
+
+def _first_author_text(record):
+    """The full name of a record's first author; `""` when it lists none."""
+    authors = record.get("authors") or []
+    return authors[0].get("name") or "" if authors else ""
+
+
+_LETTER_SPELLINGS = (
+    {"ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "đ": "d",
+     "ð": "d", "þ": "th", "ı": "i"},
+    {"ß": "ss", "æ": "ae", "œ": "oe", "ø": "oe", "ł": "l", "đ": "d",
+     "ð": "d", "þ": "th", "ı": "i", "ä": "ae", "ö": "oe", "ü": "ue",
+     "å": "aa"},
+)
+_WORD_SYMBOLS = {"&": " and ", "+": " plus ", "#": " sharp ", "*": " star "}
+_BOOK_SERIES = ("lecture notes in", "communications in computer",
+                "advances in intelligent systems", "ifip advances in")
+_ORGANISATIONS = frozenset((
+    "ieee", "acm", "ifip", "ifac", "siam", "usenix", "aaai", "springer",
+    "elsevier", "wiley"))
+_VENUE_FILLER = frozenset((
+    "of", "the", "on", "and", "in", "for", "a", "an", "to", "de", "des",
+    "du", "la", "le", "et"))
+_NAME_CONNECTORS = frozenset((
+    "and", "et", "al", "van", "von", "der", "den", "de", "del", "della",
+    "di", "da", "do", "dos", "das", "du", "la", "le", "el", "bin", "ibn",
+    "ben", "ter", "ten", "zu", "y", "e", "d", "l", "st"))
+
+
+def _fold_title(value):
+    """`value` folded for comparing titles and venues: markup and character
+    entities removed, `&` read as `and`, and the symbols that name a thing
+    (`+`, `#`, `*`) read as words, so `C++` and `C` stay different."""
+    text = "".join(_WORD_SYMBOLS.get(ch, ch) for ch in _strip_markup(value))
+    return _fold(text)
+
+
+def _is_initial(word, all_capitals):
+    """True for a word that is a name's initial or initials: `I`, `I.`,
+    `R.E.`, or two undotted capitals in text that is not all capitals."""
+    letters = word.replace(".", "")
+    if not letters or not letters.isalpha() or not letters.isupper():
+        return False
+    if "." in word:
+        return len(letters) <= 3
+    return len(letters) == 1 or (len(letters) == 2 and not all_capitals)
+
+
+_NAME_SUFFIXES = frozenset(("jr", "sr", "ii", "iii", "iv"))
+
+
+def _surname_word(text):
+    """The surname in a name written `Given Surname` or `Surname I`: the last
+    word once trailing initials and a generational suffix (`Jr`, `II`) are
+    set aside."""
+    words = text.split()
+    all_capitals = text.isupper()
+    while len(words) > 1 and (
+            _is_initial(words[-1], all_capitals)
+            or words[-1].strip(".").lower() in _NAME_SUFFIXES):
+        words.pop()
+    return words[-1] if words else ""
+
+
+def _surname_forms(text):
+    """The folded spellings of the surname in `text`: with accents removed
+    and with the digraphs that stand for a letter (`ü` as `ue`, `ø` as `oe`)
+    written out. Two names agree when their forms share one."""
+    word = _surname_word(text).lower()
+    forms = set()
+    for table in _LETTER_SPELLINGS:
+        folded = _fold("".join(table.get(ch, ch) for ch in word))
+        if folded:
+            forms.add(folded.split()[-1])
+    return forms
+
+
+def _line_surname_forms(text):
+    """`_surname_forms` of a name a line lists, which also holds the spelling
+    of its first word when the name is two words with no initial (`Surname
+    Given`)."""
+    forms = _surname_forms(text)
+    words = text.split()
+    if len(words) == 2 and not any(_is_initial(w, False) for w in words):
+        forms |= _surname_forms(words[0])
+    return forms
+
+
+# --- title lookup ----------------------------------------------------------
+
+def _merge_candidate(pool, record):
+    """Add `record` to `pool`. A record of the same work (one title, year and
+    first-author surname, and no id that differs) fills the ids the pooled
+    one lacks; any other record is a new entry."""
+    key = _fold_title(record["title"])
+    forms = _surname_forms(_first_author_text(record))
+    for entry in pool:
+        pooled = entry["candidate"]
+        if (entry["key"] == key and pooled["year"] == record["year"]
+                and (not forms or not entry["forms"]
+                     or forms & entry["forms"])
+                and all(not pooled[f] or not record[f]
+                        or pooled[f] == record[f]
+                        for f in ("doi", "arxiv"))):
+            for field in ("doi", "arxiv"):
+                pooled[field] = pooled[field] or record[field]
+            return
+    pool.append({"key": key, "forms": forms, "candidate": {
+        "doi": record["doi"], "arxiv": record["arxiv"],
+        "title": record["title"], "year": record["year"]}})
+
+
+def lookup_title(client, title, year=None):
+    """Match a paper by its full title. Services are asked in `TITLE_CHAIN`
+    order and the chain ends at the first record that has a DOI or arXiv id,
+    whose title equals `title` once case, accents, markup, punctuation and
+    spacing are ignored and, when `year` is given, whose year equals it. A
+    service listing two such works of different years, with no `year` to tell
+    them apart, ends the chain with no match and both as candidates.
+    Returns `{"match": record or None, "candidates": [...], "stopped": bool,
+    "skipped": [...]}`; candidates are up to `MAX_CANDIDATES` other records the
+    services listed, the best of each service first. `stopped` is true when
+    the call budget ended the chain. `skipped` names each service that gave
+    no answer, `{"service", "reason"}`: asked and stopped answering, or not
+    asked because the call budget ended."""
+    wanted = _fold_title(title)
+    listed = []
+    skipped = []
+    for index, service in enumerate(TITLE_CHAIN):
+        try:
+            records = client.search_title(service, title)
+        except BudgetExhausted:
+            skipped.extend(
+                {"service": name, "reason": "not asked, call budget spent"}
+                for name in TITLE_CHAIN[index:])
+            return {"match": None, "candidates": _pick(listed),
+                    "stopped": True, "skipped": skipped}
+        if service in client.stopped:
+            skipped.append({"service": service,
+                            "reason": "asked, stopped answering"})
+        named = [r for r in records
+                 if wanted and _fold_title(r["title"]) == wanted
+                 and (r["doi"] or r["arxiv"])
+                 and (year is None or r["year"] == year)]
+        if named:
+            if len({r["year"] for r in named if r["year"]}) > 1:
+                return {"match": None, "candidates": _pick([named], listed),
+                        "stopped": False, "skipped": skipped}
+            return {"match": named[0], "candidates": [], "stopped": False,
+                    "skipped": skipped}
+        listed.append([r for r in records if _fold_title(r["title"])])
+    return {"match": None, "candidates": _pick(listed), "stopped": False,
+            "skipped": skipped}
+
+
+def _pick(*groups):
+    """Up to `MAX_CANDIDATES` distinct works from groups of per-service
+    lists, a group after the one before it, taking within a group each
+    service's first record, then each one's second, and so on."""
+    pool = []
+    for listed in groups:
+        depth = max((len(records) for records in listed), default=0)
+        for rank in range(depth):
+            for records in listed:
+                if rank < len(records):
+                    _merge_candidate(pool, records[rank])
+    return [entry["candidate"] for entry in pool][:MAX_CANDIDATES]
+
+
+# --- source lines of a document --------------------------------------------
+
+_SOURCE_LINE = re.compile(r"^\s*(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$")
+_NUMBERED_LINE = re.compile(r"^\s*(\d+)\.\s+(.+)$")
+_DOI_AT = re.compile(r"10\.\d{4,9}/[^\s\"<>|*`]+", re.I)
+_ARXIV_AT = re.compile(
+    r"arxiv(?:\.org/(?:abs|pdf)/|:|\s+)\s*(\d{4}\.\d{4,5})(?:v\d+)?", re.I)
+_URL_AT = re.compile(r"https?://[^\s\"<>]+", re.I)
+_UUID = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                   r"[0-9a-f]{12})(?:\.[0-9a-z]{1,8})?$", re.I)
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
+_YEAR_AT = re.compile(
+    r"(?<![\d.])(?:19|20)\d{2}(?!\d)(?=\s*(?:[.,;:)\]]|$)|\s+" + _MONTH +
+    r"\b)")
+
+
+def _clean_doi(text):
+    text = text.strip()
+    while text:
+        if text[-1] in ".,;:'":
+            text = text[:-1]
+        elif text[-1] == ")" and text.count("(") < text.count(")"):
+            text = text[:-1]
+        elif text[-1] == "]" and text.count("[") < text.count("]"):
+            text = text[:-1]
+        else:
+            break
+    return text
+
+
+def _find_identifiers(text):
+    """The `(kind, id)` pairs `text` names: its DOIs in order, then its
+    arXiv ids. A DOI inside a URL path ends at the query or fragment."""
+    found = []
+    for match in _DOI_AT.finditer(text):
+        raw = match.group(0)
+        if match.start() and text[match.start() - 1] == "/":
+            raw = re.split(r"[?#]", raw, maxsplit=1)[0]
+        doi = normalise_doi(_clean_doi(raw))
+        if doi and ("doi", doi) not in found:
+            found.append(("doi", doi))
+    for match in _ARXIV_AT.finditer(text):
+        if ("arxiv", match.group(1)) not in found:
+            found.append(("arxiv", match.group(1)))
+    return found
+
+
+def _sentence_end(text, limit):
+    """The index of the first full stop that ends a sentence: followed by
+    space or the end. The stop after a one-letter initial ends the sentence
+    only when it is the last stop before `limit` and text follows it, as when
+    a list of authors written `Surname I., Surname J.` ends in an initial."""
+    stops = [m.start() for m in re.finditer(r"\.(?=\s|$)", text)]
+    for position, stop in enumerate(stops):
+        word = re.search(r"([^\W\d_]+)$", text[:stop])
+        if word and len(word.group(1)) == 1:
+            later = any(other < limit for other in stops[position + 1:])
+            if later or not text[stop + 1:].strip():
+                continue
+        return stop
+    return None
+
+
+def _looks_like_names(text):
+    """True when every word of `text` can belong to a list of people: it
+    starts with a capital or no-case letter, or is a particle such as `van`
+    or `de`, or a hyphenated or apostrophed run of those."""
+    for word in re.split(r"[\s,;&()]+", re.sub(r"\([^)]*\)", " ", text)):
+        word = word.strip(".")
+        if not word or word.lower() in _NAME_CONNECTORS:
+            continue
+        for part in re.split(r"[-'\u2019]", word):
+            if part and part.lower() not in _NAME_CONNECTORS and (
+                    part[0].islower()):
+                return False
+    return True
+
+
+def parse_source_line(line):
+    """`None` for a line that is not `N. **Title.** rest` and not a numbered
+    line carrying a DOI or arXiv id; else a dict with `number`, `title`,
+    `ident` (the first `(kind, id)` or `None`), `idents` (every one the line
+    names before its relevance note), `unparsed` (true for a numbered line
+    with no bold title, whose `title` is the start of the line), `uuids`,
+    `doi_in_line` (the DOI the line carries, else `""`), and the line's
+    `author` (first author's text), `authors` (every author's text, in
+    order, ending before an `et al.`), `year` and `venue` where they can be
+    read."""
+    match = _SOURCE_LINE.match(line)
+    unparsed = False
+    if match:
+        number, rest = int(match.group(1)), match.group(3)
+        title = match.group(2).strip().rstrip(".").strip()
+    else:
+        match = _NUMBERED_LINE.match(line)
+        if not match:
+            return None
+        number, rest = int(match.group(1)), match.group(2)
+        if not _find_identifiers(re.split(r"\bRelevance\b", rest)[0]):
+            return None
+        title = " ".join(rest.split())[:60]
+        unparsed = True
+    body = re.split(r"\bRelevance\b", rest)[0]
+    urls = [u.rstrip(".,;)") for u in _URL_AT.findall(rest)]
+    uuids = []
+    for url in urls:
+        for segment in urllib.parse.urlsplit(url).path.split("/"):
+            found = _UUID.match(segment)
+            if found:
+                uuids.append(found.group(1).lower())
+    idents = _find_identifiers(body)
+    ident = idents[0] if idents else None
+    source = {"number": number, "title": title, "ident": ident,
+              "idents": idents, "unparsed": unparsed, "uuids": uuids,
+              "doi_in_line": ident[1] if ident and ident[0] == "doi" else "",
+              "author": "", "authors": [], "year": None, "venue": ""}
+    if unparsed:
+        return source
+    text = _URL_AT.sub(" ", body)
+    text = _DOI_AT.sub(" ", text)
+    text = _ARXIV_AT.sub(" ", text).strip()
+    year = _YEAR_AT.search(text)
+    end = _sentence_end(text, year.start() if year else len(text))
+    head = text[:end] if end is not None else text
+    if (head.strip() and not re.search(r"\d", head)
+            and _looks_like_names(head)):
+        source["author"] = _first_author_of(head)
+        source["authors"] = _authors_of(head)
+        text = text[end + 1:] if end is not None else ""
+        year = _YEAR_AT.search(text)
+    if year:
+        source["year"] = int(year.group(0))
+        source["venue"] = _venue_name(_venue_chunk(text[:year.start()]))
+    return source
+
+
+def _venue_chunk(before):
+    """The last sentence of `before`, joined to the one-word abbreviations
+    before it (`Int. J. Human-Computer Studies`)."""
+    pieces = re.split(r"(?<=\w)\.\s+", before.strip())
+    chunk = pieces[-1]
+    for prior in reversed(pieces[:-1]):
+        if not (prior.isalpha() and len(prior) <= 6):
+            break
+        chunk = prior + ". " + chunk
+    return chunk
+
+
+def _venue_name(chunk):
+    """`chunk` without a parenthetical, a trailing volume and issue, or edge
+    punctuation."""
+    name = re.sub(r"\s*\([^)]*\)", "", chunk)
+    name = re.sub(r"[\s,;:]+\d+\s*(?:\(\d*)?$", "", name.strip(" ,;:"))
+    return name.strip(" ,;:()")
+
+
+def _first_author_of(authors_text):
+    first = re.split(r"\s*(?:,|;|&|\band\b|\bet al\b)\s*", authors_text)[0]
+    return re.sub(r"\(.*?\)", " ", first).strip(" .")
+
+
+def _authors_of(authors_text):
+    """The names of a list of authors in the order written, each with its own
+    initials; a name after `et al.` is not part of the list."""
+    text = re.sub(r"\(.*?\)", " ", authors_text)
+    text = re.split(r"\bet\.?\s+al\b", text)[0]
+    names = []
+    for piece in re.split(r"\s*(?:,|;|&|\band\b)\s*", text):
+        piece = piece.strip(" .")
+        if not piece:
+            continue
+        if names and all(_is_initial(word, False) for word in piece.split()):
+            names[-1] += " " + piece
+        else:
+            names.append(piece)
+    return names
+
+
+def _titles_agree(line_title, record_title):
+    a, b = _fold_title(line_title), _fold_title(record_title)
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short.split()) >= 3 and long_.startswith(short + " ")
+
+
+_EVENT_KINDS = frozenset((
+    "proceedings", "international", "annual", "joint", "symposium",
+    "conference", "workshop", "congress", "meeting", "first", "second",
+    "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+    "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth",
+    "twenty", "thirty", "forty", "fifty", "thirtieth", "fortieth",
+    "fiftieth"))
+
+
+_SHORT_NAMES = {
+    "chi": ("human", "factors", "computing", "systems"),
+    "vissoft": ("visualizing", "software", "understanding", "analysis"),
+}
+
+
+def _venue_words(value):
+    """`(words, cuts)` for a venue name: its folded words that tell it apart,
+    without a parenthetical, function words, a publisher or society name, and
+    numbers, and the indices in `words` where a trailing qualifier opens (a
+    word that follows `of`, as in `of the United States of America`)."""
+    words, cuts, after_of = [], [], False
+    for word in _fold_title(re.sub(r"\([^)]*\)", " ", value)).split():
+        if word == "of":
+            after_of = True
+        elif word in _VENUE_FILLER:
+            continue
+        elif word in _ORGANISATIONS or word[0].isdigit():
+            continue
+        else:
+            if after_of and len(words) >= 2:
+                cuts.append(len(words))
+            words.append(word)
+            after_of = False
+    return words, cuts
+
+
+def _significant_words(value):
+    """The words of `value` that tell a venue apart; see `_venue_words`."""
+    return _venue_words(value)[0]
+
+
+def _spells(acronym, words):
+    """True when `acronym` splits into pieces that each start one word of
+    `words`, one piece per word, in order, none left out (`vissoft` from
+    `visualizing software`). Words that name the kind of event may open the
+    name without a letter (`esem` from `international symposium empirical
+    software engineering measurement`). A piece `o` may stand for an `on` or
+    `of` the words lack."""
+    @functools.lru_cache(maxsize=None)
+    def fits(letter, index):
+        if index == len(words):
+            return letter == len(acronym)
+        if letter == len(acronym):
+            return False
+        if acronym[letter] == "o" and fits(letter + 1, index):
+            return True
+        word = words[index]
+        return any(
+            acronym.startswith(word[:size], letter)
+            and fits(letter + size, index + 1)
+            for size in range(1, len(word) + 1))
+    skipped = 0
+    while skipped < len(words):
+        if fits(0, skipped):
+            return True
+        if words[skipped] not in _EVENT_KINDS:
+            return False
+        skipped += 1
+    return False
+
+
+def _names_venue(acronym, full):
+    """True when `acronym` is a short name of the venue `full`: a word of it
+    (`chi`, `sigchi`) or the name it is registered for."""
+    words, _ = _venue_words(full)
+    if any(word == acronym or word == "sig" + acronym for word in words):
+        return True
+    registered = _SHORT_NAMES.get(acronym)
+    return bool(registered) and all(word in words for word in registered)
+
+
+def _abbreviates(short, full):
+    """True when `short` is made of capitalised abbreviations (an
+    organisation such as `IEEE` aside) whose letters, taken together, spell
+    every significant word of `full`, a trailing qualifier such as
+    `of the United States of America` aside, or that name the venue by its
+    short name."""
+    acronyms = []
+    for word in _strip_markup(short).split():
+        letters = re.sub(r"[\W\d_]+", "", word)
+        if not letters or letters.lower() in _ORGANISATIONS:
+            continue
+        if len(letters) < 3 or not letters.isupper():
+            return False
+        acronyms.append(letters.lower())
+    if not acronyms:
+        return False
+    words, cuts = _venue_words(full)
+    joined = "".join(acronyms)
+    return (_names_venue(joined, full)
+            or any(_spells(joined, tuple(words[:end]))
+                   for end in (len(words), *cuts)))
+
+
+def _is_event_word(word):
+    """True for a word that names the kind or the number of an event, or
+    abbreviates one (`proc`, `int`)."""
+    return word in _EVENT_KINDS or (
+        len(word) >= 3 and any(kind.startswith(word) for kind in _EVENT_KINDS))
+
+
+def _words_abbreviate(a, b):
+    """True when the significant word lists `a` and `b` are as long as each
+    other, once the longer one's leading words that name an event (`ninth
+    international conference`) are set aside, and each word of one is the
+    start of the word of the other (`hum factors`, `human factors`)."""
+    a, b = sorted((list(a), list(b)), key=len)
+    while len(b) > len(a) and _is_event_word(b[0]):
+        b.pop(0)
+    return bool(a) and len(a) == len(b) and all(
+        x.startswith(y) or y.startswith(x) for x, y in zip(a, b))
+
+
+def _venue_names(value):
+    """The names a venue goes by: the whole name, and the part before a colon
+    when what follows describes the journal (`Human Factors: The Journal of
+    the Human Factors and Ergonomics Society`)."""
+    names = [value]
+    head, colon, tail = value.partition(":")
+    if colon and _fold_title(tail).startswith("the "):
+        names.append(head)
+    return names
+
+
+def _venues_agree(line_venue, record_venue):
+    """True when the two names can be one venue: they are the same name, they
+    abbreviate each other word for word, or the record names the book series
+    that holds the proceedings, which says nothing of the conference. A name
+    that is only part of the other's words, apart from the words that name an
+    event, is a different venue."""
+    return any(
+        _fold_title(a) == _fold_title(b)
+        or _fold_title(b).startswith(_BOOK_SERIES)
+        or _words_abbreviate(_significant_words(a), _significant_words(b))
+        or _abbreviates(a, b) or _abbreviates(b, a)
+        for a in _venue_names(line_venue) for b in _venue_names(record_venue))
+
+
+def _years_agree(year, record, published=()):
+    """True when `year` is one the record is dated to. A preprint record dates
+    only the preprint, so a different year agrees only with a year that a
+    record of the published version (`published`) is dated to."""
+    return any(year == entry["year"] or year in entry.get("years", ())
+               for entry in (record, *published))
+
+
+def _list_author_mismatches(source, record):
+    """`(line name, record name, position)` for each author the line lists,
+    the first included, whose surname differs from the surname of the
+    record's author at the same position. A line that lists fewer authors
+    than the record, or ends in `et al.`, is compared as far as it goes."""
+    found = []
+    authors = record.get("authors") or []
+    names = source["authors"] or ([source["author"]] if source["author"]
+                                  else [])
+    for position, name in enumerate(names):
+        if position >= len(authors):
+            break
+        record_name = (_first_author_text(record) if position == 0
+                       else authors[position].get("name") or "")
+        line_forms, record_forms = (
+            _line_surname_forms(name), _surname_forms(record_name))
+        if line_forms and record_forms and not line_forms & record_forms:
+            found.append((name, record_name, position + 1))
+    return found
+
+
+def check_source(source, record, fields=None, published=()):
+    """The details of `source` that differ from `record`, as
+    `(field, line value, record value, position)` tuples in the order author,
+    year, venue, title; `position` is the 1-based place of the author a
+    surname differs at, else `None`. A detail either side lacks is not
+    compared. `fields` limits the comparison to the names it holds.
+    `published` holds the records of the published version of a preprint
+    record; the line's year is compared with them too."""
+    found = []
+    if fields is None or "author" in fields:
+        for name, record_name, position in _list_author_mismatches(
+                source, record):
+            found.append(("author", name, record_name, position))
+    if (fields is None or "year" in fields) and (
+            source["year"] and record["year"]
+            and not _years_agree(source["year"], record, published)):
+        dated = next((p["year"] for p in published if p["year"]),
+                     record["year"])
+        found.append(("year", str(source["year"]), str(dated), None))
+    if (fields is None or "venue" in fields) and (
+            source["venue"] and record["venue"]
+            and not _venues_agree(source["venue"], record["venue"])):
+        found.append(("venue", source["venue"], record["venue"], None))
+    if (fields is None or "title" in fields) and (
+            source["title"] and record["title"]
+            and not _titles_agree(source["title"], record["title"])):
+        found.append(("title", source["title"], record["title"], None))
+    return found
+
+
+# --- retrieved-record cache ------------------------------------------------
+
+CACHE_FORMAT = "records-2:"
+
+
+class RecordCache:
+    """Records stored one file per identifier under `directory`; `None` for
+    `directory` turns storing off. The file name is a hash of the
+    identifier, so no identifier needs to be a legal file name. A file that
+    is unreadable or not a record is ignored."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def _path(self, key):
+        digest = hashlib.sha256(
+            (CACHE_FORMAT + key).encode("utf-8")).hexdigest()[:40]
+        return os.path.join(self.directory, digest + ".json")
+
+    def get(self, key):
+        if not self.directory:
+            return None
+        try:
+            with open(self._path(key), encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        record = data.get("record") if isinstance(data, dict) else None
+        if (not isinstance(record, dict) or data.get("key") != key
+                or not isinstance(record.get("title"), str)
+                or not isinstance(record.get("venue"), str)
+                or not isinstance(record.get("authors"), list)
+                or not isinstance(record.get("years"), list)
+                or not all(isinstance(a, dict)
+                           and isinstance(a.get("name"), str)
+                           for a in record["authors"])
+                or _year_of(record.get("year")) != record.get("year")):
+            return None
+        return record
+
+    def put(self, key, record):
+        if not self.directory:
+            return
+        try:
+            os.makedirs(self.directory, exist_ok=True)
+            path = self._path(key)
+            temporary = path + ".part"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump({"key": key, "record": record}, handle)
+            os.replace(temporary, path)
+        except OSError:
+            pass
+
+
+def _is_published(record):
+    """True when `record` names the published version of a work: a DOI that
+    is not an arXiv one, or a venue that is not arXiv."""
+    return bool(
+        (record["doi"] and not record["doi"].startswith(_ARXIV_DOI_PREFIX))
+        or (record["venue"] and "arxiv" not in _fold_title(record["venue"])))
+
+
+def verify_sources(client, cache, sources):
+    """Check each source against the record retrieved for each identifier it
+    names. A second identifier on a line (an arXiv id beside a DOI) is checked
+    for author and title only, as a preprint and its journal version differ in
+    year and venue. A line whose year differs from a preprint record's is
+    compared with the published version: Semantic Scholar's record of the
+    same arXiv id and the Crossref record of each DOI either names. Returns
+    `{"events": [...], "stopped": bool}`; an event is one of `uuid` (a URL
+    path segment shaped like a UUID, with the line's DOI), `no_identifier`,
+    `unparsed` (a numbered line with an identifier and no bold title),
+    `unretrieved` (no service returned a record, or the call budget ended
+    first), `year_unchecked` (the year differs from a preprint record's and
+    the services that could name the published version did not answer) and
+    `mismatch` (`field`, `line`, `record`, `position`). A record in the cache
+    is used after the call budget ends."""
+    events = []
+    memo = {}
+    stopped = False
+
+    def fetch(key, asks):
+        nonlocal stopped
+        if key not in memo:
+            record = cache.get(key)
+            if record is None and not stopped:
+                try:
+                    for service, kind, ident in asks:
+                        found = client.retrieve(service, kind, ident)
+                        if found and (found["title"] or found["authors"]):
+                            cache.put(key, found)
+                            record = found
+                            break
+                except BudgetExhausted:
+                    stopped = True
+            memo[key] = record
+        return memo[key]
+
+    def retrieve(kind, ident):
+        return fetch(f"{kind}:{ident}", [
+            (service, kind, ident) for service in RETRIEVAL_ORDER[kind]])
+
+    def retrieve_published(record, ident):
+        """The records of the published version of the preprint `record`
+        with arXiv id `ident`."""
+        found = []
+        listed = fetch(f"published:{ident}", [(SEMANTIC, "arxiv", ident)])
+        if listed and _is_published(listed):
+            found.append(listed)
+        dois = []
+        for entry in (record, listed):
+            doi = entry["doi"] if entry else ""
+            if doi and not doi.startswith(_ARXIV_DOI_PREFIX) and (
+                    doi not in dois):
+                dois.append(doi)
+        for doi in dois:
+            registered = retrieve("doi", doi)
+            if registered:
+                found.append(registered)
+        return found
+
+    for source in sources:
+        base = {"number": source["number"], "title": source["title"]}
+        for uuid in source["uuids"]:
+            events.append({**base, "kind": "uuid", "uuid": uuid,
+                           "doi": source["doi_in_line"]})
+        if source["unparsed"]:
+            events.append({**base, "kind": "unparsed"})
+            continue
+        if not source["idents"]:
+            events.append({**base, "kind": "no_identifier"})
+            continue
+        for position, (kind, ident) in enumerate(source["idents"]):
+            record = retrieve(kind, ident)
+            if record is None:
+                events.append({**base, "kind": "unretrieved", "id": ident,
+                               "budget": stopped})
+                continue
+            fields = None if position == 0 else ("author", "title")
+            published = []
+            if (fields is None and record.get("service") == ARXIV
+                    and source["year"] and record["year"]
+                    and not _years_agree(source["year"], record)):
+                published = retrieve_published(record, ident)
+                if not published and (stopped or SEMANTIC in client.stopped):
+                    events.append({**base, "kind": "year_unchecked"})
+                    fields = ("author", "venue", "title")
+            for field, line_value, record_value, place in check_source(
+                    source, record, fields, published):
+                events.append({**base, "kind": "mismatch", "field": field,
+                               "line": line_value, "record": record_value,
+                               "position": place})
+    return {"events": events, "stopped": stopped}

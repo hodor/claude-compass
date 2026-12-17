@@ -51,7 +51,7 @@ HOST_SERVICE = {
     "api.crossref.org": "crossref",
 }
 
-DOI_PATTERN = re.compile(r"10\.\d{4,9}/[^\s|,;]+")
+DOI_PATTERN = re.compile(r"10\.\d{4,9}/[^\s\"'\\<>|,;]+")
 ARXIV_PATTERN = re.compile(r"(?<![\d.])\d{4}\.\d{4,5}(?![\d])")
 
 
