@@ -241,3 +241,14 @@ textarea:focus {
   justify-content: flex-end;
   gap: 6px;
 }
+
+.icon-word {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.icon {
+  flex: none;
+  color: var(--vscode-icon-foreground);
+}

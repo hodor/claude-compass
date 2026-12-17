@@ -23,12 +23,15 @@ PACKED_FILES = (
     "media/card.js",
     "media/card.css",
     "media/icon.svg",
+    "media/icons.js",
+    "LICENSE-lucide.txt",
 )
 CONTENT_TYPES = {
     ".json": "application/json",
     ".js": "application/javascript",
     ".css": "text/css",
     ".svg": "image/svg+xml",
+    ".txt": "text/plain",
     ".vsixmanifest": "text/xml",
 }
 STAMP = (2020, 1, 1, 0, 0, 0)

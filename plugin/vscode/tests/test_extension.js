@@ -245,6 +245,7 @@ function makeDom(win) {
   dom.document = {
     activeElement: null,
     createElement: (tag) => new El(tag, dom),
+    createElementNS: (_ns, tag) => new El(tag, dom),
     createTextNode: (text) => { const n = new El("#text", dom); n.ownText = String(text); return n; },
     getElementById(id) {
       let found = dom.body.all().find((e) => e.id === id);
