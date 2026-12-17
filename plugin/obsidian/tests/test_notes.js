@@ -1067,3 +1067,1469 @@ describe("anchoring adversarial: loading the layer", () => {
     assert.ok(!/\brequire\s*\(|^\s*import\s|\bimport\s*\(|\bfetch\s*\(|\bdocument\b|\bwindow\b/m.test(source().replace(/\/\/.*$/gm, "")));
   });
 });
+
+// ======================================================================
+// The interactive layer
+//
+// notes.js also exports mount(options), which draws marks, threads, the
+// Send button, the status line and the tour into a DOM it is given. The layer
+// names no global: the document, the page model and the clock are options, so
+// these tests run it against the small stand-in DOM below. Every message
+// leaves and arrives synchronously: no timers.
+//
+//   mount({ doc, root, measure, host, now, icons, slide, goTo,
+//           saved, sends, seenRound }) -> layer
+//     doc        the document the layer builds elements with
+//     root       the element the layer draws into
+//     measure()  the page model of the anchoring functions, read again on every view
+//     host       { post(message) }
+//     now()      milliseconds since the epoch
+//     icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
+//     slide      id of the slide in view
+//     goTo(id)   the page's own navigation to a slide
+//     saved      the notes file as read: { notes, draft, draft_note, status, tour }
+//     sends      how many sends earlier sessions made (default 0)
+//     seenRound  the highest round whose tour was already shown (default 0)
+//   layer.draw({ cardId, area, kind }) -> note id      kind: note | good | bad
+//   layer.say(noteId, text)            you write a message in the note's thread
+//   layer.placeMark(noteId, area)      you move or resize a mark (page coordinates)
+//   layer.markBox(noteId) -> box | null
+//   layer.viewSlide(slideId)           the slide in view changed
+//   layer.refresh()                    the page was revised or laid out again
+//   layer.receive(message)             a message from the host
+//
+// Messages to the host:
+//   { type: "notes", rev, notes }            the whole note list, deleted notes included
+//   { type: "send", n, at, notes: [id...] }  the open notes handed to Compass
+//   { type: "draft", note, text }            the text typed and not yet written
+//   { type: "tour", seen: true, round }      the round's tour started
+//   { type: "move-accepted", note, card_id }
+// Messages from the host:
+//   { type: "saved", rev }                   the file was read back
+//   { type: "replies", notes }               the notes file's notes
+//   { type: "status", status }               { state, text, step, of } or null
+//   { type: "tour", steps }                  [{ note, text }]
+//   { type: "move-proposal", note, card_id }
+//
+// A saved note is { id, kind, anchor: { card_id, card, quote, ... }, resolved,
+// deleted, messages: [{ author: "human" | "compass", at, text }] }.
+// DOM contract the tests read: a mark's badge is a <button data-note-id>
+// with data-kind, aria-expanded and, while a reply is unread, data-unread
+// "true"; an open thread is an element with role "comment", data-note-id,
+// data-save "saved" | "unsaved" and tabindex; each message in it carries
+// data-author. Elements hide with the hidden attribute or an inline
+// display:none.
+// ======================================================================
+
+const kit = (() => {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const camel = (k) => String(k).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const kebab = (k) => String(k).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+
+  function makeStyle() {
+    const props = {};
+    const api = {
+      setProperty(k, v) { props[camel(k)] = String(v); },
+      getPropertyValue(k) { return props[camel(k)] === undefined ? "" : props[camel(k)]; },
+      removeProperty(k) { const old = props[camel(k)] || ""; delete props[camel(k)]; return old; },
+    };
+    return new Proxy({}, {
+      get(_, k) {
+        if (typeof k !== "string") return undefined;
+        if (k === "__props") return props;
+        if (k in api) return api[k];
+        if (k === "cssText") return Object.entries(props).map(([a, b]) => `${kebab(a)}: ${b}`).join("; ");
+        return props[camel(k)] === undefined ? "" : props[camel(k)];
+      },
+      set(_, k, v) {
+        if (k === "cssText") {
+          for (const key of Object.keys(props)) delete props[key];
+          for (const part of String(v).split(";")) {
+            const at = part.indexOf(":");
+            if (at > 0) props[camel(part.slice(0, at).trim())] = part.slice(at + 1).trim();
+          }
+        } else if (v === "" || v === null || v === undefined) delete props[camel(k)];
+        else props[camel(k)] = String(v);
+        return true;
+      },
+      deleteProperty(_, k) { delete props[camel(k)]; return true; },
+      has(_, k) { return k in api || camel(k) in props; },
+    });
+  }
+
+  function makeDataset(el) {
+    const names = () => [...el._attrs.keys()].filter((k) => k.startsWith("data-")).map((k) => camel(k.slice(5)));
+    return new Proxy({}, {
+      get(_, k) { if (typeof k !== "string") return undefined; const v = el.getAttribute("data-" + kebab(k)); return v === null ? undefined : v; },
+      set(_, k, v) { el.setAttribute("data-" + kebab(k), v); return true; },
+      has(_, k) { return el.hasAttribute("data-" + kebab(k)); },
+      deleteProperty(_, k) { el.removeAttribute("data-" + kebab(k)); return true; },
+      ownKeys() { return names(); },
+      getOwnPropertyDescriptor(_, k) { return names().includes(k) ? { value: el.getAttribute("data-" + kebab(k)), enumerable: true, configurable: true, writable: true } : undefined; },
+    });
+  }
+
+  function makeClassList(el) {
+    const read = () => (el.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+    const write = (list) => el.setAttribute("class", list.join(" "));
+    return {
+      add(...c) { const l = read(); for (const x of c) if (!l.includes(x)) l.push(x); write(l); },
+      remove(...c) { write(read().filter((x) => !c.includes(x))); },
+      contains(c) { return read().includes(c); },
+      toggle(c, force) { const has = read().includes(c); const on = force === undefined ? !has : !!force; if (on) this.add(c); else this.remove(c); return on; },
+      replace(a, b) { const l = read(); const i = l.indexOf(a); if (i < 0) return false; l[i] = b; write(l); return true; },
+      item(i) { return read()[i] || null; },
+      get length() { return read().length; },
+      toString() { return read().join(" "); },
+    };
+  }
+
+  // ---- selectors: tag, #id, .class, [attr], [attr op value], descendant and child combinators, commas ----
+  function splitTop(sel, sepTest) {
+    const parts = []; let cur = ""; let depth = 0; let quote = null;
+    for (const ch of sel) {
+      if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === "[") depth++;
+      if (ch === "]") depth--;
+      if (depth === 0 && sepTest(ch)) { parts.push(cur); cur = ""; if (ch === ">") parts.push(">"); continue; }
+      cur += ch;
+    }
+    parts.push(cur);
+    return parts.map((p) => p.trim()).filter((p) => p !== "");
+  }
+  function parseCompound(src) {
+    const out = { tag: null, id: null, classes: [], attrs: [] };
+    let rest = src;
+    const tag = /^(?:[a-zA-Z][\w-]*|\*)/.exec(rest);
+    if (tag) { out.tag = tag[0] === "*" ? null : tag[0].toLowerCase(); rest = rest.slice(tag[0].length); }
+    while (rest.length) {
+      let m;
+      if ((m = /^\.([\w-]+)/.exec(rest))) out.classes.push(m[1]);
+      else if ((m = /^#([\w-]+)/.exec(rest))) out.id = m[1];
+      else if ((m = /^\[([\w:-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/.exec(rest))) {
+        out.attrs.push({ name: m[1].toLowerCase(), op: m[2] || null, value: m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5] });
+      } else throw new Error(`stand-in DOM: unsupported selector part "${rest}" in "${src}"`);
+      rest = rest.slice(m[0].length);
+    }
+    return out;
+  }
+  function parseSelector(sel) {
+    return splitTop(sel, (c) => c === ",").map((complex) => {
+      const tokens = splitTop(complex, (c) => /\s/.test(c) || c === ">");
+      const chain = [];
+      let combinator = " ";
+      for (const t of tokens) {
+        if (t === ">") { combinator = ">"; continue; }
+        chain.push({ combinator, compound: parseCompound(t) });
+        combinator = " ";
+      }
+      return chain;
+    });
+  }
+  function matchCompound(el, c) {
+    if (c.tag && el.localName !== c.tag) return false;
+    if (c.id && el.getAttribute("id") !== c.id) return false;
+    const have = (el.getAttribute("class") || "").split(/\s+/);
+    if (!c.classes.every((x) => have.includes(x))) return false;
+    return c.attrs.every((a) => {
+      const v = el.getAttribute(a.name);
+      if (v === null) return false;
+      if (!a.op) return true;
+      if (a.op === "=") return v === a.value;
+      if (a.op === "^=") return v.startsWith(a.value);
+      if (a.op === "$=") return v.endsWith(a.value);
+      if (a.op === "*=") return v.includes(a.value);
+      if (a.op === "~=") return v.split(/\s+/).includes(a.value);
+      throw new Error(`stand-in DOM: unsupported attribute operator ${a.op}`);
+    });
+  }
+  function matchChain(el, chain, at) {
+    const { combinator, compound } = chain[at];
+    if (!matchCompound(el, compound)) return false;
+    if (at === 0) return true;
+    if (combinator === ">") return !!el.parentElement && matchChain(el.parentElement, chain, at - 1);
+    for (let p = el.parentElement; p; p = p.parentElement) if (matchChain(p, chain, at - 1)) return true;
+    return false;
+  }
+  function matchesSelector(el, sel) {
+    return parseSelector(sel).some((chain) => matchChain(el, chain, chain.length - 1));
+  }
+
+  // ---- nodes ----
+  class FakeNode {
+    constructor(doc, nodeType) {
+      this.ownerDocument = doc;
+      this.nodeType = nodeType;
+      this.parentNode = null;
+      this.childNodes = [];
+      this._listeners = new Map();
+    }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get childElementCount() { return this.children.length; }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
+    get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === this.ownerDocument || n.nodeType === 9; }
+    contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
+    appendChild(child) { return this.insertBefore(child, null); }
+    insertBefore(child, ref) {
+      if (child.nodeType === 11) { for (const c of [...child.childNodes]) this.insertBefore(c, ref); return child; }
+      if (child.contains(this)) throw new Error("stand-in DOM: a node cannot hold its own ancestor");
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const at = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+      if (at < 0) throw new Error("stand-in DOM: the reference node is not a child");
+      this.childNodes.splice(at, 0, child);
+      child.parentNode = this;
+      return child;
+    }
+    removeChild(child) {
+      const at = this.childNodes.indexOf(child);
+      if (at < 0) throw new Error("stand-in DOM: the node is not a child");
+      const doc = this.ownerDocument || this;
+      if (doc.activeElement && child.contains(doc.activeElement)) doc.activeElement = doc.body;
+      this.childNodes.splice(at, 1);
+      child.parentNode = null;
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    append(...items) { for (const i of items) this.appendChild(typeof i === "string" ? this.ownerDocument.createTextNode(i) : i); }
+    prepend(...items) { const first = this.firstChild; for (const i of items) this.insertBefore(typeof i === "string" ? this.ownerDocument.createTextNode(i) : i, first); }
+    replaceChildren(...items) { for (const c of [...this.childNodes]) this.removeChild(c); this.append(...items); }
+    get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
+    set textContent(v) { for (const c of [...this.childNodes]) this.removeChild(c); if (v !== "" && v !== null && v !== undefined) this.appendChild(this.ownerDocument.createTextNode(String(v))); }
+
+    addEventListener(type, fn, opts) {
+      const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
+      const once = !!(opts && typeof opts === "object" && opts.once);
+      const list = this._listeners.get(type) || [];
+      if (list.some((l) => l.fn === fn && l.capture === capture)) return;
+      list.push({ fn, capture, once });
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn, opts) {
+      const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
+      this._listeners.set(type, (this._listeners.get(type) || []).filter((l) => !(l.fn === fn && l.capture === capture)));
+    }
+    dispatchEvent(input) {
+      const ev = {};
+      for (const k of ["type", "bubbles", "cancelable", "detail", "key", "code", "shiftKey", "ctrlKey", "altKey", "metaKey", "clientX", "clientY", "button", "pointerId"]) if (input[k] !== undefined) ev[k] = input[k];
+      Object.assign(ev, Object.getPrototypeOf(input) === Object.prototype ? input : {});
+      if (ev.bubbles === undefined) ev.bubbles = true;
+      ev.target = this;
+      ev.defaultPrevented = false;
+      let stopped = false;
+      ev.preventDefault = () => { ev.defaultPrevented = true; };
+      ev.stopPropagation = () => { stopped = true; };
+      ev.stopImmediatePropagation = () => { stopped = true; };
+      const path = [];
+      for (let n = this.parentNode; n; n = n.parentNode) path.push(n);
+      const run = (node, phase) => {
+        ev.currentTarget = node;
+        for (const l of [...(node._listeners.get(ev.type) || [])]) {
+          if (phase === "capture" && !l.capture) continue;
+          if (phase === "bubble" && l.capture) continue;
+          if (l.once) node.removeEventListener(ev.type, l.fn, l.capture);
+          if (typeof l.fn === "function") l.fn.call(node, ev); else l.fn.handleEvent(ev);
+        }
+      };
+      for (const node of [...path].reverse()) { if (stopped) break; run(node, "capture"); }
+      if (!stopped) run(this, "target");
+      if (ev.bubbles) for (const node of path) { if (stopped) break; run(node, "bubble"); }
+      return !ev.defaultPrevented;
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(doc, data) { super(doc, 3); this.data = String(data); }
+    get textContent() { return this.data; }
+    set textContent(v) { this.data = String(v); }
+    get nodeValue() { return this.data; }
+  }
+
+  const NATIVE_FOCUS = new Set(["button", "textarea", "select"]);
+  const REFLECTED = {
+    id: "id", title: "title", type: "type", placeholder: "placeholder", name: "name", href: "href", role: "role",
+    ariaLabel: "aria-label", ariaExpanded: "aria-expanded", ariaPressed: "aria-pressed", ariaHidden: "aria-hidden",
+    ariaDisabled: "aria-disabled", ariaLive: "aria-live", ariaLabelledBy: "aria-labelledby",
+  };
+
+  class FakeElement extends FakeNode {
+    constructor(doc, tag, ns) {
+      super(doc, 1);
+      this.namespaceURI = ns || "http://www.w3.org/1999/xhtml";
+      this.localName = ns === SVG_NS ? tag : tag.toLowerCase();
+      this.tagName = ns === SVG_NS ? tag : tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this._attrs = new Map();
+      this._rect = null;
+      this._scrollHeight = null;
+      this.style = makeStyle();
+      this.dataset = makeDataset(this);
+      this.classList = makeClassList(this);
+      this.value = "";
+      this.scrollTop = 0;
+    }
+    getAttribute(k) { const v = this._attrs.get(String(k).toLowerCase()); return v === undefined ? null : v; }
+    setAttribute(k, v) { this._attrs.set(String(k).toLowerCase(), String(v)); }
+    setAttributeNS(_ns, k, v) { this.setAttribute(k, v); }
+    getAttributeNS(_ns, k) { return this.getAttribute(k); }
+    hasAttribute(k) { return this._attrs.has(String(k).toLowerCase()); }
+    removeAttribute(k) { this._attrs.delete(String(k).toLowerCase()); }
+    toggleAttribute(k, force) { const on = force === undefined ? !this.hasAttribute(k) : !!force; if (on) this.setAttribute(k, ""); else this.removeAttribute(k); return on; }
+    get className() { return this.getAttribute("class") || ""; }
+    set className(v) { this.setAttribute("class", v); }
+    get hidden() { return this.hasAttribute("hidden"); }
+    set hidden(v) { this.toggleAttribute("hidden", !!v); }
+    get disabled() { return this.hasAttribute("disabled"); }
+    set disabled(v) { this.toggleAttribute("disabled", !!v); }
+    get tabIndex() { const v = this.getAttribute("tabindex"); if (v !== null && !Number.isNaN(parseInt(v, 10))) return parseInt(v, 10); return NATIVE_FOCUS.has(this.localName) || this.localName === "input" ? 0 : -1; }
+    set tabIndex(v) { this.setAttribute("tabindex", v); }
+    get innerHTML() { return ""; }
+    set innerHTML(v) {
+      if (v !== "") throw new Error("stand-in DOM: innerHTML takes only an empty string; build elements with createElement and set text with textContent");
+      this.textContent = "";
+    }
+    get innerText() { return this.textContent; }
+    set innerText(v) { this.textContent = v; }
+    get scrollHeight() {
+      if (this._scrollHeight !== null) return this._scrollHeight;
+      const text = this.localName === "textarea" ? this.value : this.textContent;
+      return text.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 40)) * 16, 0);
+    }
+    set scrollHeight(v) { this._scrollHeight = v; }
+    get clientHeight() { return this.scrollHeight; }
+    getBoundingClientRect() {
+      const r = this._rect || { x: 0, y: 0, width: 0, height: 0 };
+      return { x: r.x, y: r.y, width: r.width, height: r.height, left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height };
+    }
+    matches(sel) { return matchesSelector(this, sel); }
+    closest(sel) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(sel)) return n; return null; }
+    querySelectorAll(sel) { return descendants(this).filter((e) => e.matches(sel)); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    click() { if (this.disabled) return; this.dispatchEvent({ type: "click", bubbles: true, button: 0 }); }
+    focus() {
+      const doc = this.ownerDocument;
+      if (!doc || !isFocusable(this) || !this.isConnected) return;
+      const prev = doc.activeElement;
+      if (prev === this) return;
+      if (prev && prev !== doc.body) { prev.dispatchEvent({ type: "blur", bubbles: false }); prev.dispatchEvent({ type: "focusout", bubbles: true }); }
+      doc.activeElement = this;
+      this.dispatchEvent({ type: "focus", bubbles: false });
+      this.dispatchEvent({ type: "focusin", bubbles: true });
+    }
+    blur() {
+      const doc = this.ownerDocument;
+      if (doc.activeElement !== this) return;
+      this.dispatchEvent({ type: "blur", bubbles: false });
+      this.dispatchEvent({ type: "focusout", bubbles: true });
+      doc.activeElement = doc.body;
+    }
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  }
+  for (const [prop, attr] of Object.entries(REFLECTED)) {
+    Object.defineProperty(FakeElement.prototype, prop, {
+      get() { const v = this.getAttribute(attr); return v === null ? "" : v; },
+      set(v) { if (v === null) this.removeAttribute(attr); else this.setAttribute(attr, v); },
+    });
+  }
+
+  class FakeFragment extends FakeNode { constructor(doc) { super(doc, 11); } }
+
+  class FakeDocument extends FakeNode {
+    constructor() {
+      super(null, 9);
+      this.documentElement = this.createElement("html");
+      this.body = this.createElement("body");
+      this.appendChild(this.documentElement);
+      this.documentElement.appendChild(this.body);
+      this.activeElement = this.body;
+      this.defaultView = null;
+    }
+    createElement(tag) { return new FakeElement(this, tag, null); }
+    createElementNS(ns, tag) { return new FakeElement(this, tag, ns); }
+    createTextNode(text) { return new FakeText(this, text); }
+    createDocumentFragment() { return new FakeFragment(this); }
+    querySelectorAll(sel) { return descendants(this).filter((e) => e.matches(sel)); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    getElementById(id) { return descendants(this).find((e) => e.getAttribute("id") === id) || null; }
+  }
+
+  function isHidden(el) {
+    for (let n = el; n && n.nodeType === 1; n = n.parentNode) {
+      if (n.hasAttribute("hidden") || n.style.display === "none" || n.style.visibility === "hidden") return true;
+    }
+    return false;
+  }
+  function isFocusable(el) {
+    if (el.disabled || isHidden(el)) return false;
+    if (el.localName === "a" && el.hasAttribute("href")) return true;
+    if (el.localName === "input" && el.getAttribute("type") !== "hidden") return true;
+    if (NATIVE_FOCUS.has(el.localName)) return true;
+    if (el.hasAttribute("tabindex") && !Number.isNaN(parseInt(el.getAttribute("tabindex"), 10))) return true;
+    return el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "";
+  }
+  function descendants(node) {
+    const out = [];
+    const walk = (n) => { for (const c of n.childNodes) { if (c.nodeType === 1) { out.push(c); walk(c); } } };
+    walk(node);
+    return out;
+  }
+
+  // ---- reading the layer's output ----
+  function visibleText(node) {
+    if (node.nodeType === 3) return node.data;
+    if (node.nodeType !== 1 || node.hasAttribute("hidden") || node.style.display === "none") return "";
+    return node.childNodes.map(visibleText).join(" ").replace(/\s+/g, " ").trim();
+  }
+  function accName(el) {
+    const label = el.getAttribute("aria-label");
+    if (label && label.trim()) return label.trim();
+    const by = el.getAttribute("aria-labelledby");
+    if (by) {
+      const doc = el.ownerDocument;
+      const text = by.split(/\s+/).map((id) => { const t = doc.getElementById(id); return t ? visibleText(t) : ""; }).join(" ").trim();
+      if (text) return text;
+    }
+    return visibleText(el);
+  }
+  function useId(useEl) {
+    const href = useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "";
+    return href.startsWith("#") ? href.slice(1) : href;
+  }
+  function makeHost() {
+    const log = [];
+    return {
+      log,
+      post(message) { log.push(structuredClone(message)); },
+      of(type) { return log.filter((m) => m && m.type === type); },
+      last(type) { const l = log.filter((m) => m && m.type === type); return l.length ? l[l.length - 1] : null; },
+    };
+  }
+  function makeClock(start, step) {
+    let ms = start;
+    return { now() { const v = ms; ms += step; return v; }, set(v) { ms = v; } };
+  }
+  function type(el, text) {
+    el.focus();
+    el.value = text;
+    el.dispatchEvent({ type: "input", bubbles: true });
+  }
+  function key(target, name) { return target.dispatchEvent({ type: "keydown", key: name, bubbles: true }); }
+
+  return { SVG_NS, FakeDocument, descendants, isHidden, visibleText, accName, useId, makeHost, makeClock, type, key, matchesSelector };
+})();
+
+// ---- layer fixtures ----
+const T0 = Date.UTC(2026, 0, 5, 10, 0, 0, 0);
+const isoMicro = (ms) => new Date(ms).toISOString().replace("Z", "000+00:00");
+const STAMP_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/;
+const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91" };
+
+const LAYER_TEXT = {
+  c1: "The p99 target looks too low for checkout during the sale window",
+  c2: "Roll out to ten percent of traffic first then watch the error rate",
+  c3: "A cold cache doubles the first request time after every deploy",
+};
+// Slide s1 holds cards c1 and c2 (c2 has a picture holding two diagram nodes); slide s2 holds card c3.
+function layerPage() {
+  const c1 = makeCard("c1", "Latency budget", LAYER_TEXT.c1, { box: { x: 0, y: 0, w: 700, h: 400 } });
+  const c2 = makeCard("c2", "Rollout plan", LAYER_TEXT.c2, {
+    box: { x: 0, y: 420, w: 700, h: 400 },
+    elements: [
+      { id: "pic", kind: "picture", box: { x: 20, y: 520, w: 400, h: 200 } },
+      { id: "node-a", kind: "node", box: { x: 40, y: 540, w: 100, h: 50 } },
+      { id: "node-b", kind: "node", box: { x: 200, y: 540, w: 100, h: 50 } },
+    ],
+  });
+  const c3 = makeCard("c3", "Cold start risk", LAYER_TEXT.c3, { box: { x: 0, y: 900, w: 700, h: 400 } });
+  return { slides: [makeSlide("s1", "Budget", 1, [c1, c2]), makeSlide("s2", "Risks", 2, [c3])] };
+}
+function scaledPage(page, k) {
+  const out = clone(page);
+  const scale = (b) => ({ x: b.x * k, y: b.y * k, w: b.w * k, h: b.h * k });
+  for (const s of out.slides) for (const c of s.cards) {
+    c.box = scale(c.box);
+    for (const r of c.runs) r.box = scale(r.box);
+    for (const e of c.elements) e.box = scale(e.box);
+  }
+  return out;
+}
+
+// A page with its layer mounted. `extra.options` override or add mount options.
+function startLayer(extra = {}) {
+  const doc = new kit.FakeDocument();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const clock = kit.makeClock(T0, 1000);
+  const host = kit.makeHost();
+  const ctx = { doc, root, host, clock, page: extra.page || layerPage(), goToLog: [], currentSlide: "s1", layer: null };
+  const options = Object.assign({
+    doc, root, host, now: clock.now, slide: "s1",
+    measure: () => ctx.page,
+    goTo: (id) => { ctx.goToLog.push(id); ctx.currentSlide = id; if (ctx.layer) ctx.layer.viewSlide(id); },
+  }, extra.options || {});
+  assert.equal(typeof notes().mount, "function", "notes.js exports mount(options), the interactive layer");
+  ctx.layer = notes().mount(options);
+  return ctx;
+}
+// A sprite the page builder put in: one symbol per id of the map.
+function addSprite(ctx, ids = Object.values(ICONS)) {
+  const sprite = ctx.doc.createElementNS(kit.SVG_NS, "svg");
+  for (const id of ids) {
+    const symbol = ctx.doc.createElementNS(kit.SVG_NS, "symbol");
+    symbol.setAttribute("id", id);
+    sprite.appendChild(symbol);
+  }
+  ctx.doc.body.appendChild(sprite);
+  return sprite;
+}
+
+const everything = (ctx) => kit.descendants(ctx.doc.body);
+function badgeOf(ctx, id) {
+  const found = everything(ctx).find((e) => e.localName === "button" && e.getAttribute("data-note-id") === id);
+  assert.ok(found, `no badge button for note ${id}`);
+  return found;
+}
+const badges = (ctx) => everything(ctx).filter((e) => e.localName === "button" && e.hasAttribute("data-note-id"));
+const openThreads = (ctx) => everything(ctx).filter((e) => e.getAttribute("role") === "comment" && !kit.isHidden(e));
+function threadOf(ctx, id) { return openThreads(ctx).find((e) => e.getAttribute("data-note-id") === id) || null; }
+function buttonNamed(ctx, pattern, scope) {
+  const found = kit.descendants(scope || ctx.doc.body).find((e) => (e.localName === "button" || e.getAttribute("role") === "button") && !kit.isHidden(e) && pattern.test(kit.accName(e)));
+  assert.ok(found, `no visible button named ${pattern}`);
+  return found;
+}
+const hasButton = (ctx, pattern, scope) => kit.descendants(scope || ctx.doc.body).some((e) => (e.localName === "button" || e.getAttribute("role") === "button") && !kit.isHidden(e) && pattern.test(kit.accName(e)));
+const pageText = (ctx) => kit.visibleText(ctx.doc.body);
+const isOff = (el) => el.disabled === true || el.getAttribute("aria-disabled") === "true";
+const expanded = (ctx, id) => badgeOf(ctx, id).getAttribute("aria-expanded");
+const lastNotes = (ctx) => { const m = ctx.host.last("notes"); assert.ok(m, "no notes message was posted"); return m.notes; };
+function savedNote(ctx, id) {
+  const found = lastNotes(ctx).find((n) => n.id === id);
+  assert.ok(found, `note ${id} is not in the posted notes`);
+  return found;
+}
+const textareaOf = (ctx, id) => kit.descendants(threadOf(ctx, id) || ctx.doc.body).find((e) => e.localName === "textarea");
+function openNote(ctx, id) { badgeOf(ctx, id).click(); return threadOf(ctx, id); }
+
+// Draw a mark and write its first message; return the note id.
+function writeNote(ctx, cardId, area, text, kind = "note") {
+  const id = ctx.layer.draw({ cardId, area, kind });
+  ctx.layer.say(id, text);
+  return id;
+}
+const cardAreas = () => {
+  const page = layerPage();
+  const c1 = cardOf(page, "c1");
+  return {
+    first: wordArea(c1, 1, 2), mid: wordArea(c1, 4, 6), far: wordArea(c1, 8, 10),
+    left: wordArea(c1, 0, 2), right: wordArea(c1, 2, 4),
+    c2text: wordArea(cardOf(page, "c2"), 1, 2), c3text: wordArea(cardOf(page, "c3"), 1, 2),
+    inNodeA: { x: 50, y: 550, w: 30, h: 20 }, inPicOnly: { x: 300, y: 640, w: 50, h: 30 },
+  };
+};
+const AREA = cardAreas();
+
+// A note as the CLI writes it: an anchor of card id, card title and quote only.
+function cliNote(id, cardId, cardTitle, messages, flags = {}) {
+  return {
+    id, kind: "note", anchor: { card_id: cardId, card: cardTitle, quote: "" },
+    resolved: !!flags.resolved, deleted: !!flags.deleted, messages,
+  };
+}
+const msg = (author, text, offsetSeconds) => ({ author, at: isoMicro(T0 + offsetSeconds * 1000), text });
+
+function ensureOpen(ctx, id) {
+  const thread = threadOf(ctx, id) || openNote(ctx, id);
+  assert.ok(thread, `the thread of note ${id} did not open`);
+  return thread;
+}
+const sendButton = (ctx) => buttonNamed(ctx, /^Send to Compass/);
+const replyTo = (id, messages, extra = {}) => ({ id, messages, ...extra });
+
+// ---- drawing marks ----
+describe("layer: drawing a mark", () => {
+  it("anchors the drawn area to the element it covers and saves the card id, the card title and the quote", () => {
+    /** Adversarial where: a drawn area anchors to the card when it lies inside a picture or a diagram
+     *  node, to the picture when a node holds it, or the saved anchor loses the card title or the
+     *  quoted words the agent reads back. */
+    const rows = [
+      { name: "an area inside a diagram node", cardId: "c2", area: AREA.inNodeA, elementId: "node-a", quote: "" },
+      { name: "an area inside the picture, outside both nodes", cardId: "c2", area: AREA.inPicOnly, elementId: "pic", quote: "" },
+      { name: "an area over words", cardId: "c1", area: AREA.first, elementId: null, quote: "p99 target" },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer();
+      const id = writeNote(ctx, row.cardId, row.area, "check this");
+      const anchor = savedNote(ctx, id).anchor;
+      assert.equal(anchor.card_id, row.cardId, row.name);
+      assert.equal(anchor.card, cardOf(ctx.page, row.cardId).title, row.name);
+      assert.equal(anchor.quote, row.quote, row.name);
+      assert.equal(anchor.element_id ?? null, row.elementId, row.name);
+      closeBox(ctx.layer.markBox(id), row.area, row.name);
+    }
+  });
+
+  it("keeps the kind of a Note, Good and Bad mark and shows its label on the badge, not only a colour", () => {
+    /** Adversarial where: every mark saves as a plain note, or the kind is carried by colour alone so
+     *  a Good mark and a Bad mark read the same without sight of the colour. */
+    for (const [kind, label] of [["note", "Note"], ["good", "Good"], ["bad", "Bad"]]) {
+      const ctx = startLayer();
+      const id = writeNote(ctx, "c1", AREA.first, "words", kind);
+      assert.equal(savedNote(ctx, id).kind, kind, kind);
+      const badge = badgeOf(ctx, id);
+      assert.equal(badge.getAttribute("data-kind"), kind, kind);
+      assert.ok(kit.visibleText(badge).includes(label), `${kind} badge text: ${kit.visibleText(badge)}`);
+    }
+  });
+
+  it("offers the Note, Good and Bad modes as buttons", () => {
+    /** Adversarial where: a mode exists only as a pointer gesture or a colour swatch, so a keyboard or
+     *  screen-reader user cannot choose the kind of the next mark. */
+    const ctx = startLayer();
+    for (const name of ["Note", "Good", "Bad"]) buttonNamed(ctx, new RegExp(`^${name}$`));
+  });
+
+  it("saves a written note in the shape of the notes file", () => {
+    /** Adversarial where: a saved note carries other field names than the file the command line reads
+     *  (`card_id` against `cardId`, `human` against `you`), a missing resolved or deleted flag, or an
+     *  extra key on a message, and the whole list is not posted with an increasing revision. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "make this clearer");
+    const first = ctx.host.last("notes");
+    assert.ok(Number.isInteger(first.rev));
+    const note = savedNote(ctx, id);
+    for (const k of ["id", "kind", "anchor", "resolved", "deleted", "messages"]) assert.ok(k in note, `note.${k}`);
+    assert.equal(note.resolved, false);
+    assert.equal(note.deleted, false);
+    for (const k of ["card_id", "card", "quote"]) assert.equal(typeof note.anchor[k], "string", `anchor.${k}`);
+    assert.equal(note.messages.length, 1);
+    assert.deepEqual(Object.keys(note.messages[0]).sort(), ["at", "author", "text"]);
+    assert.equal(note.messages[0].author, "human");
+    assert.equal(note.messages[0].text, "make this clearer");
+    ctx.layer.say(id, "and shorter");
+    assert.ok(ctx.host.last("notes").rev > first.rev, "a later change posts a later revision");
+  });
+
+  it("stamps every message in one sortable format and gives no two messages one stamp", () => {
+    /** Adversarial where: the page writes a `Z` or millisecond stamp that sorts wrongly against the
+     *  command line's `+00:00` microsecond stamps, or two messages written in one millisecond share a
+     *  stamp and the union keyed by author and time keeps only one. */
+    const ctx = startLayer({ options: { now: () => Date.UTC(2026, 0, 5, 10, 0, 0, 123) } });
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    for (const text of ["one", "two", "three"]) ctx.layer.say(id, text);
+    const messages = savedNote(ctx, id).messages;
+    assert.deepEqual(messages.map((m) => m.text), ["one", "two", "three"]);
+    assert.equal(messages[0].at, "2026-01-05T10:00:00.123000+00:00");
+    for (const m of messages) assert.match(m.at, STAMP_FORMAT);
+    assert.ok(messages[0].at < messages[1].at && messages[1].at < messages[2].at, messages.map((m) => m.at).join(" "));
+  });
+
+  it("sorts a message written after a reply behind it even when the page clock runs behind the reply", () => {
+    /** Adversarial where: a human message stamped by a slow clock sorts before Compass's reply, so the
+     *  note reads as answered and Send never hands it on. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "first");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "answer", 3600)])] });
+    ctx.layer.say(id, "still unclear");
+    const messages = savedNote(ctx, id).messages;
+    assert.deepEqual(messages.map((m) => m.text), ["first", "answer", "still unclear"]);
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [id]);
+  });
+
+  it("records the anchor again when a mark is moved or resized and finds it there after a reload", () => {
+    /** Adversarial where: the new placement is drawn but the saved anchor keeps the old one, so a
+     *  reload puts the mark back, or the move records the new size against the wrong element. */
+    const rows = [
+      { name: "moved to other words", area: AREA.mid },
+      { name: "resized smaller over the same words", area: { ...AREA.first, w: AREA.first.w / 2 } },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer();
+      const id = writeNote(ctx, "c1", AREA.first, "words");
+      closeBox(ctx.layer.markBox(id), AREA.first, row.name);
+      const before = clone(savedNote(ctx, id).anchor);
+      ctx.layer.placeMark(id, row.area);
+      closeBox(ctx.layer.markBox(id), row.area, row.name);
+      assert.notDeepEqual(savedNote(ctx, id).anchor, before, row.name);
+      const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx), draft: "", status: null, tour: [] } } });
+      closeBox(reloaded.layer.markBox(id), row.area, `${row.name} after reload`);
+    }
+  });
+
+  it("loads the notes file: open, resolved and deleted notes, anchors of a card id alone, and new ids that never repeat", () => {
+    /** Adversarial where: a deleted note is dropped on load and so from the next save, an anchor
+     *  written by the command line (no geometry) throws or lands off its card, or a new note takes an
+     *  id the file already holds. */
+    const saved = {
+      notes: [
+        cliNote("n2", "c1", "Latency budget", [msg("human", "open words", 0)]),
+        cliNote("n7", "c3", "Cold start risk", [msg("human", "settled", 1)], { resolved: true }),
+        cliNote("n9", "c2", "Rollout plan", [msg("human", "gone", 2)], { deleted: true }),
+      ],
+      draft: "", status: null, tour: [],
+    };
+    const ctx = startLayer({ options: { saved } });
+    const ids = badges(ctx).map((b) => b.getAttribute("data-note-id")).sort();
+    assert.deepEqual(ids, ["n2", "n7"]);
+    const box = ctx.layer.markBox("n2");
+    const card = cardOf(ctx.page, "c1").box;
+    assert.ok(box && box.x >= card.x - 1e-6 && box.y >= card.y - 1e-6 && box.x + box.w <= card.x + card.w + 1e-6 && box.y + box.h <= card.y + card.h + 1e-6, JSON.stringify(box));
+    assert.equal(ctx.layer.markBox("n9"), null);
+    assert.equal(expanded(ctx, "n2"), "false");
+    const a = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const b = ctx.layer.draw({ cardId: "c1", area: AREA.far, kind: "note" });
+    assert.ok(![a, b].some((id) => ["n2", "n7", "n9"].includes(id)) && a !== b, `new ids ${a}, ${b}`);
+    ctx.layer.say(a, "new");
+    const out = lastNotes(ctx);
+    assert.equal(out.find((n) => n.id === "n7").resolved, true);
+    const gone = out.find((n) => n.id === "n9");
+    assert.equal(gone.deleted, true);
+    assert.deepEqual(gone.messages.map((m) => m.text), ["gone"]);
+  });
+
+  it("places every mark again from the page as it is on each refresh", () => {
+    /** Adversarial where: the box of a mark is cached, so another screen size leaves it over empty
+     *  space, a card that lost its id loses its notes, or a deleted card leaves a mark with no sign
+     *  that its content is gone. */
+    const rows = [
+      {
+        name: "laid out again at twice the size",
+        revise: (ctx) => { ctx.page = scaledPage(ctx.page, 2); },
+        expect: (ctx, id) => closeBox(ctx.layer.markBox(id), { x: AREA.first.x * 2, y: AREA.first.y * 2, w: AREA.first.w * 2, h: AREA.first.h * 2 }),
+      },
+      {
+        name: "card id dropped, text kept",
+        revise: (ctx) => { cardOf(ctx.page, "c1").id = "c1-renamed"; },
+        expect: (ctx, id) => closeBox(ctx.layer.markBox(id), AREA.first),
+      },
+      {
+        name: "card and its text deleted",
+        revise: (ctx) => { ctx.page.slides[0].cards = ctx.page.slides[0].cards.filter((c) => c.id !== "c1"); },
+        expect: (ctx, id) => {
+          assert.equal(ctx.layer.markBox(id), null);
+          const b = badgeOf(ctx, id);
+          assert.match(`${kit.accName(b)} ${kit.visibleText(b)}`, /removed/i);
+        },
+      },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer();
+      const id = writeNote(ctx, "c1", AREA.first, "words");
+      row.revise(ctx);
+      ctx.layer.refresh();
+      row.expect(ctx, id);
+    }
+  });
+});
+
+// ---- threads ----
+describe("layer: threads", () => {
+  it("takes a deleted note off the page and keeps it, with every message, in the saved notes", () => {
+    /** Adversarial where: delete removes the note from the saved list (Compass destroys information),
+     *  drops the messages, leaves the badge on the page, lets a later reply bring it back, or hands it
+     *  on as open at the next Send. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "first words");
+    const n2 = writeNote(ctx, "c1", AREA.far, "another note");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(n1, [msg("compass", "an answer", 50)])] });
+    ctx.clock.set(T0 + 100000);
+    ctx.layer.say(n1, "after the answer");
+    buttonNamed(ctx, /^Delete/, ensureOpen(ctx, n1)).click();
+    assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === n1), "badge left on the page");
+    assert.equal(threadOf(ctx, n1), null);
+    const kept = savedNote(ctx, n1);
+    assert.equal(kept.deleted, true);
+    assert.equal(kept.resolved, false);
+    assert.deepEqual(kept.messages.map((m) => m.text), ["first words", "an answer", "after the answer"]);
+    assert.equal(savedNote(ctx, n2).deleted, false);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(n1, [msg("compass", "late answer", 700)])] });
+    assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === n1), "a reply brought the note back");
+    ctx.layer.say(n2, "touch");
+    assert.equal(savedNote(ctx, n1).deleted, true);
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [n2]);
+  });
+
+  it("never lets a message from Compass set resolved or deleted, and reads those flags only from the file it loads", () => {
+    /** Adversarial where: a reply payload carrying `resolved: true`, `deleted: true` or `resolved:
+     *  false` (on the note or on the message) changes a note's state, so Compass resolves, deletes or
+     *  reopens notes that only you may. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "open note");
+    const n2 = writeNote(ctx, "c1", AREA.far, "resolved note");
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, n2)).click();
+    assert.equal(savedNote(ctx, n2).resolved, true);
+    ctx.layer.receive({
+      type: "replies",
+      notes: [
+        replyTo(n1, [{ ...msg("compass", "done", 800), resolved: true, deleted: true }], { resolved: true, deleted: true }),
+        replyTo(n2, [msg("compass", "maybe reopen", 801)], { resolved: false, deleted: false }),
+      ],
+    });
+    writeNote(ctx, "c2", AREA.c2text, "third");
+    const out = lastNotes(ctx);
+    const one = out.find((n) => n.id === n1);
+    const two = out.find((n) => n.id === n2);
+    assert.deepEqual([one.resolved, one.deleted], [false, false], "open note");
+    assert.deepEqual([two.resolved, two.deleted], [true, false], "resolved note");
+    assert.ok(one.messages.some((m) => m.text === "done") && two.messages.some((m) => m.text === "maybe reopen"), "the replies are kept");
+    assert.ok(badges(ctx).some((b) => b.getAttribute("data-note-id") === n1));
+  });
+
+  it("merges the page's thread with the file's copy, keeping each side's new message once and in time order", () => {
+    /** Adversarial where: the merge keeps one copy and drops the other's new message, appends instead
+     *  of ordering by time, duplicates the message both copies hold, or lets a stale copy remove a
+     *  message. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.clock.set(T0 + 1000);
+    ctx.layer.say(id, "first");
+    ctx.clock.set(T0 + 20000);
+    ctx.layer.say(id, "third");
+    const mine = savedNote(ctx, id).messages;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [mine[0], msg("compass", "second", 10)])] });
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [mine[0]])] });
+    writeNote(ctx, "c2", AREA.c2text, "other note");
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["first", "second", "third"]);
+    const shown = kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author"));
+    assert.deepEqual(shown.map((e) => e.getAttribute("data-author")), ["human", "compass", "human"]);
+    const wordOf = (e) => ["first", "second", "third"].find((w) => kit.visibleText(e).includes(w));
+    assert.deepEqual(shown.map(wordOf), ["first", "second", "third"]);
+  });
+
+  it("shows you as you and the agent as Compass", () => {
+    /** Adversarial where: the thread labels Compass's messages with the stored word `agent` or labels
+     *  both authors alike. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "my words");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "an answer", 900)])] });
+    const shown = kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author"));
+    const mine = kit.visibleText(shown.find((e) => e.getAttribute("data-author") === "human"));
+    const theirs = kit.visibleText(shown.find((e) => e.getAttribute("data-author") === "compass"));
+    assert.match(theirs, /Compass/);
+    assert.doesNotMatch(theirs, /agent/i);
+    assert.doesNotMatch(mine, /Compass/);
+  });
+
+  it("resolves and reopens a note from its thread and hands on a reopened note again", () => {
+    /** Adversarial where: a resolved note is still handed on, Reopen is missing from the resolved
+     *  badge's thread, or Reopen adds a message or leaves the note resolved. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "settle me");
+    const n2 = writeNote(ctx, "c1", AREA.far, "still open");
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, n1)).click();
+    assert.equal(savedNote(ctx, n1).resolved, true);
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [n2]);
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "ready", step: null, of: null } });
+    const thread = ensureOpen(ctx, n1);
+    assert.ok(hasButton(ctx, /^Reopen$/, thread));
+    assert.ok(!hasButton(ctx, /^Resolve$/, thread));
+    buttonNamed(ctx, /^Reopen$/, thread).click();
+    assert.equal(savedNote(ctx, n1).resolved, false);
+    assert.equal(savedNote(ctx, n1).messages.length, 1);
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[1].notes.sort(), [n1, n2].sort());
+  });
+
+  it("highlights the badge of a closed note when a new reply arrives and clears it when the thread opens", () => {
+    /** Adversarial where: an unread reply gives no sign, a reply to a thread you are reading counts as
+     *  unread, or the same reply delivered twice marks a read note unread again. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "one");
+    const n2 = writeNote(ctx, "c1", AREA.far, "two");
+    const unread = (id) => badgeOf(ctx, id).getAttribute("data-unread") === "true";
+    badgeOf(ctx, n1).click();
+    assert.equal(expanded(ctx, n1), "false");
+    assert.ok(!unread(n1));
+    const answer = replyTo(n1, [msg("compass", "an answer", 1000)]);
+    ctx.layer.receive({ type: "replies", notes: [answer] });
+    assert.ok(unread(n1), "closed note, new reply");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(n2, [msg("compass", "to the open one", 1001)])] });
+    assert.ok(!unread(n2), "open note, new reply");
+    ensureOpen(ctx, n1);
+    assert.ok(!unread(n1), "opened");
+    badgeOf(ctx, n1).click();
+    ctx.layer.receive({ type: "replies", notes: [answer] });
+    assert.ok(!unread(n1), "the same reply again");
+  });
+
+  it("renders message text as text", () => {
+    /** Adversarial where: a message is written as markup, so a note holding `<img onerror=...>` runs
+     *  script in the page or shows as blank. */
+    const hostile = '<img src=x onerror="alert(1)"><b>bold</b> & <script>1</script>';
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, hostile);
+    const thread = ensureOpen(ctx, id);
+    const tags = kit.descendants(thread).map((e) => e.localName);
+    for (const bad of ["img", "b", "script"]) assert.ok(!tags.includes(bad), `a <${bad}> was created`);
+    assert.ok(kit.visibleText(thread).includes(hostile));
+  });
+
+  it("ignores host messages it cannot read and keeps its state", () => {
+    /** Adversarial where: a half-formed message from the host (no type, no rev, a note list that is not
+     *  a list, a null entry, an unknown note or an unknown state) throws or flips a note to saved. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const rows = [
+      undefined, null, 7, {}, { type: "nonsense" }, { type: "saved" }, { type: "saved", rev: "latest" }, { type: "saved", rev: -1 },
+      { type: "replies" }, { type: "replies", notes: "x" }, { type: "replies", notes: [null, 3, {}, { id: "ghost", messages: [msg("compass", "x", 1)] }, { id: id, messages: "x" }] },
+      { type: "status" }, { type: "status", status: { state: "sideways", text: "x" } },
+      { type: "tour" }, { type: "tour", steps: [{}, null, { note: "ghost" }] },
+      { type: "move-proposal" }, { type: "move-proposal", note: "ghost", card_id: "c9" },
+    ];
+    for (const row of rows) assert.doesNotThrow(() => ctx.layer.receive(row), JSON.stringify(row));
+    assert.equal(threadOf(ctx, id).getAttribute("data-save"), "unsaved");
+    assert.deepEqual(badges(ctx).map((b) => b.getAttribute("data-note-id")), [id]);
+    assert.deepEqual(savedNote(ctx, id).messages.map((m) => m.text), ["words"]);
+  });
+});
+
+// ---- opening notes ----
+describe("layer: opening notes", () => {
+  it("closes the open notes its box would overlap and leaves distant and edge-touching notes open", () => {
+    /** Adversarial where: opening a note leaves an overlapping thread on top of it, closes every other
+     *  note, treats two boxes that only share an edge as overlapping, or misses an overlap of one
+     *  pixel. */
+    const rows = [
+      { name: "overlapping", a: AREA.left, b: AREA.right, aOpen: "false" },
+      { name: "far apart", a: AREA.first, b: AREA.far, aOpen: "true" },
+      { name: "sharing an edge", a: { x: 100, y: 30, w: 50, h: 12 }, b: { x: 150, y: 30, w: 50, h: 12 }, aOpen: "true" },
+      { name: "one pixel over", a: { x: 100, y: 30, w: 50, h: 12 }, b: { x: 149, y: 30, w: 50, h: 12 }, aOpen: "false" },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer();
+      const c = writeNote(ctx, "c2", AREA.c2text, "bystander");
+      const a = writeNote(ctx, "c1", row.a, "note a");
+      assert.equal(expanded(ctx, a), "true", `${row.name}: a drawn mark opens its thread`);
+      const b = writeNote(ctx, "c1", row.b, "note b");
+      assert.equal(expanded(ctx, b), "true", row.name);
+      assert.equal(expanded(ctx, a), row.aOpen, `${row.name}: the first note`);
+      assert.equal(expanded(ctx, c), "true", `${row.name}: the bystander`);
+      if (row.aOpen === "false") {
+        badgeOf(ctx, a).click();
+        assert.equal(expanded(ctx, a), "true", `${row.name}: reopened`);
+        assert.equal(expanded(ctx, b), "false", `${row.name}: the second note closes`);
+        assert.equal(expanded(ctx, c), "true", `${row.name}: the bystander again`);
+      }
+    }
+  });
+
+  it("keeps typing focus in the thread it opens and keeps the typed text through updates from the host", () => {
+    /** Adversarial where: opening a note leaves focus on the badge or the body, or an update (saved, a
+     *  reply to another note, a status line) draws the thread again and loses the half-typed text and
+     *  the caret. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.left, "note a");
+    const b = writeNote(ctx, "c1", AREA.right, "note b");
+    badgeOf(ctx, a).click();
+    const box = textareaOf(ctx, a);
+    assert.ok(box, "an open thread has a text field");
+    assert.equal(ctx.doc.activeElement, box);
+    kit.type(box, "half typed");
+    const rev = ctx.host.last("notes").rev;
+    const updates = [
+      { type: "saved", rev }, { type: "status", status: { state: "working", text: "Reading", step: 1, of: 2 } },
+      { type: "replies", notes: [replyTo(b, [msg("compass", "to the other", 1100)])] },
+      { type: "replies", notes: [replyTo(a, [msg("compass", "to this one", 1101)])] },
+      { type: "status", status: { state: "done", text: "Ready", step: null, of: null } },
+    ];
+    for (const update of updates) {
+      ctx.layer.receive(update);
+      assert.equal(ctx.doc.activeElement, box, `focus after ${update.type}`);
+      assert.equal(box.value, "half typed", `text after ${update.type}`);
+      assert.ok(box.isConnected, `field after ${update.type}`);
+    }
+  });
+
+  it("renders no message with a fixed height", () => {
+    /** Adversarial where: a message or its text field is cut to a fixed height or clipped, so a long
+     *  message needs its own scrollbar; only the list of messages may scroll. */
+    const ctx = startLayer();
+    const long = Array.from({ length: 12 }, (_, i) => `line ${i} of a long message that runs on and on past one line of the thread`).join("\n");
+    const id = writeNote(ctx, "c1", AREA.first, "short");
+    ctx.layer.say(id, long);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", long + " answer", 1200)])] });
+    const thread = ensureOpen(ctx, id);
+    kit.type(textareaOf(ctx, id), long + "\n" + long);
+    const shown = kit.descendants(thread).filter((e) => e.hasAttribute("data-author"));
+    assert.equal(shown.length, 3);
+    const parts = [...shown.flatMap((m) => [m, ...kit.descendants(m)]), textareaOf(ctx, id)];
+    for (const el of parts) {
+      const s = el.style;
+      assert.equal(s.maxHeight, "", `${el.localName} max-height`);
+      for (const prop of [s.overflow, s.overflowY]) assert.ok(!["hidden", "auto", "scroll", "clip"].includes(prop), `${el.localName} overflow ${prop}`);
+      if (s.height !== "" && s.height !== "auto") {
+        const px = /^(\d+(?:\.\d+)?)px$/.exec(s.height);
+        assert.ok(px, `${el.localName} height ${s.height}`);
+        assert.ok(Number(px[1]) >= el.scrollHeight && Number(px[1]) <= el.scrollHeight + 16, `${el.localName} height ${s.height} against content ${el.scrollHeight}px`);
+      }
+    }
+  });
+});
+
+// ---- Send to Compass ----
+describe("layer: Send to Compass", () => {
+  const fileNotes = () => [
+    cliNote("n1", "c1", "Latency budget", [msg("human", "first", 0)]),
+    cliNote("n2", "c1", "Latency budget", [msg("human", "asked", 1), msg("compass", "answered", 2)]),
+    cliNote("n3", "c2", "Rollout plan", [msg("human", "settled", 3)], { resolved: true }),
+    cliNote("n4", "c2", "Rollout plan", [msg("human", "gone", 4)], { deleted: true }),
+    cliNote("n5", "c1", "Latency budget", [msg("human", "a", 5), msg("compass", "b", 6), msg("human", "still unclear", 7)]),
+    cliNote("n6", "c1", "Latency budget", []),
+  ];
+  const savedWith = (notesList, extra = {}) => ({ saved: { notes: notesList, draft: "", status: null, tour: [], ...extra } });
+
+  it("sends the open notes only: not resolved, not deleted, not answered, your message last", () => {
+    /** Adversarial where: a resolved, deleted or already-answered note is handed on, a note whose
+     *  earlier message was yours but whose last is Compass's counts as open, or a note with no message
+     *  at all counts as open. */
+    const ctx = startLayer({ options: savedWith(fileNotes()) });
+    sendButton(ctx).click();
+    const sends = ctx.host.of("send");
+    assert.equal(sends.length, 1);
+    assert.deepEqual([...sends[0].notes].sort(), ["n1", "n5"]);
+    assert.equal(sends[0].n, 1);
+    assert.match(sends[0].at, STAMP_FORMAT);
+    const posted = ctx.host.last("notes");
+    if (posted) assert.deepEqual(posted.notes.map((n) => n.id).sort(), ["n1", "n2", "n3", "n4", "n5", "n6"]);
+  });
+
+  it("switches Send off from the press until Compass is done and writes no send when it is pressed meanwhile", () => {
+    /** Adversarial where: Send stays on while Compass works, a press while it works is queued and goes
+     *  out at done, a second press right after the first sends the same notes twice, or the button stays
+     *  off after done. */
+    const ctx = startLayer({ options: savedWith([cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])]) });
+    assert.ok(!isOff(sendButton(ctx)));
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 1);
+    assert.ok(isOff(sendButton(ctx)), "off right after the press");
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: { state: "working", text: "Reading", step: 1, of: 3 } });
+    assert.ok(isOff(sendButton(ctx)), "off while working");
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 1, "presses meanwhile write nothing");
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready", step: null, of: null } });
+    assert.equal(ctx.host.of("send").length, 1, "nothing was held for later");
+    assert.ok(!isOff(sendButton(ctx)), "on again at done");
+    sendButton(ctx).click();
+    const sends = ctx.host.of("send");
+    assert.deepEqual(sends.map((s) => s.n), [1, 2]);
+  });
+
+  it("starts with Send off when the file says Compass is already working", () => {
+    /** Adversarial where: a reload in the middle of a round shows an enabled Send, so a press sends the
+     *  notes again while Compass still works on them. */
+    const status = { state: "working", text: "Reading", step: 2, of: 5 };
+    const ctx = startLayer({ options: savedWith([cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], { status }) });
+    assert.ok(isOff(sendButton(ctx)));
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0);
+  });
+
+  it("saves a note written while Compass works at once and sends it after done with the other open notes", () => {
+    /** Adversarial where: a note written during a round waits for done before it is saved, or Send
+     *  after done leaves it out, or hands on a note Compass already answered. */
+    const ctx = startLayer({ options: savedWith([
+      cliNote("n1", "c1", "Latency budget", [msg("human", "one", 0)]),
+      cliNote("n2", "c1", "Latency budget", [msg("human", "two", 1)]),
+    ]) });
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: { state: "working", text: "Reading", step: null, of: null } });
+    ctx.layer.receive({ type: "replies", notes: [replyTo("n1", [msg("compass", "answered", 3000)])] });
+    const n3 = writeNote(ctx, "c2", AREA.c2text, "a new thought");
+    assert.equal(savedNote(ctx, n3).messages[0].text, "a new thought");
+    assert.equal(ctx.host.of("send").length, 1);
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready", step: null, of: null } });
+    sendButton(ctx).click();
+    const sends = ctx.host.of("send");
+    assert.equal(sends.length, 2);
+    assert.deepEqual([...sends[1].notes].sort(), ["n2", n3].sort());
+  });
+
+  it("posts the draft as you type, clears it once the message is written and restores it after a reload", () => {
+    /** Adversarial where: the draft goes out only when the message is written (a reload loses the
+     *  half-typed text), a written message leaves its text in the draft so a reload brings it back, or
+     *  a reload drops the draft. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const box = textareaOf(ctx, id);
+    kit.type(box, "half");
+    kit.type(box, "half a thought");
+    assert.deepEqual(ctx.host.of("draft").filter((d) => d.text !== "").map((d) => [d.note, d.text]), [[id, "half"], [id, "half a thought"]]);
+    ctx.layer.say(id, "half a thought");
+    assert.equal(ctx.host.last("draft").text, "");
+    assert.equal(textareaOf(ctx, id).value, "");
+    kit.type(textareaOf(ctx, id), "");
+    assert.equal(ctx.host.last("draft").text, "");
+    const reloaded = startLayer({ options: savedWith([cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], { draft: "half typed", draft_note: "n1" }) });
+    assert.ok(threadOf(reloaded, "n1"), "the thread with the draft is open");
+    assert.equal(textareaOf(reloaded, "n1").value, "half typed");
+  });
+
+  it("shows Compass's status line with its step and clears what no longer applies", () => {
+    /** Adversarial where: a step count stays on the line after a status without one, the done line
+     *  lacks its words, a null status leaves the last line up, or a missing field prints as `null` or
+     *  `undefined`. */
+    const ctx = startLayer({ options: savedWith([cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])]) });
+    const status = (s) => ctx.layer.receive({ type: "status", status: s });
+    status({ state: "working", text: "Reading your notes", step: 2, of: 5 });
+    let text = pageText(ctx);
+    assert.ok(text.includes("Compass is working") && text.includes("Reading your notes"), text);
+    assert.match(text, /step 2 of 5/i);
+    status({ state: "working", text: "Writing the answer", step: null, of: null });
+    text = pageText(ctx);
+    assert.ok(text.includes("Writing the answer"));
+    assert.doesNotMatch(text, /step \d/i);
+    assert.doesNotMatch(text, /undefined|null|NaN/);
+    status({ state: "done", text: "Ready for your review", step: null, of: null });
+    text = pageText(ctx);
+    assert.ok(text.includes("Compass is done: ready for your review"), text);
+    assert.ok(!text.includes("Compass is working"));
+    status(null);
+    text = pageText(ctx);
+    assert.ok(!text.includes("Compass is done") && !text.includes("Compass is working"), text);
+  });
+
+  it("shows saved only after the host answers that it read the file back", () => {
+    /** Adversarial where: saved shows as soon as the change is posted, an answer for an earlier
+     *  revision marks a newer change saved, or a later change leaves the old saved sign up. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    ctx.layer.say(id, "one");
+    const r1 = ctx.host.last("notes").rev;
+    const state = () => threadOf(ctx, id).getAttribute("data-save");
+    const sawSaved = () => /\bSaved\b/.test(kit.visibleText(threadOf(ctx, id)));
+    assert.equal(state(), "unsaved");
+    assert.ok(!sawSaved());
+    ctx.layer.receive({ type: "saved", rev: r1 - 1 });
+    assert.equal(state(), "unsaved", "an older revision");
+    ctx.layer.receive({ type: "saved", rev: r1 });
+    assert.equal(state(), "saved");
+    assert.ok(sawSaved());
+    ctx.layer.say(id, "two");
+    const r2 = ctx.host.last("notes").rev;
+    assert.ok(r2 > r1);
+    assert.equal(state(), "unsaved", "a newer change");
+    assert.ok(!sawSaved());
+    ctx.layer.receive({ type: "saved", rev: r1 });
+    assert.equal(state(), "unsaved", "a stale answer");
+    ctx.layer.receive({ type: "saved", rev: r2 });
+    assert.equal(state(), "saved");
+  });
+});
+
+// ---- the tour ----
+describe("layer: the tour", () => {
+  const TOUR_STEPS = [{ note: "n2", text: "The card now names the gate." }, { note: "n1", text: "The target moved to 400 ms." }];
+  const tourNotes = () => [
+    cliNote("n1", "c1", "Latency budget", [msg("human", "too low", 0)]),
+    cliNote("n2", "c3", "Cold start risk", [msg("human", "name the gate", 1)]),
+  ];
+  const tourSaved = (status, tour, extra = {}) => ({ saved: { notes: tourNotes(), draft: "", status, tour, ...extra } });
+  const DONE = { state: "done", text: "Ready for your review", step: null, of: null };
+  const WORKING = { state: "working", text: "Reading", step: null, of: null };
+  const stepShown = (ctx) => pageText(ctx).match(/step (\d+) of (\d+)/i);
+  // One round: press Send, Compass works, writes its tour and is done.
+  function finishRound(ctx, order = "tour then done") {
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING });
+    if (order === "tour then done") {
+      ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
+      ctx.layer.receive({ type: "status", status: DONE });
+    } else {
+      ctx.layer.receive({ type: "status", status: DONE });
+      ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
+    }
+  }
+  const seen = (ctx) => ctx.host.of("tour").filter((m) => m.seen === true);
+
+  it("starts when Compass is done: step 1 of M on its slide, its note open, the change inside it, and the round marked seen", () => {
+    /** Adversarial where: the tour never starts by itself, starts only for one order of the done line
+     *  and the steps, opens a note on a slide that is not in view, shows the change outside the note,
+     *  or does not tell the host the round was seen. */
+    for (const order of ["tour then done", "done then tour"]) {
+      const ctx = startLayer({ options: tourSaved(null, []) });
+      finishRound(ctx, order);
+      assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"], order);
+      assert.equal(ctx.currentSlide, "s2", `${order}: slide of the first step`);
+      const thread = threadOf(ctx, "n2");
+      assert.ok(thread, `${order}: the step's note is open`);
+      assert.ok(kit.visibleText(thread).includes(TOUR_STEPS[0].text), `${order}: the change shows inside the note`);
+      assert.deepEqual(seen(ctx).map((m) => m.round), [1], order);
+    }
+  });
+
+  it("moves between steps with Back and Next and ends with Done", () => {
+    /** Adversarial where: Next skips a step or stays on the slide of the last one, Back is missing, the
+     *  step text stays in the previous note, or Done leaves the tour on the page. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    finishRound(ctx);
+    buttonNamed(ctx, /^Next$/).click();
+    assert.deepEqual(stepShown(ctx).slice(1), ["2", "2"]);
+    assert.equal(ctx.currentSlide, "s1");
+    assert.ok(kit.visibleText(threadOf(ctx, "n1")).includes(TOUR_STEPS[1].text));
+    buttonNamed(ctx, /^Back$/).click();
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"]);
+    assert.equal(ctx.currentSlide, "s2");
+    buttonNamed(ctx, /^Next$/).click();
+    buttonNamed(ctx, /^Done$/).click();
+    assert.equal(stepShown(ctx), null);
+  });
+
+  it("waits while you are typing in a note, then starts once", () => {
+    /** Adversarial where: the tour opens over a note you are typing in and moves focus away, or it
+     *  never starts after the typing ends. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    ensureOpen(ctx, "n1");
+    kit.type(textareaOf(ctx, "n1"), "half a sentence");
+    finishRound(ctx);
+    assert.equal(stepShown(ctx), null, "typing in progress");
+    assert.equal(seen(ctx).length, 0);
+    assert.equal(textareaOf(ctx, "n1").value, "half a sentence");
+    ctx.layer.say("n1", "half a sentence and the rest");
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"], "typing finished");
+    assert.equal(seen(ctx).length, 1);
+  });
+
+  it("starts a round's tour once and again only after the next send", () => {
+    /** Adversarial where: the same done status or tour delivered again restarts the tour, a reload of a
+     *  finished round shows it again, a reload of an unseen round never shows it, or the next round's
+     *  tour is swallowed by the first. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    finishRound(ctx);
+    buttonNamed(ctx, /^Next$/).click();
+    buttonNamed(ctx, /^Done$/).click();
+    ctx.layer.receive({ type: "status", status: DONE });
+    ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
+    ctx.layer.receive({ type: "status", status: DONE });
+    assert.equal(stepShown(ctx), null, "same round again");
+    assert.equal(seen(ctx).length, 1);
+    finishRound(ctx);
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"], "next round");
+    assert.deepEqual(seen(ctx).map((m) => m.round), [1, 2]);
+    const finished = startLayer({ options: { ...tourSaved(DONE, TOUR_STEPS), sends: 1, seenRound: 1 } });
+    assert.equal(stepShown(finished), null, "a reload of a seen round");
+    const unseen = startLayer({ options: { ...tourSaved(DONE, TOUR_STEPS), sends: 1, seenRound: 0 } });
+    assert.deepEqual(stepShown(unseen).slice(1), ["1", "2"], "a reload of an unseen round");
+  });
+
+  it("skips a step whose note is not on the page", () => {
+    /** Adversarial where: a step naming a note that was deleted or never existed throws and the whole
+     *  tour never starts. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: WORKING });
+    assert.doesNotThrow(() => ctx.layer.receive({ type: "tour", steps: [{ note: "ghost", text: "The ghost moved." }, TOUR_STEPS[1]] }));
+    assert.doesNotThrow(() => ctx.layer.receive({ type: "status", status: DONE }));
+    for (let i = 0; i < 3; i++) {
+      const thread = threadOf(ctx, "n1");
+      if (thread && kit.visibleText(thread).includes(TOUR_STEPS[1].text)) break;
+      if (hasButton(ctx, /^Next$/)) buttonNamed(ctx, /^Next$/).click();
+    }
+    assert.ok(kit.visibleText(threadOf(ctx, "n1")).includes(TOUR_STEPS[1].text));
+  });
+});
+
+// ---- move proposals ----
+describe("layer: move proposals", () => {
+  it("moves a note to the proposed card only when you accept, and tells the host", () => {
+    /** Adversarial where: the anchor moves when Compass proposes (not when you accept), the accepted
+     *  move is not saved so a reload puts the note back, the host is not told, or Accept stays on the
+     *  thread after it was used. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "belongs elsewhere");
+    const before = clone(savedNote(ctx, id).anchor);
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "Should this note move to the card c3?", 1300)], { proposal: { card_id: "c3", at: isoMicro(T0 + 1300000) } })] });
+    ctx.layer.receive({ type: "move-proposal", note: id, card_id: "c3" });
+    const thread = ensureOpen(ctx, id);
+    assert.ok(hasButton(ctx, /accept/i, thread), "the thread offers the move");
+    ctx.clock.set(T0 + 2000000);
+    ctx.layer.say(id, "let me think");
+    assert.deepEqual(savedNote(ctx, id).anchor, before, "unchanged before accepting");
+    buttonNamed(ctx, /accept/i, ensureOpen(ctx, id)).click();
+    assert.deepEqual(ctx.host.of("move-accepted").map((m) => [m.note, m.card_id]), [[id, "c3"]]);
+    const anchor = savedNote(ctx, id).anchor;
+    assert.equal(anchor.card_id, "c3");
+    assert.equal(anchor.card, "Cold start risk");
+    assert.ok(ctx.layer.markBox(id).y >= cardOf(ctx.page, "c3").box.y, "the mark sits on the new card");
+    assert.match(kit.accName(badgeOf(ctx, id)), /Cold start risk/);
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx), draft: "", status: null, tour: [] } } });
+    assert.ok(reloaded.layer.markBox(id).y >= cardOf(reloaded.page, "c3").box.y, "after a reload");
+    ctx.layer.viewSlide("s2");
+    assert.ok(!hasButton(ctx, /accept/i, ensureOpen(ctx, id)), "the proposal is used up");
+  });
+});
+
+// ---- keyboard and screen reader ----
+describe("layer: keyboard and screen reader", () => {
+  it("makes every badge a button named by its number, card and first words, with aria-expanded kept in step with its thread", () => {
+    /** Adversarial where: a badge is a div or a span (unreachable by Tab), has no name or only a colour,
+     *  carries the whole message as its name, or its aria-expanded disagrees with whether the thread is
+     *  shown, for a resolved note and a removed one too. */
+    const ctx = startLayer();
+    const longMessage = "the p99 target looks too low for the sale " + Array.from({ length: 36 }, (_, i) => `word${i}`).join(" ");
+    const n1 = writeNote(ctx, "c1", AREA.first, longMessage);
+    const n2 = writeNote(ctx, "c2", AREA.c2text, "Ten percent is too fast", "good");
+    const n3 = writeNote(ctx, "c1", AREA.far, "settle this");
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, n3)).click();
+    const name = kit.accName(badgeOf(ctx, n1));
+    assert.ok(name.startsWith("Note 1 on Latency budget: the p99 target"), name);
+    assert.ok(!name.includes("word35"), `the name carries the whole message: ${name}`);
+    assert.ok(kit.accName(badgeOf(ctx, n2)).includes("Rollout plan"));
+    for (const b of badges(ctx)) {
+      assert.equal(b.localName, "button");
+      assert.ok(["true", "false"].includes(b.getAttribute("aria-expanded")), `aria-expanded ${b.getAttribute("aria-expanded")}`);
+      assert.equal(b.getAttribute("aria-expanded") === "true", threadOf(ctx, b.getAttribute("data-note-id")) !== null, kit.accName(b));
+    }
+    badgeOf(ctx, n2).click();
+    assert.equal(expanded(ctx, n2), "false");
+    assert.equal(threadOf(ctx, n2), null);
+  });
+
+  it("makes every open thread a named comment region with a tab stop and shows none for a closed note", () => {
+    /** Adversarial where: a thread is an unnamed div a screen reader skips, cannot be reached by Tab,
+     *  or a closed note still leaves its region in the reading order. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "one");
+    const n2 = writeNote(ctx, "c2", AREA.c2text, "two");
+    const regions = openThreads(ctx);
+    assert.equal(regions.length, 2);
+    for (const region of regions) {
+      assert.equal(region.getAttribute("role"), "comment");
+      assert.equal(region.getAttribute("tabindex"), "0");
+      assert.ok(kit.accName(region).trim().length > 0, "unnamed region");
+      region.focus();
+      assert.equal(ctx.doc.activeElement, region);
+    }
+    assert.ok(kit.accName(threadOf(ctx, n1)).includes("Latency budget"));
+    badgeOf(ctx, n2).click();
+    assert.deepEqual(openThreads(ctx).map((e) => e.getAttribute("data-note-id")), [n1]);
+  });
+
+  it("moves between notes with the arrow keys and closes a thread with Escape, returning to its badge", () => {
+    /** Adversarial where: an arrow key does nothing or moves to the body, runs off either end and
+     *  loses focus, or Escape leaves the thread open or drops focus on the page. */
+    const ctx = startLayer();
+    const ids = [writeNote(ctx, "c1", AREA.first, "one"), writeNote(ctx, "c1", AREA.mid, "two"), writeNote(ctx, "c1", AREA.far, "three")];
+    for (const [forward, back] of [["ArrowRight", "ArrowLeft"], ["ArrowDown", "ArrowUp"]]) {
+      badgeOf(ctx, ids[0]).focus();
+      kit.key(ctx.doc.activeElement, forward);
+      assert.equal(ctx.doc.activeElement, badgeOf(ctx, ids[1]), forward);
+      kit.key(ctx.doc.activeElement, forward);
+      assert.equal(ctx.doc.activeElement, badgeOf(ctx, ids[2]), forward);
+      kit.key(ctx.doc.activeElement, forward);
+      assert.ok(badges(ctx).includes(ctx.doc.activeElement), `${forward} past the last note`);
+      badgeOf(ctx, ids[2]).focus();
+      kit.key(ctx.doc.activeElement, back);
+      assert.equal(ctx.doc.activeElement, badgeOf(ctx, ids[1]), back);
+    }
+    ensureOpen(ctx, ids[1]);
+    textareaOf(ctx, ids[1]).focus();
+    kit.key(ctx.doc.activeElement, "Escape");
+    assert.equal(expanded(ctx, ids[1]), "false");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, ids[1]));
+  });
+
+  it("shows only the marks of the slide in view and hides all of them from one control", () => {
+    /** Adversarial where: marks of other slides stay on the page, the one control hides only the marks
+     *  of the slide in view, or changing the slide while marks are hidden shows them again. */
+    const ctx = startLayer();
+    const n1 = writeNote(ctx, "c1", AREA.first, "on slide one");
+    ctx.layer.viewSlide("s2");
+    const n3 = writeNote(ctx, "c3", AREA.c3text, "on slide two");
+    ctx.layer.viewSlide("s1");
+    const hidden = (id) => kit.isHidden(badgeOf(ctx, id));
+    assert.deepEqual([hidden(n1), hidden(n3)], [false, true]);
+    ctx.layer.viewSlide("s2");
+    assert.deepEqual([hidden(n1), hidden(n3)], [true, false]);
+    ctx.layer.viewSlide("s1");
+    buttonNamed(ctx, /marks/i).click();
+    assert.deepEqual([hidden(n1), hidden(n3)], [true, true], "hidden");
+    ctx.layer.viewSlide("s2");
+    assert.deepEqual([hidden(n1), hidden(n3)], [true, true], "a slide change keeps them hidden");
+    buttonNamed(ctx, /marks/i).click();
+    assert.deepEqual([hidden(n1), hidden(n3)], [true, false], "shown again");
+  });
+});
+
+// ---- icons ----
+describe("layer: icons from the page's sprite", () => {
+  it("draws each mark's label beside a use of its meaning's symbol and adds no icon of its own", () => {
+    /** Adversarial where: the layer draws an image or its own svg path instead of the page's symbol, a
+     *  kind takes another kind's id, the resolved badge keeps the note icon, or the label is dropped
+     *  for the icon. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    const sprite = addSprite(ctx);
+    const symbolCount = kit.descendants(ctx.doc.body).filter((e) => e.localName === "symbol").length;
+    const ids = {
+      note: writeNote(ctx, "c1", AREA.first, "n", "note"),
+      good: writeNote(ctx, "c1", AREA.far, "g", "good"),
+      bad: writeNote(ctx, "c2", AREA.c2text, "b", "bad"),
+    };
+    for (const [kind, label] of [["note", "Note"], ["good", "Good"], ["bad", "Bad"]]) {
+      const b = badgeOf(ctx, ids[kind]);
+      const uses = kit.descendants(b).filter((e) => e.localName === "use");
+      assert.deepEqual(uses.map(kit.useId), [ICONS[kind]], kind);
+      assert.ok(kit.visibleText(b).includes(label), `${kind} label`);
+      assert.ok(kit.descendants(sprite).some((e) => e.localName === "symbol" && e.getAttribute("id") === ICONS[kind]), `${kind} symbol in the sprite`);
+    }
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, ids.note)).click();
+    assert.deepEqual(kit.descendants(badgeOf(ctx, ids.note)).filter((e) => e.localName === "use").map(kit.useId), [ICONS.resolved]);
+    const all = kit.descendants(ctx.doc.body);
+    assert.equal(all.filter((e) => e.localName === "img").length, 0, "an image draws an icon");
+    assert.equal(all.filter((e) => e.localName === "symbol").length, symbolCount, "the layer put in symbols of its own");
+  });
+
+  it("shows the label alone when the page has no icon map or lacks a meaning", () => {
+    /** Adversarial where: a page with no `data-icons` map still gets an icon element, a meaning missing
+     *  from the map draws `#undefined`, or the missing meaning takes down the marks that do have one. */
+    const rows = [
+      { name: "no map", icons: undefined, goodHasIcon: false, badHasIcon: false },
+      { name: "an empty map", icons: {}, goodHasIcon: false, badHasIcon: false },
+      { name: "a map without bad", icons: { note: ICONS.note, good: ICONS.good, resolved: ICONS.resolved }, goodHasIcon: true, badHasIcon: false },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: { icons: row.icons } });
+      const good = writeNote(ctx, "c1", AREA.first, "g", "good");
+      const bad = writeNote(ctx, "c1", AREA.far, "b", "bad");
+      const iconsIn = (id) => kit.descendants(badgeOf(ctx, id)).filter((e) => ["svg", "use", "img"].includes(e.localName));
+      assert.equal(iconsIn(good).length > 0, row.goodHasIcon, `${row.name}: good`);
+      assert.equal(iconsIn(bad).length, 0, `${row.name}: bad`);
+      assert.ok(kit.visibleText(badgeOf(ctx, bad)).includes("Bad"), `${row.name}: the label stands alone`);
+      for (const use of kit.descendants(ctx.doc.body).filter((e) => e.localName === "use")) assert.doesNotMatch(kit.useId(use), /undefined|null/, row.name);
+    }
+  });
+});
+
+// ---- loading the layer ----
+describe("layer: loading", () => {
+  it("runs a whole round in a bare script context through the document it is given", () => {
+    /** Adversarial where: the layer reaches for `document`, `window`, a timer or `console`, which a
+     *  page that injects the file as a plain script before </body> may not offer the same way, or the
+     *  global export lacks `mount`. */
+    const fs = require("node:fs");
+    const vm = require("node:vm");
+    const sandbox = {};
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(NOTES_PATH, "utf8"), sandbox, { filename: "notes.js" });
+    assert.equal(typeof sandbox.CompassNotes.mount, "function");
+    const doc = new kit.FakeDocument();
+    const root = doc.createElement("div");
+    doc.body.appendChild(root);
+    const host = kit.makeHost();
+    const clock = kit.makeClock(T0, 1000);
+    const layer = sandbox.CompassNotes.mount({ doc, root, host, now: clock.now, measure: () => layerPage(), slide: "s1", goTo() {} });
+    const id = layer.draw({ cardId: "c1", area: AREA.first, kind: "good" });
+    layer.say(id, "hello");
+    assert.equal(host.last("notes").notes[0].messages[0].text, "hello");
+    const send = kit.descendants(doc.body).find((e) => e.localName === "button" && /^Send to Compass/.test(kit.accName(e)));
+    assert.ok(send, "a Send button");
+    send.click();
+    assert.deepEqual(host.of("send")[0].notes, [id]);
+  });
+});
