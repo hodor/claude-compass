@@ -9,8 +9,10 @@ Subcommands:
 - `check TERM...` places each term in `use`, `doubtful`, `not found` or
   `unchecked`.
 
-Every bad input exits 1, before any request is made. A stopped service or a
-spent call budget leaves partial results and exits 0.
+Every bad input exits 1, before any request is made. A term made only of
+punctuation has no phrase to search for: it is named in the output as refused
+and no request is made for it. A stopped service or a spent call budget
+leaves partial results and exits 0.
 """
 
 import argparse
@@ -28,7 +30,9 @@ usage: compass terms <subcommand> [options]
       Semantic Scholar fields of study when it returns them. An ID is a DOI,
       an arXiv id, an OpenAlex work id or a Semantic Scholar id. Rounds
       after the first search the works matching the most widely carried
-      terms and list the new terms they carry. Default rounds: {rounds}.
+      terms, leaving out the broad fields of study, and list the new terms
+      they carry. A paper named twice counts as one seed. Default rounds:
+      {rounds}.
   count TERM [TERM ...] [--max-calls N] [--json]
       Print the number of works carrying each term in title or abstract, and
       the query that ran.
@@ -129,12 +133,16 @@ def _run_grow(args, opener, clock):
     result = termslib.grow(run.client, seeds, options.rounds)
     payload = {"seeds_read": result["seeds_read"],
                "unread": result["unread"],
+               "repeated": result["repeated"],
                "terms": [{**r, "group": termslib.seed_group(r["seeds"])}
                          for r in result["terms"]],
                "grown": result["grown"]}
-    lines = [f"read {result['seeds_read']} of {len(seeds)} seeds"]
+    distinct = result["seeds_read"] + len(result["unread"])
+    lines = [f"read {result['seeds_read']} of {distinct} seeds"]
     for value in result["unread"]:
         lines.append(f"not read: {value}")
+    for value in result["repeated"]:
+        lines.append(f"same paper as an earlier seed: {value}")
     shared = [r for r in payload["terms"] if r["group"] == "use"]
     single = [r for r in payload["terms"] if r["group"] == "doubtful"]
     for heading, rows in (("use (carried by 2 or more seeds)", shared),
@@ -154,10 +162,20 @@ def _run_grow(args, opener, clock):
 
 
 def _terms_from(options, name):
+    """`(terms to ask about, terms refused for having no letter or digit)`."""
     terms = termslib.unique_terms(options.terms)
     if not terms:
         raise UsageError(f"{name} needs at least one term")
-    return terms
+    usable, refused = termslib.split_terms(terms)
+    if not usable:
+        named = ", ".join(repr(t) for t in refused)
+        raise UsageError(f"{name} needs a term with a letter or digit; "
+                         f"refused: {named}")
+    return usable, refused
+
+
+def _refused_lines(refused):
+    return [f"refused (no letter or digit): {term}" for term in refused]
 
 
 def _hits_text(hits):
@@ -166,18 +184,19 @@ def _hits_text(hits):
 
 def _run_count(args, opener, clock):
     options = _parser("count").parse_args(args)
-    terms = _terms_from(options, "count")
+    terms, refused = _terms_from(options, "count")
     run = _Run(opener, clock, options.max_calls, options.json)
     records, stopped = termslib.count_terms(run.client, terms)
     lines = [f"{r['term']} | {_hits_text(r['hits'])} | query {r['query']}"
              for r in records]
-    _emit(run, {"terms": records}, stopped, lines)
+    _emit(run, {"terms": records, "refused": refused}, stopped,
+          lines + _refused_lines(refused))
     return 0
 
 
 def _run_check(args, opener, clock):
     options = _parser("check").parse_args(args)
-    terms = _terms_from(options, "check")
+    terms, refused = _terms_from(options, "check")
     run = _Run(opener, clock, options.max_calls, options.json)
     records, stopped = termslib.check_terms(run.client, terms)
     lines = []
@@ -191,7 +210,8 @@ def _run_check(args, opener, clock):
             if row["keyword"]:
                 note += " | OpenAlex keyword"
             lines.append(f"  {row['term']} | {note}")
-    _emit(run, {"terms": records}, stopped, lines)
+    _emit(run, {"terms": records, "refused": refused}, stopped,
+          lines + _refused_lines(refused))
     return 0
 
 

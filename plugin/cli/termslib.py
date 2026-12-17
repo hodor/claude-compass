@@ -3,8 +3,10 @@ papers, counting their hits and checking that each exists.
 
 - `grow` reads the keywords and topics OpenAlex lists for each seed, and the
   fields of study Semantic Scholar lists when it returns them, and counts how
-  many seeds carry each term. Rounds after the first search the works that
-  match the most widely carried terms and collect the terms those works carry.
+  many seeds carry each term; a paper named more than once is one seed.
+  Rounds after the first search the works that match the most widely carried
+  terms, leaving out the broad fields of study, and collect the terms those
+  works carry.
 - `count` asks OpenAlex how many works carry a term in their title or
   abstract.
 - `check` places each term in a group: `use` (20 or more hits), `doubtful`
@@ -19,6 +21,7 @@ URL or exception text is returned.
 """
 
 import re
+import unicodedata
 import urllib.parse
 
 import citelib
@@ -45,8 +48,10 @@ _SEMANTIC_FIELDS = "externalIds,fieldsOfStudy,s2FieldsOfStudy"
 # --- terms -----------------------------------------------------------------
 
 def normalise_term(value):
-    """A term lower-cased with runs of whitespace reduced to one space."""
-    return re.sub(r"\s+", " ", str(value or "")).strip().lower()
+    """A term in Unicode composed form (NFC), lower-cased, with runs of
+    whitespace reduced to one space."""
+    text = unicodedata.normalize("NFC", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def unique_terms(values):
@@ -61,11 +66,20 @@ def unique_terms(values):
     return found
 
 
+def split_terms(terms):
+    """`(usable, refused)`: `terms` divided into those with at least one
+    letter or digit and those made only of punctuation, which have no phrase
+    to search for."""
+    usable = [t for t in terms if any(ch.isalnum() for ch in t)]
+    refused = [t for t in terms if not any(ch.isalnum() for ch in t)]
+    return usable, refused
+
+
 def search_filter(term):
     """The OpenAlex filter that matches `term` as a phrase in titles and
-    abstracts. A comma or pipe would end the filter value, so each reads as a
-    space."""
-    phrase = re.sub(r'[,|"]', " ", term)
+    abstracts. A comma, pipe, quote or backslash would end the filter value or
+    escape its closing quote, so each reads as a space."""
+    phrase = re.sub(r'[,|"\\]', " ", term)
     phrase = re.sub(r"\s+", " ", phrase).strip()
     return f'title_and_abstract.search:"{phrase}"'
 
@@ -95,13 +109,16 @@ def _names(items):
 
 
 def _openalex_seed(client, ident):
-    """`{doi, keywords, topics}` OpenAlex lists for the work `ident` names,
-    or `None` when OpenAlex gave no record."""
+    """`{id, doi, keywords, topics}` OpenAlex lists for the work `ident`
+    names, or `None` when OpenAlex gave no record."""
     quoted = urllib.parse.quote(ident, safe=":/.")
     body = _openalex_get(client, "/works/" + quoted, {"select": _SEED_SELECT})
     if body is None:
         return None
-    return {"doi": citelib.normalise_doi(body.get("doi")),
+    work_id = body.get("id")
+    work_id = work_id.rstrip("/").rsplit("/", 1)[-1].upper() if isinstance(
+        work_id, str) else ""
+    return {"id": work_id, "doi": citelib.normalise_doi(body.get("doi")),
             "keywords": _names(body.get("keywords")),
             "topics": _names(body.get("topics"))}
 
@@ -130,28 +147,45 @@ def _semantic_seed(client, ident):
 
 def read_seed(client, kind, value):
     """What both services say about one seed: `{"keywords": [...], "topics":
-    [...], "fields": [...], "read": bool}`. A seed one service cannot take
-    directly is asked of that service by the DOI or arXiv id the other
-    service returned."""
-    openalex = semantic = None
-    ident = citelib._service_ident(OPENALEX, kind, value)
-    asked_openalex = ident is not None
-    if asked_openalex:
-        openalex = _openalex_seed(client, ident)
-    ident = citelib._service_ident(SEMANTIC, kind, value)
-    asked_semantic = ident is not None
-    if asked_semantic:
-        semantic = _semantic_seed(client, ident)
-    if not asked_openalex and semantic and semantic["doi"]:
-        openalex = _openalex_seed(client, "doi:" + semantic["doi"])
-    if not asked_semantic and openalex and openalex["doi"]:
-        semantic = _semantic_seed(client, "DOI:" + openalex["doi"])
-    openalex = openalex or {}
-    semantic = semantic or {}
+    [...], "fields": [...], "read": bool, "ids": {...}, "stopped": bool}`.
+    `ids` holds the identifiers (`doi:...`, `openalex:W...`, `arxiv:...`) the
+    services gave for the work. A seed one service cannot take directly is
+    asked of that service by the DOI or arXiv id the other service returned.
+    When the call budget ends partway, `stopped` is true and the fields hold
+    what the earlier requests returned."""
+    found = {"openalex": None, "semantic": None}
+    stopped = False
+    try:
+        ident = citelib._service_ident(OPENALEX, kind, value)
+        asked_openalex = ident is not None
+        if asked_openalex:
+            found["openalex"] = _openalex_seed(client, ident)
+        ident = citelib._service_ident(SEMANTIC, kind, value)
+        asked_semantic = ident is not None
+        if asked_semantic:
+            found["semantic"] = _semantic_seed(client, ident)
+        semantic = found["semantic"]
+        if not asked_openalex and semantic and semantic["doi"]:
+            found["openalex"] = _openalex_seed(client, "doi:" + semantic["doi"])
+        openalex = found["openalex"]
+        if not asked_semantic and openalex and openalex["doi"]:
+            found["semantic"] = _semantic_seed(client, "DOI:" + openalex["doi"])
+    except citelib.BudgetExhausted:
+        stopped = True
+    openalex = found["openalex"] or {}
+    semantic = found["semantic"] or {}
+    ids = set()
+    for label, text in (("doi", openalex.get("doi")),
+                        ("doi", semantic.get("doi")),
+                        ("openalex", openalex.get("id")),
+                        ("arxiv", semantic.get("arxiv"))):
+        if text:
+            ids.add(f"{label}:{text}")
     return {"keywords": openalex.get("keywords", []),
             "topics": openalex.get("topics", []),
             "fields": semantic.get("fields", []),
-            "read": bool(openalex or semantic)}
+            "read": bool(openalex or semantic), "ids": ids,
+            "stopped": stopped}
 
 
 # --- grow ------------------------------------------------------------------
@@ -196,27 +230,41 @@ def _grow_round(client, term, seen_terms):
 def grow(client, seeds, rounds):
     """Grow candidate terms from `seeds`, a list of `(kind, value)`.
 
-    Returns `{"seeds_read": n, "unread": [value...], "terms": [...],
-    "grown": [...], "stopped": bool}`. Each `terms` record has `term`,
-    `seeds` (the number of seeds carrying it) and `sources`; each `grown`
-    record has `term`, `works` (matching works carrying it) and `query` (the
-    term whose search found it).
+    Returns `{"seeds_read": n, "unread": [value...], "repeated": [value...],
+    "terms": [...], "grown": [...], "stopped": bool}`. Every seed lands in
+    exactly one of `seeds_read`, `unread` (no service gave a record, or the
+    call budget ended first) and `repeated` (a paper an earlier seed already
+    named, by the same id or by another id the services tie to it). Each
+    `terms` record has `term`, `seeds` (the number of seeds carrying it) and
+    `sources`; each `grown` record has `term`, `works` (matching works
+    carrying it, summed over every search) and `query` (the first term whose
+    search found it).
     """
     counts, shown, kinds = {}, {}, {}
-    seeds_read, unread, stopped = 0, [], False
-    try:
-        for kind, value in seeds:
-            info = read_seed(client, kind, value)
-            if not info["read"]:
-                unread.append(value)
-                continue
-            seeds_read += 1
-            for key, (display, found_kinds) in _seed_terms(info).items():
-                counts[key] = counts.get(key, 0) + 1
-                shown.setdefault(key, display)
-                kinds.setdefault(key, set()).update(found_kinds)
-    except citelib.BudgetExhausted:
-        stopped = True
+    seeds_read, unread, repeated, stopped = 0, [], [], False
+    asked, known_ids = set(), set()
+    for kind, value in seeds:
+        if (kind, value) in asked:
+            repeated.append(value)
+            continue
+        if stopped:
+            unread.append(value)
+            continue
+        asked.add((kind, value))
+        info = read_seed(client, kind, value)
+        stopped = info["stopped"]
+        if not info["read"]:
+            unread.append(value)
+            continue
+        if info["ids"] & known_ids:
+            repeated.append(value)
+            continue
+        known_ids |= info["ids"]
+        seeds_read += 1
+        for key, (display, found_kinds) in _seed_terms(info).items():
+            counts[key] = counts.get(key, 0) + 1
+            shown.setdefault(key, display)
+            kinds.setdefault(key, set()).update(found_kinds)
 
     terms = [{"term": shown[key], "seeds": counts[key],
               "sources": sorted(kinds[key])} for key in counts]
@@ -228,7 +276,8 @@ def grow(client, seeds, rounds):
         if stopped:
             break
         pool = [normalise_term(r["term"]) for r in terms
-                if normalise_term(r["term"]) not in searched]
+                if "field" not in r["sources"]
+                and normalise_term(r["term"]) not in searched]
         pool += sorted((k for k in grown if k not in searched),
                        key=lambda k: -grown[k][1])
         batch = pool[:GROW_QUERIES_PER_ROUND]
@@ -238,13 +287,12 @@ def grow(client, seeds, rounds):
             searched.add(key)
             display = shown.get(key) or grown[key][0]
             try:
-                result = _grow_round(client, display, set(counts) | set(grown))
+                found = _grow_round(client, display, set(counts))
             except citelib.BudgetExhausted:
                 stopped = True
                 break
-            if result is None:
+            if found is None:
                 continue
-            found = result
             for new_key, (name, works) in found.items():
                 entry = grown.setdefault(new_key, [name, 0, display])
                 entry[1] += works
@@ -252,8 +300,8 @@ def grow(client, seeds, rounds):
     grown_records = [{"term": name, "works": works, "query": query}
                      for name, works, query in grown.values()]
     grown_records.sort(key=lambda r: (-r["works"], normalise_term(r["term"])))
-    return {"seeds_read": seeds_read, "unread": unread, "terms": terms,
-            "grown": grown_records, "stopped": stopped}
+    return {"seeds_read": seeds_read, "unread": unread, "repeated": repeated,
+            "terms": terms, "grown": grown_records, "stopped": stopped}
 
 
 # --- count and check -------------------------------------------------------
@@ -275,15 +323,15 @@ def is_keyword(client, term):
     """Whether OpenAlex holds `term` as a keyword: a keyword whose name equals
     the term once case and spacing are set aside. A keyword that only shares
     words with the term does not count. `None` when the service gave no
-    answer."""
+    answer or an answer without a list of keywords."""
     body = _openalex_get(client, "/keywords", {
         "search": term, "per-page": str(KEYWORD_PAGE)})
-    if body is None:
+    results = body.get("results") if body else None
+    if not isinstance(results, list):
         return None
     wanted = normalise_term(term)
     return any(normalise_term(item.get("display_name")) == wanted
-               for item in body.get("results") or []
-               if isinstance(item, dict))
+               for item in results if isinstance(item, dict))
 
 
 def count_terms(client, terms):
