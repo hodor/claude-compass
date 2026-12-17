@@ -582,18 +582,23 @@ def _card_svg(shapes):
         f"{_shapes_markup(shapes)}</svg>")
 
 
+def _symbol_markup(name, shapes):
+    """The sprite's `<symbol>` of one icon, from its first tag to its last."""
+    lines = [f'<symbol id="{name}" viewBox="0 0 24 24" fill="none" '
+             'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+             'stroke-linejoin="round">']
+    lines += [f"    {_shape_markup(tag, attributes)}"
+              for tag, attributes in shapes]
+    lines.append("  </symbol>")
+    return "\n".join(lines)
+
+
 def _sprite(notice, drawings):
     lines = [f"<!--\n{_xml_comment_text(notice)}\n-->",
              '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" '
              'aria-hidden="true" focusable="false">']
     for name, shapes in drawings:
-        lines.append(
-            f'  <symbol id="{name}" viewBox="0 0 24 24" fill="none" '
-            'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
-            'stroke-linejoin="round">')
-        lines += [f"    {_shape_markup(tag, attributes)}"
-                  for tag, attributes in shapes]
-        lines.append("  </symbol>")
+        lines.append(f"  {_symbol_markup(name, shapes)}")
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -828,16 +833,56 @@ def _icon_entry(meaning):
     return entry
 
 
+_SYMBOL_BLOCK = re.compile(r'<symbol id="([^"]*)".*?</symbol>', re.S)
+
+
+def _sprite_symbols(text):
+    return {found.group(1): found.group(0)
+            for found in _SYMBOL_BLOCK.finditer(text)}
+
+
+def _symbol_problem(icon, symbols):
+    """Why the sprite's symbol for the icon file `icon` is missing or does
+    not draw the svg file, or None."""
+    name = _file_id(icon)
+    if name not in symbols:
+        return (f"{SPRITE_FILE.name} has no symbol {name} for {icon}; "
+                "run `compass icons build`")
+    drawing = _read_shapes(Path(DEFAULT_LIST).parent / SVG_FOLDER / icon)
+    if symbols[name] != _symbol_markup(name, drawing):
+        return (f"{SPRITE_FILE.name} draws {name} differently from {icon}; "
+                "run `compass icons build`")
+    return None
+
+
 def icon_id(meaning):
     """The sprite symbol id of a meaning, or None for a meaning shown as its
-    word alone. Raises LookupError for an id the list does not hold."""
+    word alone. Raises LookupError for an id the list does not hold and
+    IconBuildError when the sprite lacks the icon's symbol or draws it
+    differently from its svg file."""
     icon = _icon_entry(meaning).get("icon")
-    return _file_id(icon) if icon else None
+    if not icon:
+        return None
+    problem = _symbol_problem(icon, _sprite_symbols(_read_lf(SPRITE_FILE)))
+    if problem:
+        raise IconBuildError(problem)
+    return _file_id(icon)
 
 
 def sprite():
-    """The built sprite: one `<symbol>` per icon, to embed once in a page."""
-    return _read_lf(SPRITE_FILE)
+    """The built sprite: one `<symbol>` per icon, to embed once in a page.
+    Raises IconBuildError when the file cannot be read, holds no symbol, or
+    lacks or mis-draws the symbol of an icon file of the list."""
+    text = _read_lf(SPRITE_FILE)
+    symbols = _sprite_symbols(text)
+    if not symbols:
+        raise IconBuildError(f"{SPRITE_FILE.name} holds no symbol; "
+                             "run `compass icons build`")
+    for icon in _icon_files(_meaning_table().values()):
+        problem = _symbol_problem(icon, symbols)
+        if problem:
+            raise IconBuildError(problem)
+    return text
 
 
 def _size_value(size):
@@ -892,21 +937,36 @@ def _sheet_sizes(sizes):
 
 def _sheet_colors(colors):
     merged = {theme: dict(DEFAULT_COLORS[theme]) for theme in THEMES}
+    if colors is not None and not isinstance(colors, dict):
+        raise ValueError(f"colors must map a half to its colours, "
+                         f"not {colors!r}")
     for theme, pair in (colors or {}).items():
         if theme not in merged:
             raise ValueError(f"no half named {theme!r}")
+        if not isinstance(pair, dict):
+            raise ValueError(f"the {theme} half's colours must be a map of "
+                             f"foreground and background, not {pair!r}")
+        unknown = sorted(set(pair) - set(DEFAULT_COLORS[theme]), key=str)
+        if unknown:
+            raise ValueError(f"the {theme} half has no colour "
+                             f"{unknown[0]!r}; use foreground or background")
         merged[theme].update(pair)
     for pair in merged.values():
         contrast_ratio(pair["foreground"], pair["background"])
     return merged
 
 
+def _attribute(value):
+    return html.escape(value, quote=True)
+
+
 def _icon_svg(entry, size, scale):
     drawn = size * scale
-    return (f'<svg data-icon="{entry["id"]}" data-size="{size}" '
-            f'data-scale="{scale}" width="{drawn}" height="{drawn}" '
+    return (f'<svg data-icon="{_attribute(entry["id"])}" '
+            f'data-size="{size}" data-scale="{scale}" '
+            f'width="{drawn}" height="{drawn}" '
             'aria-hidden="true" focusable="false">'
-            f'<use href="#{_file_id(entry["icon"])}"/></svg>')
+            f'<use href="#{_attribute(_file_id(entry["icon"]))}"/></svg>')
 
 
 def _column_label(size, scale):
@@ -960,7 +1020,7 @@ def _guess_half(theme, pair, entries, columns, shuffler):
             f'<span class="size">{_column_label(size, scale)}</span>'
             f'<input type="text" autocomplete="off" spellcheck="false" '
             f'aria-label="Your guess" data-half="{theme}" '
-            f'data-meaning="{entry["id"]}" data-size="{size}" '
+            f'data-meaning="{_attribute(entry["id"])}" data-size="{size}" '
             f'data-scale="{scale}"/></li>')
     return (f'<section class="half" data-theme="{theme}">'
             f'<h2>{theme.capitalize()}</h2>'
@@ -1008,31 +1068,60 @@ def build_sheet(guess=False, sizes=None, colors=None):
         lambda found: fills[found.group(1) or found.group(2)], template)
 
 
-def save_guesses(folder, answers):
-    """Write `answers` to a new file in `folder`, one file per sitting, and
-    return its path. Each answer carries its meaning, size, scale and guess;
-    nothing is written when one is incomplete."""
+SHEET_SCALES = (1, 2)
+ANSWER_KEYS = ("meaning", "size", "scale", "guess")
+
+
+def _answer_meaning(meaning):
+    """Raise unless `meaning` names a meaning with an icon, the things a
+    guess page draws."""
+    entry = _meaning_table().get(meaning)
+    if entry is None:
+        raise ValueError(f"no meaning {meaning!r} in the icon list")
+    if not entry.get("icon"):
+        raise ValueError(f"meaning {meaning!r} has no icon, so no guess "
+                         "page draws it")
+
+
+def checked_answers(answers):
+    """The answers as rows of meaning, size, scale, guess and, when given,
+    theme. Raises ValueError or TypeError at the first answer that cannot be
+    placed on a drawn icon, and for a sitting with no answer."""
+    if not isinstance(answers, (list, tuple)) or not answers:
+        raise ValueError("a sitting needs at least one answer")
     rows = []
     for answer in answers:
         if not isinstance(answer, dict):
             raise TypeError(f"an answer must be a mapping, not {answer!r}")
-        for key in ("meaning", "size", "scale", "guess"):
+        for key in ANSWER_KEYS:
             if key not in answer:
                 raise ValueError(f"answer {answer!r} has no {key}")
         if not isinstance(answer["meaning"], str) or not answer["meaning"]:
             raise ValueError(f"answer meaning must be text: {answer!r}")
-        _size_value(answer["size"])
-        _size_value(answer["scale"])
+        _answer_meaning(answer["meaning"])
+        if _size_value(answer["size"]) > LARGEST_SHEET_SIZE:
+            raise ValueError(f"answer size must be {LARGEST_SHEET_SIZE} or "
+                             f"less: {answer!r}")
+        if _size_value(answer["scale"]) not in SHEET_SCALES:
+            raise ValueError(f"answer scale must be one of {SHEET_SCALES}: "
+                             f"{answer!r}")
         if not isinstance(answer["guess"], str):
             raise ValueError(f"answer guess must be text: {answer!r}")
-        row = {key: answer[key]
-               for key in ("meaning", "size", "scale", "guess")}
+        row = {key: answer[key] for key in ANSWER_KEYS}
         if "theme" in answer:
             if answer["theme"] not in THEMES:
                 raise ValueError(f"answer theme must be one of {THEMES}: "
                                  f"{answer!r}")
             row["theme"] = answer["theme"]
         rows.append(row)
+    return rows
+
+
+def save_guesses(folder, answers):
+    """Write `answers` to a new file in `folder`, one file per sitting, and
+    return its path. Each answer carries its meaning, size, scale and guess;
+    nothing is written when one cannot be placed on a drawn icon."""
+    rows = checked_answers(answers)
     moment = datetime.datetime.now(datetime.timezone.utc)
     text = json.dumps({"saved": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
                        "answers": rows}, indent=2, ensure_ascii=False) + "\n"

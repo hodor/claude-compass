@@ -6,7 +6,7 @@
 <title><!--@title@--></title>
 <style>
 /*@colors@*/
-:root { color-scheme: light dark; --page: #e4e5ea; --ink: #14161c; --quiet: #5b6070; --pass: #0f7a3d; --fail: #c4202e; }
+:root { color-scheme: dark; --page: #0c0d11; --ink: #eceef4; --quiet: #a4a9ba; --pass: #0f7a3d; --fail: #c4202e; --pass-text: #5fd68f; --bar: #1a1d26; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 2.5rem clamp(1rem, 4vw, 3rem) 4rem; background: var(--page); color: var(--ink); font: 16px/1.45 system-ui, "Segoe UI", sans-serif; }
 header { max-width: 72rem; margin: 0 auto 2rem; }
@@ -36,11 +36,13 @@ svg[data-icon] { color: var(--fg); display: block; flex: none; }
 .contrast[data-contrast-status="pass"] .verdict { background: var(--pass); }
 .contrast[data-contrast-status="fail"] .verdict { background: var(--fail); }
 .floor { opacity: .55; }
-.bar { max-width: 72rem; margin: 2rem auto 0; display: none; align-items: center; gap: 1rem; padding: 1rem 1.25rem; border-radius: .75rem; background: #fff; box-shadow: 0 1px 2px #0003; position: sticky; bottom: 1rem; }
+.bar { max-width: 72rem; margin: 2rem auto 0; display: none; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; padding: 1rem 1.25rem; border-radius: .75rem; background: var(--bar); color: var(--ink); box-shadow: 0 0 0 1px #ffffff26, 0 8px 24px #0006; position: sticky; bottom: 1rem; }
 body[data-mode="guess"] .bar { display: flex; }
-.bar button { font: inherit; font-weight: 600; padding: .5rem 1.25rem; border-radius: .5rem; border: 0; background: #14161c; color: #fff; cursor: pointer; }
+.bar button { font: inherit; font-weight: 600; padding: .5rem 1.25rem; border-radius: .5rem; border: 0; background: var(--ink); color: var(--page); cursor: pointer; }
 .bar .count { color: var(--quiet); }
-.bar .saved { color: var(--pass); font-weight: 600; }
+.bar .saved { color: var(--pass-text); font-weight: 600; }
+.bar .next { flex-basis: 100%; margin: 0; color: var(--quiet); font-size: .95rem; }
+.bar .next code { color: var(--ink); font: 600 .95em ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 </style>
 </head>
 <body data-mode="<!--@mode@-->">
@@ -56,6 +58,7 @@ body[data-mode="guess"] .bar { display: flex; }
 <button type="button" id="save">Save answers</button>
 <span class="count" id="count"></span>
 <span class="saved" id="saved"></span>
+<p class="next" id="next">After you save, run this in your project: <code>compass icons guesses icon-guesses-&lt;time&gt;.json</code></p>
 </div>
 <script>
 (function () {
@@ -63,6 +66,7 @@ body[data-mode="guess"] .bar { display: flex; }
   if (!inputs.length) { return; }
   var count = document.getElementById("count");
   var saved = document.getElementById("saved");
+  var next = document.getElementById("next");
   function stamp(date) {
     function two(n) { return (n < 10 ? "0" : "") + n; }
     return date.getFullYear() + two(date.getMonth() + 1) + two(date.getDate()) + "T" +
@@ -94,6 +98,7 @@ body[data-mode="guess"] .bar { display: flex; }
     link.click();
     link.remove();
     saved.textContent = "Saved as " + link.download;
+    next.innerHTML = "Now run this in your project, and give it the path of the saved file <code>compass icons guesses " + link.download + "</code>";
   });
 })();
 </script>
