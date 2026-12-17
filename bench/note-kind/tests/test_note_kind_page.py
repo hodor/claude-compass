@@ -105,14 +105,16 @@ def test_every_note_gets_four_exclusive_choices_the_scorer_accepts_and_hostile_t
         assert forbidden not in page, forbidden
 
 
-def test_the_page_saves_labels_as_one_object_keyed_by_note_id_under_the_name_the_steps_use(tmp_path):
+def test_the_page_saves_labels_and_comments_as_one_object_under_the_name_the_steps_use(tmp_path):
     """Adversarial where: the saved file is a list or holds the note text, is
     saved under another name than the one the steps tell the human to look for,
-    or is offered with notes still open."""
+    or is offered with notes still unfinished."""
     _, page = build(tmp_path, make_notes("g", 30))
     assert 'link.download = "labels.json"' in page
-    assert "out[id] = labels[id]" in page
-    assert "if (open) { show(firstOpen() + 1); return; }" in page
+    assert "var out = {labels: {}, comments: {}};" in page
+    assert "out.labels[id] = labels[id]" in page
+    assert "out.comments[id] = comments[id].trim()" in page
+    assert "if (firstUnfinished() >= 0) { show(firstUnfinished() + 1); return; }" in page
     assert "JSON.stringify(out, null, 2)" in page
 
 

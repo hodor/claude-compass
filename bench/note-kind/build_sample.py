@@ -83,6 +83,12 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .choice.on .ic, .choice.on .word, .choice.on .why { color:#0f1115; }
 .choice.on .key { background:#0f1115; color:var(--c); }
 .choice.on .word::after { content:" \\2713"; }
+.say { display:block; margin-top:22px; }
+.say .cmt-label { display:block; color:var(--muted); font-size:15px; margin-bottom:6px; }
+.say.need .cmt-label { color:#ff8a8a; font-weight:700; }
+.cmt { display:block; width:100%; min-height:4.2em; resize:vertical; background:var(--raise); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font:inherit; font-size:18px; line-height:1.4; }
+.cmt:focus { outline:3px solid #e8eaf0; outline-offset:2px; }
+.say.need .cmt { border:2px solid #ee5253; }
 .c-research { --c:#2e86de; } .c-idea { --c:#feca57; } .c-instruction { --c:#10ac84; } .c-correction { --c:#ee5253; }
 .bar { display:flex; height:34px; border-radius:10px; overflow:hidden; background:var(--line); margin:22px 0 18px; }
 .bar .seg { background:var(--c); flex:0 0 0; }
@@ -91,7 +97,7 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .legend li { display:flex; align-items:center; gap:10px; background:var(--panel); border:1px solid var(--line); border-left:5px solid var(--c); border-radius:10px; padding:10px 14px; }
 .legend .ic { width:24px; height:24px; color:var(--c); flex:none; }
 .legend .n { margin-left:auto; font-size:22px; }
-.legend .c-open { --c:#596070; }
+.legend .c-open, .legend .c-sum { --c:#596070; }
 .ic { fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .note-line { color:var(--muted); font-size:15px; margin:14px 0 0; }
 #status { color:var(--warn); margin-left:14px; font-size:16px; }
@@ -102,6 +108,8 @@ fieldset p { clear:both; margin:0 0 26px; font-size:28px; line-height:1.4; white
 .strip { flex:1 1 320px; display:flex; flex-wrap:wrap; gap:4px; }
 .cell { flex:1 1 20px; min-width:20px; height:28px; padding:0; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--muted); font-size:12px; cursor:pointer; }
 .cell[data-l] { background:var(--c); border-color:var(--c); color:#0f1115; font-weight:700; }
+.cell.need { min-width:34px; background-image:repeating-linear-gradient(135deg, #0f1115 0 3px, transparent 3px 7px); }
+.cell.need::after { content:"!"; }
 .cell.here { outline:3px solid #e8eaf0; outline-offset:1px; }
 .count { color:var(--muted); font-size:14px; min-width:8rem; text-align:right; }
 .key-hint { max-width:60rem; margin:8px auto 0; color:var(--muted); font-size:13px; }
@@ -131,6 +139,8 @@ SCRIPT = """
   var ids = cards.map(function (card) { return card.dataset.id; });
   var kinds = ["needs research", "idea", "instruction", "correction"];
   var pos = 0;
+  var PLAIN_LABEL = "Your comment for Compass (optional)";
+  var NEED_LABEL = "What needs to be corrected? (required)";
 
   function hash(text) {
     var h = 5381;
@@ -138,6 +148,7 @@ SCRIPT = """
     return h.toString(36);
   }
   var storeKey = "note-kind-labels-" + hash(ids.join("\\n"));
+  var commentKey = storeKey + "-comments";
 
   function load() {
     try {
@@ -151,56 +162,119 @@ SCRIPT = """
   }
   var labels = load();
 
+  function loadComments() {
+    try {
+      var saved = JSON.parse(localStorage.getItem(commentKey) || "{}");
+      var kept = {};
+      ids.forEach(function (id) {
+        if (typeof saved[id] === "string") { kept[id] = saved[id]; }
+      });
+      return kept;
+    } catch (error) { return {}; }
+  }
+  var comments = loadComments();
+
   function store() {
     try { localStorage.setItem(storeKey, JSON.stringify(labels)); } catch (error) { }
   }
 
-  function firstOpen() {
-    for (var i = 0; i < total; i += 1) { if (!labels[ids[i]]) { return i; } }
+  function storeComments() {
+    try { localStorage.setItem(commentKey, JSON.stringify(comments)); } catch (error) { }
+  }
+
+  function hasText(id) { return (comments[id] || "").trim() !== ""; }
+
+  function needsText(id) { return labels[id] === "correction" && !hasText(id); }
+
+  function unfinished(id) { return !labels[id] || needsText(id); }
+
+  function firstUnfinished() {
+    for (var i = 0; i < total; i += 1) { if (unfinished(ids[i])) { return i; } }
     return -1;
+  }
+
+  function boxOf(index) { return cards[index].querySelector("textarea"); }
+
+  function autosize(box) {
+    box.style.height = "auto";
+    if (box.scrollHeight > 0) { box.style.height = box.scrollHeight + 2 + "px"; }
   }
 
   function paintCell(index) {
     var cell = cells[index];
-    var label = labels[ids[index]];
+    var id = ids[index];
+    var label = labels[id];
+    var need = needsText(id);
     if (label) {
       cell.dataset.l = label;
-      cell.className = "cell c-" + slug(label);
+      cell.className = "cell c-" + slug(label) + (need ? " need" : "");
     } else {
       delete cell.dataset.l;
       cell.className = "cell";
     }
-    cell.setAttribute("aria-label", "Note " + (index + 1) + ", " + (label || "not labelled"));
+    cell.title = need ? "needs text" : "";
+    cell.setAttribute(
+      "aria-label",
+      "Note " + (index + 1) + ", " + (label || "not labelled") + (need ? ", needs text" : "")
+    );
+    if (index === pos - 1) { cell.classList.add("here"); }
   }
 
   function slug(label) { return label === "needs research" ? "research" : label; }
 
   function paintCard(index) {
     var card = cards[index];
-    var label = labels[ids[index]];
+    var id = ids[index];
+    var label = labels[id];
     [].forEach.call(card.querySelectorAll("input"), function (input) {
       input.checked = input.value === label;
       input.parentNode.classList.toggle("on", input.checked);
     });
+    var need = label === "correction";
+    var box = boxOf(index);
+    var say = box.parentNode;
+    say.classList.toggle("need", need && !hasText(id));
+    say.querySelector(".cmt-label").textContent = need ? NEED_LABEL : PLAIN_LABEL;
+    box.required = need;
+    box.setAttribute("aria-required", need ? "true" : "false");
+    var text = comments[id] || "";
+    if (box.value !== text) { box.value = text; }
+    autosize(box);
+  }
+
+  function paintCount() {
+    var labelled = ids.filter(function (id) { return labels[id]; }).length;
+    var waiting = ids.filter(needsText).length;
+    count.textContent = labelled + " of " + total + " labelled" + (waiting ? ", " + waiting + " need text" : "");
   }
 
   function paintDone() {
     var tally = {};
     kinds.forEach(function (kind) { tally[kind] = 0; });
     var open = 0;
-    ids.forEach(function (id) { if (labels[id]) { tally[labels[id]] += 1; } else { open += 1; } });
+    var waiting = 0;
+    var commented = 0;
+    ids.forEach(function (id) {
+      if (labels[id]) { tally[labels[id]] += 1; } else { open += 1; }
+      if (needsText(id)) { waiting += 1; }
+      if (hasText(id)) { commented += 1; }
+    });
+    var unfinishedCount = open + waiting;
     [].forEach.call(document.querySelectorAll("[data-count]"), function (node) {
       var kind = node.dataset.count;
-      node.textContent = kind === "open" ? open : tally[kind];
+      if (kind === "open") { node.textContent = open; }
+      else if (kind === "needtext") { node.textContent = waiting; }
+      else if (kind === "commented") { node.textContent = commented; }
+      else { node.textContent = tally[kind]; }
     });
     [].forEach.call(document.querySelectorAll(".seg"), function (seg) {
       var kind = seg.dataset.kind;
       seg.style.flexGrow = kind === "open" ? open : tally[kind];
       seg.style.flexBasis = "0";
     });
-    document.getElementById("save").textContent = open ? "Go to the first open note" : "Save labels";
-    status.textContent = open ? open + " notes still open" : "";
-    document.getElementById("done-title").textContent = open ? "Nearly done" : "All " + total + " notes labelled";
+    document.getElementById("save").textContent = unfinishedCount ? "Go to the first note not finished" : "Save labels";
+    status.textContent = unfinishedCount ? unfinishedCount + " notes not finished" : "";
+    document.getElementById("done-title").textContent = unfinishedCount ? "Nearly done" : "All " + total + " notes labelled";
   }
 
   function show(target) {
@@ -212,11 +286,18 @@ SCRIPT = """
     cells.forEach(function (cell, index) { cell.classList.toggle("here", index === pos - 1); });
     if (pos >= 1 && pos <= total) { paintCard(pos - 1); }
     if (pos === total + 1) { paintDone(); }
-    var labelled = ids.filter(function (id) { return labels[id]; }).length;
-    count.textContent = labelled + " of " + total + " labelled";
+    paintCount();
     back.disabled = pos === 0;
     next.disabled = pos === total + 1;
     window.scrollTo(0, 0);
+  }
+
+  function advance() {
+    if (pos >= 1 && pos <= total && needsText(ids[pos - 1])) {
+      boxOf(pos - 1).focus();
+      return;
+    }
+    show(pos + 1);
   }
 
   function pick(kind) {
@@ -225,43 +306,63 @@ SCRIPT = """
     labels[ids[index]] = kind;
     store();
     paintCell(index);
-    show(pos + 1);
+    if (kind === "correction") {
+      paintCard(index);
+      paintCount();
+      boxOf(index).focus();
+    } else {
+      show(pos + 1);
+    }
   }
 
-  cards.forEach(function (card) {
+  cards.forEach(function (card, index) {
     [].forEach.call(card.querySelectorAll("input"), function (input) {
       input.addEventListener("click", function () { pick(input.value); });
+    });
+    boxOf(index).addEventListener("input", function () {
+      comments[ids[index]] = boxOf(index).value;
+      storeComments();
+      paintCell(index);
+      paintCard(index);
+      paintCount();
     });
   });
   cells.forEach(function (cell, index) {
     cell.addEventListener("click", function () { show(index + 1); });
   });
   back.addEventListener("click", function () { show(pos - 1); });
-  next.addEventListener("click", function () { show(pos + 1); });
+  next.addEventListener("click", advance);
   start.addEventListener("click", function () {
-    var open = firstOpen();
+    var open = firstUnfinished();
     show(open < 0 ? total + 1 : open + 1);
   });
 
   document.addEventListener("keydown", function (event) {
     if (event.ctrlKey || event.metaKey || event.altKey) { return; }
     var key = event.key;
+    if (event.target && event.target.tagName === "TEXTAREA") {
+      if (key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        advance();
+      }
+      return;
+    }
     if (key >= "1" && key <= "4") {
       if (pos >= 1 && pos <= total) { event.preventDefault(); pick(kinds[Number(key) - 1]); }
     } else if (key === "ArrowRight" || key === "PageDown") {
-      event.preventDefault(); show(pos + 1);
+      event.preventDefault(); advance();
     } else if (key === "ArrowLeft" || key === "PageUp") {
       event.preventDefault(); show(pos - 1);
     }
   });
 
   document.getElementById("save").addEventListener("click", function () {
-    var out = {};
-    var open = 0;
+    var out = {labels: {}, comments: {}};
     ids.forEach(function (id) {
-      if (labels[id]) { out[id] = labels[id]; } else { open += 1; }
+      if (labels[id]) { out.labels[id] = labels[id]; }
+      if (hasText(id)) { out.comments[id] = comments[id].trim(); }
     });
-    if (open) { show(firstOpen() + 1); return; }
+    if (firstUnfinished() >= 0) { show(firstUnfinished() + 1); return; }
     var link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], {type: "application/json"}));
     link.download = "labels.json";
@@ -270,7 +371,7 @@ SCRIPT = """
   });
 
   for (var i = 0; i < total; i += 1) { paintCell(i); }
-  if (Object.keys(labels).length) { start.textContent = "Continue"; }
+  if (Object.keys(labels).length || Object.keys(comments).length) { start.textContent = "Continue"; }
   show(0);
   start.focus();
 }());
@@ -320,7 +421,7 @@ PAGE = """<!DOCTYPE html>
 <button class="step" id="next" type="button">Next</button>
 <span class="count" id="count"></span>
 </div>
-<div class="key-hint">Keys 1 to 4 pick a label and move on. Arrow keys go back and forward. Your picks are kept in this browser.</div>
+<div class="key-hint">Keys 1 to 4 pick a label and move on, except correction, which waits for your text. Enter in the comment box moves on. Arrow keys go back and forward. Your picks and comments are kept in this browser.</div>
 </div>
 <script>@@SCRIPT@@</script>
 </body>
@@ -333,6 +434,7 @@ NOTE = """<fieldset data-id="{id}">
 <div class="choices">
 {choices}
 </div>
+<label class="say"><span class="cmt-label">Your comment for Compass (optional)</span><textarea class="cmt" rows="3"></textarea></label>
 </fieldset>"""
 
 CHOICE = (
@@ -430,7 +532,11 @@ def render_page(notes):
         f'<li class="c-{CHOICE_INFO[c][0]}">{icon(CHOICE_INFO[c][0])}<span>{c}</span>'
         f'<b class="n" data-count="{c}">0</b></li>'
         for c in CHOICES
-    ) + '\n<li class="c-open"><span>not labelled yet</span><b class="n" data-count="open">0</b></li>'
+    ) + (
+        '\n<li class="c-open"><span>not labelled yet</span><b class="n" data-count="open">0</b></li>'
+        '\n<li class="c-sum"><span>corrections without text</span><b class="n" data-count="needtext">0</b></li>'
+        '\n<li class="c-sum"><span>notes with a comment</span><b class="n" data-count="commented">0</b></li>'
+    )
     values = {
         "CSS": CSS,
         "SCRIPT": SCRIPT,

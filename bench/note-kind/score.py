@@ -5,6 +5,11 @@ A note carries one of four labels from the human: "needs research", "idea",
 "no research" or "unsure" (handed to the human). Compass's decision is
 two-way, so a call is compared with the label as research versus not.
 
+The labels file is one of two shapes: the flat object of note id to label, or
+{"labels": {note id: label}, "comments": {note id: text}}. Only the labels
+score a method. The comments are the human's private words: they are read
+only to check that every correction has one, and are never printed.
+
 A method passes when it was run twice and, in both runs, it calls research every note labelled needs research
 and calls research none of the notes labelled idea. Calls on instructions and
 corrections, and notes sent to the human as unsure, do not fail a method; they
@@ -36,6 +41,42 @@ def _read_json(path):
     return json.loads(
         Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_no_repeated_keys
     )
+
+
+def read_labels(path):
+    """The note id to label object of a labels file, in either of its two shapes.
+
+    In the shape with "labels" and "comments", every note labelled correction
+    must carry a comment that is not blank. The error text names note ids only,
+    never a comment.
+    """
+    return labels_of(_read_json(path))
+
+
+def labels_of(data):
+    """The note id to label object held by parsed labels JSON, in either shape."""
+    if not isinstance(data, dict) or not isinstance(data.get("labels"), dict):
+        return data
+    extra = sorted(set(data) - {"labels", "comments"})
+    if extra:
+        raise ValueError(f"labels file holds an unknown key: {', '.join(extra)}")
+    labels = data["labels"]
+    comments = data.get("comments", {})
+    if not isinstance(comments, dict):
+        raise ValueError("comments must be a JSON object of note id to text")
+    for note_id, text in comments.items():
+        if not isinstance(text, str):
+            raise ValueError(f"note {note_id}: comment is not text")
+        if note_id not in labels:
+            raise ValueError(f"comment for a note that is not labelled: {note_id}")
+    bare = [
+        note_id
+        for note_id, label in labels.items()
+        if label == "correction" and not comments.get(note_id, "").strip()
+    ]
+    if bare:
+        raise ValueError(f"correction without a comment: {', '.join(bare)}")
+    return labels
 
 
 def _check(gold, calls):
@@ -158,7 +199,7 @@ def _main(argv=None):
         "--cost-order", default="claude,second,both", help="methods, cheapest first"
     )
     args = parser.parse_args(argv)
-    gold = _read_json(args.labels)
+    gold = read_labels(args.labels)
     by_method = _read_json(args.calls)
     if not isinstance(by_method, dict):
         raise ValueError("calls must be a JSON object of method name to runs")
