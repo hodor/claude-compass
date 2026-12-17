@@ -18,6 +18,8 @@ Subcommands:
   `--guess` hides the words, shuffles the icons and offers an input per
   icon; `--sizes` replaces the sizes, each at 1x and 2x. Without `--out` the
   page lands in the project's `.compass/tmp/` folder.
+- `probe` prints every candidate terminal character between two bars, one
+  line each, so a host can be checked by eye.
 - `guesses <file>` reads the answers file a guess page downloads, checks
   every answer against the icon list and stores it as one new file under the
   project's `.compass/meta/icon-guesses/`. A damaged file exits 1 and stores
@@ -55,6 +57,9 @@ usage: compass icons <subcommand> [file ...]
       numbers), each shown at 1x and 2x. --out names the page. --no-open
       leaves the browser alone. Without --out the page is written under
       .compass/tmp/ of the project.
+  probe
+      Print every candidate terminal character between two bars, one line
+      each, to see how this terminal draws them.
   guesses <file>
       Store the answers file a guess page downloaded (icon-guesses-*.json)
       under .compass/meta/icon-guesses/, one file per sitting, after
@@ -235,6 +240,12 @@ def _sheet(args):
     return 0
 
 
+def _probe():
+    for line in iconlib.probe_lines():
+        sys.stdout.write(line + "\n")
+    return 0
+
+
 def run(args):
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(USAGE)
@@ -247,6 +258,8 @@ def run(args):
         return _build(args[1:])
     if args[0] == "sheet":
         return _sheet(args[1:])
+    if args[0] == "probe":
+        return _probe()
     if args[0] == "guesses":
         return _guesses(args[1:])
     sys.stderr.write(f"compass icons: unknown subcommand {args[0]}\n{USAGE}")
