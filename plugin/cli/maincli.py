@@ -84,6 +84,8 @@ COMMAND_SPECS = [
     ("cache", "Report how well Claude Code's prompt cache served the project's sessions: first-request and whole-session hit, first differing block, cache writes; --all-compass, --days N, --json, --save [FILE], --compare FILE."),
     ("retention","Report the effective cleanupPeriodDays (how long Claude Code keeps sessions); --set N writes it to the user's settings.json."),
     ("session-state", "Automatic step around a compaction, and the handoff's mechanical sections: print the session's open tasks, files touched, decisions and git state, built from the transcript, vault and git with no model call."),
+    ("citations", "follow | view | rank - follow seeds backward and forward on OpenAlex and Semantic Scholar into an append-only record file that keeps each work's path and both services' counts, view one row per work, and rank by relevance, normalised percentile, then year; stops cleanly at a call budget or a 429."),
+    ("terms", "Grow, count and check candidate field words for a research search."),
 ]
 
 
