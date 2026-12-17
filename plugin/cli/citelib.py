@@ -1413,8 +1413,10 @@ _ARXIV_NS = "{http://arxiv.org/schemas/atom}"
 
 
 def parse_atom_feed(raw):
-    """The records of an arXiv Atom feed, in feed order. An entry without an
-    `/abs/` id (the one-entry feed arXiv sends as an error) is skipped.
+    """The records of an arXiv Atom feed, in feed order. An entry's year is
+    its first posting (`published`); the year of its latest version
+    (`updated`) is one of its `years`. An entry without an `/abs/` id
+    (the one-entry feed arXiv sends as an error) is skipped.
     Raises `ValueError` for text that is not an Atom feed."""
     try:
         root = ElementTree.fromstring(raw)
@@ -1428,10 +1430,11 @@ def parse_atom_feed(raw):
         authors = [_author(name=a.findtext(_ATOM + "name"))
                    for a in entry.findall(_ATOM + "author")]
         published = entry.findtext(_ATOM + "published") or ""
+        updated = entry.findtext(_ATOM + "updated") or ""
         records.append(_record(
             entry.findtext(_ATOM + "title") or "", authors, published[:4], "",
             entry.findtext(_ARXIV_NS + "doi") or "",
-            ident.split("/abs/", 1)[1], ARXIV))
+            ident.split("/abs/", 1)[1], ARXIV, [updated.strip()[:4]]))
     return records
 
 
@@ -1615,8 +1618,39 @@ _UUID = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
                    r"[0-9a-f]{12})(?:\.[0-9a-z]{1,8})?$", re.I)
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
 _YEAR_AT = re.compile(
-    r"(?<![\d.])(?:19|20)\d{2}(?!\d)(?=\s*(?:[.,;:)\]]|$)|\s+" + _MONTH +
+    r"(?<![\d.])(?:19|20)\d{2}(?!\d)(?=\s*(?:[.,;:()\]]|$)|\s+" + _MONTH +
     r"\b)")
+_DISOWNED = re.compile(
+    r"\b(?:not\s+resolv\w*|wrong|incorrect|superseded|earlier|retracted|"
+    r"corrected)\b", re.I)
+
+
+def _find_year(text):
+    """The first year of `text` written outside parentheses, else the first
+    one anywhere; `None` when it holds none."""
+    found = list(_YEAR_AT.finditer(text))
+    return next((m for m in found if _count_open_parens(text, m.start()) == 0),
+                found[0] if found else None)
+
+
+def _count_open_parens(text, position):
+    """How many parentheses are open at `position` in `text`."""
+    before = text[:position]
+    return max(before.count("(") - before.count(")"), 0)
+
+
+def _find_disowned_spans(text):
+    """The `(start, end)` span of each parenthetical of `text` whose words
+    say that an id in it is not a cited one (see `_DISOWNED`)."""
+    spans, opened = [], []
+    for position, char in enumerate(text):
+        if char == "(":
+            opened.append(position)
+        elif char == ")" and opened:
+            start = opened.pop()
+            if _DISOWNED.search(text[start:position]):
+                spans.append((start, position))
+    return spans
 
 
 def _clean_doi(text):
@@ -1635,17 +1669,27 @@ def _clean_doi(text):
 
 def _find_identifiers(text):
     """The `(kind, id)` pairs `text` names: its DOIs in order, then its
-    arXiv ids. A DOI inside a URL path ends at the query or fragment."""
+    arXiv ids. A DOI inside a URL path ends at the query or fragment. An id
+    inside a parenthetical that calls it wrong, earlier, superseded,
+    retracted, corrected or not resolving is not one the text cites. A DOI
+    written as the text of a Markdown link ends where the link's URL begins."""
     found = []
+    disowned = _find_disowned_spans(text)
+
+    def is_cited(match):
+        return not any(start < match.start() < end for start, end in disowned)
+
     for match in _DOI_AT.finditer(text):
-        raw = match.group(0)
+        if not is_cited(match):
+            continue
+        raw = match.group(0).split("](", 1)[0]
         if match.start() and text[match.start() - 1] == "/":
             raw = re.split(r"[?#]", raw, maxsplit=1)[0]
         doi = normalise_doi(_clean_doi(raw))
         if doi and ("doi", doi) not in found:
             found.append(("doi", doi))
     for match in _ARXIV_AT.finditer(text):
-        if ("arxiv", match.group(1)) not in found:
+        if is_cited(match) and ("arxiv", match.group(1)) not in found:
             found.append(("arxiv", match.group(1)))
     return found
 
@@ -1724,7 +1768,7 @@ def parse_source_line(line):
     text = _URL_AT.sub(" ", body)
     text = _DOI_AT.sub(" ", text)
     text = _ARXIV_AT.sub(" ", text).strip()
-    year = _YEAR_AT.search(text)
+    year = _find_year(text)
     end = _sentence_end(text, year.start() if year else len(text))
     head = text[:end] if end is not None else text
     if (head.strip() and not re.search(r"\d", head)
@@ -1732,7 +1776,7 @@ def parse_source_line(line):
         source["author"] = _first_author_of(head)
         source["authors"] = _authors_of(head)
         text = text[end + 1:] if end is not None else ""
-        year = _YEAR_AT.search(text)
+        year = _find_year(text)
     if year:
         source["year"] = int(year.group(0))
         source["venue"] = _venue_name(_venue_chunk(text[:year.start()]))
@@ -1999,7 +2043,7 @@ def check_source(source, record, fields=None, published=()):
 
 # --- retrieved-record cache ------------------------------------------------
 
-CACHE_FORMAT = "records-2:"
+CACHE_FORMAT = "records-3:"
 
 
 class RecordCache:
