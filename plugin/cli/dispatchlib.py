@@ -78,7 +78,9 @@ process environment: the variables an interpreter and a shell need to start,
 the chosen family's own credential variable, and every `COMPASS_*` value.
 A variable whose name carries `KEY`, `TOKEN`, `SECRET` or `PASSWORD` and is
 not that family's credential is dropped, so one family's key never reaches
-another family's child.
+another family's child. A child running the researcher agent also keeps the
+two research-source keys, `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY`,
+and no other agent's child receives them.
 
 The timeout is a project setting in `.compass/meta/dispatch.json` under
 `timeout_seconds`; a missing, corrupt or partial file falls back to
@@ -100,6 +102,7 @@ import planlib
 import pricelib
 import proctree
 import routinglib
+import sourceslib
 import stationlib
 import vaultlib
 
@@ -141,6 +144,11 @@ FAMILY_CREDENTIAL_ENV = {
     "gemini": (),
     "chatgpt": (),
 }
+
+# The agent whose child receives the research-source keys, and the exact
+# variable names it receives.
+RESEARCH_KEY_AGENT = "researcher"
+RESEARCH_KEY_ENV = ("OPENALEX_API_KEY", "SEMANTIC_SCHOLAR_API_KEY")
 
 # The name parts that mark a value as a secret, so an unrelated key exported
 # in the orchestrating process never reaches a child.
@@ -1012,17 +1020,28 @@ def prepare_worktree(project_root, dispatch, head=None):
     return {"path": target, "repo": top, "head": commit}
 
 
-def build_environment(family, base=None):
-    """The environment an isolated child of `family` gets.
+def redact_child_output(text, environ=None):
+    """`text` with the value of each forwarded research-source key replaced
+    by the redaction mark, so a child that quotes a keyed request URL or
+    header never puts the key in a report, a route record or the terminal."""
+    return sourceslib.redact_keys(text, environ=environ, names=RESEARCH_KEY_ENV)
+
+
+def build_environment(family, base=None, agent=None):
+    """The environment an isolated child of `family` running `agent` gets.
 
     An allowlisted name is kept, the family's own credential variable is
     kept, and every `COMPASS_*` value is kept. A name matching KEY, TOKEN,
     SECRET or PASSWORD is dropped unless it is the family's own credential,
-    so a key another family needs never reaches this child. Never raises."""
+    so a key another family needs never reaches this child. When `agent` is
+    the researcher, the two research-source key names in `RESEARCH_KEY_ENV`
+    are kept as well, each only when the parent holds it. Never raises."""
     source = base if isinstance(base, dict) else os.environ
     allowed = {name.upper() for name in ENV_ALLOWLIST}
     credential = {name.upper()
                   for name in FAMILY_CREDENTIAL_ENV.get(family, ())}
+    if agent == RESEARCH_KEY_AGENT:
+        credential |= set(RESEARCH_KEY_ENV)
     environment = {}
     for name, value in source.items():
         if not isinstance(name, str) or not isinstance(value, str):
@@ -1145,7 +1164,9 @@ def run(agent, task, walk, config=None, vault_root=None, project_root=None,
             last = attempts[-1]
             break
         result = launch_once(
-            argv, child_cwd, build_environment(family, environ), timeout)
+            argv, child_cwd, build_environment(family, environ, name), timeout)
+        result["stdout"] = redact_child_output(result.get("stdout", ""), environ)
+        result["stderr"] = redact_child_output(result.get("stderr", ""), environ)
         scope = None
         if result["outcome"] == OUTCOME_OK:
             scope = scope_check(child_cwd, task, plan=plan, files=files)
