@@ -94,12 +94,47 @@ handed on after it closes, by the next waiter.
   writing a request removes every `.seen` older than `ORPHAN_SECONDS` (an
   hour) whose request is gone. It does not make the request answered.
 
+- `<id>.notes.<i>.json`, the notes of the listed document at position `<i>`,
+  written whole by the page's surface and by `compass review --reply`,
+  `--progress`, `--tour` and `--propose-move`:
+  `{"id", "index", "file", "notes", "draft", "status", "tour"}`.
+  `notes` is a list of `{"id", "kind", "anchor", "resolved", "deleted",
+  "messages"}`, `anchor` being `{"card_id", "card", "quote"}` (the card's id,
+  its title and the quoted words) and `messages` a list of `{"author", "at",
+  "text"}`, `author` being `"human"` or `"compass"` and `at` an ISO time. A
+  note that Compass proposed to move also carries `proposal`, `{"card_id",
+  "at"}`; the anchor changes only when the human accepts the move on the page.
+  `draft` is the text the human has typed and not yet sent. `status` is null
+  or `{"state": "working"|"done", "text", "step", "of"}`, `step` and `of`
+  being integers or null. `tour` is a list of `{"note", "text"}` steps, each
+  naming a note and holding one or two sentences. A note is open when it is
+  neither resolved nor deleted and its last message is the human's.
+  Every write is whole: a temporary file, then a rename. A file that is not
+  yet whole JSON reads as absent. Writers of one file take turns through
+  `<id>.notes.<i>.json.lock`. Messages merge as a union keyed by author and
+  time and are kept in time order; no message is ever removed. A message from
+  Compass never sets `resolved` or `deleted`, and a note marked deleted stays
+  in the file and is never handed on as open.
+
+- `<id>.send.<n>.json`, written by the surface when the human sends his
+  notes on one document: `{"id", "n", "index", "file", "at"}`, `<n>` counting
+  the review's sends from 1 and `index` the document's position. A send does
+  not answer the review. `<id>.send.<n>.taken`, the empty marker a waiter
+  writes beside a send once it has handed it on, so a later `compass review
+  --wait <id>` takes up the next one. Nothing removes a send or its marker.
+
+A subagent may edit a review's documents from the moment a send is taken until
+a notes file of the review carries `status.state` `"done"`: that is a send
+round (`send_round_open`).
+
 A request not yet answered is pending; while it is pending every file it
-lists that the human has not answered belongs to the human. Removing a pending request's file withdraws it: its
+lists that the human has not answered belongs to the human, except in a send
+round. Removing a pending request's file withdraws it: its
 waiter ends and the surface drops the review. The surfaces themselves live
 in `review_surfaces`.
 """
 
+import contextlib
 import glob
 import json
 import os
@@ -107,7 +142,7 @@ import re
 import secrets
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import review_surfaces
@@ -125,6 +160,14 @@ PER_USER_EDITORS = ("vscode", "cursor")
 YAML_NULLS = ("null", "Null", "NULL", "~")
 _SETTING_LINE = re.compile(rf"^{EDITOR_SETTING}[ \t]*:[ \t]*(.*)$")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
+PROGRESS_STATES = ("working", "done")
+TOUR_STEP_SENTENCES = 2
+LOCK_SECONDS = 30
+RENAME_TRIES = 50
+READ_TRIES = 50
+_NOTES_NAME = re.compile(r"\.notes\.(\d+)\.json$")
+_SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _PARTIAL_NAME = re.compile(r"\.verdict\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
@@ -1057,6 +1100,269 @@ def under_review(compass_vault, target):
                 if listed is not None and _same_path(Path(listed).resolve(), target):
                     return request
     return None
+
+
+class NotesError(Exception):
+    """A notes command that cannot be carried out; the message says why."""
+
+
+def notes_path(request_path, index):
+    """The `<id>.notes.<index>.json` file beside a request file."""
+    name = Path(request_path).name.replace(".request.json", f".notes.{index}.json")
+    return Path(request_path).with_name(name)
+
+
+def read_notes(path):
+    """The notes file at `path` as a dict, or None when it is absent, not yet
+    whole JSON, or has no `notes` list."""
+    body = read_json(path)
+    return body if body is not None and isinstance(body.get("notes"), list) else None
+
+
+def notes_files(request_path):
+    """`[(index, path)]` for each `<id>.notes.<index>.json` beside the request
+    file, by index ascending."""
+    prefix = Path(request_path).name.replace(".request.json", ".notes.")
+    found = []
+    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+        named = _NOTES_NAME.search(path.name)
+        if named and path.name[: -len(named.group(0))] + ".notes." == prefix:
+            found.append((int(named.group(1)), path))
+    return sorted(found)
+
+
+def _write_whole(path, body):
+    """Write `body` as JSON to a temporary name unique to this writer, then
+    rename it over `path`."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(RENAME_TRIES):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == RENAME_TRIES - 1:
+                    raise
+                time.sleep(0.02)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _turn(path):
+    """Hold the turn to write `path`: the empty file `<name>.lock` exists for
+    as long as the block runs. A lock older than `LOCK_SECONDS` is a dead
+    writer's and is taken over."""
+    lock = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + LOCK_SECONDS
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_SECONDS:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise NotesError(f"{path.name} is being written by another process")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _change_notes(path, change):
+    """Read the whole notes file at `path` under its turn, apply `change(body)`
+    and write it back whole."""
+    with _turn(path):
+        for attempt in range(READ_TRIES):
+            body = read_notes(path)
+            if body is not None or attempt == READ_TRIES - 1:
+                break
+            time.sleep(0.02)
+        if body is None:
+            raise NotesError(f"{path.name} is absent or not yet whole")
+        change(body)
+        _write_whole(path, body)
+
+
+def merge_messages(*lists):
+    """The union of message lists keyed by author and time, in time order; no
+    message of any list is dropped."""
+    merged = {}
+    for messages in lists:
+        for message in messages:
+            if isinstance(message, dict):
+                merged.setdefault((message.get("author"), message.get("at")), message)
+    return sorted(merged.values(), key=lambda m: str(m.get("at") or ""))
+
+
+def _stamp_after(messages):
+    """An ISO time later than every message in `messages` and not before now."""
+    stamp = datetime.now(timezone.utc)
+    for message in messages:
+        try:
+            latest = datetime.fromisoformat(message["at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if latest.tzinfo is not None and latest >= stamp:
+            stamp = latest + timedelta(microseconds=1)
+    return stamp.isoformat(timespec="microseconds")
+
+
+def _note_in(body, note_id):
+    return next((n for n in body["notes"] if isinstance(n, dict) and n.get("id") == note_id), None)
+
+
+def _locate_note(request_path, note_id):
+    """The path of the notes file holding the note `note_id`."""
+    for _, path in notes_files(request_path):
+        for attempt in range(READ_TRIES):
+            body = read_notes(path)
+            if body is not None or attempt == READ_TRIES - 1:
+                break
+            time.sleep(0.02)
+        if body is not None and _note_in(body, note_id) is not None:
+            return path
+    raise NotesError(f"no note {note_id!r} in the notes of this review")
+
+
+def _append_message(note, text):
+    note["messages"] = merge_messages(
+        note.get("messages") or [],
+        [{"author": "compass", "at": _stamp_after(note.get("messages") or []), "text": text}])
+
+
+def reply(request_path, note_id, text):
+    """Add `text` to the note as a message from Compass. Nothing else of the
+    note changes."""
+    def change(body):
+        note = _note_in(body, note_id)
+        if note is None:
+            raise NotesError(f"no note {note_id!r} in the notes of this review")
+        _append_message(note, text)
+    _change_notes(_locate_note(request_path, note_id), change)
+
+
+def set_progress(request_path, state, text, step=None, of=None):
+    """Store Compass's status in every notes file of the review."""
+    if state not in PROGRESS_STATES:
+        raise NotesError(f"the state is one of {', '.join(PROGRESS_STATES)}, got {state!r}")
+    if (step is None) != (of is None) or any(v is not None and v < 1 for v in (step, of)):
+        raise NotesError("--step and --of go together and count from 1")
+    files = notes_files(request_path)
+    if not files:
+        raise NotesError("this review has no notes file yet")
+    status = {"state": state, "text": text, "step": step, "of": of}
+    for _, path in files:
+        _change_notes(path, lambda body: body.update(status=dict(status)))
+
+
+def _sentences(text):
+    return [part for part in _SENTENCE_END.split(text.strip()) if part]
+
+
+def set_tour(request_path, steps):
+    """Store the tour: each step, in order, in the notes file of the note it
+    names. A step that is malformed, names no note, or runs past
+    `TOUR_STEP_SENTENCES` sentences refuses the whole tour and the stored one
+    stays."""
+    files = notes_files(request_path)
+    if not files:
+        raise NotesError("this review has no notes file yet")
+    owner = {}
+    for _, path in files:
+        body = read_notes(path)
+        for note in (body or {"notes": []})["notes"]:
+            if isinstance(note, dict) and isinstance(note.get("id"), str):
+                owner.setdefault(note["id"], path)
+    if not isinstance(steps, list) or not steps:
+        raise NotesError("the tour is a non-empty list of {note, text} steps")
+    clean = []
+    for number, step in enumerate(steps, 1):
+        if (not isinstance(step, dict) or not isinstance(step.get("note"), str)
+                or not isinstance(step.get("text"), str) or not step["text"].strip()):
+            raise NotesError(f"tour step {number} needs a note and a text")
+        if step["note"] not in owner:
+            raise NotesError(f"tour step {number} names the note {step['note']!r}, which does not exist")
+        if len(_sentences(step["text"])) > TOUR_STEP_SENTENCES:
+            raise NotesError(f"tour step {number} has more than {TOUR_STEP_SENTENCES} sentences")
+        clean.append({"note": step["note"], "text": step["text"].strip()})
+    for _, path in files:
+        mine = [step for step in clean if owner[step["note"]] == path]
+        _change_notes(path, lambda body, mine=mine: body.update(tour=mine))
+
+
+def propose_move(request_path, note_id, card_id):
+    """Ask in the note whether it should move to card `card_id`. The anchor
+    stays; the move is written when the human accepts it on the page."""
+    def change(body):
+        note = _note_in(body, note_id)
+        if note is None:
+            raise NotesError(f"no note {note_id!r} in the notes of this review")
+        proposal = {"card_id": card_id, "at": _stamp_after(note.get("messages") or [])}
+        note["proposal"] = proposal
+        _append_message(note, f"Should this note move to the card {card_id}? "
+                              "Accept the move on the page and it moves; until then it stays where it is.")
+    _change_notes(_locate_note(request_path, note_id), change)
+
+
+def is_open_note(note):
+    """Whether a note waits on Compass: neither resolved nor deleted, and its
+    last message is the human's."""
+    messages = note.get("messages") if isinstance(note, dict) else None
+    return (isinstance(note, dict) and not note.get("resolved") and not note.get("deleted")
+            and bool(messages) and isinstance(messages[-1], dict) and messages[-1].get("author") == "human")
+
+
+def shown_notes(body):
+    """The notes of a notes file that are not deleted, in file order."""
+    return [n for n in body["notes"] if isinstance(n, dict) and not n.get("deleted")]
+
+
+def send_files(request_path):
+    """`[(n, path, body)]` for each whole `<id>.send.<n>.json` beside the
+    request file, by `n` ascending. A send that is not yet whole, or whose
+    `n` or `index` is not an integer, is left out."""
+    prefix = Path(request_path).name.replace(".request.json", ".send.")
+    found = []
+    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+        named = _SEND_NAME.search(path.name)
+        if not named or path.name[: -len(named.group(0))] + ".send." != prefix:
+            continue
+        body = read_json(path)
+        if body is not None and all(isinstance(body.get(k), int) and not isinstance(body.get(k), bool)
+                                    for k in ("n", "index")):
+            found.append((int(named.group(1)), path, body))
+    return sorted(found, key=lambda item: item[0])
+
+
+def next_send(request_path):
+    """`(n, path, body)` of the earliest send no waiter has handed on, else
+    None."""
+    for n, path, body in send_files(request_path):
+        if not marker_of(path).exists():
+            return n, path, body
+    return None
+
+
+def send_round_open(request_path):
+    """Whether a send round is on: a waiter has handed a send on and no notes
+    file of the review reports `done`. In a round the review's documents are
+    open to a subagent."""
+    if not any(marker_of(path).exists() for _, path, _ in send_files(request_path)):
+        return False
+    for _, path in notes_files(request_path):
+        body = read_notes(path)
+        status = body.get("status") if body else None
+        if isinstance(status, dict) and status.get("state") == "done":
+            return False
+    return True
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):

@@ -16,7 +16,9 @@ temp dirs, and Python bytecode caches.
 
 A document under review in Obsidian (a pending `compass review` request)
 belongs to the human until the verdict: a subagent's Write or Edit to it is
-denied, since Obsidian merges an outside write into the open editor.
+denied, since Obsidian merges an outside write into the open editor. From a
+send a waiter has handed on until a notes file of the review reports `done`,
+the review's documents are open to a subagent (`reviewlib.send_round_open`).
 """
 
 import json
@@ -368,6 +370,9 @@ def _review_reason(tool_input, project_root):
         path = Path(project_root) / path
     request = reviewlib.under_review(compass_vault, path)
     if request is None:
+        return None
+    found = reviewlib.find_request(compass_vault, request.get("id"))
+    if found is not None and reviewlib.send_round_open(found[0]):
         return None
     where = f" in {request['surface']}" if isinstance(request.get("surface"), str) else ""
     return (
