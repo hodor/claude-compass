@@ -13,6 +13,14 @@ challenge page in place of data. A `browser` entry is reported browser-only
 without probing, and a `do_not_try` entry is never checked. Without `--live`,
 `--check` opens no network connection at all, so the test suite stays
 hermetic.
+
+`--practitioners [--field F]` prints the practitioner source list from
+`practitioners.yaml` merged with the project's
+`.compass/meta/practitioners.yaml`. With `--check` it prints one row per
+machine-readable URL, probed only when `--live` is also given: `reachable`
+for a 2xx answer on the same host, `redirected to <host>` for one that
+landed on another host, `unreachable: ...` otherwise. An unknown field exits
+1 naming the known fields.
 """
 
 import json
@@ -134,7 +142,77 @@ def _print_rows(rows):
         sys.stdout.write(line.rstrip() + "\n")
 
 
+PRACTITIONER_FIELDS = ("kinds", "home", "forms", "machine", "tested", "note")
+
+
+def _read_field_option(args):
+    """The value of `--field F` or `--field=F`; None when absent, and `""`
+    when the flag has no value."""
+    for i, arg in enumerate(args):
+        if arg == "--field":
+            return args[i + 1] if i + 1 < len(args) else ""
+        if arg.startswith("--field="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _probe_practitioner_url(url):
+    """Verdict for one machine-readable URL: `reachable`, `redirected to
+    <host>`, or `unreachable: ...`. Any failure is this URL's own verdict."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": sourceslib.USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return sourceslib.classify_practitioner_probe(
+                url, response.geturl(), response.getcode())
+    except urllib.error.HTTPError as exc:
+        return f"unreachable: HTTP {exc.code}"
+    except Exception as exc:
+        return f"unreachable: {exc}"
+
+
+def _run_practitioners(args):
+    """Print the merged practitioner list; with `--check`, one row per
+    machine-readable URL, probed only when `--live` is also given."""
+    try:
+        practitioners = sourceslib.load_practitioners()
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write(f"cannot read the practitioner list: {exc}\n")
+        return 1
+    wanted = _read_field_option(args)
+    if wanted is None:
+        fields = list(practitioners)
+    elif wanted in practitioners:
+        fields = [wanted]
+    else:
+        known = ", ".join(practitioners) or "none"
+        sys.stderr.write(f"unknown field '{wanted}'; known fields: {known}\n")
+        return 1
+
+    if "--check" not in args:
+        for field in fields:
+            sys.stdout.write(f"{field}\n")
+            for entry in practitioners[field]:
+                sys.stdout.write(f"  {entry['name']}\n")
+                for key in PRACTITIONER_FIELDS:
+                    if entry.get(key):
+                        sys.stdout.write(f"    {key}: {entry[key]}\n")
+        return 0
+
+    live = "--live" in args
+    rows = [("source", "url", "verdict")]
+    for field in fields:
+        for entry in practitioners[field]:
+            for url in entry.get("machine", "").split():
+                verdict = (_probe_practitioner_url(url) if live
+                           else "unchecked (pass --live to probe)")
+                rows.append((entry["name"], url, verdict))
+    _print_rows(rows)
+    return 0
+
+
 def run(args):
+    if "--practitioners" in args:
+        return _run_practitioners(args)
     check = "--check" in args
     live = "--live" in args
     catalog = sourceslib.load_sources()

@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import vaultlib
+
 # A section header sits at zero indent (`sources:` or `do_not_try:`); each
 # row starts `  - name: "..."` two spaces in, and every other field of that
 # row is `    key: value` four spaces in - one section, one row, one field
@@ -102,6 +104,109 @@ def load_sources():
     path = Path(__file__).resolve().parent / "sources.yaml"
     text = path.read_text(encoding="utf-8")
     return parse_sources(text)
+
+
+FIELD_HEADER = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_-]*):\s*$')
+
+
+def parse_practitioners(text):
+    """Parse the `practitioners.yaml` shape: one list per field.
+
+    Returns `{field: [row, ...]}` in file order, each row a dict of its
+    `name` and whatever fields its lines carried. A field header sits at zero
+    indent, a row starts `  - name: "..."`, and every other field is
+    `    key: value` four spaces in. A `remove` value is read as a boolean:
+    only the text `true` (any case) is true, so `remove: false` keeps the row.
+    """
+    result = {}
+    field = None
+    entry = None
+
+    def flush():
+        nonlocal entry
+        if entry is not None and field is not None:
+            result[field].append(entry)
+        entry = None
+
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        header = FIELD_HEADER.match(line)
+        if header:
+            flush()
+            field = header.group(1)
+            result.setdefault(field, [])
+            continue
+        row = ROW_START.match(line)
+        if row and field is not None:
+            flush()
+            entry = {"name": _unquote(row.group(1))}
+            continue
+        pair = FIELD.match(line)
+        if pair and entry is not None:
+            value = _unquote(pair.group(2))
+            if pair.group(1) == "remove":
+                value = value.lower() == "true"
+            entry[pair.group(1)] = value
+    flush()
+    return result
+
+
+def merge_practitioners(shipped, project):
+    """The shipped lists with a project's changes applied, as new objects.
+    A project row naming a shipped source with `remove: true` drops it, and
+    one naming no shipped source drops nothing. Any other project row adds
+    its source, or sets its fields on the shipped source of that name. A
+    field only the project names becomes a field of its own."""
+    merged = {name: [dict(row) for row in rows] for name, rows in shipped.items()}
+    for field, rows in project.items():
+        target = merged.setdefault(field, [])
+        for row in rows:
+            existing = next((r for r in target if r["name"] == row["name"]), None)
+            if row.get("remove") is True:
+                if existing is not None:
+                    target.remove(existing)
+                continue
+            fields = {k: v for k, v in row.items() if k != "remove"}
+            if existing is not None:
+                existing.update(fields)
+            else:
+                target.append(fields)
+    return merged
+
+
+def load_practitioners(project_file=None):
+    """The shipped `practitioners.yaml` next to this module, merged with the
+    project's `.compass/meta/practitioners.yaml` when one exists. The files
+    are read on every call, and the shipped file is never written."""
+    shipped_path = Path(__file__).resolve().parent / "practitioners.yaml"
+    shipped = parse_practitioners(shipped_path.read_text(encoding="utf-8"))
+    if project_file is None:
+        try:
+            project_file = vaultlib.find_vault_root() / "meta" / "practitioners.yaml"
+        except FileNotFoundError:
+            project_file = None
+    if project_file is None or not Path(project_file).is_file():
+        return shipped
+    project = parse_practitioners(Path(project_file).read_text(encoding="utf-8"))
+    return merge_practitioners(shipped, project)
+
+
+def _comparable_host(url):
+    """The host of `url`, lower case and without a leading `www.`."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def classify_practitioner_probe(requested_url, final_url, status):
+    """`reachable` for a 2xx answer that stayed on the requested host,
+    `redirected to <host>` for a 2xx answer that landed on another host, and
+    `unreachable: HTTP <status>` for any other status."""
+    if not 200 <= status < 300:
+        return f"unreachable: HTTP {status}"
+    if _comparable_host(final_url) != _comparable_host(requested_url):
+        return f"redirected to {urllib.parse.urlsplit(final_url).hostname}"
+    return "reachable"
 
 
 REDACTION_MARK = "[redacted]"
