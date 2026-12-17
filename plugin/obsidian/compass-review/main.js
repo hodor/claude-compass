@@ -319,11 +319,17 @@ const STAGE_ICON = { done: ICON.done, current: ICON.current, ready: ICON.ready, 
 
 // Draws the icon `id` as the first child of `parent`, hidden from screen
 // readers because the words beside it carry the meaning. The icon is drawn
-// again each time, so it survives a `setText` that emptied `parent`.
+// again each time, so it survives a `setText` that emptied `parent`. An
+// Obsidian whose `setIcon` is missing or throws shows the words alone.
 function withIcon(parent, id, cls = "") {
   if (!id) return null;
   const icon = parent.createSpan({ cls: `compass-icon ${cls}`.trim() });
-  setIcon(icon, id);
+  try {
+    setIcon(icon, id);
+  } catch (_) {
+    icon.remove();
+    return null;
+  }
   icon.setAttribute("aria-hidden", "true");
   parent.insertBefore(icon, parent.firstChild || null);
   return icon;
@@ -1826,7 +1832,13 @@ class CompassReview extends Plugin {
     // decisionAnswers: Map(file -> {D-NN -> {state, note}})}
     // in arrival order; the panel lists it newest first.
     this.pending = new Map();
-    for (const [id, svg] of Object.entries(COMPASS_ICONS)) addIcon(id, svg);
+    for (const [id, svg] of Object.entries(COMPASS_ICONS)) {
+      try {
+        addIcon(id, svg);
+      } catch (_) {
+        // An Obsidian without `addIcon` shows the words alone.
+      }
+    }
     this.registerView(PANEL_TYPE, (leaf) => new ReviewPanelView(leaf, this));
     this.registerView(VIEW_TYPE, (leaf) => new ViewPanelView(leaf, this));
     this.addCommand({

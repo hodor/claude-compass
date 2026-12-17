@@ -1033,11 +1033,13 @@ button.compass-conf-filter.is-on {
   display: inline-flex;
   align-items: center;
   vertical-align: middle;
-  margin-right: 5px;
+  flex-shrink: 0;
+  margin-inline-end: 5px;
   color: inherit;
 }
 
 .compass-icon .svg-icon {
+  flex-shrink: 0;
   width: var(--icon-s);
   height: var(--icon-s);
 }

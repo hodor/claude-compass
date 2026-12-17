@@ -7,12 +7,12 @@ meanings:
   - id: "review"
     word: "review"
     icon: "circle-check.svg"
-    shows: ["plugin/obsidian/compass-review/main.js: return \"check-circle\";", "plugin/vscode/compass-review/package.json: \"icon\": \"media/icon.svg\""]
+    shows: ["plugin/obsidian/compass-review/main.js: review: \"compass-circle-check\"", "plugin/vscode/compass-review/package.json: \"icon\": \"media/icon.svg\""]
     terminal: null
   - id: "view"
     word: "view"
     icon: "layout-dashboard.svg"
-    shows: ["plugin/obsidian/compass-review/main.js: return \"layout-dashboard\";", "plugin/obsidian/compass-review/main.js: this.addRibbonIcon(\"layout-dashboard\""]
+    shows: ["plugin/obsidian/compass-review/main.js: view: \"compass-layout-dashboard\"", "plugin/obsidian/compass-review/main.js: this.addRibbonIcon(ICON.view,"]
     terminal: null
   - id: "waiting-on-you"
     word: "waiting on you"
@@ -22,12 +22,12 @@ meanings:
   - id: "approved"
     word: "approved"
     icon: "thumbs-up.svg"
-    shows: ["plugin/obsidian/compass-review/main.js: [[\"approved\", \"Approve\"]", "plugin/obsidian/compass-review/main.js: state.sent ? `sent:", "plugin/vscode/compass-review/media/card.js: sentMark.textContent = f.sent", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n      const change = buttons.createEl(\"button\", { text: \"Change\" });\n      const note = act.createEl(\"textarea\", {\n        cls: \"compass-choice-note\"", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n    const change = buttons.createEl(\"button\", { text: \"Change\" });\n    const note = act.createEl(\"textarea\", {\n      cls: \"compass-decision-note\""]
+    shows: ["plugin/obsidian/compass-review/main.js: [[\"approved\", \"Approve\"]", "plugin/obsidian/compass-review/main.js: state.sent ? `sent:", "plugin/vscode/compass-review/media/card.js: sentMark.textContent = f.sent", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n      withIcon(agree, ICON.approved);\n      const change = buttons.createEl(\"button\", { text: \"Change\" });\n      withIcon(change, ICON.needsChanges);\n      const note = act.createEl(\"textarea\", {\n        cls: \"compass-choice-note\"", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n    withIcon(agree, ICON.approved);\n    const change = buttons.createEl(\"button\", { text: \"Change\" });\n    withIcon(change, ICON.needsChanges);\n    const note = act.createEl(\"textarea\", {\n      cls: \"compass-decision-note\""]
     terminal: null
   - id: "needs-changes"
     word: "needs changes"
     icon: "pencil-line.svg"
-    shows: ["plugin/obsidian/compass-review/main.js: [[\"approved\", \"Approve\"]", "plugin/obsidian/compass-review/main.js: state.sent ? `sent:", "plugin/vscode/compass-review/media/card.js: sentMark.textContent = f.sent", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n      const change = buttons.createEl(\"button\", { text: \"Change\" });\n      const note = act.createEl(\"textarea\", {\n        cls: \"compass-choice-note\""]
+    shows: ["plugin/obsidian/compass-review/main.js: [[\"approved\", \"Approve\"]", "plugin/obsidian/compass-review/main.js: state.sent ? `sent:", "plugin/vscode/compass-review/media/card.js: sentMark.textContent = f.sent", "plugin/obsidian/compass-review/main.js: const agree = buttons.createEl(\"button\", { text: \"Agree\" });\n      withIcon(agree, ICON.approved);\n      const change = buttons.createEl(\"button\", { text: \"Change\" });\n      withIcon(change, ICON.needsChanges);\n      const note = act.createEl(\"textarea\", {\n        cls: \"compass-choice-note\""]
     terminal: null
   - id: "note"
     word: "note"

@@ -63,7 +63,7 @@ def render_entry(entry_id, word, icon):
         lines.append(f'    icon: "{icon}"')
     lines.append(
         '    shows: ["plugin/obsidian/compass-review/main.js: '
-        'return \\"check-circle\\";"]')
+        'review: \\"compass-circle-check\\""]')
     lines.append("    terminal: null")
     return "\n".join(lines)
 
