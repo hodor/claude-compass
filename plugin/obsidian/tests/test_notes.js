@@ -2215,6 +2215,27 @@ describe("layer: Send to Compass", () => {
     assert.ok(!text.includes("Compass is done") && !text.includes("Compass is working"), text);
   });
 
+  it("marks the working status with a loading indicator and drops the mark with the status", () => {
+    /** Adversarial where: a working status draws only words, so the human cannot tell loading from
+     *  idle; the done line keeps the working mark; a null status leaves the mark on the hidden line;
+     *  the layer style lacks the rule that draws the indicator. */
+    const ctx = startLayer({ options: savedWith([cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])]) });
+    const statusLine = () => kit.descendants(ctx.doc.body).find((e) => e.getAttribute("class") === "cn-status");
+    const status = (s) => ctx.layer.receive({ type: "status", status: s });
+    status({ state: "working", text: "Reading your notes", step: null, of: null });
+    assert.equal(statusLine().getAttribute("data-state"), "working");
+    const css = kit.descendants(ctx.doc.head || ctx.doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
+    assert.match(css, /\.cn-status\[data-state=working\]::before/);
+    assert.match(css, /animation:cn-spin/);
+    assert.match(css, /@keyframes cn-spin/);
+    status({ state: "done", text: "Ready for your review", step: null, of: null });
+    assert.equal(statusLine().getAttribute("data-state"), "done");
+    status({ state: "working", text: "Again", step: null, of: null });
+    status(null);
+    assert.equal(statusLine().getAttribute("data-state"), null);
+    assert.ok(kit.isHidden(statusLine()));
+  });
+
   it("shows saved only after the host answers that it read the file back", () => {
     /** Adversarial where: saved shows as soon as the change is posted, an answer for an earlier
      *  revision marks a newer change saved, or a later change leaves the old saved sign up. */

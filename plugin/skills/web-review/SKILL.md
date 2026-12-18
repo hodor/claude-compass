@@ -79,6 +79,8 @@ A send that carries changed answers ends its lines with one block, after the `no
 
 The lines follow page order. A send with no changed answer has no block. A verdict prints the block `answers <review-id> verdict: <M> of <M>` with every answer. Act on each answer line as you act on an open note: reply where the answer calls for it, revise the record first, and rebuild the page.
 
+After a `changes` verdict, run `compass review --progress <id> working "<what you revise>"` at once, then send the revised document as a new review. The old page shows that text, then links to the new review and moves there.
+
 ## The tour
 
 Make one tour for each send, with one step for each change.
