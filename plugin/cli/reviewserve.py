@@ -651,7 +651,8 @@ class Handler(BaseHTTPRequestHandler):
         listed = []
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
-            listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index)})
+            listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
+                           "rel": rel})
         closed = reviewlib.closed_path(request_path).exists()
         if not closed:
             with contextlib.suppress(OSError):

@@ -39,7 +39,9 @@ The interface these tests hold the builder to (builds on `reviewserve`, see
     Origin of its own origin (403 otherwise, nothing written). `document` is the
     0-based position of a document in the request's `files`, a JSON integer.
       GET  /r/<id>/<token>          200 text/html, the review bar. One tab per
-           listed document: an element with `role="tab"` and `data-document="<i>"`
+           listed document, a `.md` record and the `.html` page of the same folder
+           and name sharing one tab at the record's position (see
+           `test_review_web_pair.py`): an element with `role="tab"` and `data-document="<i>"`
            holding the document's title (a `.md` document's frontmatter `title`,
            a page's `<title>`, else the file's stem). A listed `.html` document's
            tab shows its page route `/r/<id>/<i>/<token>` (from the page route of
@@ -380,11 +382,13 @@ class Opening(WebProject):
 
 
 class Bar(WebProject):
-    def test_the_bar_has_a_tab_and_the_controls_for_every_document_and_no_local_path(self):
-        """Adversarial where: a tab is missing for a document of the review, a
-        record with no page is given a page route, a control does not say which
-        document it answers, the title or the "You decide" question is left out
-        of a document without a page, or the page carries a local path."""
+    def test_the_bar_has_a_tab_and_controls_for_every_record_and_page_unit_and_no_local_path(self):
+        """A record and the page beside it share one tab, so the plan, the record
+        and its page show as two tabs. Adversarial where: a tab is missing for a
+        document of the review, a record with no page is given a page route, a
+        control does not say which document it answers, the title or the "You
+        decide" question is left out of a document without a page, or the page
+        carries a local path."""
         self.start(self.plan, self.doc, self.page)
         status, headers, text = self.bar()
         self.assertEqual(status, 200)
@@ -392,7 +396,7 @@ class Bar(WebProject):
             self.assertIn(header, headers)
         self.assertNotIn("access-control-allow-origin", headers)
         tabs = re.findall(r'<[^>]*role="tab"[^>]*>', text)
-        self.assertEqual(sorted(re.search(r'data-document="(\d+)"', t).group(1) for t in tabs), ["0", "1", "2"])
+        self.assertEqual(sorted(re.search(r'data-document="(\d+)"', t).group(1) for t in tabs), ["0", "1"])
         token = self.token()
         self.assertIn(f"/r/{self.rid}/2/{token}", text)
         for plain in (0, 1):
@@ -400,7 +404,7 @@ class Bar(WebProject):
         for action in ("approve", "changes", "open"):
             controls = re.findall(rf'<[^>]*data-action="{action}"[^>]*>', text)
             self.assertEqual(sorted(re.search(r'data-document="(\d+)"', c).group(1) for c in controls),
-                             ["0", "1", "2"], action)
+                             ["0", "1"], action)
         self.assertIn(RECORD_TITLE, text)
         self.assertIn("PLAN-001-z", text)
         self.assertIn("You decide", text)

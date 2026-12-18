@@ -3,8 +3,10 @@
 A review opens as one address in the human's default browser,
 `<service address>/r/<id>/<token>`: the review bar, which the service
 (`reviewserve`) builds here with `bar_html`. The bar has one tab per listed
-document. A document that is an `.html` page shows its page, served with the
-note layer; every document has Approve, Needs changes with a note box, and a
+document, except that a Markdown record and the `.html` page of the same folder
+and name share one tab: the page, with the review's question above it, titled
+as the record. A document that is an `.html` page shows its page, served with
+the note layer; every tab has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`. An answer is written to the same review files the
 Obsidian add-on writes (`reviewlib.answer_document`). The bar carries one Done
@@ -21,6 +23,7 @@ service when none answers and opens the review's address.
 """
 
 import html
+import posixpath
 import re
 import sys
 import webbrowser
@@ -36,6 +39,7 @@ TITLE_BYTES = 256 * 1024
 TITLE_CHARS = 200
 UNTITLED_QUESTION = "Approve this, or ask for changes?"
 VERDICT_WORDS = {"approved": "Approved", "changes": "Needs changes"}
+HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 BAR_STYLE = """
@@ -78,22 +82,65 @@ button { font: inherit; border-radius: 8px; padding: 9px 16px; cursor: pointer;
 button[data-action=approve] { background: #1f6f43; border-color: #2a8f58; color: #ffffff; }
 button[data-action=changes] { background: #8a5a14; border-color: #b0771d; color: #ffffff; }
 button:disabled { opacity: .55; cursor: default; }
-.state { flex-basis: 100%; margin: 0; min-height: 1.5em; color: #aab3c2; }
-.state[data-verdict=approved] { color: #6fd39b; }
-.state[data-verdict=changes] { color: #f0b45a; }
+.state { flex-basis: 100%; margin: 0; padding: 10px 14px; border-radius: 8px; font-size: 16px;
+  font-weight: 600; color: #aab3c2; background: #1b212b; border: 1px solid #323c4b; }
+.state:empty { display: none; }
+.state[data-phase=sending] { color: #9dc0ff; background: #1d2a44; border-color: #3a66c4; }
+.state[data-phase=failed] { color: #ff9a9a; background: #3a1a1a; border-color: #8a3a3a; }
+.state[data-phase=sent][data-verdict=approved] { color: #6fd39b; background: #12301f; border-color: #2a8f58; }
+.state[data-phase=sent][data-verdict=changes] { color: #f0b45a; background: #3a2a10; border-color: #b0771d; }
+.aside { flex-basis: 100%; margin: 0; color: #aab3c2; font-size: 13px; }
+.aside:empty { display: none; }
+button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #ffffff55; }
+.ask { margin: 0; padding: 8px 16px; background: #151a22; color: #e6e9ef; font-size: 15px;
+  border-bottom: 1px solid #262e3a; }
+""" + f"""
+:root {{ --host-inset-bottom: 0px; }}
+html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
+body {{ padding-bottom: var(--host-inset-bottom); }}
 """
 
 BAR_SCRIPT = r"""
 (function () {
+  if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
   var base = location.pathname.replace(/\/+$/, "");
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=tab]'));
   var words = { approved: "Approved", changes: "Needs changes" };
   function panel(i) { return document.getElementById("panel-" + i); }
-  function say(i, text, verdict) {
+  var closed = document.body.hasAttribute("data-finished");
+  var sent = {};
+  function say(i, text, phase, verdict) {
     var line = panel(i).querySelector(".state");
     line.textContent = text;
+    if (phase) line.setAttribute("data-phase", phase); else line.removeAttribute("data-phase");
     if (verdict) line.setAttribute("data-verdict", verdict); else line.removeAttribute("data-verdict");
   }
+  function aside(i, text) { panel(i).querySelector(".aside").textContent = text; }
+  function answerButton(i, verdict) {
+    return panel(i).querySelector("[data-action=" + (verdict === "approved" ? "approve" : "changes") + "]");
+  }
+  function busy(i, on) {
+    if (closed) return;
+    ["approved", "changes"].forEach(function (word) { answerButton(i, word).disabled = on; });
+  }
+  function markSent(i, verdict) {
+    sent[i] = verdict;
+    ["approved", "changes"].forEach(function (word) {
+      var button = answerButton(i, word);
+      if (word === verdict) {
+        button.setAttribute("data-sent", "true");
+        button.setAttribute("aria-disabled", "true");
+      } else {
+        button.removeAttribute("data-sent");
+        button.removeAttribute("aria-disabled");
+      }
+    });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("[role=tabpanel]"), function (section) {
+    var line = section.querySelector(".state");
+    var held = line.getAttribute("data-verdict");
+    if (held && line.getAttribute("data-settled") !== "false") markSent(section.getAttribute("data-document"), held);
+  });
   function show(i) {
     tabs.forEach(function (tab) {
       var on = tab.getAttribute("data-document") === String(i);
@@ -163,31 +210,50 @@ BAR_SCRIPT = r"""
       }
     }).catch(pollAgain);
   }
-  function failure(i, result) {
-    if (result && result.status === 409) say(i, "Already answered this way.");
-    else if (result && result.status === 410) say(i, "This review is closed.");
-    else if (result && result.status === 503) say(i, "Not saved just now. Try again.");
-    else say(i, "Not saved. Run compass review --serve.");
+  function failure(i, verdict, result) {
+    var status = result ? result.status : 0;
+    var why = result && result.answer && result.answer.error ? String(result.answer.error).replace(/[.\s]+$/, "") : "";
+    if (status === 409 && /already holds/.test(why)) {
+      markSent(i, verdict);
+      say(i, "Already sent to Compass: " + words[verdict] + ".", "sent", verdict);
+    } else if (status === 409) say(i, "Not sent: " + (why || "Compass already has this answer") + ".", "failed");
+    else if (status === 410) {
+      closed = true;
+      ["approved", "changes"].forEach(function (word) { answerButton(i, word).disabled = true; });
+      say(i, "Not sent: this review is closed.", "failed");
+    }
+    else if (status === 503) say(i, "Not sent: Compass could not save it just now. Try again.", "failed");
+    else if (status === 400 || status === 404) say(i, "Not sent: " + (why || "Compass refused it") + ".", "failed");
+    else say(i, "Not sent: could not reach Compass. Run compass review --serve.", "failed");
   }
   function answer(i, verdict) {
+    if (sent[i] === verdict) {
+      say(i, "Already sent to Compass: " + words[verdict] + ".", "sent", verdict);
+      return;
+    }
     var box = panel(i).querySelector("textarea");
     var note = box.value;
     if (verdict === "changes" && !note.trim()) {
-      say(i, "Say what should change, then choose Needs changes.");
+      say(i, "Say what should change, then choose Needs changes.", "failed");
       box.focus();
       return;
     }
+    say(i, "Sending...", "sending");
+    busy(i, true);
     post("verdict", { document: Number(i), verdict: verdict, note: note }).then(function (result) {
-      if (result.status !== 200) return failure(i, result);
-      (result.answer.documents || [Number(i)]).forEach(function (at) {
-        if (panel(at)) say(at, words[verdict] + ". You can change it while the review is open.", verdict);
+      busy(i, false);
+      if (result.status !== 200) return failure(i, verdict, result);
+      [Number(i)].concat(result.answer.documents || []).forEach(function (at) {
+        if (!panel(at)) return;
+        markSent(at, verdict);
+        say(at, "Sent to Compass: " + words[verdict], "sent", verdict);
       });
-    }).catch(function () { failure(i, null); });
+    }).catch(function () { busy(i, false); failure(i, verdict, null); });
   }
   function open(i) {
     post("open", { document: Number(i) }).then(function (result) {
-      say(i, result.status === 200 ? "Opened in your Markdown editor." : "Could not open the editor.");
-    }).catch(function () { say(i, "Could not open the editor."); });
+      aside(i, result.status === 200 ? "Opened in your Markdown editor." : "Could not open the editor.");
+    }).catch(function () { aside(i, "Could not open the editor."); });
   }
   Array.prototype.forEach.call(document.querySelectorAll("[data-action]"), function (button) {
     var i = button.getAttribute("data-document");
@@ -314,46 +380,102 @@ def document_title(path, rel):
     return found or PurePosixPath(rel).stem
 
 
+def _split_name(rel):
+    stem, extension = posixpath.splitext(rel)
+    return stem, extension.lower()
+
+
+def pair_documents(documents):
+    """The tabs of a review: `documents` (`{"title", "page", "verdict"}` plus
+    `"rel"`, the document's name as the review lists it) with each `.md` record
+    and the `.html` page of the same folder and name merged into one entry,
+    which sits where the earlier of the two was listed. Every entry carries
+    `position`, the 0-based position of the document its controls answer (the
+    record's, for a pair; the answer covers the page too), `paired`, and
+    `settled`: False for a pair whose halves hold different answers, so the
+    shown verdict is not yet what a press would send. A pair
+    is titled as its record, shows the page, and holds `approved` when both
+    halves do, `changes` when either does, else no verdict. A document with no
+    `rel`, a record with no page and a page with no record are entries of
+    their own."""
+    kinds = [_split_name(d["rel"]) if isinstance(d.get("rel"), str) else (None, None) for d in documents]
+    pages = {}
+    for at, (stem, kind) in enumerate(kinds):
+        if kind == ".html":
+            pages.setdefault(stem, []).append(at)
+    pairs = {}
+    for at, (stem, kind) in enumerate(kinds):
+        if kind == ".md" and pages.get(stem):
+            pairs[at] = pages[stem].pop(0)
+    first = {min(record, page): (record, page) for record, page in pairs.items()}
+    second = {max(record, page) for record, page in pairs.items()}
+    entries = []
+    for at, document in enumerate(documents):
+        if at in second:
+            continue
+        if at in first:
+            record, page = first[at]
+            halves = {documents[record]["verdict"], documents[page]["verdict"]}
+            verdict = ("changes" if "changes" in halves else
+                       "approved" if halves == {"approved"} else None)
+            entries.append({**documents[record], "page": documents[page]["page"], "verdict": verdict,
+                            "position": record, "paired": True, "settled": halves == {verdict}})
+        else:
+            entries.append({**document, "position": at, "paired": False, "settled": True})
+    return entries
+
+
 def _tab(position, title, selected):
     return (f'<button type="button" role="tab" id="tab-{position}" aria-controls="panel-{position}" '
             f'aria-selected="{"true" if selected else "false"}" data-document="{position}">'
             f'{html.escape(title)}</button>')
 
 
-def _panel(position, document, question, selected, finished):
+def _panel(document, question, selected, finished):
+    position = document["position"]
     title = html.escape(document["title"])
     if document["page"]:
-        stage = f'<div class="stage"><iframe src="{html.escape(document["page"])}" title="{title}"></iframe></div>'
+        heading = f'<p class="ask">{html.escape(question)}</p>' if document["paired"] else ""
+        stage = (f'{heading}<div class="stage"><iframe src="{html.escape(document["page"])}" '
+                 f'title="{title}"></iframe></div>')
     else:
         stage = (f'<div class="stage"><div class="decision"><span class="callout">You decide</span>'
                  f'<p class="question">{html.escape(question)}</p>'
                  f'<p class="record">{title}</p></div></div>')
     verdict = document["verdict"] if document["verdict"] in VERDICT_WORDS else None
-    marked = f' data-verdict="{verdict}"' if verdict else ""
+    marked = f' data-phase="sent" data-verdict="{verdict}"' if verdict else ""
+    if verdict and not document.get("settled", True):
+        marked += ' data-settled="false"'
+    held_mark = ' data-sent="true" aria-disabled="true"' if document.get("settled", True) else ""
+    sent = f"Sent to Compass: {VERDICT_WORDS[verdict]}" if verdict else ""
+    held = {word: held_mark if verdict == word else "" for word in VERDICT_WORDS}
     off = " disabled" if finished else ""
     return (
         f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
         f'data-document="{position}"{"" if selected else " hidden"}>{stage}'
         f'<div class="controls"><label>What should change?'
         f'<textarea rows="2" data-document="{position}"{off}></textarea></label>'
-        f'<button type="button" data-action="approve" data-document="{position}"{off}>Approve</button>'
-        f'<button type="button" data-action="changes" data-document="{position}"{off}>Needs changes</button>'
+        f'<button type="button" data-action="approve" data-document="{position}"{off}{held["approved"]}>Approve</button>'
+        f'<button type="button" data-action="changes" data-document="{position}"{off}{held["changes"]}>Needs changes</button>'
         f'<button type="button" data-action="open" data-document="{position}">Open in your Markdown editor</button>'
-        f'<p class="state" role="status"{marked}>{html.escape(VERDICT_WORDS.get(verdict, ""))}</p>'
+        f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
+        f'<p class="aside" role="status"></p>'
         f'</div></section>')
 
 
 def bar_html(question, documents, finished=False, working=False):
     """The review bar page. `question` is the review's title, or None;
-    `documents` lists, in review order, `{"title", "page", "verdict"}`: the
-    document's name, the route of its page or None, and its current verdict
-    word or None. `finished` marks a closed review: the bar says "Review
-    finished" and Done, Approve and Needs changes are off. `working` switches
-    Done off while Compass answers a send. Every text goes through
-    `html.escape`."""
+    `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
+    the document's name, the route of its page or None, its current verdict
+    word or None, and (optional) its name as the review lists it, by which a
+    record and its page become one tab (`pair_documents`). `finished` marks a
+    closed review: the bar says "Review finished" and Done, Approve and Needs
+    changes are off. `working` switches Done off while Compass answers a send.
+    Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
-    tabs = "".join(_tab(i, d["title"], i == 0) for i, d in enumerate(documents))
-    panels = "".join(_panel(i, d, ask, i == 0, finished) for i, d in enumerate(documents))
+    entries = pair_documents(documents)
+    tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
+    panels = "".join(_panel(d, ask, i == 0, finished) for i, d in enumerate(entries))
     off = " disabled" if finished or working else ""
     note = ('<p class="finished" role="status">Review finished</p>' if finished else
             '<p class="done-note" role="status">Compass is working on your send.</p>' if working else
