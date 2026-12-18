@@ -10480,3 +10480,54 @@ describe("notes merge post-build: field comparison and message times at their ed
     }
   });
 });
+
+// An answer a page frame posts, { type: "answer", id, choice, text }, is stored in
+// the notes file's `answers`, keyed by id, as { choice, text, about, at }.
+
+// Adversarial where: an answer is written beside the notes instead of in `answers`, replaces the
+// other answers, is dropped by a later notes or draft write, is called saved before the file holds
+// it, is not offered again on a reload, or a text of the wrong type is written as given.
+test("page: an answer message is stored in answers by id, survives other writes and returns on reload", async () => {
+  const seeded = pgBody([pgNote("n1")]);
+  const first = await pgOpen(pgSeed(seeded));
+  await pgFromFrame(first.frame, { type: "answer", id: "c-question", choice: "yes", text: "line one\nline \"two\" \u00e9", rev: 5 });
+  await pgUntil(() => pgRead(first.app).answers && pgRead(first.app).answers["c-question"], "the answer in the file");
+  let body = pgRead(first.app);
+  const held = body.answers["c-question"];
+  assert.equal(held.choice, "yes");
+  assert.equal(held.text, "line one\nline \"two\" \u00e9");
+  assert.equal(typeof held.about, "string");
+  assert.ok(!Number.isNaN(Date.parse(held.at)), "at is a time");
+  assert.deepEqual(pgIds(body), ["n1"], "the notes are untouched");
+  await pgUntil(() => pgSavedRevs(first.frame).includes(5), "saved");
+  for (const p of pgPosted(first.frame, "saved").filter((x) => x.message.rev === 5)) {
+    assert.equal(JSON.parse(p.store.get(PG_NOTES)).answers["c-question"].text, held.text, "saved follows the file");
+  }
+  pgAssertWhole({ ops: first.ops, history: first.history }, PG_NOTES);
+
+  await pgFromFrame(first.frame, { type: "answer", id: "c-overview.g1", choice: null, text: "guess words" });
+  await pgUntil(() => pgRead(first.app).answers["c-overview.g1"], "the second answer");
+  await pgFromFrame(first.frame, pgNotesMsg(1, [pgNote("n1"), pgNote("n2")]));
+  await pgFromFrame(first.frame, { type: "draft", note: "n1", text: "half typed" });
+  await pgUntil(() => pgRead(first.app).draft === "half typed", "the draft");
+  await pgFromFrame(first.frame, { type: "answer", id: "c-question", choice: "no", text: "newer" });
+  await pgUntil(() => pgRead(first.app).answers["c-question"].text === "newer", "the newer answer");
+  body = pgRead(first.app);
+  assert.deepEqual(Object.keys(body.answers).sort(), ["c-overview.g1", "c-question"]);
+  assert.equal(body.answers["c-overview.g1"].choice, null);
+  assert.equal(body.answers["c-question"].choice, "no");
+  assert.deepEqual(pgIds(body).sort(), ["n1", "n2"]);
+
+  await pgFromFrame(first.frame, { type: "answer", id: "c-question", choice: "no", text: 7 });
+  await pgFromFrame(first.frame, { type: "answer", choice: "no", text: "no id" });
+  assert.equal(pgRead(first.app).answers["c-question"].text, "newer", "a text of the wrong type is not written");
+  assert.deepEqual(Object.keys(pgRead(first.app).answers).sort(), ["c-overview.g1", "c-question"]);
+
+  pgFresh();
+  const again = await loaded(Object.fromEntries(first.app.store));
+  await again.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+  await click(button(cardFor(again.app, "1"), "Next"));
+  const frame = await pgUntil(() => pgFrameIn(panelEl(again.app)), "the frame after a reload");
+  assert.ok(pgDoc(frame).includes("newer"), "the stored answer is offered again");
+  assert.ok(pgDoc(frame).includes("c-overview.g1"));
+});

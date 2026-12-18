@@ -1217,3 +1217,165 @@ def test_without_a_sprite_the_page_has_no_icon_and_shows_words_alone(
     targets = {a.attrs.get("href") for a in tree.find_all("a")}
     for slide in list_slides(tree):
         assert "#" + slide.attrs["data-slide-id"] in targets
+
+
+# ------------------------------------------------------------ answer fields
+#
+# Contract these tests fix: each question card and each marked guess has one
+# answer, a `fieldset` with `data-answer-id="<id>"` holding one group of radio
+# inputs (a shared `name`, each with a visible label) and one `textarea` named
+# by its `aria-label`.
+# A question's id is its card id; a guess's id is `<card-id>.g<k>`.
+
+
+def answer_fieldsets(tree):
+    return [n for n in tree.walk() if n.tag == "fieldset"
+            and "data-answer-id" in n.attrs]
+
+
+def answers_by_id(tree):
+    return {n.attrs["data-answer-id"]: n for n in answer_fieldsets(tree)}
+
+
+def radio_labels(fieldset):
+    labels = []
+    for radio in fieldset.find_all("input"):
+        if radio.attrs.get("type") != "radio":
+            continue
+        holder = radio.parent
+        while holder is not None and holder.tag != "label":
+            holder = holder.parent
+        text = squeeze(holder.text()) if holder is not None \
+            else radio.attrs.get("aria-label", "")
+        labels.append(text)
+    return labels
+
+
+def named_textarea(fieldset):
+    areas = fieldset.find_all("textarea")
+    assert len(areas) == 1, areas
+    area = areas[0]
+    if area.attrs.get("aria-label", "").strip():
+        return area
+    holder = area.parent
+    while holder is not None and holder.tag != "label":
+        holder = holder.parent
+    assert holder is not None and squeeze(holder.text()), "the field has no name"
+    return area
+
+
+def drop_fieldset(html, answer_id):
+    pattern = re.compile(
+        r'<fieldset[^>]*data-answer-id="%s"[^>]*>.*?</fieldset>'
+        % re.escape(answer_id), re.S)
+    changed, count = pattern.subn("", html)
+    assert count == 1, answer_id
+    return changed
+
+
+def test_a_question_card_with_three_choices_draws_one_group_of_three_and_a_named_field(
+        project):
+    """Adversarial where: the choices are drawn as one group per choice, as
+    text without an input, with a shared name missing so two can be chosen,
+    or the text field has no name a screen reader reads; or the page that
+    carries them fails its own check."""
+    doc = load_cards()
+    pick_card(doc, "c-question")["choices"] = ["Flat", "Nested", "Neither"]
+    run = build(project, doc)
+    assert run.code == 0, run.out
+    assert check_page(project).code == 0
+    answer = answers_by_id(parse_page(read_html(project)))["c-question"]
+    radios = [r for r in answer.find_all("input")
+              if r.attrs.get("type") == "radio"]
+    assert len(radios) == 3, answer.everything()
+    assert len({r.attrs.get("name") for r in radios}) == 1
+    assert radios[0].attrs.get("name")
+    assert radio_labels(answer) == ["Flat", "Nested", "Neither"]
+    named_textarea(answer)
+
+
+def test_answers_belong_to_question_cards_and_guesses_alone_with_default_choices(
+        built):
+    """Adversarial where: a finding, an idea or the overview gets a field, a
+    question card with no choices listed gets none or only Yes and No, a guess
+    offers the words of a question, or a card's guess fields are drawn outside
+    the card they answer."""
+    tree = built["tree"]
+    found = answers_by_id(tree)
+    assert sorted(found) == ["c-overview.g1", "c-overview.g2", "c-question"], \
+        sorted(found)
+    assert radio_labels(found["c-question"]) == ["Yes", "No", "Not sure"]
+    for guess_id in ("c-overview.g1", "c-overview.g2"):
+        assert radio_labels(found[guess_id]) == ["Right", "Wrong", "Not sure"]
+        named_textarea(found[guess_id])
+    overview = find_article(tree, "c-overview")
+    assert {n.attrs["data-answer-id"] for n in answer_fieldsets(overview)} == {
+        "c-overview.g1", "c-overview.g2"}
+    ordered = [n.attrs["data-answer-id"] for n in answer_fieldsets(overview)]
+    assert ordered == ["c-overview.g1", "c-overview.g2"]
+
+
+def test_ten_cards_inserted_before_a_card_with_two_guesses_keep_its_guess_ids(
+        project):
+    """Adversarial where: a guess id counts from the page's slide or card
+    position (or a counter over all guesses), so ten cards inserted before the
+    card move its two guesses to other ids and the stored answers land on
+    other guesses."""
+    doc = load_cards()
+    assert build(project, doc).code == 0
+    before = sorted(answers_by_id(parse_page(read_html(project))))
+    assert {"c-overview.g1", "c-overview.g2"} <= set(before), before
+    position = doc["cards"].index(pick_card(doc, "c-overview"))
+    for tag in reversed(TAGS):
+        doc["cards"].insert(position, clone_card(
+            pick_card(doc, "c-question"), tag))
+    run = build(project, doc)
+    assert run.code == 0, run.out
+    tree = parse_page(read_html(project))
+    after = answers_by_id(tree)
+    assert set(before) <= set(after), (before, sorted(after))
+    inside = {n.attrs["data-answer-id"]
+              for n in answer_fieldsets(find_article(tree, "c-overview"))}
+    assert inside == {"c-overview.g1", "c-overview.g2"}, inside
+    assert len(after) == len(before) + 10, sorted(after)
+    stored = read_cards(project)
+    again = build(project, stored)
+    assert again.code == 0, again.out
+    assert set(answers_by_id(parse_page(read_html(project)))) == set(after)
+
+
+def test_a_page_with_a_question_or_a_guess_that_has_no_named_answer_field_fails_the_check(
+        project):
+    """Adversarial where: `deck check` passes a question card whose answer was
+    removed, a guess with no field, or a field whose name a screen reader
+    cannot read (one bad answer among good ones)."""
+    assert build(project, load_cards()).code == 0
+    html = read_html(project)
+    assert check_page(project).code == 0
+    assert "data-answer-id" in html
+    rows = {
+        "question without its answer": drop_fieldset(html, "c-question"),
+        "guess without its answer": drop_fieldset(html, "c-overview.g2"),
+        "unnamed text field": re.sub(
+            r'(<textarea[^>]*?)\s+aria-label="[^"]*"', r"\1", html, count=1),
+    }
+    for name, text in rows.items():
+        assert text != html, name
+        write_text(project.page, text)
+        ran = check_page(project)
+        assert ran.code != 0, (name, ran.out)
+        assert "Traceback" not in ran.out, (name, ran.out)
+
+
+def test_choices_that_are_not_a_list_of_words_are_refused_by_name(project):
+    """Adversarial where: a bare string, or a list with one number among
+    words, builds a page whose group draws one radio per character or fails
+    with a traceback."""
+    for name, value in {"a bare string": "yes", "a number among words":
+                        ["Flat", 3]}.items():
+        doc = load_cards()
+        pick_card(doc, "c-question")["choices"] = value
+        run = build(project, doc)
+        assert run.code != 0, (name, run.out)
+        assert "choices" in run.out, (name, run.out)
+        assert "Traceback" not in run.out, (name, run.out)

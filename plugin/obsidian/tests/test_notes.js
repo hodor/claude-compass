@@ -4710,3 +4710,101 @@ describe("notes list: post-build defects", () => {
     assert.ok(threadOf(ctx, "r"), "the thread of the resolved note did not open");
   });
 });
+
+// ---- answers on questions and guesses ----
+// Contract: the page holds, for each answer, a fieldset with data-answer-id="<id>"
+// that has radio inputs (a value each) and one textarea. The layer posts
+// { type: "answer", id, choice, text } (choice null when none is chosen) as the
+// reader types or chooses, carrying the whole answer each time, and draws the
+// answers of `saved.answers` ({ id: { choice, text, about, at } }) into the fields.
+function answerField(doc, id, choices) {
+  const set = doc.createElement("fieldset");
+  set.setAttribute("data-answer-id", id);
+  for (const value of choices) {
+    const label = doc.createElement("label");
+    const radio = doc.createElement("input");
+    radio.setAttribute("type", "radio");
+    radio.setAttribute("name", `answer-${id}`);
+    radio.setAttribute("value", value);
+    radio.value = value;
+    radio.checked = false;
+    label.appendChild(radio);
+    label.appendChild(doc.createTextNode(value));
+    set.appendChild(label);
+  }
+  const area = doc.createElement("textarea");
+  area.setAttribute("aria-label", `Your words on ${id}`);
+  set.appendChild(area);
+  return set;
+}
+function startAnswerLayer(saved = {}) {
+  const doc = new kit.FakeDocument();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  for (const [id, choices] of [["q1", ["yes", "no", "not-sure"]], ["q1.g1", ["right", "wrong", "not-sure"]]]) {
+    root.appendChild(answerField(doc, id, choices));
+  }
+  const clock = kit.makeClock(T0, 1000);
+  const host = kit.makeHost();
+  const page = layerPage();
+  const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+  return { doc, root, host, layer };
+}
+const answerSet = (ctx, id) => ctx.doc.querySelectorAll("[data-answer-id]").find((e) => e.getAttribute("data-answer-id") === id);
+const radiosOf = (set) => set.querySelectorAll("input").filter((e) => e.getAttribute("type") === "radio");
+function chooseRadio(ctx, id, value) {
+  const radios = radiosOf(answerSet(ctx, id));
+  for (const r of radios) r.checked = r.value === value;
+  const picked = radios.find((r) => r.value === value);
+  for (const type of ["click", "input", "change"]) picked.dispatchEvent({ type, bubbles: true });
+}
+const typeInto = (ctx, id, text) => kit.type(answerSet(ctx, id).querySelector("textarea"), text);
+const lastAnswer = (ctx, id) => ctx.host.of("answer").filter((m) => m.id === id).pop();
+
+describe("layer: answers on questions and guesses", () => {
+  it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
+    /** Adversarial where: typing posts only the text and loses the chosen word, choosing posts only
+     *  the word and loses the typed text, a text with a line break or a quote is changed on the way,
+     *  or an answer is posted under the id of the other field. */
+    const ctx = startAnswerLayer();
+    typeInto(ctx, "q1", "first\nline \"quoted\" na\u00efve");
+    let m = lastAnswer(ctx, "q1");
+    assert.equal(m.type, "answer");
+    assert.equal(m.text, "first\nline \"quoted\" na\u00efve");
+    assert.ok(m.choice === null || m.choice === "" || m.choice === undefined, `choice ${m.choice}`);
+    chooseRadio(ctx, "q1", "no");
+    m = lastAnswer(ctx, "q1");
+    assert.equal(m.choice, "no");
+    assert.equal(m.text, "first\nline \"quoted\" na\u00efve");
+    typeInto(ctx, "q1", "second");
+    m = lastAnswer(ctx, "q1");
+    assert.deepEqual([m.choice, m.text], ["no", "second"]);
+    assert.equal(lastAnswer(ctx, "q1.g1"), undefined, "the guess was not touched");
+    chooseRadio(ctx, "q1.g1", "wrong");
+    m = lastAnswer(ctx, "q1.g1");
+    assert.deepEqual([m.choice, m.text], ["wrong", ""]);
+    assert.equal(lastAnswer(ctx, "q1").choice, "no");
+  });
+
+  it("shows the stored answer after a reload and posts nothing for it", () => {
+    /** Adversarial where: a reload shows empty fields so the next keystroke posts a text that drops the
+     *  stored choice, the stored choice is drawn on the wrong radio or on two, an answer for an id the
+     *  page does not hold throws, or mounting itself posts an answer. */
+    const saved = {
+      answers: {
+        q1: { choice: "yes", text: "stored\nwords \"q\"", about: "Which layout?", at: "2026-01-05T10:00:00+00:00" },
+        "q1.g1": { choice: null, text: "only text", about: "the disk was idle", at: "2026-01-05T10:00:01+00:00" },
+        "gone.g9": { choice: "right", text: "no field", about: "x", at: "2026-01-05T10:00:02+00:00" },
+      },
+    };
+    const ctx = startAnswerLayer(saved);
+    const q1 = radiosOf(answerSet(ctx, "q1"));
+    assert.deepEqual(q1.map((r) => [r.value, !!r.checked]), [["yes", true], ["no", false], ["not-sure", false]]);
+    assert.equal(answerSet(ctx, "q1").querySelector("textarea").value, "stored\nwords \"q\"");
+    assert.deepEqual(radiosOf(answerSet(ctx, "q1.g1")).map((r) => !!r.checked), [false, false, false]);
+    assert.equal(answerSet(ctx, "q1.g1").querySelector("textarea").value, "only text");
+    assert.deepEqual(ctx.host.of("answer"), []);
+    typeInto(ctx, "q1", "stored words, more");
+    assert.deepEqual([lastAnswer(ctx, "q1").choice, lastAnswer(ctx, "q1").text], ["yes", "stored words, more"]);
+  });
+});
