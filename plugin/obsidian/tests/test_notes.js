@@ -4886,3 +4886,76 @@ describe("layer: a finished review", () => {
     for (const type of ["notes", "draft", "send", "tour"]) assert.deepEqual(ctx.host.of(type), [], type);
   });
 });
+
+// ---- a finished review: the parts only the implementation shows ----
+describe("layer: a finished review, answers and tour", () => {
+  const SAVED_ANSWERS = {
+    q1: { choice: "yes", text: "stored words", about: "Which layout?", at: "2026-01-05T10:00:00+00:00" },
+  };
+  function startFinishable(options = {}) {
+    const doc = new kit.FakeDocument();
+    const root = doc.createElement("div");
+    doc.body.appendChild(root);
+    for (const [id, choices] of [["q1", ["yes", "no", "not-sure"]], ["q1.g1", ["right", "wrong", "not-sure"]]]) {
+      root.appendChild(answerField(doc, id, choices));
+    }
+    const clock = kit.makeClock(T0, 1000);
+    const host = kit.makeHost();
+    const page = layerPage();
+    const saved = { notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "first", 0)])], draft: "", status: null, tour: [], answers: SAVED_ANSWERS };
+    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, ...options });
+    return { doc, root, host, layer };
+  }
+  const allFieldsOff = (ctx) => ["q1", "q1.g1"].every((id) => {
+    const set = answerSet(ctx, id);
+    return isOff(set.querySelector("textarea")) && radiosOf(set).every(isOff);
+  });
+
+  it("switches every answer field off and posts no answer after the review is finished, by option or by message", () => {
+    /** Adversarial where: the answer fields of the questions and guesses stay on in a finished review
+     *  (the reader types words that the service refuses and the page shows as saved), only the fields
+     *  that held a stored answer are switched off, or the handler still posts when the field fires. */
+    const rows = {
+      "the mount option": () => startFinishable({ finished: true }),
+      "the host message": () => {
+        const ctx = startFinishable();
+        assert.ok(!allFieldsOff(ctx), "an open review has its answer fields off");
+        ctx.layer.receive({ type: "finished" });
+        return ctx;
+      },
+    };
+    for (const [name, make] of Object.entries(rows)) {
+      const ctx = make();
+      assert.ok(allFieldsOff(ctx), `${name}: an answer field is still on`);
+      chooseRadio(ctx, "q1", "no");
+      typeInto(ctx, "q1", "late words");
+      chooseRadio(ctx, "q1.g1", "wrong");
+      typeInto(ctx, "q1.g1", "late guess");
+      assert.deepEqual(ctx.host.of("answer"), [], `${name}: an answer was posted`);
+    }
+  });
+
+  it("ends a running tour when the review is finished and a later status or reply starts nothing again", () => {
+    /** Adversarial where: the tour stays on the page of a closed review, ends but is started again by
+     *  the next done status or a later reply, Send is turned on again by a done status, or ending the
+     *  tour posts a seen mark to a review that refuses it. */
+    const notesList = [cliNote("n1", "c1", "Latency budget", [msg("human", "too low", 0)]), cliNote("n2", "c3", "Cold start risk", [msg("human", "name the gate", 1)])];
+    const steps = [{ note: "n2", text: "The card now names the gate." }, { note: "n1", text: "The target moved to 400 ms." }];
+    const ctx = startLayer({ options: { saved: { notes: notesList, draft: "", status: null, tour: [] } } });
+    sendButton(ctx).click();
+    ctx.layer.receive({ type: "status", status: { state: "working", text: "Reading", step: null, of: null } });
+    ctx.layer.receive({ type: "tour", steps });
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready for your review", step: null, of: null } });
+    assert.match(pageText(ctx), /step 1 of 2/i, "the tour did not start");
+    const postedBefore = ["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length);
+    ctx.layer.receive({ type: "finished" });
+    assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "the tour is still on the page");
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready again", step: null, of: null } });
+    ctx.layer.receive({ type: "tour", steps });
+    ctx.layer.receive({ type: "replies", notes: [replyTo("n1", [msg("compass", "answered", 5)])] });
+    assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "a later status or tour started the tour again");
+    assert.ok(isOff(sendButton(ctx)), "Send is on again");
+    assert.ok(pageText(ctx).includes("Review finished"));
+    assert.deepEqual(["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length), postedBefore, "something was posted after the finish");
+  });
+});
