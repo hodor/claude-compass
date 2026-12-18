@@ -547,6 +547,8 @@
     ".cn-row-first{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-tour{top:12px;border-color:var(--cn-accent)}",
     ".cn-status{font-weight:600}",
+    ".cn-status[data-state=working]::before{content:\"\";display:inline-block;width:.85em;height:.85em;margin-right:.5em;vertical-align:-.1em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:cn-spin .9s linear infinite}",
+    "@keyframes cn-spin{to{transform:rotate(360deg)}}",
     ".cn-finished{font-weight:600}",
     ".cn-surface{position:absolute;inset:0;pointer-events:none}",
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
@@ -1525,6 +1527,7 @@
       if (!status) {
         statusEl.hidden = true;
         statusEl.textContent = "";
+        statusEl.removeAttribute("data-state");
         return;
       }
       let text;
@@ -1535,6 +1538,7 @@
         if (status.step !== null) text += ` (step ${status.step} of ${status.of})`;
       }
       statusEl.textContent = text;
+      statusEl.setAttribute("data-state", status.state);
       statusEl.hidden = false;
     }
 

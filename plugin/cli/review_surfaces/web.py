@@ -14,7 +14,12 @@ button that approves every document still open in this review and closes
 it (`reviewlib.finish`), leaving as it is a document a newer review lists or
 took over; it is off while Compass works on a send. The bar of a
 closed review says "Review finished" and has Done, Approve and Needs changes
-off.
+off. The state line at the top of the bar says "Ready for you" while Compass
+is idle, "Compass is working" with a spinner while it works, and "Closed" once
+the review is finished. A closed review whose human asked for changes says
+"Compass is preparing the next version" with a spinner until a later request
+lists the same documents, then "Next version is ready" with a link to that
+review; the page polls its own address and moves there when it sees the change.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault whose `meta/plugin.yaml` names `web` as `review_editor`. The
@@ -39,10 +44,14 @@ TITLE_BYTES = 256 * 1024
 TITLE_CHARS = 200
 UNTITLED_QUESTION = "Approve this, or ask for changes?"
 STATE_WORDS = {
-    "open": "Open: your answers and notes reach Compass.",
-    "working": "Open: Compass is working on your send.",
+    "open": "Ready for you",
+    "working": "Compass is working on your send.",
     "closed": "Closed: this review is finished. Answers and notes are read only.",
+    "preparing": "Compass is preparing the next version",
+    "ready": "Next version is ready",
 }
+NEXT_LINK_WORDS = "Open the next version"
+ACTIVITY_CHARS = 300
 VERDICT_WORDS = {"approved": "Approved", "changes": "Needs changes"}
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -101,7 +110,15 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
   border-bottom: 1px solid #262e3a; }
 .review-state[data-state=open] { color: #6fd39b; background: #12301f; }
 .review-state[data-state=working] { color: #9dc0ff; background: #1d2a44; }
+.review-state[data-state=preparing] { color: #9dc0ff; background: #1d2a44; }
+.review-state[data-state=ready] { color: #6fd39b; background: #12301f; }
 .review-state[data-state=closed] { color: #ffb4b4; background: #3a1a1a; }
+.review-state[data-state=working]::before, .review-state[data-state=preparing]::before {
+  content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
+  vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: review-spin .9s linear infinite; }
+@keyframes review-spin { to { transform: rotate(360deg); } }
+.review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
 .ask { margin: 0; padding: 8px 16px; background: #151a22; color: #e6e9ef; font-size: 15px;
   border-bottom: 1px solid #262e3a; }
 """ + f"""
@@ -198,29 +215,63 @@ BAR_SCRIPT = r"""
       doneNote.textContent = "Not finished. Run compass review --serve.";
     });
   }
+  var banner = document.querySelector(".review-state");
   var pollDelay = 3000;
   var lastBar = null;
+  var movable = false;
   function pollAgain() {
-    setTimeout(waitForCompass, pollDelay);
+    setTimeout(watch, pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
-  function waitForCompass() {
+  function unescapeText(text) {
+    return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+      .replace(/&#x27;/g, "'").replace(/&amp;/g, "&");
+  }
+  function readBanner(text) {
+    var found = /<p class="review-state"([^>]*)>([\s\S]*?)<\/p>/.exec(text);
+    if (!found) return null;
+    var state = /data-state="([^"]*)"/.exec(found[1]);
+    var next = /data-next="([^"]*)"/.exec(found[1]);
+    return {
+      state: state ? state[1] : "",
+      next: next ? unescapeText(next[1]) : "",
+      text: unescapeText(found[2].replace(/<a[\s\S]*$/, "").trim())
+    };
+  }
+  function showBanner(seen) {
+    if (!banner) return;
+    banner.setAttribute("data-state", seen.state);
+    if (seen.next) banner.setAttribute("data-next", seen.next); else banner.removeAttribute("data-next");
+    banner.textContent = seen.text;
+    if (seen.next && document.createElement) {
+      var link = document.createElement("a");
+      link.setAttribute("href", seen.next);
+      link.textContent = "__NEXT_LINK__";
+      banner.appendChild(document.createTextNode(" "));
+      banner.appendChild(link);
+    }
+  }
+  function moveTo(next) {
+    if (/^\/r\/[^\/]+\/[^\/]+$/.test(next)) location.href = next;
+  }
+  function watch() {
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
     }).then(function (text) {
-      if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
+      if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { location.reload(); return; }
+      if (lastBar !== null && text !== lastBar) pollDelay = 3000;
+      lastBar = text;
+      var seen = readBanner(text);
+      if (!seen) { pollAgain(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
-      if (tag && !/\bdisabled\b/.test(tag[0])) {
+      if (tag && !/\bdisabled\b/.test(tag[0]) && doneButton.disabled && !closed) {
         doneButton.disabled = false;
         doneNote.textContent = "";
-        var top = document.querySelector(".review-state");
-        if (top && top.getAttribute("data-state") === "working") {
-          top.setAttribute("data-state", "open");
-          top.textContent = "Open: your answers and notes reach Compass.";
-        }
-      } else {
-        if (lastBar !== null && text !== lastBar) pollDelay = 3000;
-        lastBar = text;
+      }
+      showBanner(seen);
+      if (seen.state === "ready" && seen.next && movable) { moveTo(seen.next); return; }
+      if (seen.state === "working" || seen.state === "preparing") {
+        movable = true;
         pollAgain();
       }
     }).catch(pollAgain);
@@ -287,10 +338,15 @@ BAR_SCRIPT = r"""
       else answer(i, action === "approve" ? "approved" : "changes");
     });
   });
-  if (doneButton.disabled && !document.body.hasAttribute("data-finished")) waitForCompass();
+  var startState = banner ? banner.getAttribute("data-state") : null;
+  if (startState === "working" || startState === "preparing" ||
+      (doneButton.disabled && !document.body.hasAttribute("data-finished"))) {
+    movable = startState === "preparing" || startState === "working";
+    watch();
+  }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
-"""
+""".replace("__NEXT_LINK__", NEXT_LINK_WORDS)
 
 
 def configuration(document):
@@ -486,7 +542,34 @@ def _panel(document, question, selected, finished):
         f'</div></section>')
 
 
-def bar_html(question, documents, finished=False, working=False):
+def _activity_words(activity):
+    """`activity`, Compass's own words about its work, on one line and no
+    longer than `ACTIVITY_CHARS`; "" for none."""
+    if not isinstance(activity, str):
+        return ""
+    return " ".join(activity.split())[:ACTIVITY_CHARS]
+
+
+def _state_line(finished, working, activity, following):
+    """`(state, text, next_url)` of the bar's top line: `closed` for a finished
+    review, unless `following` says the human asked for changes
+    (`preparing` while `following` has no `url`, `ready` once it has one);
+    `working` while Compass answers a send or reports work under way
+    (`activity` is not None); else `open`."""
+    words = _activity_words(activity)
+    if finished:
+        if following is None:
+            return "closed", STATE_WORDS["closed"], None
+        url = following.get("url")
+        if url:
+            return "ready", STATE_WORDS["ready"], url
+        return "preparing", STATE_WORDS["preparing"] + (f": {words}" if words else ""), None
+    if working or activity is not None:
+        return "working", f"Compass is working: {words}" if words else STATE_WORDS["working"], None
+    return "open", STATE_WORDS["open"], None
+
+
+def bar_html(question, documents, finished=False, working=False, activity=None, following=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -494,6 +577,10 @@ def bar_html(question, documents, finished=False, working=False):
     record and its page become one tab (`pair_documents`). `finished` marks a
     closed review: the top line says "Closed", the bar says "Review finished" and Done, Approve and Needs
     changes are off. `working` switches Done off while Compass answers a send.
+    `activity` is the text of Compass's `working` status, "" when it has none
+    and None when it reports no work. `following` is, for a closed review whose
+    human asked for changes, `{"url": None}` while the next version is being
+    prepared and `{"url": <route of its bar>}` once it exists; None otherwise.
     Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
@@ -505,8 +592,13 @@ def bar_html(question, documents, finished=False, working=False):
             '<p class="done-note" role="status"></p>')
     done = f'<div class="finish"><button type="button" data-action="done"{off}>Done</button>{note}</div>'
     marked = " data-finished" if finished else ""
-    state = "closed" if finished else "working" if working else "open"
-    banner = f'<p class="review-state" role="status" data-state="{state}">{STATE_WORDS[state]}</p>'
+    state, words, url = _state_line(finished, working, activity, following)
+    if url:
+        target = html.escape(url)
+        banner = (f'<p class="review-state" role="status" data-state="{state}" data-next="{target}">'
+                  f'{html.escape(words)} <a href="{target}">{html.escape(NEXT_LINK_WORDS)}</a></p>')
+    else:
+        banner = f'<p class="review-state" role="status" data-state="{state}">{html.escape(words)}</p>'
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>{banner}'

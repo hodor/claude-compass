@@ -108,7 +108,9 @@ with no notes file prints as before.
 
 Compass's side: `--reply <id> <note> <text>` adds a message from Compass to
 the note; `--progress <id> working|done <text> [--step K --of M]` stores the
-status in every notes file of the review (a send round ends at `done`);
+status in every notes file of the review (a send round ends at `done`), or
+in `<id>.progress.json` for a review with no notes file whose human asked for
+changes, whose closed page then says Compass is preparing the next version;
 `--tour <id> <steps.json>` stores the steps, a JSON list of `{"note", "text"}`,
 refusing the whole tour when a step runs past two sentences or names no note;
 `--propose-move <id> <note> <card-id>` asks in the note whether it should move,

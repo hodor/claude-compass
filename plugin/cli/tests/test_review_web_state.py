@@ -5,8 +5,8 @@ What they pin (builds on `test_review_web.py` and
 
     The bar's first element in `<body>` is `<p class="review-state"
     role="status">` with `data-state`:
-      - `open`: "Open: your answers and notes reach Compass."
-      - `working`: "Open: Compass is working on your send."
+      - `open`: "Ready for you"
+      - `working`: "Compass is working on your send."
       - `closed`: "Closed: this review is finished. Answers and notes are
         read only."
     A 410 answer to Approve or Needs changes turns the line to `closed` with
@@ -30,8 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tests.test_review_web import WebProject, web_module  # noqa: E402
 from tests.test_review_web_feedback import HARNESS  # noqa: E402
 
-OPEN = "Open: your answers and notes reach Compass."
-WORKING = "Open: Compass is working on your send."
+OPEN = "Ready for you"
+WORKING = "Compass is working on your send."
 CLOSED = "Closed: this review is finished. Answers and notes are read only."
 
 DOCS = [{"title": "Plan", "page": None, "verdict": None}]

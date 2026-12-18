@@ -43,7 +43,14 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        Needs changes and a control that opens the
                                        record in the editor `markdown_editor`
                                        names. The first load of a review writes
-                                       `<id>.seen`.
+                                       `<id>.seen`. The bar of a closed review
+                                       whose human asked for changes says that
+                                       Compass is preparing the next version,
+                                       and once a later request lists a document
+                                       asked to change it says the next version
+                                       is ready and links its bar
+                                       (`reviewlib.next_version`); the page polls
+                                       this route and moves there.
     POST /r/<id>/<token>/verdict       `{"document", "verdict", "note"}`: the
                                        answer is written as the review files of
                                        `reviewlib.answer_document` say and answered
@@ -658,7 +665,14 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
         working = not closed and reviewlib.compass_works(request_path)
-        bar = web.bar_html(request.get("title"), listed, finished=closed, working=working)
+        activity = reviewlib.working_text(request_path)
+        following = None
+        if closed:
+            following = reviewlib.next_version(request_path, request)
+            if following is not None and following["id"] is not None:
+                following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
+        bar = web.bar_html(request.get("title"), listed, finished=closed, working=working,
+                           activity=activity, following=following)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys):

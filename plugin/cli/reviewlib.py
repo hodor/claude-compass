@@ -103,6 +103,13 @@ handed on after it closes, by the next waiter.
   writing a request removes every `.seen` older than `ORPHAN_SECONDS` (an
   hour) whose request is gone. It does not make the request answered.
 
+- `<id>.progress.json`, Compass's status of the whole review, written whole by
+  `compass review --progress` for a review with no notes file, such as one
+  answered with changes whose next version is being prepared: `{"state":
+  "working"|"done", "text", "step", "of", "after_send"}`, as in `status` below.
+  A review with notes files holds the status in each of them instead, and a
+  status there outranks this file.
+
 - `<id>.notes.<i>.json`, the notes of the listed document at position `<i>`,
   written whole by the page's surface and by `compass review --reply`,
   `--progress`, `--tour` and `--propose-move`:
@@ -1015,22 +1022,55 @@ def last_answered_at(request_path, request):
     return max(times) if times else None
 
 
-def _later_listing(request_path, request, only=None):
-    """Whether a request with a later timestamp in the same folder lists one
-    of this request's documents; with `only`, a set of positions, one of those
-    documents."""
+def _later_requests(request_path, request, only=None):
+    """The request files, oldest first, with a later timestamp in the same
+    folder that list one of this request's documents; with `only`, a set of
+    positions, one of those documents."""
     stamp = Path(request_path).name[:STAMP]
     vault = vault_of_request(request_path)
     mine = _placed(request, vault, only)
     if not mine:
-        return False
-    for other in Path(request_path).parent.glob("*.request.json"):
+        return []
+    found = []
+    for other in sorted(Path(request_path).parent.glob("*.request.json")):
         if other.name[:STAMP] <= stamp:
             continue
         later = read_json(other)
         if later is not None and any(_same_path(a, b) for a in _placed(later, vault) for b in mine):
-            return True
-    return False
+            found.append((other, later))
+    return found
+
+
+def _later_listing(request_path, request, only=None):
+    """Whether a request with a later timestamp in the same folder lists one
+    of this request's documents; with `only`, a set of positions, one of those
+    documents."""
+    return bool(_later_requests(request_path, request, only))
+
+
+def changed_positions(request_path, request):
+    """The positions whose current verdict is `changes`."""
+    return {i for i, word in current_verdicts(request_path, request).items() if word == "changes"}
+
+
+def next_version(request_path, request, now=None):
+    """What follows a review whose human asked for changes: None when no
+    document holds the verdict `changes`, or when `REVISE_SECONDS` have passed
+    since the newest answer with no later request; else `{"id": <id>}` of the
+    newest later request that lists one of the documents asked to change, or
+    `{"id": None}` while there is none. The state is read from the files
+    beside the requests, so it holds across a restart of the review service."""
+    changed = changed_positions(request_path, request)
+    if not changed:
+        return None
+    later = _later_requests(request_path, request, changed)
+    for _, body in reversed(later):
+        if isinstance(body.get("id"), str) and body["id"]:
+            return {"id": body["id"]}
+    newest = last_answered_at(request_path, request)
+    if newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS:
+        return None
+    return {"id": None}
 
 
 def _placed(request, compass_vault, only=None):
@@ -1418,17 +1458,55 @@ def reply(request_path, note_id, text):
     _change_notes(_locate_note(request_path, note_id), change)
 
 
+def progress_path(request_path):
+    """The `<id>.progress.json` file beside a request file."""
+    name = Path(request_path).name.replace(".request.json", ".progress.json")
+    return Path(request_path).with_name(name)
+
+
+def progress_status(request_path):
+    """Compass's latest status of the review as `{"state", "text", ...}`, or
+    None: the first `status` a notes file of the review holds, else
+    `<id>.progress.json` when whole."""
+    for _, path in notes_files(request_path):
+        notes = read_notes(path)
+        status = notes.get("status") if notes else None
+        if isinstance(status, dict) and status.get("state") in PROGRESS_STATES:
+            return status
+    body = read_json(progress_path(request_path))
+    if isinstance(body, dict) and body.get("state") in PROGRESS_STATES:
+        return body
+    return None
+
+
+def working_text(request_path):
+    """The text of Compass's `working` status of the review, `""` when it has
+    none, or None when Compass reports no work under way."""
+    status = progress_status(request_path)
+    if not status or status.get("state") != "working":
+        return None
+    text = status.get("text")
+    return text.strip() if isinstance(text, str) else ""
+
+
 def set_progress(request_path, state, text, step=None, of=None):
-    """Store Compass's status in every notes file of the review."""
+    """Store Compass's status in every notes file of the review; a review with
+    no notes file yet takes it, in `<id>.progress.json`, only once a document
+    holds the verdict `changes`."""
     if state not in PROGRESS_STATES:
         raise NotesError(f"the state is one of {', '.join(PROGRESS_STATES)}, got {state!r}")
     if (step is None) != (of is None) or any(v is not None and v < 1 for v in (step, of)):
         raise NotesError("--step and --of go together and count from 1")
     files = notes_files(request_path)
     if not files:
-        raise NotesError("this review has no notes file yet")
+        request = read_json(request_path)
+        if request is None or not changed_positions(request_path, request):
+            raise NotesError("this review has no notes file yet")
     status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path)}
-    _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
+    if files:
+        _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
+    else:
+        _write_whole(progress_path(request_path), dict(status))
 
 
 def _sentences(text):
