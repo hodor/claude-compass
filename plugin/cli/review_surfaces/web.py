@@ -38,6 +38,11 @@ label = "Browser"
 TITLE_BYTES = 256 * 1024
 TITLE_CHARS = 200
 UNTITLED_QUESTION = "Approve this, or ask for changes?"
+STATE_WORDS = {
+    "open": "Open: your answers and notes reach Compass.",
+    "working": "Open: Compass is working on your send.",
+    "closed": "Closed: this review is finished. Answers and notes are read only.",
+}
 VERDICT_WORDS = {"approved": "Approved", "changes": "Needs changes"}
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -92,6 +97,11 @@ button:disabled { opacity: .55; cursor: default; }
 .aside { flex-basis: 100%; margin: 0; color: #aab3c2; font-size: 13px; }
 .aside:empty { display: none; }
 button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #ffffff55; }
+.review-state { margin: 0; padding: 8px 16px; font-size: 15px; font-weight: 600;
+  border-bottom: 1px solid #262e3a; }
+.review-state[data-state=open] { color: #6fd39b; background: #12301f; }
+.review-state[data-state=working] { color: #9dc0ff; background: #1d2a44; }
+.review-state[data-state=closed] { color: #ffb4b4; background: #3a1a1a; }
 .ask { margin: 0; padding: 8px 16px; background: #151a22; color: #e6e9ef; font-size: 15px;
   border-bottom: 1px solid #262e3a; }
 """ + f"""
@@ -203,6 +213,11 @@ BAR_SCRIPT = r"""
       if (tag && !/\bdisabled\b/.test(tag[0])) {
         doneButton.disabled = false;
         doneNote.textContent = "";
+        var top = document.querySelector(".review-state");
+        if (top && top.getAttribute("data-state") === "working") {
+          top.setAttribute("data-state", "open");
+          top.textContent = "Open: your answers and notes reach Compass.";
+        }
       } else {
         if (lastBar !== null && text !== lastBar) pollDelay = 3000;
         lastBar = text;
@@ -219,6 +234,11 @@ BAR_SCRIPT = r"""
     } else if (status === 409) say(i, "Not sent: " + (why || "Compass already has this answer") + ".", "failed");
     else if (status === 410) {
       closed = true;
+      var banner = document.querySelector(".review-state");
+      if (banner) {
+        banner.setAttribute("data-state", "closed");
+        banner.textContent = "Closed: this review is finished. Answers and notes are read only.";
+      }
       ["approved", "changes"].forEach(function (word) { answerButton(i, word).disabled = true; });
       say(i, "Not sent: this review is closed.", "failed");
     }
@@ -472,7 +492,7 @@ def bar_html(question, documents, finished=False, working=False):
     the document's name, the route of its page or None, its current verdict
     word or None, and (optional) its name as the review lists it, by which a
     record and its page become one tab (`pair_documents`). `finished` marks a
-    closed review: the bar says "Review finished" and Done, Approve and Needs
+    closed review: the top line says "Closed", the bar says "Review finished" and Done, Approve and Needs
     changes are off. `working` switches Done off while Compass answers a send.
     Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
@@ -485,8 +505,10 @@ def bar_html(question, documents, finished=False, working=False):
             '<p class="done-note" role="status"></p>')
     done = f'<div class="finish"><button type="button" data-action="done"{off}>Done</button>{note}</div>'
     marked = " data-finished" if finished else ""
+    state = "closed" if finished else "working" if working else "open"
+    banner = f'<p class="review-state" role="status" data-state="{state}">{STATE_WORDS[state]}</p>'
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>'
+            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>{banner}'
             f'<header class="top"><div role="tablist" aria-label="Documents of this review">{tabs}</div>{done}</header>'
             f'{panels}<script>{BAR_SCRIPT}</script></body></html>')
