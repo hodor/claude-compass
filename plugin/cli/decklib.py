@@ -1410,25 +1410,69 @@ def _icon(name, meaning):
             '<use href="#%s"/></svg> ' % html.escape(found, quote=True))
 
 
-def _render_words(text):
+RECORD_LINE_MARKS = re.compile(r"^[\s>]*(?:[-*+]\s+|\d+[.)]\s+)?")
+WORD = re.compile(r"[a-z0-9]+")
+
+
+def _clean_record_line(line):
+    """A record line as prose: quote and list markers and code ticks gone,
+    spaces joined, and each local path the page check refuses written as
+    "(a local folder)", keeping the punctuation that followed it."""
+    text = " ".join(RECORD_LINE_MARKS.sub("", line).replace("`", "").split())
+    return LOCAL_PATH.sub(
+        lambda m: "(a local folder)" + re.search(r"[.,;:!?]*$", m.group(0)).group(0),
+        text)
+
+
+def guess_record_line(record_lines, numbers, words):
+    """The full record line a guess of `words` came from: the line among
+    `numbers` (1-based) holding `[guess: words]`, else the line among them
+    sharing the most words with the guess, else the first line of the whole
+    record holding `[guess: words]`. None when no line qualifies."""
+    tag = "[guess: %s]" % words.lower() if words else None
+    pool = [n for n in numbers or [] if 1 <= n <= len(record_lines)]
+    if tag:
+        for n in pool:
+            if tag in " ".join(record_lines[n - 1].lower().split()):
+                return _clean_record_line(record_lines[n - 1])
+    wanted = set(WORD.findall(words.lower())) - {"guess"}
+    best, best_score = None, 0
+    for n in pool:
+        have = set(WORD.findall(record_lines[n - 1].lower()))
+        score = len(wanted & have)
+        if score > best_score:
+            best, best_score = n, score
+    if best is not None and best_score >= max(1, len(wanted) // 3):
+        return _clean_record_line(record_lines[best - 1])
+    if tag:
+        for line in record_lines:
+            if tag in " ".join(line.lower().split()):
+                return _clean_record_line(line)
+    return None
+
+
+def _render_words(text, more=None):
     """Escaped text; each `[guess: words]` of the record becomes its own marked
-    element with the word "Guess" and the guess's words."""
+    element with the word "Guess" and the guess's words. `more(words)` gives
+    the full record line the guess came from, carried in `data-more`."""
     out, last = [], 0
     for found in GUESS_IN_TEXT.finditer(text):
         out.append(html.escape(text[last:found.start()]))
         words = " ".join((found.group(1) or "").split())
-        out.append('<span class="guess"><strong>%s</strong>%s</span>' % (
-            GUESS_LABEL, " " + html.escape(words) if words else ""))
+        line = more(words) if more else None
+        attr = ' data-more="%s"' % html.escape(line, quote=True) if line else ""
+        out.append('<span class="guess"%s><strong>%s</strong>%s</span>' % (
+            attr, GUESS_LABEL, " " + html.escape(words) if words else ""))
         last = found.end()
     out.append(html.escape(text[last:]))
     return "".join(out)
 
 
-def _render_text(item):
+def _render_text(item, more=None):
     if isinstance(item, dict):
         return "<p><strong>%s</strong> %s</p>" % (
-            html.escape(item["label"]), _render_words(item["text"]))
-    return "<p>%s</p>" % _render_words(item)
+            html.escape(item["label"]), _render_words(item["text"], more))
+    return "<p>%s</p>" % _render_words(item, more)
 
 
 def _render_decide(headline):
@@ -1442,7 +1486,7 @@ def _render_decide(headline):
             % (DECIDE_LABEL, html.escape(question)))
 
 
-def _render_card(card, stem, commit, mark):
+def _render_card(card, stem, commit, mark, record_lines=()):
     attrs = ['data-card-id="%s"' % html.escape(card["id"], quote=True),
              'data-part="%s"' % card["part"]]
     if card.get("lines"):
@@ -1459,7 +1503,14 @@ def _render_card(card, stem, commit, mark):
         words = "New since your last review" if mark == "new" \
             else "Changed since your last review"
         parts.append('<p class="mark">%s</p>' % words)
-    parts.extend(_render_text(item) for item in card.get("text", []))
+    try:
+        numbers = parse_lines(card["lines"]) if card.get("lines") else None
+    except ValueError:
+        numbers = None
+
+    def more(words):
+        return guess_record_line(record_lines, numbers, words)
+    parts.extend(_render_text(item, more) for item in card.get("text", []))
     sources = card.get("sources") or []
     if sources:
         parts.append('<p class="src-title">Source</p><ul class="sources">')
@@ -1651,6 +1702,8 @@ def build_page(cards_path, since=None):
         raise DeckError("a card id makes a slide id that another slide holds")
 
     sprite, _, icon_name, icon_warning = _sprite_and_icons()
+    record_lines = (root / record).read_text(
+        encoding="utf-8", errors="replace").splitlines()
     slides, nav = [], []
     for card in ordered:
         slide = ['<section class="slide" data-slide-id="%s">'
@@ -1666,7 +1719,8 @@ def build_page(cards_path, since=None):
                 slide.append(decide)
         slide.append('<p class="kicker">%s%s</p>' % (
             _icon(icon_name, card["part"]), PART_WORDS[card["part"]]))
-        slide.append(_render_card(card, stem, commit, marks.get(card["id"])))
+        slide.append(_render_card(card, stem, commit, marks.get(card["id"]),
+                                  record_lines))
         slide.append("</section>")
         slides.append("\n".join(slide))
         nav.append((slide_of[card["id"]], card["part"], card["headline"]))
