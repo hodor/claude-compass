@@ -34,6 +34,9 @@ from test_deck_check import (  # noqa: E402
 assert build_repo  # fixture re-exported for pytest
 
 
+DRAWN_SHAPES = ("<rect width=\"1\" height=\"1\"/>" * 3)
+
+
 def png(identifier="extra-png"):
     return ('<img id="%s" alt="Extra" src="data:image/png;base64,%s">'
             % (identifier, TINY_PNG))
@@ -41,7 +44,7 @@ def png(identifier="extra-png"):
 
 def svg_with(inner, identifier="extra-svg"):
     return ('<svg id="%s" role="img" aria-label="Extra" viewBox="0 0 4 4">'
-            '%s</svg>' % (identifier, inner))
+            '%s%s</svg>' % (identifier, inner, DRAWN_SHAPES))
 
 
 def with_record(repo, text):
@@ -586,23 +589,23 @@ def test_headline_words_are_counted_as_the_reader_sees_them(
 PICTURE_ROWS = [
     ("svg_hidden_from_assistive_tools",
      '<svg id="pic-question" aria-hidden="true" role="img" '
-     'aria-label="Hidden" viewBox="0 0 4 4"><rect width="2" height="2"/>'
+     'aria-label="Hidden" viewBox="0 0 4 4"><rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/>'
      '</svg>', 1),
     ("label_reference_to_nothing",
      '<svg id="pic-question" role="img" aria-labelledby="no-such-id" '
-     'viewBox="0 0 4 4"><rect width="2" height="2"/></svg>', 1),
+     'viewBox="0 0 4 4"><rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/></svg>', 1),
     ("svg_with_no_shape",
      '<svg id="pic-question" role="img" aria-label="Empty" '
      'viewBox="0 0 4 4"></svg>', 1),
     ("svg_not_displayed",
      '<svg id="pic-question" role="img" aria-label="Gone" '
-     'style="display:none"><rect width="2" height="2"/></svg>', 1),
+     'style="display:none"><rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/></svg>', 1),
     ("svg_with_hidden_attribute",
      '<svg id="pic-question" role="img" aria-label="Gone" hidden>'
-     '<rect width="2" height="2"/></svg>', 1),
+     '<rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/></svg>', 1),
     ("svg_zero_width",
      '<svg id="pic-question" role="img" aria-label="Flat" width="0" '
-     'height="0"><rect width="2" height="2"/></svg>', 1),
+     'height="0"><rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/></svg>', 1),
     ("png_with_no_data",
      '<img id="pic-question" alt="Nothing" '
      'src="data:image/png;base64,">', 1),
@@ -611,7 +614,7 @@ PICTURE_ROWS = [
      % TINY_PNG, 0),
     ("svg_named_by_a_visible_caption",
      '<figure><svg id="pic-question" role="img" aria-labelledby="cap-q" '
-     'viewBox="0 0 4 4"><rect width="2" height="2"/></svg>'
+     'viewBox="0 0 4 4"><rect width="2" height="2"/><rect width="2" height="2"/><rect width="2" height="2"/></svg>'
      '<figcaption id="cap-q">A caption</figcaption></figure>', 0),
 ]
 

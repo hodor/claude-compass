@@ -729,7 +729,9 @@ def test_the_embedded_card_list_cannot_be_broken_out_of(hostile):
 
 
 PICTURE_HEAD = ('<svg id="p" role="img" aria-label="A drawing" '
-                'viewBox="0 0 4 4"%s><title>A drawing</title>')
+                'viewBox="0 0 4 4"%s><title>A drawing</title>'
+                '<rect width="1" height="1"/><rect x="2" width="1" '
+                'height="1"/><rect y="2" width="1" height="1"/>')
 PICTURE_ROWS = [
     ("script_element", PICTURE_HEAD % "" + "<script>alert(1)</script></svg>"),
     ("onload_attribute", PICTURE_HEAD % ' onload="alert(1)"' + "</svg>"),
@@ -753,7 +755,7 @@ def test_the_plain_picture_the_hostile_rows_are_built_from_builds(project):
     refused, so every row passes by refusal and proves nothing."""
     doc = load_cards()
     pick_card(doc, "c-idea")["picture"] = (
-        PICTURE_HEAD % "" + '<rect width="1" height="1"/></svg>')
+        PICTURE_HEAD % "" + "</svg>")
     run = build(project, doc)
     assert run.code == 0, run.out
 

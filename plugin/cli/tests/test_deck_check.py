@@ -329,7 +329,9 @@ ID_ROWS = [
     ("picture_id_repeated_in_card", lambda h: swap(
         h, "<p>Section: Question</p>",
         '<svg id="pic-question" role="img" aria-label="A second view" '
-        'viewBox="0 0 4 4"><title>A second view</title></svg>\n'
+        'viewBox="0 0 4 4"><title>A second view</title>'
+        '<rect width="1" height="1"/><rect width="1" height="1"/>'
+        '<rect width="1" height="1"/></svg>\n'
         "<p>Section: Question</p>"), 1, ()),
     ("node_id_missing", lambda h: swap(
         h, '<g class="node" id="node-flat">', '<g class="node">'), 1, ()),
@@ -358,7 +360,9 @@ def test_slide_card_picture_and_diagram_ids_must_be_present_and_unique(
 
 
 QUESTION_SVG_UNNAMED = ('<svg id="pic-question" viewBox="0 0 40 20">'
-                        '<rect x="1" y="1" width="16" height="16"/></svg>')
+                        '<rect x="1" y="1" width="16" height="16"/>'
+                        '<rect x="22" y="1" width="16" height="16"/>'
+                        '<line x1="17" y1="9" x2="22" y2="9"/></svg>')
 QUESTION_PNG = ('<img id="pic-question" alt="A question mark" '
                 'src="data:image/png;base64,%s">' % TINY_PNG)
 QUESTION_PNG_NO_ALT = ('<img id="pic-question" '
