@@ -68,7 +68,6 @@ import reviewlib
 DEFAULT_PORT = 8770
 IDLE_SECONDS = 3600
 SERVICE_NAME = "compass-review"
-PROOF_LABEL = "compass-review-ping"
 HOST = "127.0.0.1"
 PORT_TRIES = 200
 MAX_BODY = 4 * 1024 * 1024
@@ -83,6 +82,7 @@ DETACH_SECONDS = 20
 STOP_SECONDS = 8
 PROBE_SECONDS = 3
 SECRET_MIN = 32
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
@@ -164,6 +164,12 @@ HOST_SCRIPT = r"""
 def token_for(secret, review_id):
     """The review's token: the hex HMAC-SHA256 of its id under the secret."""
     return hmac.new(secret.encode("utf-8"), review_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def ping_proof(secret):
+    """What a service answers `/ping` with: an HMAC of the secret over a message
+    holding a NUL, which no review id can hold, so it is never a review token."""
+    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review", hashlib.sha256).hexdigest()
 
 
 def info_path(compass_vault):
@@ -504,7 +510,7 @@ class Handler(BaseHTTPRequestHandler):
         if verb == "OPTIONS":
             raise Refusal(405, "no such method")
         if path == "/ping" and verb == "GET":
-            return self.answer(200, {"service": SERVICE_NAME, "proof": token_for(service.secret, PROOF_LABEL)})
+            return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
         if path == "/stop" and verb == "POST":
             return self.stop_service()
         segments = path.split("/")
@@ -598,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(400, "notes is a list")
             with page.lock:
                 if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
-                    return rev
+                    raise Refusal(409, "a newer save of the notes is already written")
                 body = reviewlib.save_page_notes(request_path, index, message["notes"], page.base, page.id_map)
                 sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
                 for note in sent:
@@ -612,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(400, "a draft is a note id and a text")
             with page.lock:
                 if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
-                    return rev
+                    raise Refusal(409, "a newer draft is already written")
                 reviewlib.save_draft(request_path, index, page.id_map.get(message["note"], message["note"]),
                                      message["text"])
                 if rev is not None:
@@ -709,6 +715,7 @@ class Service:
     def open_review(self, review_id):
         """`(request path, request)` of the open review `review_id`; a
         Refusal when it is unknown, withdrawn or closed."""
+        self.prune_pages()
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
@@ -744,6 +751,17 @@ class Service:
             seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
         sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
         return {"saved": saved, "sends": sends, "seen_round": seen_round}, text, body
+
+    def prune_pages(self):
+        """Drop the page sessions of reviews that are withdrawn, closed or gone."""
+        directory = reviewlib.review_dir(self.vault)
+        with self.lock:
+            kept = list(self.pages)
+        for review_id, index in kept:
+            path = directory / f"{review_id}.request.json"
+            if not self.review_is_open(path):
+                with self.lock:
+                    self.pages.pop((review_id, index), None)
 
     def replace_page(self, review_id, index, page):
         with self.lock:
@@ -845,6 +863,7 @@ class Service:
             return
         busy_at = time.monotonic()
         while not self.halted.wait(min(IDLE_TICK_SECONDS, max(self.idle_seconds / 4, 0.05))):
+            self.prune_pages()
             if self.is_busy():
                 busy_at = time.monotonic()
             elif time.monotonic() - busy_at >= self.idle_seconds:
@@ -855,32 +874,53 @@ class Service:
 # -- the command line -----------------------------------------------------
 
 
+def take_file_lock(handle):
+    """Lock the first byte of the open file `handle` without waiting; OSError
+    when another handle holds it."""
+    if sys.platform == "win32":
+        import msvcrt
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def free_file_lock(handle):
+    if sys.platform == "win32":
+        import msvcrt
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def hold_start_lock(compass_vault):
-    """Hold `serve.lock` while a start decides and binds; a lock older than
-    `LOCK_SECONDS` is a dead start's and is taken over."""
+    """Hold the operating system's lock on `serve.lock` while a start decides and
+    binds. The lock is the holder's own: it ends with the holder's process, so no
+    start ever has to judge whether a lock file left behind is dead."""
     directory = reviewlib.review_dir(compass_vault)
     directory.mkdir(parents=True, exist_ok=True)
-    lock = directory / LOCK_NAME
     deadline = time.monotonic() + LOCK_SECONDS
-    while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except (FileExistsError, PermissionError):
-            try:
-                if time.time() - lock.stat().st_mtime > LOCK_SECONDS:
-                    lock.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() > deadline:
-                raise OSError(f"another start holds {LOCK_NAME}")
-            time.sleep(0.05)
+    handle = os.open(directory / LOCK_NAME, os.O_CREAT | os.O_RDWR)
     try:
-        yield
+        while True:
+            try:
+                take_file_lock(handle)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise OSError(f"another start holds {LOCK_NAME}")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                free_file_lock(handle)
     finally:
-        lock.unlink(missing_ok=True)
+        os.close(handle)
 
 
 def probe_service(info):
@@ -894,7 +934,7 @@ def probe_service(info):
         return False
     finally:
         connection.close()
-    proof = token_for(info["secret"], PROOF_LABEL)
+    proof = ping_proof(info["secret"])
     return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
                                                                               proof.encode("utf-8")))
@@ -955,15 +995,28 @@ def run_foreground(compass_vault, port):
     return 0
 
 
+def spawn_service(argv):
+    """Start `argv` as a process of its own with no input or output. On Windows
+    it leaves the starter's job first, so a starter whose job ends its processes
+    on close does not take the service with it; a job that refuses breakaway gets
+    the child in the job as before."""
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    kwargs = proctree.popen_kwargs()
+    if sys.platform == "win32":
+        try:
+            return subprocess.Popen(argv, creationflags=kwargs["creationflags"] | CREATE_BREAKAWAY_FROM_JOB, **options)
+        except OSError:
+            pass
+    return subprocess.Popen(argv, **options, **kwargs)
+
+
 def run_detached(compass_vault, port):
     """`compass review --serve --detach`: start the service in a background
     process and return once it answers."""
     running = find_running(compass_vault)
     child = None
     if running is None:
-        child = subprocess.Popen([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 close_fds=True, **proctree.popen_kwargs())
+        child = spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)])
         deadline = time.monotonic() + DETACH_SECONDS
         while running is None and time.monotonic() < deadline:
             running = find_running(compass_vault)

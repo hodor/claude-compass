@@ -115,8 +115,9 @@ working or done, or a refused tour.
 A new review of a document still unanswered in a several-document review
 moves only that document: `<id>.moved.<i>` marks it settled there, and the
 review's other documents stay open. When that document is the only one the
-older review still waits on and the human answered none of its documents, the
-older review is withdrawn like a one-document request.
+older review still waits on, the human answered none of its documents and no
+send of his notes is waiting to be handed on, the older review is withdrawn
+like a one-document request.
 
 A document goes out when it is committed, and a document git ignores goes out
 as it is, since an ignored path has no commit of its own and cannot acquire
@@ -751,14 +752,16 @@ def _notes_command(request_id, action):
 
 
 def _is_last_open_row(compass_vault, request):
-    """Whether the human has answered no document of the pending `request` and
-    only one still waits: a newer review of that document leaves nothing for
-    the request to wait on, so it is withdrawn instead of moved."""
+    """Whether the human has answered no document of the pending `request`, sent
+    no note round a waiter has not handed on, and only one document still waits:
+    a newer review of that document leaves nothing for the request to wait on,
+    so it is withdrawn instead of moved."""
     found = reviewlib.find_request(compass_vault, request.get("id"))
     if found is None:
         return False
     path, body = found
-    return len(reviewlib.waiting_indexes(path, body)) == 1 and not reviewlib.answered_indexes(path, body)
+    return (len(reviewlib.waiting_indexes(path, body)) == 1 and not reviewlib.answered_indexes(path, body)
+            and reviewlib.next_send(path) is None)
 
 
 def _serve(opts):
