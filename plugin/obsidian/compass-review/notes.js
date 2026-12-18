@@ -369,7 +369,7 @@
     ".cn-icon{width:1em;height:1em;fill:currentColor;flex:none}",
     ".cn-bar,.cn-tour{position:fixed;left:50%;transform:translateX(-50%);display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:calc(100vw - 24px);padding:8px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.35);pointer-events:auto}",
     ".cn-bar{bottom:12px}",
-    ".cn-dock{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:8px;max-width:calc(100vw - 24px);pointer-events:none}",
+    ".cn-dock{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column-reverse;align-items:center;gap:8px;max-width:calc(100vw - 24px);pointer-events:none}",
     ".cn-dock .cn-bar{position:static;left:auto;bottom:auto;transform:none}",
     ".cn-notes-panel{display:flex;flex-direction:column;gap:8px;width:min(38rem,calc(100vw - 24px));max-height:min(60vh,34rem);padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
     ".cn-notes-filters{display:flex;flex-wrap:wrap;gap:6px}",
@@ -771,8 +771,8 @@
       notesToggle.focus();
     });
     const dock = el("div", "cn-dock");
-    dock.appendChild(notesPanel);
     dock.appendChild(bar);
+    dock.appendChild(notesPanel);
 
     const tourLabel = el("span", "cn-tour-label");
     const tourBack = button("Back", () => stepTour(-1));
@@ -1068,12 +1068,23 @@
       return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
     }
 
+    // Where a placed note's mark sits for ordering: its box, or on a card drawn with no size
+    // (a slide the page does not show) the card's place on the slide and the mark's share of the card.
+    function markPosition(n) {
+      const box = placedBox(n);
+      if (!box) return { top: 0, left: 0 };
+      const hit = cardEntry(page, n.place.cardId);
+      if (!hit || (hit.card.box.w > 0 && hit.card.box.h > 0)) return { top: box.y, left: box.x };
+      const share = recordOf(n.anchor).share;
+      return { top: hit.slide.cards.indexOf(hit.card) * 1e6 + share.y, left: share.x };
+    }
+
     // Slide order, then the top of the mark; notes with no place come last, in note order.
     function listedNotes() {
       const entries = live().map((n, i) => {
-        const box = placedBox(n);
-        const at = box ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
-        return { n, num: i + 1, slideAt: at < 0 ? Infinity : at, top: box ? box.y : 0, left: box ? box.x : 0 };
+        const at = placedBox(n) ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
+        const { top, left } = markPosition(n);
+        return { n, num: i + 1, slideAt: at < 0 ? Infinity : at, top, left };
       });
       const before = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
       return entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.num - b.num);
@@ -1137,6 +1148,8 @@
     }
 
     function renderNotesList() {
+      const heldRow = doc.activeElement && shownRows.includes(doc.activeElement) ? doc.activeElement : null;
+      const before = shownRows;
       const entries = listedNotes();
       for (const f of NOTE_FILTERS) {
         const v = filterViews[f.key];
@@ -1158,15 +1171,24 @@
         return rv.li;
       });
       shownRows = shown.map((e) => rowViews.get(e.n.id).btn);
-      const current = notesList.children;
-      if (current.length !== items.length || items.some((li, i) => li !== current[i])) notesList.replaceChildren(...items);
+      // Only rows that left, joined or changed place touch the DOM, so the row holding the focus stays put.
+      for (const li of Array.from(notesList.children)) if (!items.includes(li)) li.remove();
+      items.forEach((li, i) => {
+        const at = notesList.children[i];
+        if (at !== li) notesList.insertBefore(li, at || null);
+      });
+      if (heldRow && !shownRows.includes(heldRow)) {
+        const at = before.indexOf(heldRow);
+        const next = before.slice(at + 1).concat(before.slice(0, at).reverse()).find((r) => shownRows.includes(r));
+        (next || notesToggle).focus();
+      }
       notesEmpty.hidden = items.length > 0;
       notesEmpty.textContent = entries.length === 0 ? "No notes yet" : "No notes match this filter";
     }
 
     // Goes to the slide of the note and opens it; an open note stays open.
     function chooseNote(n) {
-      const target = noteSlide(n);
+      const target = n.place && n.place.status === "removed" ? null : noteSlide(n);
       marksHidden = false;
       if (target) {
         viewSlide(target);
