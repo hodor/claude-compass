@@ -1,0 +1,2321 @@
+{
+  "about": "Cases for merging the notes a page sends into a review's notes file. A reader (the Obsidian add-on's main.js, a later Python port) runs each merge case as: take a frame whose id_map is `id_map` and whose per-note base copies are `frame_base`; claim_note_ids(frame, page_notes, file_before) gives the claimed notes, the bases per file id and may add to the frame's id_map; merge_notes(file_before, claimed, bases) gives the notes of the file after. The result must equal file_after, the frame's id_map must equal id_map_after (or id_map when absent) and, where frame_view is given, notes_for_frame(id_map_after, file_after) must equal it. A message is keyed by author and time; messages are kept in time order, a time with no time zone is read as UTC. Fields compare as data, so key order never matters. holds_cases give holds_notes(whole, notes) with whole = {notes: file_notes}.",
+  "merge_cases": [
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a note the file lacks is appended after the notes the page does not list",
+      "why": "A page note with a new id is added at the end; a note only the file holds stays where it is.",
+      "file_before": [
+        {
+          "id": "n9",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "kept note"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "new note"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n9",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "kept note"
+            }
+          ]
+        },
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "new note"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first words"
+            }
+          ]
+        }
+      },
+      "name": "a reply and a proposal the file holds are kept beside the page's resolve and new message, in time order",
+      "why": "Compass wrote a reply and a proposal between the page's last read and this write; the page changed resolved and messages only.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first words"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "REPLY-ONE"
+            }
+          ],
+          "proposal": {
+            "card_id": "c-idea",
+            "at": "2026-03-04T10:01:00.000+00:00"
+          }
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first words"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "second words"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first words"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "REPLY-ONE"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "second words"
+            }
+          ],
+          "proposal": {
+            "card_id": "c-idea",
+            "at": "2026-03-04T10:01:00.000+00:00"
+          }
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n7": {
+          "id": "n7",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "SHARED-WORDS"
+            }
+          ]
+        }
+      },
+      "name": "an older copy of a note does not take back what the file resolved",
+      "why": "The page's resolved equals its base, so the file's resolved stands; the page's new message is still added.",
+      "file_before": [
+        {
+          "id": "n7",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "SHARED-WORDS"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n7",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "SHARED-WORDS"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "A LATER LINE"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n7",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "SHARED-WORDS"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "A LATER LINE"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n3": {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "gone"
+            }
+          ]
+        }
+      },
+      "name": "a note deleted in the file stays deleted when the page changes another field of it",
+      "why": "deleted is never turned back by a page; the page's resolve is still written.",
+      "file_before": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "gone"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "gone"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "gone"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n3": {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "to delete"
+            }
+          ]
+        }
+      },
+      "name": "a delete by the page is written",
+      "why": "A page's deleted true reaches the file whether or not the file's copy had it.",
+      "file_before": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "to delete"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "to delete"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "to delete"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a note with no copy in bases takes every field the page holds and stays deleted",
+      "why": "With no base every field counts as changed by the page; deleted still only moves toward true.",
+      "file_before": [
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "one archive"
+          },
+          "resolved": false,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": true,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      },
+      "name": "a field only the file holds survives a merge",
+      "why": "Fields the page does not know (a proposal, a field a newer writer added) are never dropped.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "x_future": {
+            "keep": [
+              1,
+              2,
+              3
+            ]
+          },
+          "proposal": {
+            "card_id": "c-idea",
+            "at": "2026-03-04T10:01:00.000+00:00"
+          }
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "x_future": {
+            "keep": [
+              1,
+              2,
+              3
+            ]
+          },
+          "proposal": {
+            "card_id": "c-idea",
+            "at": "2026-03-04T10:01:00.000+00:00"
+          }
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      },
+      "name": "an anchor the file moved is kept when the page did not change its anchor",
+      "why": "The page's anchor equals its base, so the move accepted elsewhere stands.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            }
+          ]
+        }
+      },
+      "name": "messages of both sides are merged in time order and an identical message is kept once",
+      "why": "The union is by author and time, ordered by moment.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:05:00.000+00:00",
+              "text": "late"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "middle"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:05:00.000+00:00",
+              "text": "late"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "middle"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:05:00.000+00:00",
+              "text": "late"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            }
+          ]
+        }
+      },
+      "name": "messages of one time from two authors keep the order they arrived in",
+      "why": "File messages come before page messages at the same moment; neither author is dropped.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "human at three"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "compass at three"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "human at three"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:03:00.000+00:00",
+              "text": "compass at three"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "a page note whose id the file gives to another note is renamed to the next free number",
+      "why": "Two frames number their notes alike; the page's note gets n2 and the frame is told through id_map.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "FIRST-QUOTE"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "FIRST-WORDS"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "SECOND-QUOTE"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "SECOND-WORDS"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "FIRST-QUOTE"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "FIRST-WORDS"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "SECOND-QUOTE"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "SECOND-WORDS"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      },
+      "frame_view": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "SECOND-QUOTE"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "SECOND-WORDS"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "the next free number is one past the highest the file or the page holds",
+      "why": "A rename takes n6 when the file holds n1 and n5, not n2.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file one"
+            }
+          ]
+        },
+        {
+          "id": "n5",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file five"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page one"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file one"
+            }
+          ]
+        },
+        {
+          "id": "n5",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file five"
+            }
+          ]
+        },
+        {
+          "id": "n6",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page one"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n6"
+      },
+      "frame_view": [
+        {
+          "id": "n5",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file five"
+            }
+          ]
+        },
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page one"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {
+        "n1": "n2"
+      },
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page's first"
+            }
+          ]
+        }
+      },
+      "name": "a renamed note's later messages go to the note it was renamed to",
+      "why": "id_map says the frame's n1 is the file's n2; a later send merges into n2 and leaves the file's own n1 alone.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file's own"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page's first"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page's first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "page's second"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file's own"
+            }
+          ]
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page's first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "page's second"
+            }
+          ]
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      },
+      "frame_view": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "other"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "page's first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:02:00.000+00:00",
+              "text": "page's second"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "notes that share a first message are one note and the page's anchor is taken when it has no base",
+      "why": "Same first message means the same note even when the anchors differ; no rename, and with no base the page's anchor wins.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "shared first"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "a different quote"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "shared first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "a different quote"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "shared first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "more"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "two notes with no message yet are one note when card and quote agree",
+      "why": "Without a first message the card id and quote decide; the page's resolve merges into the file's note.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": []
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {},
+      "name": "two notes with no message yet are two notes when the quote differs",
+      "why": "The same card with another quote is another note and the page's is renamed.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "another quote"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "another quote"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "id_map_after": {
+        "n1": "n2"
+      },
+      "frame_view": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "another quote"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file words"
+            }
+          ]
+        }
+      },
+      "name": "edge: two messages of one author and time with different text are one message, the first seen kept",
+      "why": "reviewlib keys messages by author and time (reviewlib.py:114); the file's text stays and the page's is dropped.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file words"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "page words"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "a later line"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file words"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "a later line"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T08:00:00.000+00:00",
+              "text": "shared first"
+            }
+          ]
+        }
+      },
+      "name": "edge: a time with no time zone is read as UTC when messages are put in order",
+      "why": "reviewlib _moment reads a naive time as UTC (reviewlib.py:1214); 09:00Z (11:00+02:00) comes before the naive 10:30 whatever zone the reader runs in.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T08:00:00.000+00:00",
+              "text": "shared first"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:30:00",
+              "text": "naive time"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T08:00:00.000+00:00",
+              "text": "shared first"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T11:00:00+02:00",
+              "text": "zoned time"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T08:00:00.000+00:00",
+              "text": "shared first"
+            },
+            {
+              "author": "compass",
+              "at": "2026-03-04T11:00:00+02:00",
+              "text": "zoned time"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:30:00",
+              "text": "naive time"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "same words"
+            }
+          ]
+        }
+      },
+      "name": "edge: a message with its fields in another key order is the same message",
+      "why": "Equal fields in another key order are one message (a dict compares equal in Python), so it is not added twice.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "same words"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "text": "same words",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "author": "human"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "new line"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "same words"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "new line"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      },
+      "name": "edge: an anchor with its fields in another key order is not a change by the page",
+      "why": "The page's anchor holds the same fields as its base in another key order, so the anchor the file moved stands.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "quote": "400 files in 12 seconds",
+            "card": "Findings",
+            "card_id": "c-finding"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-idea",
+            "card": "Ideas",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id_map": {},
+      "frame_base": {
+        "n1": {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "proposal": {
+            "card_id": "c-idea",
+            "at": "2026-03-04T10:01:00.000+00:00"
+          }
+        }
+      },
+      "name": "edge: a proposal with its fields in another key order is not a change by the page",
+      "why": "The page's proposal equals its base in another key order, so the newer proposal the file holds stands.",
+      "file_before": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "proposal": {
+            "card_id": "c-sources",
+            "at": "2026-03-04T10:04:00.000+00:00"
+          }
+        }
+      ],
+      "page_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "proposal": {
+            "at": "2026-03-04T10:01:00.000+00:00",
+            "card_id": "c-idea"
+          }
+        }
+      ],
+      "file_after": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": true,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "words"
+            }
+          ],
+          "proposal": {
+            "card_id": "c-sources",
+            "at": "2026-03-04T10:04:00.000+00:00"
+          }
+        }
+      ]
+    }
+  ],
+  "holds_cases": [
+    {
+      "name": "a note and every message of it is held",
+      "file_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "b"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "holds": true
+    },
+    {
+      "name": "a note the file lacks is not held",
+      "file_notes": [
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "holds": false
+    },
+    {
+      "name": "a message the file lacks is not held",
+      "file_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            },
+            {
+              "author": "human",
+              "at": "2026-03-04T10:01:00.000+00:00",
+              "text": "b"
+            }
+          ]
+        }
+      ],
+      "holds": false
+    },
+    {
+      "name": "a message of the same author and time with other text is held",
+      "file_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "file words"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "page words"
+            }
+          ]
+        }
+      ],
+      "holds": true
+    },
+    {
+      "name": "a message of the same time by the other author is not held",
+      "file_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "compass",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "holds": false
+    },
+    {
+      "name": "a note with no messages is held by its id alone",
+      "file_notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": [
+            {
+              "author": "human",
+              "at": "2026-03-04T10:00:00.000+00:00",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "c-finding",
+            "card": "Findings",
+            "quote": "400 files in 12 seconds"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "holds": true
+    }
+  ]
+}

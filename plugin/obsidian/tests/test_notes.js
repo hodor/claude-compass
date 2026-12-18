@@ -29,6 +29,21 @@ const NOTES_PATH = path.join(__dirname, "..", "compass-review", "notes.js");
 // Required inside each test so a load failure fails that test on its own.
 function notes() { return require(NOTES_PATH); }
 
+// `code` with the body of the function `boot` (the one place that reads the page's
+// own document and window) cut out.
+function withoutBoot(code) {
+  const head = /\bfunction\s+boot\s*\(|\bboot\s*[:=]\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>)|\bboot\s*\([^)]*\)\s*\{/.exec(code);
+  if (!head) return code;
+  const open = code.indexOf("{", head.index);
+  let depth = 0;
+  let end = open;
+  for (; end < code.length; end++) {
+    if (code[end] === "{") depth++;
+    else if (code[end] === "}" && --depth === 0) break;
+  }
+  return code.slice(0, head.index) + code.slice(end + 1);
+}
+
 // ---- stand-in page ----
 const CHAR_W = 8;
 const CARD_BOX = { x: 60, y: 40, w: 1200, h: 800 };
@@ -1064,7 +1079,9 @@ describe("anchoring adversarial: loading the layer", () => {
   it("has no dependency of its own", () => {
     /** Adversarial where: a require, import, fetch or DOM access added to the layer, which is
      *  injected into a page that has none of them guaranteed. */
-    assert.ok(!/\brequire\s*\(|^\s*import\s|\bimport\s*\(|\bfetch\s*\(|\bdocument\b|\bwindow\b/m.test(source().replace(/\/\/.*$/gm, "")));
+    const code = source().replace(/\/\/.*$/gm, "");
+    assert.ok(!/\brequire\s*\(|^\s*import\s|\bimport\s*\(|\bfetch\s*\(/m.test(code));
+    assert.ok(!/\bdocument\b|\bwindow\b/.test(withoutBoot(code)), "the page's document and window are read in boot only");
   });
 });
 
@@ -3754,3 +3771,193 @@ describe("layer adversarial: move proposals", () => {
     assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === dead));
   });
 });
+
+// ======================================================================
+// boot(host): the one page script for every host
+//
+// `boot(host)` measures the page it runs in, mounts the layer on it and wires
+// it to the page's slide navigation and to `host`, `{ post(message),
+// listen(handler) }`. `post` takes what the layer sends; `listen` takes a
+// function that is called with each message object the host has for the layer.
+// The page is the stand-in of page_standin.js built from the fixture deck
+// page; `fixtures/deck-page.measure.json` holds what the frame script of the
+// Obsidian add-on measured on that page before the script moved here.
+// ======================================================================
+
+const fsBoot = require("node:fs");
+const { installPage } = require("./page_standin.js");
+const DECK_HTML = fsBoot.readFileSync(path.join(__dirname, "fixtures", "deck-page.html"), "utf8");
+const OLD_MEASURE = JSON.parse(fsBoot.readFileSync(path.join(__dirname, "fixtures", "deck-page.measure.json"), "utf8"));
+
+// Runs `body(ctx)` with a page whose globals boot reads; `options.deck` false leaves out the page's
+// slide navigation, `options.state` is the text of the state block (null for none).
+function withBootedPage(options, body) {
+  const doc = new kit.FakeDocument();
+  installPage(doc, DECK_HTML, { state: options.state === undefined ? "{}" : options.state });
+  const listeners = {};
+  const goTo = [];
+  const win = {
+    listeners,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+  };
+  const ctx = { doc, win, goTo, current: options.current || "slide-c-overview", handlers: [], host: kit.makeHost() };
+  if (options.deck !== false) {
+    win.deckCurrent = () => ctx.current;
+    win.deckGoTo = (id) => goTo.push(id);
+  }
+  ctx.host.listen = (handler) => ctx.handlers.push(handler);
+  ctx.deliver = (message) => { for (const h of ctx.handlers) h(message); };
+  const saved = ["document", "window", "NodeFilter"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  Object.assign(globalThis, { document: doc, window: win, NodeFilter: { SHOW_TEXT: 4 } });
+  try {
+    assert.equal(typeof notes().boot, "function", "notes.js exports boot(host)");
+    notes().boot(ctx.host);
+    if (options.origin) {
+      // The layer sits at `origin` in the page's coordinates, and so does everything the page drew.
+      const o = options.origin;
+      for (const el of kit.descendants(doc.body)) if (el._rect && el.getAttribute("class") !== "cn-layer") el._rect = { ...el._rect, x: el._rect.x + o.x, y: el._rect.y + o.y };
+      kit.descendants(doc.body).find((e) => e.getAttribute("class") === "cn-layer")._rect = { x: o.x, y: o.y, width: 1000, height: 4000 };
+      ctx.origin = o;
+    }
+    return body(ctx);
+  } finally {
+    for (const [k, d] of saved) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+  }
+}
+const bootDescendants = (ctx) => kit.descendants(ctx.doc.body);
+const bootButton = (ctx, pattern) => bootDescendants(ctx).find((e) => e.localName === "button" && !kit.isHidden(e) && pattern.test(kit.accName(e)));
+// A drag over `area` in the Note mode of the booted page.
+function bootDraw(ctx, area) {
+  const before = ctx.host.of("notes").length;
+  bootButton(ctx, /^Note$/).click();
+  const surface = bootDescendants(ctx).find((e) => e.getAttribute("class") === "cn-surface");
+  const o = ctx.origin || { x: 0, y: 0 };
+  gesture(surface, { x: o.x + area.x, y: o.y + area.y }, { x: o.x + area.x + area.w, y: o.y + area.y + area.h });
+  assert.equal(ctx.host.of("notes").length, before + 1, "the drag drew one mark");
+  const list = ctx.host.last("notes").notes;
+  return list[list.length - 1];
+}
+const bootModelCard = (id) => OLD_MEASURE.slides.flatMap((s) => s.cards).find((c) => c.id === id);
+const spanOf = (boxes) => {
+  const x = Math.min(...boxes.map((b) => b.x)), y = Math.min(...boxes.map((b) => b.y));
+  return { x, y, w: Math.max(...boxes.map((b) => b.x + b.w)) - x, h: Math.max(...boxes.map((b) => b.y + b.h)) - y };
+};
+
+describe("boot: the layer on a page for any host", () => {
+  it("mounts the layer on the page and a note drawn and written reaches host.post", () => {
+    /** Adversarial where: boot is missing, returns before mounting (a guard on a global the page does
+     *  not have), mounts with a host other than the one it was given, or leaves the layer unwired so a
+     *  drawn and written note never reaches host.post. */
+    withBootedPage({}, (ctx) => {
+      assert.ok(bootDescendants(ctx).some((e) => e.getAttribute("class") === "cn-layer"), "the layer is in the page");
+      const card = bootModelCard("c-overview");
+      const note = bootDraw(ctx, spanOf(card.runs.slice(0, 3).map((r) => r.box)));
+      assert.equal(note.anchor.card_id, "c-overview");
+      const field = bootDescendants(ctx).find((e) => e.localName === "textarea");
+      kit.type(field, "a words note");
+      field.dispatchEvent({ type: "keydown", bubbles: true, key: "Enter", ctrlKey: true });
+      assert.deepEqual(ctx.host.last("notes").notes[0].messages.map((m) => m.text), ["a words note"]);
+    });
+  });
+
+  it("measures the fixture page as the frame script did: every drawn anchor equals the one the old measurement gives", () => {
+    /** Adversarial where: the moved measuring changes what it reads (a card's words joined across
+     *  elements, text of script or the layer counted, a picture or diagram part given the wrong kind, a
+     *  box taken from the wrong origin, a slide or card title read from the wrong element), so a mark
+     *  anchors to other words, another shape or another share of the card than before. */
+    withBootedPage({ origin: { x: 30, y: 20 } }, (ctx) => {
+      let drawn = 0;
+      for (const slide of OLD_MEASURE.slides) {
+        ctx.doc.dispatchEvent({ type: "deck:slide", detail: { id: slide.id } });
+        for (const card of slide.cards) {
+          const areas = [
+            ["first three words", spanOf(card.runs.slice(0, 3).map((r) => r.box))],
+            ["words from the middle", spanOf(card.runs.slice(8, 11).map((r) => r.box))],
+            ...card.elements.map((e) => [`inside ${e.id}`, { x: e.box.x + 5, y: e.box.y + 5, w: e.box.w - 10, h: e.box.h - 10 }]),
+          ];
+          for (const [name, area] of areas) {
+            const want = notes().recordAnchor(OLD_MEASURE, { cardId: card.id, area });
+            const got = bootDraw(ctx, area).anchor;
+            const label = `${card.id}, ${name}`;
+            assert.equal(got.slide_id, want.slideId, label);
+            assert.equal(got.card_id, want.cardId, label);
+            assert.equal(got.element_id, want.elementId, label);
+            assert.equal(got.slide, want.slideTitle, label);
+            assert.equal(got.card, want.cardTitle, label);
+            assert.equal(got.quote, want.quote, label);
+            assert.equal(got.prefix, want.prefix, label);
+            assert.equal(got.suffix, want.suffix, label);
+            closeBox(got.share, want.share, label);
+            drawn++;
+          }
+        }
+      }
+      assert.ok(drawn >= 15, `the fixture page gave ${drawn} anchors to compare`);
+      assert.ok(OLD_MEASURE.slides.some((s) => s.cards.some((c) => c.elements.some((e) => e.kind === "edge"))), "fixture error: the page has a diagram edge");
+    });
+  });
+
+  it("starts the layer from the state block: its notes, its send count and its seen round", () => {
+    /** Adversarial where: the state block is read from nowhere, so a reload starts empty; the send count
+     *  or the seen round is dropped or swapped, so the next send is numbered 1 again or a tour that
+     *  was already shown starts again; or a broken or missing block stops the layer. */
+    const saved = { notes: [{ id: "n1", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "saved words", 0)] }], draft: "" };
+    const rows = [
+      { name: "a whole block", state: JSON.stringify({ saved, sends: 7, seen_round: 4 }), badges: 1, tourRound: 7 },
+      { name: "a round already seen", state: JSON.stringify({ saved, sends: 7, seen_round: 7 }), badges: 1, tourRound: null },
+      { name: "a block that is not JSON", state: '{"saved": {"notes": [', badges: 0, tourRound: null },
+      { name: "no block", state: null, badges: 0, tourRound: null },
+    ];
+    for (const row of rows) {
+      withBootedPage({ state: row.state }, (ctx) => {
+        assert.equal(badges(ctx).length, row.badges, row.name);
+        ctx.deliver({ type: "status", status: { state: "done", text: "Ready", step: null, of: null, after_send: 7 } });
+        ctx.deliver({ type: "tour", steps: [{ note: "n1", text: "Look here." }] });
+        const tours = ctx.host.of("tour");
+        assert.deepEqual(tours.map((t) => t.round), row.tourRound === null ? [] : [row.tourRound], row.name);
+      });
+    }
+    withBootedPage({ state: JSON.stringify({ saved, sends: 7, seen_round: 7 }) }, (ctx) => {
+      sendButtonOf(ctx).click();
+      assert.deepEqual(ctx.host.of("send").map((m) => m.n), [8], "the next send follows the ones already made");
+    });
+  });
+
+  it("takes messages for the layer through host.listen only", () => {
+    /** Adversarial where: boot listens on the page's own message event (tied to a parent frame, so a
+     *  second host never reaches the layer), or never registers a handler, so Compass's replies are lost. */
+    const saved = { notes: [{ id: "n1", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "saved words", 0)] }], draft: "" };
+    withBootedPage({ state: JSON.stringify({ saved }) }, (ctx) => {
+      assert.equal(ctx.handlers.length, 1, "one handler is given to host.listen");
+      assert.deepEqual(ctx.win.listeners.message || [], [], "boot does not listen on the window's message event");
+      ctx.deliver({ type: "replies", notes: [{ id: "n1", messages: [msg("compass", "the card now names the gate", 60)] }] });
+      assert.equal(badgeOf(ctx, "n1").getAttribute("data-unread"), "true");
+    });
+  });
+
+  it("follows the page's own slide navigation and its resizing", () => {
+    /** Adversarial where: the slide in view is never read (marks of every slide show and a drag lands on
+     *  a hidden slide's card), a slide change on the page does not reach the layer, a page with no
+     *  navigation functions stops boot, or a resize does not place the marks again. */
+    const saved = { notes: [{ id: "n1", kind: "note", anchor: { slide_id: "slide-c-finding", card_id: "c-finding", card: "Findings", quote: "", share: { x: 0.1, y: 0.1, w: 0.2, h: 0.2 } }, resolved: false, deleted: false, messages: [msg("human", "on the finding slide", 0)] }], draft: "" };
+    withBootedPage({ state: JSON.stringify({ saved }), current: "slide-c-overview" }, (ctx) => {
+      assert.ok(kit.isHidden(badgeOf(ctx, "n1")), "a mark of another slide is hidden at the start");
+      ctx.doc.dispatchEvent({ type: "deck:slide", detail: { id: "slide-c-finding" } });
+      assert.ok(!kit.isHidden(badgeOf(ctx, "n1")), "the mark shows when its slide comes into view");
+      ctx.doc.dispatchEvent({ type: "deck:slide", detail: { id: "slide-c-idea" } });
+      assert.ok(kit.isHidden(badgeOf(ctx, "n1")), "and hides when the slide leaves");
+    });
+    withBootedPage({ state: JSON.stringify({ saved }), deck: false }, (ctx) => {
+      assert.ok(!kit.isHidden(badgeOf(ctx, "n1")), "with no navigation on the page every mark shows");
+    });
+    withBootedPage({ state: JSON.stringify({ saved }), current: "slide-c-finding" }, (ctx) => {
+      const mark = badgeOf(ctx, "n1").parentNode;
+      const left = parseFloat(mark.style.left);
+      for (const card of kit.descendants(ctx.doc.body).filter((e) => e.hasAttribute("data-card-id"))) card._rect = { ...card._rect, x: card._rect.x + 50 };
+      assert.ok((ctx.win.listeners.resize || []).length >= 1, "boot listens for a resize of the window");
+      for (const fn of ctx.win.listeners.resize) fn({ type: "resize" });
+      assert.notEqual(parseFloat(mark.style.left), left, "the mark is placed again against the moved card");
+    });
+  });
+});
+function sendButtonOf(ctx) { return bootButton(ctx, /^Send to Compass/); }

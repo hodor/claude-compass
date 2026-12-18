@@ -10206,3 +10206,104 @@ describe("page adversarial: the measuring script the frame runs", () => {
     assert.equal(hidden.title, "c-hidden", "a card with no heading is named by its id");
   });
 });
+
+// ---- the page script is the note layer's own: the frame holds only the call ----
+
+describe("page adversarial: the frame calls the layer's boot with a host that posts to its parent", () => {
+  const lastPlainScript = (doc) => {
+    const scripts = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    return scripts[scripts.length - 1];
+  };
+  // Runs the frame's last plain script with a spy for `CompassNotes.boot`; resolves to the host it was given.
+  async function bootCall(parentFails = false) {
+    const { frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const calls = { boots: [], posted: [], listeners: {} };
+    const parent = { postMessage: (m, target) => { if (parentFails) throw new Error("no parent"); calls.posted.push({ m, target }); } };
+    const api = { boot: (host) => { calls.boots.push(host); } };
+    const win = { CompassNotes: api, addEventListener: (type, fn) => { (calls.listeners[type] = calls.listeners[type] || []).push(fn); } };
+    const run = new Function("window", "document", "parent", "CompassNotes", lastPlainScript(pgDoc(frame)));
+    run(win, {}, parent, api);
+    return { calls, parent, doc: pgDoc(frame) };
+  }
+
+  // Adversarial where: the measuring script is still written into the frame as source text (a second
+  // copy that drifts from the layer's), or the frame never calls the layer's boot.
+  test("page adversarial: the frame text holds no copy of the measuring script and calls CompassNotes.boot", async () => {
+    const { calls, doc } = await bootCall();
+    assert.ok(!doc.includes("pageBootstrap"), "no pageBootstrap in the frame");
+    assert.ok(!/createTreeWalker|getBoundingClientRect/.test(lastPlainScript(doc)), "the last script does not measure");
+    assert.match(lastPlainScript(doc), /CompassNotes\.boot\s*\(/);
+    assert.equal(calls.boots.length, 1, "boot is called once");
+    assert.equal(typeof calls.boots[0].post, "function");
+    assert.equal(typeof calls.boots[0].listen, "function");
+  });
+
+  // Adversarial where: the host posts to a target other than the parent or with an origin other than
+  // "*", throws when the parent is gone, or hands the layer a message from another window or one that
+  // is not an object.
+  test("page adversarial: the frame's host posts to its parent and hands the layer only the parent's object messages", async () => {
+    const { calls, parent } = await bootCall();
+    const host = calls.boots[0];
+    host.post({ type: "draft", note: "n1", text: "t" });
+    assert.deepEqual(calls.posted, [{ m: { type: "draft", note: "n1", text: "t" }, target: "*" }]);
+    const heard = [];
+    host.listen((m) => heard.push(m));
+    const listener = calls.listeners.message[0];
+    listener({ source: { not: "the parent" }, data: { type: "saved", rev: 1 } });
+    listener({ source: parent, data: "a string" });
+    listener({ source: parent, data: null });
+    assert.deepEqual(heard, [], "nothing reached the layer");
+    listener({ source: parent, data: { type: "saved", rev: 1 } });
+    assert.deepEqual(heard, [{ type: "saved", rev: 1 }]);
+    const gone = await bootCall(true);
+    assert.doesNotThrow(() => gone.calls.boots[0].post({ type: "draft", note: "n1", text: "t" }), "a frame with no parent has no host to tell");
+  });
+});
+
+// ---- the merge of a page's notes into the notes file, shared with a Python port ----
+
+describe("notes merge: the shared cases", () => {
+  const CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "cli", "tests", "fixtures", "notes_merge", "cases.json"), "utf8"));
+  const exported = ["unionMessages", "claimNoteIds", "mergeNotes", "holdsNotes", "notesForFrame"];
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+
+  // Adversarial where: the merge functions stay private to main.js, so the cases a second host
+  // must satisfy cannot be run against the code the add-on runs.
+  test("notes merge: the add-on exports the functions that merge a page's notes", () => {
+    for (const name of exported) assert.equal(typeof CompassReview[name], "function", `CompassReview.${name}`);
+  });
+
+  // Adversarial where: the add-on and a second host differ on a message of one author and time with two
+  // texts (keyed by author and time, as reviewlib's notes file doc says), on a time with no zone
+  // (UTC in reviewlib; a reader's local zone in Date.parse, so the order depends on where it runs), or
+  // on equal fields in another key order (equal in Python, unequal as JSON text); plus any drift in
+  // renaming, the base copies, deleted staying deleted and the file's own fields surviving.
+  test("notes merge: every case gives its file after, whatever time zone the reader runs in", async (t) => {
+    const original = process.env.TZ;
+    try {
+      for (const zone of ["UTC", "Africa/Cairo", "Pacific/Auckland"]) {
+        process.env.TZ = zone;
+        for (const c of CASES.merge_cases) {
+          await t.test(`${zone}: ${c.name}`, () => {
+            const frame = { idMap: new Map(Object.entries(c.id_map)), base: new Map(Object.entries(clone(c.frame_base))) };
+            const file = clone(c.file_before);
+            const claim = CompassReview.claimNoteIds(frame, clone(c.page_notes), file);
+            const after = CompassReview.mergeNotes(file, claim.claimed, claim.bases);
+            assert.deepEqual(after, c.file_after);
+            assert.deepEqual(Object.fromEntries(frame.idMap), c.id_map_after || c.id_map, "the frame's renamed ids");
+            if (c.frame_view) assert.deepEqual(CompassReview.notesForFrame(frame.idMap, after), c.frame_view, "the notes as the frame sees them");
+            assert.equal(CompassReview.holdsNotes({ notes: after }, claim.claimed), true, "the file after holds what the page sent");
+          });
+        }
+      }
+    } finally {
+      if (original === undefined) delete process.env.TZ; else process.env.TZ = original;
+    }
+  });
+
+  // Adversarial where: holdsNotes compares message text (so the read-back of a message the first-seen
+  // rule kept reads as lost and the page is never told saved), or holds a note with a message missing.
+  test("notes merge: a notes file holds a page's notes when every note and message key of them is in it", () => {
+    for (const c of CASES.holds_cases) assert.equal(CompassReview.holdsNotes({ notes: clone(c.file_notes) }, clone(c.notes)), c.holds, c.name);
+  });
+});
