@@ -53,6 +53,8 @@ Card rules, each with its reason:
 
 Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note, and the review stays open. The human may send again, so start a new wait after each round.
 
+The page bar has a Done button. Done approves every document and closes the review, so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Done, stop waiting on the review and run no `--close`: the page already closed it. Done is off while you work on a send, so finish the round with `--progress <id> done` first.
+
 ## Answering a send
 
 Work in this order. Each step needs the one before it.
@@ -65,7 +67,7 @@ Work in this order. Each step needs the one before it.
 6. Rebuild against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
 7. Place every note the page cannot place. A model reads the note's stored record and the revised page, and proposes a card: `compass review --propose-move <id> <note> <card-id>`. The proposal is asked in the note, and nothing moves until the human accepts it, because a model also places notes whose content was deleted.
 8. Write the tour and store it: `compass review --tour <id> <steps.json>`.
-9. Commit record and page in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. Done turns Send on and starts the tour.
+9. Commit record and page in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. The done status turns Send and the Done button on and starts the tour.
 
 ## Reading the answers
 

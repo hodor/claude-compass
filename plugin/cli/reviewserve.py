@@ -47,6 +47,14 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `{"type": "answered", "verdict",
                                        "documents"}`. A verdict the document
                                        already holds is answered 409.
+    POST /r/<id>/<token>/done          `{}`: `reviewlib.finish` approves every
+                                       document not yet approved and closes the
+                                       review; answered `{"type": "finished",
+                                       "documents"}`. Answered 409 while Compass
+                                       works on a send and 410 when the review is
+                                       closed. A stream open on the review's page
+                                       gets the frame `{"type": "finished"}` and
+                                       ends.
     POST /r/<id>/<token>/open          `{"document"}`: the record of that listed
                                        position opens through `launch_editor` and
                                        is answered `{"type": "opened"}`. A document
@@ -57,7 +65,9 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
 
 A request whose Host is not this service's address, a POST whose Origin is not
 this service's origin, and a missing or wrong token are answered 403. A closed
-review is answered 410; a withdrawn review, an unknown id and an index that is
+review's bar and pages are served read-only, the bar saying "Review finished"
+and the page's state block carrying `finished: true`; every write to a closed
+review and its stream are answered 410. A withdrawn review, an unknown id and an index that is
 no `.html` document are answered 404, and an index that is not a number 400. A
 verdict or open body that is not a JSON object of its own keys, names a document
 that is not a whole number, or gives a verdict that is not `approved` or
@@ -174,6 +184,13 @@ HOST_SCRIPT = r"""
     }
   };
   CompassNotes.boot(host);
+  var closed = false;
+  try {
+    closed = JSON.parse(document.getElementById("compass-notes-state").textContent).finished === true;
+  } catch (e) {
+    closed = false;
+  }
+  if (closed) return;
   var source = new EventSource(base + "/events");
   source.onopen = function () { showNotice(false); };
   source.onerror = function () { showNotice(true); };
@@ -181,6 +198,7 @@ HOST_SCRIPT = r"""
     try {
       var message = JSON.parse(event.data);
       if (message && typeof message === "object") deliver(message);
+      if (message && message.type === "finished") source.close();
     } catch (e) {
       /* a frame that is not JSON carries nothing for the layer */
     }
@@ -556,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         tail = rest[3] if len(rest) == 4 else ("" if len(rest) == 3 else None)
         if (verb, tail) not in (("GET", ""), ("POST", "message"), ("GET", "events")):
             raise Refusal(404, "not found")
-        request_path, request = service.open_review(review_id)
+        request_path, request = service.open_review(review_id, read_only=tail == "" and verb == "GET")
         index = self.document_index(request, rest[1])
         if tail == "":
             return self.serve_page(service, review_id, index, request_path, request)
@@ -571,13 +589,15 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
-        if (verb, tail) not in (("GET", ""), ("POST", "verdict"), ("POST", "open")):
+        if (verb, tail) not in (("GET", ""), ("POST", "verdict"), ("POST", "open"), ("POST", "done")):
             raise Refusal(404, "not found")
-        request_path, request = service.open_review(review_id)
+        request_path, request = service.open_review(review_id, read_only=tail == "")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
         if tail == "verdict":
             return self.take_verdict(request_path, request)
+        if tail == "done":
+            return self.take_done(request_path)
         return self.open_record(service, request)
 
     def document_index(self, request, text):
@@ -614,12 +634,17 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)
-        page = Page(body, text)
-        service.replace_page(review_id, index, page)
-        page.about = dict(reviewlib.page_answers(page_text))
+        closed = reviewlib.closed_path(request_path).exists()
+        if closed:
+            state["finished"] = True
+        else:
+            page = Page(body, text)
+            service.replace_page(review_id, index, page)
+            page.about = dict(reviewlib.page_answers(page_text))
         html = build_page(page_text, layer, state)
-        with contextlib.suppress(OSError):
-            reviewlib.seen_path(request_path).touch()
+        if not closed:
+            with contextlib.suppress(OSError):
+                reviewlib.seen_path(request_path).touch()
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     # -- the review bar ---------------------------------------------------
@@ -633,9 +658,13 @@ class Handler(BaseHTTPRequestHandler):
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index)})
-        with contextlib.suppress(OSError):
-            reviewlib.seen_path(request_path).touch()
-        self.answer(200, web.bar_html(request.get("title"), listed).encode("utf-8"), "text/html; charset=utf-8")
+        closed = reviewlib.closed_path(request_path).exists()
+        if not closed:
+            with contextlib.suppress(OSError):
+                reviewlib.seen_path(request_path).touch()
+        working = not closed and reviewlib.compass_works(request_path)
+        bar = web.bar_html(request.get("title"), listed, finished=closed, working=working)
+        self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys):
         """The JSON object in the body, holding no key outside `keys`."""
@@ -679,6 +708,20 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
+
+    def take_done(self, request_path):
+        self.read_object(set())
+        try:
+            positions = reviewlib.finish(request_path)
+        except reviewlib.AnswerRefused as refused:
+            raise Refusal({"closed": 410, "working": 409}.get(refused.reason, 400), str(refused))
+        except reviewlib.LockTimeout as error:
+            raise Refusal(503, str(error))
+        except reviewlib.NotesError as error:
+            raise Refusal(400, str(error))
+        except OSError as error:
+            raise Refusal(503, f"the review files could not be written ({error})")
+        self.answer(200, {"type": "finished", "documents": positions})
 
     def open_record(self, service, request):
         body = self.read_object({"document"})
@@ -831,6 +874,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     quiet_since = time.monotonic()
                 service.halted.wait(POLL_SECONDS)
+            if not service.halted.is_set() and reviewlib.closed_path(request_path).exists():
+                self.wfile.write(b'data: {"type": "finished"}\n\n')
+                self.wfile.flush()
         except Exception:  # noqa: BLE001 - the answer is already begun, so a fault ends the stream
             pass
         finally:
@@ -868,9 +914,10 @@ class Service:
 
     # -- what the handlers ask --------------------------------------------
 
-    def open_review(self, review_id):
-        """`(request path, request)` of the open review `review_id`; a
-        Refusal when it is unknown, withdrawn or closed."""
+    def open_review(self, review_id, read_only=False):
+        """`(request path, request)` of the review `review_id`; a Refusal when
+        it is unknown or withdrawn, and, unless `read_only`, when it is
+        closed."""
         self.prune_pages()
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
@@ -878,7 +925,7 @@ class Service:
         request = reviewlib.read_json(path)
         if request is None or request.get("id") != review_id:
             raise Refusal(404, "no such review")
-        if reviewlib.closed_path(path).exists():
+        if not read_only and reviewlib.closed_path(path).exists():
             raise Refusal(410, "the review is closed")
         return path, request
 

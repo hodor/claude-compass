@@ -992,8 +992,12 @@ class Adversarial(ServeProject):
             for method, tail in [("GET", ""), ("POST", "/message"), ("GET", "/events")]:
                 with self.subTest(review=name, route=tail or "page"):
                     path = f"/r/{rid}/{PAGE_INDEX}/{token_for(self.secret(), rid)}{tail}"
-                    status, _, _ = http_request(service.port, method, path, body=note if method == "POST" else None)
-                    self.assertIn(status, (404, 410))
+                    status, _, text = http_request(service.port, method, path, body=note if method == "POST" else None)
+                    if name == "closed" and not tail:
+                        self.assertEqual(status, 200)
+                        self.assertIn(b'"finished": true', text)
+                    else:
+                        self.assertIn(status, (404, 410))
         self.assertEqual(self.review_snapshot(), before)
 
     def test_a_record_with_no_page_has_no_route_and_the_page_still_serves(self):

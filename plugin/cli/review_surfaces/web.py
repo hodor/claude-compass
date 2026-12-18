@@ -7,7 +7,11 @@ document. A document that is an `.html` page shows its page, served with the
 note layer; every document has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`. An answer is written to the same review files the
-Obsidian add-on writes (`reviewlib.answer_document`).
+Obsidian add-on writes (`reviewlib.answer_document`). The bar carries one Done
+button that approves every document and closes the review
+(`reviewlib.finish`); it is off while Compass works on a send. The bar of a
+closed review says "Review finished" and has Done, Approve and Needs changes
+off.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault whose `meta/plugin.yaml` names `web` as `review_editor`. The
@@ -39,8 +43,14 @@ BAR_STYLE = """
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9ef;
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-[role=tablist] { display: flex; gap: 4px; padding: 8px 12px 0; background: #151a22;
-  border-bottom: 1px solid #262e3a; overflow-x: auto; }
+.top { display: flex; align-items: flex-end; gap: 12px; background: #151a22;
+  border-bottom: 1px solid #262e3a; }
+[role=tablist] { flex: 1; min-width: 0; display: flex; gap: 4px; padding: 8px 12px 0;
+  overflow-x: auto; }
+.finish { display: flex; align-items: center; gap: 12px; padding: 0 12px 6px; }
+.finish .done-note { margin: 0; color: #aab3c2; font-size: 13px; }
+.finish .finished { margin: 0; color: #6fd39b; font-weight: 600; }
+button[data-action=done] { background: #2b4f9e; border-color: #3a66c4; color: #ffffff; }
 [role=tab] { background: transparent; color: #aab3c2; border: 1px solid transparent;
   border-bottom: none; border-radius: 8px 8px 0 0; padding: 8px 14px; font: inherit;
   cursor: pointer; white-space: nowrap; }
@@ -115,6 +125,34 @@ BAR_SCRIPT = r"""
       });
     });
   }
+  var doneButton = document.querySelector('[data-action=done]');
+  var doneNote = document.querySelector('.done-note');
+  function finish() {
+    doneButton.disabled = true;
+    post("done", {}).then(function (result) {
+      if (result.status === 200 || result.status === 410) { location.reload(); return; }
+      doneButton.disabled = false;
+      doneNote.textContent = result.status === 409
+        ? "Compass is still working on your send. Done is ready when it is done."
+        : "Not finished. Run compass review --serve.";
+    }).catch(function () {
+      doneButton.disabled = false;
+      doneNote.textContent = "Not finished. Run compass review --serve.";
+    });
+  }
+  function waitForCompass() {
+    fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
+      if (tag && !/\bdisabled\b/.test(tag[0])) {
+        doneButton.disabled = false;
+        doneNote.textContent = "";
+      } else {
+        setTimeout(waitForCompass, 3000);
+      }
+    }).catch(function () { setTimeout(waitForCompass, 3000); });
+  }
   function failure(i, result) {
     if (result && result.status === 409) say(i, "Already answered this way.");
     else if (result && result.status === 410) say(i, "This review is closed.");
@@ -145,9 +183,12 @@ BAR_SCRIPT = r"""
     var i = button.getAttribute("data-document");
     var action = button.getAttribute("data-action");
     button.addEventListener("click", function () {
-      if (action === "open") open(i); else answer(i, action === "approve" ? "approved" : "changes");
+      if (action === "done") finish();
+      else if (action === "open") open(i);
+      else answer(i, action === "approve" ? "approved" : "changes");
     });
   });
+  if (doneButton.disabled && !document.body.hasAttribute("data-finished")) waitForCompass();
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """
@@ -275,7 +316,7 @@ def _tab(position, title, selected):
             f'{html.escape(title)}</button>')
 
 
-def _panel(position, document, question, selected):
+def _panel(position, document, question, selected, finished):
     title = html.escape(document["title"])
     if document["page"]:
         stage = f'<div class="stage"><iframe src="{html.escape(document["page"])}" title="{title}"></iframe></div>'
@@ -285,28 +326,38 @@ def _panel(position, document, question, selected):
                  f'<p class="record">{title}</p></div></div>')
     verdict = document["verdict"] if document["verdict"] in VERDICT_WORDS else None
     marked = f' data-verdict="{verdict}"' if verdict else ""
+    off = " disabled" if finished else ""
     return (
         f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
         f'data-document="{position}"{"" if selected else " hidden"}>{stage}'
         f'<div class="controls"><label>What should change?'
-        f'<textarea rows="2" data-document="{position}"></textarea></label>'
-        f'<button type="button" data-action="approve" data-document="{position}">Approve</button>'
-        f'<button type="button" data-action="changes" data-document="{position}">Needs changes</button>'
+        f'<textarea rows="2" data-document="{position}"{off}></textarea></label>'
+        f'<button type="button" data-action="approve" data-document="{position}"{off}>Approve</button>'
+        f'<button type="button" data-action="changes" data-document="{position}"{off}>Needs changes</button>'
         f'<button type="button" data-action="open" data-document="{position}">Open in your Markdown editor</button>'
         f'<p class="state" role="status"{marked}>{html.escape(VERDICT_WORDS.get(verdict, ""))}</p>'
         f'</div></section>')
 
 
-def bar_html(question, documents):
+def bar_html(question, documents, finished=False, working=False):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict"}`: the
     document's name, the route of its page or None, and its current verdict
-    word or None. Every text goes through `html.escape`."""
+    word or None. `finished` marks a closed review: the bar says "Review
+    finished" and Done, Approve and Needs changes are off. `working` switches
+    Done off while Compass answers a send. Every text goes through
+    `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     tabs = "".join(_tab(i, d["title"], i == 0) for i, d in enumerate(documents))
-    panels = "".join(_panel(i, d, ask, i == 0) for i, d in enumerate(documents))
+    panels = "".join(_panel(i, d, ask, i == 0, finished) for i, d in enumerate(documents))
+    off = " disabled" if finished or working else ""
+    note = ('<p class="finished" role="status">Review finished</p>' if finished else
+            '<p class="done-note" role="status">Compass is working on your send.</p>' if working else
+            '<p class="done-note" role="status"></p>')
+    done = f'<div class="finish"><button type="button" data-action="done"{off}>Done</button>{note}</div>'
+    marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body>'
-            f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>{panels}'
-            f'<script>{BAR_SCRIPT}</script></body></html>')
+            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>'
+            f'<header class="top"><div role="tablist" aria-label="Documents of this review">{tabs}</div>{done}</header>'
+            f'{panels}<script>{BAR_SCRIPT}</script></body></html>')
