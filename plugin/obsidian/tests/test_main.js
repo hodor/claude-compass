@@ -10089,7 +10089,6 @@ describe("page adversarial: the measuring script the frame runs", () => {
     const slideEl = { ...attr({ "data-slide-id": "s1" }), querySelector: () => null, querySelectorAll: (sel) => (sel === "[data-card-id]" ? cardEls : []) };
     const api = { mount(options) { calls.mounts.push(options); return { receive: (m) => calls.received.push(m), viewSlide() {}, refresh() {} }; } };
     const win = {
-      CompassNotes: api,
       addEventListener: (type, fn) => { calls.listeners.window[type] = fn; },
       ...(withDeck ? { deckCurrent: () => "s1", deckGoTo: (id) => calls.goTo.push(id) } : {}),
     };
@@ -10110,15 +10109,37 @@ describe("page adversarial: the measuring script the frame runs", () => {
         return r;
       },
     };
-    return { calls, win, parent, doc };
+    return { calls, win, parent, doc, api };
   }
 
+  // Runs the frame's last plain script, which calls the layer's boot, on the stand-in page: the real
+  // `boot` of notes.js reads the page's globals and mounts through the spy `mount` of `page.api`.
+  // The mount options come back with `measure` and `goTo` bound to the page's globals, which boot's
+  // functions read each time they run.
   async function pxBootstrapped(page, state = [pgNote("n1")]) {
     const { frame } = await pgOpen(pgSeed(pgBody(state)));
     const scripts = [...pgDoc(frame).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-    const run = new Function("window", "document", "parent", "NodeFilter", scripts[scripts.length - 1]);
-    run(page.win, page.doc, page.parent, { SHOW_TEXT: 4 });
-    return page.calls.mounts[0];
+    const layer = require(path.join(__dirname, "..", "compass-review", "notes.js"));
+    const onPage = (fn) => {
+      const globals = ["document", "window", "NodeFilter"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+      Object.assign(globalThis, { document: page.doc, window: page.win, NodeFilter: { SHOW_TEXT: 4 } });
+      try {
+        return fn();
+      } finally {
+        for (const [k, d] of globals) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+      }
+    };
+    const realMount = layer.mount;
+    page.win.CompassNotes = layer;
+    layer.mount = page.api.mount;
+    try {
+      onPage(() => new Function("window", "document", "parent", "CompassNotes", scripts[scripts.length - 1])(page.win, page.doc, page.parent, layer));
+    } finally {
+      layer.mount = realMount;
+    }
+    const options = page.calls.mounts[0];
+    const { measure, goTo } = options;
+    return { ...options, measure: () => onPage(measure), goTo: (id) => onPage(() => goTo(id)) };
   }
 
   // Adversarial where: the layer is mounted with the notes file's state read from
@@ -10305,5 +10326,157 @@ describe("notes merge: the shared cases", () => {
   // rule kept reads as lost and the page is never told saved), or holds a note with a message missing.
   test("notes merge: a notes file holds a page's notes when every note and message key of them is in it", () => {
     for (const c of CASES.holds_cases) assert.equal(CompassReview.holdsNotes({ notes: clone(c.file_notes) }, clone(c.notes)), c.holds, c.name);
+  });
+});
+
+// ---- the merge of a page's notes: what only the code's own branches reveal ----
+
+describe("notes merge post-build: field comparison and message times at their edges", () => {
+  const fileNote = (extra) => ({ id: "n1", kind: "note", anchor: { card_id: "c", quote: "q" }, resolved: false, deleted: false, messages: [{ author: "human", at: "2026-03-04T10:00:00.000000+00:00", text: "hi" }], ...extra });
+
+  // Merges a page note carrying `pageValue` for `field` over a file holding `fileValue`, with the page's base copy holding `baseValue`.
+  const mergedField = (field, baseValue, pageValue, fileValue) => {
+    const base = fileNote({ [field]: baseValue });
+    const page = fileNote({ [field]: pageValue });
+    const file = fileNote({ [field]: fileValue });
+    return CompassReview.mergeNotes([file], [page], new Map([["n1", base]]))[0][field];
+  };
+
+  // Adversarial where: the page's value for a field is judged "unchanged" when it is a different value
+  // (an array for an object, a number for its text, null for a missing key, a reordered list, a different
+  // key set of the same size), so the page's edit is lost to the file; or judged "changed" when only the
+  // key order of a nested object differs, so the page overwrites a newer value the file holds.
+  test("notes merge post-build: a field is unchanged only when it is equal as data", async (t) => {
+    const rows = [
+      { name: "a nested object with its keys in another order is unchanged", base: { card_id: "c", quote: "q" }, page: { quote: "q", card_id: "c" }, file: { card_id: "c", quote: "newer" }, want: "file" },
+      { name: "a list of objects with keys in another order is unchanged", base: [{ a: 1, b: 2 }], page: [{ b: 2, a: 1 }], file: [{ a: 9 }], want: "file" },
+      { name: "keys reordered three levels down are unchanged", base: { x: { y: { a: 1, b: [{ c: 1, d: 2 }] } } }, page: { x: { y: { b: [{ d: 2, c: 1 }], a: 1 } } }, file: "newer", want: "file" },
+      { name: "a list in another order is changed", base: [1, 2, 3], page: [3, 2, 1], file: [1, 2, 3, 4], want: "page" },
+      { name: "a list with an element added is changed", base: [1, 2], page: [1, 2, 3], file: [1], want: "page" },
+      { name: "a list with an element removed is changed", base: [1, 2], page: [1], file: [1, 2, 3], want: "page" },
+      { name: "an array for an object holding the same index keys is changed", base: { 0: "a" }, page: ["a"], file: "newer", want: "page" },
+      { name: "an object for an array holding the same index keys is changed", base: ["a"], page: { 0: "a" }, file: "newer", want: "page" },
+      { name: "an empty array for an empty object is changed", base: {}, page: [], file: "newer", want: "page" },
+      { name: "the text of a number for the number is changed", base: 1, page: "1", file: 5, want: "page" },
+      { name: "the number for its text is changed", base: "1", page: 1, file: 5, want: "page" },
+      { name: "false for 0 is changed", base: 0, page: false, file: 5, want: "page" },
+      { name: "null for an empty string is changed", base: "", page: null, file: "newer", want: "page" },
+      { name: "an object with one key of a different name and the same count is changed", base: { a: 1, b: 2 }, page: { a: 1, c: 2 }, file: "newer", want: "page" },
+      { name: "an object with one more key is changed", base: { a: 1 }, page: { a: 1, b: null }, file: "newer", want: "page" },
+      { name: "a nested null for a missing key is changed", base: { a: 1 }, page: { a: 1, extra: null }, file: { a: 1, extra: "x" }, want: "page" },
+      { name: "an equal list is unchanged", base: [1, { a: 2 }], page: [1, { a: 2 }], file: [9], want: "file" },
+      { name: "an equal scalar is unchanged", base: "same", page: "same", file: "newer", want: "file" },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, () => {
+        const got = mergedField("tags", row.base, row.page, row.file);
+        assert.deepEqual(got, row.want === "page" ? row.page : row.file);
+      });
+    }
+  });
+
+  // Adversarial where: a field the page never had a base copy for (the base lacks the key) and sends as
+  // null reads as unchanged because null looks like missing, so the page's null never reaches the file.
+  test("notes merge post-build: a key the base copy lacks counts as changed even when the page sends null", () => {
+    const page = fileNote({ proposal: null });
+    const file = fileNote({ proposal: { card_id: "c2", at: "2026-03-04T11:00:00.000000+00:00" } });
+    const got = CompassReview.mergeNotes([file], [page], new Map([["n1", fileNote()]]))[0];
+    assert.equal(got.proposal, null);
+  });
+
+  // Adversarial where: a value that is not equal to itself (NaN, which structured-clone messages can
+  // carry) is always judged changed, so an untouched field overwrites the file's newer value on every merge.
+  test("notes merge post-build: a field equal to its base copy is unchanged even when it is NaN", () => {
+    assert.equal(mergedField("score", NaN, NaN, 7), 7);
+  });
+
+  // Adversarial where: a time with no zone is read in the reader's zone (a zoneless spelling the pattern
+  // misses, or a zoned one it wrongly catches and shifts), so two messages sort differently on a machine
+  // in another zone. Each row's message sits one hour either side of two zoned messages and must sort
+  // between them in every zone.
+  test("notes merge post-build: message times sort by their UTC instant whatever zone the reader runs in", async (t) => {
+    const iso = (ms) => new Date(ms).toISOString();
+    const rows = [
+      { name: "date and minutes", at: "2026-03-04T10:00", hour: 10 },
+      { name: "date, minutes and seconds", at: "2026-03-04T10:00:00", hour: 10 },
+      { name: "a one-digit fraction", at: "2026-03-04T10:00:00.5", hour: 10 },
+      { name: "microseconds", at: "2026-03-04T10:00:00.123456", hour: 10 },
+      { name: "a space for the T", at: "2026-03-04 10:00", hour: 10 },
+      { name: "a space for the T with a fraction", at: "2026-03-04 10:00:00.250", hour: 10 },
+      { name: "a date with no time", at: "2026-03-04", hour: 0 },
+      { name: "a lowercase z", at: "2026-03-04T10:00:00z", hour: 10 },
+      { name: "an offset of +0000", at: "2026-03-04T10:00:00+0000", hour: 10 },
+      { name: "an offset of +00:00", at: "2026-03-04T10:00:00+00:00", hour: 10 },
+      { name: "an offset that is not UTC keeps its offset", at: "2026-03-04T10:00:00-03:00", hour: 13 },
+      { name: "an offset ahead of UTC keeps its offset", at: "2026-03-04T10:00:00+05:30", hour: 4.5 },
+    ];
+    const original = process.env.TZ;
+    try {
+      for (const zone of ["UTC", "Pacific/Honolulu", "Pacific/Auckland", "Asia/Kolkata"]) {
+        process.env.TZ = zone;
+        for (const row of rows) {
+          await t.test(`${zone}: ${row.name}`, () => {
+            const mid = Date.UTC(2026, 2, 4) + row.hour * 3600000;
+            const early = { author: "a", at: iso(mid - 3600000), text: "early" };
+            const late = { author: "b", at: iso(mid + 3600000), text: "late" };
+            const subject = { author: "c", at: row.at, text: "subject" };
+            const got = CompassReview.unionMessages([late, subject, early]).map((m) => m.text);
+            assert.deepEqual(got, ["early", "subject", "late"]);
+          });
+        }
+      }
+    } finally {
+      if (original === undefined) delete process.env.TZ; else process.env.TZ = original;
+    }
+  });
+
+  // Adversarial where: spellings the legacy date parser reads in the local zone but the zoneless pattern
+  // does not match (a lowercase t, two spaces), so a hand-edited message sorts by the reader's zone.
+  test("notes merge post-build: a hand-typed zoneless time reads as UTC in every spelling the parser accepts", async (t) => {
+    const rows = [
+      { name: "a lowercase t", at: "2026-03-04t10:00:00" },
+      { name: "two spaces between date and time", at: "2026-03-04  10:00" },
+    ];
+    const original = process.env.TZ;
+    try {
+      for (const zone of ["Pacific/Honolulu", "Pacific/Auckland"]) {
+        process.env.TZ = zone;
+        for (const row of rows) {
+          await t.test(`${zone}: ${row.name}`, () => {
+            const mid = Date.UTC(2026, 2, 4, 10);
+            const early = { author: "a", at: new Date(mid - 3600000).toISOString(), text: "early" };
+            const late = { author: "b", at: new Date(mid + 3600000).toISOString(), text: "late" };
+            const got = CompassReview.unionMessages([late, { author: "c", at: row.at, text: "subject" }, early]).map((m) => m.text);
+            assert.deepEqual(got, ["early", "subject", "late"]);
+          });
+        }
+      }
+    } finally {
+      if (original === undefined) delete process.env.TZ; else process.env.TZ = original;
+    }
+  });
+
+  // Adversarial where: a message time that is not a string (a list holding a zoneless time, a number, null,
+  // an object) reaches the zoneless branch or the time parse and throws, so one hand-edited message
+  // stops the whole merge of a notes file.
+  test("notes merge post-build: a message time that is not a string never stops the merge", async (t) => {
+    const rows = [
+      { name: "a list holding a zoneless time", at: ["2026-03-04T10:00"] },
+      { name: "a list holding a zoned time", at: ["2026-03-04T10:00:00Z"] },
+      { name: "a number", at: 1772618400000 },
+      { name: "null", at: null },
+      { name: "an object", at: { when: "2026-03-04T10:00" } },
+      { name: "a missing time", at: undefined },
+      { name: "an empty string", at: "" },
+    ];
+    for (const row of rows) {
+      await t.test(row.name, () => {
+        const odd = { author: "x", at: row.at, text: "odd" };
+        const fine = { author: "y", at: "2026-03-04T10:00:00Z", text: "fine" };
+        let got;
+        assert.doesNotThrow(() => { got = CompassReview.unionMessages([fine, odd]); });
+        assert.deepEqual(got.map((m) => m.text).sort(), ["fine", "odd"], "both messages are kept");
+      });
+    }
   });
 });

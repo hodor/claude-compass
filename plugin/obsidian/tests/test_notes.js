@@ -3961,3 +3961,87 @@ describe("boot: the layer on a page for any host", () => {
   });
 });
 function sendButtonOf(ctx) { return bootButton(ctx, /^Send to Compass/); }
+
+// ======================================================================
+// boot(host): what a host can do to it
+// ======================================================================
+
+// Boots the fixture deck page with a host built by `makeHost(ctx)` (merged over the logging host) and runs `body(ctx)`.
+function bootWithHost(makeHost, state, body) {
+  const doc = new kit.FakeDocument();
+  installPage(doc, DECK_HTML, { state });
+  const listeners = {};
+  const win = {
+    listeners,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    deckCurrent: () => "slide-c-overview",
+    deckGoTo() {},
+  };
+  const ctx = { doc, win, handlers: [], host: kit.makeHost() };
+  ctx.deliver = (message) => { for (const h of ctx.handlers) h(message); };
+  Object.assign(ctx.host, { listen: (handler) => ctx.handlers.push(handler) }, makeHost(ctx));
+  const saved = ["document", "window", "NodeFilter"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  Object.assign(globalThis, { document: doc, window: win, NodeFilter: { SHOW_TEXT: 4 } });
+  try {
+    return body(ctx);
+  } finally {
+    for (const [k, d] of saved) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+  }
+}
+
+describe("boot post-build: the host contract at its edges", () => {
+  const savedState = () => JSON.stringify({ saved: { notes: [{ id: "n1", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "saved words", 0)] }], draft: "" }, sends: 2 });
+
+  it("hands the layer every message the host delivers without throwing, whatever its shape", () => {
+    /** Adversarial where: a host that does not filter (a second host has no frame source check) delivers
+     *  null, a string, a number, an array or an object of unknown type, and the layer's receive throws or
+     *  changes state on a message that is not a layer message, so one stray message stops a review. */
+    bootWithHost(() => ({}), savedState(), (ctx) => {
+      notes().boot(ctx.host);
+      const before = badges(ctx).length;
+      const shapes = [["null", null], ["undefined", undefined], ["a string", "saved"], ["a number", 42], ["true", true], ["an empty array", []], ["an array holding a message", [{ type: "saved", rev: 0 }]], ["an empty object", {}], ["an unknown type", { type: "no-such-type" }], ["replies with no list", { type: "replies" }], ["replies with a list of non-objects", { type: "replies", notes: [null, 3, "x"] }], ["a status that is not an object", { type: "status", status: 5 }], ["a tour with no steps list", { type: "tour" }]];
+      for (const [name, shape] of shapes) assert.doesNotThrow(() => ctx.deliver(shape), name);
+      assert.equal(badges(ctx).length, before, "no note appeared or went");
+      assert.deepEqual(ctx.host.log, [], "the layer sent nothing in answer");
+      sendButtonOf(ctx).click();
+      assert.deepEqual(ctx.host.of("send").map((m) => m.n), [3], "the layer still sends after the stray messages");
+    });
+  });
+
+  it("registers its listeners once per boot call", () => {
+    /** Adversarial where: a second call to boot on the same page (a host that re-runs the page script on
+     *  navigation) mounts a second layer and registers a second set of listeners, so every message from
+     *  the host is handled twice and a Send posts two sends. */
+    bootWithHost(() => ({}), savedState(), (ctx) => {
+      notes().boot(ctx.host);
+      const layersAfterOne = kit.descendants(ctx.doc.body).filter((e) => e.getAttribute("class") === "cn-layer").length;
+      const resizeAfterOne = (ctx.win.listeners.resize || []).length;
+      notes().boot(ctx.host);
+      assert.equal(ctx.handlers.length, 1, "the host has one handler for the page");
+      assert.equal(kit.descendants(ctx.doc.body).filter((e) => e.getAttribute("class") === "cn-layer").length, layersAfterOne, "one layer in the page");
+      assert.equal((ctx.win.listeners.resize || []).length, resizeAfterOne, "one resize listener");
+    });
+  });
+
+  it("does not stop at the first message a throwing host.post refuses", () => {
+    /** Adversarial where: a host whose post throws (a closed channel) stops boot before it registers the
+     *  handler for the host's messages, or leaves the page half set up, so the page shows a layer that
+     *  never hears Compass. */
+    bootWithHost(() => ({ post() { throw new Error("channel closed"); } }), savedState(), (ctx) => {
+      assert.doesNotThrow(() => notes().boot(ctx.host), "boot does not post while it starts");
+      assert.equal(ctx.handlers.length, 1, "the handler is registered");
+      assert.ok(badges(ctx).length >= 1, "the saved note is drawn");
+    });
+  });
+
+  it("takes a slide change that names no slide", () => {
+    /** Adversarial where: a page's deck:slide event with no detail (or a detail with no id) reaches the
+     *  layer as a slide it cannot read, and the marks of every slide hide or the listener throws. */
+    bootWithHost(() => ({}), savedState(), (ctx) => {
+      notes().boot(ctx.host);
+      assert.doesNotThrow(() => ctx.doc.dispatchEvent({ type: "deck:slide" }), "no detail");
+      assert.doesNotThrow(() => ctx.doc.dispatchEvent({ type: "deck:slide", detail: null }), "a null detail");
+      assert.doesNotThrow(() => ctx.doc.dispatchEvent({ type: "deck:slide", detail: {} }), "a detail with no id");
+    });
+  });
+});

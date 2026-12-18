@@ -16,6 +16,9 @@
 //
 // Interactive layer: mount(options) draws marks, threads, the Send button, the
 // status line and the tour into the DOM it is given and returns the layer.
+// boot(host) is the page script every host runs: it measures the page it runs
+// in, mounts the layer on it with `host` and wires the page's slide navigation
+// and resizing; `host` is { post(message), listen(handler) }.
 //
 //   options.doc        the document the layer builds elements with
 //   options.root       the element the layer draws into
@@ -1476,5 +1479,121 @@
     return { draw, say, placeMark, markBox, viewSlide, refresh: relayout, receive };
   }
 
-  return { recordAnchor, findAnchor, moveAnchor, mount };
+  // The layer `boot` mounted, per document; a second call on a document returns it.
+  const bootedLayers = new WeakMap();
+
+  // The page script every host runs: measures the page it runs in (slides, cards,
+  // the words of each card and where they are drawn, the pictures and diagram
+  // parts with an id), mounts the layer on it and wires the layer to the page's
+  // own slide navigation and to `host`, { post(message), listen(handler) }. `post`
+  // takes each message the layer sends; `listen` takes a function that is called
+  // with each message object the host has for the layer. A second call on the same
+  // document returns the layer the first mounted and registers nothing more. It reads the page's
+  // document, window and NodeFilter and its state block ("compass-notes-state").
+  function boot(host) {
+    if (bootedLayers.has(document)) return bootedLayers.get(document);
+    let state = {};
+    try {
+      state = JSON.parse(document.getElementById("compass-notes-state").textContent) || {};
+    } catch (e) {
+      state = {};
+    }
+    let icons = {};
+    try {
+      icons = JSON.parse(document.body.getAttribute("data-icons") || "{}") || {};
+    } catch (e) {
+      icons = {};
+    }
+    const skipped = /^(script|style|noscript|title)$/i;
+
+    function boxOf(target, origin) {
+      const r = target.getBoundingClientRect();
+      return { x: r.left - origin.left, y: r.top - origin.top, w: r.width, h: r.height };
+    }
+
+    function headingOf(el, fallback) {
+      const h = el.querySelector("h1,h2,h3,h4");
+      const text = ((h ? h.textContent : el.getAttribute("aria-label")) || "").replace(/\s+/g, " ").trim();
+      return text || fallback;
+    }
+
+    function measureCard(card, origin) {
+      const id = card.getAttribute("data-card-id");
+      const box = boxOf(card, origin);
+      const drawn = box.w > 0 && box.h > 0;
+      let text = "";
+      const runs = [];
+      const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null);
+      let node;
+      while ((node = walker.nextNode())) {
+        const holder = node.parentNode;
+        if (!holder || skipped.test(holder.nodeName) || (holder.closest && holder.closest(".cn-layer"))) continue;
+        const words = /\S+/g;
+        let hit;
+        while ((hit = words.exec(node.nodeValue))) {
+          const start = text.length ? text.length + 1 : 0;
+          text += (text.length ? " " : "") + hit[0];
+          if (!drawn) continue;
+          const range = document.createRange();
+          range.setStart(node, hit.index);
+          range.setEnd(node, hit.index + hit[0].length);
+          const wordBox = boxOf(range, origin);
+          if (wordBox.w > 0 && wordBox.h > 0) runs.push({ start, end: start + hit[0].length, box: wordBox });
+        }
+      }
+      const elements = [];
+      const withIds = card.querySelectorAll("[id]");
+      for (let i = 0; i < withIds.length; i++) {
+        const el = withIds[i];
+        const tag = el.nodeName.toLowerCase();
+        const inSvg = !!(el.closest && el.closest("svg"));
+        if (!el.id || (tag !== "svg" && tag !== "img" && !inSvg)) continue;
+        const kind = tag === "svg" || tag === "img" ? "picture" : /edge|arrow|link/i.test(el.id + " " + (el.getAttribute("class") || "")) ? "edge" : "node";
+        elements.push({ id: el.id, kind, box: boxOf(el, origin) });
+      }
+      return { id, title: headingOf(card, id), text, box, runs, elements };
+    }
+
+    function measure() {
+      const layerEl = document.querySelector(".cn-layer");
+      const origin = (layerEl || document.documentElement).getBoundingClientRect();
+      const slides = [];
+      const found = document.querySelectorAll("[data-slide-id]");
+      for (let i = 0; i < found.length; i++) {
+        const inner = found[i].querySelectorAll("[data-card-id]");
+        const cards = [];
+        for (let j = 0; j < inner.length; j++) cards.push(measureCard(inner[j], origin));
+        slides.push({ id: found[i].getAttribute("data-slide-id"), title: headingOf(found[i], ""), number: i + 1, cards });
+      }
+      return { slides };
+    }
+
+    const layer = api.mount({
+      doc: document,
+      root: document.body,
+      measure,
+      host,
+      now: () => Date.now(),
+      icons,
+      slide: typeof window.deckCurrent === "function" ? window.deckCurrent() : null,
+      goTo: (id) => {
+        if (typeof window.deckGoTo === "function") window.deckGoTo(id);
+      },
+      saved: state.saved || {},
+      sends: state.sends || 0,
+      seenRound: state.seen_round || 0,
+    });
+    host.listen((message) => layer.receive(message));
+    document.addEventListener("deck:slide", (event) => {
+      layer.viewSlide(event.detail && event.detail.id);
+    });
+    window.addEventListener("resize", () => {
+      layer.refresh();
+    });
+    bootedLayers.set(document, layer);
+    return layer;
+  }
+
+  const api = { recordAnchor, findAnchor, moveAnchor, mount, boot };
+  return api;
 });
