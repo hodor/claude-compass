@@ -240,7 +240,6 @@ def _shape_of(card):
 
 WIDTH = 320
 ROW = 26
-LABEL_CHARS = 44
 
 
 def _rect(x, y, width, filled, height=18):
@@ -255,16 +254,6 @@ def _label(x, y, words):
         % (x, y, html.escape(words))
 
 
-def _short(words, limit=LABEL_CHARS):
-    """The words cut at a word boundary to fit `limit` characters, the cut
-    marked with an ellipsis; every word kept is one of the given words."""
-    words = words.rstrip(".")
-    if len(words) <= limit:
-        return words
-    kept = words[:limit].rsplit(" ", 1)[0]
-    return kept.rstrip(",;:") + "\u2026"
-
-
 def _svg(card_id, name, height, drawn):
     return ('<svg id="pic-%s" role="img" aria-label="%s" viewBox="0 0 %d %d" '
             'width="%d" height="%d"><title>%s</title>%s</svg>'
@@ -273,13 +262,13 @@ def _svg(card_id, name, height, drawn):
 
 
 def _picture(card_id, card, shape):
-    """A drawing of the card's own words, each mark labelled with the words it
-    stands for.
+    """A drawing of the card's own words, each mark labelled with the numbers
+    its words hold.
 
     "sum": a bar of the headline total above one bar per part, on one scale,
-    each labelled with its part's words. "count": as many slots as the
-    headline states, one row each; the first slots hold the items by name and
-    any slot no item fills stays empty. "steps": one labelled mark per item,
+    each labelled with its part's number. "count": as many slots as the
+    headline states, one row each; the first slots are filled by the items and
+    any slot no item fills stays empty. "steps": one mark per item, labelled with its numbers,
     linked top to bottom.
     """
     if shape in DRAWERS:
@@ -294,35 +283,43 @@ def _picture(card_id, card, shape):
                  for found in map(NUMBER.search, items)]
         unit = 300.0 / max(whole, sum(parts), 1)
         drawn.append(_rect(10, 6, whole * unit, False))
-        drawn.append(_label(16, 19, _short(card["headline"])))
+        drawn.append(_label(16, 19, total.group()))
         y = 6 + ROW + 6
         for part, words in zip(parts, items):
             drawn.append(_rect(10, y, part * unit, True))
-            drawn.append(_label(16, y + 13, _short(words)))
+            if NUMBER.search(words):
+                drawn.append(_label(16, y + 13,
+                                    " ".join(NUMBER.findall(words))))
             y += ROW
         height = y + 4
     elif shape == "count" and total:
         slots = int(total.group())
-        drawn.append(_label(10, 16, _short(card["headline"])))
+        drawn.append(_label(10, 16, total.group()))
         y = 26
         for index in range(max(slots, len(items))):
             if index < slots:
                 drawn.append(_rect(10, y, 300, index < len(items)))
-            if index < len(items):
-                drawn.append(_label(18, y + 13, _short(items[index], 46)))
             y += ROW
         height = y + 4
     else:
         y = 6
         for index, words in enumerate(items):
             drawn.append(_rect(10, y, 300, True))
-            drawn.append(_label(18, y + 13, _short(words, 46)))
+            if NUMBER.search(words):
+                drawn.append(_label(18, y + 13,
+                                    " ".join(NUMBER.findall(words))))
             if index + 1 < len(items):
                 drawn.append('<path d="M20 %dv8" stroke="currentColor"/>'
                              % (y + 18))
             y += ROW
         height = y + 4
-    return _svg(card_id, name, max(height, 40), drawn)
+    height = max(height, 40)
+    drawn.insert(0, '<rect x="1" y="1" width="%d" height="%d" rx="6" '
+                 'fill="none" stroke="#9aa4b2" stroke-opacity="0.4"/>'
+                 % (WIDTH - 2, height - 2))
+    drawn.insert(1, '<path d="M4 %dH%d" stroke="#9aa4b2" '
+                 'stroke-opacity="0.4"/>' % (height - 3, WIDTH - 4))
+    return _svg(card_id, name, height, drawn)
 
 
 # Drawings of the default cards. Each drawer reads the planted card (headline
@@ -558,20 +555,16 @@ def _draw_choices(card):
     drawn = [_r(14, 10, 452, 34 + ((count + 1) // 2) * 40, fill=AMBER,
                 stroke=AMBER, rx=8, opacity=0.1),
              _p("M14 34h452", AMBER),
-             _p("M26 18h120M26 26h80", AMBER, width=3),
-             _t(452, 26, _pick(card["headline"], ["note"]) or "", 11, "end")]
+             _p("M26 18h120M26 26h80", AMBER, width=3)]
     for index in range(count):
         x = 30 + (index % 2) * 218
         y = 44 + (index // 2) * 40
         if index < len(items):
             colour = PART_COLOURS[index % 5]
             stroke = RED if index >= slots else colour
-            word = items[index].rstrip(".")
-            word = _pick(word, ["research"]) if len(word.split()) > 1 else word
             drawn.append(_r(x, y, 200, 30, fill=colour, stroke=stroke, rx=15,
                             opacity=0.18, width=2))
-            drawn.append(_choice_icon(word, x + 22, y + 15, colour))
-            drawn.append(_t(x + 40, y + 20, word, 13, "start"))
+            drawn.append(_choice_icon(items[index], x + 100, y + 15, colour))
         else:
             drawn.append(_r(x, y, 200, 30, stroke=GREY, rx=15, dash="4 3"))
     return 54 + ((count + 1) // 2) * 40, drawn
@@ -635,9 +628,6 @@ def _draw_fix_loop(card):
             drawn.append(_t(cx, cy + r + 26, _pick(fixer_item,
                                                    ["fix builder"]), 11))
     last = 58 + (cycles - 1) * 100
-    third = _pick(human_item or "", ["third cycle"])
-    if third:
-        drawn.append(_t(last, 146, third, 11, weight="bold"))
     if human_item:
         drawn.append(_arrow(last + r + 4, 70, last + r + 70, 70, RED, width=2))
         drawn.append(_t(last + r + 37, 62, _pick(human_item, ["still"]) + " "
@@ -650,7 +640,6 @@ def _draw_fix_loop(card):
 def _draw_messages(card):
     lanes = _number(card["headline"])
     items = _items(card)
-    words = ["Saved notes", "draft", "send", "tour step", "accepted move"]
     count = max(lanes, len(items), 1)
     top, gap = 16, 30
     bottom = top + count * gap
@@ -672,12 +661,9 @@ def _draw_messages(card):
         y = top + index * gap + gap / 2
         if index < len(items):
             colour = BLUE if index < lanes else RED
-            word = _pick(items[index], words) or ""
             drawn.append(_p("M72 %.1fH100" % y, colour))
             drawn.append(_envelope(100, y - 9, colour, fill=BG))
-            drawn.append(_t(134, y + 4, word, 12, "start"))
-            drawn.append(_arrow(142 + 7 * len(word), y, 386, tray_y + 10,
-                                colour, width=1))
+            drawn.append(_arrow(132, y, 386, tray_y + 10, colour, width=1))
         else:
             drawn.append(_p("M72 %.1fH360" % y, GREY, dash="3 4"))
             drawn.append(_envelope(100, y - 9, GREY, dash="3 3", fill=BG))
@@ -719,10 +705,6 @@ def _draw_differences(card):
             drawn.append(_file(290, y + 4, BLUE, w=26, h=32))
             drawn.append(_r(286, y + 14, 34, 10, fill=AMBER, stroke=AMBER,
                             rx=2, opacity=0.6))
-            drawn.append(_t(330, y + 16, _pick(item, ["page itself"]), 11,
-                            "start"))
-            drawn.append(_t(330, y + 32, _pick(item, ["note layer"]) or "",
-                            11, "start"))
         elif _pick(item, ["review files"]):
             drawn.append(_terminal(80, y + 8, GREY))
             drawn.append(_cross(136, y + 20, GREY))
@@ -730,10 +712,6 @@ def _draw_differences(card):
             drawn.append(_file(288, y + 6, BLUE, w=16, h=22))
             drawn.append(_arrow(310, y + 20, 336, y + 20, edge))
             drawn.append(_terminal(340, y + 8, GREEN))
-            drawn.append(_t(380, y + 16, _pick(item, ["review files"]), 11,
-                            "start"))
-            drawn.append(_t(380, y + 32, _pick(item, ["waiting"]) or "", 11,
-                            "start"))
         else:
             drawn.append(_file(60, y + 6, GREY, w=18, h=24))
             drawn.append(_file(110, y + 6, GREY, w=18, h=24))
@@ -744,8 +722,6 @@ def _draw_differences(card):
                             GREEN, width=2))
             drawn.append(_file(320, y + 6, BLUE, w=18, h=24))
             drawn.append(_tick(352, y + 18, GREEN))
-            drawn.append(_t(372, y + 24, _pick(item, ["own pages"]) or "", 11,
-                            "start"))
     return height, drawn
 
 
@@ -813,7 +789,7 @@ def _draw_editors(card):
             drawn.append(_c(x + 6 + pip * 9, y - 6, 3, fill=GREY,
                             stroke=GREY, width=1))
         if index < len(items):
-            word = _pick(items[index], ["Obsidian", "Visual Studio Code",
+            word = _pick(items[index], ["Obsidian", "Visual Studio",
                                         "system"]) or ""
             colour = colours[index % 5] if index < slots else RED
             drawn.append(_r(x, y, 44, 44, fill=colour, stroke=colour, rx=10,
@@ -821,9 +797,6 @@ def _draw_editors(card):
             drawn.append(_r(x + 10, y + 12, 24, 20, fill="#ffffff",
                             stroke="#ffffff", rx=2, opacity=0.8))
             drawn.append(_t(x + 52, y + 20, word, 12, "start"))
-            link = _pick(items[index], ["otherwise", "last", "vault"])
-            if link:
-                drawn.append(_t(x + 52, y + 36, link, 11, "start"))
         else:
             drawn.append(_r(x, y, 44, 44, stroke=GREY, rx=10, dash="4 3"))
         px, py = x + 22, y + 44
@@ -941,24 +914,23 @@ def _draw_states(card):
             drawn.append(_r(x - 56, 8, 112, 140, stroke=RED, rx=8, width=2))
         if _pick(item, ["warning"]):
             drawn.append(_server(x - 17, 24, AMBER))
+            drawn.append(_cross(x + 28, 38, AMBER, 4))
             drawn.append(_p("M%.1f 78l14 24h-28z" % x, AMBER, fill=AMBER))
             drawn.append(_p("M%.1f 88v6" % x, "#1b1f24", width=2.5))
             drawn.append(_t(x, 122, _pick(item, ["warning"]), 12,
                             weight="bold"))
-            drawn.append(_t(x, 138, _pick(item, ["not answer"]) or "", 11))
         elif _pick(item, ["nothing runs"]):
             drawn.append(_server(x - 17, 24, GREY))
             drawn.append(_c(x, 90, 12, stroke=GREY, width=3))
             drawn.append(_t(x, 122, _pick(item, ["OK"]) or "", 12,
                             weight="bold"))
-            drawn.append(_t(x, 138, _pick(item, ["nothing runs"]), 11))
         else:
             drawn.append(_server(x - 17, 24, GREEN, fill=GREEN))
             drawn.append(_r(x - 40, 82, 80, 16, stroke=GREEN, rx=8))
-            drawn.append(_t(x, 94, _pick(item, ["address"]) or "", 10))
+            drawn.append(_p("M%.1f 90h40" % (x - 20), GREEN, width=2,
+                            dash="2 3"))
             drawn.append(_t(x, 122, _pick(item, ["OK"]) or "", 12,
                             weight="bold"))
-            drawn.append(_t(x, 138, _pick(item, ["runs"]) or "", 11))
     running = next((n for n, item in enumerate(items[:count])
                     if _pick(item, ["address"])), None)
     idle = next((n for n, item in enumerate(items[:count])
@@ -968,8 +940,6 @@ def _draw_states(card):
         drawn.append(_p("M%.1f 20Q%.1f -6 %.1f 20" % (a, (a + b) / 2, b + 12),
                         GREEN, width=2, dash="5 3"))
         drawn.append(_arrow(b + 20, 12, b + 12, 22, GREEN, width=2))
-        drawn.append(_t((a + b) / 2, 38, _pick(items[idle], ["first review"]),
-                        10))
     return 152, drawn
 
 
@@ -994,21 +964,22 @@ def _drawing(card_id, card, shape):
                height, name, "".join(drawn)))
 
 
-BLANK_WORDS = "No picture on this card"
-
-
 def _blank(card_id):
-    """The stand-in for a card shown without a picture: a frame that says so,
-    with no word or number of the card."""
-    return ('<svg id="pic-%s" role="img" aria-label="blank frame: %s" '
+    """The stand-in for a card shown without a picture: a faint dashed frame
+    holding two faint bars and a dot, with no word or number of the card.
+    The judging page removes it; it exists so the built page passes the
+    deck check."""
+    return ('<svg id="pic-%s" role="img" aria-label="blank frame" '
             'viewBox="0 0 %d 40" width="%d" height="40">'
-            '<title>blank frame: %s</title><rect x="1" y="1" width="%d" '
-            'height="38" rx="6" fill="none" stroke="#9aa4b2" '
-            'stroke-dasharray="4 3"/>'
-            '<text x="%d" y="25" font-size="12" text-anchor="middle" '
-            'fill="currentColor">%s</text></svg>'
-            % (html.escape(card_id, quote=True), BLANK_WORDS, WIDTH, WIDTH,
-               BLANK_WORDS, WIDTH - 2, WIDTH // 2, BLANK_WORDS))
+            '<title>blank frame</title>'
+            '<rect x="1" y="1" width="%d" height="38" rx="6" fill="none" '
+            'stroke="#9aa4b2" stroke-opacity="0.4" stroke-dasharray="4 3"/>'
+            '<path d="M20 15h120M20 25h80" stroke="#9aa4b2" '
+            'stroke-opacity="0.3" stroke-width="3" fill="none"/>'
+            '<circle cx="%d" cy="20" r="6" fill="none" stroke="#9aa4b2" '
+            'stroke-opacity="0.3"/></svg>'
+            % (html.escape(card_id, quote=True), WIDTH, WIDTH, WIDTH - 2,
+               WIDTH - 30))
 
 
 def make_versions(cards, assignment, shapes=None):

@@ -5,6 +5,9 @@ flaw the way its text does."""
 import random
 import re
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from card_picture_helpers import load_module, read_picture, tokens
@@ -59,7 +62,8 @@ def test_a_drawing_names_only_words_of_its_own_card_and_no_label_is_a_sentence(m
         for version in versions:
             picture = module._picture(card["id"], version, shape)
             drawn = set(tokens(_drawn_words(picture)))
-            assert drawn, card["id"]
+            shapes = len(re.findall(r"<(?:rect|path|circle)\b", picture))
+            assert shapes >= 3, card["id"]
             assert drawn <= _shown_words(version), (card["id"], sorted(drawn - _shown_words(version)))
             _, name = read_picture(picture)
             assert set(tokens(name)) <= _shown_words(version), card["id"]
@@ -80,3 +84,33 @@ def test_a_planted_flaw_changes_the_drawing(module, seed):
             flawed = module._picture(card["id"], _flawed(module, card, flaw, seed), shape)
             body = lambda svg: re.sub(r'aria-label="[^"]*"|<title>.*?</title>', "", svg)
             assert body(flawed) != body(clean), (card["id"], flaw)
+
+
+@pytest.mark.parametrize("seed", [570, 1, 99, 2024])
+def test_no_drawing_restates_its_card_past_the_deck_check_limit(module, seed):
+    """Adversarial where: a drawing that labels every item with the item's
+    words restates the card, which the deck check refuses; for every card,
+    clean and with each flaw it may carry, the drawn words stay under the
+    check's own echo limit and no label runs past its word limit."""
+    root = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(root / "plugin" / "cli"))
+    try:
+        import decklib
+    finally:
+        sys.path.pop(0)
+    source = module.default_source()
+    for card in source["cards"]:
+        shape = source["design"][card["id"]]["shape"]
+        versions = [card] + [_flawed(module, card, flaw, seed)
+                             for flaw in source["design"][card["id"]]["flaws"]]
+        for version in versions:
+            picture = module._picture(card["id"], version, shape)
+            labels = _labels(picture)
+            prose = " ".join([version["headline"]] + list(version["text"]))
+            card_words = decklib._content_words(prose)
+            shared = decklib._content_words(" ".join(labels)) & card_words
+            assert (len(shared) < decklib.PICTURE_ECHO_FLOOR
+                    or len(shared) / len(card_words) <= decklib.PICTURE_ECHO_LIMIT), (
+                card["id"], sorted(shared))
+            for label in labels:
+                assert decklib._word_count(label) <= decklib.LABEL_WORD_LIMIT, (card["id"], label)

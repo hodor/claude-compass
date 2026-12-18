@@ -30,7 +30,7 @@ from card_picture_helpers import (
 )
 
 SEED = 7
-BLANK_TAGS = {"svg", "title", "rect", "text"}
+BLANK_TAGS = {"svg", "title", "rect", "path", "circle"}
 
 
 @pytest.fixture(scope="module")
@@ -246,8 +246,8 @@ def test_a_picture_states_no_fact_its_text_lacks_and_the_blank_frame_states_none
     flawed card (it still reads the true number, or the removed step) tells the
     human what the text hides; every word and number the picture names must be
     in the version's own headline and text, and the picture must carry words
-    on the drawing itself. The blank version must be one rect and one fixed
-    sentence, name itself blank and hold no digit, so it adds nothing
+    on the drawing itself. The blank version must be a few faint shapes with
+    no visible word, name itself blank and hold no digit, so it adds nothing
     either."""
     versions = read_json(built["out"] / "versions.json")
     for card_id, pair in versions.items():
@@ -261,7 +261,8 @@ def test_a_picture_states_no_fact_its_text_lacks_and_the_blank_frame_states_none
 
         tags, blank_name = read_picture(pair["without_picture"]["picture"])
         assert set(tags) <= BLANK_TAGS, (card_id, tags)
-        assert tags.count("rect") <= 1, card_id
+        assert "text" not in tags, card_id
+        assert sum(tags.count(tag) for tag in ("rect", "path", "circle")) >= 3, card_id
         assert "blank" in tokens(blank_name), card_id
         assert not re.search(r"\d", blank_name), card_id
 

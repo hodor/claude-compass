@@ -48,7 +48,8 @@ def write_notes(folder, notes):
 def picture_of(card_id):
     return (
         '<svg id="pic-%s" role="img" aria-label="a picture of the card" viewBox="0 0 40 20">'
-        '<title>a picture of the card</title><rect x="1" y="1" width="38" height="10"/></svg>' % card_id
+        '<title>a picture of the card</title><rect x="1" y="1" width="38" height="10"/>'
+        '<rect x="1" y="13" width="18" height="6"/><rect x="21" y="13" width="18" height="6"/></svg>' % card_id
     )
 
 
