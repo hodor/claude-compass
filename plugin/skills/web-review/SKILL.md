@@ -36,6 +36,7 @@ Card rules, each with its reason:
 - The first card is the overview. It says what the page shows and what the human decides, and it names every guess in the record.
 - Make each card stand alone. State what it is about and what it answers first: an answer shown without its question cannot be judged.
 - Write a guess as `[guess: the words]` in the card text. The page draws it as a marked Guess, so the human sees what you did not check.
+- A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. Each marked guess gets Right, Wrong and Not sure and its own text field, so the human answers where the question stands.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
 - Never ask the human to download, save or move a file. The page saves each answer itself.
@@ -65,6 +66,16 @@ Work in this order. Each step needs the one before it.
 7. Place every note the page cannot place. A model reads the note's stored record and the revised page, and proposes a card: `compass review --propose-move <id> <note> <card-id>`. The proposal is asked in the note, and nothing moves until the human accepts it, because a model also places notes whose content was deleted.
 8. Write the tour and store it: `compass review --tour <id> <steps.json>`.
 9. Commit record and page in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. Done turns Send on and starts the tour.
+
+## Reading the answers
+
+A send that carries changed answers ends its lines with one block, after the `note` lines. The first line is `answers <review-id> send <n>: <K> changed of <M>`: `K` answers changed since the previous send, `M` answers held. Each following line is one answer, `<id> <choice> <text>`:
+
+- `<id>` is the question card's id, or `<card-id>.g<k>` for the `k`-th guess of a card. Read the words answered from the card list: `compass deck cards <page>`.
+- `<choice>` is one word, or `-` when the human chose none.
+- `<text>` is a JSON string. Decode it whole, because a line break or a quote inside it never ends the line.
+
+The lines follow page order. A send with no changed answer has no block. A verdict prints the block `answers <review-id> verdict: <M> of <M>` with every answer. Act on each answer line as you act on an open note: reply where the answer calls for it, revise the record first, and rebuild the page.
 
 ## The tour
 

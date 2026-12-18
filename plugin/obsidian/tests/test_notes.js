@@ -4886,3 +4886,57 @@ describe("layer: a finished review", () => {
     for (const type of ["notes", "draft", "send", "tour"]) assert.deepEqual(ctx.host.of(type), [], type);
   });
 });
+
+// ======================================================================
+// answers post-build: what the layer measures around an answer field
+// ======================================================================
+
+// The fixture deck page with an answer field after the text of the card `c-overview`.
+const ANSWER_FIELD_HTML = '<fieldset class="answer" data-answer-id="c-overview" data-about="Which layout?"><legend>Your answer</legend>'
+  + '<label class="choice"><input type="radio" name="answer-c-overview" value="yes"><span>Yes</span></label>'
+  + '<label class="choice"><input type="radio" name="answer-c-overview" value="no"><span>No</span></label>'
+  + '<textarea name="answer-c-overview-text" aria-label="Your words on: Which layout?"></textarea></fieldset>';
+const DECK_WITH_ANSWER = DECK_HTML.replace(/(<article data-card-id="c-overview"[\s\S]*?)(<\/div><\/article>)/, `$1${ANSWER_FIELD_HTML}$2`);
+
+describe("answers post-build: the card text a note anchors to", () => {
+  it("keeps the anchor of a note on the last words of a card when its answer field holds 2000 typed characters and a longer legend", () => {
+    /** Adversarial where: the words of the answer field (the legend, the choice labels, the text typed
+     *  into the textarea) are counted in the card's measured text, so the context window of a note on
+     *  the last words of the card changes the moment the reader types and the note turns ambiguous or
+     *  moves to other words. */
+    assert.notEqual(DECK_WITH_ANSWER, DECK_HTML, "the answer field was not injected into the fixture page");
+    const doc = new kit.FakeDocument();
+    installPage(doc, DECK_WITH_ANSWER, { state: "{}" });
+    const listeners = {};
+    const win = {
+      listeners,
+      addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+      deckCurrent: () => "slide-c-overview",
+      deckGoTo() {},
+    };
+    const ctx = { doc, win, handlers: [], host: kit.makeHost() };
+    ctx.host.listen = (handler) => ctx.handlers.push(handler);
+    const saved = ["document", "window", "NodeFilter"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    Object.assign(globalThis, { document: doc, window: win, NodeFilter: { SHOW_TEXT: 4 } });
+    try {
+      notes().boot(ctx.host);
+      const card = bootModelCard("c-overview");
+      const last = spanOf(card.runs.slice(-3).map((r) => r.box));
+      const before = bootDraw(ctx, last).anchor;
+      assert.equal(before.card_id, "c-overview");
+      const set = doc.querySelectorAll("[data-answer-id]").find((e) => e.getAttribute("data-answer-id") === "c-overview");
+      const area = set.querySelector("textarea");
+      area.appendChild(doc.createTextNode("typed words ".repeat(170)));
+      set.appendChild(doc.createTextNode("more words ".repeat(180)));
+      set.querySelector("legend").appendChild(doc.createTextNode(" and a much longer legend than before"));
+      for (const fn of listeners.resize || []) fn({ type: "resize" });
+      const after = bootDraw(ctx, last).anchor;
+      assert.deepEqual(after, before, "the anchor on the same words changed after the reader typed");
+      const posted = ctx.host.last("notes").notes;
+      assert.equal(posted.length, 2);
+      assert.deepEqual(posted[0].anchor, before, "the first note's anchor was rewritten by the refresh");
+    } finally {
+      for (const [k, d] of saved) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+    }
+  });
+});

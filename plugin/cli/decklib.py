@@ -68,6 +68,9 @@ SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
 GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
 INLINE_CODE = re.compile(r"`[^`]*`")
 GUESS_LABEL = "Guess"
+QUESTION_CHOICES = ("Yes", "No", "Not sure")
+GUESS_CHOICES = ("Right", "Wrong", "Not sure")
+ABOUT_NAME_LIMIT = 80
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
              "link", "meta", "param", "source", "track", "wbr"}
@@ -291,6 +294,8 @@ class _Card:
         self.text = []
         self.labels = []
         self.has_legend = False
+        self.guesses = 0
+        self.answers = {}
 
 
 def _is_hidden(attrs):
@@ -385,6 +390,7 @@ class _PageParser(HTMLParser):
         self._open_ids = []
         self._label_depth = 0
         self._guess = None
+        self._answer = None
 
     # ----- tags
 
@@ -483,6 +489,7 @@ class _PageParser(HTMLParser):
         identifier = (attrs.get("id") or "").strip()
         if identifier:
             card.ids.append(identifier)
+        self._note_answer(card, tag, attrs)
         if tag == "svg":
             if self._svg_depth == 0:
                 self._picture = _Picture("svg", attrs, line)
@@ -498,6 +505,22 @@ class _PageParser(HTMLParser):
                 and tag in SHAPE_TAGS):
             self._picture.shapes += 1
 
+    def _note_answer(self, card, tag, attrs):
+        """A `fieldset` with `data-answer-id` is one answer: its radio inputs
+        are counted and its textarea is named when it carries an accessible
+        name."""
+        if tag == "fieldset" and (attrs.get("data-answer-id") or "").strip():
+            self._answer = {"radios": 0, "areas": 0, "named": 0}
+            card.answers[attrs["data-answer-id"].strip()] = self._answer
+        elif self._answer is not None:
+            if tag == "input" and attrs.get("type", "").lower() == "radio":
+                self._answer["radios"] += 1
+            elif tag == "textarea":
+                self._answer["areas"] += 1
+                if (attrs.get("aria-label") or "").strip() \
+                        or (attrs.get("aria-labelledby") or "").strip():
+                    self._answer["named"] += 1
+
     def _note_guess(self, tag, classes):
         """An element with the class `guess` holds one marked guess; its text
         is kept on the slide."""
@@ -508,6 +531,8 @@ class _PageParser(HTMLParser):
                 and tag not in VOID_TAGS:
             self._guess = {"tag": tag, "depth": 1, "chunks": [],
                            "slide": self._slide}
+            if self._card is not None:
+                self._card.guesses += 1
 
     def _note_legend(self, attrs, classes):
         if "legend" not in classes and "data-legend" not in attrs:
@@ -539,6 +564,8 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         self._close_id(tag)
+        if tag == "fieldset":
+            self._answer = None
         if self._guess is not None and tag == self._guess["tag"]:
             self._guess["depth"] -= 1
             if self._guess["depth"] == 0:
@@ -890,6 +917,32 @@ def _check_cards(parser, problems):
                                     "\"%s\"" % (label, shown))
 
 
+def _guess_answer_id(card_id, number):
+    return "%s.g%d" % (card_id, number)
+
+
+def _check_answers(parser, problems):
+    """Every question card and every marked guess has an answer: a `fieldset`
+    with `data-answer-id` holding a textarea with an accessible name."""
+    uses = {}
+    for card in parser.cards:
+        uses[card.id] = uses.get(card.id, 0) + 1
+    for card in parser.cards:
+        if not card.id or uses[card.id] > 1:
+            continue
+        wanted = [(card.id, "question card")] if card.part == "question" else []
+        wanted += [(_guess_answer_id(card.id, number), "guess")
+                   for number in range(1, card.guesses + 1)]
+        for answer_id, what in wanted:
+            answer = card.answers.get(answer_id)
+            if answer is None or not answer["areas"]:
+                problems.append("card %s: the %s %s has no answer field"
+                                % (card.id, what, answer_id))
+            elif answer["named"] < answer["areas"]:
+                problems.append("card %s: the answer field of %s has no "
+                                "accessible name" % (card.id, answer_id))
+
+
 def _check_tables(parser, problems):
     rules = _background_rules(parser.style_blocks)
     for table in parser.tables:
@@ -1117,6 +1170,7 @@ def check_page(page, units=None):
     _check_loads(parser, problems)
     _check_ids(parser, problems)
     _check_cards(parser, problems)
+    _check_answers(parser, problems)
     _check_tables(parser, problems)
     _check_order(parser, problems)
     _check_sources(parser, records, problems)
@@ -1305,6 +1359,13 @@ def _check_card_shape(card, position):
                 and isinstance(item.get("text"), str)):
             raise DeckError("%s: a text item is not a string or a label with "
                             "text" % where)
+    choices = card.get("choices")
+    if choices is not None and not (
+            isinstance(choices, list) and choices and all(
+                isinstance(c, str) and c.strip() and len(c.split()) == 1
+                for c in choices)):
+        raise DeckError("%s: choices is not a list of one-word strings"
+                        % where)
     if not isinstance(card.get("lines", ""), str):
         raise DeckError("%s: lines is not a string" % where)
     for source in card.get("sources", []) or []:
@@ -1468,6 +1529,42 @@ def _render_words(text, more=None):
     return "".join(out)
 
 
+def _choice_value(word, defaults):
+    """The value a radio carries: a default's word lower-cased with a hyphen
+    for its space, any other choice as listed."""
+    return word.lower().replace(" ", "-") if word in defaults else word
+
+
+def _render_answer(answer_id, about, legend, choices, defaults):
+    """One answer: a group of radio choices and a text field, in a fieldset
+    named by `data-answer-id`; `about` holds the words answered."""
+    shown = " ".join(about.split())
+    name = html.escape("answer-" + answer_id, quote=True)
+    radios = "".join(
+        '<label class="choice"><input type="radio" name="%s" value="%s">'
+        '<span>%s</span></label>' % (
+            name, html.escape(_choice_value(word, defaults), quote=True),
+            html.escape(word)) for word in choices)
+    return (
+        '<fieldset class="answer" data-answer-id="%s" data-about="%s">'
+        '<legend>%s</legend><div class="choices">%s</div>'
+        '<textarea name="%s-text" rows="3" aria-label="%s"></textarea>'
+        '</fieldset>' % (
+            html.escape(answer_id, quote=True),
+            html.escape(shown, quote=True), html.escape(legend), radios, name,
+            html.escape("Your words on: " + shown[:ABOUT_NAME_LIMIT],
+                        quote=True)))
+
+
+def _guesses_of(item):
+    """`[words]`, one entry for each `[guess]` marker of a text item: the
+    guess's own words, else the item's text without its markers."""
+    text = item["text"] if isinstance(item, dict) else item
+    plain = " ".join(GUESS_IN_TEXT.sub(" ", text).split())
+    return [" ".join((found.group(1) or "").split()) or plain
+            for found in GUESS_IN_TEXT.finditer(text)]
+
+
 def _render_text(item, more=None):
     if isinstance(item, dict):
         return "<p><strong>%s</strong> %s</p>" % (
@@ -1510,7 +1607,18 @@ def _render_card(card, stem, commit, mark, record_lines=()):
 
     def more(words):
         return guess_record_line(record_lines, numbers, words)
-    parts.extend(_render_text(item, more) for item in card.get("text", []))
+    guess_number = 0
+    for item in card.get("text", []):
+        parts.append(_render_text(item, more))
+        for words in _guesses_of(item):
+            guess_number += 1
+            parts.append(_render_answer(
+                _guess_answer_id(card["id"], guess_number), words,
+                "Is this guess right?", GUESS_CHOICES, GUESS_CHOICES))
+    if card["part"] == "question":
+        parts.append(_render_answer(
+            card["id"], card["headline"], "Your answer",
+            card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES))
     sources = card.get("sources") or []
     if sources:
         parts.append('<p class="src-title">Source</p><ul class="sources">')

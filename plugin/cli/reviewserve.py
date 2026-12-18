@@ -24,7 +24,10 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        the script that connects them. Each GET
                                        is a new page session; the first one of a
                                        review writes `<id>.seen`.
-    POST /r/<id>/<i>/<token>/message   one message of the layer, saved through
+    POST /r/<id>/<i>/<token>/message   one message of the layer (notes, draft,
+                                       send, tour, move-accepted and answer,
+                                       `{"id", "choice", "text"}`, stored whole under
+                                       `answers` in the notes file), saved through
                                        `reviewlib` and answered
                                        `{"type": "saved", "rev"}` once the file is
                                        written and read back.
@@ -160,7 +163,7 @@ HOST_SCRIPT = r"""
           showNotice(lost(response.status));
           return response.ok ? response.json() : null;
         }).then(function (answer) {
-          if (answer && answer.type === "saved" && message && message.type === "notes") deliver(answer);
+          if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer")) deliver(answer);
         });
       }).catch(function () {
         showNotice(true);
@@ -368,6 +371,7 @@ class Page:
         self.status = "null"
         self.tour = "[]"
         self.proposals = set()
+        self.fields = None
         if body is not None:
             self.note_body(body)
 
@@ -612,6 +616,7 @@ class Handler(BaseHTTPRequestHandler):
         state, text, body = service.state_of(request_path, index)
         page = Page(body, text)
         service.replace_page(review_id, index, page)
+        page.fields = reviewlib.page_fields(page_text)
         html = build_page(page_text, layer, state)
         with contextlib.suppress(OSError):
             reviewlib.seen_path(request_path).touch()
@@ -708,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
         page = service.page(review_id, index)
+        if isinstance(message, dict) and message.get("type") == "answer" and page.fields is None:
+            page.fields = self.read_fields(service, request_path, index)
         try:
             rev = self.save_message(page, message, request_path, index)
         except reviewlib.NotesError as error:
@@ -718,12 +725,41 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "saved", "rev": rev})
 
+    def read_fields(self, service, request_path, index):
+        """`{answer id: {"about", "choices"}}` of the page at `index`, `{}` when
+        the page cannot be read."""
+        request = reviewlib.read_json(request_path)
+        located = reviewlib.locate(service.vault, request) if request is not None else None
+        if located is None:
+            return {}
+        try:
+            text = Path(located[1][index][1]).read_bytes().decode("utf-8", errors="replace")
+        except (OSError, IndexError):
+            return {}
+        return reviewlib.page_fields(text)
+
     def save_message(self, page, message, request_path, index):
         """Check one message of the layer and write it; the rev it carries."""
         kind = message.get("type") if isinstance(message, dict) else None
         rev = message.get("rev") if isinstance(message, dict) else None
-        if kind in ("notes", "draft") and rev is not None and (type(rev) is not int or rev < 0):
+        if kind in ("notes", "draft", "answer") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
+        if kind == "answer":
+            answer_id, choice, text = message.get("id"), message.get("choice"), message.get("text")
+            if not isinstance(answer_id, str) or not answer_id.strip():
+                raise Refusal(400, "an answer names its id")
+            if not isinstance(text, str):
+                raise Refusal(400, "an answer's text is a string")
+            if choice is not None and not isinstance(choice, str):
+                raise Refusal(400, "an answer's choice is one word or null")
+            field = (page.fields or {}).get(answer_id)
+            if field is None:
+                raise Refusal(400, "the page holds no answer with that id")
+            if choice and not any(choice in held["choices"] for held in page.fields.values()):
+                raise Refusal(400, "the page does not offer that choice")
+            with page.lock:
+                reviewlib.save_answer(request_path, index, answer_id, choice, text, field["about"])
+            return rev
         if kind == "notes":
             if not isinstance(message.get("notes"), list):
                 raise Refusal(400, "notes is a list")
@@ -865,14 +901,15 @@ class Service:
             if body is not None or text is None:
                 break
             time.sleep(0.02)
-        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": []}
+        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "answers": {}}
         seen_round = 0
         if body is not None:
             saved = {"notes": body["notes"],
                      "draft": body["draft"] if isinstance(body.get("draft"), str) else "",
                      "draft_note": body["draft_note"] if isinstance(body.get("draft_note"), str) else None,
                      "status": body["status"] if isinstance(body.get("status"), dict) else None,
-                     "tour": body["tour"] if isinstance(body.get("tour"), list) else []}
+                     "tour": body["tour"] if isinstance(body.get("tour"), list) else [],
+                     "answers": body["answers"] if isinstance(body.get("answers"), dict) else {}}
             seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
         sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
         return {"saved": saved, "sends": sends, "seen_round": seen_round}, text, body

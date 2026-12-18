@@ -132,6 +132,27 @@ article h2 { grid-area: head; margin: 0; font-size: var(--fs-head); line-height:
 .body .guess strong {
   color: var(--guess); text-transform: uppercase; letter-spacing: 0.05em; margin-right: 0.4rem;
 }
+.answer {
+  margin: 0 0 1rem; padding: 0.8rem 1rem 1rem;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 0.6rem;
+}
+.answer legend { padding: 0 0.4rem; font-size: var(--fs-small); color: var(--muted); }
+.answer .choices { display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; margin: 0 0 0.75rem; }
+.answer .choice {
+  display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer;
+  padding: 0.3rem 0.9rem; font-size: var(--fs-small); color: var(--fg);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 0.5rem;
+}
+.answer .choice:hover, .answer .choice:focus-within { border-color: var(--accent); }
+.answer .choice input { accent-color: var(--accent); width: 1.1rem; height: 1.1rem; margin: 0; }
+.answer textarea {
+  display: block; box-sizing: border-box; width: 100%; min-height: 4.5rem; resize: vertical;
+  font: inherit; font-size: var(--fs-small); color: var(--fg);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.55rem 0.7rem;
+}
+.answer textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.answer-state { margin: 0.4rem 0 0; font-size: var(--fs-small); color: var(--muted); }
+.answer[data-save="saved"] .answer-state { color: var(--good); }
 .src-title { font-size: var(--fs-small); color: var(--muted); margin-bottom: 0.25rem; }
 .sources { margin: 0; padding-left: 1.4rem; font-size: var(--fs-small); }
 .since-page { padding: var(--gap); }
