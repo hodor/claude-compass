@@ -969,6 +969,7 @@ def run(args):
     # request is withdrawn, and its waiter reports it withdrawn; in a
     # several-document request only that document moves to the new review,
     # and the others stay open.
+    carried = reviewlib.carried_notes(compass_vault, documents)
     for document in documents:
         while (older := reviewlib.under_review(compass_vault, document)) is not None:
             if not _is_last_open_row(compass_vault, older) and reviewlib.move_out(compass_vault, older, document):
@@ -984,7 +985,7 @@ def run(args):
         step_aside=not surface.has_focus(), commit=commit,
         documents=[(d, reasons.get(_key(g))) for d, g in zip(documents, given)] if several else None,
         session=os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
-        project=Path(compass_vault).parent.name, changes=changes, revisable=True)
+        project=Path(compass_vault).parent.name, changes=changes, revisable=True, carried=carried)
     surface.deliver(context, request_path)
     print(f"requested {request['id']} {request['file']}", flush=True)
     if not opts["wait"]:

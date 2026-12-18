@@ -2865,6 +2865,20 @@ describe("layer adversarial: nothing the human wrote is lost", () => {
     assert.equal(kept.anchor.extra_anchor_field, 7);
   });
 
+  it("marks a note carried from an earlier review in its title and keeps the field when the file is written again", () => {
+    /** Adversarial where: the hint shows on a note that was written in this review, or the layer drops
+     *  `carried_from` at the next whole write so the mark is lost. */
+    const carried = cliNote("n1", "c1", "Latency budget", [msg("human", "old words", 0), msg("compass", "old reply", 1)]);
+    carried.carried_from = "20260101T000000-abc123";
+    const own = cliNote("n2", "c2", "Rollout plan", [msg("human", "new words", 2)]);
+    const ctx = startLayer({ options: { saved: { notes: [carried, own], draft: "", status: null, tour: [] } } });
+    const shown = (id) => kit.visibleText(threadOf(ctx, ensureOpen(ctx, id) && id));
+    assert.match(shown("n1"), /\(from the last version\)/);
+    assert.ok(!/from the last version/.test(shown("n2")), "a note of this review is not marked");
+    ctx.layer.say("n2", "more");
+    assert.equal(lastNotes(ctx).find((n) => n.id === "n1").carried_from, "20260101T000000-abc123");
+  });
+
   it("keeps fields of a stored message that the layer does not know when it writes the file again", () => {
     /** Adversarial where: a message read from the file is rebuilt from author, time and text only, so a
      *  field the command line or a newer page added to a message is erased by the next whole write. */

@@ -1360,7 +1360,7 @@
         }
         v.kinds.value = n.kind;
         v.thread.setAttribute("aria-label", `Note ${i + 1} on ${titleOf(n)}${n.kind === "note" ? "" : ` (${KIND_LABEL[n.kind]})`}`);
-        v.title.textContent = `Note ${i + 1} on ${titleOf(n)}`;
+        v.title.textContent = `Note ${i + 1} on ${titleOf(n)}${typeof n.extra.carried_from === "string" ? " (from the last version)" : ""}`;
         v.resolve.textContent = n.resolved ? "Reopen" : "Resolve";
         const target = n.proposal ? cardEntry(page, n.proposal.card_id) : null;
         v.proposal.hidden = !target;

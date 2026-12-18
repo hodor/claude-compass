@@ -189,6 +189,7 @@ in `review_surfaces`.
 """
 
 import contextlib
+import copy
 import glob
 import html
 import json
@@ -559,8 +560,74 @@ def _write_atomic(path, data):
     os.replace(tmp, path)
 
 
+def _listed_paths(request, compass_vault):
+    """The resolved path of each document a request lists, by position; None
+    for a document no surface can place."""
+    surface = review_surfaces.named(request.get("surface"))
+    found = []
+    for name in request_files(request):
+        placed = None
+        for candidate in [surface] if surface else review_surfaces.SURFACES:
+            listed = candidate.resolve({**request, "file": name}, compass_vault)
+            if listed is not None:
+                placed = Path(listed).resolve()
+                break
+        found.append(placed)
+    return found
+
+
+def carried_notes(compass_vault, paths, before=None):
+    """`[(review id, notes)]`, one per path of `paths`, from the newest earlier
+    review that lists that document: its notes that are not deleted, each with
+    all its messages, kind, resolved flag and anchor, plus `carried_from`
+    naming that review. A document no earlier review lists, or whose earlier
+    review holds no notes, gets `(None, [])`. `before` is a request id: only
+    requests stamped before it count; with None every request in the folder
+    counts. The files read are left as they are."""
+    directory = review_dir(compass_vault)
+    wanted = [Path(p).resolve() for p in paths]
+    found = [(None, [])] * len(wanted)
+    if not directory.is_dir():
+        return found
+    limit = before[:STAMP] if before else None
+    unplaced = set(range(len(wanted)))
+    for path in sorted(directory.glob("*.request.json"), reverse=True):
+        if not unplaced:
+            break
+        if limit is not None and path.name[:STAMP] >= limit:
+            continue
+        earlier = read_json(path)
+        if earlier is None or not isinstance(earlier.get("id"), str):
+            continue
+        for position, placed in enumerate(_listed_paths(earlier, compass_vault)):
+            slot = next((i for i in sorted(unplaced) if placed is not None and _same_path(placed, wanted[i])), None)
+            if slot is None:
+                continue
+            unplaced.discard(slot)
+            body = _read_whole(notes_path(path, position)) if notes_path(path, position).exists() else None
+            kept = [n for n in (body["notes"] if body else [])
+                    if isinstance(n, dict) and isinstance(n.get("id"), str) and n.get("deleted") is not True]
+            found[slot] = (earlier["id"], [{**copy.deepcopy(n), "carried_from": earlier["id"]} for n in kept])
+    return found
+
+
+def _unique_note_ids(notes):
+    """`notes` with each repeated id replaced by a fresh one."""
+    taken = {n["id"] for n in notes}
+    seen = set()
+    out = []
+    for note in notes:
+        if note["id"] in seen:
+            fresh = _fresh_note_id(taken)
+            taken.add(fresh)
+            note = {**note, "id": fresh}
+        seen.add(note["id"])
+        out.append(note)
+    return out
+
+
 def write_request(compass_vault, surface, root, document, title=None, step_aside=True, commit=None,
-                  documents=None, session="", project="", changes=b"", revisable=False):
+                  documents=None, session="", project="", changes=b"", revisable=False, carried=None):
     """Write a request for `document` on `surface` (its `NAME`), `file`
     relative to `root`, recording the git `commit` it was sent at; return
     `(request, request_path)`. `documents`, a list of `(path, why)` starting
@@ -568,7 +635,11 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     `files`, `session` and `project`. Non-empty `changes` (bytes, see
     `changes_record`) is saved beside the request, ahead of it. `revisable`
     writes `"revisable": true`, keeping the review open after every document
-    is answered."""
+    is answered. Each document an earlier review listed starts with that
+    review's notes for it (`carried_notes`); the notes files are written whole
+    before the request file, so no page sees the review without them.
+    `carried`, a `carried_notes` result taken before an older review was
+    withdrawn, is used in place of a fresh lookup."""
     rid = new_id()
     request = {"id": rid, "surface": surface, "file": _relative(document, root)}
     if documents:
@@ -583,12 +654,23 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     _drop_orphan_claims(directory)
     path = directory / f"{rid}.request.json"
     record = changes_path(path)
+    listed = request_files(request)
+    if carried is None:
+        carried = carried_notes(compass_vault, [p for p, _ in documents] if documents else [document], before=rid)
+    seeded = []
     try:
+        for position, (_, notes) in enumerate(carried[:len(listed)]):
+            if notes:
+                target = notes_path(path, position)
+                _write_new(target, {"id": rid, "index": position, "file": listed[position],
+                                    "notes": _unique_note_ids(notes), "draft": "", "status": None, "tour": []})
+                seeded.append(target)
         if changes:
             _write_atomic(record, changes)
         _write_atomic(path, json.dumps(request, indent=2).encode("utf-8"))
     except OSError:
-        record.unlink(missing_ok=True)
+        for leftover in [record, *seeded]:
+            leftover.unlink(missing_ok=True)
         raise
     return request, path
 
