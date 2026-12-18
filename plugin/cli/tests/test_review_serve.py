@@ -695,6 +695,26 @@ class Saving(ServeProject):
         self.assertEqual([n["id"] for n in body["notes"]], ["n1", "n2"])
         self.assertEqual([m["text"] for m in body["notes"][0]["messages"]], ["first words", "asked back"])
 
+    def test_a_kind_changed_on_the_page_is_saved_to_the_note_in_the_file_and_keeps_everything_else(self):
+        """Adversarial where: the merge treats a note's kind as fixed once the
+        note is in the file, so a human who changes a note to good or bad after
+        starting it sees the change on the page and loses it on reload; or the
+        change rewrites the note and drops a reply Compass wrote meanwhile."""
+        service = self.serve()
+        self.get_page(service)
+        first = make_note("n1", kind="note", messages=[make_message("human", "first words", 1)])
+        self.assertEqual(self.post(service, {"type": "notes", "rev": 1, "notes": [first]})[0], 200)
+        reviewlib.reply(self.request_path(self.rid), "n1", "asked back")
+        for rev, kind in ((2, "bad"), (3, "good"), (4, "note"), (5, "bad")):
+            with self.subTest(kind=kind, rev=rev):
+                status, _, answer = self.post(service, {"type": "notes", "rev": rev, "notes": [{**first, "kind": kind}]})
+                self.assertEqual((status, answer["rev"]), (200, rev))
+                note = self.notes_body()["notes"][0]
+                self.assertEqual(note["kind"], kind)
+                self.assertEqual(note["anchor"], first["anchor"])
+                self.assertEqual([m["text"] for m in note["messages"]], ["first words", "asked back"])
+        self.assertEqual(self.notes_body()["notes"][0]["kind"], "bad")
+
     def test_an_older_rev_never_replaces_a_newer_save_an_equal_rev_does_and_a_reload_starts_again(self):
         """Adversarial where: a slow older post lands last and turns a resolved
         note open or a newer draft back to older text, an equal rev is dropped

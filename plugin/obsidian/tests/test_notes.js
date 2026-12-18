@@ -1576,9 +1576,11 @@ function scaledPage(page, k) {
   return out;
 }
 
-// A page with its layer mounted. `extra.options` override or add mount options.
+// A page with its layer mounted. `extra.options` override or add mount options; `extra.view` is the
+// window the document reports as its own.
 function startLayer(extra = {}) {
   const doc = new kit.FakeDocument();
+  if (extra.view) doc.defaultView = extra.view;
   const root = doc.createElement("div");
   doc.body.appendChild(root);
   const clock = kit.makeClock(T0, 1000);
@@ -5011,5 +5013,679 @@ describe("answers post-build: the card text a note anchors to", () => {
     } finally {
       for (const [k, d] of saved) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
     }
+  });
+});
+
+// ======================================================================
+// Placing a note panel: placePanel, the open panel's controls and the host's bottom strip
+// ======================================================================
+
+const VIEW = { x: 0, y: 0, w: 1252, h: 931 };
+const MARGIN = 8;
+const hit = (a, b) => Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 0 && Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0;
+const insideView = (r, view = VIEW, inset = 0) => r.x >= view.x && r.y >= view.y && r.x + r.w <= view.x + view.w && r.y + r.h <= view.y + view.h - inset;
+
+describe("placePanel: a pure choice of place for a panel", () => {
+  const PANEL = { w: 416, h: 300 };
+
+  it("puts the panel below its anchor, left edges together, when nothing else is in the way", () => {
+    /** Adversarial where: a placement that centres, or hugs a corner, or sits beside the anchor even
+     *  when the free room below it is plain, so a note opens far from the mark it belongs to. */
+    const anchor = { x: 200, y: 100, w: 90, h: 30 };
+    const spot = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [] });
+    assert.equal(spot.x, 200);
+    assert.equal(spot.y, 100 + 30 + 8);
+    assert.equal(spot.overlap, 0);
+  });
+
+  it("keeps clear of each reserved rectangle wherever it sits, and of the anchor", () => {
+    /** Adversarial where: one reserved rectangle (toolbar, deck navigation, notes list) is read from a
+     *  position the placement does not test, so the panel lands on it; or the panel lands on its own
+     *  marker. Every spot is tried: below the anchor, above it, beside it, at each edge. */
+    const anchor = { x: 500, y: 400, w: 120, h: 40 };
+    const spots = {
+      "just below the anchor": { x: 400, y: 450, w: 600, h: 80 },
+      "just above the anchor": { x: 400, y: 80, w: 600, h: 300 },
+      "right of the anchor": { x: 640, y: 380, w: 300, h: 200 },
+      "left of the anchor": { x: 60, y: 380, w: 420, h: 200 },
+      "the top band": { x: 0, y: 0, w: 1252, h: 120 },
+      "the bottom band": { x: 300, y: 840, w: 650, h: 80 },
+    };
+    for (const [name, rect] of Object.entries(spots)) {
+      const spot = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [rect] });
+      assert.ok(!hit(spot, rect), `${name}: the panel ${JSON.stringify(spot)} covers ${JSON.stringify(rect)}`);
+      assert.ok(!hit(spot, anchor), `${name}: the panel covers its anchor`);
+      assert.ok(insideView(spot), `${name}: the panel leaves the viewport`);
+      assert.equal(spot.overlap, 0, name);
+    }
+  });
+
+  it("keeps clear of several reserved rectangles at once", () => {
+    /** Adversarial where: the placement dodges the first reserved rectangle into the second, so the panel
+     *  clears the toolbar but lands on the deck's navigation. */
+    const anchor = { x: 300, y: 200, w: 100, h: 30 };
+    const reserved = [
+      { x: 0, y: 0, w: 1252, h: 60 },
+      { x: 0, y: 60, w: 1252, h: 50 },
+      { x: 250, y: 238, w: 700, h: 120 },
+      { x: 300, y: 850, w: 650, h: 70 },
+    ];
+    const spot = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved });
+    for (const r of reserved) assert.ok(!hit(spot, r), `the panel covers ${JSON.stringify(r)}`);
+    assert.ok(!hit(spot, anchor));
+    assert.ok(insideView(spot));
+  });
+
+  it("flips above the anchor when the anchor sits at the bottom of the viewport", () => {
+    /** Adversarial where: the panel is always put below its anchor, so a note near the foot of the page
+     *  has its field and its Add message button below the visible area where they cannot be clicked. */
+    const anchor = { x: 100, y: 880, w: 90, h: 30 };
+    const spot = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [] });
+    assert.ok(spot.y + spot.h <= anchor.y, `the panel runs ${spot.y} to ${spot.y + spot.h}, over the anchor at ${anchor.y}`);
+    assert.ok(insideView(spot));
+  });
+
+  it("keeps a panel taller than the viewport inside it by cutting its height", () => {
+    /** Adversarial where: the panel keeps the height of its content, so a long thread runs past the
+     *  bottom and the composer at its foot is out of reach; the cut height lets the list scroll inside. */
+    const spot = notes().placePanel({ anchor: { x: 100, y: 300, w: 90, h: 30 }, size: { w: 416, h: 5000 }, viewport: VIEW, reserved: [] });
+    assert.ok(spot.h <= VIEW.h - 2 * MARGIN, `the panel is ${spot.h} high in a viewport ${VIEW.h} high`);
+    assert.ok(insideView(spot));
+  });
+
+  it("keeps a panel wider than the viewport inside it", () => {
+    /** Adversarial where: a narrow window leaves the panel's right edge, with its buttons, off screen. */
+    const spot = notes().placePanel({ anchor: { x: 100, y: 300, w: 90, h: 30 }, size: { w: 416, h: 200 }, viewport: { x: 0, y: 0, w: 300, h: 600 }, reserved: [] });
+    assert.ok(spot.x >= 0 && spot.x + spot.w <= 300);
+  });
+
+  it("never enters the bottom inset", () => {
+    /** Adversarial where: the host's bottom strip is subtracted from nothing, so a panel opened at the
+     *  foot of the page puts its composer under the host's annotation toolbar. */
+    for (const y of [100, 600, 800, 880, 925]) {
+      const spot = notes().placePanel({ anchor: { x: 100, y, w: 90, h: 30 }, size: PANEL, viewport: VIEW, bottomInset: 72, reserved: [] });
+      assert.ok(spot.y + spot.h <= VIEW.h - 72, `anchor at ${y}: the panel ends at ${spot.y + spot.h}`);
+    }
+    const tall = notes().placePanel({ anchor: { x: 100, y: 300, w: 90, h: 30 }, size: { w: 416, h: 5000 }, viewport: VIEW, bottomInset: 72, reserved: [] });
+    assert.ok(tall.y + tall.h <= VIEW.h - 72, "a tall panel ends inside the inset");
+  });
+
+  it("falls back to the least weighted overlap when no spot is free", () => {
+    /** Adversarial where: when every spot is covered the placement gives up and returns the first one, or
+     *  adds overlaps up without their weights, so the panel lands on the costly rectangle. */
+    const view = { x: 0, y: 0, w: 400, h: 200 };
+    const cheap = { x: 0, y: 0, w: 200, h: 200 };
+    const costly = { x: 200, y: 0, w: 200, h: 200, weight: 3 };
+    const spot = notes().placePanel({ anchor: null, size: { w: 100, h: 50 }, viewport: view, reserved: [costly, cheap] });
+    assert.ok(!hit(spot, costly), `the panel covers the costly rectangle: ${JSON.stringify(spot)}`);
+    assert.equal(spot.overlap, 100 * 50);
+    const swapped = notes().placePanel({ anchor: null, size: { w: 100, h: 50 }, viewport: view, reserved: [{ ...cheap, weight: 3 }, { ...costly, weight: 1 }] });
+    assert.ok(!hit(swapped, cheap), "the weights did not decide the spot");
+  });
+
+  it("covers the toolbar before it covers its own marker when it must cover one", () => {
+    /** Adversarial where: the anchor counts for no more than a toolbar, so in a viewport with no free room
+     *  the panel hides the marker that opens and closes it. */
+    const view = { x: 0, y: 0, w: 420, h: 170 };
+    const anchor = { x: 10, y: 10, w: 100, h: 30 };
+    const toolbar = { x: 0, y: 40, w: 420, h: 130 };
+    const spot = notes().placePanel({ anchor, size: { w: 300, h: 120 }, viewport: view, reserved: [toolbar] });
+    assert.ok(!hit(spot, anchor), `the panel covers the marker: ${JSON.stringify(spot)}`);
+  });
+
+  it("ignores reserved entries that are empty or not rectangles", () => {
+    /** Adversarial where: a toolbar not yet laid out (no width), a missing entry or a NaN corner is
+     *  treated as a wall, so the panel runs from a rectangle that is not there. */
+    const anchor = { x: 200, y: 100, w: 90, h: 30 };
+    const clean = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [] });
+    const dirty = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [null, undefined, { x: 0, y: 0, w: 0, h: 0 }, { x: NaN, y: 0, w: 10, h: 10 }, { x: 150, y: 130, w: 0, h: 500 }, "bar"] });
+    assert.deepEqual(dirty, clean);
+  });
+
+  it("leaves the panel just below its anchor when the viewport has no area", () => {
+    /** Adversarial where: a layer not yet measured (zero size) clamps the panel to a zero box, so its
+     *  place is lost; the panel stays below its anchor until a size is known. */
+    const spot = notes().placePanel({ anchor: { x: 200, y: 100, w: 90, h: 30 }, size: PANEL, viewport: { x: 0, y: 0, w: 0, h: 0 }, reserved: [] });
+    assert.deepEqual([spot.x, spot.y, spot.w, spot.h], [200, 138, 416, 300]);
+  });
+
+  it("clamps an anchor that lies partly outside the viewport", () => {
+    /** Adversarial where: a mark scrolled half off screen puts the panel at a negative coordinate. */
+    for (const anchor of [{ x: -60, y: -20, w: 90, h: 30 }, { x: 1230, y: 910, w: 90, h: 30 }]) {
+      const spot = notes().placePanel({ anchor, size: PANEL, viewport: VIEW, reserved: [] });
+      assert.ok(insideView(spot), JSON.stringify(spot));
+    }
+  });
+
+  it("follows a viewport that is not at the origin", () => {
+    /** Adversarial where: the viewport's own offset is dropped, so a scrolled page places panels in the
+     *  part of the layer that is above the visible window. */
+    const view = { x: 0, y: 2000, w: 1252, h: 931 };
+    const spot = notes().placePanel({ anchor: { x: 100, y: 2850, w: 90, h: 30 }, size: PANEL, viewport: view, reserved: [] });
+    assert.ok(insideView(spot, view), JSON.stringify(spot));
+  });
+});
+
+describe("hostBottomInset: the strip a host draws over the page", () => {
+  const CLAUDE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Claude/0.14.2 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36";
+  const CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+  it("is 72 for a user agent that names the Claude desktop app and 0 for any other", () => {
+    /** Adversarial where: the pattern matches any agent with the word Claude (a crawler) or no agent
+     *  with a version, so a plain browser loses its bottom 72px or the desktop app keeps none. */
+    assert.equal(notes().hostBottomInset(CLAUDE), 72);
+    assert.equal(notes().hostBottomInset(CHROME), 0);
+    assert.equal(notes().hostBottomInset("ClaudeBot/1.0"), 0);
+    assert.equal(notes().hostBottomInset("Claude/ unversioned"), 0);
+    assert.equal(notes().hostBottomInset(""), 0);
+  });
+
+  it("looks at every agent given and ignores values that are not text", () => {
+    /** Adversarial where: only the first agent is read, so the top window's agent (the one that names the
+     *  host when the page sits in a frame) is missed; or a null from a window with no navigator throws. */
+    assert.equal(notes().hostBottomInset([CHROME, CLAUDE]), 72);
+    assert.equal(notes().hostBottomInset([CLAUDE, CHROME]), 72);
+    assert.equal(notes().hostBottomInset([CHROME, null, undefined, 42, {}]), 0);
+    assert.equal(notes().hostBottomInset([]), 0);
+    assert.equal(notes().hostBottomInset(undefined), 0);
+    assert.equal(notes().hostBottomInset(null), 0);
+  });
+});
+
+// ---- the open panel on a page ----
+const CLAUDE_AGENT = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Claude/0.14.2 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36";
+const PLAIN_AGENT = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+const rectOfElement = (el) => ({ x: el._rect.x, y: el._rect.y, w: el._rect.width, h: el._rect.height });
+const threadElements = (ctx) => everything(ctx).filter((e) => e.getAttribute("role") === "comment");
+const toolbarOf = (ctx) => everything(ctx).find((e) => e.getAttribute("role") === "toolbar");
+const dockOf = (ctx) => everything(ctx).find((e) => e.getAttribute("class") === "cn-dock");
+const layerEl = (ctx) => everything(ctx).find((e) => e.getAttribute("class") === "cn-layer");
+const windowOf = (agent, top) => {
+  const win = { innerWidth: 1252, innerHeight: 931, navigator: { userAgent: agent || PLAIN_AGENT } };
+  win.top = top || win;
+  return win;
+};
+// A layer of 1252 by 931 whose panels are 416 wide and `height` high once measured.
+function placedLayer(extra = {}, height = 300) {
+  const ctx = startLayer({ view: extra.view || windowOf(), options: { slide: "s1", ...(extra.options || {}) } });
+  layerEl(ctx)._rect = { x: 0, y: 0, width: 1252, height: 931 };
+  ctx.panelHeight = height;
+  return ctx;
+}
+// The panel of a note as a rectangle, sized as a browser would measure it.
+function panelRect(ctx, id) {
+  const thread = threadElements(ctx).find((e) => e.getAttribute("data-note-id") === id);
+  assert.ok(thread && !kit.isHidden(thread), `the panel of ${id} is not shown`);
+  return { x: parseFloat(thread.style.left), y: parseFloat(thread.style.top), w: 416, h: ctx.panelHeight };
+}
+function measurePanels(ctx) {
+  for (const t of threadElements(ctx)) t._rect = { x: 0, y: 0, width: 416, height: ctx.panelHeight };
+  ctx.layer.refresh();
+}
+// A note over card c2 (y 420 to 820 on slide s1) with a first message; its panel is open and measured.
+function openedNote(ctx, area) {
+  const id = writeNote(ctx, "c2", area, "a note about the rollout");
+  measurePanels(ctx);
+  ensureOpen(ctx, id);
+  measurePanels(ctx);
+  return id;
+}
+function closeNoteFor(ctx, id) { if (threadOf(ctx, id)) badgeOf(ctx, id).click(); }
+
+describe("layer: an open panel is placed against its marker, the toolbar and the deck navigation", () => {
+  it("never covers its own marker, whatever part of the page the mark sits on", () => {
+    /** Adversarial where: the panel is put at the mark's left edge in front of the mark, so the badge that
+     *  closes it is under the panel and the human cannot minimize or close the note. */
+    for (const area of [{ x: 40, y: 450, w: 90, h: 30 }, { x: 560, y: 450, w: 90, h: 30 }, { x: 300, y: 700, w: 90, h: 30 }, { x: 40, y: 790, w: 90, h: 30 }]) {
+      const ctx = placedLayer();
+      const id = openedNote(ctx, area);
+      const panel = panelRect(ctx, id);
+      const mark = ctx.layer.markBox(id);
+      assert.ok(!hit(panel, mark), `mark ${JSON.stringify(mark)} lies under the panel ${JSON.stringify(panel)}`);
+      const badgeStrip = { x: mark.x - 2, y: mark.y - 28, w: 96, h: 26 };
+      assert.ok(!hit(panel, badgeStrip), `the badge ${JSON.stringify(badgeStrip)} lies under the panel ${JSON.stringify(panel)}`);
+    }
+  });
+
+  it("avoids the badge as the browser measured it", () => {
+    /** Adversarial where: the placement trusts its own estimate of the badge, so a wider badge (a long label
+     *  such as "Resolved: content removed") sits under the panel. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words");
+    badgeOf(ctx, id)._rect = { x: 38, y: 420, width: 400, height: 28 };
+    measurePanels(ctx);
+    ensureOpen(ctx, id);
+    measurePanels(ctx);
+    const panel = panelRect(ctx, id);
+    assert.ok(!hit(panel, { x: 38, y: 420, w: 400, h: 28 }), JSON.stringify(panel));
+  });
+
+  it("opens inside the viewport with its composer visible when the mark is at the foot of the page", () => {
+    /** Adversarial where: the panel opens below a mark near the bottom, so its Add message button is under
+     *  the fold and cannot be clicked. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 790, w: 90, h: 30 });
+    const panel = panelRect(ctx, id);
+    assert.ok(panel.y >= 0 && panel.y + panel.h <= 931, `the panel runs ${panel.y} to ${panel.y + panel.h} in a viewport 931 high`);
+    const mark = ctx.layer.markBox(id);
+    assert.ok(panel.y + panel.h <= mark.y, "the panel is above the mark");
+  });
+
+  it("gives the panel a height limit that fits the viewport so its thread scrolls inside it", () => {
+    /** Adversarial where: a panel with a long thread keeps its natural height past the window, with the
+     *  composer beyond reach; the limit lets the message list scroll while the composer stays. */
+    const ctx = placedLayer({}, 2000);
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    const thread = threadOf(ctx, id);
+    const limit = parseFloat(thread.style.maxHeight);
+    assert.ok(limit > 0 && limit <= 931 - 2 * 8, `max-height ${thread.style.maxHeight}`);
+    const composer = kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-composer");
+    assert.ok(composer && composer.contains(textareaOf(ctx, id)), "the field is in the composer");
+    assert.ok(kit.descendants(composer).some((e) => e.localName === "button" && /^Add message/.test(kit.accName(e))), "Add message is in the composer");
+    assert.ok(!composer.contains(kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-list")), "the message list is outside the composer so it scrolls on its own");
+  });
+
+  it("avoids the toolbar", () => {
+    /** Adversarial where: the toolbar (Note, Good, Bad, Notes, Hide marks) is fixed at the foot of the
+     *  window and the panel opens under it, so it covers the field the human is typing in. */
+    const ctx = placedLayer();
+    const bar = toolbarOf(ctx);
+    bar._rect = { x: 300, y: 860, width: 650, height: 56 };
+    const id = openedNote(ctx, { x: 320, y: 600, w: 90, h: 30 });
+    const panel = panelRect(ctx, id);
+    assert.ok(!hit(panel, rectOfElement(bar)), `the panel ${JSON.stringify(panel)} covers the toolbar`);
+  });
+
+  it("avoids the toolbar and the notes list opened above it", () => {
+    /** Adversarial where: the open notes list, which grows above the toolbar, is not part of the toolbar's
+     *  rectangle, so a panel opens under the list. */
+    const ctx = placedLayer();
+    toolbarOf(ctx)._rect = { x: 300, y: 860, width: 650, height: 56 };
+    const list = everything(ctx).find((e) => e.getAttribute("class") === "cn-notes-panel");
+    list._rect = { x: 300, y: 520, width: 608, height: 330 };
+    const id = writeNote(ctx, "c2", { x: 320, y: 440, w: 90, h: 30 }, "words");
+    buttonNamed(ctx, /^Notes \(\d+\)$/).click();
+    measurePanels(ctx);
+    ensureOpen(ctx, id);
+    measurePanels(ctx);
+    const panel = panelRect(ctx, id);
+    assert.ok(!hit(panel, rectOfElement(list)), `the panel ${JSON.stringify(panel)} covers the notes list`);
+    assert.ok(!hit(panel, rectOfElement(toolbarOf(ctx))));
+  });
+
+  it("avoids the deck's navigation controls the page names", () => {
+    /** Adversarial where: a panel opened near the top covers the slide count and the slide links, so the
+     *  human cannot move on from the slide. */
+    const holder = {};
+    const ctx = placedLayer({ options: { avoid: () => holder.nav || [] } });
+    const deckBar = ctx.doc.createElement("div");
+    deckBar._rect = { x: 0, y: 0, width: 1252, height: 56 };
+    const slides = ctx.doc.createElement("nav");
+    slides._rect = { x: 0, y: 56, width: 1252, height: 44 };
+    holder.nav = [deckBar, slides];
+    const id = openedNote(ctx, { x: 40, y: 140, w: 90, h: 30 });
+    const panel = panelRect(ctx, id);
+    assert.ok(!hit(panel, rectOfElement(deckBar)) && !hit(panel, rectOfElement(slides)), `the panel ${JSON.stringify(panel)} covers the navigation`);
+  });
+
+  it("avoids a navigation element that appears after the layer was mounted", () => {
+    /** Adversarial where: the navigation is read once at mount, so a bar the page draws later, or one that
+     *  grows when the window narrows, is not avoided. */
+    const holder = { nav: [] };
+    const ctx = placedLayer({ options: { avoid: () => holder.nav } });
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    const before = panelRect(ctx, id);
+    const late = ctx.doc.createElement("div");
+    late._rect = { x: before.x, y: before.y, width: 500, height: 120 };
+    holder.nav = [late];
+    ctx.layer.reposition();
+    assert.ok(!hit(panelRect(ctx, id), rectOfElement(late)), "the panel stayed under the bar that appeared");
+  });
+
+  it("survives an avoid function that throws or returns nothing", () => {
+    /** Adversarial where: a page whose navigation lookup fails breaks every redraw of the layer. */
+    for (const avoid of [() => { throw new Error("no navigation"); }, () => null, () => undefined]) {
+      const ctx = placedLayer({ options: { avoid } });
+      const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+      assert.ok(panelRect(ctx, id));
+    }
+  });
+
+  it("places panels against the viewport of a scrolled page, not the whole layer", () => {
+    /** Adversarial where: the layer is taller than the window, so a mark below the fold keeps its panel
+     *  below the fold too; the viewport sits where the page is scrolled to. */
+    const ctx = placedLayer();
+    layerEl(ctx)._rect = { x: 0, y: -400, width: 1252, height: 3000 };
+    const id = writeNote(ctx, "c2", { x: 40, y: 790, w: 90, h: 30 }, "words");
+    measurePanels(ctx);
+    ensureOpen(ctx, id);
+    measurePanels(ctx);
+    const panel = panelRect(ctx, id);
+    assert.ok(panel.y >= 400 && panel.y + panel.h <= 400 + 931, `the panel runs ${panel.y} to ${panel.y + panel.h}; the window shows 400 to 1331 of the layer`);
+  });
+});
+
+describe("layer: the host's bottom strip", () => {
+  it("lifts the toolbar above the strip when the page's user agent names the Claude desktop app", () => {
+    /** Adversarial where: the toolbar stays at the foot of the window, under the host's annotation toolbar,
+     *  so Note, Good and Bad cannot be clicked. */
+    const ctx = placedLayer({ options: { userAgents: [CLAUDE_AGENT] } });
+    assert.equal(dockOf(ctx).style.bottom, "84px");
+    const plain = placedLayer({ options: { userAgents: [PLAIN_AGENT] } });
+    assert.ok(!dockOf(plain).style.bottom, `a plain browser's toolbar was moved to ${dockOf(plain).style.bottom}`);
+  });
+
+  it("reads the agent of the page's own window", () => {
+    /** Adversarial where: only a mount option is read, so the real page (which passes none) never
+     *  detects the host. */
+    const ctx = placedLayer({ view: windowOf(CLAUDE_AGENT) });
+    assert.equal(dockOf(ctx).style.bottom, "84px");
+  });
+
+  it("reads the agent of the top window when the page is in a frame", () => {
+    /** Adversarial where: the page sits in a frame of the host, so its own agent is a plain browser's and
+     *  only the top window names the host. */
+    const ctx = placedLayer({ view: windowOf(PLAIN_AGENT, windowOf(CLAUDE_AGENT)) });
+    assert.equal(dockOf(ctx).style.bottom, "84px");
+  });
+
+  it("goes on when the top window cannot be read", () => {
+    /** Adversarial where: a frame of another origin throws when its top window is read, and the layer never
+     *  mounts. */
+    const win = windowOf(PLAIN_AGENT);
+    Object.defineProperty(win, "top", { get() { throw new Error("SecurityError"); } });
+    const ctx = placedLayer({ view: win });
+    assert.ok(toolbarOf(ctx));
+    assert.ok(!dockOf(ctx).style.bottom);
+    const host = windowOf(CLAUDE_AGENT);
+    Object.defineProperty(host, "top", { get() { throw new Error("SecurityError"); } });
+    assert.equal(dockOf(placedLayer({ view: host })).style.bottom, "84px", "the page's own agent is not read when the top window cannot be");
+  });
+
+  it("goes on when a window has no navigator", () => {
+    /** Adversarial where: a window stand-in with no navigator throws while the agents are collected. */
+    const ctx = placedLayer({ view: { innerWidth: 1252, innerHeight: 931 } });
+    assert.ok(toolbarOf(ctx));
+  });
+
+  it("keeps panels, and so every composer, out of the strip", () => {
+    /** Adversarial where: the toolbar is lifted but a panel opened at the foot of the page still ends in the
+     *  bottom 72px, so its composer sits under the host's toolbar. */
+    const ctx = placedLayer({ options: { userAgents: [CLAUDE_AGENT] } });
+    for (const area of [{ x: 40, y: 790, w: 90, h: 30 }, { x: 40, y: 450, w: 90, h: 30 }]) {
+      const id = openedNote(ctx, area);
+      const panel = panelRect(ctx, id);
+      assert.ok(panel.y + panel.h <= 931 - 72, `the panel ends at ${panel.y + panel.h}, inside the bottom strip that begins at ${931 - 72}`);
+      assert.ok(parseFloat(threadOf(ctx, id).style.maxHeight) <= 931 - 72 - 16, "the height limit leaves the strip");
+      closeNoteFor(ctx, id);
+    }
+  });
+
+  it("gives a plain browser the whole window", () => {
+    /** Adversarial where: the strip applies everywhere, so a plain browser loses 72px at the bottom. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    assert.ok(parseFloat(threadOf(ctx, id).style.maxHeight) > 931 - 72 - 16);
+  });
+});
+
+describe("layer: the open panel's minimize control", () => {
+  it("has a Minimize button in the header that hides the panel and keeps the marker", () => {
+    /** Adversarial where: the only way to close a note is the marker, which a panel can cover, so the human
+     *  cannot get rid of a panel; or minimizing deletes or resolves the note. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    const thread = threadOf(ctx, id);
+    const head = kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-head");
+    const minimize = kit.descendants(head).find((e) => e.localName === "button" && /Minimize/.test(kit.accName(e)));
+    assert.ok(minimize, "no Minimize button in the header");
+    assert.ok(!kit.isHidden(minimize));
+    const posts = ctx.host.of("notes").length;
+    minimize.click();
+    assert.equal(threadOf(ctx, id), null, "the panel is still open");
+    assert.equal(expanded(ctx, id), "false");
+    assert.ok(!kit.isHidden(badgeOf(ctx, id)), "the marker is gone");
+    assert.equal(ctx.host.of("notes").length, posts, "minimizing saved a change to the note");
+    assert.equal(savedNote(ctx, id).resolved, false);
+    assert.equal(savedNote(ctx, id).deleted, false);
+  });
+
+  it("is outside the message list so it stays visible however long the thread is", () => {
+    /** Adversarial where: the control sits in the scrolling list or the composer, so a long thread scrolls
+     *  it away or a sticky composer hides it. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    for (let i = 0; i < 30; i++) ctx.layer.say(id, `message ${i}`);
+    const thread = threadOf(ctx, id);
+    const minimize = kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-minimize");
+    assert.ok(minimize);
+    for (const scroller of kit.descendants(thread).filter((e) => ["cn-list", "cn-composer"].includes(e.getAttribute("class")))) {
+      assert.ok(!scroller.contains(minimize), `Minimize sits in ${scroller.getAttribute("class")}`);
+    }
+  });
+
+  it("reopens from the marker and closes from the marker", () => {
+    /** Adversarial where: the marker opens a panel but never closes it again. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    assert.equal(expanded(ctx, id), "true");
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "false");
+    assert.equal(threadOf(ctx, id), null);
+    badgeOf(ctx, id).click();
+    assert.equal(expanded(ctx, id), "true");
+    assert.ok(threadOf(ctx, id));
+  });
+
+  it("moves focus to the marker after minimizing so the keyboard is not left on a hidden control", () => {
+    /** Adversarial where: the focused button is hidden with the panel, so the next key press goes nowhere. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-minimize").click();
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, id));
+  });
+
+  it("still minimizes in a finished review", () => {
+    /** Adversarial where: finishing a review disables every button of the panel, Minimize included, so a
+     *  panel opened before the finish cannot be put away. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    ctx.layer.receive({ type: "finished" });
+    const minimize = kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-minimize");
+    assert.ok(!isOff(minimize));
+    minimize.click();
+    assert.equal(threadOf(ctx, id), null);
+  });
+});
+
+describe("layer: the open panel's kind switch", () => {
+  const kindSelect = (ctx, id) => kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-kind-select");
+  const choose = (select, value) => { select.value = value; select.dispatchEvent({ type: "change", bubbles: true }); };
+
+  it("shows the note's kind and lists note, good and bad", () => {
+    /** Adversarial where: the switch always starts on Note, so a Good note reads as a Note and the next
+     *  change is made from the wrong state. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words", "good");
+    ensureOpen(ctx, id);
+    const select = kindSelect(ctx, id);
+    assert.ok(select, "no kind switch in the panel");
+    assert.equal(select.value, "good");
+    assert.deepEqual(kit.descendants(select).filter((e) => e.localName === "option").map((e) => e.getAttribute("value")), ["note", "good", "bad"]);
+    assert.ok(kit.accName(select).trim().length > 0, "the switch has no name");
+  });
+
+  it("saves the new kind through the notes message and restyles the marker and the panel", () => {
+    /** Adversarial where: the change only recolours the page and is lost on reload, or the marker keeps
+     *  the old colour until the next unrelated redraw. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words");
+    ensureOpen(ctx, id);
+    const posts = ctx.host.of("notes").length;
+    choose(kindSelect(ctx, id), "bad");
+    assert.equal(ctx.host.of("notes").length, posts + 1, "one save for one change");
+    assert.equal(savedNote(ctx, id).kind, "bad");
+    assert.equal(badgeOf(ctx, id).getAttribute("data-kind"), "bad");
+    assert.equal(badgeOf(ctx, id).parentNode.getAttribute("data-kind"), "bad");
+    assert.equal(threadOf(ctx, id).getAttribute("data-kind"), "bad");
+    assert.match(badgeOf(ctx, id).getAttribute("aria-label"), /\(Bad\)/);
+    choose(kindSelect(ctx, id), "good");
+    assert.equal(savedNote(ctx, id).kind, "good");
+    assert.equal(kindSelect(ctx, id).value, "good");
+  });
+
+  it("keeps the note's messages, anchor and state when the kind changes", () => {
+    /** Adversarial where: the save rebuilds the note from the kind alone and loses what it said or where it
+     *  sat. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "the first words");
+    ctx.layer.say(id, "and some more");
+    const before = savedNote(ctx, id);
+    ensureOpen(ctx, id);
+    choose(kindSelect(ctx, id), "good");
+    const after = savedNote(ctx, id);
+    assert.deepEqual({ ...after, kind: "note" }, before);
+  });
+
+  it("does not save when the same kind is chosen again or the value is not a kind", () => {
+    /** Adversarial where: every change event posts a save, or a value outside the three kinds is written
+     *  to the notes file. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words", "good");
+    ensureOpen(ctx, id);
+    const posts = ctx.host.of("notes").length;
+    choose(kindSelect(ctx, id), "good");
+    choose(kindSelect(ctx, id), "urgent");
+    choose(kindSelect(ctx, id), "");
+    assert.equal(ctx.host.of("notes").length, posts);
+    assert.equal(savedNote(ctx, id).kind, "good");
+    assert.equal(kindSelect(ctx, id).value, "good", "the switch shows a value that is not the note's kind");
+  });
+
+  it("changes the kind through the layer's setKind call, and ignores unknown and finished notes", () => {
+    /** Adversarial where: the call throws on a note that is gone or writes after the review is closed. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words");
+    ctx.layer.setKind(id, "bad");
+    assert.equal(savedNote(ctx, id).kind, "bad");
+    const posts = ctx.host.of("notes").length;
+    assert.doesNotThrow(() => ctx.layer.setKind("n99", "good"));
+    assert.doesNotThrow(() => ctx.layer.setKind(id, "weird"));
+    assert.doesNotThrow(() => ctx.layer.setKind(id, undefined));
+    assert.equal(ctx.host.of("notes").length, posts);
+    ensureOpen(ctx, id);
+    ctx.layer.receive({ type: "finished" });
+    ctx.layer.setKind(id, "good");
+    assert.equal(ctx.host.of("notes").length, posts, "a finished review took a change");
+    assert.equal(kindSelect(ctx, id).disabled, true);
+  });
+
+  it("does not change a deleted note", () => {
+    /** Adversarial where: a note deleted on the page is given a kind and written back as it was. */
+    const ctx = placedLayer();
+    const id = writeNote(ctx, "c2", { x: 40, y: 450, w: 90, h: 30 }, "words");
+    ensureOpen(ctx, id);
+    buttonNamed(ctx, /^Delete note/).click();
+    const posts = ctx.host.of("notes").length;
+    ctx.layer.setKind(id, "good");
+    assert.equal(ctx.host.of("notes").length, posts);
+  });
+
+  it("starts a stored note on its stored kind", () => {
+    /** Adversarial where: the switch reads the kind from the draw call only, so a note loaded from the file
+     *  shows Note whatever it is. */
+    const stored = [{ ...cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)]), kind: "bad" }];
+    const ctx = placedLayer({ options: { saved: { notes: stored, draft: "", status: null, tour: [] } } });
+    ensureOpen(ctx, "n1");
+    assert.equal(kindSelect(ctx, "n1").value, "bad");
+  });
+});
+
+describe("layer: the deck's keyboard navigation with a panel open", () => {
+  it("lets arrow, page and Home keys on the panel's controls and on the panel reach the page", () => {
+    /** Adversarial where: the panel stops key events from leaving it, so with a panel open and the focus not
+     *  in a text field the deck cannot be moved with the keyboard and the human is stuck on a slide. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    const seen = [];
+    ctx.doc.addEventListener("keydown", (ev) => seen.push([ev.key, ev.target.localName, ev.defaultPrevented]));
+    const thread = threadOf(ctx, id);
+    const minimize = kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-minimize");
+    for (const target of [minimize, thread, kit.descendants(thread).find((e) => e.getAttribute("class") === "cn-kind-select"), buttonNamed(ctx, /^Add message/, thread)]) {
+      for (const name of ["ArrowRight", "ArrowLeft", "PageDown", "PageUp", "Home", "End"]) {
+        seen.length = 0;
+        kit.key(target, name);
+        assert.equal(seen.length, 1, `${name} on a ${target.localName} did not reach the page`);
+        assert.equal(seen[0][2], false, `${name} on a ${target.localName} was cancelled`);
+      }
+    }
+  });
+
+  it("lets the keys through from the marker too, and closes a panel on Escape without leaking it", () => {
+    /** Adversarial where: the marker swallows the arrow keys, or Escape both closes the panel and moves the
+     *  deck. */
+    const ctx = placedLayer();
+    const id = openedNote(ctx, { x: 40, y: 450, w: 90, h: 30 });
+    const seen = [];
+    ctx.doc.addEventListener("keydown", (ev) => seen.push(ev.key));
+    kit.key(badgeOf(ctx, id), "ArrowRight");
+    assert.deepEqual(seen, ["ArrowRight"]);
+    seen.length = 0;
+    kit.key(threadOf(ctx, id), "Escape");
+    assert.equal(threadOf(ctx, id), null);
+    assert.deepEqual(seen, [], "Escape reached the page");
+  });
+});
+
+describe("boot: panels on the deck page", () => {
+  const sizeBootLayer = (ctx) => {
+    const layer = bootDescendants(ctx).find((e) => e.getAttribute("class") === "cn-layer");
+    layer._rect = { x: 0, y: 0, width: 1252, height: 931 };
+    Object.assign(ctx.win, { innerWidth: 1252, innerHeight: 931, navigator: { userAgent: PLAIN_AGENT }, top: ctx.win });
+    ctx.doc.defaultView = ctx.win;
+    return layer;
+  };
+  const fire = (ctx, type) => { for (const fn of ctx.win.listeners[type] || []) fn({ type }); };
+  const openPanel = (ctx) => {
+    const card = bootModelCard("c-overview");
+    bootDraw(ctx, spanOf(card.runs.slice(0, 3).map((r) => r.box)));
+    for (const t of bootDescendants(ctx).filter((e) => e.getAttribute("role") === "comment")) t._rect = { x: 0, y: 0, width: 416, height: 260 };
+    fire(ctx, "resize");
+    const thread = bootDescendants(ctx).find((e) => e.getAttribute("role") === "comment" && !kit.isHidden(e));
+    assert.ok(thread, "no panel is open");
+    return thread;
+  };
+  const rectOfThread = (thread) => ({ x: parseFloat(thread.style.left), y: parseFloat(thread.style.top), w: 416, h: 260 });
+
+  it("keeps a panel off the deck bar and the slide links the page draws", () => {
+    /** Adversarial where: boot gives the layer no way to find the page's navigation, so a panel opened near
+     *  the top covers the slide numbers and the human is stuck on the slide. */
+    withBootedPage({}, (ctx) => {
+      sizeBootLayer(ctx);
+      const deckBar = bootDescendants(ctx).find((e) => e.getAttribute("class") === "deck-bar");
+      const slideNav = bootDescendants(ctx).find((e) => e.localName === "nav" && e.getAttribute("class") === "slides");
+      assert.ok(deckBar && slideNav, "the fixture page has no deck bar or slide navigation");
+      deckBar._rect = { x: 0, y: 0, width: 1252, height: 56 };
+      slideNav._rect = { x: 0, y: 56, width: 1252, height: 44 };
+      const panel = rectOfThread(openPanel(ctx));
+      assert.ok(!hit(panel, rectOfElement(deckBar)), `the panel ${JSON.stringify(panel)} covers the deck bar`);
+      assert.ok(!hit(panel, rectOfElement(slideNav)), `the panel ${JSON.stringify(panel)} covers the slide links`);
+    });
+  });
+
+  it("places panels again when the page scrolls", () => {
+    /** Adversarial where: the toolbar is fixed to the window while the layer scrolls with the page, so a
+     *  panel placed clear of the toolbar ends under it after a scroll and stays there. */
+    withBootedPage({}, (ctx) => {
+      sizeBootLayer(ctx);
+      const thread = openPanel(ctx);
+      const before = rectOfThread(thread);
+      const bar = bootDescendants(ctx).find((e) => e.getAttribute("role") === "toolbar");
+      bar._rect = { x: before.x, y: before.y, width: 500, height: 80 };
+      assert.ok((ctx.win.listeners.scroll || []).length > 0, "boot listens for no scroll");
+      fire(ctx, "scroll");
+      const after = rectOfThread(thread);
+      assert.ok(!hit(after, rectOfElement(bar)), `after a scroll the panel ${JSON.stringify(after)} is under the toolbar`);
+    });
   });
 });

@@ -26,6 +26,8 @@
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
 //   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
+//   options.avoid()    the page's elements an open note panel stays off, as a list
+//   options.userAgents the user agent texts that tell the host app, read from the page's windows when absent
 //   options.slide      id of the slide in view
 //   options.goTo(id)   the page's own navigation to a slide
 //   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, answers }
@@ -35,8 +37,13 @@
 //                      new note, message, answer or send
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
-// placeMark(noteId, area), markBox(noteId), viewSlide(slideId), refresh(),
-// receive(message).
+// setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
+// refresh(), reposition(), receive(message).
+//
+// An open note panel is placed by placePanel, which keeps it inside the viewport and
+// off its own marker, the toolbar, the elements `options.avoid()` lists (boot lists the
+// deck's navigation, DECK_NAV_SELECTOR) and, in a host that draws its own controls over
+// the bottom of the page, off that strip (`hostBottomInset`).
 //
 // Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea.
 // As the reader types or chooses, the layer posts answer { id, choice, text, rev },
@@ -330,6 +337,91 @@
   }
 
   // ======================================================================
+  // Placing a panel
+  // ======================================================================
+
+  function areaOf(rect) {
+    return Math.max(0, rect.w) * Math.max(0, rect.h);
+  }
+
+  function sharedArea(a, b) {
+    const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    return w > 0 && h > 0 ? w * h : 0;
+  }
+
+  function isRect(rect) {
+    return !!rect && [rect.x, rect.y, rect.w, rect.h].every(Number.isFinite);
+  }
+
+  function clampTo(value, low, high) {
+    return Math.max(low, Math.min(value, high));
+  }
+
+  // The bottom strip, in pixels, a host draws its own controls over: HOST_BOTTOM_INSET
+  // when one of the user agent texts names the Claude desktop app, otherwise 0.
+  function hostBottomInset(userAgents) {
+    const list = Array.isArray(userAgents) ? userAgents : [userAgents];
+    return list.some((agent) => typeof agent === "string" && HOST_AGENT.test(agent)) ? HOST_BOTTOM_INSET : 0;
+  }
+
+  // Where a panel of `spec.size` { w, h } sits so that it overlaps none of the
+  // rectangles it must leave free, or overlaps them least.
+  //
+  //   spec.anchor      the rectangle the panel belongs to (its marker), or null
+  //   spec.viewport    { x, y, w, h } the panel stays inside, less VIEWPORT_MARGIN on each side
+  //   spec.bottomInset pixels at the bottom of the viewport the panel never enters
+  //   spec.reserved    [{ x, y, w, h, weight }] rectangles to keep free; weight defaults to 1
+  //   spec.gap         the space left between the panel and the anchor
+  //
+  // Candidates sit beside the anchor and beside every reserved rectangle, each moved
+  // inside the viewport. The one with the smallest weighted overlap wins; among equals the
+  // one nearest to the spot just below the anchor (sideways moves count double), then the
+  // first generated. A panel taller or wider than the room is cut to it, so its own
+  // scrolling holds the rest.
+  // Returns { x, y, w, h, overlap }, `overlap` being the weighted area still covered.
+  function placePanel(spec) {
+    const size = spec && spec.size;
+    const gap = spec && Number.isFinite(spec.gap) ? spec.gap : THREAD_GAP;
+    const anchor = spec && isRect(spec.anchor) ? spec.anchor : null;
+    const view = spec && isRect(spec.viewport) ? spec.viewport : null;
+    const inset = spec && Number.isFinite(spec.bottomInset) && spec.bottomInset > 0 ? spec.bottomInset : 0;
+    const base = anchor || { x: (view ? view.x : 0) + 12, y: (view ? view.y : 0) + 64 - gap, w: 0, h: 0 };
+    const wanted = { x: base.x, y: base.y + base.h + gap };
+    if (!isRect({ x: 0, y: 0, w: size && size.w, h: size && size.h })) return { x: wanted.x, y: wanted.y, w: 0, h: 0, overlap: 0 };
+    if (!view || view.w <= 0 || view.h <= 0) return { x: wanted.x, y: wanted.y, w: size.w, h: size.h, overlap: 0 };
+    const lo = { x: view.x + VIEWPORT_MARGIN, y: view.y + VIEWPORT_MARGIN };
+    const hi = { x: view.x + view.w - VIEWPORT_MARGIN, y: view.y + view.h - inset - VIEWPORT_MARGIN };
+    const w = Math.max(0, Math.min(size.w, hi.x - lo.x));
+    const h = Math.max(0, Math.min(size.h, hi.y - lo.y));
+    const keep = (rect) => ({ x: clampTo(rect.x, lo.x, Math.max(lo.x, hi.x - w)), y: clampTo(rect.y, lo.y, Math.max(lo.y, hi.y - h)) });
+    const blocked = [];
+    if (anchor) blocked.push({ ...anchor, weight: ANCHOR_WEIGHT });
+    const others = Array.isArray(spec.reserved) ? spec.reserved.filter((r) => isRect(r) && areaOf(r) > 0) : [];
+    for (const r of others) blocked.push({ x: r.x, y: r.y, w: r.w, h: r.h, weight: Number.isFinite(r.weight) && r.weight > 0 ? r.weight : 1 });
+    const xs = [base.x, base.x + base.w - w, base.x + base.w + gap, base.x - w - gap, lo.x, hi.x - w];
+    const ys = [base.y + base.h + gap, base.y - h - gap, base.y, base.y + base.h - h, lo.y, hi.y - h];
+    for (const r of others) {
+      xs.push(r.x - w - gap, r.x + r.w + gap);
+      ys.push(r.y - h - gap, r.y + r.h + gap);
+    }
+    const ideal = keep(wanted);
+    let best = null;
+    for (const y of ys) {
+      for (const x of xs) {
+        const at = keep({ x, y });
+        const spot = { x: at.x, y: at.y, w, h };
+        const overlap = blocked.reduce((sum, r) => sum + r.weight * sharedArea(spot, r), 0);
+        const far = 2 * Math.abs(at.x - ideal.x) + Math.abs(at.y - ideal.y);
+        if (!best || overlap < best.overlap - EPSILON || (Math.abs(overlap - best.overlap) <= EPSILON && far < best.far - EPSILON)) {
+          best = { x: at.x, y: at.y, w, h, overlap, far };
+        }
+      }
+    }
+    return { x: best.x, y: best.y, w: best.w, h: best.h, overlap: best.overlap };
+  }
+
+  // ======================================================================
   // The interactive layer
   // ======================================================================
 
@@ -349,6 +441,19 @@
   const THREAD_WIDTH = 416;
   const THREAD_MIN_HEIGHT = 120;
   const THREAD_GAP = 8;
+  // The space a panel keeps from the edges of the viewport.
+  const VIEWPORT_MARGIN = 8;
+  // What an unmeasured marker badge is taken to cover, above its mark's top left corner.
+  const BADGE_ESTIMATE = { w: 96, h: 26 };
+  // How much more covering the marker's badge costs than covering anything else.
+  const BADGE_WEIGHT = 8;
+  const ANCHOR_WEIGHT = 2;
+  // Elements of a slide deck that carry its navigation.
+  const DECK_NAV_SELECTOR = ".deck-bar, nav.slides";
+  // The Claude desktop app draws an annotation toolbar over this many pixels at the
+  // bottom of the page; its user agent names it.
+  const HOST_BOTTOM_INSET = 72;
+  const HOST_AGENT = /Claude\/\d/;
   const mounted = new WeakMap();
   const STATE_WORDS = { waiting: "Waiting on Compass", replied: "Compass replied", resolved: "Resolved", removed: "Content removed" };
   const NOTE_FILTERS = [
@@ -414,10 +519,13 @@
     ".cn-tray{position:fixed;left:12px;top:12px;display:flex;flex-direction:column;gap:6px;pointer-events:none}",
     ".cn-tray .cn-mark{position:static}",
     ".cn-tray .cn-badge{position:static;transform:none}",
-    ".cn-thread{position:absolute;width:min(26rem,calc(100vw - 24px));display:flex;flex-direction:column;gap:8px;padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-left:5px solid var(--cn-kind);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
-    ".cn-head{display:flex;justify-content:space-between;gap:8px;font-weight:600}",
+    ".cn-thread{position:absolute;width:min(26rem,calc(100vw - 24px));display:flex;flex-direction:column;gap:8px;overflow-y:auto;padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-left:5px solid var(--cn-kind);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
+    ".cn-head{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-weight:600}",
+    ".cn-title{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}",
+    ".cn-kind-select{font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-kind);border-radius:6px;padding:2px 6px;pointer-events:auto}",
     ".cn-save{font-weight:400;color:var(--cn-muted)}",
-    ".cn-list{display:flex;flex-direction:column;gap:6px;max-height:45vh;overflow-y:auto}",
+    ".cn-list{flex:1 1 auto;min-height:3rem;display:flex;flex-direction:column;gap:6px;max-height:45vh;overflow-y:auto}",
+    ".cn-composer{flex:none;position:sticky;bottom:0;display:flex;flex-direction:column;gap:8px;background:var(--cn-bg2)}",
     ".cn-msg{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-line);background:var(--cn-bg)}",
     ".cn-msg[data-author=compass]{border-left:3px solid var(--cn-accent)}",
     ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted)}",
@@ -1011,27 +1119,94 @@
       return n.open && markShown(n);
     }
 
-    // Where a thread sits: at its mark's left edge and below it, moved to stay
-    // inside the layer, above the mark when there is no room below.
-    function placeThread(v, box, bounds) {
-      let left = 12;
-      let top = 64;
-      if (box) {
-        left = Math.max(0, box.x);
-        top = box.y + box.h + THREAD_GAP;
-        const size = v.thread.hidden ? { width: 0, height: 0 } : v.thread.getBoundingClientRect();
-        if (bounds.w > 0) {
-          const width = Math.min(size.width || THREAD_WIDTH, bounds.w);
-          left = Math.max(0, Math.min(left, bounds.w - width));
+    // The rectangle of an element in the layer's coordinates, or null when it takes no room.
+    function layerRect(element, origin) {
+      if (!element || typeof element.getBoundingClientRect !== "function") return null;
+      const r = element.getBoundingClientRect();
+      const rect = { x: (r.left === undefined ? r.x : r.left) - origin.x, y: (r.top === undefined ? r.y : r.top) - origin.y, w: r.width, h: r.height };
+      return isRect(rect) && rect.w > 0 && rect.h > 0 ? rect : null;
+    }
+
+    function userAgents() {
+      if (Array.isArray(options.userAgents)) return options.userAgents;
+      const win = doc.defaultView;
+      const found = [];
+      const read = (find) => {
+        try {
+          const target = find();
+          if (target && target.navigator && typeof target.navigator.userAgent === "string") found.push(target.navigator.userAgent);
+        } catch {
+          // a top window of another origin has no readable navigator
         }
-        if (bounds.h > 0) {
-          const height = Math.min(size.height || THREAD_MIN_HEIGHT, bounds.h);
-          const above = box.y - THREAD_GAP - height;
-          if (top + height > bounds.h) top = above >= 0 ? above : bounds.h - height;
+      };
+      read(() => win);
+      read(() => win && win.top);
+      return found;
+    }
+
+    const bottomInset = hostBottomInset(userAgents());
+    if (bottomInset > 0) dock.style.bottom = pixels(12 + bottomInset);
+
+    // What the open panels are placed against: the viewport in the layer's coordinates and
+    // the rectangles of the toolbar, the notes list, the tour bar and the deck's navigation.
+    function placement() {
+      const origin = layerOrigin();
+      const bounds = layerBounds();
+      const win = doc.defaultView;
+      const sized = win && Number.isFinite(win.innerWidth) && Number.isFinite(win.innerHeight) && win.innerWidth > 0 && win.innerHeight > 0;
+      const view = sized ? { x: -origin.x, y: -origin.y, w: win.innerWidth, h: win.innerHeight } : { x: 0, y: 0, w: bounds.w, h: bounds.h };
+      const reserved = [];
+      const hold = (element) => {
+        const rect = layerRect(element, origin);
+        if (rect) reserved.push(rect);
+      };
+      hold(bar);
+      if (!notesPanel.hidden) hold(notesPanel);
+      if (!tourBar.hidden) hold(tourBar);
+      if (typeof options.avoid === "function") {
+        let kept = [];
+        try {
+          kept = Array.from(options.avoid() || []);
+        } catch {
+          kept = [];
         }
+        for (const element of kept) hold(element);
       }
-      v.thread.style.left = pixels(left);
-      v.thread.style.top = pixels(top);
+      return { origin, view, reserved };
+    }
+
+    // Where a note's panel sits: beside its marker, inside the viewport, off the toolbar and
+    // the deck's navigation. The panel's own height is cut to the viewport and its message
+    // list scrolls inside it, the field and buttons staying at its foot.
+    function placeThread(n, ctx) {
+      const v = n.view;
+      const box = placedBox(n);
+      const room = Math.max(0, ctx.view.h - bottomInset - 2 * VIEWPORT_MARGIN);
+      if (ctx.view.h > 0) v.thread.style.maxHeight = pixels(room);
+      const size = v.thread.hidden ? { width: 0, height: 0 } : v.thread.getBoundingClientRect();
+      const reserved = ctx.reserved.slice();
+      let anchor = null;
+      const badge = layerRect(v.badge, ctx.origin);
+      if (box) {
+        const shown = badge || { x: box.x - 2, y: box.y - 2 - BADGE_ESTIMATE.h, w: BADGE_ESTIMATE.w, h: BADGE_ESTIMATE.h };
+        const left = Math.min(box.x, shown.x);
+        const top = Math.min(box.y, shown.y);
+        anchor = { x: left, y: top, w: Math.max(box.x + box.w, shown.x + shown.w) - left, h: Math.max(box.y + box.h, shown.y + shown.h) - top };
+        reserved.push({ ...shown, weight: BADGE_WEIGHT });
+      } else if (badge) {
+        anchor = badge;
+        reserved.push({ ...badge, weight: BADGE_WEIGHT });
+      }
+      const spot = placePanel({
+        anchor,
+        size: { w: Math.min(size.width || THREAD_WIDTH, ctx.view.w > 0 ? ctx.view.w : Infinity), h: Math.min(size.height || THREAD_MIN_HEIGHT, ctx.view.h > 0 ? room : Infinity) },
+        viewport: ctx.view,
+        bottomInset,
+        reserved,
+        gap: THREAD_GAP,
+      });
+      v.thread.style.left = pixels(Math.max(0, spot.x));
+      v.thread.style.top = pixels(Math.max(0, spot.y));
     }
 
     function placeNote(n) {
@@ -1062,7 +1237,7 @@
 
     function refreshView() {
       const list = live();
-      const bounds = layerBounds();
+      let ctx = null;
       for (let i = 0; i < list.length; i++) {
         const n = list[i];
         const v = n.view;
@@ -1096,7 +1271,11 @@
         if (n.unread) v.badge.setAttribute("data-unread", "true");
         else v.badge.removeAttribute("data-unread");
         v.thread.hidden = !(n.open && visible);
-        placeThread(v, box, bounds);
+        if (!v.thread.hidden) {
+          if (!ctx) ctx = placement();
+          placeThread(n, ctx);
+        }
+        v.kinds.value = n.kind;
         v.thread.setAttribute("aria-label", `Note ${i + 1} on ${titleOf(n)}${n.kind === "note" ? "" : ` (${KIND_LABEL[n.kind]})`}`);
         v.title.textContent = `Note ${i + 1} on ${titleOf(n)}`;
         v.resolve.textContent = n.resolved ? "Reopen" : "Resolve";
@@ -1332,9 +1511,28 @@
       thread.hidden = true;
       const title = el("span", "cn-title");
       const save = el("span", "cn-save");
+      const kinds = el("select", "cn-kind-select");
+      kinds.setAttribute("aria-label", "Kind of this note");
+      for (const kind of KINDS) {
+        const option = el("option", "", KIND_LABEL[kind]);
+        option.setAttribute("value", kind);
+        kinds.appendChild(option);
+      }
+      kinds.value = n.kind;
+      kinds.addEventListener("change", () => {
+        setKind(n, kinds.value);
+        kinds.value = n.kind;
+      });
+      const minimize = button("Minimize", () => {
+        closeNote(n);
+        badge.focus();
+      }, "cn-minimize");
+      minimize.setAttribute("aria-label", "Minimize this note");
       const head = el("div", "cn-head");
       head.appendChild(title);
+      head.appendChild(kinds);
       head.appendChild(save);
+      head.appendChild(minimize);
       const callout = el("div", "cn-callout");
       callout.hidden = true;
       const proposalText = el("div", "cn-proposal-text");
@@ -1365,7 +1563,10 @@
       actions.appendChild(button("Add message", () => say(n.id, ta.value)));
       actions.appendChild(resolve);
       actions.appendChild(button("Delete note", () => deleteNote(n)));
-      for (const child of [head, callout, proposal, list, ta, actions]) thread.appendChild(child);
+      const composer = el("div", "cn-composer");
+      composer.appendChild(ta);
+      composer.appendChild(actions);
+      for (const child of [head, callout, proposal, list, composer]) thread.appendChild(child);
       thread.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
           ev.stopPropagation();
@@ -1392,7 +1593,7 @@
       grip.addEventListener("pointerdown", (ev) => beginMove(n, grip, ev, "resize"));
 
       threadsEl.appendChild(thread);
-      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, actions, sig: "", inTray: null, shown: [] };
+      return { mark, outline, badge, grip, thread, title, save, kinds, minimize, callout, proposal, proposalText, list, ta, resolve, actions, composer, sig: "", inTray: null, shown: [] };
     }
 
     function isHiddenByAncestor(element) {
@@ -1454,6 +1655,17 @@
     function closeNote(n) {
       n.open = false;
       refreshView();
+    }
+
+    function setKind(n, kind) {
+      if (finished || !n || n.deleted || !KINDS.includes(kind)) return;
+      if (n.kind === kind) {
+        n.view.kinds.value = kind;
+        return;
+      }
+      n.kind = kind;
+      refreshView();
+      commit();
     }
 
     function setResolved(n, value) {
@@ -1549,6 +1761,10 @@
       refreshView();
       commit();
       startTourIfReady();
+    }
+
+    function changeKind(noteId, kind) {
+      setKind(find(noteId), kind);
     }
 
     function placeMark(noteId, area) {
@@ -1714,6 +1930,7 @@
         const v = n.view;
         if (!v) continue;
         v.ta.disabled = true;
+        v.kinds.disabled = true;
         for (const b of v.actions.querySelectorAll("button")) b.disabled = true;
         for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
       }
@@ -1785,7 +2002,7 @@
     startTourIfReady();
     if (finished) finish();
 
-    return { draw, say, placeMark, markBox, viewSlide, refresh: relayout, receive };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive };
   }
 
   const bootedLayers = new WeakMap();
@@ -1881,6 +2098,7 @@
       host,
       now: () => Date.now(),
       icons,
+      avoid: () => document.querySelectorAll(DECK_NAV_SELECTOR),
       slide: typeof window.deckCurrent === "function" ? window.deckCurrent() : null,
       goTo: (id) => {
         if (typeof window.deckGoTo === "function") window.deckGoTo(id);
@@ -1897,10 +2115,21 @@
     window.addEventListener("resize", () => {
       layer.refresh();
     });
+    let repositioning = false;
+    window.addEventListener("scroll", () => {
+      if (repositioning) return;
+      repositioning = true;
+      const again = () => {
+        repositioning = false;
+        layer.reposition();
+      };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(again);
+      else again();
+    });
     bootedLayers.set(document, layer);
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, mount, boot };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot };
   return api;
 });
