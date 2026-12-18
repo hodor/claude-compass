@@ -30,7 +30,7 @@ from card_picture_helpers import (
 )
 
 SEED = 7
-BLANK_TAGS = {"svg", "title", "rect"}
+BLANK_TAGS = {"svg", "title", "rect", "text"}
 
 
 @pytest.fixture(scope="module")
@@ -240,8 +240,10 @@ def test_a_picture_states_no_fact_its_text_lacks_and_the_blank_frame_states_none
     """Adversarial where: a picture drawn from the clean card and kept on a
     flawed card (it still reads the true number, or the removed step) tells the
     human what the text hides; every word and number the picture names must be
-    in the version's own headline and text. The blank version must be one
-    rect, name itself blank and hold no digit, so it adds nothing either."""
+    in the version's own headline and text, and the picture must carry words
+    on the drawing itself. The blank version must be one rect and one fixed
+    sentence, name itself blank and hold no digit, so it adds nothing
+    either."""
     versions = read_json(built["out"] / "versions.json")
     for card_id, pair in versions.items():
         text_words = set(tokens(shown_text(pair["with_picture"])))
@@ -250,6 +252,7 @@ def test_a_picture_states_no_fact_its_text_lacks_and_the_blank_frame_states_none
         assert named, card_id
         assert named <= text_words, (card_id, sorted(named - text_words))
         assert "blank" not in named, card_id
+        assert "<text" in pair["with_picture"]["picture"], card_id
 
         tags, blank_name = read_picture(pair["without_picture"]["picture"])
         assert set(tags) <= BLANK_TAGS, (card_id, tags)

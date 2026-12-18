@@ -11,7 +11,8 @@ it. Then DIR/versions.json holds both versions of every card, and
 the record committed in DIR.
 
 The two versions of a card differ in `picture` alone: a drawing made from the
-card's own words, or a blank frame. A planted flaw is in both. A card source is
+card's own words with each mark labelled, or a frame saying the card has
+no picture. A planted flaw is in both. A card source is
 {"title", "record", "record_text", "overview", "cards"} and may hold "design",
 {card id: {"shape", "flaws"}}, naming how a card is drawn and which kinds of
 flaw it may carry. Without --source the cards are DEFAULT_CARDS: facts of the
@@ -229,11 +230,16 @@ def _shape_of(card):
     return "steps"
 
 
-def _rect(x, y, width, filled):
-    paint = ('fill="#6ea8fe" stroke="#6ea8fe"' if filled
+WIDTH = 320
+ROW = 26
+LABEL_CHARS = 44
+
+
+def _rect(x, y, width, filled, height=18):
+    paint = ('fill="#6ea8fe" fill-opacity="0.35" stroke="#6ea8fe"' if filled
              else 'fill="none" stroke="#9aa4b2" stroke-dasharray="3 2"')
-    return '<rect x="%.1f" y="%d" width="%.1f" height="18" rx="4" %s/>' % (
-        x, y, max(width, 2.0), paint)
+    return '<rect x="%.1f" y="%d" width="%.1f" height="%d" rx="4" %s/>' % (
+        x, y, max(width, 2.0), height, paint)
 
 
 def _label(x, y, words):
@@ -241,12 +247,32 @@ def _label(x, y, words):
         % (x, y, html.escape(words))
 
 
-def _picture(card_id, card, shape):
-    """A drawing of the card's own words.
+def _short(words, limit=LABEL_CHARS):
+    """The words cut at a word boundary to fit `limit` characters, the cut
+    marked with an ellipsis; every word kept is one of the given words."""
+    words = words.rstrip(".")
+    if len(words) <= limit:
+        return words
+    kept = words[:limit].rsplit(" ", 1)[0]
+    return kept.rstrip(",;:") + "\u2026"
 
-    "sum": a bar of the headline total above bars of its parts, on one scale.
-    "count": as many empty slots as the headline states above one mark per
-    item. "steps": one linked mark per item.
+
+def _svg(card_id, name, height, drawn):
+    return ('<svg id="pic-%s" role="img" aria-label="%s" viewBox="0 0 %d %d" '
+            'width="%d" height="%d"><title>%s</title>%s</svg>'
+            % (html.escape(card_id, quote=True), name, WIDTH, height, WIDTH,
+               height, name, "".join(drawn)))
+
+
+def _picture(card_id, card, shape):
+    """A drawing of the card's own words, each mark labelled with the words it
+    stands for.
+
+    "sum": a bar of the headline total above one bar per part, on one scale,
+    each labelled with its part's words. "count": as many slots as the
+    headline states, one row each; the first slots hold the items by name and
+    any slot no item fills stays empty. "steps": one labelled mark per item,
+    linked top to bottom.
     """
     items = [_item_words(item) for item in card.get("text", [])]
     name = html.escape(" ".join([card["headline"]] + items), quote=True)
@@ -257,43 +283,53 @@ def _picture(card_id, card, shape):
         parts = [int(found.group()) if found else 0
                  for found in map(NUMBER.search, items)]
         unit = 300.0 / max(whole, sum(parts), 1)
-        drawn.append(_rect(10, 8, whole * unit, False))
-        drawn.append(_label(14, 21, total.group()))
-        x = 10.0
-        for part in parts:
-            drawn.append(_rect(x, 36, part * unit - 2, True))
-            drawn.append(_label(x + 2, 66, str(part)))
-            x += part * unit
+        drawn.append(_rect(10, 6, whole * unit, False))
+        drawn.append(_label(16, 19, _short(card["headline"])))
+        y = 6 + ROW + 6
+        for part, words in zip(parts, items):
+            drawn.append(_rect(10, y, part * unit, True))
+            drawn.append(_label(16, y + 13, _short(words)))
+            y += ROW
+        height = y + 4
     elif shape == "count" and total:
         slots = int(total.group())
-        step = 300.0 / max(slots, len(items), 1)
-        for index in range(slots):
-            drawn.append(_rect(10 + index * step, 8, step - 8, False))
-        for index in range(len(items)):
-            drawn.append(_rect(10 + index * step, 36, step - 8, True))
-        drawn.append(_label(10, 72, total.group()))
+        drawn.append(_label(10, 16, _short(card["headline"])))
+        y = 26
+        for index in range(max(slots, len(items))):
+            if index < slots:
+                drawn.append(_rect(10, y, 300, index < len(items)))
+            if index < len(items):
+                drawn.append(_label(18, y + 13, _short(items[index], 46)))
+            y += ROW
+        height = y + 4
     else:
-        step = 300.0 / max(len(items), 1)
-        for index, item in enumerate(items):
-            x = 10 + index * step
-            drawn.append(_rect(x, 20, step - 16, True))
+        y = 6
+        for index, words in enumerate(items):
+            drawn.append(_rect(10, y, 300, True))
+            drawn.append(_label(18, y + 13, _short(words, 46)))
             if index + 1 < len(items):
-                drawn.append('<path d="M%.1f 29h12" stroke="currentColor"/>'
-                             % (x + step - 14))
-            numbers = " ".join(NUMBER.findall(item))
-            if numbers:
-                drawn.append(_label(x, 56, numbers))
-    return ('<svg id="pic-%s" role="img" aria-label="%s" viewBox="0 0 320 80" '
-            'width="320" height="80"><title>%s</title>%s</svg>'
-            % (html.escape(card_id, quote=True), name, name, "".join(drawn)))
+                drawn.append('<path d="M20 %dv8" stroke="currentColor"/>'
+                             % (y + 18))
+            y += ROW
+        height = y + 4
+    return _svg(card_id, name, max(height, 40), drawn)
+
+
+BLANK_WORDS = "No picture on this card"
 
 
 def _blank(card_id):
-    return ('<svg id="pic-%s" role="img" aria-label="blank frame" '
-            'viewBox="0 0 320 80" width="320" height="80">'
-            '<title>blank frame</title><rect x="1" y="1" width="318" '
-            'height="78" rx="6" fill="none" stroke="#9aa4b2"/></svg>'
-            % html.escape(card_id, quote=True))
+    """The stand-in for a card shown without a picture: a frame that says so,
+    with no word or number of the card."""
+    return ('<svg id="pic-%s" role="img" aria-label="blank frame: %s" '
+            'viewBox="0 0 %d 40" width="%d" height="40">'
+            '<title>blank frame: %s</title><rect x="1" y="1" width="%d" '
+            'height="38" rx="6" fill="none" stroke="#9aa4b2" '
+            'stroke-dasharray="4 3"/>'
+            '<text x="%d" y="25" font-size="12" text-anchor="middle" '
+            'fill="currentColor">%s</text></svg>'
+            % (html.escape(card_id, quote=True), BLANK_WORDS, WIDTH, WIDTH,
+               BLANK_WORDS, WIDTH - 2, WIDTH // 2, BLANK_WORDS))
 
 
 def make_versions(cards, assignment, shapes=None):
