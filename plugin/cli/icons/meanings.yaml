@@ -84,6 +84,11 @@ meanings:
     icon: "check-check.svg"
     shows: []
     terminal: null
+  - id: "minimize"
+    word: "minimize"
+    icon: "minimize-2.svg"
+    shows: ["plugin/obsidian/compass-review/notes.js: const minimize = iconButton("]
+    terminal: null
   - id: "passed"
     word: "passed"
     icon: "check.svg"

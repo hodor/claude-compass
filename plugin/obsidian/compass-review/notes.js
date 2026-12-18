@@ -25,7 +25,7 @@
 //   options.measure()  the page model above, read again on every view
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
-//   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
+//   options.icons      the page's data-icons map: { note, good, bad, resolved, minimize } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
@@ -813,6 +813,17 @@
       return svg;
     }
 
+    // A button that shows the meaning's icon alone, named by `ariaLabel` and with `word` as its
+    // tooltip; with no icon for the meaning it shows `word`.
+    function iconButton(meaning, word, ariaLabel, onClick, extra) {
+      const icon = iconFor(meaning);
+      const b = button(icon ? "" : word, onClick, extra);
+      if (icon) b.appendChild(icon);
+      b.setAttribute("aria-label", ariaLabel);
+      b.setAttribute("title", word);
+      return b;
+    }
+
     function withIcon(meaning, label) {
       const parts = [];
       const icon = iconFor(meaning);
@@ -1560,11 +1571,10 @@
         setKind(n, kinds.value);
         kinds.value = n.kind;
       });
-      const minimize = button("Minimize", () => {
+      const minimize = iconButton("minimize", "Minimize", "Minimize this note", () => {
         closeNote(n);
         badge.focus();
       }, "cn-minimize");
-      minimize.setAttribute("aria-label", "Minimize this note");
       const head = el("div", "cn-head");
       head.appendChild(title);
       head.appendChild(kinds);

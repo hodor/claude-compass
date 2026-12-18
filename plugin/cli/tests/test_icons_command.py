@@ -217,7 +217,7 @@ def test_list_prints_every_meaning_with_its_word():
     """Adversarial where: a list that prints ids only, truncates after the
     first block, or skips the word-only meanings leaves the person reading it
     unable to confirm the meanings are the things Compass shows; every `word:`
-    of the shipped list must appear in the output, and the list holds the 20
+    of the shipped list must appear in the output, and the list holds the 21
     meanings the first set names."""
     words = read_shipped_words()
     assert len(set(words)) >= 20, f"only {len(set(words))} distinct words"

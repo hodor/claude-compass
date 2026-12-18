@@ -1544,7 +1544,7 @@ const kit = (() => {
 const T0 = Date.UTC(2026, 0, 5, 10, 0, 0, 0);
 const isoMicro = (ms) => new Date(ms).toISOString().replace("Z", "000+00:00");
 const STAMP_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/;
-const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91" };
+const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91", minimize: "ic-minimize-91" };
 
 const LAYER_TEXT = {
   c1: "The p99 target looks too low for checkout during the sale window",
@@ -2522,6 +2522,48 @@ describe("layer: icons from the page's sprite", () => {
       assert.equal(iconsIn(bad).length, 0, `${row.name}: bad`);
       assert.ok(kit.visibleText(badgeOf(ctx, bad)).includes("Bad"), `${row.name}: the label stands alone`);
       for (const use of kit.descendants(ctx.doc.body).filter((e) => e.localName === "use")) assert.doesNotMatch(kit.useId(use), /undefined|null/, row.name);
+    }
+  });
+
+  it("draws the Minimize control of an open note as its icon alone, named and titled", () => {
+    /** Adversarial where: the word stays beside the icon, the icon replaces the accessible name, the
+     *  tooltip is lost, the icon is drawn from another meaning's symbol, or the icon button no longer
+     *  minimizes the note and hands focus back to its badge. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    addSprite(ctx);
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const thread = ensureOpen(ctx, id);
+    const minimize = buttonNamed(ctx, /^Minimize this note$/, thread);
+    assert.deepEqual(kit.descendants(minimize).filter((e) => e.localName === "use").map(kit.useId), [ICONS.minimize]);
+    assert.equal(kit.visibleText(minimize), "", "no word beside the icon");
+    assert.equal(minimize.getAttribute("title"), "Minimize");
+    assert.equal(minimize.getAttribute("type"), "button");
+    minimize.click();
+    assert.equal(threadOf(ctx, id), null, "the thread is minimized");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, id), "focus returns to the badge");
+  });
+
+  it("shows the word Minimize, still named and titled, when the page has no icon for it", () => {
+    /** Adversarial where: a page without a minimize icon gets an empty button with no name, an icon
+     *  element pointing at `#undefined`, or loses the tooltip; an empty or non-text id counts as an icon. */
+    const rows = [
+      { name: "no map", icons: undefined },
+      { name: "an empty map", icons: {} },
+      { name: "a map without minimize", icons: { note: ICONS.note, good: ICONS.good } },
+      { name: "an empty id", icons: { minimize: "" } },
+      { name: "a number as id", icons: { minimize: 7 } },
+      { name: "null as id", icons: { minimize: null } },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: { icons: row.icons } });
+      const id = writeNote(ctx, "c1", AREA.first, "words");
+      const thread = ensureOpen(ctx, id);
+      const minimize = buttonNamed(ctx, /^Minimize this note$/, thread);
+      assert.equal(kit.visibleText(minimize), "Minimize", row.name);
+      assert.equal(minimize.getAttribute("title"), "Minimize", row.name);
+      assert.deepEqual(kit.descendants(minimize).filter((e) => ["svg", "use", "img"].includes(e.localName)), [], row.name);
+      minimize.click();
+      assert.equal(threadOf(ctx, id), null, `${row.name}: the word button minimizes too`);
     }
   });
 });

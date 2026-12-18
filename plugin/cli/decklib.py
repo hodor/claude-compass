@@ -1209,7 +1209,7 @@ PART_RANK = {"overview": 0, "question": 1, "finding": 1, "constraint": 1,
 PART_WORDS = {"overview": "Overview", "question": "Question",
               "finding": "Finding", "constraint": "Constraint",
               "idea": "Idea", "sources": "Sources"}
-NOTE_ICON_MEANINGS = ("note", "good", "bad", "resolved")
+NOTE_ICON_MEANINGS = ("note", "good", "bad", "resolved", "minimize")
 SINCE_TITLE = "Since your last review"
 SINCE_PAGE_ID = "since-page"
 TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"
