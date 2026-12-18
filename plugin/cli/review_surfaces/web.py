@@ -8,8 +8,9 @@ note layer; every document has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`. An answer is written to the same review files the
 Obsidian add-on writes (`reviewlib.answer_document`). The bar carries one Done
-button that approves every document and closes the review
-(`reviewlib.finish`); it is off while Compass works on a send. The bar of a
+button that approves every document still open in this review and closes
+it (`reviewlib.finish`), leaving as it is a document a newer review lists or
+took over; it is off while Compass works on a send. The bar of a
 closed review says "Review finished" and has Done, Approve and Needs changes
 off.
 

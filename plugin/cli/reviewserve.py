@@ -27,7 +27,10 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
     POST /r/<id>/<i>/<token>/message   one message of the layer (notes, draft,
                                        send, tour, move-accepted and answer,
                                        `{"id", "choice", "text"}`, stored whole under
-                                       `answers` in the notes file), saved through
+                                       `answers` in the notes file; an answer
+                                       whose id the page holds no field for, or
+                                       whose choice no field of the page offers,
+                                       is answered 400), saved through
                                        `reviewlib` and answered
                                        `{"type": "saved", "rev"}` once the file is
                                        written and read back.
@@ -63,8 +66,9 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        token only a holder of the secret can make.
     POST /stop                         `{"secret"}` ends the service.
 
-A request whose Host is not this service's address, a POST whose Origin is not
-this service's origin, and a missing or wrong token are answered 403. A closed
+A request whose Host is not this service's address (`127.0.0.1:<port>` or
+`localhost:<port>`), a POST whose Origin is not this service's origin (the
+same two names over `http://`), and a missing or wrong token are answered 403. A closed
 review's bar and pages are served read-only, the bar saying "Review finished"
 and the page's state block carrying `finished: true`; every write to a closed
 review and its stream are answered 410. A withdrawn review, an unknown id and

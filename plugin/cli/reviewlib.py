@@ -113,10 +113,14 @@ handed on after it closes, by the next waiter.
   "text"}`, `author` being `"human"` or `"compass"` and `at` an ISO time. A
   note that Compass proposed to move also carries `proposal`, `{"card_id",
   "at"}`; the anchor changes only when the human accepts the move on the page.
-  `draft` is the text the human has typed and not yet sent. `status` is null
-  or `{"state": "working"|"done", "text", "step", "of"}`, `step` and `of`
-  being integers or null. `tour` is a list of `{"note", "text"}` steps, each
-  naming a note and holding one or two sentences. A note is open when it is
+  `draft` is the text the human has typed and not yet sent, and `draft_note`
+  the id of the note that draft replies to, absent for a draft of a new
+  note. `status` is null or `{"state": "working"|"done", "text", "step",
+  "of", "after_send"}`, `step` and `of` being integers or null and
+  `after_send` the number of the newest send taken when the status was
+  written. `tour` is a list of `{"note", "text"}` steps, each naming a note
+  and holding one or two sentences, and `tour_seen` the highest tour round
+  the human has seen. A note is open when it is
   neither resolved nor deleted and its last message is the human's.
   Every write is whole: a temporary file, then a rename. A file that is not
   yet whole JSON reads as absent. Writers of one file take turns through

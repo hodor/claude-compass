@@ -53,7 +53,7 @@ Card rules, each with its reason:
 
 Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note, and the review stays open. The human may send again, so start a new wait after each round.
 
-The page bar has a Done button. Done approves every document and closes the review, so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Done, stop waiting on the review and run no `--close`: the page already closed it. Done is off while you work on a send, so finish the round with `--progress <id> done` first.
+The page bar has a Done button. Done approves every document still open in this review and closes it (a document a newer review lists or took over is left as it is), so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Done, stop waiting on the review and run no `--close`: the page already closed it. Done is off while you work on a send, so finish the round with `--progress <id> done` first.
 
 ## Answering a send
 
