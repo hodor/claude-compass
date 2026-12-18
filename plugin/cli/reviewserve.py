@@ -667,8 +667,10 @@ class Handler(BaseHTTPRequestHandler):
             positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409}.get(refused.reason, 400), str(refused))
+        except reviewlib.LockTimeout as error:
+            raise Refusal(503, str(error))
         except reviewlib.NotesError as error:
-            raise Refusal(409, str(error))
+            raise Refusal(400, str(error))
         except OSError as error:
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})

@@ -118,6 +118,7 @@ BAR_SCRIPT = r"""
   function failure(i, result) {
     if (result && result.status === 409) say(i, "Already answered this way.");
     else if (result && result.status === 410) say(i, "This review is closed.");
+    else if (result && result.status === 503) say(i, "Not saved just now. Try again.");
     else say(i, "Not saved. Run compass review --serve.");
   }
   function answer(i, verdict) {

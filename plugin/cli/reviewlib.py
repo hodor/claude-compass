@@ -1145,6 +1145,10 @@ class NotesError(Exception):
     """A notes command that cannot be carried out; the message says why."""
 
 
+class LockTimeout(NotesError):
+    """Another writer held a turn past `LOCK_SECONDS`; nothing was written."""
+
+
 def notes_path(request_path, index):
     """The `<id>.notes.<index>.json` file beside a request file."""
     name = Path(request_path).name.replace(".request.json", f".notes.{index}.json")
@@ -1238,7 +1242,7 @@ def _turn(path):
             except OSError:
                 pass
             if time.monotonic() > deadline:
-                raise NotesError(f"{path.name} is being written by another process")
+                raise LockTimeout(f"{path.name} is being written by another process")
             time.sleep(0.02)
     try:
         yield
@@ -1665,10 +1669,28 @@ def _next_revision(request_path, index):
     return max(numbers, default=0) + 1
 
 
-def _answer_body(request, entries, word, note, stamp):
-    """The JSON body of an answer or revision file holding `entries`."""
-    return {"id": request["id"], "file": entries[0]["file"], "verdict": word, "notes": note, "at": stamp,
-            "files": entries}
+def _answer_body(request, names, positions, word, note, stamp, whole):
+    """The JSON body of an answer file for `positions`, in the shape the
+    review add-ons write: `comments` and `edited` always, `files` only when
+    the review lists several documents, and then a trimmed `note` on each entry
+    that has one, the top-level `notes` holding one `<name>: <note>` line per
+    noted entry. A whole answer (`<id>.verdict.json`) to a one-document review
+    keeps the note as `notes`; a partial answer or revision lists its entries
+    with their `index`."""
+    if whole and len(names) == 1:
+        return {"id": request["id"], "file": names[0], "verdict": word, "notes": note, "comments": [],
+                "edited": [], "at": stamp}
+    items = []
+    for i in positions:
+        item = {"file": names[i], "read": True, "verdict": word}
+        if not whole:
+            item["index"] = i
+        if note.strip():
+            item["note"] = note.strip()
+        items.append(item)
+    lines = [f"{posixpath.basename(item['file'])}: {item['note']}" for item in items if "note" in item]
+    return {"id": request["id"], "file": items[0]["file"], "verdict": word, "notes": "\n".join(lines),
+            "comments": [], "edited": [], "files": items, "at": stamp}
 
 
 def answer_document(request_path, request, position, word, note=""):
@@ -1702,21 +1724,20 @@ def answer_document(request_path, request, position, word, note=""):
             raise AnswerRefused("settled", "a newer review lists this document")
         stamp = datetime.now(timezone.utc).isoformat()
 
-        def entry(i):
-            return {"file": names[i], "read": True, "note": note, "verdict": word, "index": i}
-
         try:
             if fresh:
                 whole = not answered and len(fresh) == len(names)
                 target = (verdict_path(request_path) if whole else Path(request_path).with_name(
                     Path(request_path).name.replace(".request.json", f".verdict.{min(fresh)}.json")))
-                _write_new(target, _answer_body(request, [entry(i) for i in fresh], word, note, stamp))
+                _write_new(target, _answer_body(request, names, fresh, word, note, stamp, whole))
             for i in changed:
                 number = _next_revision(request_path, i)
+                body = _answer_body(request, names, [i], word, note, stamp, False)
+                if len(names) == 1:
+                    body["notes"] = body["files"][0].get("note", "")
                 while True:
                     try:
-                        _write_new(revision_path(request_path, i, number),
-                                   {**_answer_body(request, [entry(i)], word, note, stamp), "revision": number})
+                        _write_new(revision_path(request_path, i, number), {**body, "revision": number})
                         break
                     except FileExistsError:
                         number += 1
