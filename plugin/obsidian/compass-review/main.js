@@ -1878,17 +1878,25 @@ function unescapeAttribute(value) {
     .replace(/&amp;/g, "&");
 }
 
-// The words each answer of a page is about, by answer id: the `data-about` of the
-// fieldset that carries the id.
-function pageAnswerAbout(pageText) {
-  const about = new Map();
+// The fields of a page's answers, by answer id: the words each is about (the
+// `data-about` of its fieldset) and the values of its radio choices.
+function pageAnswerFields(pageText) {
+  const fields = new Map();
   for (const tag of pageText.matchAll(/<fieldset\b[^>]*>/gi)) {
     const id = /\bdata-answer-id="([^"]*)"/.exec(tag[0]);
     if (!id) continue;
     const words = /\bdata-about="([^"]*)"/.exec(tag[0]);
-    about.set(unescapeAttribute(id[1]), words ? unescapeAttribute(words[1]) : "");
+    const start = tag.index + tag[0].length;
+    const close = pageText.indexOf("</fieldset", start);
+    const inside = pageText.slice(start, close >= 0 ? close : pageText.length);
+    const choices = [];
+    for (const input of inside.matchAll(/<input\b[^>]*>/gi)) {
+      const value = /\bvalue="([^"]*)"/.exec(input[0]);
+      if (/\btype="radio"/i.test(input[0]) && value) choices.push(unescapeAttribute(value[1]));
+    }
+    fields.set(unescapeAttribute(id[1]), { about: words ? unescapeAttribute(words[1]) : "", choices });
   }
-  return about;
+  return fields;
 }
 
 function parseObject(text) {
@@ -3080,7 +3088,7 @@ class CompassReview extends Plugin {
     let saved = { notes: [], draft: "", status: null, tour: [], answers: {} };
     let seenRound = 0;
     let sends = 0;
-    rec.answerAbout = pageAnswerAbout(pageText);
+    rec.answerFields = pageAnswerFields(pageText);
     rec.lastText = null;
     rec.lastStatus = "null";
     rec.lastTour = "[]";
@@ -3320,7 +3328,11 @@ class CompassReview extends Plugin {
         if (choice !== null && /\s/.test(choice)) return;
         const { id, text } = data;
         const rev = Number.isInteger(data.rev) ? data.rev : null;
-        const about = (rec.answerAbout && rec.answerAbout.get(id)) || "";
+        // A page that carries answer fields is the judge of which ids exist and which choices it offers.
+        const fields = rec.answerFields && rec.answerFields.size > 0 ? rec.answerFields : null;
+        const field = fields ? fields.get(id) : null;
+        if (fields && (!field || (choice !== null && ![...fields.values()].some((held) => held.choices.includes(choice))))) return;
+        const about = field ? field.about : "";
         const at = new Date().toISOString();
         this.enqueueNotes(rec, async () => {
           const whole = await this.writeNotes(rec, (body) => {

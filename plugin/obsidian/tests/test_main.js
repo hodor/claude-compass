@@ -10531,3 +10531,36 @@ test("page: an answer message is stored in answers by id, survives other writes 
   assert.ok(pgDoc(frame).includes("newer"), "the stored answer is offered again");
   assert.ok(pgDoc(frame).includes("c-overview.g1"));
 });
+
+// ======================================================================
+// answers post-build: the add-on's file holds what the service writes
+// ======================================================================
+
+// Adversarial where: the add-on stores a field the service does not (or leaves one out), keeps a
+// choice with its padding, stores a message of the wrong shape the service refuses, or calls a
+// refused message saved.
+test("page: an answer is stored with the keys the service writes, a padded choice is trimmed and a malformed answer writes nothing", async () => {
+  const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+  await pgFromFrame(frame, { type: "answer", id: "q1", choice: " yes ", text: "words", rev: 1 });
+  await pgUntil(() => pgSavedRevs(frame).includes(1), "saved");
+  const stored = pgRead(app).answers.q1;
+  assert.deepEqual(Object.keys(stored).sort(), ["about", "at", "choice", "text"]);
+  assert.deepEqual([stored.choice, stored.text, typeof stored.about], ["yes", "words", "string"]);
+  assert.ok(!Number.isNaN(Date.parse(stored.at)), `at is not a time: ${stored.at}`);
+  await pgFromFrame(frame, { type: "answer", id: "q2", choice: "", text: "only words", rev: 2 });
+  await pgUntil(() => pgSavedRevs(frame).includes(2), "saved the empty choice");
+  assert.equal(pgRead(app).answers.q2.choice, null, "an empty choice is none");
+  const before = app.store.get(PG_NOTES);
+  const rows = {
+    "text is a number": { type: "answer", id: "q3", choice: "yes", text: 7, rev: 3 },
+    "choice is a list": { type: "answer", id: "q3", choice: ["yes"], text: "w", rev: 3 },
+    "choice has a space": { type: "answer", id: "q3", choice: "not sure", text: "w", rev: 3 },
+    "no id": { type: "answer", choice: "yes", text: "w", rev: 3 },
+    "id is a number": { type: "answer", id: 5, choice: "yes", text: "w", rev: 3 },
+  };
+  for (const [name, message] of Object.entries(rows)) {
+    await pgFromFrame(frame, message);
+    assert.equal(app.store.get(PG_NOTES), before, `${name}: the file changed`);
+  }
+  assert.ok(!pgSavedRevs(frame).includes(3), "a refused answer was called saved");
+});
