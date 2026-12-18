@@ -87,8 +87,10 @@ handed on after it closes, by the next waiter.
   request removes it.
 
 - `<id>.seen`, an empty file written by the surface beside the request when it
-  takes the request up. Its presence tells `compass review` the add-on is
-  loaded and has the request; a request without one after the
+  takes the request up. The note service (`compass review --serve`, see
+  `reviewserve`) is a surface in this sense: it writes the file on the first
+  load of one of the review's pages. Its presence tells `compass review` the
+  add-on is loaded and has the request; a request without one after the
   acknowledgement window makes the waiter print one `waiting:` line and keep
   waiting. Removing the request removes it, and
   writing a request removes every `.seen` older than `ORPHAN_SECONDS` (an
@@ -119,6 +121,14 @@ handed on after it closes, by the next waiter.
   `<id>.send.lock`. A message from
   Compass never sets `resolved` or `deleted`, and a note marked deleted stays
   in the file and is never handed on as open.
+
+- `serve.json`, beside the requests: `{"port", "pid", "secret"}`, written by
+  the note service when it binds its port (`reviewserve`). The secret is made
+  once per project and kept across restarts; a review's page address carries
+  `HMAC-SHA256(secret, review id)` as its token. `serve.lock` is held for the
+  moment a start decides whether a service already runs and binds a port.
+  Neither names a review, and no request, verdict or notes file depends on
+  them.
 
 - `<id>.send.<n>.json`, written by the surface when the human sends his
   notes on one document: `{"id", "n", "index", "file", "at"}`, `<n>` counting
