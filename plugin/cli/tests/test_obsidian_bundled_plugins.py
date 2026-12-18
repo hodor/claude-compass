@@ -252,7 +252,7 @@ def test_parameterized_state_and_current_detect_incomplete_fountain(vault):
 
 def test_doctor_states_are_read_only_and_rows_are_appended(vault, tmp_path):
     rows = doctor._review_surface_checks(vault)
-    assert [row.name for row in rows] == ["obsidian review", "vscode review", "cursor review", "obsidian fountain"]
+    assert [row.name for row in rows] == ["obsidian review", "vscode review", "cursor review", "web review", "obsidian fountain"]
     assert read_fountain_row(tmp_path / "absent").status == "OK", "an absent vault needs no repair"
     row = read_fountain_row(vault)
     assert row.status == "WARN" and "compass review --install" in row.fix
