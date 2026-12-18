@@ -4045,3 +4045,467 @@ describe("boot post-build: the host contract at its edges", () => {
     });
   });
 });
+
+// ======================================================================
+// the notes list: every note findable from the layer's toolbar
+// ======================================================================
+//
+// DOM contract of the notes list. The tests find every part by role, attribute or
+// class, never by position, and read names the way a screen reader does (`aria-label`,
+// else the visible text).
+//
+//   control   a `button` inside the element with role="toolbar" (the layer's bar),
+//             named exactly "Notes (N)", N the number of notes that are not deleted;
+//             a filter never changes N. `aria-expanded` is "false" while the list is
+//             closed and "true" while it is open; a click toggles it.
+//   panel     one element with the class "cn-notes-panel", always in the layer; it
+//             carries the `hidden` attribute while the list is closed.
+//   filters   four `button`s in the panel that are not rows, named by their first
+//             word (a count may follow it): All, Open, Unread, Resolved. The chosen
+//             one has aria-pressed="true", the others "false". All is chosen each
+//             time the layer starts. All shows every note; Open shows the notes that
+//             are not resolved; Unread the notes with an unread reply, resolved or
+//             not; Resolved the resolved notes.
+//   list      one element with role="list" in the panel; each shown note has one
+//             element with role="listitem" in it that holds its row.
+//   row       a `button` with the class "cn-notes-row" and the attribute
+//             data-row-note-id="<note id>". It never carries data-note-id (that
+//             attribute marks the badge on the page). Rows are in page order: slide
+//             order, then the top of the note's box; where a note without a slide
+//             (its content removed) sits is not fixed here.
+//             - data-state: "waiting" (the last message is yours and the note is not
+//               resolved), "replied" (the last message is Compass's and the note is
+//               not resolved), "resolved", or "removed" (the note's place is gone and
+//               it is not resolved).
+//             - data-unread="true" while a reply is unread; the attribute is absent
+//               otherwise (the same convention as the badge).
+//             - visible text holds: "Note <k>" with k the number in the badge's name
+//               ("Note k on ..."), "Slide <number>" and the card title (as the badge
+//               name gives it), the kind label (Note, Good or Bad), the state in
+//               words ("Waiting on Compass", "Compass replied", "Resolved",
+//               "Content removed") and the first words of the note's first message,
+//               cut as the badge name cuts them (eight words, then "...").
+//             - the accessible name holds the same words and "new reply" while unread.
+//             - the kind's icon is a `use` of the page's symbol for that kind, drawn
+//               by the same icon map as the badge; a missing map leaves the label.
+//   choosing  a click on a row calls options.goTo(<the note's slide id>) when the note
+//             has a slide, and opens the note (it is not toggled: an open note stays
+//             open); a note with no slide calls goTo with nothing. Unread clears.
+//   keyboard  every row is a native button in the tab order (no tabindex -1);
+//             ArrowDown and ArrowUp move the focus to the next and the previous row,
+//             and stay on the last and the first row; an arrow key never chooses.
+//   updates   the control, the rows and their states follow the layer while the list
+//             is open: a note added, deleted, replied to, written in or resolved.
+
+const nlBar = (ctx) => everything(ctx).find((e) => e.getAttribute("role") === "toolbar");
+function nlControl(ctx) {
+  const bar = nlBar(ctx);
+  assert.ok(bar, "the layer has no toolbar");
+  const found = kit.descendants(bar).find((e) => e.localName === "button" && /^Notes \(\d+\)$/.test(kit.accName(e)));
+  assert.ok(found, 'no button named "Notes (N)" in the toolbar');
+  return found;
+}
+const nlPanel = (ctx) => everything(ctx).find((e) => /(^|\s)cn-notes-panel(\s|$)/.test(e.getAttribute("class") || ""));
+function nlOpen(ctx) {
+  const control = nlControl(ctx);
+  if (control.getAttribute("aria-expanded") !== "true") control.click();
+  const panel = nlPanel(ctx);
+  assert.ok(panel && !kit.isHidden(panel), "the list did not open");
+  return panel;
+}
+function nlRows(ctx) {
+  const panel = nlPanel(ctx);
+  assert.ok(panel, "there is no notes panel");
+  return kit.descendants(panel).filter((e) => e.localName === "button" && e.hasAttribute("data-row-note-id") && !kit.isHidden(e));
+}
+const nlIds = (ctx) => nlRows(ctx).map((r) => r.getAttribute("data-row-note-id"));
+function nlRow(ctx, id) {
+  const found = nlRows(ctx).find((r) => r.getAttribute("data-row-note-id") === id);
+  assert.ok(found, `no row for note ${id} among ${nlIds(ctx).join(", ")}`);
+  return found;
+}
+const nlText = (row) => `${kit.visibleText(row)} | ${kit.accName(row)}`;
+function nlFilter(ctx, word) {
+  const panel = nlPanel(ctx);
+  assert.ok(panel, "there is no notes panel");
+  const found = kit.descendants(panel).find((e) => e.localName === "button" && !e.hasAttribute("data-row-note-id") && new RegExp(`^${word}\\b`).test(kit.accName(e)));
+  assert.ok(found, `no filter button named ${word}`);
+  return found;
+}
+const nlNumber = (ctx, id) => /^Note (\d+) on/.exec(kit.accName(badgeOf(ctx, id)))[1];
+const nlSaved = (list) => ({ saved: { notes: list, draft: "" } });
+const nlGood = (id, cardId, cardTitle, messages, flags = {}) => ({ ...cliNote(id, cardId, cardTitle, messages, flags), kind: "good" });
+const nlBad = (id, cardId, cardTitle, messages, flags = {}) => ({ ...cliNote(id, cardId, cardTitle, messages, flags), kind: "bad" });
+const nlReply = (ctx, id, text = "Compass answers", at = 1100) => ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", text, at)])] });
+
+describe("notes list: the control", () => {
+  it("is a named Notes (N) button in the toolbar whose aria-expanded follows the list", () => {
+    /** Adversarial where: the control is a div or an unnamed icon (no name for a screen reader, no Tab
+     *  stop), N counts deleted notes or is stuck at its first value, aria-expanded is missing or
+     *  disagrees with whether the list is shown, or an empty page offers no control at all. */
+    const rows = [
+      { name: "no notes", list: [], label: "Notes (0)" },
+      {
+        name: "three notes and one deleted",
+        list: [
+          cliNote("a", "c1", "Latency budget", [msg("human", "one", 0)]),
+          cliNote("b", "c2", "Rollout plan", [msg("human", "two", 1)]),
+          cliNote("c", "c3", "Cold start risk", [msg("human", "three", 2)], { resolved: true }),
+          cliNote("d", "c1", "Latency budget", [msg("human", "four", 3)], { deleted: true }),
+        ],
+        label: "Notes (3)",
+      },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: nlSaved(row.list) });
+      const control = nlControl(ctx);
+      assert.equal(control.localName, "button", row.name);
+      assert.equal(kit.accName(control), row.label, row.name);
+      assert.equal(control.getAttribute("aria-expanded"), "false", `${row.name}: closed`);
+      const closedPanel = nlPanel(ctx);
+      assert.ok(!closedPanel || kit.isHidden(closedPanel), `${row.name}: the list shows while closed`);
+      control.click();
+      assert.equal(control.getAttribute("aria-expanded"), "true", `${row.name}: open`);
+      assert.ok(!kit.isHidden(nlPanel(ctx)), `${row.name}: the list is hidden while open`);
+      control.click();
+      assert.equal(control.getAttribute("aria-expanded"), "false", `${row.name}: closed again`);
+      assert.ok(kit.isHidden(nlPanel(ctx)), `${row.name}: the list stays after closing`);
+    }
+  });
+
+  it("counts a note when it is added and stops counting it when it is deleted, with the list open", () => {
+    /** Adversarial where: N and the rows are built once at start, so a note drawn later is missing, a
+     *  deleted note stays counted and listed, or a note written while the list is open shows only
+     *  after the list is closed and opened again. */
+    const ctx = startLayer();
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (0)");
+    nlOpen(ctx);
+    const a = writeNote(ctx, "c1", AREA.first, "first words");
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (1)");
+    const b = writeNote(ctx, "c2", AREA.c2text, "second words");
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (2)");
+    assert.deepEqual(nlIds(ctx).slice().sort(), [a, b].sort());
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, a)).click();
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (1)");
+    assert.deepEqual(nlIds(ctx), [b]);
+    assert.equal(nlControl(ctx).getAttribute("aria-expanded"), "true", "the list stays open through the changes");
+  });
+});
+
+describe("notes list: what the list holds", () => {
+  it("holds every note that is not deleted and none that is", () => {
+    /** Adversarial where: the list is built from every saved note, so a deleted note (its words and its
+     *  slide) still reads in it, or it drops a resolved note, a note whose reply Compass wrote last, or
+     *  a note with no place. */
+    const ctx = startLayer({
+      options: nlSaved([
+        cliNote("waiting", "c1", "Latency budget", [msg("human", "still waiting words", 0)]),
+        cliNote("replied", "c2", "Rollout plan", [msg("human", "asked this", 1), msg("compass", "answered that", 2)]),
+        cliNote("resolved", "c3", "Cold start risk", [msg("human", "settled words", 3)], { resolved: true }),
+        cliNote("removed", "gone-card", "Old card", [msg("human", "orphan words", 4)]),
+        cliNote("buried", "c1", "Latency budget", [msg("human", "buried words", 5)], { deleted: true }),
+        cliNote("buried-resolved", "c3", "Cold start risk", [msg("human", "buried resolved words", 6)], { deleted: true, resolved: true }),
+      ]),
+    });
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx).slice().sort(), ["removed", "replied", "resolved", "waiting"]);
+    assert.doesNotMatch(kit.visibleText(nlPanel(ctx)), /buried/);
+  });
+
+  it("keeps slide order and then the top of the slide, also after ten slides are inserted before the notes", () => {
+    /** Adversarial where: rows follow the order the notes were written (or saved), sort by card instead
+     *  of by the top of the mark, sort slide ids as text, or take the slide number once at start so
+     *  an inserted slide leaves the rows in the old order or with the old number. */
+    const ctx = startLayer();
+    ctx.layer.viewSlide("s2");
+    const late = writeNote(ctx, "c3", AREA.c3text, "on the second slide");
+    ctx.layer.viewSlide("s1");
+    const low = writeNote(ctx, "c1", { x: 100, y: 300, w: 80, h: 20 }, "low on the card");
+    const high = writeNote(ctx, "c1", { x: 100, y: 30, w: 80, h: 20 }, "high on the card");
+    const mid = writeNote(ctx, "c2", AREA.c2text, "on the lower card");
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx), [high, low, mid, late], "before the insert");
+    assert.match(nlText(nlRow(ctx, high)), /\bSlide 1\b/);
+    assert.match(nlText(nlRow(ctx, late)), /\bSlide 2\b/);
+
+    const fillers = Array.from({ length: 10 }, (_, i) => fillerSlide(`f${i + 1}`, i + 1));
+    const revised = { slides: [...fillers, ...clone(layerPage().slides)] };
+    revised.slides.forEach((s, i) => { s.number = i + 1; });
+    ctx.page = revised;
+    ctx.layer.refresh();
+    assert.deepEqual(nlIds(ctx), [high, low, mid, late], "after ten slides are inserted before");
+    assert.match(nlText(nlRow(ctx, high)), /\bSlide 11\b/);
+    assert.match(nlText(nlRow(ctx, mid)), /\bSlide 11\b/);
+    assert.match(nlText(nlRow(ctx, late)), /\bSlide 12\b/);
+    assert.doesNotMatch(nlText(nlRow(ctx, high)), /\bSlide 1\b/, "the old slide number");
+  });
+
+  it("names each note's number, slide, card, kind, state and first words", () => {
+    /** Adversarial where: a row names the note by colour or position only, takes the kind or the state
+     *  of another note, shows the whole first message, leaves the slide or card out, numbers the note
+     *  differently from its badge, or draws no icon of the kind beside the label. */
+    const longWords = "the p99 target looks too low for the sale " + Array.from({ length: 36 }, (_, i) => `word${i}`).join(" ");
+    const ctx = startLayer({
+      options: {
+        icons: ICONS,
+        ...nlSaved([
+          cliNote("a", "c1", "Latency budget", [msg("human", longWords, 0)]),
+          nlGood("b", "c2", "Rollout plan", [msg("human", "Ten percent is fine", 1), msg("compass", "agreed, shipping it", 2)]),
+          nlBad("c", "c3", "Cold start risk", [msg("human", "cold cache doubles it", 3), msg("compass", "fixed", 4)], { resolved: true }),
+        ]),
+      },
+    });
+    addSprite(ctx);
+    nlOpen(ctx);
+    const table = [
+      { id: "a", slide: "Slide 1", card: "Latency budget", kind: "Note", state: "waiting", words: /Waiting on Compass/i, first: "the p99 target looks too low for the", icon: ICONS.note },
+      { id: "b", slide: "Slide 1", card: "Rollout plan", kind: "Good", state: "replied", words: /Compass replied/i, first: "Ten percent is fine", icon: ICONS.good },
+      { id: "c", slide: "Slide 2", card: "Cold start risk", kind: "Bad", state: "resolved", words: /Resolved/i, first: "cold cache doubles it", icon: null },
+    ];
+    for (const row of table) {
+      const el = nlRow(ctx, row.id);
+      const text = nlText(el);
+      assert.equal(el.getAttribute("data-state"), row.state, row.id);
+      assert.match(text, new RegExp(`\\bNote ${nlNumber(ctx, row.id)}\\b`), `${row.id}: the number of its badge`);
+      assert.match(text, new RegExp(`\\b${row.slide}\\b`), `${row.id}: slide`);
+      assert.ok(text.includes(row.card), `${row.id}: card in ${text}`);
+      assert.ok(text.includes(row.kind), `${row.id}: kind label in ${text}`);
+      assert.match(text, row.words, `${row.id}: state in words`);
+      assert.ok(text.includes(row.first), `${row.id}: first words in ${text}`);
+      if (row.icon) assert.ok(kit.descendants(el).some((e) => e.localName === "use" && kit.useId(e) === row.icon), `${row.id}: the ${row.kind} icon`);
+    }
+    assert.ok(nlText(nlRow(ctx, "a")).includes("..."), "a cut message ends in an ellipsis");
+    assert.ok(!nlText(nlRow(ctx, "a")).includes("word35"), "the whole first message is in the row");
+  });
+
+  it("reads content removed for a note whose place is gone, and a missing title never shows as undefined", () => {
+    /** Adversarial where: a note whose card left the page keeps its old state words or draws "Slide
+     *  undefined" and "null" for the slide and the card, a note saved with no card title (or on a card
+     *  whose title is empty) leaves a hole or the word undefined in the row, or choosing such a row
+     *  calls goTo with nothing and throws. */
+    const bare = { id: "bare", kind: "note", anchor: { card_id: "lost-card", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "no title was saved", 2)] };
+    const page = layerPage();
+    page.slides[0].cards.push(makeCard("c9", "", "A card whose heading is empty so it has no title", { box: { x: 0, y: 1400, w: 700, h: 200 } }));
+    const ctx = startLayer({
+      page,
+      options: nlSaved([
+        cliNote("gone", "old-card", "Old card", [msg("human", "words of the removed card", 0)]),
+        bare,
+        cliNote("untitled", "c9", "", [msg("human", "on the empty title", 3)]),
+      ]),
+    });
+    nlOpen(ctx);
+    const gone = nlRow(ctx, "gone");
+    assert.equal(gone.getAttribute("data-state"), "removed");
+    assert.match(nlText(gone), /content removed/i);
+    assert.ok(nlText(gone).includes("Old card"), "the card title saved with the note");
+    assert.ok(nlText(gone).includes("words of the removed card"));
+    assert.match(nlText(nlRow(ctx, "bare")), /content removed/i);
+    assert.ok(nlText(nlRow(ctx, "bare")).includes("no title was saved"));
+    for (const id of ["gone", "bare", "untitled"]) {
+      assert.doesNotMatch(nlText(nlRow(ctx, id)), /undefined|null|NaN|Slide 0\b/, `${id}: ${nlText(nlRow(ctx, id))}`);
+    }
+    assert.match(nlText(nlRow(ctx, "untitled")), /\bSlide 1\b/, "a placed note still names its slide");
+    for (const id of ["gone", "bare"]) {
+      assert.doesNotThrow(() => nlRow(ctx, id).click(), `${id}: choosing a removed note`);
+      assert.ok(ctx.goToLog.every((slideId) => typeof slideId === "string" && slideId !== ""), `goTo got ${JSON.stringify(ctx.goToLog)}`);
+      assert.equal(badgeOf(ctx, id).getAttribute("aria-expanded"), "true", `${id}: the note opens`);
+      nlOpen(ctx);
+    }
+  });
+});
+
+describe("notes list: unread replies and choosing a note", () => {
+  it("marks a note with an unread reply, also a resolved one, and clears the mark when the note opens", () => {
+    /** Adversarial where: the mark is drawn from the first message and never changes, a resolved note
+     *  loses it, opening the note from the page leaves it on the row, a reply to a note whose thread
+     *  is open is marked, or the row's name does not say there is a new reply. */
+    const ctx = startLayer({
+      options: nlSaved([
+        cliNote("quiet", "c1", "Latency budget", [msg("human", "no reply here", 0)]),
+        cliNote("fresh", "c2", "Rollout plan", [msg("human", "asked", 1)]),
+        cliNote("closed", "c3", "Cold start risk", [msg("human", "was settled", 2)], { resolved: true }),
+      ]),
+    });
+    nlReply(ctx, "fresh");
+    nlReply(ctx, "closed", "one more thing after resolving", 1101);
+    nlOpen(ctx);
+    const unread = (id) => nlRow(ctx, id).getAttribute("data-unread");
+    assert.equal(unread("fresh"), "true");
+    assert.equal(unread("closed"), "true", "a resolved note with an unread reply");
+    assert.equal(nlRow(ctx, "closed").getAttribute("data-state"), "resolved");
+    assert.equal(unread("quiet"), null);
+    assert.match(kit.accName(nlRow(ctx, "fresh")), /new reply/i);
+    assert.doesNotMatch(kit.accName(nlRow(ctx, "quiet")), /new reply/i);
+
+    nlRow(ctx, "fresh").click();
+    nlOpen(ctx);
+    assert.equal(unread("fresh"), null, "choosing the row clears the mark");
+    assert.equal(badgeOf(ctx, "fresh").getAttribute("data-unread"), null);
+    assert.equal(unread("closed"), "true", "another note keeps its mark");
+    badgeOf(ctx, "closed").click();
+    assert.equal(unread("closed"), null, "opening the note from its badge clears the row's mark");
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (3)");
+  });
+
+  it("goes to the slide of the chosen note and opens it, and leaves an open note open", () => {
+    /** Adversarial where: choosing a row opens the thread but stays on the slide in view (the thread
+     *  stays hidden), calls goTo with the slide's title or number instead of its id, goes to the
+     *  slide and leaves the note closed, or toggles an open note shut like a click on its badge. */
+    const ctx = startLayer({
+      options: nlSaved([
+        cliNote("here", "c1", "Latency budget", [msg("human", "on the slide in view", 0)]),
+        cliNote("there", "c3", "Cold start risk", [msg("human", "on the second slide", 1)]),
+      ]),
+    });
+    nlOpen(ctx);
+    nlRow(ctx, "there").click();
+    assert.deepEqual(ctx.goToLog, ["s2"], "goTo got the id of the slide");
+    assert.equal(ctx.currentSlide, "s2");
+    assert.ok(threadOf(ctx, "there"), "the thread of the chosen note shows");
+    assert.equal(expanded(ctx, "there"), "true");
+
+    nlOpen(ctx);
+    nlRow(ctx, "here").click();
+    assert.equal(ctx.goToLog[ctx.goToLog.length - 1], "s1");
+    assert.ok(threadOf(ctx, "here"), "the thread of the note on the first slide shows");
+
+    nlOpen(ctx);
+    nlRow(ctx, "here").click();
+    assert.equal(expanded(ctx, "here"), "true", "choosing the row of an open note keeps it open");
+    assert.ok(ctx.goToLog.every((slideId) => slideId === "s1" || slideId === "s2"), JSON.stringify(ctx.goToLog));
+  });
+});
+
+describe("notes list: filters", () => {
+  it("shows all, open, unread or resolved notes, in page order, with the choice in aria-pressed", () => {
+    /** Adversarial where: the Unread filter shows every note with a message from Compass (read or not),
+     *  drops a resolved note that has an unread reply, Open keeps a resolved note, a filter reorders
+     *  the rows, the pressed state stays on All, or a filter with no match throws or leaves old rows. */
+    const ctx = startLayer({
+      options: nlSaved([
+        cliNote("a", "c1", "Latency budget", [msg("human", "waiting for Compass", 0)]),
+        cliNote("b", "c2", "Rollout plan", [msg("human", "asked", 1)]),
+        cliNote("c", "c3", "Cold start risk", [msg("human", "settled and read", 2), msg("compass", "done", 3)], { resolved: true }),
+        cliNote("d", "c1", "Latency budget", [msg("human", "settled", 4)], { resolved: true }),
+      ]),
+    });
+    nlReply(ctx, "b");
+    nlReply(ctx, "d", "a late word after resolving", 1101);
+    nlOpen(ctx);
+    const all = nlIds(ctx);
+    assert.deepEqual(all.slice().sort(), ["a", "b", "c", "d"]);
+    assert.equal(nlFilter(ctx, "All").getAttribute("aria-pressed"), "true", "All is chosen on open");
+    const inOrder = (ids) => all.filter((id) => ids.includes(id));
+
+    nlFilter(ctx, "Unread").click();
+    assert.deepEqual(nlIds(ctx), inOrder(["b", "d"]), "unread");
+    assert.equal(nlFilter(ctx, "Unread").getAttribute("aria-pressed"), "true");
+    assert.equal(nlFilter(ctx, "All").getAttribute("aria-pressed"), "false");
+
+    nlFilter(ctx, "Resolved").click();
+    assert.deepEqual(nlIds(ctx), inOrder(["c", "d"]), "resolved");
+
+    nlFilter(ctx, "Open").click();
+    const open = nlIds(ctx);
+    assert.ok(open.includes("a"), "a note waiting on Compass is open");
+    assert.ok(!open.includes("c") && !open.includes("d"), `a resolved note is not open: ${open}`);
+
+    nlFilter(ctx, "All").click();
+    assert.deepEqual(nlIds(ctx), all, "all again");
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (4)", "a filter never changes N");
+
+    badgeOf(ctx, "b").click();
+    badgeOf(ctx, "d").click();
+    nlFilter(ctx, "Unread").click();
+    assert.deepEqual(nlIds(ctx), [], "no unread note is left");
+    assert.equal(kit.accName(nlControl(ctx)), "Notes (4)");
+  });
+});
+
+describe("notes list: keyboard and updates", () => {
+  it("puts every row, filter and the control in the tab order and moves between rows with the arrow keys", () => {
+    /** Adversarial where: rows are divs or carry tabindex -1 so Tab cannot reach them, an arrow key
+     *  does nothing, runs off the first or the last row and drops the focus, or chooses the row it
+     *  moves to (calls goTo or opens a thread). */
+    const ctx = startLayer({
+      options: nlSaved([
+        cliNote("a", "c1", "Latency budget", [msg("human", "one", 0)]),
+        cliNote("b", "c2", "Rollout plan", [msg("human", "two", 1)]),
+        cliNote("c", "c3", "Cold start risk", [msg("human", "three", 2)]),
+      ]),
+    });
+    nlOpen(ctx);
+    const rows = nlRows(ctx);
+    assert.equal(rows.length, 3);
+    for (const stop of [nlControl(ctx), nlFilter(ctx, "All"), nlFilter(ctx, "Open"), nlFilter(ctx, "Unread"), nlFilter(ctx, "Resolved"), ...rows]) {
+      assert.ok(!kit.isHidden(stop) && stop.tabIndex >= 0, `not in the tab order: ${kit.accName(stop)}`);
+      stop.focus();
+      assert.equal(ctx.doc.activeElement, stop, `cannot take focus: ${kit.accName(stop)}`);
+    }
+    rows[0].focus();
+    kit.key(ctx.doc.activeElement, "ArrowDown");
+    assert.equal(ctx.doc.activeElement, rows[1], "down to the second row");
+    kit.key(ctx.doc.activeElement, "ArrowDown");
+    assert.equal(ctx.doc.activeElement, rows[2], "down to the third row");
+    kit.key(ctx.doc.activeElement, "ArrowDown");
+    assert.equal(ctx.doc.activeElement, rows[2], "down from the last row stays on it");
+    kit.key(ctx.doc.activeElement, "ArrowUp");
+    assert.equal(ctx.doc.activeElement, rows[1], "up to the second row");
+    rows[0].focus();
+    kit.key(ctx.doc.activeElement, "ArrowUp");
+    assert.equal(ctx.doc.activeElement, rows[0], "up from the first row stays on it");
+    assert.deepEqual(ctx.goToLog, [], "an arrow key chose a row");
+    assert.equal(openThreads(ctx).length, 0, "an arrow key opened a note");
+  });
+
+  it("follows a reply, a message and a resolve in the open list", () => {
+    /** Adversarial where: the row's state is read once, so a reply from Compass leaves "waiting", the
+     *  next message of yours leaves "replied", or resolving the note from its thread leaves the row
+     *  in the old state (and in the Open filter). */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", [msg("human", "first", 0)])]) });
+    nlOpen(ctx);
+    const state = () => nlRow(ctx, "a").getAttribute("data-state");
+    assert.equal(state(), "waiting");
+    nlReply(ctx, "a");
+    assert.equal(state(), "replied");
+    assert.equal(nlRow(ctx, "a").getAttribute("data-unread"), "true");
+    ctx.layer.say("a", "thank you");
+    assert.equal(state(), "waiting", "a new message of yours");
+    buttonNamed(ctx, /^Resolve$/, ensureOpen(ctx, "a")).click();
+    assert.equal(state(), "resolved");
+    nlFilter(ctx, "Open").click();
+    assert.deepEqual(nlIds(ctx), [], "a resolved note leaves the Open filter");
+    assert.equal(nlControl(ctx).getAttribute("aria-expanded"), "true");
+  });
+});
+
+describe("notes list: on the booted page", () => {
+  it("shows the control on a booted page and goes to the slide of the chosen note through the page's deckGoTo", () => {
+    /** Adversarial where: the list works only through mount with a stand-in goTo, so the page script
+     *  boot wires (the browser and Obsidian alike) has no control, counts the wrong notes, or calls
+     *  the page's own navigation with something other than the slide's id. */
+    const state = JSON.stringify({
+      saved: {
+        notes: [
+          { id: "f", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "about the finding", 0)] },
+          { id: "o", kind: "note", anchor: { card_id: "c-overview", card: "Overview", quote: "" }, resolved: false, deleted: false, messages: [msg("human", "about the overview", 1)] },
+        ],
+        draft: "",
+      },
+      sends: 0,
+    });
+    withBootedPage({ state }, (ctx) => {
+      const control = bootButton(ctx, /^Notes \(2\)$/);
+      assert.ok(control, 'the booted page has no "Notes (2)" button');
+      assert.equal(control.getAttribute("aria-expanded"), "false");
+      control.click();
+      const panel = bootDescendants(ctx).find((e) => /(^|\s)cn-notes-panel(\s|$)/.test(e.getAttribute("class") || ""));
+      assert.ok(panel && !kit.isHidden(panel), "the list did not open");
+      const rows = kit.descendants(panel).filter((e) => e.localName === "button" && e.hasAttribute("data-row-note-id"));
+      assert.deepEqual(rows.map((r) => r.getAttribute("data-row-note-id")), ["o", "f"], "the overview slide comes before the finding slide");
+      rows[1].click();
+      assert.deepEqual(ctx.goTo, ["slide-c-finding"]);
+    });
+  });
+});
