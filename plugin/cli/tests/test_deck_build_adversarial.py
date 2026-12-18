@@ -116,7 +116,7 @@ def starting_page(tmp_path_factory):
             "tree": parse_page(read_html(proj))}
 
 
-# ------------------------------------------------- refused page shapes
+# ------------------------------------ slide list, guesses, the first slide
 
 
 def test_the_slide_list_needs_no_scrollbar_to_reach_slide_thirty(

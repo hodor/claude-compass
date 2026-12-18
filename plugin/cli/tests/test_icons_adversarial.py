@@ -1,9 +1,11 @@
-"""Adversarial tests for the meaning list, its loader and the icon file check,
-aimed at what the implementation does and the spec did not spell out.
+"""Adversarial tests for the meaning list, its loader and the icon file check.
 
-Adversarial themes: a shipped list that drifts from the plan (a meaning
+The expected meanings, places and terminal characters below (`PLAN_*`) are
+the meaning table the icon module ships.
+
+Adversarial themes: a shipped list that drifts from that table (a meaning
 missing or extra, a place that no longer points at the text it names, a
-terminal character on a meaning the plan gives none), a loader that turns a
+terminal character on a meaning the table gives none), a loader that turns a
 file it cannot read into an empty list instead of a refusal, an icon path
 that leaves the icon folder or matches only on a case-insensitive disk, a
 list command that ends in a traceback on a list `load` accepted, an SVG check
@@ -13,7 +15,7 @@ declaration it cannot decode, and command output that carries an absolute
 path from the person's disk.
 
 Lists and SVG files are written under `tmp_path`; the shipped list is read
-only by the tests that pin it against the plan. Tests that point the
+only by the tests that pin it against the table. Tests that point the
 commands at a temporary list or icon folder do so by replacing
 `iconlib.DEFAULT_LIST` and `iconlib.ICONS_DIR` for the one test.
 """
@@ -62,7 +64,7 @@ def place(path, snippet):
     return f"{path}: {snippet}"
 
 
-# (meaning word, place, text the plan quotes at that place)
+# (meaning word, place, text the table quotes at that place)
 PLAN_PLACES = [
     ("review", place(f"{OBSIDIAN}/main.js", 'review: "compass-circle-check"'), "circle-check"),
     ("review", place(f"{VSCODE}/package.json", '"icon": "media/icon.svg"'), "media/icon.svg"),
@@ -144,7 +146,7 @@ def read_place_line(place):
 def test_shipped_list_names_exactly_the_plan_meanings():
     """Adversarial where: a list with 19 or 21 icon meanings, a word-only
     meaning promoted to an icon (or an icon meaning demoted to a word), or a
-    plan meaning renamed, so a place downstream asks for a meaning the list
+    table meaning renamed, so a place downstream asks for a meaning the list
     does not hold."""
     entries = read_shipped_entries()
     with_icon = {e["word"] for e in entries if e.get("icon")}
@@ -157,7 +159,7 @@ def test_shipped_list_names_exactly_the_plan_meanings():
 def test_shipped_places_name_real_lines_that_carry_the_planned_text():
     """Adversarial where: a place whose snippet no longer resolves, resolves
     to a line with other text, or whose file is gone, so a reader who jumps
-    there finds nothing of the meaning. Each row is one place the plan quotes."""
+    there finds nothing of the meaning. Each row is one place the table quotes."""
     by_word = {e["word"]: e for e in read_shipped_entries()}
     problems = []
     for word, place, anchor in PLAN_PLACES:
@@ -176,7 +178,7 @@ def test_every_listed_place_is_a_real_line_of_a_repo_file():
     """Adversarial where: a place with a backslash path, an absolute path, a
     missing file or a snippet that is absent or ambiguous, which no editor
     can open; checks every
-    place of every meaning, not only those the plan quotes."""
+    place of every meaning, not only those the table quotes."""
     problems = []
     for entry in read_shipped_entries():
         for place in entry.get("shows", []):
@@ -188,7 +190,7 @@ def test_every_listed_place_is_a_real_line_of_a_repo_file():
 
 
 def test_needs_changes_shows_wherever_approved_shows_a_verdict():
-    """Adversarial where: the plan puts needs changes "in the same places" as
+    """Adversarial where: the table puts needs changes "in the same places" as
     approved (the verdict buttons, the sent mark in both add-ons); a list
     that gives it only the button and the decision row leaves the sent mark
     of both add-ons without its icon."""
@@ -203,7 +205,7 @@ def test_needs_changes_shows_wherever_approved_shows_a_verdict():
 
 
 def test_terminal_characters_exist_only_where_the_plan_gives_them():
-    """Adversarial where: a terminal character on a meaning the plan keeps as
+    """Adversarial where: a terminal character on a meaning the table keeps as
     an icon or a word (so doctor starts printing it), a terminal entry with no
     plain fallback, or a fallback that is not plain ASCII and so fails on the
     console the fallback exists for."""

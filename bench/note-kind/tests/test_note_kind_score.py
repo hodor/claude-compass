@@ -179,7 +179,7 @@ def test_an_idea_called_research_in_either_run_fails_and_is_named(bad_run):
 
 def test_research_calls_on_instructions_and_corrections_do_not_fail_the_rule():
     """Adversarial where: the rule is widened to every non-research note, which
-    fails methods the plan accepts; the cost shows only in the measures."""
+    fails methods the pass rule accepts; the cost shows only in the measures."""
     score = load_module("score")
     gold = build_gold()
     runs = [build_calls(s1="research"), build_calls(c1="research", c2="research")]

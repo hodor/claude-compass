@@ -1142,7 +1142,7 @@ class CardIcons(unittest.TestCase):
 
 
 
-# ---- post-build probes for the VS Code icon work: a damaged icon file, a hostile one, the page
+# ---- the VS Code icons: a damaged icon file, a hostile one, the page
 # policy, colour, reading order, the counts, and the package as a whole ----
 
 ALLOWED_ICON_TAGS = {"svg", *SHAPE_TAGS}

@@ -1,7 +1,7 @@
 """Tests for `compass deck build` and `compass deck cards`: the review page a
 card list produces, and the card list a page stores.
 
-Card list shape these tests fix (the builder is handed it):
+Card list shape these tests fix:
 
     {"record": ".compass/plans/page.md",      path relative to the project
      "title": "Cache layout study",

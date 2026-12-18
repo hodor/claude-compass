@@ -8505,8 +8505,8 @@ describe("icons adversarial: the generated region of main.js", () => {
 
 // Adversarial where: the icon rules fix a colour or a pixel size, let a long
 // word squeeze the icon to nothing, place its gap on a physical side that is the
-// wrong side in right-to-left text, or the old dot rules stay while nothing
-// draws them.
+// wrong side in right-to-left text, or a `compass-dot` rule stays in the
+// stylesheet though nothing draws a dot.
 describe("icons adversarial: the stylesheet of the icons", () => {
   const rules = [...STYLES_TEXT.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
   const iconRules = rules.filter((r) => /\.compass-icon\b/.test(r.selector));
@@ -8542,7 +8542,7 @@ describe("icons adversarial: the stylesheet of the icons", () => {
     });
   });
 
-  test("icons adversarial: the status icon colours cover every status the add-on draws, and the old dot is gone", () => {
+  test("icons adversarial: the status icon colours cover every status the add-on draws, and no compass-dot rule is left", () => {
     const label = /const STATUS_LABEL = \{([\s\S]*?)\};/.exec(ICON_SOURCE);
     assert.ok(label, "fixture error: STATUS_LABEL");
     const used = [...label[1].matchAll(/(\w+):/g)].map((m) => m[1]);
@@ -8599,7 +8599,7 @@ describe("icons adversarial: states that keep words only get no icon", () => {
 // `notes.js`, and the state of the page's notes file), a `sandbox` of
 // `allow-scripts` without `allow-same-origin`, and no `src`.
 //
-// Contract these tests fix where the plan leaves it open:
+// Contract these tests fix:
 //   - The page is the listed document at position `i`; its notes live in
 //     `<id>.notes.<i>.json` and a send it makes in `<id>.send.<n>.json`, both
 //     naming the page as `file` and `i` as `index`.

@@ -1,7 +1,7 @@
 """Adversarial tests for `compass icons build` that read the built behaviour.
 
-Where `test_icons_build.py` pins the plan's promises on a synthetic icon set,
-these tests attack what the implementation had to decide for itself: how a
+Where `test_icons_build.py` pins the build's stated behaviour on a synthetic
+icon set, these tests attack what the implementation decides for itself: how a
 path's numbers are scaled and written back, how the generated region is cut
 out of the hand-written add-on, what happens when an output cannot be
 written, how the licence text is put inside an XML comment and a JavaScript

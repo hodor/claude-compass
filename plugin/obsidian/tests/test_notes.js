@@ -2536,7 +2536,7 @@ describe("layer: loading", () => {
 });
 
 // ======================================================================
-// Layer adversarial tests: the open items of the build, loss of information,
+// Layer adversarial tests: thread placement and round status, loss of information,
 // hostile input, lifecycle, the tour, pointer gestures, keyboard and icons.
 // ======================================================================
 
@@ -2561,8 +2561,8 @@ const HOSTILE = '<img src=x onerror="alert(1)"></script><script>alert(2)</script
 const DONE_STATUS = { state: "done", text: "Ready", step: null, of: null };
 const WORKING_STATUS = { state: "working", text: "Reading", step: null, of: null };
 
-// ---- the open items the builder reported ----
-describe("layer adversarial: the open items of the build", () => {
+// ---- thread placement, round status and unread flags ----
+describe("layer adversarial: thread placement, round status and unread flags", () => {
   it("keeps a thread inside the layer when its mark sits at the right edge", () => {
     /** Adversarial where: a thread is placed at its mark's left edge with a fixed width, so a mark near
      *  the right edge of the page puts the text field off the screen where it cannot be read or typed in. */

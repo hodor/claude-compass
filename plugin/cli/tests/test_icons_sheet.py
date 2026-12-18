@@ -18,9 +18,8 @@ Contract pinned here (TASK-615):
 - The page is one self-contained file: no network address, no sibling file,
   no `<table>`, a dark half that is dark, no absolute path, no em or en dash.
 
-Page markup the tests rely on (the plan names none, so the builder takes
-these from here): each drawn icon is an `<svg>` carrying `data-icon` (the
-meaning id), `data-size`, `data-scale` (`1` or `2`), `width` and `height`
+Page markup the tests rely on: each drawn icon is an `<svg>` carrying
+`data-icon` (the meaning id), `data-size`, `data-scale` (`1` or `2`), `width` and `height`
 equal to size times scale, `aria-hidden="true"`, and a `<use href="#id">`;
 each half is an element with `data-theme="light"` or `data-theme="dark"`
 holding one element with `data-contrast` (the ratio to two decimals),

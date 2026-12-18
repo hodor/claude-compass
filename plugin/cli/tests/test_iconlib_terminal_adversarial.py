@@ -1,6 +1,6 @@
-"""Post-build tests for the terminal place of the icon set: the branches
-`iconlib.is_utf8_terminal`, `iconlib.mark` and `doctor._format_table` contain
-that the task text never named.
+"""Adversarial tests for the terminal place of the icon set: the edge
+branches of `iconlib.is_utf8_terminal`, `iconlib.mark` and
+`doctor._format_table`.
 
 Adversarial themes: a stream whose `isatty` or `encoding` misbehaves in a way
 the gate does not catch, an encoding name that only a codec lookup recognises

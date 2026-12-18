@@ -1,8 +1,8 @@
 """Adversarial tests for the web seam of `iconlib` and `compass icons sheet`,
-aimed at what the implementation does and the task text did not spell out.
+aimed at the choices the implementation makes for itself.
 
-Adversarial themes: a page frame that is light where a
-light page is refused; a guess sitting that ends in a download no command reads; a
+Adversarial themes: a page frame that is light around a dark half, where
+only the light half may be light; a guess sitting that ends in a download no command reads; a
 sprite that is missing, empty or older than the svg folder and is embedded
 anyway; hostile words and ids that break out of an attribute; a guess page
 that carries the answer key in an attribute; a shuffle that is the list
@@ -286,9 +286,9 @@ def rule_colour(rules, selector, prop, variables, inherit=None):
 
 
 def test_page_frame_is_dark_and_only_the_light_half_is_light():
-    """Adversarial where: a page with a white background is refused;
-    a body, heading, intro or save bar left light grey or white around the
-    two halves puts a light page around the dark half. The body background
+    """Adversarial where: a body, heading, intro or save bar left light grey
+    or white around the two halves puts a light page around the dark half.
+    The body background
     must be dark, the heading and intro readable on it (4.5 to 1), the save
     bar (when styled) dark, and only the half named light may be light."""
     page = iconlib.build_sheet(guess=True)

@@ -1,5 +1,5 @@
 """Adversarial tests for the notes that travel through the review files,
-written against the finished commands rather than the task text.
+aimed at how the commands behave under races, failures and hostile input.
 
 Themes: writers racing and dying (a crashed writer's lock and temporary file,
 twenty mixed writers), a command that fails half way and leaves part of its
