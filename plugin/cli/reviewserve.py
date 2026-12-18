@@ -58,7 +58,7 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
     POST /r/<id>/<token>/open          `{"document"}`: the record of that listed
                                        position opens through `launch_editor` and
                                        is answered `{"type": "opened"}`. A document
-                                       is named by its position, never by a path.
+                                       is named by its position.
     GET  /ping                         `{"service", "proof"}`, the proof being a
                                        token only a holder of the secret can make.
     POST /stop                         `{"secret"}` ends the service.
@@ -67,14 +67,14 @@ A request whose Host is not this service's address, a POST whose Origin is not
 this service's origin, and a missing or wrong token are answered 403. A closed
 review's bar and pages are served read-only, the bar saying "Review finished"
 and the page's state block carrying `finished: true`; every write to a closed
-review and its stream are answered 410. A withdrawn review, an unknown id and an index that is
-no `.html` document are answered 404, and an index that is not a number 400. A
-verdict or open body that is not a JSON object of its own keys, names a document
-that is not a whole number, or gives a verdict that is not `approved` or
-`changes` is answered 400, and a `changes` with no note too; a position past the
-last document is answered 404.
-Every answer carries `Cache-Control: no-store` and `Referrer-Policy:
-no-referrer` and none carries a CORS header.
+review and its stream are answered 410. A withdrawn review, an unknown id and
+an index that is no `.html` document are answered 404, and an index that is not
+a number 400. A verdict or open body that is not a JSON object of its own keys,
+names a document that is not a whole number, or gives a verdict that is not
+`approved` or `changes` is answered 400, and a `changes` with no note too; a
+position past the last document is answered 404. Every answer carries
+`Cache-Control: no-store` and `Referrer-Policy: no-referrer` and none carries a
+CORS header.
 """
 
 import contextlib
@@ -478,8 +478,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
-    # -- answers ----------------------------------------------------------
-
     def answer(self, status, body, content_type="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         self.send_response(status)
@@ -517,8 +515,6 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(400, "the body ended early")
         return data
 
-    # -- checks -----------------------------------------------------------
-
     def check_host_and_origin(self, post):
         port = self.server.service.port
         hosts = self.headers.get_all("Host") or []
@@ -528,8 +524,6 @@ class Handler(BaseHTTPRequestHandler):
             origins = self.headers.get_all("Origin") or []
             if len(origins) != 1 or origins[0].lower() not in (f"http://{HOST}:{port}", f"http://localhost:{port}"):
                 raise Refusal(403, "a post must come from this service's own page")
-
-    # -- verbs ------------------------------------------------------------
 
     def handle_verb(self, verb):
         self.body_taken = False
@@ -544,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
         except OSError:
             self.close_connection = True
-        except Exception:  # noqa: BLE001 - one request's fault never ends the thread of the service
+        except Exception:  # noqa: BLE001
             try:
                 self.answer(500, {"error": "the service could not handle this request"})
             except OSError:
@@ -621,8 +615,6 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200, {"stopping": True})
         threading.Thread(target=service.stop, daemon=True).start()
 
-    # -- the page ---------------------------------------------------------
-
     def serve_page(self, service, review_id, index, request_path, request):
         located = reviewlib.locate(service.vault, request)
         if located is None:
@@ -646,8 +638,6 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
-
-    # -- the review bar ---------------------------------------------------
 
     def serve_bar(self, service, review_id, token, request_path, request):
         located = reviewlib.locate(service.vault, request)
@@ -746,8 +736,6 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             raise Refusal(502, f"the editor could not be started ({error})")
         self.answer(200, {"type": "opened"})
-
-    # -- messages ---------------------------------------------------------
 
     def take_message(self, service, review_id, index, request_path):
         raw = self.read_body(MAX_BODY)
@@ -857,8 +845,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         raise Refusal(400, "an unknown message")
 
-    # -- the stream -------------------------------------------------------
-
     def stream_events(self, service, review_id, index, request_path):
         page = service.page(review_id, index)
         stream = Stream(page)
@@ -887,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
             if not service.halted.is_set() and reviewlib.closed_path(request_path).exists():
                 self.wfile.write(b'data: {"type": "finished"}\n\n')
                 self.wfile.flush()
-        except Exception:  # noqa: BLE001 - the answer is already begun, so a fault ends the stream
+        except Exception:  # noqa: BLE001
             pass
         finally:
             service.count_connection(-1)
@@ -921,8 +907,6 @@ class Service:
     @property
     def address(self):
         return f"http://{HOST}:{self.port}"
-
-    # -- what the handlers ask --------------------------------------------
 
     def open_review(self, review_id, read_only=False):
         """`(request path, request)` of the review `review_id`; a Refusal when
@@ -988,8 +972,6 @@ class Service:
     def count_connection(self, change):
         with self.lock:
             self.connections += change
-
-    # -- life cycle -------------------------------------------------------
 
     def bind(self):
         """Take the first free port from `port` upward and write `serve.json`."""
@@ -1085,9 +1067,6 @@ class Service:
                 return
 
 
-# -- the command line -----------------------------------------------------
-
-
 def take_file_lock(handle):
     """Lock the first byte of the open file `handle` without waiting; OSError
     when another handle holds it."""
@@ -1113,8 +1092,7 @@ def free_file_lock(handle):
 @contextlib.contextmanager
 def hold_start_lock(compass_vault):
     """Hold the operating system's lock on `serve.lock` while a start decides and
-    binds. The lock is the holder's own: it ends with the holder's process, so no
-    start ever has to judge whether a lock file left behind is dead."""
+    binds. The lock ends with the holder's process."""
     directory = reviewlib.review_dir(compass_vault)
     directory.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + LOCK_SECONDS
@@ -1213,8 +1191,7 @@ def spawn_service(argv, cwd=None, env=None):
     """Start `argv` as a process of its own with no input or output, in `cwd`
     with the environment `env` when given. On Windows it leaves the starter's
     job first, so a starter whose job ends its processes on close does not take
-    the service with it; a job that refuses breakaway gets the child in the job
-    as before."""
+    the service with it; a job that refuses breakaway keeps the child."""
     options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
                    cwd=cwd, env=env)
     kwargs = proctree.popen_kwargs()

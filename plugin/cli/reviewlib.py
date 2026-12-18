@@ -1780,7 +1780,8 @@ def write_send(request_path, index, note_ids, at=None):
 class AnswerRefused(Exception):
     """An answer the review does not take. `reason` is `closed` (the review is
     closed), `settled` (the document already holds this verdict, or a newer
-    review holds the document) or `invalid`; the message says why."""
+    review holds the document), `working` (Compass is answering a send) or
+    `invalid`; the message says why."""
 
     def __init__(self, reason, text):
         super().__init__(text)

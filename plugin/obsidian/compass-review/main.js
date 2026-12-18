@@ -1867,7 +1867,6 @@ function parseNotesBody(text) {
   return body !== null && Array.isArray(body.notes) ? body : null;
 }
 
-// The text of an HTML attribute value as the markup meant it.
 function unescapeAttribute(value) {
   return value
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
@@ -1878,8 +1877,7 @@ function unescapeAttribute(value) {
     .replace(/&amp;/g, "&");
 }
 
-// The fields of a page's answers, by answer id: the words each is about (the
-// `data-about` of its fieldset) and the values of its radio choices.
+// Answer id -> { about: the fieldset's `data-about`, choices: its radio values }.
 function pageAnswerFields(pageText) {
   const fields = new Map();
   for (const tag of pageText.matchAll(/<fieldset\b[^>]*>/gi)) {
@@ -1908,8 +1906,6 @@ function parseObject(text) {
   }
 }
 
-// A date and time of day with no zone; such a time is read as UTC, so the order of
-// messages does not depend on the zone the reader runs in.
 const ZONELESS_TIME = /^\d{4}-\d{2}-\d{2}[Tt ]+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
 
 function messageKey(message) {
@@ -2018,9 +2014,6 @@ function claimNoteIds(frame, notes, fileNotes) {
   return { claimed, bases };
 }
 
-// Whether two values are equal as data: arrays by position, plain objects by their
-// fields in any key order, dates by their instant, anything else as `Object.is`
-// (so NaN equals NaN).
 function sameJson(a, b) {
   if (Array.isArray(a) || Array.isArray(b)) {
     return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
@@ -2092,9 +2085,7 @@ function scriptSafe(source) {
   return source.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
 }
 
-// The script that runs in the frame: it hands the note layer a host that posts to
-// the parent window and passes on the parent's object messages, and the layer
-// measures and mounts itself on the page. It reads nothing from this file's scope.
+// Runs in the frame as its own source text (`toString()`), so it reads nothing from this file's scope.
 function bootInFrame() {
   if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
   CompassNotes.boot({
@@ -3328,7 +3319,6 @@ class CompassReview extends Plugin {
         if (choice !== null && /\s/.test(choice)) return;
         const { id, text } = data;
         const rev = Number.isInteger(data.rev) ? data.rev : null;
-        // A page that carries answer fields is the judge of which ids exist and which choices it offers.
         const fields = rec.answerFields && rec.answerFields.size > 0 ? rec.answerFields : null;
         const field = fields ? fields.get(id) : null;
         if (fields && (!field || (choice !== null && ![...fields.values()].some((held) => held.choices.includes(choice))))) return;

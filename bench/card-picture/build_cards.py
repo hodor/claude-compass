@@ -38,11 +38,10 @@ OVERVIEW_WORDS = (
      "Start the mark with sure, maybe or guess."],
 )
 
-# (headline, items, shape). A "count" or "sum" card counts what its items list,
-# or states the total its items add up to, so a changed number shows by
-# arithmetic. A "steps" card states a limit whose value happens to equal its
-# number of items and lists the steps of a process, so a missing step shows
-# only against the record.
+# (headline, items, shape). A "count" card's number is the length of its list,
+# a "sum" card's number is the total of its items, so a changed number shows by
+# arithmetic. A "steps" card lists the steps of a process under a limit, so a
+# missing step shows only against the record.
 DEFAULT_CARDS = [
     ("A sample of 30 notes sorts into three groups.",
      ["5 notes need research.", "7 notes are ideas.",
@@ -366,9 +365,8 @@ def recorded_assignment(out, card_ids):
 def build(out, source, seed):
     """Record the assignment, then write the versions and the page.
 
-    A folder that already holds an assignment keeps it: the judging in
-    progress is scored against that file, so a later build reads it and
-    never replaces it.
+    A folder that already holds an assignment keeps it; a later build reads
+    that file and never replaces it.
     """
     cards = source["cards"]
     design = source.get("design", {})

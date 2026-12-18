@@ -15,8 +15,8 @@ off.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault whose `meta/plugin.yaml` names `web` as `review_editor`. The
-request's `file` is relative to the vault. Delivering a
-review starts the service when none answers and opens the review's address.
+request's `file` is relative to the vault. Delivering a review starts the
+service when none answers and opens the review's address.
 """
 
 import html
@@ -219,17 +219,14 @@ def resolve(request, compass_vault):
 
 
 def has_focus():
-    """The browser never counts as the foreground window."""
     return False
 
 
 def unconfirmed_fix():
-    """One line saying what to do when the review has not been opened."""
     return "reload the review's address in your browser; if it does not answer, start the service with `compass review --serve`"
 
 
 def open_browser(url):
-    """Open `url` in the default browser."""
     webbrowser.open(url)
 
 
@@ -250,17 +247,14 @@ def deliver(context, request_path):
 
 
 def install(compass_vault, shipped_root=None):
-    """The browser needs nothing installed; an empty line says nothing was done."""
     return ""
 
 
 def installable(compass_vault):
-    """The browser is never set up on first use: only `review_editor` names it."""
     return False
 
 
 def pending_step(compass_vault):
-    """The browser needs no step from the human."""
     return None
 
 

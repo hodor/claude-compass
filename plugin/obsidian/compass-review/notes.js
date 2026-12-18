@@ -351,7 +351,6 @@
   const THREAD_GAP = 8;
   const mounted = new WeakMap();
   const STATE_WORDS = { waiting: "Waiting on Compass", replied: "Compass replied", resolved: "Resolved", removed: "Content removed" };
-  // The notes list's filters; each keeps the notes its test accepts.
   const NOTE_FILTERS = [
     { key: "all", label: "All", keeps: () => true },
     { key: "open", label: "Open", keeps: (n) => !n.resolved },
@@ -945,7 +944,6 @@
       }
     }
 
-    // ---- answers on questions and guesses ----
     const answerViews = new Map();
 
     function chosenOf(view) {
@@ -1114,7 +1112,6 @@
       renderStatus();
     }
 
-    // ---- the notes list ----
     function setListOpen(open) {
       listOpen = open;
       notesPanel.hidden = !open;
@@ -1135,8 +1132,7 @@
       return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
     }
 
-    // Where a placed note's mark sits for ordering: its box, or on a card drawn with no size
-    // (a slide the page does not show) the card's place on the slide and the mark's share of the card.
+    // A mark's position for ordering: its box, or for a card drawn with no size the card's index on its slide plus the mark's share of the card.
     function markPosition(n) {
       const box = placedBox(n);
       if (!box) return { top: 0, left: 0 };
@@ -1146,7 +1142,6 @@
       return { top: hit.slide.cards.indexOf(hit.card) * 1e6 + share.y, left: share.x };
     }
 
-    // Slide order, then the top of the mark; notes with no place come last, in note order.
     function listedNotes() {
       const entries = live().map((n, i) => {
         const at = placedBox(n) ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
@@ -1253,7 +1248,6 @@
       notesEmpty.textContent = entries.length === 0 ? "No notes yet" : "No notes match this filter";
     }
 
-    // Goes to the slide of the note and opens it; an open note stays open.
     function chooseNote(n) {
       const target = n.place && n.place.status === "removed" ? null : noteSlide(n);
       marksHidden = false;
@@ -1711,7 +1705,6 @@
       return true;
     }
 
-    // The review is closed: the layer shows it and takes no more input.
     function finish() {
       finished = true;
       setMode(null);
@@ -1795,17 +1788,14 @@
     return { draw, say, placeMark, markBox, viewSlide, refresh: relayout, receive };
   }
 
-  // The layer `boot` mounted, per document; a second call on a document returns it.
   const bootedLayers = new WeakMap();
 
-  // The page script every host runs: measures the page it runs in (slides, cards,
-  // the words of each card and where they are drawn, the pictures and diagram
-  // parts with an id), mounts the layer on it and wires the layer to the page's
-  // own slide navigation and to `host`, { post(message), listen(handler) }. `post`
-  // takes each message the layer sends; `listen` takes a function that is called
-  // with each message object the host has for the layer. A second call on the same
-  // document returns the layer the first mounted and registers nothing more. It reads the page's
-  // document, window and NodeFilter and its state block ("compass-notes-state").
+  // Measures the page (slides, cards, card words and where they are drawn, pictures and
+  // diagram parts with an id), mounts the layer and wires it to the page's slide navigation
+  // and to `host`, { post(message), listen(handler) }: `post` takes each message the layer
+  // sends, `listen` takes a handler called with each message object for the layer. A second
+  // call on the same document returns the first layer. Reads the page's document, window,
+  // NodeFilter and state block ("compass-notes-state").
   function boot(host) {
     if (bootedLayers.has(document)) return bootedLayers.get(document);
     let state = {};
