@@ -4808,3 +4808,81 @@ describe("layer: answers on questions and guesses", () => {
     assert.deepEqual([lastAnswer(ctx, "q1").choice, lastAnswer(ctx, "q1").text], ["yes", "stored words, more"]);
   });
 });
+
+// ---- a finished review ----
+// A review the person finished with Done is closed. The host tells the layer in
+// two ways: the mount option `finished: true` (the page's state block carries
+// `finished`, which `boot` passes on) and the host message `{ type: "finished" }`
+// sent to an open page. Under either the layer draws "Review finished", Send, the
+// Note / Good / Bad modes and any review Done control are off or gone, and a mark
+// or a message drawn afterwards does nothing.
+describe("layer: a finished review", () => {
+  const finNotes = () => [cliNote("n1", "c1", "Latency budget", [msg("human", "first", 0)])];
+  const finSaved = (extra = {}) => ({ saved: { notes: finNotes(), draft: "", status: null, tour: [] }, ...extra });
+  const offOrGone = (ctx, pattern) => kit.descendants(ctx.doc.body)
+    .filter((e) => (e.localName === "button" || e.getAttribute("role") === "button") && !kit.isHidden(e) && pattern.test(kit.accName(e)))
+    .every(isOff);
+  const finished = (ctx) => pageText(ctx).includes("Review finished");
+  const everyControlOff = (ctx, label) => {
+    assert.ok(offOrGone(ctx, /^Send to Compass/), `${label}: Send is on`);
+    assert.ok(offOrGone(ctx, /^Done\b/), `${label}: a Done control is on`);
+    for (const mode of ["Note", "Good", "Bad"]) assert.ok(offOrGone(ctx, new RegExp(`^${mode}$`)), `${label}: the ${mode} mode is on`);
+  };
+
+  it("draws Review finished and switches Send and Done off, from the mount option and from the host message", () => {
+    /** Adversarial where: the layer learns of the finish only on a reload (an open page keeps Send on
+     *  and takes a note into a closed review), only through one of the two ways the host tells it, a
+     *  review that is not finished already says it is or has Send off, or the finished layer hides the
+     *  notes the person wrote. */
+    const control = startLayer({ options: finSaved() });
+    assert.ok(!finished(control), "an open review says it is finished");
+    assert.ok(!isOff(sendButton(control)), "Send is off on an open review");
+    const unset = startLayer({ options: finSaved({ finished: false }) });
+    assert.ok(!finished(unset) && !isOff(sendButton(unset)), "finished: false counts as finished");
+    const rows = {
+      "the mount option": () => startLayer({ options: finSaved({ finished: true }) }),
+      "the host message": () => {
+        const ctx = startLayer({ options: finSaved() });
+        ctx.layer.receive({ type: "finished" });
+        return ctx;
+      },
+    };
+    for (const [name, make] of Object.entries(rows)) {
+      const ctx = make();
+      assert.ok(finished(ctx), `${name}: ${pageText(ctx)}`);
+      everyControlOff(ctx, name);
+      assert.ok(badgeOf(ctx, "n1"), `${name}: the note is still drawn`);
+      if (hasButton(ctx, /^Send to Compass/)) sendButton(ctx).click();
+      assert.equal(ctx.host.of("send").length, 0, `${name}: a press on Send wrote a send`);
+    }
+  });
+
+  it("does nothing when a mark is drawn or a message is written after the review is finished", () => {
+    /** Adversarial where: drawing still saves a note into a closed review (the service refuses it and
+     *  the page shows a note that was never saved), a message on an existing note is posted, a throw
+     *  leaves the layer half drawn, or a later Compass status of done turns Send back on. */
+    const ctx = startLayer({ options: finSaved() });
+    ctx.layer.receive({ type: "finished" });
+    const marks = badges(ctx).length;
+    const posted = ctx.host.of("notes").length;
+    assert.doesNotThrow(() => ctx.layer.draw({ cardId: "c1", area: AREA.mid, kind: "note" }));
+    assert.doesNotThrow(() => ctx.layer.draw({ cardId: "c2", area: AREA.c2text, kind: "bad" }));
+    assert.doesNotThrow(() => ctx.layer.say("n1", "one more thought"));
+    assert.equal(badges(ctx).length, marks, "a badge was added");
+    assert.equal(ctx.host.of("notes").length, posted, "a notes message was posted");
+    assert.equal(ctx.host.of("draft").filter((d) => d.text !== "").length, 0, "a draft was posted");
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready", step: null, of: null } });
+    ctx.layer.receive({ type: "replies", notes: [replyTo("n1", [msg("compass", "answered", 5)])] });
+    assert.ok(finished(ctx), "a later status or reply removed Review finished");
+    everyControlOff(ctx, "after a later status");
+  });
+
+  it("starts finished from the saved state and posts nothing while mounting", () => {
+    /** Adversarial where: mounting a finished review posts a notes, draft or tour message (a write the
+     *  service refuses on every reload), or a half-typed draft in the file makes the finished layer post
+     *  the draft again. */
+    const ctx = startLayer({ options: finSaved({ finished: true, saved: { notes: finNotes(), draft: "half typed", draft_note: "n1", status: null, tour: [] } }) });
+    assert.ok(finished(ctx));
+    for (const type of ["notes", "draft", "send", "tour"]) assert.deepEqual(ctx.host.of(type), [], type);
+  });
+});
