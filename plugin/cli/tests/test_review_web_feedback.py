@@ -113,7 +113,7 @@ let reply = null;
 function fetch(url, options) {
   sent.push({ url, body: JSON.parse(options.body) });
   if (reply.network) return Promise.reject(new Error("offline"));
-  return Promise.resolve({ status: reply.status, json: () => Promise.resolve(reply.body || {}) });
+  return Promise.resolve({ status: reply.status, json: () => Promise.resolve(reply.nullBody ? null : reply.body || {}) });
 }
 vm.runInNewContext(script, {
   document, fetch, navigator: { userAgent: "x" }, location: { pathname: "/r/id/token", reload() {} },
@@ -245,6 +245,16 @@ class Feedback(WebProject):
                 self.assertEqual((after["text"], after["phase"], after["verdict"]), (text, "failed", None))
                 self.assertFalse(after["approve"]["disabled"] or after["changes"]["disabled"])
                 self.assertFalse(after["approve"]["sent"] or after["changes"]["sent"])
+
+    def test_a_sent_answer_the_page_cannot_draw_still_says_it_was_sent(self):
+        """Adversarial where: a 200 whose body the page cannot read is reported
+        as "could not reach Compass", so the human sends again an answer that
+        already arrived."""
+        log = self.press("changes", {"status": 200, "nullBody": True})
+        after = log[1]["after"]
+        self.assertTrue(after["text"].startswith("Sent to Compass: Needs changes."), after["text"])
+        self.assertNotIn("could not reach", after["text"])
+        self.assertFalse(after["approve"]["disabled"] or after["changes"]["disabled"])
 
     def test_a_410_says_the_review_is_closed_and_keeps_the_buttons_off(self):
         """Adversarial where: a closed review's refusal switches the buttons

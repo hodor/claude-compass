@@ -248,7 +248,10 @@ BAR_SCRIPT = r"""
         markSent(at, verdict);
         say(at, "Sent to Compass: " + words[verdict], "sent", verdict);
       });
-    }).catch(function () { busy(i, false); failure(i, verdict, null); });
+    }, function () { busy(i, false); failure(i, verdict, null); }).catch(function () {
+      busy(i, false);
+      say(i, "Sent to Compass: " + words[verdict] + ". Reload the page to see every document's state.", "sent", verdict);
+    });
   }
   function open(i) {
     post("open", { document: Number(i) }).then(function (result) {
