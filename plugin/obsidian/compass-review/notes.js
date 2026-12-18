@@ -2028,15 +2028,18 @@
     }
 
     function startTourIfReady() {
-      if (finished || tourActive || !status || status.state !== "done" || sends < 1 || sends <= seenRound) return;
+      // A review opened with a stored tour and no send yet plays it as round 1,
+      // so a revised page shows its tour the first time it is opened.
+      const round = Math.max(sends, 1);
+      if (finished || tourActive || !status || status.state !== "done" || round <= seenRound) return;
       if (typing()) return;
       const list = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
       if (list.length === 0) return;
-      seenRound = sends;
+      seenRound = round;
       tourList = list;
       tourIdx = 0;
       tourActive = true;
-      post({ type: "tour", seen: true, round: sends });
+      post({ type: "tour", seen: true, round });
       showTourStep();
     }
 

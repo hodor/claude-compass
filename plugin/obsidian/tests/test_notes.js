@@ -2305,6 +2305,18 @@ describe("layer: the tour", () => {
     }
   });
 
+  it("plays a stored tour on a page opened before any send, once", () => {
+    /** Adversarial where: a revised page that arrives with its tour and a done status shows no tour
+     *  because no send was made on it, or plays it again after it was seen. */
+    const fresh = startLayer({ options: { ...tourSaved(DONE, TOUR_STEPS), sends: 0, seenRound: 0 } });
+    assert.deepEqual(stepShown(fresh).slice(1), ["1", "2"]);
+    assert.deepEqual(seen(fresh).map((m) => m.round), [1]);
+    const again = startLayer({ options: { ...tourSaved(DONE, TOUR_STEPS), sends: 0, seenRound: 1 } });
+    assert.equal(stepShown(again), null);
+    const working = startLayer({ options: { ...tourSaved(WORKING, TOUR_STEPS), sends: 0, seenRound: 0 } });
+    assert.equal(stepShown(working), null);
+  });
+
   it("moves between steps with Back and Next and ends with Done", () => {
     /** Adversarial where: Next skips a step or stays on the slide of the last one, Back is missing, the
      *  step text stays in the previous note, or Done leaves the tour on the page. */
