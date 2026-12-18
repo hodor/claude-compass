@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CONFIDENCE = {"guess": 1, "maybe": 2, "sure": 3}
-CAVEAT = "One reviewer and 12 cards give an indication, not proof."
+CAVEAT = "One reviewer and %d cards give an indication, not proof."
 ARMS = (("with_picture", True, "with picture"),
         ("without_picture", False, "without picture"))
 
@@ -135,7 +135,7 @@ def format_report(result):
                 _one_decimal(row["mean_seconds"])))
     if result["unmarked"]:
         lines.append("unmarked: %s" % ", ".join(result["unmarked"]))
-    lines.append(CAVEAT)
+    lines.append(CAVEAT % (result["with_picture"]["cards"] + result["without_picture"]["cards"]))
     return "\n".join(lines)
 
 

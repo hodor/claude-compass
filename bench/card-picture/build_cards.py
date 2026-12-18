@@ -1,4 +1,6 @@
-"""Build the 12 judged cards, half with a picture, half with a planted flaw.
+"""Build the judged cards: half with a picture, and in each half a quarter of
+all cards (count // 4) with a planted flaw. Any count of 4 or more works; the
+default source holds 12.
 
     python build_cards.py --out DIR [--source FILE] [--seed N]
 

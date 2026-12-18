@@ -906,7 +906,7 @@ class Service:
 
     @property
     def address(self):
-        return f"http://{HOST}:{self.port}"
+        return service_address({"port": self.port})
 
     def open_review(self, review_id, read_only=False):
         """`(request path, request)` of the review `review_id`; a Refusal when

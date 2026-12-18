@@ -140,6 +140,12 @@ BAR_SCRIPT = r"""
       doneNote.textContent = "Not finished. Run compass review --serve.";
     });
   }
+  var pollDelay = 3000;
+  var lastBar = null;
+  function pollAgain() {
+    setTimeout(waitForCompass, pollDelay);
+    pollDelay = Math.min(pollDelay * 2, 30000);
+  }
   function waitForCompass() {
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
@@ -150,9 +156,11 @@ BAR_SCRIPT = r"""
         doneButton.disabled = false;
         doneNote.textContent = "";
       } else {
-        setTimeout(waitForCompass, 3000);
+        if (lastBar !== null && text !== lastBar) pollDelay = 3000;
+        lastBar = text;
+        pollAgain();
       }
-    }).catch(function () { setTimeout(waitForCompass, 3000); });
+    }).catch(pollAgain);
   }
   function failure(i, result) {
     if (result && result.status === 409) say(i, "Already answered this way.");
@@ -237,7 +245,7 @@ def deliver(context, request_path):
     import reviewserve
 
     request_path = Path(request_path)
-    vault = request_path.parent.parent.parent
+    vault = reviewlib.vault_of_request(request_path)
     info = reviewserve.start_detached(vault, reviewserve.DEFAULT_PORT)
     if info is None:
         sys.stderr.write("compass review: the review service did not start; run compass review --serve\n")

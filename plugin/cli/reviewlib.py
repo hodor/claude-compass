@@ -458,6 +458,12 @@ def review_dir(compass_vault):
     return Path(compass_vault).joinpath(*REVIEW_DIR)
 
 
+def vault_of_request(request_path):
+    """The `.compass` vault holding the request file `request_path`: the
+    inverse of `review_dir`."""
+    return Path(request_path).parents[len(REVIEW_DIR)]
+
+
 def new_id():
     return time.strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(3)
 
@@ -1010,7 +1016,7 @@ def _later_listing(request_path, request, only=None):
     of this request's documents; with `only`, a set of positions, one of those
     documents."""
     stamp = Path(request_path).name[:STAMP]
-    vault = Path(request_path).parent.parent.parent
+    vault = vault_of_request(request_path)
     mine = _placed(request, vault, only)
     if not mine:
         return False
@@ -1573,7 +1579,7 @@ def save_page_notes(request_path, index, notes, bases, id_map):
              "bases maps a note id to the note last sent")
     _require(isinstance(id_map, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in id_map.items()),
              "id_map maps a page note id to a file note id")
-    sent =[n for n in notes if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
+    sent = [n for n in notes if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
     renamed = dict(id_map)
 
     def change(body):

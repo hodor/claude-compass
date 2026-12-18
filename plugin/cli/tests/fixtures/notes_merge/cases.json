@@ -1589,7 +1589,7 @@
         }
       },
       "name": "edge: two messages of one author and time with different text are one message, the first seen kept",
-      "why": "reviewlib keys messages by author and time (reviewlib.py:114); the file's text stays and the page's is dropped.",
+      "why": "`merge_messages` in reviewlib keys messages by author and time; the file's text stays and the page's is dropped.",
       "file_before": [
         {
           "id": "n1",
@@ -1684,7 +1684,7 @@
         }
       },
       "name": "edge: a time with no time zone is read as UTC when messages are put in order",
-      "why": "reviewlib _moment reads a naive time as UTC (reviewlib.py:1214); 09:00Z (11:00+02:00) comes before the naive 10:30 whatever zone the reader runs in.",
+      "why": "`_moment` in reviewlib reads a naive time as UTC; 09:00Z (11:00+02:00) comes before the naive 10:30 whatever zone the reader runs in.",
       "file_before": [
         {
           "id": "n1",
