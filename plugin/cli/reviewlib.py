@@ -141,6 +141,28 @@ handed on after it closes, by the next waiter.
   writes beside a send once it has handed it on, so a later `compass review
   --wait <id>` takes up the next one. Nothing removes a send or its marker.
 
+- Answers: the notes file of a page also holds `answers`, `{<id>: {"choice",
+  "text", "about", "at"}}`, the human's answer to each question card and each
+  marked guess of the page. `<id>` is the card id for a question and
+  `<card-id>.g<k>` for the `k`-th marked guess of a card; `choice` is one word or
+  null, `text` a string, `about` the words of the question or guess answered and
+  `at` an ISO time. The page's surface writes an answer whole each time, through
+  `save_answer`; a write of notes, a draft or a send leaves `answers` as it is.
+  `sent_answers`, `{<id>: {"choice", "text"}}`, holds what the sends handed on
+  printed, and is written only by the waiter that prints a send.
+
+  A send hands on, after its `sent` line and its `note` lines, one block of
+  answers. Its first line is `answers <review-id> send <n>: <K> changed of <M>`:
+  `M` the answers the notes file holds, `K` those whose choice or text differs
+  from `sent_answers` (all of them at the first send). One line follows for each
+  changed answer, in page order (slide, then card, the question's own answer
+  before its guesses): `<id> <choice> <text>`, `choice` one word or `-` when none
+  is chosen, `text` the answer's text as a JSON string, so a line break or a quote
+  in it never splits or ends the line. A send with no changed answer prints no
+  block. A verdict prints the block with every answer held, its first line
+  `answers <review-id> verdict: <M> of <M>`. Page order is that of the
+  `data-answer-id` fieldsets of the page document.
+
 A subagent may edit a review's documents from the moment a send is taken until
 a notes file of the review carries `status.state` `"done"`: that is a send
 round (`send_round_open`).
@@ -154,6 +176,7 @@ in `review_surfaces`.
 
 import contextlib
 import glob
+import html
 import json
 import os
 import posixpath
@@ -189,6 +212,10 @@ _NOTES_NAME = re.compile(r"\.notes\.(\d+)\.json$")
 _SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _PARTIAL_NAME = re.compile(r"\.verdict\.(\d+)\.json$")
+_FIELDSET_TAG = re.compile(r"<fieldset\b[^>]*>", re.I)
+_ANSWER_ID = re.compile(r'\bdata-answer-id="([^"]*)"')
+_ANSWER_ABOUT = re.compile(r'\bdata-about="([^"]*)"')
+_GUESS_ANSWER = re.compile(r"^(.*)\.g(\d+)$", re.S)
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 
@@ -1596,6 +1623,99 @@ def accept_move(request_path, index, note_id, card_id):
             del note["proposal"]
 
     return _write_page(request_path, index, change)
+
+
+def page_answers(page_text):
+    """`[(id, about)]` for each answer of a page, in page order: the fieldsets
+    carrying `data-answer-id`, a card's own answer before its guesses."""
+    found = []
+    for tag in _FIELDSET_TAG.finditer(page_text):
+        answer_id = _ANSWER_ID.search(tag.group(0))
+        if answer_id is None or not answer_id.group(1).strip():
+            continue
+        about = _ANSWER_ABOUT.search(tag.group(0))
+        found.append((html.unescape(answer_id.group(1)), html.unescape(about.group(1)) if about else ""))
+    firsts = {}
+
+    def rank(entry):
+        guess = _GUESS_ANSWER.match(entry[0])
+        card, number = (guess.group(1), int(guess.group(2))) if guess else (entry[0], 0)
+        return firsts.setdefault(card, len(firsts)), number
+
+    keys = [rank(entry) for entry in found]
+    return [entry for _, entry in sorted(zip(keys, found), key=lambda pair: pair[0])]
+
+
+def save_answer(request_path, index, answer_id, choice, text, about=""):
+    """Store the human's answer `answer_id` whole in the notes file of the
+    document at `index`: `{"choice", "text", "about", "at"}`. An empty choice is
+    none. The other answers, the notes and the draft stay as they are."""
+    _require(isinstance(answer_id, str) and answer_id.strip() != "", "an answer names its id")
+    _require(isinstance(text, str), "an answer's text is a string")
+    _require(choice is None or isinstance(choice, str), "an answer's choice is one word or null")
+    choice = (choice or "").strip() or None
+    _require(choice is None or len(choice.split()) == 1, "an answer's choice is one word or null")
+    _require(isinstance(about, str), "about is the words of the question")
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    def change(body):
+        held = body.get("answers")
+        answers = held if isinstance(held, dict) else {}
+        answers[answer_id] = {"choice": choice, "text": text, "about": about, "at": stamp}
+        body["answers"] = answers
+
+    return _write_page(request_path, index, change)
+
+
+def _held_answers(body):
+    """`{id: {"choice", "text"}}` for the answers of a notes body that are
+    whole, in file order."""
+    held = body.get("answers") if isinstance(body, dict) else None
+    out = {}
+    for answer_id, answer in (held.items() if isinstance(held, dict) else []):
+        if not (isinstance(answer, dict) and isinstance(answer.get("text"), str)):
+            continue
+        choice = answer.get("choice")
+        if choice is not None and not (isinstance(choice, str) and len(choice.split()) == 1):
+            continue
+        out[answer_id] = {"choice": choice, "text": answer["text"]}
+    return out
+
+
+def held_answers(body, page_text=None):
+    """`[(id, {"choice", "text"})]` of a notes body in page order; answers the
+    page does not hold follow in file order."""
+    held = _held_answers(body)
+    order = {answer_id: n for n, (answer_id, _) in enumerate(page_answers(page_text or ""))}
+    ordered = sorted(held, key=lambda answer_id: order.get(answer_id, len(order)))
+    return [(answer_id, held[answer_id]) for answer_id in ordered]
+
+
+def answer_line(answer_id, answer):
+    """`<id> <choice> <text>`: the choice one word or `-`, the text a JSON
+    string."""
+    id_word = re.sub(r"\s", "_", answer_id)
+    return f"{id_word} {answer.get('choice') or '-'} {json.dumps(answer['text'])}"
+
+
+def changed_answers(body, page_text=None):
+    """`(answers, changed)`: every answer of the notes body in page order and
+    those whose choice or text differs from what `sent_answers` holds."""
+    answers = held_answers(body, page_text)
+    sent = body.get("sent_answers") if isinstance(body.get("sent_answers"), dict) else {}
+    return answers, [(i, a) for i, a in answers if sent.get(i) != a]
+
+
+def mark_answers_sent(path, printed):
+    """Record in `sent_answers` of the notes file at `path` the answers a send
+    printed, `[(id, {"choice", "text"})]`."""
+    def change(body):
+        held = body.get("sent_answers")
+        snapshot = held if isinstance(held, dict) else {}
+        snapshot.update({answer_id: dict(answer) for answer_id, answer in printed})
+        body["sent_answers"] = snapshot
+
+    _change_notes(path, change)
 
 
 def write_send(request_path, index, note_ids, at=None):

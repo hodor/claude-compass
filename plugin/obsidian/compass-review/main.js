@@ -1867,6 +1867,30 @@ function parseNotesBody(text) {
   return body !== null && Array.isArray(body.notes) ? body : null;
 }
 
+// The text of an HTML attribute value as the markup meant it.
+function unescapeAttribute(value) {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+// The words each answer of a page is about, by answer id: the `data-about` of the
+// fieldset that carries the id.
+function pageAnswerAbout(pageText) {
+  const about = new Map();
+  for (const tag of pageText.matchAll(/<fieldset\b[^>]*>/gi)) {
+    const id = /\bdata-answer-id="([^"]*)"/.exec(tag[0]);
+    if (!id) continue;
+    const words = /\bdata-about="([^"]*)"/.exec(tag[0]);
+    about.set(unescapeAttribute(id[1]), words ? unescapeAttribute(words[1]) : "");
+  }
+  return about;
+}
+
 function parseObject(text) {
   try {
     const body = JSON.parse(text);
@@ -3053,9 +3077,10 @@ class CompassReview extends Plugin {
     } catch (e) {
       console.warn(`[compass-review] the note layer ${NOTES_LAYER_FILE} could not be read`, e);
     }
-    let saved = { notes: [], draft: "", status: null, tour: [] };
+    let saved = { notes: [], draft: "", status: null, tour: [], answers: {} };
     let seenRound = 0;
     let sends = 0;
+    rec.answerAbout = pageAnswerAbout(pageText);
     rec.lastText = null;
     rec.lastStatus = "null";
     rec.lastTour = "[]";
@@ -3076,6 +3101,7 @@ class CompassReview extends Plugin {
           draft_note: typeof body.draft_note === "string" ? body.draft_note : null,
           status: isPlain(body.status) ? body.status : null,
           tour: Array.isArray(body.tour) ? body.tour : [],
+          answers: isPlain(body.answers) ? body.answers : {},
         };
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
@@ -3287,6 +3313,23 @@ class CompassReview extends Plugin {
         const at = data.at;
         const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string").map((id) => rec.idMap.get(id) || id) : [];
         this.enqueueNotes(rec, () => this.writeSend(rec, at, named));
+      } else if (data.type === "answer") {
+        if (typeof data.id !== "string" || data.id.trim() === "" || typeof data.text !== "string") return;
+        if (data.choice !== null && data.choice !== undefined && typeof data.choice !== "string") return;
+        const choice = typeof data.choice === "string" && data.choice.trim() !== "" ? data.choice.trim() : null;
+        if (choice !== null && /\s/.test(choice)) return;
+        const { id, text } = data;
+        const rev = Number.isInteger(data.rev) ? data.rev : null;
+        const about = (rec.answerAbout && rec.answerAbout.get(id)) || "";
+        const at = new Date().toISOString();
+        this.enqueueNotes(rec, async () => {
+          const whole = await this.writeNotes(rec, (body) => {
+            if (!isPlain(body.answers)) body.answers = {};
+            body.answers[id] = { choice, text, about, at };
+            return true;
+          }, (read) => isPlain(read.answers) && isPlain(read.answers[id]) && read.answers[id].text === text && read.answers[id].choice === choice);
+          if (whole && rev !== null) this.post(rec, { type: "saved", rev });
+        });
       } else if (data.type === "tour") {
         if (data.seen !== true || !Number.isInteger(data.round) || data.round < 1) return;
         const round = data.round;

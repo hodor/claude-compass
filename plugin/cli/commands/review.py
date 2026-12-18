@@ -95,7 +95,11 @@ Notes travel through the files beside the request (the shapes are in
 document's notes file is whole hands it on and ends, the review staying open:
 `sent <id> <n>: <file>: <N> open notes`, then per open note a line
 `note <note-id> <kind> card "<card title>": "<quoted text>"` and an indented
-line with the note's last message; it writes `<id>.send.<n>.taken`. A send
+line with the note's last message; then, when answers changed since the previous
+send, one block: `answers <id> send <n>: <K> changed of <M>` and a line
+`<answer-id> <choice|-> <JSON string>` for each changed answer in page order
+(a verdict prints the block `answers <id> verdict: <M> of <M>` with every
+answer); it writes `<id>.send.<n>.taken`. A send
 whose notes file is not yet whole stays for a later look. An answer or a
 revision is handed on first. With a verdict or an answer, one
 `note ...` line per note of the answered documents that is not deleted
@@ -523,6 +527,32 @@ def _print_note_lines(request_path, indexes, after_break=True):
             print(_note_line(note) + (" (resolved)" if note.get("resolved") else ""))
 
 
+def _page_text(path):
+    """The text of a page document, "" for any other document or one that
+    cannot be read."""
+    if not str(path).lower().endswith(".html"):
+        return ""
+    try:
+        return Path(path).read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _print_answers(request_id, request_path, documents, indexes):
+    """The answers block of a verdict: every answer the notes files of the
+    documents at `indexes` hold, after a first line
+    `answers <id> verdict: <M> of <M>`. Nothing is printed when none is held."""
+    held = []
+    for index in indexes:
+        body = reviewlib.read_notes(reviewlib.notes_path(request_path, index))
+        if body is not None and 0 <= index < len(documents):
+            held += reviewlib.held_answers(body, _page_text(documents[index][1]))
+    if held:
+        print(f"answers {request_id} verdict: {len(held)} of {len(held)}")
+        for answer_id, answer in held:
+            print(reviewlib.answer_line(answer_id, answer))
+
+
 def _shown_paths(verdict, documents, root, surface_root):
     """The repository-relative paths whose full diff is printed: the request's
     documents and the verdict's `edited` entries, which are relative to
@@ -549,12 +579,14 @@ def _print_answer(request, verdict, documents, root, vault, surface_root, covere
     if not several:
         clean = _print_document(request["file"], documents[0][1], newline=False)
         _print_note_lines(request_path, indexes, clean)
+        _print_answers(request["id"], request_path, documents, indexes)
         return
     edited = {path for path in verdict.get("edited", []) if isinstance(path, str)}
     for rel, path, _ in walked:
         if _one_line(marks.get(rel, (False, "", ""))[1]) or rel in edited:
             _print_document(rel, path, newline=True)
     _print_note_lines(request_path, indexes)
+    _print_answers(request["id"], request_path, documents, indexes)
 
 
 def _next_answer(request, request_path, several):
@@ -646,6 +678,23 @@ def _hand_on(request, request_path, documents, root, vault, surface_root):
     return True
 
 
+def _print_sent_answers(request, request_path, documents, number, index, notes):
+    """The answers block of a send: the answers changed since the previous send,
+    after a first line `answers <id> send <n>: <K> changed of <M>`; none changed
+    prints nothing. What was printed is recorded in the notes file."""
+    page = _page_text(documents[index][1]) if 0 <= index < len(documents) else ""
+    answers, changed = reviewlib.changed_answers(notes, page)
+    if not changed:
+        return
+    print(f"answers {request['id']} send {number}: {len(changed)} changed of {len(answers)}")
+    for answer_id, answer in changed:
+        print(reviewlib.answer_line(answer_id, answer))
+    try:
+        reviewlib.mark_answers_sent(reviewlib.notes_path(request_path, index), changed)
+    except reviewlib.NotesError:
+        pass
+
+
 def _hand_send(request, request_path, documents):
     """Print and mark handed on the earliest send no waiter has handed on:
     the `sent` line and one `note` line, with the note's last message, per
@@ -665,6 +714,7 @@ def _hand_send(request, request_path, documents):
     for note in open_notes:
         print(_note_line(note))
         print(_last_message(note))
+    _print_sent_answers(request, request_path, documents, n, body["index"], notes)
     sys.stdout.flush()
     reviewlib.marker_of(path).write_bytes(b"")
     return True

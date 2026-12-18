@@ -28,7 +28,7 @@
 //   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
 //   options.slide      id of the slide in view
 //   options.goTo(id)   the page's own navigation to a slide
-//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour }
+//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, answers }
 //   options.sends      how many sends earlier sessions made
 //   options.seenRound  the highest round whose tour was already shown
 //
@@ -36,8 +36,15 @@
 // placeMark(noteId, area), markBox(noteId), viewSlide(slideId), refresh(),
 // receive(message).
 //
+// Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea.
+// As the reader types or chooses, the layer posts answer { id, choice, text, rev },
+// choice being the chosen radio's value or null, always the whole answer; the
+// fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
+// on load and says Saving or Saved as the host's saved message arrives.
+//
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, tour { seen, round }, move-accepted { note, card_id }.
+// { note, text }, answer { id, choice, text, rev }, tour { seen, round },
+// move-accepted { note, card_id }.
 // Messages from the host: saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps }, move-proposal { note, card_id }.
@@ -916,6 +923,52 @@
         n.view.thread.setAttribute("data-save", isSaved ? "saved" : "unsaved");
         n.view.save.textContent = isSaved ? "Saved" : "Saving";
       }
+      for (const view of answerViews.values()) {
+        if (view.rev === 0 && !view.stored) continue;
+        const done = view.rev === 0 || savedRev >= view.rev;
+        view.set.setAttribute("data-save", done ? "saved" : "unsaved");
+        view.state.textContent = done ? "Saved" : "Saving";
+      }
+    }
+
+    // ---- answers on questions and guesses ----
+    const answerViews = new Map();
+
+    function chosenOf(view) {
+      const picked = view.radios.find((r) => r.checked);
+      return picked && nonEmptyString(picked.value) ? picked.value : null;
+    }
+
+    function postAnswer(view) {
+      rev += 1;
+      view.rev = rev;
+      post({ type: "answer", id: view.id, choice: chosenOf(view), text: view.area.value, rev });
+      updateSaveState();
+    }
+
+    function startAnswers() {
+      const held = isObject(saved.answers) ? saved.answers : {};
+      const sets = root.querySelectorAll("[data-answer-id]");
+      for (let i = 0; i < sets.length; i++) {
+        const set = sets[i];
+        const id = set.getAttribute("data-answer-id");
+        const area = set.querySelector("textarea");
+        if (!nonEmptyString(id) || !area || answerViews.has(id)) continue;
+        const radios = Array.from(set.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio");
+        const state = el("p", "answer-state");
+        state.setAttribute("aria-live", "polite");
+        set.appendChild(state);
+        const view = { id, set, area, radios, state, rev: 0, stored: false };
+        const have = isObject(held[id]) ? held[id] : null;
+        if (have) {
+          view.stored = true;
+          if (typeof have.text === "string") area.value = have.text;
+          for (const r of radios) r.checked = typeof have.choice === "string" && r.value === have.choice;
+        }
+        answerViews.set(id, view);
+        area.addEventListener("input", () => postAnswer(view));
+        for (const r of radios) r.addEventListener("change", () => postAnswer(view));
+      }
     }
 
     // ---- geometry and what is shown ----
@@ -1694,6 +1747,7 @@
       sizeField(draftNote.view.ta);
       openNote(draftNote, false);
     }
+    startAnswers();
     updateSaveState();
     renderStatus();
     startTourIfReady();
@@ -1749,7 +1803,7 @@
       let node;
       while ((node = walker.nextNode())) {
         const holder = node.parentNode;
-        if (!holder || skipped.test(holder.nodeName) || (holder.closest && holder.closest(".cn-layer"))) continue;
+        if (!holder || skipped.test(holder.nodeName) || (holder.closest && (holder.closest(".cn-layer") || holder.closest("[data-answer-id]")))) continue;
         const words = /\S+/g;
         let hit;
         while ((hit = words.exec(node.nodeValue))) {
