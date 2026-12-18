@@ -336,6 +336,14 @@
   const THREAD_MIN_HEIGHT = 120;
   const THREAD_GAP = 8;
   const mounted = new WeakMap();
+  const STATE_WORDS = { waiting: "Waiting on Compass", replied: "Compass replied", resolved: "Resolved", removed: "Content removed" };
+  // The notes list's filters; each keeps the notes its test accepts.
+  const NOTE_FILTERS = [
+    { key: "all", label: "All", keeps: () => true },
+    { key: "open", label: "Open", keeps: (n) => !n.resolved },
+    { key: "unread", label: "Unread", keeps: (n) => n.unread },
+    { key: "resolved", label: "Resolved", keeps: (n) => n.resolved },
+  ];
 
   const LAYER_CSS = [
     ".cn-layer{position:absolute;inset:0;pointer-events:none;z-index:2147483000;font:14px/1.45 var(--font-interface,system-ui,sans-serif);",
@@ -361,6 +369,24 @@
     ".cn-icon{width:1em;height:1em;fill:currentColor;flex:none}",
     ".cn-bar,.cn-tour{position:fixed;left:50%;transform:translateX(-50%);display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:calc(100vw - 24px);padding:8px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.35);pointer-events:auto}",
     ".cn-bar{bottom:12px}",
+    ".cn-dock{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:8px;max-width:calc(100vw - 24px);pointer-events:none}",
+    ".cn-dock .cn-bar{position:static;left:auto;bottom:auto;transform:none}",
+    ".cn-notes-panel{display:flex;flex-direction:column;gap:8px;width:min(38rem,calc(100vw - 24px));max-height:min(60vh,34rem);padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
+    ".cn-notes-filters{display:flex;flex-wrap:wrap;gap:6px}",
+    ".cn-notes-count{font-weight:700;opacity:.8}",
+    ".cn-notes-list{display:flex;flex-direction:column;gap:6px;min-height:0;margin:0;padding:0;list-style:none;overflow-y:auto}",
+    ".cn-notes-empty{color:var(--cn-muted)}",
+    ".cn-layer .cn-notes-row{display:flex;flex-direction:column;align-items:stretch;gap:2px;width:100%;padding:6px 10px;text-align:left;background:var(--cn-bg);border-left:5px solid var(--cn-kind)}",
+    ".cn-row-head,.cn-row-foot{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}",
+    ".cn-row-num{font-weight:700}",
+    ".cn-row-where{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;color:var(--cn-muted)}",
+    ".cn-row-kind{display:inline-flex;align-items:center;gap:4px;font-weight:600;color:var(--cn-kind)}",
+    ".cn-row-state{padding:0 8px;border:1px solid var(--cn-line);border-radius:999px;font-size:12px;font-weight:600}",
+    ".cn-notes-row[data-state=replied] .cn-row-state{border-color:var(--cn-accent);color:var(--cn-accent)}",
+    ".cn-notes-row[data-state=removed] .cn-row-state{border-color:var(--cn-bad);color:var(--cn-bad)}",
+    ".cn-notes-row[data-state=resolved] .cn-row-state{color:var(--cn-muted)}",
+    ".cn-row-new{padding:0 8px;border-radius:999px;background:var(--cn-kind);color:var(--cn-bg2);font-size:12px;font-weight:700}",
+    ".cn-row-first{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-tour{top:12px;border-color:var(--cn-accent)}",
     ".cn-status{font-weight:600}",
     ".cn-surface{position:absolute;inset:0;pointer-events:none}",
@@ -695,6 +721,13 @@
       modeButtons[kind] = b;
       bar.appendChild(b);
     }
+    let listOpen = false;
+    let listFilter = "all";
+    const rowViews = new Map();
+    let shownRows = [];
+    const notesToggle = button("Notes (0)", () => setListOpen(!listOpen), "cn-notes-toggle");
+    notesToggle.setAttribute("aria-expanded", "false");
+    bar.appendChild(notesToggle);
     const marksToggle = button("Hide marks", () => {
       marksHidden = !marksHidden;
       refreshView();
@@ -706,6 +739,41 @@
     bar.appendChild(statusEl);
     bar.appendChild(hintEl);
 
+    const notesPanel = el("div", "cn-notes-panel");
+    notesPanel.setAttribute("role", "region");
+    notesPanel.setAttribute("aria-label", "All notes");
+    notesPanel.hidden = true;
+    const filterBar = el("div", "cn-notes-filters");
+    filterBar.setAttribute("role", "group");
+    filterBar.setAttribute("aria-label", "Show notes");
+    const filterViews = {};
+    for (const f of NOTE_FILTERS) {
+      const b = button("", () => {
+        listFilter = f.key;
+        renderNotesList();
+      }, "cn-notes-filter");
+      const count = el("span", "cn-notes-count");
+      b.appendChild(el("span", "", f.label));
+      b.appendChild(count);
+      filterViews[f.key] = { b, count };
+      filterBar.appendChild(b);
+    }
+    const notesList = el("ul", "cn-notes-list");
+    notesList.setAttribute("role", "list");
+    const notesEmpty = el("div", "cn-notes-empty");
+    notesPanel.appendChild(filterBar);
+    notesPanel.appendChild(notesList);
+    notesPanel.appendChild(notesEmpty);
+    notesPanel.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || !listOpen) return;
+      ev.stopPropagation();
+      setListOpen(false);
+      notesToggle.focus();
+    });
+    const dock = el("div", "cn-dock");
+    dock.appendChild(notesPanel);
+    dock.appendChild(bar);
+
     const tourLabel = el("span", "cn-tour-label");
     const tourBack = button("Back", () => stepTour(-1));
     const tourNext = button("Next", () => stepTour(1));
@@ -715,7 +783,7 @@
     tourBar.appendChild(tourNext);
     tourBar.appendChild(tourDone);
 
-    for (const child of [styleEl, surface, marksEl, tray, threadsEl, bar, tourBar]) layerEl.appendChild(child);
+    for (const child of [styleEl, surface, marksEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
     if (earlier) earlier();
     mounted.set(root, () => {
@@ -973,7 +1041,139 @@
       }
       marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
       marksToggle.setAttribute("aria-pressed", marksHidden ? "true" : "false");
+      const notesLabel = `Notes (${list.length})`;
+      if (notesToggle.textContent !== notesLabel) notesToggle.textContent = notesLabel;
+      if (listOpen) renderNotesList();
       renderStatus();
+    }
+
+    // ---- the notes list ----
+    function setListOpen(open) {
+      listOpen = open;
+      notesPanel.hidden = !open;
+      notesToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) renderNotesList();
+    }
+
+    function noteState(n) {
+      if (n.resolved) return "resolved";
+      if (!n.place || n.place.status === "removed") return "removed";
+      const last = n.messages[n.messages.length - 1];
+      return last && last.author !== "human" ? "replied" : "waiting";
+    }
+
+    function cardLabel(n) {
+      const title = titleOf(n);
+      if (nonEmptyString(title)) return title;
+      return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
+    }
+
+    // Slide order, then the top of the mark; notes with no place come last, in note order.
+    function listedNotes() {
+      const entries = live().map((n, i) => {
+        const box = placedBox(n);
+        const at = box ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
+        return { n, num: i + 1, slideAt: at < 0 ? Infinity : at, top: box ? box.y : 0, left: box ? box.x : 0 };
+      });
+      const before = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
+      return entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.num - b.num);
+    }
+
+    function buildRow(n) {
+      const li = el("li", "cn-notes-item");
+      li.setAttribute("role", "listitem");
+      const b = el("button", "cn-notes-row");
+      b.setAttribute("type", "button");
+      b.setAttribute("data-row-note-id", n.id);
+      b.addEventListener("click", () => chooseNote(n));
+      b.addEventListener("keydown", (ev) => {
+        const step = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
+        if (!step) return;
+        ev.preventDefault();
+        const at = Math.max(0, Math.min(shownRows.length - 1, shownRows.indexOf(b) + step));
+        if (shownRows[at]) shownRows[at].focus();
+      });
+      li.appendChild(b);
+      return { li, btn: b, sig: "" };
+    }
+
+    function fillRow(rv, entry) {
+      const n = entry.n;
+      const state = noteState(n);
+      const hit = placedBox(n) ? page.slides.find((s) => s.id === n.place.slideId) : null;
+      const slideNumber = hit ? (Number.isInteger(hit.number) ? hit.number : page.slides.indexOf(hit) + 1) : null;
+      const parts = {
+        num: `Note ${entry.num}`,
+        slide: slideNumber === null ? "" : `Slide ${slideNumber}`,
+        card: cardLabel(n),
+        kind: KIND_LABEL[n.kind],
+        state: STATE_WORDS[state],
+        first: n.messages.length ? firstWords(n.messages[0].text) : "no message yet",
+      };
+      const b = rv.btn;
+      b.setAttribute("data-kind", n.kind);
+      b.setAttribute("data-state", state);
+      if (n.unread) b.setAttribute("data-unread", "true");
+      else b.removeAttribute("data-unread");
+      const name = [parts.num, parts.slide, parts.card, parts.kind, parts.state, n.unread ? "new reply" : "", parts.first].filter(Boolean).join(", ");
+      b.setAttribute("aria-label", name);
+      const sig = JSON.stringify([parts, n.unread]);
+      if (rv.sig === sig) return;
+      rv.sig = sig;
+      const head = el("div", "cn-row-head");
+      head.appendChild(el("span", "cn-row-num", parts.num));
+      const where = el("span", "cn-row-where");
+      if (parts.slide) where.appendChild(el("span", "cn-row-slide", parts.slide));
+      where.appendChild(el("span", "cn-row-card", parts.card));
+      head.appendChild(where);
+      const kind = el("span", "cn-row-kind");
+      for (const part of withIcon(n.kind, parts.kind)) kind.appendChild(part);
+      head.appendChild(kind);
+      const foot = el("div", "cn-row-foot");
+      foot.appendChild(el("span", "cn-row-state", parts.state));
+      if (n.unread) foot.appendChild(el("span", "cn-row-new", "New reply"));
+      foot.appendChild(el("span", "cn-row-first", parts.first));
+      b.replaceChildren(head, foot);
+    }
+
+    function renderNotesList() {
+      const entries = listedNotes();
+      for (const f of NOTE_FILTERS) {
+        const v = filterViews[f.key];
+        const total = entries.filter((e) => f.keeps(e.n)).length;
+        v.count.textContent = String(total);
+        v.b.setAttribute("aria-pressed", f.key === listFilter ? "true" : "false");
+      }
+      const keeps = NOTE_FILTERS.find((f) => f.key === listFilter).keeps;
+      const shown = entries.filter((e) => keeps(e.n));
+      const present = new Set(entries.map((e) => e.n.id));
+      for (const id of Array.from(rowViews.keys())) if (!present.has(id)) rowViews.delete(id);
+      const items = shown.map((e) => {
+        let rv = rowViews.get(e.n.id);
+        if (!rv) {
+          rv = buildRow(e.n);
+          rowViews.set(e.n.id, rv);
+        }
+        fillRow(rv, e);
+        return rv.li;
+      });
+      shownRows = shown.map((e) => rowViews.get(e.n.id).btn);
+      const current = notesList.children;
+      if (current.length !== items.length || items.some((li, i) => li !== current[i])) notesList.replaceChildren(...items);
+      notesEmpty.hidden = items.length > 0;
+      notesEmpty.textContent = entries.length === 0 ? "No notes yet" : "No notes match this filter";
+    }
+
+    // Goes to the slide of the note and opens it; an open note stays open.
+    function chooseNote(n) {
+      const target = noteSlide(n);
+      marksHidden = false;
+      if (target) {
+        viewSlide(target);
+        if (typeof options.goTo === "function") options.goTo(target);
+      }
+      setListOpen(false);
+      openNote(n, true);
     }
 
     function renderStatus() {
