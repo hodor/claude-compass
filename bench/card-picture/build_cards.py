@@ -476,28 +476,32 @@ def _draw_waffle(card):
         parts.append((_number(item), word, PART_COLOURS[index % 5]))
     cells = max(total, sum(n for n, _, _ in parts))
     colours = [colour for n, _, colour in parts for _ in range(n)]
-    drawn, size, cols = [], 15, 10
+    rows, size, step = 5, 15, 18
+    drawn = []
     for cell in range(cells):
-        x, y = 14 + (cell % cols) * (size + 3), 14 + (cell // cols) * (size + 3)
+        x, y = 14 + (cell // rows) * step, 14 + (cell % rows) * step
         if cell < len(colours):
-            stroke = RED if cell >= total else colours[cell]
+            over = cell >= total
             drawn.append(_r(x, y, size, size, fill=colours[cell],
-                            stroke=stroke, rx=3, width=2 if cell >= total
-                            else 1))
+                            stroke=RED if over else colours[cell], rx=3,
+                            width=2 if over else 1))
         else:
             drawn.append(_r(x, y, size, size, stroke=GREY, rx=3, dash="2 2"))
-    rows = (cells + cols - 1) // cols
-    bottom = 14 + rows * (size + 3)
-    drawn.append(_p("M14 %.1fh%d" % (bottom + 4, cols * (size + 3) - 3),
-                    "currentColor"))
-    drawn.append(_t(14 + cols * (size + 3) / 2, bottom + 20,
-                    "%d notes" % total, 13, weight="bold"))
+    columns = (cells + rows - 1) // rows
+    bar_y = 14 + rows * step + 8
+    x = 14.0
+    for n, word, colour in parts:
+        drawn.append(_r(x, bar_y, max(n * step / rows - 1, 2), 10,
+                        fill=colour, stroke=colour, rx=2))
+        x += n * step / rows
+    drawn.append(_t(14 + columns * step / 2, bar_y + 28, "%d notes" % total,
+                    13, weight="bold"))
     for index, (n, word, colour) in enumerate(parts):
-        y = 22 + index * 34
-        drawn.append(_r(230, y - 12, 18, 18, fill=colour, stroke=colour, rx=3))
-        drawn.append(_t(258, y + 3, str(n), 18, "start", "bold"))
-        drawn.append(_t(296, y + 2, word, 13, "start"))
-    return max(bottom + 30, 30 + len(parts) * 34), drawn
+        y = 26 + index * 34
+        drawn.append(_r(250, y - 12, 18, 18, fill=colour, stroke=colour, rx=3))
+        drawn.append(_t(278, y + 3, str(n), 18, "start", "bold"))
+        drawn.append(_t(314, y + 2, word, 13, "start"))
+    return max(bar_y + 40, 30 + len(parts) * 34), drawn
 
 
 def _draw_tour(card):
@@ -505,28 +509,32 @@ def _draw_tour(card):
     items = _items(card)
     names = next((i for i in items if _pick(i, ["names"])), None)
     says = next((i for i in items if _pick(i, ["changed"])), None)
-    drawn = [_r(14, 14, 120, 90, fill=GREY, stroke=GREY, rx=6, opacity=0.08),
-             _c(96, 50, 11, fill=AMBER, stroke=AMBER)]
+    drawn = [_r(14, 24, 110, 84, fill=GREY, stroke=GREY, rx=6, opacity=0.08),
+             _c(70, 60, 11, fill=AMBER, stroke=AMBER)]
     if names:
-        drawn.append(_t(96, 80, _pick(names, ["note"]), 12))
-    bx, by, bw = 190, 14, 270
-    bh = 30 + limit * 26
+        drawn.append(_t(70, 92, _pick(names, ["note"]), 12))
+    bx, by, bw = 200, 14, 262
+    bh = 40 + limit * 28
     drawn.append(_r(bx, by, bw, bh, fill=BLUE, stroke=BLUE, rx=12,
                     opacity=0.12))
-    drawn.append(_p("M%d %dl-22 12l22 4" % (bx, by + 26), BLUE, fill=BLUE))
-    drawn.append(_t(bx + bw - 10, by + 18, "%d sentences" % limit, 11, "end"))
+    drawn.append(_p("M%d %dl-18 10l18 6" % (bx, by + 40), BLUE, fill=BLUE))
+    drawn.append(_t(bx + bw - 12, by + 20,
+                    _pick(card["headline"], ["at most %d" % limit]) or "",
+                    11, "end"))
     labels = [_pick(says, ["changed"]), _pick(says, ["why"])] if says else []
     for slot in range(limit):
-        y = by + 34 + slot * 26
-        if slot < len(labels):
-            drawn.append(_p("M%d %dh%d" % (bx + 16, y, 150), BLUE, width=5))
+        y = by + 42 + slot * 28
+        solid = slot == 0
+        if slot < len(labels) and says:
+            drawn.append(_p("M%d %dh%d" % (bx + 16, y, 150), BLUE, width=5,
+                            dash=None if solid else "8 5"))
             drawn.append(_t(bx + 180, y + 4, labels[slot], 12, "start"))
         else:
             drawn.append(_p("M%d %dh%d" % (bx + 16, y, 150), GREY, dash="4 4"))
     if names:
-        drawn.append(_arrow(bx - 6, by + 40, 112, 54, AMBER, width=2))
-        drawn.append(_t(150, 36, _pick(names, ["names"]), 12))
-    return max(by + bh + 12, 118), drawn
+        drawn.append(_arrow(bx - 20, by + 50, 86, 60, AMBER, width=2))
+        drawn.append(_t(162, 86, _pick(names, ["names"]), 12))
+    return max(by + bh + 14, 124), drawn
 
 
 def _choice_icon(word, x, y, colour):
@@ -544,86 +552,99 @@ def _choice_icon(word, x, y, colour):
 
 
 def _draw_choices(card):
-    import math
     slots = _number(card["headline"])
     items = _items(card)
     count = max(slots, len(items), 1)
-    cx, cy, outer, inner = 150, 92, 72, 40
-    drawn = []
+    drawn = [_r(14, 10, 452, 34 + ((count + 1) // 2) * 40, fill=AMBER,
+                stroke=AMBER, rx=8, opacity=0.1),
+             _p("M14 34h452", AMBER),
+             _p("M26 18h120M26 26h80", AMBER, width=3),
+             _t(452, 26, _pick(card["headline"], ["note"]) or "", 11, "end")]
     for index in range(count):
-        start = -math.pi / 2 + index * 2 * math.pi / count + 0.04
-        end = -math.pi / 2 + (index + 1) * 2 * math.pi / count - 0.04
-        points = (cx + outer * math.cos(start), cy + outer * math.sin(start),
-                  outer, outer, 1 if end - start > math.pi else 0,
-                  cx + outer * math.cos(end), cy + outer * math.sin(end),
-                  cx + inner * math.cos(end), cy + inner * math.sin(end),
-                  inner, inner, 1 if end - start > math.pi else 0,
-                  cx + inner * math.cos(start), cy + inner * math.sin(start))
-        d = ("M%.1f %.1fA%.1f %.1f 0 %d 1 %.1f %.1fL%.1f %.1f"
-             "A%.1f %.1f 0 %d 0 %.1f %.1fZ" % points)
-        mid = (start + end) / 2
+        x = 30 + (index % 2) * 218
+        y = 44 + (index // 2) * 40
         if index < len(items):
             colour = PART_COLOURS[index % 5]
             stroke = RED if index >= slots else colour
-            drawn.append(_p(d, stroke, fill=colour, width=2))
             word = items[index].rstrip(".")
             word = _pick(word, ["research"]) if len(word.split()) > 1 else word
-            ix = cx + (outer + 22) * math.cos(mid)
-            iy = cy + (outer + 22) * math.sin(mid)
-            drawn.append(_choice_icon(word, ix, iy, colour))
-            anchor = "start" if math.cos(mid) > 0.2 else (
-                "end" if math.cos(mid) < -0.2 else "middle")
-            lx = cx + (outer + 40) * math.cos(mid)
-            ly = cy + (outer + 40) * math.sin(mid) + 4
-            drawn.append(_t(lx, ly, word, 13, anchor))
+            drawn.append(_r(x, y, 200, 30, fill=colour, stroke=stroke, rx=15,
+                            opacity=0.18, width=2))
+            drawn.append(_choice_icon(word, x + 22, y + 15, colour))
+            drawn.append(_t(x + 40, y + 20, word, 13, "start"))
         else:
-            drawn.append(_p(d, GREY, dash="4 3"))
-    drawn.append(_p("M%d %dh24l8 8v24h-32z" % (cx - 16, cy - 20), AMBER,
-                    fill=AMBER))
-    drawn.append(_t(cx, cy + 34, "note", 11))
-    drawn.append(_t(400, 96, str(slots), 40, weight="bold"))
-    drawn.append(_t(400, 118, _pick(card["headline"], ["choices"]) or "", 13))
-    return 190, drawn
+            drawn.append(_r(x, y, 200, 30, stroke=GREY, rx=15, dash="4 3"))
+    return 54 + ((count + 1) // 2) * 40, drawn
+
+
+def _test_tube(x, y, colour):
+    return (_p("M%.1f %.1fv14a4 4 0 0 0 8 0v-14" % (x - 4, y - 10), colour,
+               width=2)
+            + _p("M%.1f %.1fh12" % (x - 6, y - 10), colour, width=2)
+            + _p("M%.1f %.1fv5a4 4 0 0 0 8 0v-5z" % (x - 4, y - 1), colour,
+                 fill=colour))
+
+
+def _checklist(x, y, colour):
+    drawn = _r(x - 9, y - 11, 18, 22, stroke=colour, rx=2, width=2)
+    for row in range(3):
+        drawn += _p("M%.1f %.1fl2 2l3 -4M%.1f %.1fh5"
+                    % (x - 6, y - 5 + row * 6, x, y - 4 + row * 6), colour,
+                    width=1.5)
+    return drawn
+
+
+def _wrench(x, y, colour):
+    return (_p("M%.1f %.1fl10 -10" % (x - 6, y + 6), colour, width=4)
+            + _c(x + 5, y - 5, 4, fill=BG, stroke=colour, width=2.5))
 
 
 def _draw_fix_loop(card):
     import math
     cycles = _number(card["headline"], 3)
     items = _items(card)
-    checker = next((_pick(i, ["tester", "validator"]) for i in items
-                    if _pick(i, ["tester", "validator"])), None)
-    fixer = next((_pick(i, ["fix builder"]) for i in items
-                  if _pick(i, ["fix builder"])), None)
-    human = next((_pick(i, ["human"]) for i in items if _pick(i, ["human"])),
-                 None)
-    drawn, r = [], 30
+    checker_item = next((i for i in items
+                         if _pick(i, ["tester", "validator"])), None)
+    checker = _pick(checker_item or "", ["tester", "validator"])
+    fixer_item = next((i for i in items if _pick(i, ["fix builder"])), None)
+    human_item = next((i for i in items if _pick(i, ["human"])), None)
+    drawn, r = [], 28
     for cycle in range(cycles):
-        cx, cy = 52 + cycle * 96, 58
+        cx, cy = 58 + cycle * 100, 70
         drawn.append(_p("M%.1f %.1fA%d %d 0 1 1 %.1f %.1f"
                         % (cx - r, cy, r, r, cx - r * math.cos(0.5),
                            cy + r * math.sin(0.5)), GREY, width=2))
         drawn.append(_arrow(cx - r * math.cos(0.9), cy + r * math.sin(0.9),
                             cx - r, cy + 2, GREY, width=2))
-        if checker:
-            drawn.append(_c(cx, cy - r, 9, fill=RED, stroke=RED))
-            drawn.append(_cross(cx, cy - r, "#ffffff", 3))
-        if fixer:
-            drawn.append(_c(cx, cy + r, 9, fill=BLUE, stroke=BLUE))
-            drawn.append(_p("M%.1f %.1fl6 -6" % (cx - 3, cy + r + 3),
-                            "#ffffff", width=2.5))
+        if checker_item:
+            drawn.append(_c(cx, cy - r, 13, fill=BG, stroke=RED, width=2))
+            drawn.append(_test_tube(cx, cy - r, RED) if checker == "tester"
+                         or checker == "Tester" else _checklist(cx, cy - r, RED))
+        if fixer_item:
+            drawn.append(_c(cx, cy + r, 13, fill=BG, stroke=BLUE, width=2))
+            drawn.append(_wrench(cx, cy + r, BLUE))
+        for pip in range(cycles):
+            drawn.append(_c(cx - (cycles - 1) * 5 + pip * 10, cy, 3,
+                            fill=GREY if pip <= cycle else "none",
+                            stroke=GREY, width=1))
         if cycle + 1 < cycles:
-            drawn.append(_arrow(cx + r + 4, cy, cx + 96 - r - 6, cy, GREY))
-    last = 52 + (cycles - 1) * 96
-    drawn.append(_t(last, 64, str(cycles), 18, weight="bold"))
-    if checker:
-        drawn.append(_t(52, 14, checker, 12))
-    if fixer:
-        drawn.append(_t(52, 116, fixer, 12))
-    if human:
-        drawn.append(_arrow(last + r + 4, 58, last + r + 60, 58, RED, width=2))
-        drawn.append(_person(last + r + 84, 58, AMBER))
-        drawn.append(_t(last + r + 84, 92, human, 12))
-    return 126, drawn
+            drawn.append(_arrow(cx + r + 4, cy, cx + 100 - r - 6, cy, GREY))
+        if checker_item:
+            drawn.append(_t(cx, cy - r - 18, checker, 11))
+        if fixer_item:
+            drawn.append(_t(cx, cy + r + 26, _pick(fixer_item,
+                                                   ["fix builder"]), 11))
+    last = 58 + (cycles - 1) * 100
+    third = _pick(human_item or "", ["third cycle"])
+    if third:
+        drawn.append(_t(last, 146, third, 11, weight="bold"))
+    if human_item:
+        drawn.append(_arrow(last + r + 4, 70, last + r + 70, 70, RED, width=2))
+        drawn.append(_t(last + r + 37, 62, _pick(human_item, ["still"]) + " "
+                        + (_pick(card["headline"], ["failing"]) or ""), 11))
+        drawn.append(_person(last + r + 92, 70, AMBER))
+        drawn.append(_t(last + r + 92, 104, _pick(human_item, ["human"]), 12))
+    return 154, drawn
 
 
 def _draw_messages(card):
@@ -634,36 +655,39 @@ def _draw_messages(card):
     top, gap = 16, 30
     bottom = top + count * gap
     drawn = [_file(14, top + (count * gap) / 2 - 34, BLUE, w=52, h=64),
-             _t(40, top + (count * gap) / 2 + 48, "page", 12),
-             _r(400, top - 4, 66, count * gap + 4, fill=GREY, stroke=GREY,
-                rx=6, opacity=0.1),
-             _p("M400 %.1fh66" % (top + 8), GREY),
-             _t(433, bottom + 18, "host", 12)]
+             _t(40, top + (count * gap) / 2 + 48,
+                _pick(card["headline"], ["page layer"]) or "", 12)]
+    tray_y = top + count * gap / 2 + 6
+    drawn.append(_r(376, top - 6, 92, count * gap + 30, fill=GREY,
+                    stroke=GREY, rx=6, opacity=0.12))
+    drawn.append(_p("M376 %.1fh92" % (top + 8), GREY))
+    drawn.append(_t(422, top + 4, _pick(card["headline"], ["host"]) or "",
+                    11))
+    stacked = min(len(items), lanes)
+    for index in range(stacked):
+        drawn.append(_envelope(408, tray_y + 14 - index * 6, BLUE, fill=BG))
+    drawn.append(_p("M392 %.1fv22h60v-22" % (tray_y + 14), "currentColor",
+                    width=2))
     for index in range(count):
         y = top + index * gap + gap / 2
         if index < len(items):
-            colour = PART_COLOURS[index % 5] if index < lanes else RED
+            colour = BLUE if index < lanes else RED
             word = _pick(items[index], words) or ""
             drawn.append(_p("M72 %.1fH100" % y, colour))
             drawn.append(_envelope(100, y - 9, colour, fill=BG))
             drawn.append(_t(134, y + 4, word, 12, "start"))
-            drawn.append(_arrow(142 + 7 * len(word), y, 396, y, colour))
+            drawn.append(_arrow(142 + 7 * len(word), y, 386, tray_y + 10,
+                                colour, width=1))
         else:
-            drawn.append(_p("M72 %.1fH396" % y, GREY, dash="3 4"))
+            drawn.append(_p("M72 %.1fH360" % y, GREY, dash="3 4"))
             drawn.append(_envelope(100, y - 9, GREY, dash="3 3", fill=BG))
-    return bottom + 26, drawn
+    return bottom + 30, drawn
 
 
-def _feature_icon(word, x, y, colour):
-    lower = word.lower()
-    if "page" in lower and "own" not in lower:
-        return _file(x - 9, y - 12, colour, w=18, h=22)
-    if "files" in lower:
-        return (_file(x - 6, y - 14, colour, w=16, h=20)
-                + _file(x - 11, y - 9, colour, w=16, h=20))
-    return (_r(x - 8, y - 4, 16, 12, fill=colour, stroke=colour, rx=2)
-            + _p("M%.1f %.1fv-5a5 5 0 0 1 10 0v5" % (x - 5, y - 4), colour,
-                 width=2))
+def _terminal(x, y, colour):
+    return (_r(x, y, 34, 24, fill="#1b1f24", stroke=colour, rx=3)
+            + _p("M%.1f %.1fl4 4l-4 4M%.1f %.1fh8" % (x + 6, y + 7, x + 14,
+                                                     y + 17), colour, width=2))
 
 
 def _draw_differences(card):
@@ -672,25 +696,64 @@ def _draw_differences(card):
     count = max(rows, len(items), 1)
     old = _pick(card["headline"], ["prototype"]) or ""
     new = _pick(card["headline"], ["note service"]) or ""
-    drawn = [_server(98, 8), _t(115, 56, old, 12),
-             _server(318, 8, GREEN, fill=GREEN), _t(335, 56, new, 12)]
+    height = 54 + count * 52
+    drawn = [_r(10, 30, 180, height - 36, fill=GREY, stroke=GREY, rx=8,
+                opacity=0.08),
+             _r(260, 30, 210, height - 36, fill=GREEN, stroke=GREEN, rx=8,
+                opacity=0.1),
+             _t(100, 20, old, 13, weight="bold"),
+             _t(365, 20, new, 13, weight="bold")]
     for index in range(count):
-        y = 80 + index * 34
-        if index < len(items):
-            word = _pick(items[index], ["page itself", "review files",
-                                        "own pages"]) or ""
-            colour = BLUE if index < rows else RED
-            drawn.append(_r(150, y - 14, 140, 28, fill=colour, stroke=colour,
-                            rx=14, opacity=0.12))
-            drawn.append(_feature_icon(word, 168, y, colour))
-            drawn.append(_t(186, y + 4, word, 12, "start"))
-            drawn.append(_c(115, y, 8, stroke=GREY, dash="2 2"))
-            drawn.append(_c(335, y, 10, fill=GREEN, stroke=GREEN))
-            drawn.append(_tick(335, y, "#ffffff"))
+        y = 44 + index * 52
+        if index >= len(items):
+            drawn.append(_r(20, y, 160, 40, stroke=GREY, rx=6, dash="4 3"))
+            drawn.append(_r(270, y, 190, 40, stroke=GREY, rx=6, dash="4 3"))
+            continue
+        item = items[index]
+        edge = RED if index >= rows else GREEN
+        if index >= rows:
+            drawn.append(_r(266, y - 4, 198, 48, stroke=RED, rx=8, width=2))
+        if _pick(item, ["page itself"]):
+            drawn.append(_file(80, y + 4, GREY, w=26, h=32))
+            drawn.append(_cross(130, y + 20, GREY))
+            drawn.append(_file(290, y + 4, BLUE, w=26, h=32))
+            drawn.append(_r(286, y + 14, 34, 10, fill=AMBER, stroke=AMBER,
+                            rx=2, opacity=0.6))
+            drawn.append(_t(330, y + 16, _pick(item, ["page itself"]), 11,
+                            "start"))
+            drawn.append(_t(330, y + 32, _pick(item, ["note layer"]) or "",
+                            11, "start"))
+        elif _pick(item, ["review files"]):
+            drawn.append(_terminal(80, y + 8, GREY))
+            drawn.append(_cross(136, y + 20, GREY))
+            drawn.append(_file(282, y + 10, BLUE, w=16, h=22))
+            drawn.append(_file(288, y + 6, BLUE, w=16, h=22))
+            drawn.append(_arrow(310, y + 20, 336, y + 20, edge))
+            drawn.append(_terminal(340, y + 8, GREEN))
+            drawn.append(_t(380, y + 16, _pick(item, ["review files"]), 11,
+                            "start"))
+            drawn.append(_t(380, y + 32, _pick(item, ["waiting"]) or "", 11,
+                            "start"))
         else:
-            drawn.append(_r(150, y - 14, 140, 28, stroke=GREY, rx=14,
-                            dash="4 3"))
-    return 80 + count * 34, drawn
+            drawn.append(_file(60, y + 6, GREY, w=18, h=24))
+            drawn.append(_file(110, y + 6, GREY, w=18, h=24))
+            drawn.append(_arrow(82, y + 18, 104, y + 18, GREY))
+            drawn.append(_r(290, y + 14, 16, 14, fill=GREEN, stroke=GREEN,
+                            rx=2))
+            drawn.append(_p("M%d %dv-5a6 6 0 0 1 12 0v5" % (292, y + 14),
+                            GREEN, width=2))
+            drawn.append(_file(320, y + 6, BLUE, w=18, h=24))
+            drawn.append(_tick(352, y + 18, GREEN))
+            drawn.append(_t(372, y + 24, _pick(item, ["own pages"]) or "", 11,
+                            "start"))
+    return height, drawn
+
+
+def _calendar(x, y, colour):
+    return (_r(x - 10, y - 9, 20, 18, fill=BG, stroke=colour, rx=2)
+            + _p("M%.1f %.1fh20" % (x - 10, y - 3), colour, width=2)
+            + _p("M%.1f %.1fv-4M%.1f %.1fv-4" % (x - 5, y - 9, x + 5, y - 9),
+                 colour, width=2))
 
 
 def _draw_recurrences(card):
@@ -699,30 +762,39 @@ def _draw_recurrences(card):
     dated = next((i for i in items if _pick(i, ["date"])), None)
     flagged = next((i for i in items if _pick(i, ["escalated"])), None)
     cleared = next((i for i in items if _pick(i, ["clears"])), None)
-    drawn = [_file(16, 20, BLUE, fill="none", w=70, h=92),
-             _t(51, 128, "lesson", 12)]
-    drawn.append(_p("M110 66H%d" % (140 + (keep + 1) * 56), GREY, width=2))
+    gap = 70
+    right = 40 + keep * gap
+    drawn = [_p("M20 30H%d" % (right + gap), GREY, width=2),
+             _r(20, 80, right - 10, 50, fill=BLUE, stroke=BLUE, rx=6,
+                opacity=0.1),
+             _t(30, 148, _pick(card["headline"], ["lesson"]) or "", 12,
+                "start")]
     for slot in range(keep):
-        x = 140 + slot * 56
-        drawn.append(_c(x, 66, 8, fill=BLUE, stroke=BLUE))
+        x = 50 + slot * gap
+        drawn.append(_calendar(x, 30, BLUE))
         if dated:
-            drawn.append(_r(26, 40 + slot * 20, 44, 12, fill=BLUE, stroke=BLUE,
-                            rx=2, opacity=0.5))
-            drawn.append(_p("M%d 58Q%d 30 72 %d" % (x, x - 30, 46 + slot * 20),
-                            BLUE, dash="3 3", width=1))
+            drawn.append(_arrow(x, 42, x, 88, BLUE, width=1.5))
+            drawn.append(_r(x - 16, 92, 32, 26, fill=BLUE, stroke=BLUE, rx=3,
+                            opacity=0.5))
+        else:
+            drawn.append(_r(x - 16, 92, 32, 26, stroke=GREY, rx=3, dash="3 3"))
     if dated:
-        drawn.append(_t(140 + (keep - 1) * 28, 96, _pick(dated, ["date"]), 12))
-    x = 140 + keep * 56
-    drawn.append(_c(x, 66, 8, fill=RED if flagged else GREY,
+        drawn.append(_t(50 + (keep - 1) * gap / 2, 14,
+                        _pick(dated, ["date"]), 11))
+    x = right + 20
+    drawn.append(_c(x, 30, 7, fill=RED if flagged else GREY,
                     stroke=RED if flagged else GREY))
     if flagged:
-        drawn.append(_flag(x + 8, 56))
-        drawn.append(_t(x + 16, 96, _pick(flagged, ["escalated"]), 12))
+        drawn.append(_arrow(x, 40, right - 6, 78, RED, width=1.5))
+        drawn.append(_flag(right - 16, 110))
+        drawn.append(_t(x + 12, 20, _pick(flagged, ["escalated"]), 11,
+                        "start"))
     if cleared:
-        drawn.append(_person(x + 80, 56, AMBER))
-        drawn.append(_arrow(x + 64, 40, x + 32, 30, AMBER, width=2))
-        drawn.append(_t(x + 80, 96, _pick(cleared, ["human"]), 12))
-    return 140, drawn
+        drawn.append(_person(right + 90, 104, AMBER))
+        drawn.append(_arrow(right + 74, 96, right + 8, 88, AMBER, width=2))
+        drawn.append(_t(right + 90, 138, _pick(cleared, ["human clears"])
+                        or "", 11))
+    return 156, drawn
 
 
 def _draw_editors(card):
@@ -733,31 +805,29 @@ def _draw_editors(card):
     opener = _pick(card["headline"], ["Open"]) or ""
     drawn = [_r(10, 14, 64, 30, fill=GREEN, stroke=GREEN, rx=15),
              _t(42, 34, opener, 13, weight="bold")]
-    links = ["otherwise", "last"]
     px, py = 74, 29
     for index in range(count):
-        x, y = 110 + index * 120, 20 + index * 34
+        x, y = 120 + index * 128, 14 + index * 38
+        drawn.append(_arrow(px, py, x - 4, y + 22, GREY, width=1.5))
+        for pip in range(index + 1):
+            drawn.append(_c(x + 6 + pip * 9, y - 6, 3, fill=GREY,
+                            stroke=GREY, width=1))
         if index < len(items):
-            word = _pick(items[index], ["Obsidian", "Visual Studio",
+            word = _pick(items[index], ["Obsidian", "Visual Studio Code",
                                         "system"]) or ""
             colour = colours[index % 5] if index < slots else RED
             drawn.append(_r(x, y, 44, 44, fill=colour, stroke=colour, rx=10,
                             opacity=0.85))
             drawn.append(_r(x + 10, y + 12, 24, 20, fill="#ffffff",
                             stroke="#ffffff", rx=2, opacity=0.8))
-            drawn.append(_t(x + 22, y + 60, word, 12))
-            link = _pick(items[index], links)
-            if link and index:
-                drawn.append(_t((px + x) / 2 + 8, (py + y) / 2 - 2, link, 11,
-                                "start"))
-            vault = _pick(items[index], ["vault"])
-            if vault:
-                drawn.append(_t(x + 22, y + 74, "(" + vault + ")", 11))
+            drawn.append(_t(x + 52, y + 20, word, 12, "start"))
+            link = _pick(items[index], ["otherwise", "last", "vault"])
+            if link:
+                drawn.append(_t(x + 52, y + 36, link, 11, "start"))
         else:
             drawn.append(_r(x, y, 44, 44, stroke=GREY, rx=10, dash="4 3"))
-        drawn.append(_arrow(px, py, x - 4, y + 22, GREY, width=1.5))
         px, py = x + 22, y + 44
-    return 20 + (count - 1) * 34 + 90, drawn
+    return 14 + (count - 1) * 38 + 60, drawn
 
 
 def _draw_lesson_search(card):
@@ -767,35 +837,56 @@ def _draw_lesson_search(card):
     run = next((i for i in items if _pick(i, ["command"])), None)
     read = next((i for i in items if _pick(i, ["Read"])), None)
     apply = next((i for i in items if _pick(i, ["Apply"])), None)
-    drawn = [_file(14, 40, BLUE, w=40, h=52),
-             _t(34, 30, _pick(card["headline"], ["lesson search"]) or "", 11)]
+    drawn = [_file(14, 44, BLUE, w=40, h=52),
+             _t(34, 34, _pick(card["headline"], ["lesson search"]) or "", 11)]
     start = 58
     if run:
-        drawn.append(_r(84, 48, 64, 36, fill="#1b1f24", stroke=GREEN, rx=4))
-        drawn.append(_p("M92 60l6 5l-6 5M102 72h10", GREEN, width=2))
-        drawn.append(_t(116, 102, _pick(run, ["lessons"]), 11))
-        drawn.append(_arrow(58, 66, 80, 66, GREY))
+        drawn.append(_r(84, 52, 64, 36, fill="#1b1f24", stroke=GREEN, rx=4))
+        drawn.append(_p("M92 64l6 5l-6 5M102 76h10", GREEN, width=2))
+        drawn.append(_t(116, 106, _pick(run, ["lessons"]), 11))
+        drawn.append(_arrow(58, 70, 80, 70, GREY))
         start = 152
-    for index in range(8):
-        x, y = 220 + (index % 4) * 40, 30 + (index // 4) * 44
-        if read and index < low:
-            colour, fill, dash = BLUE, BLUE, None
-        elif read and index < high:
-            colour, fill, dash = BLUE, "none", "3 2"
-        else:
-            colour, fill, dash = GREY, "none", None
-        drawn.append(_file(x, y, colour, fill=fill, dash=dash))
-        if read and index < high:
-            drawn.append(_p("M%d 66L%d %d" % (start, x, y + 14), BLUE,
-                            dash="2 3", width=1))
     if read:
-        drawn.append(_t(296, 18, "%d to %d" % (low, high), 12,
-                        weight="bold"))
+        for index in range(high):
+            x, y = 250, 14 + index * 26
+            solid = index < low
+            drawn.append(_p("M%d 70L%d %d" % (start, x - 4, y + 10), BLUE,
+                            dash=None if solid else "3 3", width=1))
+            drawn.append(_file(x, y, BLUE, fill=BLUE if solid else "none",
+                               dash=None if solid else "3 2", w=16, h=20))
+        drawn.append(_p("M280 14v%dM280 %dh6M280 %dh6" % (
+            low * 26 - 6, 14, 14 + low * 26 - 6), BLUE))
+        drawn.append(_t(292, 14 + low * 13 + 4, str(low), 12, "start",
+                        "bold"))
+        drawn.append(_p("M280 %dv%dM280 %dh6" % (14 + low * 26, (high - low)
+                                                 * 26 - 6, 14 + high * 26 - 6),
+                        BLUE, dash="3 2"))
+        drawn.append(_t(292, 14 + high * 26 - 10, "to %d" % high, 12,
+                        "start", "bold"))
     if apply:
-        drawn.append(_p("M300 112Q180 150 46 98", GREEN, width=2))
-        drawn.append(_arrow(56, 106, 40, 96, GREEN, width=2))
-        drawn.append(_t(190, 148, _pick(apply, ["Apply"]), 12))
-    return 156, drawn
+        drawn.append(_p("M300 156Q160 190 44 110", GREEN, width=2))
+        drawn.append(_arrow(52, 118, 40, 104, GREEN, width=2))
+        drawn.append(_t(180, 186, _pick(apply, ["Apply"]), 12))
+    return 194, drawn
+
+
+def _setting_glyph(item, x, y, colour):
+    if _pick(item, ["Icon arrays"]):
+        return "".join(_c(x - 10 + (n % 5) * 5, y - 6 + (n // 5) * 6, 2,
+                          fill=colour if n < 6 else "none", stroke=colour,
+                          width=1) for n in range(15))
+    if _pick(item, ["credibility"]):
+        return (_c(x, y - 2, 9, fill=colour, stroke=colour)
+                + _p("M%.1f %.1fl-4 12l4 -3l4 3l-4 -12" % (x, y + 4), colour,
+                     fill=colour) + _tick(x, y - 2, "#ffffff"))
+    if _pick(item, ["risk"]):
+        return (_p("M%.1f %.1fv20h24" % (x - 12, y - 12), colour)
+                + _p("M%.1f %.1fl6 -6l6 3l8 -10" % (x - 10, y + 4), colour,
+                     width=2))
+    return (_r(x - 8, y - 10, 16, 20, stroke=colour, rx=2)
+            + _r(x - 4, y - 12, 8, 4, fill=colour, stroke=colour, rx=1)
+            + _p("M%.1f %.1fh8M%.1f %.1fh8" % (x - 4, y - 2, x - 4, y + 3),
+                 colour))
 
 
 def _draw_settings(card):
@@ -806,29 +897,28 @@ def _draw_settings(card):
     drawn = []
     for index in range(count):
         x = 10 + index * width + width / 2
-        if index < len(items):
-            item = items[index]
-            colour = BLUE if index < columns else RED
-            drawn.append(_r(x - 30, 14, 24, 20, fill=colour, stroke=colour,
-                            rx=2, opacity=0.5))
-            for line in range(3):
-                drawn.append(_p("M%.1f %dh22" % (x + 2, 18 + line * 7), GREY))
-            if re.search(r"\bno\b", item, re.IGNORECASE):
-                drawn.append(_p("M%.1f 80h40" % (x - 20), GREY, width=4))
-                outcome = ("no difference" if _pick(item, ["difference"])
-                           else _pick(item, ["no"]))
-            else:
-                dash = "5 4" if _pick(item, ["depending"]) else None
-                drawn.append(_arrow(x, 100, x, 54, GREEN, dash=dash, width=4))
-                outcome = _pick(item, ["depending", "raised", "better"])
-            word = _pick(item, ["Icon arrays", "credibility", "risk",
-                                "screening"]) or ""
-            drawn.append(_t(x, 126, word, 12))
-            if outcome:
-                drawn.append(_t(x, 142, outcome, 11))
-        else:
-            drawn.append(_r(x - 30, 14, 60, 92, stroke=GREY, rx=6,
+        if index >= len(items):
+            drawn.append(_r(x - 30, 10, 60, 100, stroke=GREY, rx=6,
                             dash="4 3"))
+            continue
+        item = items[index]
+        colour = BLUE if index < columns else RED
+        if index >= columns:
+            drawn.append(_r(x - 34, 6, 68, 140, stroke=RED, rx=6, width=2))
+        drawn.append(_setting_glyph(item, x, 26, colour))
+        if re.search(r"\bno\b", item, re.IGNORECASE):
+            drawn.append(_p("M%.1f 80h40" % (x - 20), GREY, width=5))
+            outcome = ("no difference" if _pick(item, ["difference"])
+                       else _pick(item, ["no"]))
+        else:
+            dash = "5 4" if _pick(item, ["depending"]) else None
+            drawn.append(_arrow(x, 104, x, 52, GREEN, dash=dash, width=5))
+            outcome = _pick(item, ["depending", "raised", "better"])
+        drawn.append(_t(x, 126, _pick(item, ["Icon arrays", "credibility",
+                                             "risk", "screening"]) or "",
+                        12, weight="bold"))
+        if outcome:
+            drawn.append(_t(x, 142, outcome, 12))
     return 152, drawn
 
 
@@ -838,41 +928,49 @@ def _draw_states(card):
     count = max(slots, len(items), 1)
     width = (DRAW_W - 20) / count
     drawn = []
+    centres = []
     for index in range(count):
         x = 10 + index * width + width / 2
+        centres.append(x)
         if index >= len(items):
-            drawn.append(_c(x, 34, 18, stroke=GREY, dash="4 3"))
+            drawn.append(_r(x - 50, 14, 100, 110, stroke=GREY, rx=8,
+                            dash="4 3"))
             continue
         item = items[index]
-        off = index >= slots
-        warning = _pick(item, ["warning"])
-        if warning:
-            drawn.append(_p("M%.1f 14l20 36h-40z" % x, AMBER, fill=AMBER))
-            drawn.append(_p("M%.1f 28v10M%.1f 43v1" % (x, x), "#1b1f24",
-                            width=2.5))
+        if index >= slots:
+            drawn.append(_r(x - 56, 8, 112, 140, stroke=RED, rx=8, width=2))
+        if _pick(item, ["warning"]):
+            drawn.append(_server(x - 17, 24, AMBER))
+            drawn.append(_p("M%.1f 78l14 24h-28z" % x, AMBER, fill=AMBER))
+            drawn.append(_p("M%.1f 88v6" % x, "#1b1f24", width=2.5))
+            drawn.append(_t(x, 122, _pick(item, ["warning"]), 12,
+                            weight="bold"))
+            drawn.append(_t(x, 138, _pick(item, ["not answer"]) or "", 11))
         elif _pick(item, ["nothing runs"]):
-            drawn.append(_c(x, 34, 18, stroke=GREEN, width=3))
-            drawn.append(_tick(x, 34, GREEN))
+            drawn.append(_server(x - 17, 24, GREY))
+            drawn.append(_c(x, 90, 12, stroke=GREY, width=3))
+            drawn.append(_t(x, 122, _pick(item, ["OK"]) or "", 12,
+                            weight="bold"))
+            drawn.append(_t(x, 138, _pick(item, ["nothing runs"]), 11))
         else:
-            drawn.append(_c(x, 34, 18, fill=GREEN, stroke=GREEN))
-            drawn.append(_tick(x, 34, "#ffffff"))
-        if off:
-            drawn.append(_c(x, 34, 24, stroke=RED, width=2))
-        label = warning or _pick(item, ["OK"]) or ""
-        drawn.append(_t(x, 70, label, 13, weight="bold"))
-        if _pick(item, ["nothing runs"]):
-            drawn.append(_server(x - 17, 82, GREY))
-            drawn.append(_t(x, 128, "nothing runs", 11))
-        elif _pick(item, ["not answer"]):
-            drawn.append(_server(x - 17, 82, RED))
-            drawn.append(_cross(x + 22, 96, RED))
-            drawn.append(_t(x, 128, "not answer", 11))
-        else:
-            drawn.append(_server(x - 17, 82, GREEN, fill=GREEN))
-            drawn.append(_p("M%.1f 96q4 -6 8 0q4 6 8 0" % (x + 20), GREEN,
-                            width=2))
-            drawn.append(_t(x, 128, "runs", 11))
-    return 140, drawn
+            drawn.append(_server(x - 17, 24, GREEN, fill=GREEN))
+            drawn.append(_r(x - 40, 82, 80, 16, stroke=GREEN, rx=8))
+            drawn.append(_t(x, 94, _pick(item, ["address"]) or "", 10))
+            drawn.append(_t(x, 122, _pick(item, ["OK"]) or "", 12,
+                            weight="bold"))
+            drawn.append(_t(x, 138, _pick(item, ["runs"]) or "", 11))
+    running = next((n for n, item in enumerate(items[:count])
+                    if _pick(item, ["address"])), None)
+    idle = next((n for n, item in enumerate(items[:count])
+                 if _pick(item, ["first review"])), None)
+    if running is not None and idle is not None:
+        a, b = centres[idle], centres[running]
+        drawn.append(_p("M%.1f 20Q%.1f -6 %.1f 20" % (a, (a + b) / 2, b + 12),
+                        GREEN, width=2, dash="5 3"))
+        drawn.append(_arrow(b + 20, 12, b + 12, 22, GREEN, width=2))
+        drawn.append(_t((a + b) / 2, 38, _pick(items[idle], ["first review"]),
+                        10))
+    return 152, drawn
 
 
 DRAWERS = {
