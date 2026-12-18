@@ -25,7 +25,7 @@
 //   options.measure()  the page model above, read again on every view
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
-//   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
+//   options.icons      the page's data-icons map: { note, good, bad, resolved, minimize } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
@@ -39,6 +39,13 @@
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
 // refresh(), reposition(), receive(message).
+//
+// Verdicts: each card on a slide in view gets a control at its top right with a Good and a Bad
+// button and, once one is pressed, sure / maybe / guess. The verdict is one note anchored to the
+// whole card (no element, no quote, the whole-card share) whose kind is the verdict; each
+// confidence chosen is a human message holding that word, and the latest one is the confidence.
+// Pressing the active verdict again deletes the note. The control is read from the notes, so it
+// shows the saved state after a reload and after replies arrive, and is disabled when finished.
 //
 // An open note panel is placed by placePanel, which keeps it inside the viewport and
 // off its own marker, the toolbar, the elements `options.avoid()` lists (boot lists the
@@ -454,6 +461,10 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const KINDS = ["note", "good", "bad"];
   const KIND_LABEL = { note: "Note", good: "Good", bad: "Bad" };
+  // The words a card's verdict is given a confidence by, and the share of a card its note covers.
+  const CONFIDENCES = ["sure", "maybe", "guess"];
+  const VERDICT_KINDS = ["good", "bad"];
+  const WHOLE_CARD = { x: 0, y: 0, w: 1, h: 1 };
   const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "proposal"];
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
@@ -541,6 +552,10 @@
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
     ".cn-rubber{position:absolute;border:2px dashed var(--cn-kind);background:transparent;pointer-events:none}",
     ".cn-mark{position:absolute;pointer-events:none}",
+    ".cn-verdict{position:absolute;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px;padding:4px;pointer-events:none}",
+    ".cn-verdict button{padding:2px 6px;font-size:12px}",
+    ".cn-verdict button[data-kind][aria-pressed=true]{background:var(--cn-kind);border-color:var(--cn-kind)}",
+    ".cn-verdict-confidence{display:inline-flex;gap:4px}",
     ".cn-outline{position:absolute;inset:0;border:2px solid var(--cn-kind);border-radius:4px;background:transparent}",
     ".cn-badge{position:absolute;left:-2px;top:-2px;transform:translateY(-100%);white-space:nowrap;border:2px solid var(--cn-kind);background:var(--cn-bg2);color:var(--cn-fg);padding:1px 8px;font-size:12px;font-weight:600}",
     ".cn-badge[data-unread=true]{background:var(--cn-kind);color:var(--cn-bg2)}",
@@ -694,6 +709,22 @@
     return allCards(page).find((e) => e.card.id === cardId) || null;
   }
 
+  // The anchor record of a note that belongs to a whole card: no element, no quote.
+  function cardRecord(entry, share) {
+    return {
+      slideId: entry.slide.id,
+      cardId: entry.card.id,
+      elementId: null,
+      share,
+      quote: "",
+      prefix: "",
+      suffix: "",
+      slideTitle: entry.slide.title,
+      cardTitle: entry.card.title,
+      byHand: false,
+    };
+  }
+
   // The first words of a text, in at most NAME_CHARS characters.
   function firstWords(text) {
     const words = String(text.length > NAME_SCAN ? text.slice(0, NAME_SCAN) : text).split(/\s+/).filter(Boolean);
@@ -813,6 +844,17 @@
       return svg;
     }
 
+    // A button that shows the meaning's icon alone, named by `ariaLabel` and with `word` as its
+    // tooltip; with no icon for the meaning it shows `word`.
+    function iconButton(meaning, word, ariaLabel, onClick, extra) {
+      const icon = iconFor(meaning);
+      const b = button(icon ? "" : word, onClick, extra);
+      if (icon) b.appendChild(icon);
+      b.setAttribute("aria-label", ariaLabel);
+      b.setAttribute("title", word);
+      return b;
+    }
+
     function withIcon(meaning, label) {
       const parts = [];
       const icon = iconFor(meaning);
@@ -845,6 +887,8 @@
     styleEl.hidden = true;
     const surface = el("div", "cn-surface");
     const marksEl = el("div", "cn-marks");
+    const verdictsEl = el("div", "cn-verdicts");
+    const verdictViews = new Map();
     const tray = el("div", "cn-tray");
     const threadsEl = el("div", "cn-threads");
     const bar = el("div", "cn-bar");
@@ -940,7 +984,7 @@
     tourBar.appendChild(tourNext);
     tourBar.appendChild(tourDone);
 
-    for (const child of [styleEl, surface, marksEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
+    for (const child of [styleEl, surface, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
     if (earlier) earlier();
     mounted.set(root, () => {
@@ -1293,7 +1337,7 @@
         v.thread.setAttribute("data-kind", n.kind);
         v.mark.hidden = !visible;
         v.outline.hidden = n.resolved || !placed;
-        v.grip.hidden = n.resolved || !placed;
+        v.grip.hidden = n.resolved || !placed || isVerdict(n);
         const sig = `${n.kind}|${n.resolved}|${state}`;
         if (v.sig !== sig) {
           v.sig = sig;
@@ -1320,6 +1364,7 @@
         v.proposal.hidden = !target;
         if (target) v.proposalText.textContent = `Compass proposes moving this note to the card "${target.card.title}".`;
       }
+      syncVerdicts();
       marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
       marksToggle.setAttribute("aria-pressed", marksHidden ? "true" : "false");
       const notesLabel = `Notes (${list.length})`;
@@ -1560,11 +1605,10 @@
         setKind(n, kinds.value);
         kinds.value = n.kind;
       });
-      const minimize = button("Minimize", () => {
+      const minimize = iconButton("minimize", "Minimize", "Minimize this note", () => {
         closeNote(n);
         badge.focus();
       }, "cn-minimize");
-      minimize.setAttribute("aria-label", "Minimize this note");
       const head = el("div", "cn-head");
       head.appendChild(title);
       head.appendChild(kinds);
@@ -1728,19 +1772,7 @@
       if (!n.proposal) return;
       const target = cardEntry(measurePage(), n.proposal.card_id);
       if (!target) return;
-      const record = {
-        slideId: target.slide.id,
-        cardId: target.card.id,
-        elementId: null,
-        share: DEFAULT_SHARE,
-        quote: "",
-        prefix: "",
-        suffix: "",
-        slideTitle: target.slide.title,
-        cardTitle: target.card.title,
-        byHand: false,
-      };
-      Object.assign(n.anchor, anchorFields(record));
+      Object.assign(n.anchor, anchorFields(cardRecord(target, DEFAULT_SHARE)));
       dismissed.add(`${n.id}|${n.proposal.card_id}`);
       post({ type: "move-accepted", note: n.id, card_id: n.proposal.card_id });
       n.proposal = null;
@@ -1759,6 +1791,131 @@
     function setProposal(n, cardId, at) {
       if (n.deleted || !nonEmptyString(cardId) || dismissed.has(`${n.id}|${cardId}`)) return;
       n.proposal = { card_id: cardId, at: typeof at === "string" ? at : null };
+    }
+
+    // ---- a verdict on a whole card ----
+    // A card's verdict is the live note anchored to the whole card (no element, no quote, the
+    // whole-card share); its kind is the verdict and its latest message that is a confidence
+    // word is the confidence.
+    function isVerdictNote(n, cardId) {
+      const a = n.anchor;
+      const s = a.share;
+      return a.card_id === cardId && !nonEmptyString(a.element_id) && !a.quote && a.by_hand !== true &&
+        isObject(s) && s.x === WHOLE_CARD.x && s.y === WHOLE_CARD.y && s.w === WHOLE_CARD.w && s.h === WHOLE_CARD.h;
+    }
+
+    function isVerdict(n) {
+      return nonEmptyString(n.anchor.card_id) && isVerdictNote(n, n.anchor.card_id);
+    }
+
+    function verdictNoteOf(cardId) {
+      const found = live().filter((n) => isVerdictNote(n, cardId));
+      return found.length ? found[found.length - 1] : null;
+    }
+
+    function confidenceOf(n) {
+      for (let i = n.messages.length - 1; i >= 0; i--) {
+        const m = n.messages[i];
+        const word = m.author === "human" ? m.text.trim().toLowerCase() : "";
+        if (CONFIDENCES.includes(word)) return word;
+      }
+      return null;
+    }
+
+    function pressVerdict(cardId, kind) {
+      if (finished || !VERDICT_KINDS.includes(kind)) return;
+      const existing = verdictNoteOf(cardId);
+      if (existing) {
+        if (existing.kind === kind) deleteNote(existing);
+        else setKind(existing, kind);
+        return;
+      }
+      const target = cardEntry(measurePage(), cardId);
+      if (!target) return;
+      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [] });
+      n.view = buildView(n);
+      notes.push(n);
+      renderMessages(n);
+      relayout();
+      commit();
+    }
+
+    // A changed confidence is a new message, so the earlier one stays in the note.
+    function setConfidence(cardId, word) {
+      const n = verdictNoteOf(cardId);
+      if (finished || !n || !CONFIDENCES.includes(word) || confidenceOf(n) === word) return;
+      n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text: word }]);
+      renderMessages(n);
+      refreshView();
+      commit();
+      startTourIfReady();
+    }
+
+    function buildVerdict(cardId) {
+      const box = el("div", "cn-verdict");
+      box.setAttribute("role", "group");
+      const marks = {};
+      for (const kind of VERDICT_KINDS) {
+        const b = iconButton(kind, KIND_LABEL[kind], `Mark this card ${kind}`, () => pressVerdict(cardId, kind), "cn-verdict-kind");
+        b.setAttribute("data-kind", kind);
+        b.setAttribute("aria-pressed", "false");
+        marks[kind] = b;
+        box.appendChild(b);
+      }
+      const confs = el("span", "cn-verdict-confidence");
+      confs.setAttribute("role", "group");
+      confs.setAttribute("aria-label", "How sure you are");
+      const words = {};
+      for (const word of CONFIDENCES) {
+        const b = button(word, () => setConfidence(cardId, word), "cn-verdict-sure");
+        b.setAttribute("aria-pressed", "false");
+        words[word] = b;
+        confs.appendChild(b);
+      }
+      box.appendChild(confs);
+      return { box, marks, confs, words };
+    }
+
+    // Draws each card's verdict control at the card's top right from the card's verdict note.
+    function syncVerdicts() {
+      const seen = new Set();
+      for (const s of page.slides) {
+        for (const card of s.cards) {
+          seen.add(card.id);
+          let v = verdictViews.get(card.id);
+          if (!v) {
+            v = buildVerdict(card.id);
+            verdictViews.set(card.id, v);
+            verdictsEl.appendChild(v.box);
+          }
+          const b = card.box;
+          const shown = isRect(b) && b.w > 0 && b.h > 0 && (slide === null || s.id === slide);
+          v.box.hidden = !shown;
+          if (shown) {
+            v.box.style.left = pixels(b.x);
+            v.box.style.top = pixels(b.y);
+            v.box.style.width = pixels(b.w);
+          }
+          v.box.setAttribute("aria-label", `Verdict on ${card.title}`);
+          const n = verdictNoteOf(card.id);
+          const kind = n && VERDICT_KINDS.includes(n.kind) ? n.kind : null;
+          const word = n ? confidenceOf(n) : null;
+          for (const k of VERDICT_KINDS) {
+            v.marks[k].setAttribute("aria-pressed", kind === k ? "true" : "false");
+            v.marks[k].disabled = finished;
+          }
+          v.confs.hidden = !kind;
+          for (const c of CONFIDENCES) {
+            v.words[c].setAttribute("aria-pressed", word === c ? "true" : "false");
+            v.words[c].disabled = finished;
+          }
+        }
+      }
+      for (const [id, v] of verdictViews) {
+        if (seen.has(id)) continue;
+        v.box.remove();
+        verdictViews.delete(id);
+      }
     }
 
     // ---- the layer's calls ----
@@ -1977,6 +2134,7 @@
       }
       hintEl.hidden = true;
       finishedEl.hidden = false;
+      syncVerdicts();
       renderStatus();
     }
 

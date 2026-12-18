@@ -346,7 +346,10 @@ def window_after_ids(text, stems, size=2500):
     for stem in stems:
         for match in re.finditer(
                 rf"(?<![\w-])compass-{re.escape(stem)}(?![\w-])", text):
-            windows.append(text[match.start():match.start() + size])
+            window = text[match.start():match.start() + size]
+            if len(window) == size and "\n" in window:
+                window = window[:window.rindex("\n") + 1]
+            windows.append(window)
     return windows
 
 

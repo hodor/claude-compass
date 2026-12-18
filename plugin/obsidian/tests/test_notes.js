@@ -1544,7 +1544,7 @@ const kit = (() => {
 const T0 = Date.UTC(2026, 0, 5, 10, 0, 0, 0);
 const isoMicro = (ms) => new Date(ms).toISOString().replace("Z", "000+00:00");
 const STAMP_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/;
-const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91" };
+const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91", minimize: "ic-minimize-91" };
 
 const LAYER_TEXT = {
   c1: "The p99 target looks too low for checkout during the sale window",
@@ -2522,6 +2522,48 @@ describe("layer: icons from the page's sprite", () => {
       assert.equal(iconsIn(bad).length, 0, `${row.name}: bad`);
       assert.ok(kit.visibleText(badgeOf(ctx, bad)).includes("Bad"), `${row.name}: the label stands alone`);
       for (const use of kit.descendants(ctx.doc.body).filter((e) => e.localName === "use")) assert.doesNotMatch(kit.useId(use), /undefined|null/, row.name);
+    }
+  });
+
+  it("draws the Minimize control of an open note as its icon alone, named and titled", () => {
+    /** Adversarial where: the word stays beside the icon, the icon replaces the accessible name, the
+     *  tooltip is lost, the icon is drawn from another meaning's symbol, or the icon button no longer
+     *  minimizes the note and hands focus back to its badge. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    addSprite(ctx);
+    const id = writeNote(ctx, "c1", AREA.first, "words");
+    const thread = ensureOpen(ctx, id);
+    const minimize = buttonNamed(ctx, /^Minimize this note$/, thread);
+    assert.deepEqual(kit.descendants(minimize).filter((e) => e.localName === "use").map(kit.useId), [ICONS.minimize]);
+    assert.equal(kit.visibleText(minimize), "", "no word beside the icon");
+    assert.equal(minimize.getAttribute("title"), "Minimize");
+    assert.equal(minimize.getAttribute("type"), "button");
+    minimize.click();
+    assert.equal(threadOf(ctx, id), null, "the thread is minimized");
+    assert.equal(ctx.doc.activeElement, badgeOf(ctx, id), "focus returns to the badge");
+  });
+
+  it("shows the word Minimize, still named and titled, when the page has no icon for it", () => {
+    /** Adversarial where: a page without a minimize icon gets an empty button with no name, an icon
+     *  element pointing at `#undefined`, or loses the tooltip; an empty or non-text id counts as an icon. */
+    const rows = [
+      { name: "no map", icons: undefined },
+      { name: "an empty map", icons: {} },
+      { name: "a map without minimize", icons: { note: ICONS.note, good: ICONS.good } },
+      { name: "an empty id", icons: { minimize: "" } },
+      { name: "a number as id", icons: { minimize: 7 } },
+      { name: "null as id", icons: { minimize: null } },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: { icons: row.icons } });
+      const id = writeNote(ctx, "c1", AREA.first, "words");
+      const thread = ensureOpen(ctx, id);
+      const minimize = buttonNamed(ctx, /^Minimize this note$/, thread);
+      assert.equal(kit.visibleText(minimize), "Minimize", row.name);
+      assert.equal(minimize.getAttribute("title"), "Minimize", row.name);
+      assert.deepEqual(kit.descendants(minimize).filter((e) => ["svg", "use", "img"].includes(e.localName)), [], row.name);
+      minimize.click();
+      assert.equal(threadOf(ctx, id), null, `${row.name}: the word button minimizes too`);
     }
   });
 });
@@ -5817,5 +5859,234 @@ describe("boot: panels on the deck page", () => {
       const after = rectOfThread(thread);
       assert.ok(!hit(after, rectOfElement(bar)), `after a scroll the panel ${JSON.stringify(after)} is under the toolbar`);
     });
+  });
+});
+
+// ======================================================================
+// A verdict on a whole card: good or bad, then how sure.
+// ======================================================================
+describe("layer: a verdict on each card", () => {
+  const TITLES = { c1: "Latency budget", c2: "Rollout plan", c3: "Cold start risk" };
+  const groupOf = (ctx, cardId) => {
+    const found = kit.descendants(ctx.doc.body).find((e) => e.getAttribute("aria-label") === `Verdict on ${TITLES[cardId]}`);
+    assert.ok(found, `no verdict control on ${cardId}`);
+    return found;
+  };
+  const markOf = (ctx, cardId, kind) => buttonNamedIn(groupOf(ctx, cardId), new RegExp(`^Mark this card ${kind}$`));
+  const sureOf = (ctx, cardId, word) => buttonNamedIn(groupOf(ctx, cardId), new RegExp(`^${word}$`));
+  function buttonNamedIn(scope, pattern) {
+    const found = kit.descendants(scope).find((e) => e.localName === "button" && pattern.test(kit.accName(e)));
+    assert.ok(found, `no button named ${pattern}`);
+    return found;
+  }
+  const pressed = (b) => b.getAttribute("aria-pressed") === "true";
+  const liveNotes = (ctx) => lastNotes(ctx).filter((n) => !n.deleted);
+  const wholeCard = { x: 0, y: 0, w: 1, h: 1 };
+
+  it("saves one note on the whole card when good is pressed, with no message until a confidence is chosen", () => {
+    /** Adversarial where: the verdict anchors to a quote or an element, the share is not the whole
+     *  card, a second press makes a second note, the kind is saved as a plain note, or the button does
+     *  not say it is pressed. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    markOf(ctx, "c1", "good").click();
+    const notes = liveNotes(ctx);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].kind, "good");
+    assert.deepEqual(notes[0].messages, []);
+    assert.equal(notes[0].anchor.card_id, "c1");
+    assert.equal(notes[0].anchor.card, "Latency budget");
+    assert.equal(notes[0].anchor.element_id, null);
+    assert.equal(notes[0].anchor.quote, "");
+    assert.deepEqual(notes[0].anchor.share, wholeCard);
+    assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [true, false]);
+    assert.equal(openThreads(ctx).length, 0, "the thread stays closed");
+  });
+
+  it("hides the confidence choices until a verdict is given", () => {
+    /** Adversarial where: sure, maybe and guess are offered on a card with no verdict. */
+    const ctx = startLayer();
+    const sure = sureOf(ctx, "c1", "sure");
+    assert.ok(kit.isHidden(sure), "hidden before a verdict");
+    markOf(ctx, "c1", "bad").click();
+    assert.ok(!kit.isHidden(sureOf(ctx, "c1", "sure")), "shown after a verdict");
+  });
+
+  it("changes the kind of the same note when the other verdict is pressed", () => {
+    /** Adversarial where: a change of verdict creates a second note, deletes and recreates the note
+     *  under a new id, or leaves the old button pressed. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    const id = liveNotes(ctx)[0].id;
+    markOf(ctx, "c1", "bad").click();
+    const notes = lastNotes(ctx);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].id, id);
+    assert.equal(notes[0].kind, "bad");
+    assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [false, true]);
+  });
+
+  it("saves a confidence as a human message, keeps the earlier one when it changes, and ignores a repeat", () => {
+    /** Adversarial where: the confidence text is saved with another case or spacing, a changed confidence
+     *  edits the saved message (a saved message is never changed by the file's merge), a repeated press
+     *  adds a message, or the pressed state follows the first message instead of the latest. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    sureOf(ctx, "c1", "sure").click();
+    sureOf(ctx, "c1", "sure").click();
+    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "sure"]]);
+    sureOf(ctx, "c1", "maybe").click();
+    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "sure"], ["human", "maybe"]]);
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
+    const stamps = liveNotes(ctx)[0].messages.map((m) => m.at);
+    assert.ok(stamps[0] < stamps[1], "the later choice has the later time");
+  });
+
+  it("keeps a half-typed message in the note's thread when a confidence is pressed", () => {
+    /** Adversarial where: choosing a confidence goes through the Add message path and wipes the text
+     *  the reader is typing in the same note. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    const id = liveNotes(ctx)[0].id;
+    ensureOpen(ctx, id);
+    textareaOf(ctx, id).value = "half typed thought";
+    sureOf(ctx, "c1", "guess").click();
+    assert.equal(textareaOf(ctx, id).value, "half typed thought");
+  });
+
+  it("clears the verdict by pressing the active one, and a later press makes a fresh note", () => {
+    /** Adversarial where: the second press changes the kind or does nothing, the note stays live, the
+     *  confidence choices stay shown, or the deleted note is dropped from the saved notes. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    sureOf(ctx, "c1", "sure").click();
+    const first = liveNotes(ctx)[0].id;
+    markOf(ctx, "c1", "good").click();
+    assert.equal(liveNotes(ctx).length, 0);
+    assert.equal(lastNotes(ctx).find((n) => n.id === first).deleted, true, "the cleared note stays in the file as deleted");
+    assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [false, false]);
+    assert.ok(kit.isHidden(sureOf(ctx, "c1", "sure")));
+    markOf(ctx, "c1", "bad").click();
+    const again = liveNotes(ctx);
+    assert.equal(again.length, 1);
+    assert.notEqual(again[0].id, first);
+    assert.deepEqual(again[0].messages, [], "no confidence is carried over");
+  });
+
+  it("restores the kind and the confidence from saved notes", () => {
+    /** Adversarial where: a reload shows no verdict, shows the kind without the confidence, shows the
+     *  first confidence instead of the latest, or counts a message from Compass as the reader's confidence. */
+    const first = startLayer();
+    markOf(first, "c1", "bad").click();
+    sureOf(first, "c1", "sure").click();
+    sureOf(first, "c1", "guess").click();
+    const saved = { notes: lastNotes(first) };
+    const reloaded = startLayer({ options: { saved } });
+    assert.deepEqual([pressed(markOf(reloaded, "c1", "good")), pressed(markOf(reloaded, "c1", "bad"))], [false, true]);
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(reloaded, "c1", w))), [false, false, true]);
+    const noted = JSON.parse(JSON.stringify(saved));
+    noted.notes[0].messages.push({ author: "compass", at: isoMicro(T0 + 999000), text: "maybe" });
+    const withReply = startLayer({ options: { saved: noted } });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(withReply, "c1", w))), [false, false, true], "Compass's word is not a confidence");
+  });
+
+  it("follows a confidence that arrives from the service", () => {
+    /** Adversarial where: a reply merged into the note leaves the control showing the old confidence. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    const id = liveNotes(ctx)[0].id;
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "human", at: isoMicro(T0 + 500000), text: "maybe" }] }] });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
+  });
+
+  it("is switched off, and posts nothing, when the review is closed", () => {
+    /** Adversarial where: a finished review still takes a verdict, only some of the five buttons are
+     *  disabled, or a click on a disabled button still changes a saved note. */
+    const open = startLayer();
+    markOf(open, "c1", "good").click();
+    const saved = { notes: lastNotes(open) };
+    const rows = [
+      { name: "finished at mount", ctx: startLayer({ options: { saved, finished: true } }) },
+      { name: "finished by the host", ctx: (() => { const c = startLayer({ options: { saved } }); c.layer.receive({ type: "finished" }); return c; })() },
+    ];
+    for (const row of rows) {
+      const group = groupOf(row.ctx, "c1");
+      const buttons = kit.descendants(group).filter((e) => e.localName === "button");
+      assert.equal(buttons.length, 5, row.name);
+      for (const b of buttons) assert.ok(isOff(b), `${row.name}: ${kit.accName(b)} is on`);
+      const before = row.ctx.host.of("notes").length;
+      markOf(row.ctx, "c1", "good").click();
+      markOf(row.ctx, "c1", "bad").click();
+      sureOf(row.ctx, "c1", "sure").click();
+      assert.equal(row.ctx.host.of("notes").length, before, `${row.name}: nothing posted`);
+    }
+    assert.ok(pressed(markOf(rows[0].ctx, "c1", "good")), "the saved verdict still shows");
+  });
+
+  it("keeps the verdicts of two cards apart", () => {
+    /** Adversarial where: one card's control reads or changes another card's note, or clearing one
+     *  card clears both. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    sureOf(ctx, "c1", "sure").click();
+    markOf(ctx, "c2", "bad").click();
+    sureOf(ctx, "c2", "maybe").click();
+    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text)]), [["c1", "good", ["sure"]], ["c2", "bad", ["maybe"]]]);
+    markOf(ctx, "c1", "good").click();
+    assert.deepEqual(liveNotes(ctx).map((n) => n.anchor.card_id), ["c2"]);
+    assert.deepEqual([pressed(markOf(ctx, "c2", "bad")), pressed(sureOf(ctx, "c2", "maybe"))], [true, true]);
+    assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(sureOf(ctx, "c1", "sure"))], [false, false]);
+  });
+
+  it("keeps a drawn note and a verdict on one card, and clearing the verdict leaves the drawn note", () => {
+    /** Adversarial where: a drawn Good note over words is taken for the card's verdict, a verdict press
+     *  changes or deletes the drawn note, or a note the CLI wrote with only a card id is taken over. */
+    const ctx = startLayer();
+    const drawn = writeNote(ctx, "c1", AREA.first, "check the p99", "good");
+    ctx.layer.receive({ type: "replies", notes: [] });
+    assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [false, false], "a drawn note is not a verdict");
+    markOf(ctx, "c1", "bad").click();
+    assert.equal(liveNotes(ctx).length, 2);
+    assert.equal(savedNote(ctx, drawn).kind, "good");
+    markOf(ctx, "c1", "bad").click();
+    assert.deepEqual(liveNotes(ctx).map((n) => n.id), [drawn]);
+    assert.equal(savedNote(ctx, drawn).deleted, false);
+
+    const cli = startLayer({ options: { saved: { notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "keep this", 1)])] } } });
+    markOf(cli, "c1", "good").click();
+    assert.equal(lastNotes(cli).length, 2, "the CLI note is left alone");
+    assert.equal(lastNotes(cli).find((n) => n.id === "n1").kind, "note");
+  });
+
+  it("shows only the controls of the slide in view, as buttons the keyboard reaches", () => {
+    /** Adversarial where: the controls of cards on a hidden slide stay on the page, a control is a
+     *  div with a click handler, or a button is taken out of the tab order. */
+    const ctx = startLayer();
+    assert.ok(kit.isHidden(groupOf(ctx, "c3")), "slide two's card has no control while slide one shows");
+    assert.ok(!kit.isHidden(groupOf(ctx, "c1")));
+    ctx.layer.viewSlide("s2");
+    assert.ok(!kit.isHidden(groupOf(ctx, "c3")));
+    assert.ok(kit.isHidden(groupOf(ctx, "c1")));
+    markOf(ctx, "c3", "good").click();
+    sureOf(ctx, "c3", "guess").click();
+    for (const b of kit.descendants(groupOf(ctx, "c3")).filter((e) => e.localName === "button")) {
+      assert.notEqual(b.getAttribute("tabindex"), "-1", kit.accName(b));
+      assert.equal(b.getAttribute("type"), "button");
+    }
+  });
+
+  it("draws the good and bad controls as icons, and as words when the page has none", () => {
+    /** Adversarial where: the icon replaces the name, the word stays beside the icon, or a page without
+     *  icons leaves an empty button. */
+    const withIcons = startLayer({ options: { icons: ICONS } });
+    addSprite(withIcons);
+    for (const kind of ["good", "bad"]) {
+      const b = markOf(withIcons, "c1", kind);
+      assert.deepEqual(kit.descendants(b).filter((e) => e.localName === "use").map(kit.useId), [ICONS[kind]], kind);
+      assert.equal(kit.visibleText(b), "", kind);
+    }
+    const bare = startLayer();
+    assert.equal(kit.visibleText(markOf(bare, "c1", "good")), "Good");
+    assert.equal(kit.visibleText(markOf(bare, "c1", "bad")), "Bad");
+    assert.deepEqual(kit.descendants(groupOf(bare, "c1")).filter((e) => ["svg", "use", "img"].includes(e.localName)), []);
   });
 });
