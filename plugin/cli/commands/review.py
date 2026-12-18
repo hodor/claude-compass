@@ -5,9 +5,10 @@
 `compass review --progress <id> working|done <text> [--step K --of M]`,
 `compass review --tour <id> <steps.json>`,
 `compass review --propose-move <id> <note> <card-id>`,
-`compass review --install` and
-`compass review --editor <name>` - put documents in front of the human in a
-visual md interface and wait for the verdict.
+`compass review --install`,
+`compass review --editor <name>` and
+`compass review --serve [--port N] [--detach | --stop]` - put documents in
+front of the human in a visual md interface and wait for the verdict.
 
 `review <file>...` writes one request (see `reviewlib`) for the files in the
 order given, delivers it to the review surface selected for the vault (see
@@ -113,7 +114,9 @@ working or done, or a refused tour.
 
 A new review of a document still unanswered in a several-document review
 moves only that document: `<id>.moved.<i>` marks it settled there, and the
-review's other documents stay open.
+review's other documents stay open. When that document is the only one the
+older review still waits on and the human answered none of its documents, the
+older review is withdrawn like a one-document request.
 
 A document goes out when it is committed, and a document git ignores goes out
 as it is, since an ignored path has no commit of its own and cannot acquire
@@ -174,6 +177,20 @@ unless they are the project's selected editor. A surface may need a step only
 the human can take, such as turning community plugins on in Obsidian;
 `compass doctor` names it.
 
+`--serve` runs the note service (`reviewserve`): it serves each `.html` page of
+an open review with the note layer added, so a page opens in any browser with
+its notes saved into the review files and Compass's replies, status and tour
+sent to it as they are written. `--serve [--port N]` runs it in this terminal;
+`--port N` is the first port tried (default 8770, the first free one from it
+upward is taken). `--serve --detach [--port N]` starts it in a background
+process, with no input or output of its own, and returns once it answers.
+`--serve --stop` ends the running one with its secret. A start prints the
+service's address `http://127.0.0.1:<port>` and, for each open review, one
+line `<file>: <page address>` per `.html` document, the address being
+`.../r/<id>/<i>/<token>`; a start that finds a running service starts nothing
+and prints the same. The service needs a `.compass` vault (exit 1 without one)
+and no other mode, file or option except `--port`, `--detach` and `--stop`.
+
 `--editor <name>` makes `<name>` (`obsidian`, `vscode`, `cursor`) the editor
 the project's reviews open in: it writes or replaces the top-level
 `review_editor` line in `.compass/meta/plugin.yaml`, leaving every other line
@@ -187,7 +204,8 @@ editor exits 1 and changes nothing; an editor that could not be prepared exits 1
 with the setting written.
 
 Exit 0 on a verdict, on `closed <id>`, on `--no-wait`, `--status`, `--cancel`,
-`--close`, `--install` and `--editor`; 1 when not configured, on timeout, on a withdrawn request, on a
+`--close`, `--install`, `--editor` and a `--serve` that ran, started or stopped
+the service; 1 when not configured, on timeout, on a withdrawn request, on a
 usage error, on a `--cancel` of an id that is not pending, on a `--close` of an
 id that names no review, on a `--wait` of an
 id with no answer left to hand on, on an `--editor` name that is not a review
@@ -218,14 +236,18 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --tour <id> <steps.json>\n"
          "       compass review --propose-move <id> <note> <card-id>\n"
          "       compass review --install [--selected]\n"
-         "       compass review --editor <obsidian|vscode|cursor>\n")
+         "       compass review --editor <obsidian|vscode|cursor>\n"
+         "       compass review --serve [--port N]\n"
+         "       compass review --serve --detach [--port N]\n"
+         "       compass review --serve --stop\n")
 
 
 def _parse(args):
     opts = {"files": [], "whys": [], "title": None, "timeout": None, "wait": True,
             "status": False, "install": False, "cancel": None, "rewait": None, "close": None,
             "editor": None, "selected": False, "reply": None, "progress": None,
-            "tour": None, "propose": None, "step": None, "of": None}
+            "tour": None, "propose": None, "step": None, "of": None,
+            "serve": False, "detach": False, "stop": False, "port": None}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -266,6 +288,18 @@ def _parse(args):
                 opts[arg[2:]] = int(args[i])
             except ValueError:
                 raise ValueError(f"{arg} needs a whole number, got {args[i]!r}")
+        elif arg in ("--serve", "--detach", "--stop"):
+            opts[arg[2:]] = True
+        elif arg == "--port":
+            if i + 1 >= len(args):
+                raise ValueError("--port needs a port number")
+            i += 1
+            try:
+                opts["port"] = int(args[i])
+            except ValueError:
+                raise ValueError(f"--port needs a whole number, got {args[i]!r}")
+            if not 0 < opts["port"] < 65536:
+                raise ValueError("--port is a number from 1 to 65535")
         elif arg == "--editor":
             if i + 1 >= len(args):
                 raise ValueError("--editor needs an editor name")
@@ -295,10 +329,19 @@ def _parse(args):
         i += 1
     modes = [opts["status"], opts["install"], opts["cancel"] is not None, opts["rewait"] is not None,
              opts["editor"] is not None, opts["close"] is not None, opts["reply"] is not None,
-             opts["progress"] is not None, opts["tour"] is not None, opts["propose"] is not None]
+             opts["progress"] is not None, opts["tour"] is not None, opts["propose"] is not None,
+             opts["serve"]]
     if sum(modes) > 1:
         raise ValueError("--status, --cancel, --close, --install, --wait, --editor, --reply, --progress, "
-                         "--tour and --propose-move are separate runs")
+                         "--tour, --propose-move and --serve are separate runs")
+    if (opts["detach"] or opts["stop"] or opts["port"] is not None) and not opts["serve"]:
+        raise ValueError("--detach, --stop and --port go with --serve")
+    if opts["serve"] and (opts["files"] or opts["whys"] or opts["title"] is not None or opts["timeout"] is not None
+                          or not opts["wait"] or opts["selected"] or opts["step"] is not None
+                          or opts["of"] is not None):
+        raise ValueError("--serve takes --port, --detach and --stop only")
+    if opts["stop"] and (opts["detach"] or opts["port"] is not None):
+        raise ValueError("--stop takes no other option")
     if (opts["step"] is not None or opts["of"] is not None) and opts["progress"] is None:
         raise ValueError("--step and --of go with --progress")
     if opts["rewait"] is not None and (opts["files"] or opts["whys"] or opts["title"] is not None or not opts["wait"]):
@@ -707,6 +750,34 @@ def _notes_command(request_id, action):
     return 0
 
 
+def _is_last_open_row(compass_vault, request):
+    """Whether the human has answered no document of the pending `request` and
+    only one still waits: a newer review of that document leaves nothing for
+    the request to wait on, so it is withdrawn instead of moved."""
+    found = reviewlib.find_request(compass_vault, request.get("id"))
+    if found is None:
+        return False
+    path, body = found
+    return len(reviewlib.waiting_indexes(path, body)) == 1 and not reviewlib.answered_indexes(path, body)
+
+
+def _serve(opts):
+    """`--serve`: run, start in the background, or stop the note service of the
+    project."""
+    try:
+        vault = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        sys.stderr.write("compass review: no .compass vault found\n")
+        return 1
+    import reviewserve
+    if opts["stop"]:
+        return reviewserve.stop_running(vault)
+    port = opts["port"] if opts["port"] is not None else reviewserve.DEFAULT_PORT
+    if opts["detach"]:
+        return reviewserve.run_detached(vault, port)
+    return reviewserve.run_foreground(vault, port)
+
+
 def _tour(request_id, steps_file):
     def action(request_path):
         try:
@@ -793,6 +864,8 @@ def run(args):
     except ValueError as exc:
         sys.stderr.write(f"compass review: {exc}\n{USAGE}")
         return 1
+    if opts["serve"]:
+        return _serve(opts)
     if opts["status"]:
         return _status()
     if opts["cancel"] is not None:
@@ -836,7 +909,7 @@ def run(args):
     # and the others stay open.
     for document in documents:
         while (older := reviewlib.under_review(compass_vault, document)) is not None:
-            if reviewlib.move_out(compass_vault, older, document):
+            if not _is_last_open_row(compass_vault, older) and reviewlib.move_out(compass_vault, older, document):
                 continue
             if not reviewlib.cancel(compass_vault, older.get("id")):
                 break

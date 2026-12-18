@@ -1,0 +1,1009 @@
+"""The Compass note service, started by `compass review --serve`.
+
+It serves each HTML page of an open review with the note layer
+(`plugin/obsidian/compass-review/notes.js`) added, saves every message the
+layer posts into the review files through `reviewlib`, and sends Compass's
+replies, status, tour and move proposals to the open page as the files change.
+The committed page file is read and never written.
+
+Everything listens on 127.0.0.1 only. On Windows the listening socket sets
+`SO_EXCLUSIVEADDRUSE` and leaves address reuse off, so a port another program
+holds is never shared; the service takes the first free port from the one asked
+for upward.
+
+`<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
+made once per project and kept across restarts. A review's token is
+`token_for(secret, review id)`, the lowercase hex HMAC-SHA256 of the id, and the
+same for every document of the review. `<vault>/tmp/review/serve.lock` is held
+while a start decides whether a service already runs and binds a port, so
+concurrent starts leave one service.
+
+Routes (`<i>` is the 0-based position of a listed `.html` document):
+
+    GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
+                                       the script that connects them. Each GET
+                                       is a new page session; the first one of a
+                                       review writes `<id>.seen`.
+    POST /r/<id>/<i>/<token>/message   one message of the layer, saved through
+                                       `reviewlib` and answered
+                                       `{"type": "saved", "rev"}` once the file is
+                                       written and read back.
+    GET  /r/<id>/<i>/<token>/events    a server-sent event stream of the layer's
+                                       host messages (`replies`, `status`,
+                                       `tour`, `move-proposal`), sent as the
+                                       review's notes file changes.
+    GET  /ping                         `{"service", "proof"}`, the proof being a
+                                       token only a holder of the secret can make.
+    POST /stop                         `{"secret"}` ends the service.
+
+A request whose Host is not this service's address, a POST whose Origin is not
+this service's origin, and a missing or wrong token are answered 403. A closed
+review is answered 410; a withdrawn review, an unknown id and an index that is
+no `.html` document are answered 404, and an index that is not a number 400.
+Every answer carries `Cache-Control: no-store` and `Referrer-Policy:
+no-referrer` and none carries a CORS header.
+"""
+
+import contextlib
+import copy
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+import proctree
+import reviewlib
+
+DEFAULT_PORT = 8770
+IDLE_SECONDS = 3600
+SERVICE_NAME = "compass-review"
+PROOF_LABEL = "compass-review-ping"
+HOST = "127.0.0.1"
+PORT_TRIES = 200
+MAX_BODY = 4 * 1024 * 1024
+STOP_BODY = 4096
+DRAIN_LIMIT = 64 * 1024
+REQUEST_SECONDS = 15
+POLL_SECONDS = 0.25
+KEEPALIVE_SECONDS = 5
+IDLE_TICK_SECONDS = 0.5
+LOCK_SECONDS = 30
+DETACH_SECONDS = 20
+STOP_SECONDS = 8
+PROBE_SECONDS = 3
+SECRET_MIN = 32
+INFO_NAME = "serve.json"
+LOCK_NAME = "serve.lock"
+LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
+COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
+_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+_LENGTH = re.compile(r"[0-9]{1,15}")
+
+HOST_SCRIPT = r"""
+(function () {
+  if (!window.CompassNotes) return;
+  var base = location.pathname.replace(/\/+$/, "");
+  var listeners = [];
+  var draftRev = 0;
+  var turn = Promise.resolve();
+  var notice = null;
+  function showNotice(show) {
+    if (show && !notice) {
+      notice = document.createElement("div");
+      notice.setAttribute("role", "alert");
+      notice.textContent = "not saved: run compass review --serve";
+      notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
+        "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
+      document.body.appendChild(notice);
+    } else if (!show && notice) {
+      notice.remove();
+      notice = null;
+    }
+  }
+  function deliver(message) {
+    for (var i = 0; i < listeners.length; i++) listeners[i](message);
+  }
+  function lost(status) {
+    return status >= 500 || status === 403 || status === 404 || status === 410;
+  }
+  var host = {
+    post: function (message) {
+      var body = message;
+      if (message && message.type === "draft") {
+        draftRev += 1;
+        body = Object.assign({}, message, { rev: draftRev });
+      }
+      turn = turn.then(function () {
+        return fetch(base + "/message", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          cache: "no-store",
+          referrerPolicy: "no-referrer"
+        }).then(function (response) {
+          showNotice(lost(response.status));
+          return response.ok ? response.json() : null;
+        }).then(function (answer) {
+          if (answer && answer.type === "saved" && message && message.type === "notes") deliver(answer);
+        });
+      }).catch(function () {
+        showNotice(true);
+      });
+    },
+    listen: function (handler) {
+      listeners.push(handler);
+    }
+  };
+  CompassNotes.boot(host);
+  var source = new EventSource(base + "/events");
+  source.onopen = function () { showNotice(false); };
+  source.onerror = function () { showNotice(true); };
+  source.onmessage = function (event) {
+    try {
+      var message = JSON.parse(event.data);
+      if (message && typeof message === "object") deliver(message);
+    } catch (e) {
+      /* a frame that is not JSON carries nothing for the layer */
+    }
+  };
+})();
+"""
+
+
+def token_for(secret, review_id):
+    """The review's token: the hex HMAC-SHA256 of its id under the secret."""
+    return hmac.new(secret.encode("utf-8"), review_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def info_path(compass_vault):
+    return reviewlib.review_dir(compass_vault) / INFO_NAME
+
+
+def read_info(compass_vault):
+    """The whole `serve.json` of the project, or None when it is absent or not
+    a port, a pid and a secret."""
+    body = reviewlib.read_json(info_path(compass_vault))
+    if body is None:
+        return None
+    port, pid, secret = body.get("port"), body.get("pid"), body.get("secret")
+    if (type(port) is int and 0 < port < 65536 and type(pid) is int and isinstance(secret, str)
+            and len(secret) >= SECRET_MIN):
+        return {"port": port, "pid": pid, "secret": secret}
+    return None
+
+
+def write_info(compass_vault, info):
+    path = info_path(compass_vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        temporary.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def mask_inert(text):
+    """`text` with every comment and every script, style, textarea and title
+    element blanked to spaces of the same length, so a tag named inside one is
+    not found."""
+    def blank(found):
+        return re.sub(r"[^\n]", " ", found.group(0))
+
+    return re.sub(r"<!--[\s\S]*?(?:-->|\Z)|<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:</\1\s*>|\Z)",
+                  blank, text, flags=re.IGNORECASE)
+
+
+def json_for_script(value):
+    """JSON that sits inside a script element: no `<`, `>` or `&` is left raw, so
+    the text can neither end the element nor open a comment."""
+    text = json.dumps(value, ensure_ascii=True)
+    return re.sub(r"[<>&]", lambda found: f"\\u{ord(found.group(0)):04x}", text)
+
+
+def script_safe(source):
+    return re.sub(r"<!--", r"<\\!--", re.sub(r"</(script)", r"<\\/\1", source, flags=re.IGNORECASE))
+
+
+def build_page(page_text, layer_source, state):
+    """`page_text` with the state block, the layer and the script that boots it
+    inserted before its last closing body tag that is real markup (appended when
+    there is none)."""
+    tail = (f'<script type="application/json" id="compass-notes-state">{json_for_script(state)}</script>'
+            f"<script>{script_safe(layer_source)}</script>"
+            f"<script>{script_safe(HOST_SCRIPT)}</script>")
+    closes = list(re.finditer(r"</body\s*>", mask_inert(page_text), flags=re.IGNORECASE))
+    end = closes[-1].start() if closes else len(page_text)
+    return page_text[:end] + tail + page_text[end:]
+
+
+def message_key(message):
+    """What makes two messages one: the author and the time, else the whole."""
+    if isinstance(message, dict) and message.get("author") and message.get("at"):
+        return json.dumps([message["author"], message["at"]])
+    return json.dumps(message, sort_keys=True, default=str)
+
+
+def remember_notes(known, notes):
+    """Add each note's message keys to `known`, `{note id: {message key}}`."""
+    for note in notes:
+        if isinstance(note, dict) and isinstance(note.get("id"), str):
+            messages = note.get("messages") if isinstance(note.get("messages"), list) else []
+            known.setdefault(note["id"], set()).update(message_key(m) for m in messages)
+
+
+def holds_more(notes, knowns):
+    """Whether `notes` holds a note, or a message of one, that none of the
+    `knowns` maps has."""
+    for note in notes:
+        if not isinstance(note, dict):
+            continue
+        held = set()
+        found = False
+        for known in knowns:
+            if note.get("id") in known:
+                found = True
+                held |= known[note["id"]]
+        if not found:
+            return True
+        messages = note.get("messages") if isinstance(note.get("messages"), list) else []
+        if any(message_key(m) not in held for m in messages):
+            return True
+    return False
+
+
+def frame_notes(id_map, file_notes):
+    """The file's notes as a page whose renamed notes are `id_map` (the page's id
+    to the file's id) knows them: a note under a renamed id carries the page's
+    id, and a note holding an id the page uses for another note is left out."""
+    if not id_map:
+        return file_notes
+    back = {file_id: page_id for page_id, file_id in id_map.items()}
+    shown = []
+    for note in file_notes:
+        if not isinstance(note, dict):
+            shown.append(note)
+        elif note.get("id") in back:
+            shown.append({**note, "id": back[note["id"]]})
+        elif note.get("id") not in id_map:
+            shown.append(note)
+    return shown
+
+
+def proposals_of(notes):
+    """`{(note id, card id, time)}` for each move a note of `notes` proposes."""
+    found = set()
+    for note in notes:
+        proposal = note.get("proposal") if isinstance(note, dict) else None
+        if isinstance(proposal, dict) and isinstance(proposal.get("card_id"), str):
+            found.add((note.get("id"), proposal["card_id"], proposal.get("at")))
+    return found
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def parse_notes_text(text):
+    """The notes body in `text`, or None when it is not whole JSON holding a
+    `notes` list."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) and isinstance(body.get("notes"), list) else None
+
+
+def refuse_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+class Refusal(Exception):
+    """A request the service answers with `status` and writes nothing for."""
+
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
+        self.text = text
+
+
+class Page:
+    """What the service knows of one open page: the revisions saved in its
+    session, the note ids it renamed, the copies of its notes last saved, and
+    the notes file as the page was served."""
+
+    def __init__(self, body=None, text=None):
+        self.lock = threading.RLock()
+        self.notes_rev = None
+        self.draft_rev = None
+        self.base = {}
+        self.id_map = {}
+        self.known = {}
+        self.text = text
+        self.status = "null"
+        self.tour = "[]"
+        self.proposals = set()
+        if body is not None:
+            self.note_body(body)
+
+    def note_body(self, body):
+        for note in body["notes"]:
+            if isinstance(note, dict) and isinstance(note.get("id"), str):
+                self.base[note["id"]] = copy.deepcopy(note)
+        remember_notes(self.known, body["notes"])
+        if isinstance(body.get("status"), dict):
+            self.status = json.dumps(body["status"], sort_keys=True)
+        if isinstance(body.get("tour"), list):
+            self.tour = json.dumps(body["tour"], sort_keys=True)
+        self.proposals = proposals_of(body["notes"])
+
+
+class Stream:
+    """The state of one open event stream: what it has already sent."""
+
+    def __init__(self, page):
+        with page.lock:
+            self.text = page.text
+            self.status = page.status
+            self.tour = page.tour
+            self.proposals = set(page.proposals)
+        self.sent = {}
+
+    def next_messages(self, page, body):
+        """The host messages the notes `body` calls for, and note what is sent."""
+        with page.lock:
+            ids = dict(page.id_map)
+            known = {key: set(value) for key, value in page.known.items()}
+        notes = frame_notes(ids, body["notes"])
+        out = []
+        if holds_more(notes, [known, self.sent]):
+            out.append({"type": "replies", "notes": notes})
+            remember_notes(self.sent, notes)
+        status = body.get("status")
+        if isinstance(status, dict) and json.dumps(status, sort_keys=True) != self.status:
+            self.status = json.dumps(status, sort_keys=True)
+            out.append({"type": "status", "status": status})
+        tour = body.get("tour")
+        if isinstance(tour, list) and tour and json.dumps(tour, sort_keys=True) != self.tour:
+            self.tour = json.dumps(tour, sort_keys=True)
+            out.append({"type": "tour", "steps": tour})
+        back = {file_id: page_id for page_id, file_id in ids.items()}
+        current = proposals_of(body["notes"])
+        for note_id, card_id, _ in sorted(current - self.proposals, key=str):
+            out.append({"type": "move-proposal", "note": back.get(note_id, note_id), "card_id": card_id})
+        self.proposals = current
+        return out
+
+
+class Server(ThreadingHTTPServer):
+    """The listening server: never shares its port, serves each request on a
+    thread of its own."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+    request_queue_size = 64
+
+    def __init__(self, address, handler, service):
+        self.service = service
+        super().__init__(address, handler)
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = HOST
+        self.server_port = self.server_address[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "CompassReview"
+    sys_version = ""
+    timeout = REQUEST_SECONDS
+
+    def log_message(self, format, *args):
+        """Requests are not logged."""
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
+    # -- answers ----------------------------------------------------------
+
+    def answer(self, status, body, content_type="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def drain_body(self):
+        """Read a small declared body nobody wants, so closing the connection
+        does not reset it under the answer."""
+        if self.body_taken:
+            return
+        declared = (self.headers.get("Content-Length") or "").strip()
+        if re.fullmatch(r"[0-9]{1,5}", declared) and int(declared) <= DRAIN_LIMIT:
+            self.body_taken = True
+            with contextlib.suppress(OSError):
+                self.rfile.read(int(declared))
+
+    def read_body(self, limit):
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            raise Refusal(411, "a body needs a Content-Length")
+        if not _LENGTH.fullmatch(raw.strip()):
+            raise Refusal(400, "the Content-Length is not a number")
+        length = int(raw)
+        if length > limit:
+            raise Refusal(413, "the body is too large")
+        self.body_taken = True
+        try:
+            data = self.rfile.read(length)
+        except TimeoutError:
+            raise Refusal(408, "the body did not arrive")
+        if len(data) < length:
+            raise Refusal(400, "the body ended early")
+        return data
+
+    # -- checks -----------------------------------------------------------
+
+    def check_host_and_origin(self, post):
+        port = self.server.service.port
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0].lower() not in (f"{HOST}:{port}", f"localhost:{port}"):
+            raise Refusal(403, "this service answers its own address only")
+        if post:
+            origins = self.headers.get_all("Origin") or []
+            if len(origins) != 1 or origins[0].lower() not in (f"http://{HOST}:{port}", f"http://localhost:{port}"):
+                raise Refusal(403, "a post must come from this service's own page")
+
+    # -- verbs ------------------------------------------------------------
+
+    def handle_verb(self, verb):
+        self.body_taken = False
+        try:
+            self.dispatch(verb)
+        except Refusal as refusal:
+            try:
+                if verb == "POST":
+                    self.drain_body()
+                self.answer(refusal.status, {"error": refusal.text})
+            except OSError:
+                self.close_connection = True
+        except OSError:
+            self.close_connection = True
+        except Exception:  # noqa: BLE001 - one request's fault never ends the thread of the service
+            try:
+                self.answer(500, {"error": "the service could not handle this request"})
+            except OSError:
+                self.close_connection = True
+
+    def dispatch(self, verb):
+        self.check_host_and_origin(verb == "POST")
+        service = self.server.service
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if verb == "OPTIONS":
+            raise Refusal(405, "no such method")
+        if path == "/ping" and verb == "GET":
+            return self.answer(200, {"service": SERVICE_NAME, "proof": token_for(service.secret, PROOF_LABEL)})
+        if path == "/stop" and verb == "POST":
+            return self.stop_service()
+        segments = path.split("/")
+        if len(segments) < 3 or segments[0] != "" or segments[1] != "r":
+            raise Refusal(404, "not found")
+        rest = segments[2:]
+        if len(rest) < 3:
+            raise Refusal(403, "a page address carries its token")
+        review_id = unquote(rest[0])
+        if not hmac.compare_digest(rest[2].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
+            raise Refusal(403, "the token does not open this review")
+        tail = rest[3] if len(rest) == 4 else ("" if len(rest) == 3 else None)
+        if (verb, tail) not in (("GET", ""), ("POST", "message"), ("GET", "events")):
+            raise Refusal(404, "not found")
+        request_path, request = service.open_review(review_id)
+        index = self.document_index(request, rest[1])
+        if tail == "":
+            return self.serve_page(service, review_id, index, request_path, request)
+        if tail == "message":
+            return self.take_message(service, review_id, index, request_path)
+        return self.stream_events(service, review_id, index, request_path)
+
+    def document_index(self, request, text):
+        if not re.fullmatch(r"[0-9]{1,6}", text):
+            raise Refusal(400, "the document index is a number")
+        index = int(text)
+        names = reviewlib.request_files(request)
+        if index >= len(names) or not names[index].lower().endswith(".html"):
+            raise Refusal(404, "the review has no such page")
+        return index
+
+    def stop_service(self):
+        service = self.server.service
+        try:
+            body = json.loads(self.read_body(STOP_BODY).decode("utf-8"))
+        except (Refusal, ValueError, UnicodeDecodeError):
+            raise Refusal(403, "the secret is needed")
+        given = body.get("secret") if isinstance(body, dict) else None
+        if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
+            raise Refusal(403, "the secret is needed")
+        self.answer(200, {"stopping": True})
+        threading.Thread(target=service.stop, daemon=True).start()
+
+    # -- the page ---------------------------------------------------------
+
+    def serve_page(self, service, review_id, index, request_path, request):
+        located = reviewlib.locate(service.vault, request)
+        if located is None:
+            raise Refusal(404, "the review's documents cannot be placed")
+        document = located[1][index][1]
+        try:
+            page_text = Path(document).read_bytes().decode("utf-8", errors="replace")
+            layer = LAYER_FILE.read_text(encoding="utf-8")
+        except OSError:
+            raise Refusal(404, "the page or the note layer cannot be read")
+        state, text, body = service.state_of(request_path, index)
+        page = Page(body, text)
+        service.replace_page(review_id, index, page)
+        html = build_page(page_text, layer, state)
+        with contextlib.suppress(OSError):
+            reviewlib.seen_path(request_path).touch()
+        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    # -- messages ---------------------------------------------------------
+
+    def take_message(self, service, review_id, index, request_path):
+        raw = self.read_body(MAX_BODY)
+        try:
+            message = json.loads(raw.decode("utf-8"), parse_constant=refuse_constant)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise Refusal(400, "the body is not JSON")
+        page = service.page(review_id, index)
+        try:
+            rev = self.save_message(page, message, request_path, index)
+        except reviewlib.NotesError as error:
+            raise Refusal(409, str(error))
+        except (TypeError, AttributeError, KeyError, ValueError):
+            raise Refusal(400, "the message holds a value of the wrong shape")
+        except OSError as error:
+            raise Refusal(503, f"the review files could not be written ({error})")
+        self.answer(200, {"type": "saved", "rev": rev})
+
+    def save_message(self, page, message, request_path, index):
+        """Check one message of the layer and write it; the rev it carries."""
+        kind = message.get("type") if isinstance(message, dict) else None
+        rev = message.get("rev") if isinstance(message, dict) else None
+        if kind in ("notes", "draft") and rev is not None and (type(rev) is not int or rev < 0):
+            raise Refusal(400, "a rev is a whole number")
+        if kind == "notes":
+            if not isinstance(message.get("notes"), list):
+                raise Refusal(400, "notes is a list")
+            with page.lock:
+                if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
+                    return rev
+                body = reviewlib.save_page_notes(request_path, index, message["notes"], page.base, page.id_map)
+                sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
+                for note in sent:
+                    page.base[note["id"]] = copy.deepcopy(note)
+                remember_notes(page.known, sent)
+                if rev is not None:
+                    page.notes_rev = rev if page.notes_rev is None else max(page.notes_rev, rev)
+            return rev
+        if kind == "draft":
+            if not isinstance(message.get("note"), str) or not isinstance(message.get("text"), str):
+                raise Refusal(400, "a draft is a note id and a text")
+            with page.lock:
+                if page.draft_rev is not None and rev is not None and rev < page.draft_rev:
+                    return rev
+                reviewlib.save_draft(request_path, index, page.id_map.get(message["note"], message["note"]),
+                                     message["text"])
+                if rev is not None:
+                    page.draft_rev = rev if page.draft_rev is None else max(page.draft_rev, rev)
+            return rev
+        if kind == "send":
+            names = message.get("notes")
+            if not isinstance(names, list) or not all(isinstance(i, str) for i in names):
+                raise Refusal(400, "a send names a list of note ids")
+            if message.get("at") is not None and not isinstance(message.get("at"), str):
+                raise Refusal(400, "a send's time is text")
+            with page.lock:
+                reviewlib.write_send(request_path, index, [page.id_map.get(i, i) for i in names], message.get("at"))
+            return None
+        if kind == "tour":
+            if message.get("seen") is not True or type(message.get("round")) is not int or message["round"] < 1:
+                raise Refusal(400, "a tour mark is seen and a round from 1")
+            with page.lock:
+                reviewlib.mark_tour_seen(request_path, index, message["round"])
+            return None
+        if kind == "move-accepted":
+            note, card = message.get("note"), message.get("card_id")
+            if not isinstance(note, str) or not note or not isinstance(card, str) or not card:
+                raise Refusal(400, "a move names a note and a card")
+            with page.lock:
+                reviewlib.accept_move(request_path, index, page.id_map.get(note, note), card)
+            return None
+        raise Refusal(400, "an unknown message")
+
+    # -- the stream -------------------------------------------------------
+
+    def stream_events(self, service, review_id, index, request_path):
+        page = service.page(review_id, index)
+        stream = Stream(page)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.flush()
+        path = reviewlib.notes_path(request_path, index)
+        service.count_connection(1)
+        quiet_since = time.monotonic()
+        try:
+            while not service.halted.is_set() and service.review_is_open(request_path):
+                text = read_text(path)
+                body = parse_notes_text(text) if text is not None and text != stream.text else None
+                if body is not None:
+                    stream.text = text
+                    for message in stream.next_messages(page, body):
+                        self.wfile.write(b"data: " + json.dumps(message).encode("utf-8") + b"\n\n")
+                    self.wfile.flush()
+                    quiet_since = time.monotonic()
+                if time.monotonic() - quiet_since >= KEEPALIVE_SECONDS:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    quiet_since = time.monotonic()
+                service.halted.wait(POLL_SECONDS)
+        except Exception:  # noqa: BLE001 - the answer is already begun, so a fault ends the stream
+            pass
+        finally:
+            service.count_connection(-1)
+            self.close_connection = True
+
+
+# `http.server` looks a method up by the request's verb, as `do_<VERB>`.
+for _verb in ("GET", "POST", "OPTIONS"):
+    setattr(Handler, f"do_{_verb}", lambda self, verb=_verb: self.handle_verb(verb))
+
+
+class Service:
+    """One project's note service. `port` is the first port tried."""
+
+    def __init__(self, compass_vault, port=DEFAULT_PORT, idle_seconds=IDLE_SECONDS):
+        self.vault = Path(compass_vault)
+        self.port = port
+        self.idle_seconds = idle_seconds
+        held = read_info(self.vault)
+        self.secret = held["secret"] if held else secrets.token_urlsafe(32)
+        self.halted = threading.Event()
+        self.pages = {}
+        self.connections = 0
+        self.httpd = None
+        self.thread = None
+        self.lock = threading.RLock()
+        self.entered = False
+        self.stopped = False
+        self.begun = False
+
+    @property
+    def address(self):
+        return f"http://{HOST}:{self.port}"
+
+    # -- what the handlers ask --------------------------------------------
+
+    def open_review(self, review_id):
+        """`(request path, request)` of the open review `review_id`; a
+        Refusal when it is unknown, withdrawn or closed."""
+        if not _ID.fullmatch(review_id):
+            raise Refusal(404, "no such review")
+        path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
+        request = reviewlib.read_json(path)
+        if request is None or request.get("id") != review_id:
+            raise Refusal(404, "no such review")
+        if reviewlib.closed_path(path).exists():
+            raise Refusal(410, "the review is closed")
+        return path, request
+
+    def review_is_open(self, request_path):
+        return Path(request_path).exists() and not reviewlib.closed_path(request_path).exists()
+
+    def state_of(self, request_path, index):
+        """`(state block, notes file text, notes body)` of the page at `index`:
+        what the layer boots from."""
+        path = reviewlib.notes_path(request_path, index)
+        text, body = None, None
+        for _ in range(reviewlib.READ_TRIES):
+            text = read_text(path)
+            body = parse_notes_text(text) if text is not None else None
+            if body is not None or text is None:
+                break
+            time.sleep(0.02)
+        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": []}
+        seen_round = 0
+        if body is not None:
+            saved = {"notes": body["notes"],
+                     "draft": body["draft"] if isinstance(body.get("draft"), str) else "",
+                     "draft_note": body["draft_note"] if isinstance(body.get("draft_note"), str) else None,
+                     "status": body["status"] if isinstance(body.get("status"), dict) else None,
+                     "tour": body["tour"] if isinstance(body.get("tour"), list) else []}
+            seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
+        sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
+        return {"saved": saved, "sends": sends, "seen_round": seen_round}, text, body
+
+    def replace_page(self, review_id, index, page):
+        with self.lock:
+            self.pages[(review_id, index)] = page
+
+    def page(self, review_id, index):
+        with self.lock:
+            return self.pages.setdefault((review_id, index), Page())
+
+    def count_connection(self, change):
+        with self.lock:
+            self.connections += change
+
+    # -- life cycle -------------------------------------------------------
+
+    def bind(self):
+        """Take the first free port from `port` upward and write `serve.json`."""
+        with self.lock:
+            if self.httpd is not None:
+                return
+            last = None
+            first = self.port
+            for candidate in range(first, min(first + PORT_TRIES, 65536)):
+                try:
+                    self.httpd = Server((HOST, candidate), Handler, self)
+                except OSError as error:
+                    last = error
+                    continue
+                self.port = self.httpd.server_address[1]
+                try:
+                    write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
+                except OSError:
+                    self.httpd.server_close()
+                    self.httpd = None
+                    raise
+                return
+            raise OSError(f"no free port from {first} upward ({last})")
+
+    def start(self):
+        """Bind and serve on background threads; returns once listening."""
+        self.bind()
+        self.begin()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def serve_forever(self):
+        """Bind and serve on this thread until stopped."""
+        self.bind()
+        self.begin()
+        try:
+            self.loop()
+        finally:
+            self.stop()
+
+    def begin(self):
+        with self.lock:
+            if self.begun:
+                return
+            self.begun = True
+        threading.Thread(target=self.watch_idle, daemon=True).start()
+
+    def loop(self):
+        with self.lock:
+            if self.stopped:
+                return
+            self.entered = True
+        self.httpd.serve_forever(poll_interval=0.1)
+
+    def stop(self):
+        with self.lock:
+            if self.stopped:
+                return
+            self.stopped = True
+            entered = self.entered
+            httpd = self.httpd
+        self.halted.set()
+        if httpd is not None:
+            if entered:
+                httpd.shutdown()
+            httpd.server_close()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(5)
+
+    def is_busy(self):
+        """Whether a page is connected or a review of the vault is open."""
+        with self.lock:
+            if self.connections > 0:
+                return True
+        directory = reviewlib.review_dir(self.vault)
+        try:
+            requests = list(directory.glob("*.request.json"))
+        except OSError:
+            return False
+        return any(not reviewlib.closed_path(path).exists() for path in requests)
+
+    def watch_idle(self):
+        """Stop once, for `idle_seconds`, nothing has been open or connected."""
+        if self.idle_seconds is None:
+            return
+        busy_at = time.monotonic()
+        while not self.halted.wait(min(IDLE_TICK_SECONDS, max(self.idle_seconds / 4, 0.05))):
+            if self.is_busy():
+                busy_at = time.monotonic()
+            elif time.monotonic() - busy_at >= self.idle_seconds:
+                self.stop()
+                return
+
+
+# -- the command line -----------------------------------------------------
+
+
+@contextlib.contextmanager
+def hold_start_lock(compass_vault):
+    """Hold `serve.lock` while a start decides and binds; a lock older than
+    `LOCK_SECONDS` is a dead start's and is taken over."""
+    directory = reviewlib.review_dir(compass_vault)
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = directory / LOCK_NAME
+    deadline = time.monotonic() + LOCK_SECONDS
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_SECONDS:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise OSError(f"another start holds {LOCK_NAME}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def probe_service(info):
+    """Whether the service `info` names answers and proves it holds the secret."""
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    try:
+        connection.request("GET", "/ping")
+        response = connection.getresponse()
+        body = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+    proof = token_for(info["secret"], PROOF_LABEL)
+    return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
+            and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
+                                                                              proof.encode("utf-8")))
+
+
+def find_running(compass_vault):
+    """`serve.json` of the project's service when it answers, else None."""
+    info = read_info(compass_vault)
+    return info if info is not None and probe_service(info) else None
+
+
+def list_open_pages(compass_vault):
+    """`(review id, index, file)` for each `.html` document of each open
+    review of the vault."""
+    directory = reviewlib.review_dir(compass_vault)
+    found = []
+    for path in sorted(directory.glob("*.request.json")):
+        if reviewlib.closed_path(path).exists():
+            continue
+        request = reviewlib.read_json(path)
+        review_id = request.get("id") if request else None
+        if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
+            continue
+        for index, name in enumerate(reviewlib.request_files(request)):
+            if name.lower().endswith(".html"):
+                found.append((review_id, index, name))
+    return found
+
+
+def announce(compass_vault, info):
+    """Print the service's address and the address of each open page."""
+    print(f"http://{HOST}:{info['port']}", flush=True)
+    for review_id, index, name in list_open_pages(compass_vault):
+        print(f"{name}: http://{HOST}:{info['port']}/r/{review_id}/{index}/{token_for(info['secret'], review_id)}",
+              flush=True)
+
+
+def run_foreground(compass_vault, port):
+    """`compass review --serve`: serve in this process until stopped. A start that
+    finds a running service starts nothing and prints its addresses."""
+    service = Service(compass_vault, port=port)
+    try:
+        with hold_start_lock(compass_vault):
+            running = find_running(compass_vault)
+            if running is None:
+                service.bind()
+    except OSError as error:
+        sys.stderr.write(f"compass review: {error}\n")
+        return 1
+    if running is not None:
+        announce(compass_vault, running)
+        return 0
+    announce(compass_vault, {"port": service.port, "secret": service.secret})
+    try:
+        service.serve_forever()
+    except KeyboardInterrupt:
+        service.stop()
+    return 0
+
+
+def run_detached(compass_vault, port):
+    """`compass review --serve --detach`: start the service in a background
+    process and return once it answers."""
+    running = find_running(compass_vault)
+    child = None
+    if running is None:
+        child = subprocess.Popen([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 close_fds=True, **proctree.popen_kwargs())
+        deadline = time.monotonic() + DETACH_SECONDS
+        while running is None and time.monotonic() < deadline:
+            running = find_running(compass_vault)
+            if running is None:
+                if child.poll() not in (None, 0):
+                    break
+                time.sleep(0.05)
+    if running is None:
+        sys.stderr.write("compass review: the service did not start\n")
+        return 1
+    announce(compass_vault, running)
+    return 0
+
+
+def stop_running(compass_vault):
+    """`compass review --serve --stop`: end the project's service by posting
+    its secret to `/stop`, once the service has proved it holds that secret."""
+    info = read_info(compass_vault)
+    if info is None or not probe_service(info):
+        print("no review service is running")
+        return 0
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    try:
+        connection.request("POST", "/stop", body=json.dumps({"secret": info["secret"]}).encode("utf-8"),
+                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
+        status = connection.getresponse().status
+    except (OSError, http.client.HTTPException):
+        print("no review service is running")
+        return 0
+    finally:
+        connection.close()
+    if status != 200:
+        sys.stderr.write(f"compass review: the program on port {info['port']} did not accept this project's secret\n")
+        return 1
+    deadline = time.monotonic() + STOP_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection((HOST, info["port"]), timeout=0.5).close()
+        except OSError:
+            break
+        time.sleep(0.05)
+    print(f"stopped the review service on port {info['port']}")
+    return 0
