@@ -61,6 +61,9 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `--close` writes it only once no document of the review waits on the
   human: a document he has not answered keeps the review open, for as long
   as he leaves it.
+  The Done button of the review bar writes it through `finish`: it first
+  approves every document not yet approved, with an answer or a revision, and
+  refuses while Compass works on a send.
 
 - `<id>.moved.<i>`, an empty file written when a newer review lists document
   `<i>` of a several-document review while it is still unanswered there: that
@@ -1885,6 +1888,87 @@ def answer_document(request_path, request, position, word, note=""):
                         number += 1
         except FileExistsError:
             raise AnswerRefused("settled", "the document was answered while this answer was written")
+        return sorted(fresh + changed)
+
+
+@contextlib.contextmanager
+def while_open(request_path):
+    """Hold the review's answer lock for the block, so a write made inside it
+    and `finish` never interleave: raises `AnswerRefused` with reason `closed`
+    when the request is gone or `<id>.closed` exists, and writes nothing."""
+    turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
+    with _turn(turn):
+        if not Path(request_path).exists() or closed_path(request_path).exists():
+            raise AnswerRefused("closed", "the review is closed")
+        yield
+
+
+def compass_works(request_path):
+    """Whether Compass has a send to answer: a send exists, handed on by a
+    waiter or not, and no notes file of the review reports `done` with an
+    `after_send` of at least the newest send's number."""
+    newest = max((n for n, _, _ in send_files(request_path)), default=0)
+    if newest == 0:
+        return False
+    for _, path in notes_files(request_path):
+        body = read_notes(path)
+        status = body.get("status") if body else None
+        seen = status.get("after_send") if isinstance(status, dict) else None
+        if (isinstance(status, dict) and status.get("state") == "done"
+                and isinstance(seen, int) and not isinstance(seen, bool) and seen >= newest):
+            return False
+    return True
+
+
+def finish(request_path):
+    """Approve every listed document whose current verdict is not `approved`,
+    then write `<id>.closed`: the human is done. A document with no answer gets
+    the answer `answer_document` writes (`<id>.verdict.json` when it covers the
+    whole review and nothing was answered before, else
+    `<id>.verdict.<n>.json`); a document whose current verdict is `changes`
+    gets the next `<id>.revision.<i>.<k>.json`; a document already approved
+    gets no file, and a document a newer review took over (`<id>.moved.<i>`) or
+    lists, as `answer_document` also holds, is left as it is. The
+    decision, the writes and the marker are one step under the review's answer
+    lock. Returns the sorted positions an answer or revision was written for.
+    Raises `AnswerRefused` and writes nothing when the review is closed
+    (reason `closed`) or Compass works on a send (reason `working`; see
+    `compass_works`)."""
+    request = read_json(request_path)
+    turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
+    with _turn(turn):
+        if request is None or is_closed(request_path, request):
+            raise AnswerRefused("closed", "the review is closed")
+        if compass_works(request_path):
+            raise AnswerRefused("working", "Compass is still answering a send")
+        names = request_files(request)
+        moved = moved_indexes(request_path, request)
+        answered = answer_verdicts(request_path, request)
+        current = current_verdicts(request_path, request)
+        fresh = [i for i in range(len(names)) if i not in answered and i not in moved]
+        changed = [i for i in sorted(answered)
+                   if current[i] != "approved" and not _later_listing(request_path, request, {i})]
+        stamp = datetime.now(timezone.utc).isoformat()
+        try:
+            if fresh:
+                whole = not answered and len(fresh) == len(names)
+                target = (verdict_path(request_path) if whole else Path(request_path).with_name(
+                    Path(request_path).name.replace(".request.json", f".verdict.{min(fresh)}.json")))
+                _write_new(target, _answer_body(request, names, fresh, "approved", "", stamp, whole))
+            for i in changed:
+                number = _next_revision(request_path, i)
+                body = _answer_body(request, names, [i], "approved", "", stamp, False)
+                if len(names) == 1:
+                    body["notes"] = body["files"][0].get("note", "")
+                while True:
+                    try:
+                        _write_new(revision_path(request_path, i, number), {**body, "revision": number})
+                        break
+                    except FileExistsError:
+                        number += 1
+        except FileExistsError:
+            raise AnswerRefused("closed", "the review was answered while it was finished")
+        closed_path(request_path).write_bytes(b"")
         return sorted(fresh + changed)
 
 

@@ -31,6 +31,8 @@
 //   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, answers }
 //   options.sends      how many sends earlier sessions made
 //   options.seenRound  the highest round whose tour was already shown
+//   options.finished   true when the review is closed: the layer shows "Review finished" and takes no
+//                      new note, message, answer or send
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // placeMark(noteId, area), markBox(noteId), viewSlide(slideId), refresh(),
@@ -41,6 +43,11 @@
 // choice being the chosen radio's value or null, always the whole answer; the
 // fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
 // on load and says Saving or Saved as the host's saved message arrives.
+//
+// A finished review: the mount option `finished: true`, or the host message
+// { type: "finished" } sent to an open page, draws "Review finished", switches Send, the
+// Note / Good / Bad modes, the thread controls and the answer fields off, and posts nothing
+// more. The notes stay drawn and readable.
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
 // { note, text }, answer { id, choice, text, rev }, tour { seen, round },
@@ -396,6 +403,7 @@
     ".cn-row-first{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-tour{top:12px;border-color:var(--cn-accent)}",
     ".cn-status{font-weight:600}",
+    ".cn-finished{font-weight:600}",
     ".cn-surface{position:absolute;inset:0;pointer-events:none}",
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
     ".cn-rubber{position:absolute;border:2px dashed var(--cn-kind);background:transparent;pointer-events:none}",
@@ -635,10 +643,11 @@
     let lastMicro = 0;
     let page = { slides: [] };
     let disposed = false;
+    let finished = options.finished === true;
     const dismissed = new Set();
 
     function post(message) {
-      if (!disposed && host && typeof host.post === "function") host.post(message);
+      if (!disposed && !finished && host && typeof host.post === "function") host.post(message);
     }
 
     function el(tag, className, text) {
@@ -717,6 +726,10 @@
     hintEl.setAttribute("role", "status");
     hintEl.setAttribute("aria-live", "polite");
     hintEl.hidden = true;
+    const finishedEl = el("span", "cn-finished", "Review finished");
+    finishedEl.setAttribute("role", "status");
+    finishedEl.setAttribute("aria-live", "polite");
+    finishedEl.hidden = true;
     const modeButtons = {};
     for (const kind of KINDS) {
       const b = el("button", "cn-mode");
@@ -745,6 +758,7 @@
     bar.appendChild(sendBtn);
     bar.appendChild(statusEl);
     bar.appendChild(hintEl);
+    bar.appendChild(finishedEl);
 
     const notesPanel = el("div", "cn-notes-panel");
     notesPanel.setAttribute("role", "region");
@@ -1252,7 +1266,7 @@
     }
 
     function renderStatus() {
-      sendBtn.disabled = busy();
+      sendBtn.disabled = finished || busy();
       if (!status) {
         statusEl.hidden = true;
         statusEl.textContent = "";
@@ -1384,7 +1398,7 @@
       grip.addEventListener("pointerdown", (ev) => beginMove(n, grip, ev, "resize"));
 
       threadsEl.appendChild(thread);
-      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, sig: "", inTray: null, shown: [] };
+      return { mark, outline, badge, grip, thread, title, save, callout, proposal, proposalText, list, ta, resolve, actions, sig: "", inTray: null, shown: [] };
     }
 
     function isHiddenByAncestor(element) {
@@ -1516,6 +1530,7 @@
     }
 
     function draw(spec) {
+      if (finished) return null;
       const kind = spec && KINDS.includes(spec.kind) ? spec.kind : "note";
       const fresh = measurePage();
       const record = recordAnchor(fresh, { cardId: spec && spec.cardId, area: spec && spec.area });
@@ -1531,7 +1546,7 @@
 
     function say(noteId, text) {
       const n = find(noteId);
-      if (!n || n.deleted || typeof text !== "string" || text.trim() === "") return;
+      if (finished || !n || n.deleted || typeof text !== "string" || text.trim() === "") return;
       n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text }]);
       n.view.ta.value = "";
       sizeField(n.view.ta);
@@ -1582,7 +1597,7 @@
     }
 
     function send() {
-      if (busy()) return;
+      if (finished || busy()) return;
       const ids = openNotes().map((n) => n.id);
       if (ids.length === 0) {
         hintEl.textContent = "Nothing to send: no open notes";
@@ -1605,7 +1620,7 @@
     }
 
     function startTourIfReady() {
-      if (tourActive || !status || status.state !== "done" || sends < 1 || sends <= seenRound) return;
+      if (finished || tourActive || !status || status.state !== "done" || sends < 1 || sends <= seenRound) return;
       if (typing()) return;
       const list = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
       if (list.length === 0) return;
@@ -1696,9 +1711,33 @@
       return true;
     }
 
+    // The review is closed: the layer shows it and takes no more input.
+    function finish() {
+      finished = true;
+      setMode(null);
+      if (tourActive) endTour();
+      for (const kind of KINDS) modeButtons[kind].disabled = true;
+      for (const n of notes) {
+        const v = n.view;
+        if (!v) continue;
+        v.ta.disabled = true;
+        for (const b of v.actions.querySelectorAll("button")) b.disabled = true;
+        for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
+      }
+      for (const view of answerViews.values()) {
+        view.area.disabled = true;
+        for (const r of view.radios) r.disabled = true;
+      }
+      hintEl.hidden = true;
+      finishedEl.hidden = false;
+      renderStatus();
+    }
+
     function receive(message) {
       if (!isObject(message)) return;
-      if (message.type === "saved") {
+      if (message.type === "finished") {
+        finish();
+      } else if (message.type === "saved") {
         if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
           savedRev = Math.max(savedRev, message.rev);
           updateSaveState();
@@ -1751,6 +1790,7 @@
     updateSaveState();
     renderStatus();
     startTourIfReady();
+    if (finished) finish();
 
     return { draw, say, placeMark, markBox, viewSlide, refresh: relayout, receive };
   }
@@ -1858,6 +1898,7 @@
       saved: state.saved || {},
       sends: state.sends || 0,
       seenRound: state.seen_round || 0,
+      finished: state.finished === true,
     });
     host.listen((message) => layer.receive(message));
     document.addEventListener("deck:slide", (event) => {
