@@ -216,12 +216,12 @@ BAR_SCRIPT = r"""
     });
   }
   var banner = document.querySelector(".review-state");
-  var pollDelay = 2000;
+  var pollDelay = 3000;
   var lastBar = null;
   var movable = false;
   function pollAgain() {
     setTimeout(watch, pollDelay);
-    pollDelay = Math.min(Math.round(pollDelay * 1.5), 15000);
+    pollDelay = Math.min(pollDelay * 2, 30000);
   }
   function unescapeText(text) {
     return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
@@ -259,6 +259,8 @@ BAR_SCRIPT = r"""
       return response.text();
     }).then(function (text) {
       if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { location.reload(); return; }
+      if (lastBar !== null && text !== lastBar) pollDelay = 3000;
+      lastBar = text;
       var seen = readBanner(text);
       if (!seen) { pollAgain(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
@@ -266,8 +268,6 @@ BAR_SCRIPT = r"""
         doneButton.disabled = false;
         doneNote.textContent = "";
       }
-      if (text !== lastBar) pollDelay = 2000;
-      lastBar = text;
       showBanner(seen);
       if (seen.state === "ready" && seen.next && movable) { moveTo(seen.next); return; }
       if (seen.state === "working" || seen.state === "preparing") {
