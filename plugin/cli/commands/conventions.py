@@ -379,12 +379,13 @@ def _changed_files(repo, ref):
     untracked files git does not ignore, so a new file not yet committed is
     checked too. Paths are relative to `repo`, the folder holding the vault,
     the spelling the store's globs use. A ref git cannot resolve is an error
-    naming the ref in one line."""
+    naming the ref in one line. A range `A..B` names committed changes
+    only, so it reads no untracked file."""
     paths = []
-    for command in (
-        ["git", "diff", "--name-only", "--relative", ref],
-        ["git", "ls-files", "--others", "--exclude-standard"],
-    ):
+    commands = [["git", "diff", "--name-only", "--relative", ref]]
+    if ".." not in ref:
+        commands.append(["git", "ls-files", "--others", "--exclude-standard"])
+    for command in commands:
         try:
             done = subprocess.run(
                 command, cwd=str(repo), capture_output=True, text=True,

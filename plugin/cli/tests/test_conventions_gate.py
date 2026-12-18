@@ -236,6 +236,19 @@ class GateCitationTests(unittest.TestCase):
         self.assertIn("CONV-003", err)
         self.assertIn("lib/new_module.py", err)
 
+    def test_gate_given_a_commit_range_ignores_files_never_committed(self):
+        """A range `A..B` names what those commits changed: an untracked file
+        lying in the working tree is no part of it, so a rule covering only
+        that file does not apply."""
+        repo = self._world({
+            "CONV-003-lib.md": entry_text("CONV-003", paths="[lib/**]"),
+        })
+        write(repo, "lib/new_module.py", "value = 2\n")
+        review = write_review(repo, "No convention findings.\n")
+        code, out, err = run_gate(repo, ref="HEAD~1..HEAD", review=review)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("lib/new_module.py", out + err)
+
     def test_gate_does_not_require_a_rule_the_tooling_enforces(self):
         """A rule carrying `enforced_by` is exempt, because the tool listed
         there gates it, so an empty review passes."""
