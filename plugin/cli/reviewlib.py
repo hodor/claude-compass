@@ -1891,6 +1891,18 @@ def answer_document(request_path, request, position, word, note=""):
         return sorted(fresh + changed)
 
 
+@contextlib.contextmanager
+def while_open(request_path):
+    """Hold the review's answer lock for the block, so a write made inside it
+    and `finish` never interleave: raises `AnswerRefused` with reason `closed`
+    when the request is gone or `<id>.closed` exists, and writes nothing."""
+    turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
+    with _turn(turn):
+        if not Path(request_path).exists() or closed_path(request_path).exists():
+            raise AnswerRefused("closed", "the review is closed")
+        yield
+
+
 def compass_works(request_path):
     """Whether Compass has a send to answer: a send exists, handed on by a
     waiter or not, and no notes file of the review reports `done` with an
@@ -1915,7 +1927,8 @@ def finish(request_path):
     whole review and nothing was answered before, else
     `<id>.verdict.<n>.json`); a document whose current verdict is `changes`
     gets the next `<id>.revision.<i>.<k>.json`; a document already approved
-    gets no file, and one a newer review took over is left as it is. The
+    gets no file, and a document a newer review took over (`<id>.moved.<i>`) or
+    lists, as `answer_document` also holds, is left as it is. The
     decision, the writes and the marker are one step under the review's answer
     lock. Returns the sorted positions an answer or revision was written for.
     Raises `AnswerRefused` and writes nothing when the review is closed
@@ -1933,7 +1946,8 @@ def finish(request_path):
         answered = answer_verdicts(request_path, request)
         current = current_verdicts(request_path, request)
         fresh = [i for i in range(len(names)) if i not in answered and i not in moved]
-        changed = [i for i in sorted(answered) if current[i] != "approved"]
+        changed = [i for i in sorted(answered)
+                   if current[i] != "approved" and not _later_listing(request_path, request, {i})]
         stamp = datetime.now(timezone.utc).isoformat()
         try:
             if fresh:

@@ -144,6 +144,7 @@ BAR_SCRIPT = r"""
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
     }).then(function (text) {
+      if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
       if (tag && !/\bdisabled\b/.test(tag[0])) {
         doneButton.disabled = false;

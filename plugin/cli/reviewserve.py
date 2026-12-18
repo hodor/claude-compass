@@ -759,7 +759,12 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(message, dict) and message.get("type") == "answer" and page.fields is None:
             page.fields = self.read_fields(service, request_path, index)
         try:
-            rev = self.save_message(page, message, request_path, index)
+            with reviewlib.while_open(request_path):
+                rev = self.save_message(page, message, request_path, index)
+        except reviewlib.AnswerRefused as refused:
+            raise Refusal(410, str(refused))
+        except reviewlib.LockTimeout as error:
+            raise Refusal(503, str(error))
         except reviewlib.NotesError as error:
             raise Refusal(409, str(error))
         except (TypeError, AttributeError, KeyError, ValueError):
