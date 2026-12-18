@@ -112,7 +112,11 @@ handed on after it closes, by the next waiter.
   Every write is whole: a temporary file, then a rename. A file that is not
   yet whole JSON reads as absent. Writers of one file take turns through
   `<id>.notes.<i>.json.lock`. Messages merge as a union keyed by author and
-  time and are kept in time order; no message is ever removed. A message from
+  time and are kept in time order; no message is ever removed. A host that
+  serves a page writes through `save_page_notes`, `save_draft`,
+  `mark_tour_seen` and `accept_move`, which create the file on the page's
+  first write, and through `write_send`, which takes its number under
+  `<id>.send.lock`. A message from
   Compass never sets `resolved` or `deleted`, and a note marked deleted stays
   in the file and is never handed on as open.
 
@@ -1215,6 +1219,8 @@ def _moment(text):
     """The UTC datetime of an ISO time text (a naive time is read as UTC), or
     None when `text` is not one."""
     try:
+        if isinstance(text, str) and text.endswith("Z"):
+            text = text[:-1] + "+00:00"
         when = datetime.fromisoformat(text)
     except (TypeError, ValueError):
         return None
@@ -1231,15 +1237,23 @@ def _time_order(message):
     return (1, moment, "")
 
 
+def _message_key(message):
+    """What makes two messages one: the author and the time."""
+    return json.dumps([message.get("author"), message.get("at")], sort_keys=True)
+
+
 def merge_messages(*lists):
     """The union of message lists in time order. Every message of the first
-    list is kept as it is; a message of a later list is added unless an equal
-    one is already there. Messages of one time keep the order they arrived in."""
-    merged = []
+    list is kept as it is; a message of a later list is added unless one with
+    its author and time is already there. Messages of one time keep the order
+    they arrived in."""
+    merged, seen = [], set()
     for position, messages in enumerate(lists):
         for message in messages:
-            if position == 0 or message not in merged:
+            key = _message_key(message) if isinstance(message, dict) else None
+            if position == 0 or (key is not None and key not in seen):
                 merged.append(message)
+                seen.add(key)
     return sorted(merged, key=_time_order)
 
 
@@ -1346,6 +1360,193 @@ def propose_move(request_path, note_id, card_id):
         _append_message(note, f"Should this note move to the card {card_id}? "
                               "Accept the move on the page and it moves; until then it stays where it is.")
     _change_notes(_locate_note(request_path, note_id), change)
+
+
+def _messages_of(note):
+    messages = note.get("messages")
+    return messages if isinstance(messages, list) else []
+
+
+def _same_note(have, note):
+    """Whether a page's note and a file's note are one note: the same first
+    message, or, when one of them has none, the same card and quote."""
+    firsts = [next(iter(merge_messages([], _messages_of(n))), None) for n in (have, note)]
+    if None not in firsts:
+        return _message_key(firsts[0]) == _message_key(firsts[1])
+    spots = [n["anchor"] if isinstance(n.get("anchor"), dict) else {} for n in (have, note)]
+    return all(spots[0].get(k) == spots[1].get(k) for k in ("card_id", "quote"))
+
+
+def _fresh_note_id(taken):
+    """The id `n<k>` one past the highest number among `taken`."""
+    numbers = [int(found.group(1)) for found in (re.fullmatch(r"n(\d+)", str(i)) for i in taken) if found]
+    return f"n{max(numbers, default=0) + 1}"
+
+
+def _claim_note_ids(id_map, notes, bases, file_notes):
+    """`(notes under the file's ids, {file id: base})`. A page note whose id the
+    file holds for another note (two pages number their notes alike) is given a
+    fresh id, recorded in `id_map`."""
+    held = {n["id"]: n for n in file_notes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+    taken = set(held) | set(id_map.values()) | {n["id"] for n in notes}
+    claimed, claimed_bases = [], {}
+    for note in notes:
+        frame_id = note["id"]
+        file_id = id_map.get(frame_id, frame_id)
+        if frame_id not in id_map and frame_id in held and not _same_note(held[frame_id], note):
+            file_id = _fresh_note_id(taken)
+            taken.add(file_id)
+            id_map[frame_id] = file_id
+        claimed_bases[file_id] = bases.get(frame_id)
+        claimed.append(note if file_id == frame_id else {**note, "id": file_id})
+    return claimed, claimed_bases
+
+
+def _merge_notes(file_notes, page_notes, bases):
+    """The file's notes with the page's applied. A note keeps every field the
+    file holds, takes the page's value for each field that differs from its base
+    (every field when it has no base), keeps the messages of both and, once
+    deleted, stays deleted."""
+    merged = list(file_notes)
+    at = {n["id"]: i for i, n in enumerate(merged) if isinstance(n, dict) and isinstance(n.get("id"), str)}
+    for note in page_notes:
+        if note["id"] not in at:
+            at[note["id"]] = len(merged)
+            merged.append(note)
+            continue
+        have = merged[at[note["id"]]]
+        base = bases.get(note["id"])
+        changed = {k: v for k, v in note.items() if not base or k not in base or base[k] != v}
+        merged[at[note["id"]]] = {
+            **have, **changed,
+            "deleted": have.get("deleted") is True or note.get("deleted") is True,
+            "messages": merge_messages(_messages_of(have), _messages_of(note)),
+        }
+    return merged
+
+
+def _require(valid, what):
+    """Refuse a page value of the wrong shape with NotesError."""
+    if not valid:
+        raise NotesError(what)
+
+
+def _listed_document(request_path, index):
+    """`(review id, file)` of the document at position `index` of a request."""
+    request = read_json(request_path)
+    files = request_files(request) if request is not None else []
+    if not 0 <= index < len(files):
+        raise NotesError(f"{Path(request_path).name} lists no document {index}")
+    return request.get("id"), files[index]
+
+
+def _write_page(request_path, index, change):
+    """Apply `change(body)` to the notes file of one document under its turn,
+    creating the body when there is no file, and return the body read back. A
+    `change` that returns False leaves the file as it is."""
+    review_id, file = _listed_document(request_path, index)
+    path = notes_path(request_path, index)
+    with _turn(path):
+        identity = {"id": review_id, "index": index, "file": file}
+        held = _read_whole(path) if path.exists() else {}
+        body = {**identity, "notes": [], "draft": "", "status": None, "tour": [], **held, **identity}
+        if change(body) is False:
+            return body
+        _write_whole(path, body)
+        return _read_whole(path)
+
+
+def save_page_notes(request_path, index, notes, bases, id_map):
+    """Merge the notes a page sends into the notes file. `bases` maps a page
+    note id to the copy of that note the page last sent; `id_map` maps a page
+    note id to the file's id for it, is kept by the caller for one open page
+    and gains an entry when a note is renamed."""
+    _require(isinstance(notes, list), "notes is a list")
+    sent = [n for n in notes if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
+    renamed = dict(id_map)
+
+    def change(body):
+        claimed, claimed_bases = _claim_note_ids(renamed, sent, bases, body["notes"])
+        body["notes"] = _merge_notes(body["notes"], claimed, claimed_bases)
+
+    body = _write_page(request_path, index, change)
+    id_map.update(renamed)
+    return body
+
+
+def save_draft(request_path, index, note_id, text):
+    """Store what is typed and not yet sent on the note `note_id`. An empty
+    text clears the draft unless it belongs to another note."""
+    _require(isinstance(note_id, str) and isinstance(text, str), "a draft is a note id and a text")
+
+    def change(body):
+        if text:
+            body.update(draft=text, draft_note=note_id)
+        elif body.get("draft_note") and body["draft_note"] != note_id:
+            return False
+        else:
+            body["draft"] = ""
+            body.pop("draft_note", None)
+
+    return _write_page(request_path, index, change)
+
+
+def mark_tour_seen(request_path, index, round):
+    """Record the highest tour round the page has shown."""
+    _require(type(round) is int and round >= 1, "a tour round is a whole number from 1")
+
+    def change(body):
+        seen = body.get("tour_seen")
+        body["tour_seen"] = max(seen if type(seen) is int else 0, round)
+
+    return _write_page(request_path, index, change)
+
+
+def accept_move(request_path, index, note_id, card_id):
+    """Anchor the note to the card `card_id`, as the human accepted on the
+    page, and drop a proposal for that card."""
+    _require(isinstance(card_id, str) and card_id != "", "a move names a card")
+
+    def change(body):
+        note = _note_in(body, note_id)
+        if note is None:
+            raise NotesError(f"no note {note_id!r} in the notes of this review")
+        anchor = note.get("anchor")
+        note["anchor"] = {**(anchor if isinstance(anchor, dict) else {}), "card_id": card_id}
+        proposal = note.get("proposal")
+        if isinstance(proposal, dict) and proposal.get("card_id") == card_id:
+            del note["proposal"]
+
+    return _write_page(request_path, index, change)
+
+
+def write_send(request_path, index, note_ids, at=None):
+    """Write the next `<id>.send.<n>.json` once the notes file holds every note
+    of `note_ids`, and return its body. `at` is kept when it is an ISO time."""
+    _require(isinstance(note_ids, list) and all(isinstance(i, str) for i in note_ids),
+             "a send names a list of note ids")
+    review_id, file = _listed_document(request_path, index)
+    notes = notes_path(request_path, index)
+    prefix = Path(request_path).name.replace(".request.json", ".send")
+    sends = Path(request_path).with_name(prefix)
+    with _turn(notes):
+        held = _read_whole(notes)["notes"] if notes.exists() else []
+        saved = {n.get("id") for n in held if isinstance(n, dict)}
+        unsaved = [i for i in note_ids if i not in saved]
+        if unsaved:
+            raise NotesError(f"not sent, the notes file does not hold {', '.join(map(repr, unsaved))}")
+        with _turn(sends):
+            taken = [int(found.group(1)) for found in
+                     (_SEND_NAME.search(p.name) for p in sends.parent.glob(glob.escape(prefix) + ".*.json"))
+                     if found]
+            number = max(taken, default=0) + 1
+            target = sends.with_name(f"{prefix}.{number}.json")
+            _write_whole(target, {"id": review_id, "n": number, "index": index, "file": file,
+                                  "at": at if _moment(at) else datetime.now(timezone.utc).isoformat()})
+            body = read_json(target)
+            if body is None:
+                raise NotesError(f"{target.name} is not whole")
+            return body
 
 
 def is_open_note(note):
