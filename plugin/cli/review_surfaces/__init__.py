@@ -6,7 +6,8 @@ Each surface is a module (or an object) with:
 - `label`: the surface's name as a person reads it, such as `VS Code`.
 - `configuration(document)`: `(context, None)` when the surface can show
   `document`, else `(None, reason)`. `context["root"]` is the directory the
-  request's `file` is relative to. A surface whose add-on is missing or out of
+  request's `file` is relative to, unless the context also gives `file_root`,
+  which is then that directory. A surface whose add-on is missing or out of
   date installs it here, before a request is written, unless `may_install()`
   is False; a check or an install that fails is the reason.
 - `deliver(context, request_path)`: put the request in front of the human.
@@ -33,13 +34,15 @@ for the human, and has nothing to prepare:
   surface beyond naming it; one line saying what was done.
 
 `SURFACES` lists them in the order a review prefers them when no editor is named.
+`web` is configured only for a vault whose `review_editor` names it, so its
+place in the list never decides a choice.
 """
 
 from contextlib import contextmanager
 
-from review_surfaces import obsidian, vscode
+from review_surfaces import obsidian, vscode, web
 
-SURFACES = [obsidian, vscode, vscode.CURSOR]
+SURFACES = [obsidian, vscode, vscode.CURSOR, web]
 
 _check_only = 0
 

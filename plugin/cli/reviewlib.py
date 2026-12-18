@@ -46,6 +46,10 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   highest revision's, else its answer's. A revision of a document that has no
   answer is not taken.
 
+- `<id>.answer.lock`, held for the moment `answer_document` decides which
+  files an answer written by the note service calls for and writes them, so
+  two clicks at once leave one answer.
+
 - `<id>.verdict.<n>.taken`, `<id>.verdict.taken`, `<id>.revision.<i>.<k>.taken`:
   the empty marker a waiter writes beside an answer or revision once it has
   handed it on, so a later `compass review --wait <id>` takes up the next one.
@@ -152,6 +156,7 @@ import contextlib
 import glob
 import json
 import os
+import posixpath
 import re
 import secrets
 import subprocess
@@ -170,6 +175,7 @@ ORPHAN_SECONDS = 3600
 REVISE_SECONDS = 24 * 3600
 STAMP = 15
 EDITOR_SETTING = "review_editor"
+MARKDOWN_EDITOR_SETTING = "markdown_editor"
 PER_USER_EDITORS = ("vscode", "cursor")
 YAML_NULLS = ("null", "Null", "NULL", "~")
 _SETTING_LINE = re.compile(rf"^{EDITOR_SETTING}[ \t]*:[ \t]*(.*)$")
@@ -191,12 +197,13 @@ class GitUnavailable(Exception):
     """The review cannot be tied to a commit; the message is the reason."""
 
 
-def _setting_value(text):
-    """The `review_editor` value in the text of a plugin.yaml: the first
+def _setting_value(text, name=EDITOR_SETTING):
+    """The value of the setting `name` in the text of a plugin.yaml: the first
     top-level line naming it, with its quotes and trailing comment removed;
     None when absent, empty or a YAML null written without quotes."""
+    pattern = re.compile(rf"^{re.escape(name)}[ \t]*:[ \t]*(.*)$")
     for line in text.splitlines():
-        found = _SETTING_LINE.match(line)
+        found = pattern.match(line)
         if not found:
             continue
         value = found.group(1).strip()
@@ -211,15 +218,29 @@ def _setting_value(text):
     return None
 
 
-def review_editor(compass_vault):
-    """The surface name `review_editor` gives in the vault's
-    `meta/plugin.yaml`, or None when the file or the setting is missing or
-    unreadable."""
+def _plugin_setting(compass_vault, name):
+    """The setting `name` of the vault's `meta/plugin.yaml`, or None when the
+    file or the setting is missing or unreadable."""
     try:
         data = (Path(compass_vault) / "meta" / "plugin.yaml").read_bytes()
     except OSError:
         return None
-    return _setting_value(data.decode("utf-8-sig", errors="replace"))
+    return _setting_value(data.decode("utf-8-sig", errors="replace"), name)
+
+
+def review_editor(compass_vault):
+    """The surface name `review_editor` gives in the vault's
+    `meta/plugin.yaml`, or None when the file or the setting is missing or
+    unreadable."""
+    return _plugin_setting(compass_vault, EDITOR_SETTING)
+
+
+def markdown_editor(compass_vault):
+    """The program `markdown_editor` names in the vault's `meta/plugin.yaml`
+    for opening a record from a browser review, lower-cased, or None when the
+    file or the setting is missing or unreadable."""
+    named = _plugin_setting(compass_vault, MARKDOWN_EDITOR_SETTING)
+    return named.lower() if named else None
 
 
 def _vault_of(document):
@@ -951,12 +972,13 @@ def last_answered_at(request_path, request):
     return max(times) if times else None
 
 
-def _later_listing(request_path, request):
+def _later_listing(request_path, request, only=None):
     """Whether a request with a later timestamp in the same folder lists one
-    of this request's documents."""
+    of this request's documents; with `only`, a set of positions, one of those
+    documents."""
     stamp = Path(request_path).name[:STAMP]
     vault = Path(request_path).parent.parent.parent
-    mine = _placed(request, vault)
+    mine = _placed(request, vault, only)
     if not mine:
         return False
     for other in Path(request_path).parent.glob("*.request.json"):
@@ -968,12 +990,15 @@ def _later_listing(request_path, request):
     return False
 
 
-def _placed(request, compass_vault):
+def _placed(request, compass_vault, only=None):
     """The resolved paths of the documents a request lists, by the surface it
-    names, else by every registered surface."""
+    names, else by every registered surface; with `only`, a set of positions,
+    those documents alone."""
     surface = review_surfaces.named(request.get("surface"))
     found = []
-    for name in request_files(request):
+    for position, name in enumerate(request_files(request)):
+        if only is not None and position not in only:
+            continue
         for candidate in [surface] if surface else review_surfaces.SURFACES:
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
@@ -1601,6 +1626,103 @@ def write_send(request_path, index, note_ids, at=None):
             if body is None:
                 raise NotesError(f"{target.name} is not whole")
             return body
+
+
+class AnswerRefused(Exception):
+    """An answer the review does not take. `reason` is `closed` (the review is
+    closed), `settled` (the document already holds this verdict, or a newer
+    review holds the document) or `invalid`; the message says why."""
+
+    def __init__(self, reason, text):
+        super().__init__(text)
+        self.reason = reason
+
+
+def unit_positions(request, position):
+    """The positions answered together with `position`, by position: its own,
+    and those of the `.html` page of the same folder and name when it is a
+    `.md` record, or of the record when it is the page."""
+    names = request_files(request)
+    stem, extension = posixpath.splitext(names[position])
+    partner = {".md": ".html", ".html": ".md"}.get(extension.lower())
+    found = [position]
+    if partner:
+        found += [i for i, name in enumerate(names)
+                  if i != position and posixpath.splitext(name)[0] == stem
+                  and posixpath.splitext(name)[1].lower() == partner]
+    return sorted(found)
+
+
+def _next_revision(request_path, index):
+    """One past the highest revision number any `<id>.revision.<index>.<k>.json`
+    beside the request holds, valid or not."""
+    prefix = Path(request_path).name.replace(".request.json", ".revision.")
+    numbers = []
+    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+        named = _REVISION_NAME.search(path.name)
+        if named and int(named.group(1)) == index and path.name[: -len(named.group(0))] + ".revision." == prefix:
+            numbers.append(int(named.group(2)))
+    return max(numbers, default=0) + 1
+
+
+def _answer_body(request, entries, word, note, stamp):
+    """The JSON body of an answer or revision file holding `entries`."""
+    return {"id": request["id"], "file": entries[0]["file"], "verdict": word, "notes": note, "at": stamp,
+            "files": entries}
+
+
+def answer_document(request_path, request, position, word, note=""):
+    """Write the human's answer `word` (`approved` or `changes`) with `note`
+    for the document at `position`, and for the other half of its record and
+    page pair. Positions with no answer get one: `<id>.verdict.json` when the
+    answer covers every listed document and nothing was answered before, else
+    `<id>.verdict.<n>.json`. Positions whose current verdict is the other word
+    get the next `<id>.revision.<i>.<k>.json`. Returns the positions written.
+    Raises `AnswerRefused` when the review is closed, when a newer review holds
+    the document, or when every position already holds `word`, and
+    `NotesError` when the note cannot be stored. The decision and the writes
+    are one step under the review's answer lock."""
+    names = request_files(request)
+    if word not in VERDICTS or type(position) is not int or not 0 <= position < len(names):
+        raise AnswerRefused("invalid", "the answer names a verdict word and a listed document")
+    turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
+    with _turn(turn):
+        if is_closed(request_path, request):
+            raise AnswerRefused("closed", "the review is closed")
+        wanted = unit_positions(request, position)
+        if set(wanted) & moved_indexes(request_path, request):
+            raise AnswerRefused("settled", "a newer review holds this document")
+        answered = answer_verdicts(request_path, request)
+        current = current_verdicts(request_path, request)
+        fresh = [i for i in wanted if i not in answered]
+        changed = [i for i in wanted if i in answered and current[i] != word]
+        if not fresh and not changed:
+            raise AnswerRefused("settled", f"the document already holds the verdict {word}")
+        if changed and _later_listing(request_path, request, set(changed)):
+            raise AnswerRefused("settled", "a newer review lists this document")
+        stamp = datetime.now(timezone.utc).isoformat()
+
+        def entry(i):
+            return {"file": names[i], "read": True, "note": note, "verdict": word, "index": i}
+
+        try:
+            if fresh:
+                whole = not answered and len(fresh) == len(names)
+                target = (verdict_path(request_path) if whole else Path(request_path).with_name(
+                    Path(request_path).name.replace(".request.json", f".verdict.{min(fresh)}.json")))
+                _write_new(target, _answer_body(request, [entry(i) for i in fresh], word, note, stamp))
+            for i in changed:
+                number = _next_revision(request_path, i)
+                while True:
+                    try:
+                        _write_new(revision_path(request_path, i, number),
+                                   {**_answer_body(request, [entry(i)], word, note, stamp), "revision": number})
+                        break
+                    except FileExistsError:
+                        number += 1
+        except FileExistsError:
+            raise AnswerRefused("settled", "the document was answered while this answer was written")
+        return sorted(fresh + changed)
 
 
 def is_open_note(note):
