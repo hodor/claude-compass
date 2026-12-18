@@ -4509,3 +4509,204 @@ describe("notes list: on the booted page", () => {
     });
   });
 });
+
+// ======================================================================
+// notes list: defects the implementation can introduce (post-build)
+// ======================================================================
+
+const pbSaved = (ids, make) => nlSaved(ids.map(make));
+const pbMsgs = (text) => [msg("human", text, 0)];
+const pbShare = (y) => ({ x: 0.02, y, w: 0.3, h: 0.08 });
+const pbPanelRows = (ctx) => {
+  const panel = bootDescendants(ctx).find((e) => /(^|\s)cn-notes-panel(\s|$)/.test(e.getAttribute("class") || ""));
+  return kit.descendants(panel).filter((e) => e.localName === "button" && e.hasAttribute("data-row-note-id")).map((r) => r.getAttribute("data-row-note-id"));
+};
+
+describe("notes list: post-build defects", () => {
+  it("orders notes by the top of their mark on a slide the page does not show, as on the slide in view", () => {
+    /** Adversarial where: a slide the page does not show measures every card at zero size, so every
+     *  mark there has the same top and the rows fall back to the order of the notes file; two notes on
+     *  one hidden card, the lower one written first, must still list the higher one first. */
+    const low = { id: "low", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "", share: pbShare(0.7) }, resolved: false, deleted: false, messages: pbMsgs("the lower mark, written first") };
+    const high = { id: "high", kind: "note", anchor: { card_id: "c-finding", card: "Findings", quote: "", share: pbShare(0.1) }, resolved: false, deleted: false, messages: pbMsgs("the higher mark, written second") };
+    const state = JSON.stringify({ saved: { notes: [low, high], draft: "" }, sends: 0 });
+    const hideOthers = (ctx, shown) => {
+      // The page's own style gives a slide that is not on display no size at all.
+      for (const card of ctx.doc.querySelectorAll("[data-card-id]")) {
+        if (card.closest("[data-slide-id]").getAttribute("data-slide-id") !== shown) card._rect = { x: 0, y: 0, width: 0, height: 0 };
+      }
+      ctx.doc.dispatchEvent({ type: "deck:slide", detail: { id: shown }, bubbles: false });
+    };
+    for (const row of [{ name: "the slide of the notes is in view", hide: false }, { name: "the slide of the notes is not in view", hide: true }]) {
+      withBootedPage({ state, current: "slide-c-overview" }, (ctx) => {
+        if (row.hide) hideOthers(ctx, "slide-c-overview");
+        bootButton(ctx, /^Notes \(2\)$/).click();
+        assert.deepEqual(pbPanelRows(ctx), ["high", "low"], row.name);
+      });
+    }
+  });
+
+  it("keeps the focus on a row when a note joins the list before or after it", () => {
+    /** Adversarial where: the list swaps every row out whenever the number of rows changes, so a
+     *  reply that makes another note unread while you move along the Unread rows with the keyboard
+     *  drops the focus to the page; both a row joining before the focused one and one after it. */
+    for (const row of [{ name: "a row joins before the focused one", focus: "c", reply: "b", unread: ["a", "c"] }, { name: "a row joins after the focused one", focus: "a", reply: "c", unread: ["a"] }]) {
+      const ctx = startLayer({ options: nlSaved([
+        cliNote("a", "c1", "Latency budget", pbMsgs("one")),
+        cliNote("b", "c2", "Rollout plan", pbMsgs("two")),
+        cliNote("c", "c3", "Cold start risk", pbMsgs("three")),
+      ]) });
+      for (const id of row.unread) nlReply(ctx, id);
+      nlOpen(ctx);
+      nlFilter(ctx, "Unread").click();
+      assert.deepEqual(nlIds(ctx), row.unread, row.name);
+      const focused = nlRow(ctx, row.focus);
+      focused.focus();
+      nlReply(ctx, row.reply, "new answer", 1200);
+      assert.equal(nlIds(ctx).length, row.unread.length + 1, `${row.name}: the new unread note is listed`);
+      assert.ok(ctx.doc.activeElement === focused, `${row.name}: the focus left the row`);
+    }
+  });
+
+  it("changes the text of the row that has the focus when a reply arrives, and keeps the focus", () => {
+    /** Adversarial where: a row is refilled only when its words change, so a reply that leaves
+     *  "Waiting on Compass" on the row you are standing on, or that drops the focus when it does
+     *  change the row. */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("first")), cliNote("b", "c2", "Rollout plan", pbMsgs("second"))]) });
+    nlOpen(ctx);
+    const row = nlRow(ctx, "a");
+    row.focus();
+    assert.match(nlText(row), /Waiting on Compass/);
+    nlReply(ctx, "a", "Compass answers");
+    assert.ok(ctx.doc.activeElement === row, "the focus left the row");
+    assert.ok(nlRow(ctx, "a") === row, "the row is a new element");
+    assert.match(nlText(row), /Compass replied/);
+    assert.match(kit.accName(row), /new reply/);
+    assert.doesNotMatch(nlText(row), /Waiting on Compass/);
+  });
+
+  it("keeps the focus in the layer when the note of the focused row is deleted", () => {
+    /** Adversarial where: deleting the note whose row has the focus removes the row and leaves the
+     *  focus on the page body, so a keyboard user has to tab in from the top again. */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("first")), cliNote("b", "c2", "Rollout plan", pbMsgs("second"))]) });
+    nlOpen(ctx);
+    const thread = ensureOpen(ctx, "a");
+    nlRow(ctx, "a").focus();
+    buttonNamed(ctx, /^Delete note$/, thread).click();
+    assert.deepEqual(nlIds(ctx), ["b"]);
+    assert.equal(nlControl(ctx).textContent, "Notes (1)");
+    assert.notEqual(ctx.doc.activeElement, ctx.doc.body, "the focus fell to the page body");
+    assert.ok(nlPanel(ctx).contains(ctx.doc.activeElement) || nlBar(ctx).contains(ctx.doc.activeElement), "the focus is outside the toolbar and the list");
+  });
+
+  it("empties the Unread list when its last unread note is read, and leaves the count of notes alone", () => {
+    /** Adversarial where: reading the last unread note on the page leaves its row in the Unread
+     *  list, counts the filter wrongly, or lowers the count in the Notes (N) control; and the row
+     *  comes back under All. */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("first")), cliNote("b", "c2", "Rollout plan", pbMsgs("second"))]) });
+    nlReply(ctx, "a");
+    nlOpen(ctx);
+    nlFilter(ctx, "Unread").click();
+    assert.deepEqual(nlIds(ctx), ["a"]);
+    badgeOf(ctx, "a").click();
+    assert.deepEqual(nlIds(ctx), [], "the read note stays in the Unread list");
+    assert.equal(nlFilter(ctx, "Unread").getAttribute("aria-pressed"), "true");
+    assert.match(kit.accName(nlFilter(ctx, "Unread")), /\b0\b/);
+    assert.match(kit.accName(nlFilter(ctx, "All")), /\b2\b/);
+    assert.equal(nlControl(ctx).textContent, "Notes (2)");
+    nlFilter(ctx, "All").click();
+    assert.deepEqual(nlIds(ctx), ["a", "b"]);
+    assert.equal(nlRow(ctx, "a").getAttribute("data-unread"), null);
+  });
+
+  it("closes the list on Escape from a row or a filter, returns the focus to the control and leaves an open note open", () => {
+    /** Adversarial where: Escape from inside the list does nothing, closes the list but leaves the
+     *  focus in the hidden panel, leaves aria-expanded "true", or also closes the open note whose
+     *  thread is on the page. */
+    for (const from of ["a row", "a filter"]) {
+      const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("first")), cliNote("b", "c2", "Rollout plan", pbMsgs("second"))]) });
+      ensureOpen(ctx, "b");
+      nlOpen(ctx);
+      const target = from === "a row" ? nlRow(ctx, "a") : nlFilter(ctx, "Open");
+      target.focus();
+      kit.key(ctx.doc.activeElement, "Escape");
+      assert.ok(kit.isHidden(nlPanel(ctx)), `${from}: the list stayed open`);
+      assert.equal(nlControl(ctx).getAttribute("aria-expanded"), "false", from);
+      assert.ok(ctx.doc.activeElement === nlControl(ctx), `${from}: the focus is not on the control`);
+      assert.ok(threadOf(ctx, "b"), `${from}: Escape closed the open note`);
+    }
+  });
+
+  it("shows the words of a note, a card title and a reply as text, never as markup", () => {
+    /** Adversarial where: a note that quotes HTML (an image with an onerror handler, a bold tag) is
+     *  written into a row as markup, in the visible words or in the aria-label. */
+    const page = layerPage();
+    page.slides[0].cards[0].title = "<b>Latency</b> <i>budget</i>";
+    const ctx = startLayer({ page, options: nlSaved([cliNote("a", "c1", "ignored", pbMsgs('<img src=x onerror="alert(1)"> and <b>bold</b> words'))]) });
+    nlReply(ctx, "a", "<script>steal()</script> reply");
+    const row = nlOpen(ctx) && nlRow(ctx, "a");
+    const tags = kit.descendants(row).filter((e) => ["img", "b", "i", "script"].includes(e.localName));
+    assert.deepEqual(tags.map((e) => e.localName), [], "markup was built from note text");
+    assert.match(kit.visibleText(row), /<img src=x onerror="alert\(1\)"> and <b>bold<\/b>|<img src=x/);
+    assert.match(kit.visibleText(row), /<b>Latency<\/b>/);
+    assert.match(kit.accName(row), /<img src=x/);
+  });
+
+  it("lists 200 notes in slide order with the right count, and follows replies without slowing down", () => {
+    /** Adversarial where: every refresh re-sorts, re-measures or rebuilds the whole list in a way
+     *  that grows faster than the number of notes, or the count and order go wrong past a few rows. */
+    const cards = [["c1", "Latency budget"], ["c2", "Rollout plan"], ["c3", "Cold start risk"]];
+    const list = [];
+    for (let i = 0; i < 200; i++) {
+      const [cardId, title] = cards[(i * 7) % 3];
+      list.push(cliNote(`n${i}`, cardId, title, pbMsgs(`note number ${i}`)));
+    }
+    const began = Date.now();
+    const ctx = startLayer({ options: nlSaved(list) });
+    nlOpen(ctx);
+    assert.equal(nlControl(ctx).textContent, "Notes (200)");
+    const ids = nlIds(ctx);
+    assert.equal(ids.length, 200);
+    const cardOfId = (id) => cards[(Number(id.slice(1)) * 7) % 3][0];
+    assert.deepEqual(ids.map(cardOfId), [...ids.map(cardOfId)].sort(), "rows are not in slide order");
+    for (let i = 0; i < 20; i++) nlReply(ctx, `n${i * 10}`, `answer ${i}`, 1100 + i);
+    nlFilter(ctx, "Unread").click();
+    assert.equal(nlIds(ctx).length, 20);
+    assert.ok(Date.now() - began < 8000, `200 notes took ${Date.now() - began} ms`);
+  });
+
+  it("does not move the page to a slide that is gone when a removed note is chosen", () => {
+    /** Adversarial where: a note whose card is gone still carries its old slide id, and choosing its
+     *  row sends the page and the layer to that id, so the marks of the slide in view all hide. */
+    const gone = { id: "gone", kind: "note", anchor: { slide_id: "s-gone", card_id: "c-gone", card: "Removed card", quote: "" }, resolved: false, deleted: false, messages: pbMsgs("about a card the revision dropped") };
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("on the slide in view")), gone]) });
+    assert.equal(nlControl(ctx).textContent, "Notes (2)");
+    nlOpen(ctx);
+    assert.equal(nlRow(ctx, "gone").getAttribute("data-state"), "removed");
+    nlRow(ctx, "gone").click();
+    assert.ok(!ctx.goToLog.includes("s-gone"), `goTo was called with ${JSON.stringify(ctx.goToLog)}`);
+    assert.ok(!kit.isHidden(badgeOf(ctx, "a").parentNode || badgeOf(ctx, "a")), "the marks of the slide in view were hidden");
+  });
+
+  it("puts the list after its control in the tab order", () => {
+    /** Adversarial where: the open list sits before the toolbar in the document, so Tab from the
+     *  Notes control skips it and only Shift+Tab reaches the rows. */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("first"))]) });
+    nlOpen(ctx);
+    const order = everything(ctx);
+    const control = order.indexOf(nlControl(ctx));
+    for (const stop of [nlFilter(ctx, "All"), nlRow(ctx, "a")]) {
+      assert.ok(order.indexOf(stop) > control, `${kit.accName(stop)} comes before the Notes control in the document`);
+    }
+  });
+
+  it("opens the thread of a resolved note on another slide and goes to its slide", () => {
+    /** Adversarial where: a resolved note, which the page no longer outlines, is listed but choosing
+     *  it neither goes to its slide nor opens its thread. */
+    const ctx = startLayer({ options: nlSaved([cliNote("a", "c1", "Latency budget", pbMsgs("on slide one")), cliNote("r", "c3", "Cold start risk", pbMsgs("done"), { resolved: true })]) });
+    nlOpen(ctx);
+    nlRow(ctx, "r").click();
+    assert.deepEqual(ctx.goToLog, ["s2"]);
+    assert.ok(threadOf(ctx, "r"), "the thread of the resolved note did not open");
+  });
+});
