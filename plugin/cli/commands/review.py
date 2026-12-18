@@ -192,14 +192,15 @@ line `<file>: <page address>` per `.html` document, the address being
 and prints the same. The service needs a `.compass` vault (exit 1 without one)
 and no other mode, file or option except `--port`, `--detach` and `--stop`.
 
-`--editor <name>` makes `<name>` (`obsidian`, `vscode`, `cursor`) the editor
-the project's reviews open in: it writes or replaces the top-level
+`--editor <name>` makes `<name>` (`obsidian`, `vscode`, `cursor`, `web`) the
+editor the project's reviews open in: it writes or replaces the top-level
 `review_editor` line in `.compass/meta/plugin.yaml`, leaving every other line
 as it is, and prepares that editor for the project, printing one line for
-what was done. For Obsidian that gives `.compass` a `.obsidian/` folder when
-no vault holds the project and installs and enables the plugin; Obsidian's
-own vault list is not edited. When Obsidian does not list the vault yet, the
-last line is the one step only the human can take: `In Obsidian: Open folder
+what was done. For `web` that starts the note service, and reviews then open in
+your browser as `<service address>/r/<id>/<token>`. For Obsidian that gives
+`.compass` a `.obsidian/` folder when no vault holds the project and installs
+and enables the plugin; Obsidian's own vault list is not edited. When Obsidian
+does not list the vault yet, the last line is the one step only the human can take: `In Obsidian: Open folder
 as vault, <path>, then turn on Compass Review`. A name that is not a review
 editor exits 1 and changes nothing; an editor that could not be prepared exits 1
 with the setting written.
@@ -237,7 +238,7 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --tour <id> <steps.json>\n"
          "       compass review --propose-move <id> <note> <card-id>\n"
          "       compass review --install [--selected]\n"
-         "       compass review --editor <obsidian|vscode|cursor>\n"
+         "       compass review --editor <obsidian|vscode|cursor|web>\n"
          "       compass review --serve [--port N]\n"
          "       compass review --serve --detach [--port N]\n"
          "       compass review --serve --stop\n")
@@ -818,6 +819,12 @@ def _same(a, b):
     return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
 
 
+def _file_root(context):
+    """The directory a request's `file` names are relative to: the `file_root`
+    a surface's context gives, else its `root`."""
+    return context.get("file_root") or context["root"]
+
+
 def _prepare(given):
     """Check every file named on the command line, in order, and return
     `(documents, surface, context, vault, root, commit)`; raises
@@ -921,7 +928,7 @@ def run(args):
     several = len(documents) > 1
     changes = reviewlib.changes_record(compass_vault, root, documents)
     request, request_path = reviewlib.write_request(
-        compass_vault, surface.NAME, context["root"], documents[0], opts["title"],
+        compass_vault, surface.NAME, _file_root(context), documents[0], opts["title"],
         step_aside=not surface.has_focus(), commit=commit,
         documents=[(d, reasons.get(_key(g))) for d, g in zip(documents, given)] if several else None,
         session=os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
@@ -932,4 +939,4 @@ def run(args):
         return 0
     rels = [entry["file"] for entry in request["files"]] if several else [request["file"]]
     return _wait(request, request_path, list(zip(rels, documents)), opts["timeout"], root, compass_vault,
-                 context["root"], surface)
+                 _file_root(context), surface)

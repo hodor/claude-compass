@@ -32,6 +32,22 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
                                        review's notes file changes.
+    GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
+                                       tab per listed document with Approve,
+                                       Needs changes and a control that opens the
+                                       record in the editor `markdown_editor`
+                                       names. The first load of a review writes
+                                       `<id>.seen`.
+    POST /r/<id>/<token>/verdict       `{"document", "verdict", "note"}`: the
+                                       answer is written as the review files of
+                                       `reviewlib.answer_document` say and answered
+                                       `{"type": "answered", "verdict",
+                                       "documents"}`. A verdict the document
+                                       already holds is answered 409.
+    POST /r/<id>/<token>/open          `{"document"}`: the record of that listed
+                                       position opens through `launch_editor` and
+                                       is answered `{"type": "opened"}`. A document
+                                       is named by its position, never by a path.
     GET  /ping                         `{"service", "proof"}`, the proof being a
                                        token only a holder of the secret can make.
     POST /stop                         `{"secret"}` ends the service.
@@ -39,7 +55,11 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
 A request whose Host is not this service's address, a POST whose Origin is not
 this service's origin, and a missing or wrong token are answered 403. A closed
 review is answered 410; a withdrawn review, an unknown id and an index that is
-no `.html` document are answered 404, and an index that is not a number 400.
+no `.html` document are answered 404, and an index that is not a number 400. A
+verdict or open body that is not a JSON object of its own keys, names a document
+that is not a whole number, or gives a verdict that is not `approved` or
+`changes` is answered 400, and a `changes` with no note too; a position past the
+last document is answered 404.
 Every answer carries `Cache-Control: no-store` and `Referrer-Policy:
 no-referrer` and none carries a CORS header.
 """
@@ -53,6 +73,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -60,10 +81,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlencode
 
 import proctree
 import reviewlib
+from review_surfaces import obsidian, vscode, web
 
 DEFAULT_PORT = 8770
 IDLE_SECONDS = 3600
@@ -71,6 +93,7 @@ SERVICE_NAME = "compass-review"
 HOST = "127.0.0.1"
 PORT_TRIES = 200
 MAX_BODY = 4 * 1024 * 1024
+BAR_BODY = 1024 * 1024
 STOP_BODY = 4096
 DRAIN_LIMIT = 64 * 1024
 REQUEST_SECONDS = 15
@@ -87,7 +110,9 @@ INFO_NAME = "serve.json"
 LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
 COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
+MARKDOWN_EDITORS = ("obsidian", "vscode", "system")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+_TOKEN = re.compile(r"[0-9a-f]{64}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
 
 HOST_SCRIPT = r"""
@@ -517,6 +542,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(segments) < 3 or segments[0] != "" or segments[1] != "r":
             raise Refusal(404, "not found")
         rest = segments[2:]
+        if len(rest) in (2, 3) and _TOKEN.fullmatch(rest[1]):
+            return self.dispatch_bar(verb, service, rest)
         if len(rest) < 3:
             raise Refusal(403, "a page address carries its token")
         review_id = unquote(rest[0])
@@ -532,6 +559,22 @@ class Handler(BaseHTTPRequestHandler):
         if tail == "message":
             return self.take_message(service, review_id, index, request_path)
         return self.stream_events(service, review_id, index, request_path)
+
+    def dispatch_bar(self, verb, service, rest):
+        """The review bar and the routes behind its buttons: `rest` is the id,
+        the token and, for a button, its name."""
+        review_id = unquote(rest[0])
+        if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
+            raise Refusal(403, "the token does not open this review")
+        tail = rest[2] if len(rest) == 3 else ""
+        if (verb, tail) not in (("GET", ""), ("POST", "verdict"), ("POST", "open")):
+            raise Refusal(404, "not found")
+        request_path, request = service.open_review(review_id)
+        if tail == "":
+            return self.serve_bar(service, review_id, rest[1], request_path, request)
+        if tail == "verdict":
+            return self.take_verdict(request_path, request)
+        return self.open_record(service, request)
 
     def document_index(self, request, text):
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -573,6 +616,88 @@ class Handler(BaseHTTPRequestHandler):
         with contextlib.suppress(OSError):
             reviewlib.seen_path(request_path).touch()
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    # -- the review bar ---------------------------------------------------
+
+    def serve_bar(self, service, review_id, token, request_path, request):
+        located = reviewlib.locate(service.vault, request)
+        if located is None:
+            raise Refusal(404, "the review's documents cannot be placed")
+        current = reviewlib.current_verdicts(request_path, request)
+        listed = []
+        for index, (rel, path) in enumerate(located[1]):
+            page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
+            listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index)})
+        with contextlib.suppress(OSError):
+            reviewlib.seen_path(request_path).touch()
+        self.answer(200, web.bar_html(request.get("title"), listed).encode("utf-8"), "text/html; charset=utf-8")
+
+    def read_object(self, keys):
+        """The JSON object in the body, holding no key outside `keys`."""
+        try:
+            body = json.loads(self.read_body(BAR_BODY).decode("utf-8"), parse_constant=refuse_constant)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise Refusal(400, "the body is not JSON")
+        if not isinstance(body, dict) or not set(body) <= keys:
+            raise Refusal(400, f"the body is an object holding {', '.join(sorted(keys))} only")
+        return body
+
+    def position_in(self, request, body):
+        """The 0-based position of the listed document the body names."""
+        position = body.get("document")
+        if type(position) is not int:
+            raise Refusal(400, "document is the position of a listed document, a whole number")
+        if not 0 <= position < len(reviewlib.request_files(request)):
+            raise Refusal(404, "the review has no such document")
+        return position
+
+    def take_verdict(self, request_path, request):
+        body = self.read_object({"document", "verdict", "note"})
+        position = self.position_in(request, body)
+        word = body.get("verdict")
+        if not isinstance(word, str) or word not in reviewlib.VERDICTS:
+            raise Refusal(400, "the verdict is approved or changes")
+        note = body.get("note", "")
+        note = "" if note is None else note
+        if not isinstance(note, str):
+            raise Refusal(400, "the note is text")
+        if word == "changes" and not note.strip():
+            raise Refusal(400, "a request for changes carries a note")
+        try:
+            positions = reviewlib.answer_document(request_path, request, position, word, note)
+        except reviewlib.AnswerRefused as refused:
+            raise Refusal({"closed": 410, "settled": 409}.get(refused.reason, 400), str(refused))
+        except reviewlib.LockTimeout as error:
+            raise Refusal(503, str(error))
+        except reviewlib.NotesError as error:
+            raise Refusal(400, str(error))
+        except OSError as error:
+            raise Refusal(503, f"the review files could not be written ({error})")
+        self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
+
+    def open_record(self, service, request):
+        body = self.read_object({"document"})
+        position = self.position_in(request, body)
+        located = reviewlib.locate(service.vault, request)
+        if located is None:
+            raise Refusal(404, "the review's documents cannot be placed")
+        record = located[1][position][1]
+        if record.suffix.lower() == ".html":
+            record = record.with_suffix(".md")
+        if record.suffix.lower() != ".md":
+            raise Refusal(404, "only a Markdown record opens in an editor")
+        try:
+            record.relative_to(located[2].resolve())
+        except ValueError:
+            raise Refusal(404, "the record is outside the project")
+        if not record.is_file():
+            raise Refusal(404, "no record beside this document")
+        kind, target = editor_launch(service.vault, record)
+        try:
+            launch_editor(kind, target)
+        except OSError as error:
+            raise Refusal(502, f"the editor could not be started ({error})")
+        self.answer(200, {"type": "opened"})
 
     # -- messages ---------------------------------------------------------
 
@@ -995,12 +1120,14 @@ def run_foreground(compass_vault, port):
     return 0
 
 
-def spawn_service(argv):
-    """Start `argv` as a process of its own with no input or output. On Windows
-    it leaves the starter's job first, so a starter whose job ends its processes
-    on close does not take the service with it; a job that refuses breakaway gets
-    the child in the job as before."""
-    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+def spawn_service(argv, cwd=None, env=None):
+    """Start `argv` as a process of its own with no input or output, in `cwd`
+    with the environment `env` when given. On Windows it leaves the starter's
+    job first, so a starter whose job ends its processes on close does not take
+    the service with it; a job that refuses breakaway gets the child in the job
+    as before."""
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+                   cwd=cwd, env=env)
     kwargs = proctree.popen_kwargs()
     if sys.platform == "win32":
         try:
@@ -1010,25 +1137,79 @@ def spawn_service(argv):
     return subprocess.Popen(argv, **options, **kwargs)
 
 
+def start_detached(compass_vault, port):
+    """`serve.json` of the project's service, started in a background process
+    when none answers; None when it did not start in time."""
+    running = find_running(compass_vault)
+    if running is not None:
+        return running
+    project = Path(compass_vault).resolve().parent
+    child = spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
+                          cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
+    deadline = time.monotonic() + DETACH_SECONDS
+    while running is None and time.monotonic() < deadline:
+        running = find_running(compass_vault)
+        if running is None:
+            if child.poll() not in (None, 0):
+                break
+            time.sleep(0.05)
+    return running
+
+
 def run_detached(compass_vault, port):
     """`compass review --serve --detach`: start the service in a background
     process and return once it answers."""
-    running = find_running(compass_vault)
-    child = None
-    if running is None:
-        child = spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)])
-        deadline = time.monotonic() + DETACH_SECONDS
-        while running is None and time.monotonic() < deadline:
-            running = find_running(compass_vault)
-            if running is None:
-                if child.poll() not in (None, 0):
-                    break
-                time.sleep(0.05)
+    running = start_detached(compass_vault, port)
     if running is None:
         sys.stderr.write("compass review: the service did not start\n")
         return 1
     announce(compass_vault, running)
     return 0
+
+
+def service_address(info):
+    """The address `http://127.0.0.1:<port>` of the service `info` names."""
+    return f"http://{HOST}:{info['port']}"
+
+
+def default_markdown_editor(record):
+    """The program that opens `record` when `markdown_editor` names none:
+    Obsidian when an Obsidian vault holds it, else VS Code when its `code`
+    command is on the PATH, else the system's own app for the file."""
+    if obsidian.find_obsidian_vault(record) is not None:
+        return "obsidian"
+    return "vscode" if shutil.which("code") else "system"
+
+
+def editor_launch(compass_vault, record):
+    """`(kind, target)` for `launch_editor`: how to open `record`, a Markdown
+    file, in the editor `markdown_editor` names in the vault's
+    `meta/plugin.yaml` (else the default). A Refusal when the setting names a
+    program the service does not know or one that is not on the PATH."""
+    name = reviewlib.markdown_editor(compass_vault) or default_markdown_editor(record)
+    if name == "obsidian":
+        return "uri", "obsidian://open?" + urlencode({"path": str(record)}, quote_via=quote)
+    if name == "vscode":
+        command = shutil.which("code")
+        if command is None:
+            raise Refusal(422, "markdown_editor names vscode, and `code` is not on the PATH")
+        return "command", [command, "--reuse-window", str(record)]
+    if name == "system":
+        return "system", str(record)
+    raise Refusal(422, f"markdown_editor names {name}, which is not one of {', '.join(MARKDOWN_EDITORS)}")
+
+
+def launch_editor(kind, target):
+    """Start the editor: `uri` hands an address to the system's handler,
+    `command` runs an argument list, `system` hands a file to the system's own
+    app for it. Raises OSError when nothing starts."""
+    if kind == "command":
+        subprocess.Popen(vscode._command_line(target[0], *target[1:]), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=vscode._no_console())
+    elif kind in ("uri", "system"):
+        obsidian.open_uri(target)
+    else:
+        raise OSError(f"no way to launch a {kind}")
 
 
 def stop_running(compass_vault):
