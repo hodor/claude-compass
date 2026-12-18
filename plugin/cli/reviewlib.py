@@ -215,6 +215,9 @@ _PARTIAL_NAME = re.compile(r"\.verdict\.(\d+)\.json$")
 _FIELDSET_TAG = re.compile(r"<fieldset\b[^>]*>", re.I)
 _ANSWER_ID = re.compile(r'\bdata-answer-id="([^"]*)"')
 _ANSWER_ABOUT = re.compile(r'\bdata-about="([^"]*)"')
+_INPUT_TAG = re.compile(r"<input\b[^>]*>", re.I)
+_INPUT_TYPE = re.compile(r'\btype="radio"', re.I)
+_INPUT_VALUE = re.compile(r'\bvalue="([^"]*)"')
 _GUESS_ANSWER = re.compile(r"^(.*)\.g(\d+)$", re.S)
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
@@ -1646,6 +1649,24 @@ def page_answers(page_text):
     return [entry for _, entry in sorted(zip(keys, found), key=lambda pair: pair[0])]
 
 
+def page_fields(page_text):
+    """`{id: {"about", "choices"}}` for each answer of a page: the words
+    answered and the values of its radio choices, in page order."""
+    fields = {}
+    for tag in _FIELDSET_TAG.finditer(page_text):
+        answer_id = _ANSWER_ID.search(tag.group(0))
+        if answer_id is None or not answer_id.group(1).strip():
+            continue
+        about = _ANSWER_ABOUT.search(tag.group(0))
+        end = page_text.find("</fieldset", tag.end())
+        inside = page_text[tag.end(): end if end >= 0 else len(page_text)]
+        values = [html.unescape(value.group(1)) for radio in _INPUT_TAG.finditer(inside)
+                  if _INPUT_TYPE.search(radio.group(0)) and (value := _INPUT_VALUE.search(radio.group(0)))]
+        fields[html.unescape(answer_id.group(1))] = {
+            "about": html.unescape(about.group(1)) if about else "", "choices": values}
+    return fields
+
+
 def save_answer(request_path, index, answer_id, choice, text, about=""):
     """Store the human's answer `answer_id` whole in the notes file of the
     document at `index`: `{"choice", "text", "about", "at"}`. An empty choice is
@@ -1683,12 +1704,13 @@ def _held_answers(body):
 
 
 def held_answers(body, page_text=None):
-    """`[(id, {"choice", "text"})]` of a notes body in page order; answers the
-    page does not hold follow in file order."""
+    """`[(id, {"choice", "text"})]` of a notes body in page order. With a page
+    text only the answers the page holds are listed, the others staying in the
+    notes file; with none, every whole answer in file order."""
     held = _held_answers(body)
-    order = {answer_id: n for n, (answer_id, _) in enumerate(page_answers(page_text or ""))}
-    ordered = sorted(held, key=lambda answer_id: order.get(answer_id, len(order)))
-    return [(answer_id, held[answer_id]) for answer_id in ordered]
+    if not page_text:
+        return list(held.items())
+    return [(answer_id, held[answer_id]) for answer_id, _ in page_answers(page_text) if answer_id in held]
 
 
 def answer_line(answer_id, answer):

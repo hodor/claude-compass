@@ -371,7 +371,7 @@ class Page:
         self.status = "null"
         self.tour = "[]"
         self.proposals = set()
-        self.about = None
+        self.fields = None
         if body is not None:
             self.note_body(body)
 
@@ -616,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
         state, text, body = service.state_of(request_path, index)
         page = Page(body, text)
         service.replace_page(review_id, index, page)
-        page.about = dict(reviewlib.page_answers(page_text))
+        page.fields = reviewlib.page_fields(page_text)
         html = build_page(page_text, layer, state)
         with contextlib.suppress(OSError):
             reviewlib.seen_path(request_path).touch()
@@ -713,8 +713,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
         page = service.page(review_id, index)
-        if isinstance(message, dict) and message.get("type") == "answer" and page.about is None:
-            page.about = self.read_about(service, request_path, index)
+        if isinstance(message, dict) and message.get("type") == "answer" and page.fields is None:
+            page.fields = self.read_fields(service, request_path, index)
         try:
             rev = self.save_message(page, message, request_path, index)
         except reviewlib.NotesError as error:
@@ -725,9 +725,9 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "saved", "rev": rev})
 
-    def read_about(self, service, request_path, index):
-        """`{answer id: words answered}` of the page at `index`, `{}` when the
-        page cannot be read."""
+    def read_fields(self, service, request_path, index):
+        """`{answer id: {"about", "choices"}}` of the page at `index`, `{}` when
+        the page cannot be read."""
         request = reviewlib.read_json(request_path)
         located = reviewlib.locate(service.vault, request) if request is not None else None
         if located is None:
@@ -736,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             text = Path(located[1][index][1]).read_bytes().decode("utf-8", errors="replace")
         except (OSError, IndexError):
             return {}
-        return dict(reviewlib.page_answers(text))
+        return reviewlib.page_fields(text)
 
     def save_message(self, page, message, request_path, index):
         """Check one message of the layer and write it; the rev it carries."""
@@ -752,8 +752,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(400, "an answer's text is a string")
             if choice is not None and not isinstance(choice, str):
                 raise Refusal(400, "an answer's choice is one word or null")
+            field = (page.fields or {}).get(answer_id)
+            if field is None:
+                raise Refusal(400, "the page holds no answer with that id")
+            if choice and not any(choice in held["choices"] for held in page.fields.values()):
+                raise Refusal(400, "the page does not offer that choice")
             with page.lock:
-                reviewlib.save_answer(request_path, index, answer_id, choice, text, (page.about or {}).get(answer_id, ""))
+                reviewlib.save_answer(request_path, index, answer_id, choice, text, field["about"])
             return rev
         if kind == "notes":
             if not isinstance(message.get("notes"), list):
