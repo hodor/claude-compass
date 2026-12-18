@@ -242,8 +242,10 @@ def test_markup_characters_and_non_ascii_letters_survive_into_pictures_and_pages
     out = tmp_path / "out"
     done = run_build(out, source=path, seed=3)
     assert done.returncode == 0, done.stdout + done.stderr
-    pages = sorted(out.glob("*.html"))
+    pages = sorted(page for page in out.glob("*.html")
+                   if page.name != "card-picture-judging.html")
     assert [page.name for page in pages] == ["relat\u00f3rio.html"]
+    assert (out / "card-picture-judging.html").is_file()
     assert run_deck("check", str(pages[0])).returncode == 0
     versions = read_json(out / "versions.json")
     clean = [entry["id"] for entry in read_json(out / "assignment.json")["cards"] if entry["flaw"] is None]

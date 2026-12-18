@@ -45,8 +45,13 @@ def built(tmp_path_factory):
     return {"out": first, "again": second}
 
 
+JUDGING_PAGE = "card-picture-judging.html"
+
+
 def pages_of(out):
-    return sorted(out.glob("*.html"))
+    """The pages `deck build` wrote; the judging page is derived from them."""
+    return sorted(page for page in out.glob("*.html")
+                  if page.name != JUDGING_PAGE)
 
 
 def stored_cards(page):
@@ -259,3 +264,25 @@ def test_a_picture_states_no_fact_its_text_lacks_and_the_blank_frame_states_none
         assert tags.count("rect") <= 1, card_id
         assert "blank" in tokens(blank_name), card_id
         assert not re.search(r"\d", blank_name), card_id
+
+
+def test_the_judging_page_drops_the_picture_area_of_exactly_the_cards_shown_without_one(built):
+    """Adversarial where: a card shown without a picture that still carries a
+    frame tells the human a picture is missing, and a card assigned a picture
+    that loses it on the judging page wipes out the half of the test with
+    pictures; the judging page must hold a picture area for each card with a
+    picture and for the overview, none for the rest, and every card's
+    headline."""
+    out = built["out"]
+    judged = (out / JUDGING_PAGE).read_text(encoding="utf-8")
+    assignment = read_json(out / "assignment.json")["cards"]
+    for entry in assignment:
+        opening = re.search(r'<article\b[^>]*data-card-id="%s"[^>]*>' % entry["id"], judged)
+        assert opening, entry["id"]
+        following = judged[opening.end():].split("</article>", 1)[0]
+        assert ('class="picture"' in following) is entry["picture"], entry["id"]
+        assert ("no-picture" in opening.group()) is (not entry["picture"]), entry["id"]
+    assert judged.count('class="picture"') == 1 + sum(e["picture"] for e in assignment)
+    for entry in assignment:
+        drawn = '<svg id="pic-%s"' % entry["id"] in judged
+        assert drawn is entry["picture"], entry["id"]
