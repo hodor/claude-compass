@@ -145,13 +145,19 @@ class Sessions(ServeProject):
         with self.subTest("repeated gets of one page"):
             rid = self.send(str(self.doc), str(self.page))["id"]
             self.get_page(service, rid=rid)
-            gc.collect()
-            before = tracemalloc.get_traced_memory()[0]
             threads = threading.active_count()
-            for _ in range(600):
-                self.get_page(service, rid=rid)
-            gc.collect()
-            self.assertLess(tracemalloc.get_traced_memory()[0] - before, 1_000_000)
+            windows = []
+            for _ in range(3):
+                gc.collect()
+                before = tracemalloc.get_traced_memory()[0]
+                for _ in range(600):
+                    self.get_page(service, rid=rid)
+                gc.collect()
+                windows.append(tracemalloc.get_traced_memory()[0] - before)
+            # The interpreter's interned-string table can double once inside any window,
+            # counted whole because its old table predates tracemalloc; a page kept per
+            # GET grows every window, so the smallest window is the one that shows it.
+            self.assertLess(min(windows), 1_000_000, f"bytes kept per window of 600 GETs: {windows}")
             self.assertLessEqual(threading.active_count(), threads + 2)
 
     def test_a_message_that_is_not_written_is_never_answered_saved(self):
