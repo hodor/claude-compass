@@ -267,7 +267,10 @@ def squeeze(text):
 
 
 def find_since_slide(tree):
-    found = [s for s in list_slides(tree) if SINCE_TITLE in s.text()]
+    """The "Since your last review" page: the element with the class
+    `since-page`, which sits outside the slides."""
+    found = [n for n in tree.walk()
+             if has_class(n, "since-page") and SINCE_TITLE in n.text()]
     return found[0] if found else None
 
 
@@ -757,8 +760,9 @@ def test_since_lists_the_new_the_changed_and_the_removed_card_and_no_other(
         project):
     """Adversarial where: `--since` lists an unchanged card, leaves out the
     card that was removed because it no longer exists in the new list, leaves
-    out the new card, shows the slide anywhere but second, leaves the changed
-    card unmarked, or marks a card that did not change."""
+    out the new card, draws the summary as a slide instead of a page before
+    the slides, leaves the changed card unmarked, or marks a card that did
+    not change."""
     doc, last_review, changed, added = revision_with_changes(project)
     removed_headline = with_second_finding()["cards"][3]["headline"]
     run = build(project, doc, "--since", last_review)
@@ -766,7 +770,7 @@ def test_since_lists_the_new_the_changed_and_the_removed_card_and_no_other(
     tree = parse_page(read_html(project))
     slide = find_since_slide(tree)
     assert slide is not None, run.out
-    assert list_slides(tree)[1] is slide
+    assert all(slide is not s for s in list_slides(tree))
     text = squeeze(slide.text())
     for headline in (changed["headline"], added["headline"],
                      removed_headline):

@@ -1157,7 +1157,7 @@ PART_WORDS = {"overview": "Overview", "question": "Question",
               "idea": "Idea", "sources": "Sources"}
 NOTE_ICON_MEANINGS = ("note", "good", "bad", "resolved")
 SINCE_TITLE = "Since your last review"
-SINCE_SLIDE_ID = "slide-since-last-review"
+SINCE_PAGE_ID = "since-page"
 TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"
 CARDS_BLOCK = re.compile(
     r'<script type="application/json" id="deck-cards">(.*?)</script>', re.S)
@@ -1605,25 +1605,48 @@ def _compare(old_cards, new_cards):
     }
 
 
-def _render_since(difference, commit, slide_of):
+SINCE_KINDS = (("New", "new"), ("Changed", "changed"), ("Removed", "removed"))
+
+
+def _render_since(difference, commit, slide_of, slide_number):
+    """The page shown before the slides on a revision: one row per new,
+    changed or removed card, each with a tag in word and colour. A row of a
+    card on the page links to its slide; a removed card shows its old
+    headline only."""
     rows = []
-    for tag, key in (("New", "new"), ("Changed", "changed"),
-                     ("Removed", "removed")):
+    for tag, key in SINCE_KINDS:
         for card in difference[key]:
-            headline = html.escape(card["headline"])
+            headline = '<span class="since-head">%s</span>' % html.escape(
+                card["headline"])
+            tag_html = '<span class="since-tag">%s</span>' % tag
             if key != "removed" and card["id"] in slide_of:
-                headline = '<a href="#%s">%s</a>' % (
-                    html.escape(slide_of[card["id"]], quote=True), headline)
-            rows.append('<li><span class="since-tag">%s</span> %s</li>'
-                        % (tag, headline))
+                where = '<span class="since-num">Slide %d</span>' % (
+                    slide_number[card["id"]])
+                rows.append('<li class="since-row since-%s"><a href="#%s">%s%s%s'
+                            '</a></li>' % (key, html.escape(
+                                slide_of[card["id"]], quote=True),
+                                           tag_html, where, headline))
+            else:
+                rows.append('<li class="since-row since-%s"><span class="since-'
+                            'link">%s<span class="since-num"></span>%s</span>'
+                            '</li>' % (key, tag_html, headline))
+    counts = ", ".join("%d %s" % (len(difference[key]), tag.lower())
+                       for tag, key in SINCE_KINDS)
     if not rows:
-        rows.append("<li>Nothing differs from your last review.</li>")
+        rows.append('<li class="since-row">Nothing differs from your last '
+                    'review.</li>')
     return "\n".join([
-        '<section class="slide" data-slide-id="%s">' % SINCE_SLIDE_ID,
-        '<h2 class="since-title">%s</h2>' % SINCE_TITLE,
-        '<p class="doc-what">Compared with the page at commit %s.</p>'
-        % html.escape(commit[:7]),
-        '<ul class="since-list">', "\n".join(rows), "</ul>", "</section>"])
+        '<div class="since-page" id="%s" role="region" '
+        'aria-labelledby="since-title">' % SINCE_PAGE_ID,
+        '<div class="since-panel">',
+        '<h1 class="since-title" id="since-title">%s</h1>' % SINCE_TITLE,
+        '<p class="doc-what">Compared with the page at commit %s: %s.</p>'
+        % (html.escape(commit[:7]), counts),
+        '<p class="since-go"><button type="button" id="since-start">'
+        'Start at slide 1</button> <span class="since-keys">or press Enter;'
+        ' a row opens its slide</span></p>',
+        '<ul class="since-list">', "\n".join(rows), "</ul>",
+        "</div>", "</div>"])
 
 
 def _read_since_cards(root, page_relative, since):
@@ -1695,9 +1718,7 @@ def build_page(cards_path, since=None):
 
     ordered = _order(cards)
     slide_of = {c["id"]: _slide_id(c) for c in ordered}
-    slide_ids = list(slide_of.values()) + [SINCE_SLIDE_ID if difference
-                                           is not None else None]
-    slide_ids = [s for s in slide_ids if s]
+    slide_ids = list(slide_of.values())
     if len(set(slide_ids)) != len(slide_ids):
         raise DeckError("a card id makes a slide id that another slide holds")
 
@@ -1724,10 +1745,12 @@ def build_page(cards_path, since=None):
         slide.append("</section>")
         slides.append("\n".join(slide))
         nav.append((slide_of[card["id"]], card["part"], card["headline"]))
+    since_page = since_button = ""
     if difference is not None:
-        at = 1 if slides else 0
-        slides.insert(at, _render_since(difference, since, slide_of))
-        nav.insert(at, (SINCE_SLIDE_ID, "changed", SINCE_TITLE))
+        slide_number = {c["id"]: n for n, c in enumerate(ordered, start=1)}
+        since_page = _render_since(difference, since, slide_of, slide_number)
+        since_button = ('<button type="button" id="deck-since">%sWhat changed'
+                        '</button>' % _icon(icon_name, "changed"))
 
     nav_html = []
     for number, (slide_id, meaning, label) in enumerate(nav, start=1):
@@ -1752,6 +1775,7 @@ def build_page(cards_path, since=None):
         "PREV": _icon(icon_name, "previous") + "Previous",
         "NEXT": _icon(icon_name, "next") + "Next",
         "NAV": "\n".join(nav_html), "SLIDES": "\n".join(slides),
+        "SINCE": since_page, "SINCE_BUTTON": since_button,
         "CARDS_JSON": _json_block(stored),
     }
     template = TEMPLATE.read_text(encoding="utf-8")
