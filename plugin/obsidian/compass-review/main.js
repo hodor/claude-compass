@@ -1876,6 +1876,10 @@ function parseObject(text) {
   }
 }
 
+// A date and time of day with no zone; such a time is read as UTC, so the order of
+// messages does not depend on the zone the reader runs in.
+const ZONELESS_TIME = /^\d{4}-\d{2}-\d{2}[Tt ]+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
 function messageKey(message) {
   return `${message.author}\u0000${message.at}`;
 }
@@ -1893,7 +1897,8 @@ function unionMessages(...lists) {
     }
   }
   const time = (m) => {
-    const t = Date.parse(m.at);
+    if (typeof m.at !== "string") return null;
+    const t = Date.parse(ZONELESS_TIME.test(m.at) ? `${m.at.replace(/[Tt ]+/, "T")}Z` : m.at);
     return Number.isNaN(t) ? null : t;
   };
   return merged
@@ -1981,6 +1986,22 @@ function claimNoteIds(frame, notes, fileNotes) {
   return { claimed, bases };
 }
 
+// Whether two values are equal as data: arrays by position, plain objects by their
+// fields in any key order, dates by their instant, anything else as `Object.is`
+// (so NaN equals NaN).
+function sameJson(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
+  }
+  if (a instanceof Date && b instanceof Date) return Object.is(a.getTime(), b.getTime());
+  const plain = (v) => isPlain(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+  if (plain(a) && plain(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameJson(a[k], b[k]));
+  }
+  return Object.is(a, b);
+}
+
 function mergeNotes(fileNotes, pageNotes, bases) {
   const out = Array.isArray(fileNotes) ? fileNotes.slice() : [];
   const at = new Map();
@@ -1997,7 +2018,7 @@ function mergeNotes(fileNotes, pageNotes, bases) {
     const base = bases && bases.get(note.id);
     const changed = {};
     for (const key of Object.keys(note)) {
-      if (!base || JSON.stringify(note[key]) !== JSON.stringify(base[key])) changed[key] = note[key];
+      if (!base || !sameJson(note[key], base[key])) changed[key] = note[key];
     }
     out[at.get(note.id)] = {
       ...have,
@@ -2039,123 +2060,24 @@ function scriptSafe(source) {
   return source.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
 }
 
-// The script that runs in the frame: it measures the page for the layer (slides,
-// cards, the words of each card and where they are drawn, the pictures and
-// diagram parts with an id) and wires the layer to the page's own slide
-// navigation and to the add-on. It reads nothing from this file's scope.
-function pageBootstrap() {
-  var api = window.CompassNotes;
-  if (!api || typeof api.mount !== "function") return;
-  var state = {};
-  try {
-    state = JSON.parse(document.getElementById("compass-notes-state").textContent) || {};
-  } catch (e) {
-    state = {};
-  }
-  var icons = {};
-  try {
-    icons = JSON.parse(document.body.getAttribute("data-icons") || "{}") || {};
-  } catch (e) {
-    icons = {};
-  }
-  var skipped = /^(script|style|noscript|title)$/i;
-
-  function boxOf(target, origin) {
-    var r = target.getBoundingClientRect();
-    return { x: r.left - origin.left, y: r.top - origin.top, w: r.width, h: r.height };
-  }
-
-  function headingOf(el, fallback) {
-    var h = el.querySelector("h1,h2,h3,h4");
-    var text = (h ? h.textContent : el.getAttribute("aria-label")) || "";
-    text = text.replace(/\s+/g, " ").trim();
-    return text || fallback;
-  }
-
-  function measureCard(card, origin) {
-    var id = card.getAttribute("data-card-id");
-    var box = boxOf(card, origin);
-    var drawn = box.w > 0 && box.h > 0;
-    var text = "";
-    var runs = [];
-    var walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null);
-    var node;
-    while ((node = walker.nextNode())) {
-      var holder = node.parentNode;
-      if (!holder || skipped.test(holder.nodeName) || (holder.closest && holder.closest(".cn-layer"))) continue;
-      var words = /\S+/g;
-      var hit;
-      while ((hit = words.exec(node.nodeValue))) {
-        var start = text.length ? text.length + 1 : 0;
-        text += (text.length ? " " : "") + hit[0];
-        if (!drawn) continue;
-        var range = document.createRange();
-        range.setStart(node, hit.index);
-        range.setEnd(node, hit.index + hit[0].length);
-        var wordBox = boxOf(range, origin);
-        if (wordBox.w > 0 && wordBox.h > 0) runs.push({ start: start, end: start + hit[0].length, box: wordBox });
+// The script that runs in the frame: it hands the note layer a host that posts to
+// the parent window and passes on the parent's object messages, and the layer
+// measures and mounts itself on the page. It reads nothing from this file's scope.
+function bootInFrame() {
+  if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
+  CompassNotes.boot({
+    post: function (message) {
+      try {
+        parent.postMessage(message, "*");
+      } catch (e) {
+        /* a frame with no parent has no host to tell */
       }
-    }
-    var elements = [];
-    var withIds = card.querySelectorAll("[id]");
-    for (var i = 0; i < withIds.length; i++) {
-      var el = withIds[i];
-      var tag = el.nodeName.toLowerCase();
-      var inSvg = !!(el.closest && el.closest("svg"));
-      if (!el.id || (tag !== "svg" && tag !== "img" && !inSvg)) continue;
-      var kind = tag === "svg" || tag === "img" ? "picture" : /edge|arrow|link/i.test(el.id + " " + (el.getAttribute("class") || "")) ? "edge" : "node";
-      elements.push({ id: el.id, kind: kind, box: boxOf(el, origin) });
-    }
-    return { id: id, title: headingOf(card, id), text: text, box: box, runs: runs, elements: elements };
-  }
-
-  function measure() {
-    var layer = document.querySelector(".cn-layer");
-    var origin = (layer || document.documentElement).getBoundingClientRect();
-    var slides = [];
-    var found = document.querySelectorAll("[data-slide-id]");
-    for (var i = 0; i < found.length; i++) {
-      var inner = found[i].querySelectorAll("[data-card-id]");
-      var cards = [];
-      for (var j = 0; j < inner.length; j++) cards.push(measureCard(inner[j], origin));
-      slides.push({ id: found[i].getAttribute("data-slide-id"), title: headingOf(found[i], ""), number: i + 1, cards: cards });
-    }
-    return { slides: slides };
-  }
-
-  var layer = api.mount({
-    doc: document,
-    root: document.body,
-    measure: measure,
-    host: {
-      post: function (message) {
-        try {
-          parent.postMessage(message, "*");
-        } catch (e) {
-          /* a frame with no parent has no host to tell */
-        }
-      },
     },
-    now: function () {
-      return Date.now();
+    listen: function (handler) {
+      window.addEventListener("message", function (event) {
+        if (event.source === parent && event.data && typeof event.data === "object") handler(event.data);
+      });
     },
-    icons: icons,
-    slide: typeof window.deckCurrent === "function" ? window.deckCurrent() : null,
-    goTo: function (id) {
-      if (typeof window.deckGoTo === "function") window.deckGoTo(id);
-    },
-    saved: state.saved || {},
-    sends: state.sends || 0,
-    seenRound: state.seen_round || 0,
-  });
-  window.addEventListener("message", function (event) {
-    if (event.source === parent && event.data && typeof event.data === "object") layer.receive(event.data);
-  });
-  document.addEventListener("deck:slide", function (event) {
-    layer.viewSlide(event.detail && event.detail.id);
-  });
-  window.addEventListener("resize", function () {
-    layer.refresh();
   });
 }
 
@@ -2168,14 +2090,14 @@ function maskInert(text) {
 
 // The text of the frame: `pageText` with a dark background rule at the top of
 // its head, so the frame never shows white while it loads, and the state, the
-// layer and the measuring script before its last closing body tag.
+// layer and the call that boots it before its last closing body tag.
 function pageDocument(pageText, layerSource, state) {
   const dark = `<style>html{color-scheme:dark;background:${PAGE_BACKGROUND}}</style>`;
   const live = maskInert(pageText);
   const tail =
     `<script type="application/json" id="compass-notes-state">${jsonForScript(state)}</script>` +
     `<script>${scriptSafe(layerSource)}</script>` +
-    `<script>(${pageBootstrap.toString()})();</script>`;
+    `<script>(${bootInFrame.toString()})();</script>`;
   const closes = [...live.matchAll(/<\/body\s*>/gi)];
   const end = closes.length ? closes[closes.length - 1].index : pageText.length;
   const opener = /<head(\s[^>]*)?>/i.exec(live) || /<html(\s[^>]*)?>/i.exec(live);
@@ -5210,6 +5132,11 @@ class CompassReview extends Plugin {
 
 module.exports = CompassReview;
 module.exports.verdictPathFor = verdictPathFor;
+module.exports.unionMessages = unionMessages;
+module.exports.claimNoteIds = claimNoteIds;
+module.exports.mergeNotes = mergeNotes;
+module.exports.holdsNotes = holdsNotes;
+module.exports.notesForFrame = notesForFrame;
 module.exports.parsePlanTasks = parsePlanTasks;
 module.exports.pipelineFor = pipelineFor;
 module.exports.parsePlanChoices = parsePlanChoices;
