@@ -1,0 +1,249 @@
+{
+  "id": "20261201T100000-abc123",
+  "index": 0,
+  "file": "nightly-job-study.html",
+  "notes": [
+    {
+      "id": "n1",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c05",
+        "card": "Card c05",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:30.000000+00:00",
+          "text": "maybe"
+        }
+      ]
+    },
+    {
+      "id": "n2",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c01",
+        "card": "Card c01",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:01:10.000000+00:00",
+          "text": "sure, the 31 looks off"
+        }
+      ]
+    },
+    {
+      "id": "n3",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c03",
+        "card": "Card c03",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:01:25.000000+00:00",
+          "text": "Sure!"
+        }
+      ]
+    },
+    {
+      "id": "n4",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c12",
+        "card": "Card c12",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:01:50.000000+00:00",
+          "text": "maybe"
+        }
+      ]
+    },
+    {
+      "id": "n5",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c09",
+        "card": "Card c09",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:03:30.000000+00:00",
+          "text": "sure"
+        },
+        {
+          "author": "compass",
+          "at": "2026-12-01T10:15:00.000000+00:00",
+          "text": "guess"
+        }
+      ]
+    },
+    {
+      "id": "n6",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c08",
+        "card": "Card c08",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:03:50.000000+00:00",
+          "text": "guess"
+        }
+      ]
+    },
+    {
+      "id": "n7",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c02",
+        "card": "Card c02",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:04:00.000000+00:00",
+          "text": "guess"
+        }
+      ]
+    },
+    {
+      "id": "n8",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c04",
+        "card": "Card c04",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:05:10.000000+00:00",
+          "text": "maybe"
+        }
+      ]
+    },
+    {
+      "id": "n9",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c06",
+        "card": "Card c06",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:05:15.000000+00:00",
+          "text": ""
+        }
+      ]
+    },
+    {
+      "id": "n10",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c11",
+        "card": "Card c11",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:06:15.000000+00:00",
+          "text": "unclear"
+        }
+      ]
+    },
+    {
+      "id": "n11",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c07",
+        "card": "Card c07",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:06:50.000000+00:00",
+          "text": "SURE"
+        }
+      ]
+    },
+    {
+      "id": "n12",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c10",
+        "card": "Card c10",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:07:35.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "n13",
+      "kind": "note",
+      "anchor": {
+        "card_id": "c12",
+        "card": "Card c12",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:08:20.000000+00:00",
+          "text": "maybe"
+        }
+      ]
+    }
+  ],
+  "draft": "",
+  "status": null,
+  "tour": []
+}

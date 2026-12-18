@@ -1,0 +1,141 @@
+{
+  "id": "20261201T100000-abc123",
+  "index": 0,
+  "file": "nightly-job-study.html",
+  "notes": [
+    {
+      "id": "e2",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c01",
+        "card": "Card c01",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:20.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "e4",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c02",
+        "card": "Card c02",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:01:00.000000+00:00",
+          "text": "maybe"
+        }
+      ]
+    },
+    {
+      "id": "e3",
+      "kind": "good",
+      "anchor": {
+        "card_id": "c02",
+        "card": "Card c02",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:30.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "e1",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c01",
+        "card": "Card c01",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": true,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:10.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "e5",
+      "kind": "note",
+      "anchor": {
+        "card_id": "c03",
+        "card": "Card c03",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:40.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "e6",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c-overview",
+        "card": "Card c-overview",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:00:45.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    },
+    {
+      "id": "e7",
+      "kind": "bad",
+      "anchor": {
+        "card_id": "c05",
+        "card": "Card c05",
+        "quote": ""
+      },
+      "resolved": false,
+      "deleted": false,
+      "messages": [
+        {
+          "author": "human",
+          "at": "2026-12-01T10:01:30.000000+00:00",
+          "text": "guess"
+        },
+        {
+          "author": "compass",
+          "at": "2026-12-01T10:02:00.000000+00:00",
+          "text": "sure"
+        }
+      ]
+    }
+  ],
+  "draft": "",
+  "status": null,
+  "tour": []
+}

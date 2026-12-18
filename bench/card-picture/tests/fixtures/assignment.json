@@ -1,0 +1,65 @@
+{
+  "seed": 570,
+  "cards": [
+    {
+      "id": "c01",
+      "picture": true,
+      "flaw": "number"
+    },
+    {
+      "id": "c02",
+      "picture": false,
+      "flaw": null
+    },
+    {
+      "id": "c03",
+      "picture": true,
+      "flaw": null
+    },
+    {
+      "id": "c04",
+      "picture": false,
+      "flaw": "step"
+    },
+    {
+      "id": "c05",
+      "picture": true,
+      "flaw": "step"
+    },
+    {
+      "id": "c06",
+      "picture": false,
+      "flaw": null
+    },
+    {
+      "id": "c07",
+      "picture": false,
+      "flaw": "number"
+    },
+    {
+      "id": "c08",
+      "picture": true,
+      "flaw": null
+    },
+    {
+      "id": "c09",
+      "picture": true,
+      "flaw": "number"
+    },
+    {
+      "id": "c10",
+      "picture": false,
+      "flaw": null
+    },
+    {
+      "id": "c11",
+      "picture": false,
+      "flaw": "step"
+    },
+    {
+      "id": "c12",
+      "picture": true,
+      "flaw": null
+    }
+  ]
+}

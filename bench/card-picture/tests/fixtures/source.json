@@ -1,0 +1,174 @@
+{
+  "title": "Nightly job study",
+  "record": "nightly-job-study.md",
+  "record_text": "# Nightly job study\n\nYou decide which job runs first in the nightly window.\n\nThe import job copies 40 files in 7 seconds.\nOpen the 40 files.\nCopy the 40 files in 7 seconds.\nCheck the 40 files in 20 seconds.\nThe backup job copies 80 folders in 10 seconds.\nOpen the 80 folders.\nCopy the 80 folders in 10 seconds.\nCheck the 80 folders in 25 seconds.\nThe export job copies 120 records in 13 seconds.\nOpen the 120 records.\nCopy the 120 records in 13 seconds.\nCheck the 120 records in 30 seconds.\nThe render job copies 160 frames in 16 seconds.\nOpen the 160 frames.\nCopy the 160 frames in 16 seconds.\nCheck the 160 frames in 35 seconds.\nThe sync job copies 200 tables in 19 seconds.\nOpen the 200 tables.\nCopy the 200 tables in 19 seconds.\nCheck the 200 tables in 40 seconds.\nThe scan job copies 240 pages in 22 seconds.\nOpen the 240 pages.\nCopy the 240 pages in 22 seconds.\nCheck the 240 pages in 45 seconds.\nThe build job copies 280 targets in 25 seconds.\nOpen the 280 targets.\nCopy the 280 targets in 25 seconds.\nCheck the 280 targets in 50 seconds.\nThe deploy job copies 320 services in 28 seconds.\nOpen the 320 services.\nCopy the 320 services in 28 seconds.\nCheck the 320 services in 55 seconds.\nThe index job copies 360 documents in 31 seconds.\nOpen the 360 documents.\nCopy the 360 documents in 31 seconds.\nCheck the 360 documents in 60 seconds.\nThe compress job copies 400 archives in 34 seconds.\nOpen the 400 archives.\nCopy the 400 archives in 34 seconds.\nCheck the 400 archives in 65 seconds.\nThe upload job copies 440 photos in 37 seconds.\nOpen the 440 photos.\nCopy the 440 photos in 37 seconds.\nCheck the 440 photos in 70 seconds.\nThe migrate job copies 480 accounts in 40 seconds.\nOpen the 480 accounts.\nCopy the 480 accounts in 40 seconds.\nCheck the 480 accounts in 75 seconds.\n",
+  "overview": {
+    "id": "c-overview",
+    "part": "overview",
+    "headline": "You decide which job runs first in the nightly window.",
+    "picture": "<svg id=\"pic-overview\" role=\"img\" aria-label=\"Twelve jobs in a row\" viewBox=\"0 0 40 20\"><title>Twelve jobs in a row</title><rect x=\"1\" y=\"1\" width=\"38\" height=\"10\"/></svg>",
+    "text": [
+      "Each card below states one step list of a nightly job."
+    ],
+    "lines": "3",
+    "sources": []
+  },
+  "cards": [
+    {
+      "id": "c01",
+      "part": "constraint",
+      "headline": "The import job copies 40 files in 7 seconds.",
+      "picture": "<svg id=\"pic-c01\" role=\"img\" aria-label=\"Open the 40 files. Copy the 40 files in 7 seconds. Check the 40 files in 20 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 40 files. Copy the 40 files in 7 seconds. Check the 40 files in 20 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 40 files.",
+        "Copy the 40 files in 7 seconds.",
+        "Check the 40 files in 20 seconds."
+      ],
+      "lines": "5-8",
+      "sources": []
+    },
+    {
+      "id": "c02",
+      "part": "constraint",
+      "headline": "The backup job copies 80 folders in 10 seconds.",
+      "picture": "<svg id=\"pic-c02\" role=\"img\" aria-label=\"Open the 80 folders. Copy the 80 folders in 10 seconds. Check the 80 folders in 25 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 80 folders. Copy the 80 folders in 10 seconds. Check the 80 folders in 25 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 80 folders.",
+        "Copy the 80 folders in 10 seconds.",
+        "Check the 80 folders in 25 seconds."
+      ],
+      "lines": "9-12",
+      "sources": []
+    },
+    {
+      "id": "c03",
+      "part": "constraint",
+      "headline": "The export job copies 120 records in 13 seconds.",
+      "picture": "<svg id=\"pic-c03\" role=\"img\" aria-label=\"Open the 120 records. Copy the 120 records in 13 seconds. Check the 120 records in 30 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 120 records. Copy the 120 records in 13 seconds. Check the 120 records in 30 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 120 records.",
+        "Copy the 120 records in 13 seconds.",
+        "Check the 120 records in 30 seconds."
+      ],
+      "lines": "13-16",
+      "sources": []
+    },
+    {
+      "id": "c04",
+      "part": "constraint",
+      "headline": "The render job copies 160 frames in 16 seconds.",
+      "picture": "<svg id=\"pic-c04\" role=\"img\" aria-label=\"Open the 160 frames. Copy the 160 frames in 16 seconds. Check the 160 frames in 35 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 160 frames. Copy the 160 frames in 16 seconds. Check the 160 frames in 35 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 160 frames.",
+        "Copy the 160 frames in 16 seconds.",
+        "Check the 160 frames in 35 seconds."
+      ],
+      "lines": "17-20",
+      "sources": []
+    },
+    {
+      "id": "c05",
+      "part": "constraint",
+      "headline": "The sync job copies 200 tables in 19 seconds.",
+      "picture": "<svg id=\"pic-c05\" role=\"img\" aria-label=\"Open the 200 tables. Copy the 200 tables in 19 seconds. Check the 200 tables in 40 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 200 tables. Copy the 200 tables in 19 seconds. Check the 200 tables in 40 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 200 tables.",
+        "Copy the 200 tables in 19 seconds.",
+        "Check the 200 tables in 40 seconds."
+      ],
+      "lines": "21-24",
+      "sources": []
+    },
+    {
+      "id": "c06",
+      "part": "constraint",
+      "headline": "The scan job copies 240 pages in 22 seconds.",
+      "picture": "<svg id=\"pic-c06\" role=\"img\" aria-label=\"Open the 240 pages. Copy the 240 pages in 22 seconds. Check the 240 pages in 45 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 240 pages. Copy the 240 pages in 22 seconds. Check the 240 pages in 45 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 240 pages.",
+        "Copy the 240 pages in 22 seconds.",
+        "Check the 240 pages in 45 seconds."
+      ],
+      "lines": "25-28",
+      "sources": []
+    },
+    {
+      "id": "c07",
+      "part": "constraint",
+      "headline": "The build job copies 280 targets in 25 seconds.",
+      "picture": "<svg id=\"pic-c07\" role=\"img\" aria-label=\"Open the 280 targets. Copy the 280 targets in 25 seconds. Check the 280 targets in 50 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 280 targets. Copy the 280 targets in 25 seconds. Check the 280 targets in 50 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 280 targets.",
+        "Copy the 280 targets in 25 seconds.",
+        "Check the 280 targets in 50 seconds."
+      ],
+      "lines": "29-32",
+      "sources": []
+    },
+    {
+      "id": "c08",
+      "part": "constraint",
+      "headline": "The deploy job copies 320 services in 28 seconds.",
+      "picture": "<svg id=\"pic-c08\" role=\"img\" aria-label=\"Open the 320 services. Copy the 320 services in 28 seconds. Check the 320 services in 55 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 320 services. Copy the 320 services in 28 seconds. Check the 320 services in 55 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 320 services.",
+        "Copy the 320 services in 28 seconds.",
+        "Check the 320 services in 55 seconds."
+      ],
+      "lines": "33-36",
+      "sources": []
+    },
+    {
+      "id": "c09",
+      "part": "constraint",
+      "headline": "The index job copies 360 documents in 31 seconds.",
+      "picture": "<svg id=\"pic-c09\" role=\"img\" aria-label=\"Open the 360 documents. Copy the 360 documents in 31 seconds. Check the 360 documents in 60 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 360 documents. Copy the 360 documents in 31 seconds. Check the 360 documents in 60 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 360 documents.",
+        "Copy the 360 documents in 31 seconds.",
+        "Check the 360 documents in 60 seconds."
+      ],
+      "lines": "37-40",
+      "sources": []
+    },
+    {
+      "id": "c10",
+      "part": "constraint",
+      "headline": "The compress job copies 400 archives in 34 seconds.",
+      "picture": "<svg id=\"pic-c10\" role=\"img\" aria-label=\"Open the 400 archives. Copy the 400 archives in 34 seconds. Check the 400 archives in 65 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 400 archives. Copy the 400 archives in 34 seconds. Check the 400 archives in 65 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 400 archives.",
+        "Copy the 400 archives in 34 seconds.",
+        "Check the 400 archives in 65 seconds."
+      ],
+      "lines": "41-44",
+      "sources": []
+    },
+    {
+      "id": "c11",
+      "part": "constraint",
+      "headline": "The upload job copies 440 photos in 37 seconds.",
+      "picture": "<svg id=\"pic-c11\" role=\"img\" aria-label=\"Open the 440 photos. Copy the 440 photos in 37 seconds. Check the 440 photos in 70 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 440 photos. Copy the 440 photos in 37 seconds. Check the 440 photos in 70 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 440 photos.",
+        "Copy the 440 photos in 37 seconds.",
+        "Check the 440 photos in 70 seconds."
+      ],
+      "lines": "45-48",
+      "sources": []
+    },
+    {
+      "id": "c12",
+      "part": "constraint",
+      "headline": "The migrate job copies 480 accounts in 40 seconds.",
+      "picture": "<svg id=\"pic-c12\" role=\"img\" aria-label=\"Open the 480 accounts. Copy the 480 accounts in 40 seconds. Check the 480 accounts in 75 seconds.\" viewBox=\"0 0 40 20\"><title>Open the 480 accounts. Copy the 480 accounts in 40 seconds. Check the 480 accounts in 75 seconds.</title><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"14\" y=\"1\" width=\"10\" height=\"10\"/><rect x=\"27\" y=\"1\" width=\"10\" height=\"10\"/></svg>",
+      "text": [
+        "Open the 480 accounts.",
+        "Copy the 480 accounts in 40 seconds.",
+        "Check the 480 accounts in 75 seconds."
+      ],
+      "lines": "49-52",
+      "sources": []
+    }
+  ]
+}
