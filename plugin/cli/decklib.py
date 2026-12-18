@@ -77,7 +77,32 @@ VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
 LABEL_TAGS = {"strong", "b", "h3", "h4", "h5", "h6", "dt", "summary", "label"}
 SHAPE_TAGS = {"path", "rect", "circle", "ellipse", "line", "polyline",
               "polygon", "text", "image", "use", "foreignobject"}
+DRAWN_TAGS = {"path", "rect", "circle", "ellipse", "line", "polyline",
+              "polygon", "use"}
+BLOCK_TAGS = {"div", "p", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5",
+              "h6", "section", "article", "table", "tr", "td", "th", "br",
+              "dt", "dd", "blockquote", "pre"}
 SPACING_TAGS = {"br"}
+# Limits on a card's picture. A text run is a label of at most
+# LABEL_WORD_LIMIT words. The picture's words restate the card when they cover
+# more than PICTURE_ECHO_LIMIT of the card's content words and at least
+# PICTURE_ECHO_FLOOR words are shared. A picture draws at least
+# PICTURE_MIN_SHAPES shapes of DRAWN_TAGS.
+LABEL_WORD_LIMIT = 3
+PICTURE_ECHO_LIMIT = 0.4
+PICTURE_ECHO_FLOOR = 4
+PICTURE_MIN_SHAPES = 3
+STOPWORDS = frozenset("""
+a about above after again all also am an and any are as at be because been
+before being below between both but by can could did do does doing down during
+each few for from further had has have having he her here hers him his how i
+if in into is it its itself just may me might more most must my no nor not of
+off on once only or other our ours out over own same shall she should so some
+such than that the their theirs them then there these they this those through
+to too under until up upon us very was we were what when where which while who
+whom whose why will with would yes you your yours
+""".split())
+CONTENT_WORD = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)*")
 ROW_GROUP_TAGS = ("thead", "tbody", "tfoot")
 
 # Attributes that fetch an address when the page opens, by tag. "*" holds the
@@ -292,6 +317,7 @@ class _Card:
         self.pictures = []
         self.unnamed_ids = []
         self.text = []
+        self.prose = []
         self.labels = []
         self.has_legend = False
         self.guesses = 0
@@ -314,6 +340,15 @@ def _is_hidden(attrs):
     return False
 
 
+def _is_styled_away(attrs):
+    """True when the element's own style or presentation attributes remove it
+    from view (aria-hidden leaves it visible)."""
+    return bool(HIDDEN_STYLE.search(attrs.get("style", ""))
+                or (attrs.get("display") or "").strip().lower() == "none"
+                or (attrs.get("visibility") or "").strip().lower()
+                in ("hidden", "collapse"))
+
+
 class _Picture:
     def __init__(self, tag, attrs, line):
         self.tag = tag
@@ -324,6 +359,8 @@ class _Picture:
                           or (tag == "img" and (attrs.get("alt") or "").strip()))
         self.hidden = _is_hidden(attrs)
         self.shapes = 0
+        self.drawn = 0
+        self.runs = []
         src = (attrs.get("src") or "").strip().lower()
         self.has_png = (src.startswith("data:image/png")
                         and bool(src.partition(",")[2].strip()))
@@ -391,6 +428,11 @@ class _PageParser(HTMLParser):
         self._label_depth = 0
         self._guess = None
         self._answer = None
+        self._run = []
+        self._hidden = []
+        self._text_depth = 0
+        self._object_depth = 0
+        self._skip_depth = 0
 
     # ----- tags
 
@@ -436,6 +478,8 @@ class _PageParser(HTMLParser):
                 self._label = "card"
         if tag == "title" and self._svg_depth and self._picture is not None:
             self._title_chunks = []
+        if self._picture is not None:
+            self._picture_text_start(tag, attrs)
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -469,6 +513,60 @@ class _PageParser(HTMLParser):
             self.loads.extend(inner.loads)
             self.unresolved.update(inner.unresolved)
             self.path_texts.extend(inner.path_texts)
+
+    def _picture_text_start(self, tag, attrs):
+        """Track the words a picture shows. They sit in `text` elements and
+        in `foreignObject` blocks; `title` and `desc` hold the accessible
+        name. An element styled away takes its words out of the run."""
+        if self._hidden:
+            if tag == self._hidden[-1][0]:
+                self._hidden[-1][1] += 1
+        elif tag not in VOID_TAGS and _is_styled_away(attrs):
+            self._hidden.append([tag, 1])
+        if tag in ("title", "desc"):
+            self._run.append(" ")
+            self._skip_depth += 1
+        elif tag in ("text", "foreignobject"):
+            self._flush_run()
+            if tag == "text":
+                self._text_depth += 1
+            else:
+                self._object_depth += 1
+        elif self._object_depth and tag in BLOCK_TAGS:
+            self._flush_run()
+        else:
+            self._run.append(" ")
+
+    def _picture_text_end(self, tag):
+        if self._hidden and tag == self._hidden[-1][0]:
+            self._hidden[-1][1] -= 1
+            if not self._hidden[-1][1]:
+                self._hidden.pop()
+        if tag in ("title", "desc"):
+            self._run.append(" ")
+            self._skip_depth = max(self._skip_depth - 1, 0)
+        elif tag == "text" and self._text_depth:
+            self._text_depth -= 1
+            self._flush_run()
+        elif tag == "foreignobject" and self._object_depth:
+            self._object_depth -= 1
+            self._flush_run()
+        elif self._object_depth and tag in BLOCK_TAGS:
+            self._flush_run()
+        else:
+            self._run.append(" ")
+
+    def _flush_run(self):
+        words = " ".join("".join(self._run).split())
+        self._run = []
+        if words and self._picture is not None:
+            self._picture.runs.append(words)
+
+    def _end_picture(self):
+        self._flush_run()
+        self._text_depth = self._object_depth = self._skip_depth = 0
+        self._hidden = []
+        self._picture = None
 
     def _note_address(self, kind, address):
         if not _is_inside_file(address):
@@ -504,6 +602,8 @@ class _PageParser(HTMLParser):
         if (self._svg_depth and self._picture is not None
                 and tag in SHAPE_TAGS):
             self._picture.shapes += 1
+            if tag in DRAWN_TAGS:
+                self._picture.drawn += 1
 
     def _note_answer(self, card, tag, attrs):
         """A `fieldset` with `data-answer-id` is one answer: its radio inputs
@@ -564,6 +664,8 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         self._close_id(tag)
+        if self._picture is not None:
+            self._picture_text_end(tag)
         if tag == "fieldset":
             self._answer = None
         if self._guess is not None and tag == self._guess["tag"]:
@@ -595,7 +697,7 @@ class _PageParser(HTMLParser):
             if tag == "svg" and self._svg_depth:
                 self._svg_depth -= 1
                 if self._svg_depth == 0:
-                    self._picture = None
+                    self._end_picture()
             elif tag == "title" and self._title_chunks is not None:
                 if "".join(self._title_chunks).strip() and self._picture:
                     self._picture.named = True
@@ -610,7 +712,7 @@ class _PageParser(HTMLParser):
             self._close_tables(card=self._card)
             self._card = None
             self._svg_depth = 0
-            self._picture = None
+            self._end_picture()
             self._label_depth = 0
             if self._label == "card":
                 self._label = None
@@ -680,6 +782,12 @@ class _PageParser(HTMLParser):
             self._slide["text"].append(data)
         if self._card is not None:
             self._card.text.append(data)
+            if self._svg_depth == 0 and self._answer is None:
+                self._card.prose.append(data)
+        if (self._picture is not None and not self._skip_depth
+                and not self._hidden
+                and (self._text_depth or self._object_depth)):
+            self._run.append(data)
 
     def handle_comment(self, data):
         self.path_texts.append(data)
@@ -888,6 +996,69 @@ def _has_sentence_break(headline):
                for match in SENTENCE_BREAK.finditer(headline))
 
 
+def _content_words(text):
+    """The distinct words that carry meaning in the text: lower case, with
+    punctuation, stopwords and numbers dropped and a plural `s` removed."""
+    words = set()
+    for word in CONTENT_WORD.findall(text.lower()):
+        word = word.replace("\u2019", "'")
+        if len(word) < 2 or word in STOPWORDS or any(c.isdigit() for c in word):
+            continue
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        words.add(word)
+    return words
+
+
+def _word_count(run):
+    """The words of a text run: tokens split at spaces and slashes that hold a
+    letter or digit."""
+    return sum(1 for token in re.split(r"[\s/]+", run)
+               if any(c.isalnum() for c in token))
+
+
+def _quoted(runs, limit=3):
+    shown = ", ".join('"%s"' % (run if len(run) <= 40 else run[:37] + "...")
+                      for run in runs[:limit])
+    if len(runs) > limit:
+        shown += " and %d more" % (len(runs) - limit)
+    return shown
+
+
+def _check_picture_draws(card, label, picture, problems):
+    """A picture draws the idea: it holds shapes, its labels are short and its
+    words are not the card's own words."""
+    if picture.drawn < PICTURE_MIN_SHAPES:
+        problems.append(
+            "card %s: the picture at line %d draws %d shape%s besides its "
+            "words; a picture needs at least %d (boxes, bars, circles, "
+            "lines). Draw the idea as shapes instead of writing it"
+            % (label, picture.line, picture.drawn,
+               "" if picture.drawn == 1 else "s", PICTURE_MIN_SHAPES))
+    long_runs = [run for run in picture.runs
+                 if _word_count(run) > LABEL_WORD_LIMIT]
+    if long_runs:
+        problems.append(
+            "card %s: the picture at line %d holds %d text%s of more than %d "
+            "words (%s). A label in a picture is 1 to %d words; a sentence "
+            "inside a picture is text, not a picture. Cut each to a label and "
+            "draw the idea as shapes" % (
+                label, picture.line, len(long_runs),
+                "" if len(long_runs) == 1 else "s", LABEL_WORD_LIMIT,
+                _quoted(long_runs), LABEL_WORD_LIMIT))
+    card_words = _content_words(" ".join(card.prose))
+    shared = _content_words(" ".join(picture.runs)) & card_words
+    if (card_words and len(shared) >= PICTURE_ECHO_FLOOR
+            and len(shared) / len(card_words) > PICTURE_ECHO_LIMIT):
+        problems.append(
+            "card %s: the picture at line %d restates the card's text: its "
+            "words cover %d%% of the card's key words (the limit is %d%%). "
+            "Show the idea as shapes, numbers or a flow, and keep the "
+            "sentences in the card text" % (
+                label, picture.line, round(100 * len(shared) / len(card_words)),
+                round(100 * PICTURE_ECHO_LIMIT)))
+
+
 def _check_cards(parser, problems):
     for card in parser.cards:
         label = card.id or "at line %d" % card.line
@@ -899,6 +1070,8 @@ def _check_cards(parser, problems):
             if not _is_named(parser, picture):
                 problems.append("card %s: the %s at line %d has no accessible "
                                 "name" % (label, picture.tag, picture.line))
+            if picture.tag == "svg" and not picture.hidden:
+                _check_picture_draws(card, label, picture, problems)
         headline = card.headline
         if not headline:
             problems.append("card %s has no headline sentence" % label)
@@ -1331,6 +1504,9 @@ def _check_picture_inert(picture, where):
     if scan.found:
         raise DeckError("%s: the picture holds %s; a picture is a drawing "
                         "and runs no code" % (where, scan.found))
+    if "<!--" in re.sub(r"<!--.*?-->", "", picture, flags=re.S):
+        raise DeckError("%s: the picture holds a comment that never closes, "
+                        "which would hide the cards after it" % where)
 
 
 def _check_card_shape(card, position):
