@@ -239,6 +239,7 @@ article h2 { grid-area: head; margin: 0; font-size: var(--fs-head); line-height:
   document.getElementById("deck-prev").addEventListener("click", function () { show(current - 1); });
   document.getElementById("deck-next").addEventListener("click", function () { show(current + 1); });
 
+  window.show = show;
   window.deckGoTo = goTo;
   window.deckCurrent = function () { return slides.length ? idOf(current) : null; };
 
