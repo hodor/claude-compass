@@ -1135,20 +1135,51 @@ def notes_files(request_path):
     return sorted(found)
 
 
+def _temporary(path):
+    """A temporary name beside `path`, unique to this writer."""
+    return path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+
+
+def _json_text(body):
+    """`body` as JSON text; NotesError when the text holds a character UTF-8
+    cannot encode (a lone surrogate)."""
+    text = json.dumps(body, indent=2, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise NotesError(f"the text holds a character that cannot be stored ({error.reason})") from error
+    return text
+
+
 def _write_whole(path, body):
     """Write `body` as JSON to a temporary name unique to this writer, then
-    rename it over `path`."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    rename it over `path`. NotesError when the text cannot be encoded, or when
+    another process holds `path` open through every retry."""
+    text = _json_text(body)
+    tmp = _temporary(path)
     try:
-        tmp.write_text(json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         for attempt in range(RENAME_TRIES):
             try:
                 os.replace(tmp, path)
                 break
-            except PermissionError:
+            except PermissionError as error:
                 if attempt == RENAME_TRIES - 1:
-                    raise
+                    raise NotesError(f"{path.name} is held open by another process") from error
                 time.sleep(0.02)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_new(path, body):
+    """Create `path` holding `body` as JSON, whole from its first moment, only
+    when no file of that name exists; FileExistsError when one does, and that
+    file is left as it is."""
+    text = _json_text(body)
+    tmp = _temporary(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.link(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1238,15 +1269,19 @@ def _time_order(message):
 
 
 def _message_key(message):
-    """What makes two messages one: the author and the time."""
-    return json.dumps([message.get("author"), message.get("at")], sort_keys=True)
+    """What makes two messages one: the author and the time. A message with no
+    author or no time has no such identity, so the whole message is its key and
+    only an exact copy counts as the same message."""
+    if not message.get("author") or not message.get("at"):
+        return json.dumps(["whole", message], sort_keys=True, default=str)
+    return json.dumps([message.get("author"), message.get("at")], sort_keys=True, default=str)
 
 
 def merge_messages(*lists):
     """The union of message lists in time order. Every message of the first
     list is kept as it is; a message of a later list is added unless one with
-    its author and time is already there. Messages of one time keep the order
-    they arrived in."""
+    its author and time (or, lacking either, an exact copy) is already there.
+    Messages of one time keep the order they arrived in."""
     merged, seen = [], set()
     for position, messages in enumerate(lists):
         for message in messages:
@@ -1435,7 +1470,7 @@ def _listed_document(request_path, index):
     """`(review id, file)` of the document at position `index` of a request."""
     request = read_json(request_path)
     files = request_files(request) if request is not None else []
-    if not 0 <= index < len(files):
+    if type(index) is not int or not 0 <= index < len(files):
         raise NotesError(f"{Path(request_path).name} lists no document {index}")
     return request.get("id"), files[index]
 
@@ -1462,7 +1497,11 @@ def save_page_notes(request_path, index, notes, bases, id_map):
     note id to the file's id for it, is kept by the caller for one open page
     and gains an entry when a note is renamed."""
     _require(isinstance(notes, list), "notes is a list")
-    sent = [n for n in notes if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
+    _require(isinstance(bases, dict) and all(b is None or isinstance(b, dict) for b in bases.values()),
+             "bases maps a note id to the note last sent")
+    _require(isinstance(id_map, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in id_map.items()),
+             "id_map maps a page note id to a file note id")
+    sent =[n for n in notes if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
     renamed = dict(id_map)
 
     def change(body):
@@ -1540,9 +1579,14 @@ def write_send(request_path, index, note_ids, at=None):
                      (_SEND_NAME.search(p.name) for p in sends.parent.glob(glob.escape(prefix) + ".*.json"))
                      if found]
             number = max(taken, default=0) + 1
-            target = sends.with_name(f"{prefix}.{number}.json")
-            _write_whole(target, {"id": review_id, "n": number, "index": index, "file": file,
-                                  "at": at if _moment(at) else datetime.now(timezone.utc).isoformat()})
+            stamp = at if _moment(at) else datetime.now(timezone.utc).isoformat()
+            while True:
+                target = sends.with_name(f"{prefix}.{number}.json")
+                try:
+                    _write_new(target, {"id": review_id, "n": number, "index": index, "file": file, "at": stamp})
+                    break
+                except FileExistsError:
+                    number += 1
             body = read_json(target)
             if body is None:
                 raise NotesError(f"{target.name} is not whole")
