@@ -5110,6 +5110,76 @@ describe("placePanel: a pure choice of place for a panel", () => {
     assert.ok(tall.y + tall.h <= VIEW.h - 72, "a tall panel ends inside the inset");
   });
 
+  it("cuts the panel to a free gap between the reserved rectangles when no spot holds it whole", () => {
+    /** Adversarial where: the panel is only ever moved at full height, so a short viewport whose nav sits at
+     *  the top and toolbar at the foot leaves it on the toolbar, composer under it, although a free band
+     *  between them holds a shorter panel. The geometry is a frame 1252 by 535 with the deck navigation
+     *  across the top 140px and the toolbar at x 313 to 939, y 449 to 525. */
+    const view = { x: 0, y: 0, w: 1252, h: 535 };
+    const nav = { x: 0, y: 0, w: 1252, h: 140 };
+    const dock = { x: 313, y: 449, w: 626, h: 76 };
+    const anchor = { x: 100, y: 160, w: 90, h: 30 };
+    const spot = notes().placePanel({ anchor, size: { w: 416, h: 380 }, viewport: view, reserved: [nav, dock] });
+    assert.ok(!hit(spot, nav), `the panel ${JSON.stringify(spot)} covers the navigation`);
+    assert.ok(!hit(spot, dock), `the panel ${JSON.stringify(spot)} covers the toolbar`);
+    assert.ok(!hit(spot, anchor), "the panel covers its anchor");
+    assert.ok(insideView(spot, view), JSON.stringify(spot));
+    assert.equal(spot.overlap, 0);
+    assert.ok(spot.h >= 180 && spot.h < 380, `the panel is ${spot.h} high`);
+  });
+
+  it("cuts the panel to the gap beside the toolbar when the panel is pushed to the right edge", () => {
+    /** Adversarial where: the cut is tried only for the spot nearest the anchor, so a panel clamped to the
+     *  right edge (x 828 to 1244) over the toolbar's right end keeps its full height and its overlap. */
+    const view = { x: 0, y: 0, w: 1252, h: 535 };
+    const nav = { x: 0, y: 0, w: 1252, h: 140 };
+    const dock = { x: 313, y: 449, w: 626, h: 76 };
+    const anchor = { x: 1100, y: 160, w: 90, h: 30 };
+    const spot = notes().placePanel({ anchor, size: { w: 416, h: 380 }, viewport: view, reserved: [nav, dock] });
+    assert.ok(!hit(spot, nav) && !hit(spot, dock) && !hit(spot, anchor), JSON.stringify(spot));
+    assert.equal(spot.overlap, 0);
+    assert.ok(spot.h >= 180);
+  });
+
+  it("prefers a panel that fits whole to a cut one, and the less cut of two cut ones", () => {
+    /** Adversarial where: the cut candidates win a tie they should lose, so a roomy viewport hands out
+     *  short panels, or a tall gap is passed over for a shorter one. */
+    const roomy = notes().placePanel({ anchor: { x: 100, y: 100, w: 90, h: 30 }, size: { w: 416, h: 300 }, viewport: VIEW, reserved: [{ x: 600, y: 0, w: 100, h: 400 }] });
+    assert.equal(roomy.h, 300);
+    const view = { x: 0, y: 0, w: 500, h: 700 };
+    const bands = [{ x: 0, y: 200, w: 500, h: 20 }, { x: 0, y: 480, w: 500, h: 20 }];
+    const spot = notes().placePanel({ anchor: null, size: { w: 416, h: 600 }, viewport: view, reserved: bands });
+    for (const band of bands) assert.ok(!hit(spot, band), JSON.stringify(spot));
+    assert.ok(spot.h >= 244, `the panel was cut to ${spot.h} when a 244 high gap is free`);
+  });
+
+  it("does not cut a panel below the minimum height", () => {
+    /** Adversarial where: a gap too short to show the thread and the composer is taken, so the panel is a
+     *  sliver; the panel falls back to the least overlap at its full height instead. */
+    const view = { x: 0, y: 0, w: 500, h: 400 };
+    const bands = [{ x: 0, y: 0, w: 500, h: 100 }, { x: 0, y: 250, w: 500, h: 150 }];
+    const spot = notes().placePanel({ anchor: null, size: { w: 416, h: 300 }, viewport: view, reserved: bands });
+    assert.equal(spot.h, 300);
+    assert.ok(spot.overlap > 0);
+  });
+
+  it("cuts a panel only as far as the room asks and leaves a short panel its own height", () => {
+    /** Adversarial where: the minimum height is applied as a floor to a panel shorter than it, which grows
+     *  the panel, or as the cut height. */
+    const view = { x: 0, y: 0, w: 500, h: 400 };
+    const spot = notes().placePanel({ anchor: null, size: { w: 300, h: 120 }, viewport: view, reserved: [{ x: 0, y: 0, w: 500, h: 380 }] });
+    assert.ok(spot.h <= 120);
+  });
+
+  it("keeps a cut panel out of the bottom inset", () => {
+    /** Adversarial where: the gap below the last reserved rectangle runs to the viewport's edge, into the
+     *  host's strip. */
+    const view = { x: 0, y: 0, w: 1252, h: 931 };
+    const bar = { x: 0, y: 300, w: 1252, h: 300 };
+    const spot = notes().placePanel({ anchor: null, size: { w: 416, h: 900 }, viewport: view, bottomInset: 72, reserved: [bar] });
+    assert.ok(spot.y + spot.h <= 931 - 72, JSON.stringify(spot));
+  });
+
   it("falls back to the least weighted overlap when no spot is free", () => {
     /** Adversarial where: when every spot is covered the placement gives up and returns the first one, or
      *  adds overlaps up without their weights, so the panel lands on the costly rectangle. */
@@ -5365,6 +5435,49 @@ describe("layer: an open panel is placed against its marker, the toolbar and the
   });
 });
 
+describe("layer: an open panel in a short frame", () => {
+  it("is cut to the band between the deck navigation and the toolbar and keeps its composer in view", () => {
+    /** Adversarial where: in a frame 1252 by 535 the panel keeps its measured height of 380px, lands on the
+     *  toolbar and has its composer under it; the cut height is set on the panel so its thread scrolls. */
+    const win = windowOf();
+    win.innerHeight = 535;
+    const nav = { _rect: { x: 0, y: 0, width: 1252, height: 140 } };
+    const holder = { nav: [] };
+    const ctx = startLayer({ view: win, options: { slide: "s1", avoid: () => holder.nav } });
+    layerEl(ctx)._rect = { x: 0, y: 0, width: 1252, height: 535 };
+    const deckBar = ctx.doc.createElement("div");
+    deckBar._rect = nav._rect;
+    holder.nav = [deckBar];
+    toolbarOf(ctx)._rect = { x: 313, y: 449, width: 626, height: 76 };
+    ctx.panelHeight = 380;
+    const id = openedNote(ctx, { x: 100, y: 160, w: 90, h: 30 });
+    const thread = threadOf(ctx, id);
+    const panel = { x: parseFloat(thread.style.left), y: parseFloat(thread.style.top), w: 416, h: parseFloat(thread.style.maxHeight) };
+    assert.ok(!hit(panel, rectOfElement(deckBar)), `the panel ${JSON.stringify(panel)} covers the navigation`);
+    assert.ok(!hit(panel, rectOfElement(toolbarOf(ctx))), `the panel ${JSON.stringify(panel)} covers the toolbar`);
+    assert.ok(panel.h >= 180 && panel.h < 380, `the height limit is ${panel.h}`);
+    assert.ok(panel.y + panel.h <= 535, "the composer is below the frame");
+  });
+
+  it("gets its full height back when the room returns", () => {
+    /** Adversarial where: a height limit set for a cramped moment stays on the panel after the toolbar moves
+     *  away, so the panel stays short in a roomy window. */
+    const win = windowOf();
+    win.innerHeight = 535;
+    const ctx = startLayer({ view: win, options: { slide: "s1" } });
+    layerEl(ctx)._rect = { x: 0, y: 0, width: 1252, height: 535 };
+    toolbarOf(ctx)._rect = { x: 0, y: 300, width: 1252, height: 140 };
+    ctx.panelHeight = 380;
+    const id = openedNote(ctx, { x: 100, y: 450, w: 90, h: 30 });
+    const cut = parseFloat(threadOf(ctx, id).style.maxHeight);
+    assert.ok(cut < 380, `the panel was not cut: ${cut}`);
+    toolbarOf(ctx)._rect = { x: 0, y: 0, width: 0, height: 0 };
+    ctx.layer.reposition();
+    ctx.layer.reposition();
+    assert.ok(parseFloat(threadOf(ctx, id).style.maxHeight) > cut, "the limit stayed at the cramped height");
+  });
+});
+
 describe("layer: the host's bottom strip", () => {
   it("lifts the toolbar above the strip when the page's user agent names the Claude desktop app", () => {
     /** Adversarial where: the toolbar stays at the foot of the window, under the host's annotation toolbar,
@@ -5382,16 +5495,24 @@ describe("layer: the host's bottom strip", () => {
     assert.equal(dockOf(ctx).style.bottom, "84px");
   });
 
-  it("reads the agent of the top window when the page is in a frame", () => {
-    /** Adversarial where: the page sits in a frame of the host, so its own agent is a plain browser's and
-     *  only the top window names the host. */
-    const ctx = placedLayer({ view: windowOf(PLAIN_AGENT, windowOf(CLAUDE_AGENT)) });
-    assert.equal(dockOf(ctx).style.bottom, "84px");
+  it("keeps the toolbar and the panels at the window's edge when the page sits in a frame", () => {
+    /** Adversarial where: a frame of the host's review bar (which already keeps the bottom strip clear)
+     *  is given the strip again, so the toolbar is lifted into the middle of a short frame; the host's
+     *  agent is named by the frame's own window and by the top window alike. */
+    for (const [name, win] of [
+      ["the frame's agent names the host", windowOf(CLAUDE_AGENT, windowOf(CLAUDE_AGENT))],
+      ["only the top window names the host", windowOf(PLAIN_AGENT, windowOf(CLAUDE_AGENT))],
+    ]) {
+      const ctx = placedLayer({ view: win });
+      assert.ok(!dockOf(ctx).style.bottom, `${name}: the toolbar was lifted to ${dockOf(ctx).style.bottom}`);
+      const id = openedNote(ctx, { x: 40, y: 790, w: 90, h: 30 });
+      assert.ok(parseFloat(threadOf(ctx, id).style.maxHeight) > 931 - 72 - 16, `${name}: the panel keeps out of a strip`);
+    }
   });
 
-  it("goes on when the top window cannot be read", () => {
-    /** Adversarial where: a frame of another origin throws when its top window is read, and the layer never
-     *  mounts. */
+  it("treats a page whose top window cannot be read as a frame", () => {
+    /** Adversarial where: a frame of another origin throws when its top window is read, and the layer either
+     *  never mounts or takes the unreadable top for the page itself and lifts the toolbar. */
     const win = windowOf(PLAIN_AGENT);
     Object.defineProperty(win, "top", { get() { throw new Error("SecurityError"); } });
     const ctx = placedLayer({ view: win });
@@ -5399,7 +5520,16 @@ describe("layer: the host's bottom strip", () => {
     assert.ok(!dockOf(ctx).style.bottom);
     const host = windowOf(CLAUDE_AGENT);
     Object.defineProperty(host, "top", { get() { throw new Error("SecurityError"); } });
-    assert.equal(dockOf(placedLayer({ view: host })).style.bottom, "84px", "the page's own agent is not read when the top window cannot be");
+    assert.ok(!dockOf(placedLayer({ view: host })).style.bottom, "an unreadable top window was taken for the page's own");
+  });
+
+  it("applies the strip in a top window and not in a frame, with the same agent", () => {
+    /** Adversarial where: the frame check is a stub that answers yes for every window, or no for every one. */
+    const top = windowOf(CLAUDE_AGENT);
+    assert.equal(dockOf(placedLayer({ view: top })).style.bottom, "84px");
+    const framed = windowOf(CLAUDE_AGENT, top);
+    assert.ok(!dockOf(placedLayer({ view: framed })).style.bottom);
+    assert.ok(!dockOf(placedLayer({ view: framed, options: { userAgents: [CLAUDE_AGENT] } })).style.bottom, "an agent option lifted a framed page's toolbar");
   });
 
   it("goes on when a window has no navigator", () => {

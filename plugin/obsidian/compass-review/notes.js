@@ -27,7 +27,7 @@
 //   options.now()      milliseconds since the epoch
 //   options.icons      the page's data-icons map: { note, good, bad, resolved } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
-//   options.userAgents the user agent texts that tell the host app, read from the page's windows when absent
+//   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
 //   options.goTo(id)   the page's own navigation to a slide
 //   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, answers }
@@ -375,10 +375,13 @@
   //   spec.gap         the space left between the panel and the anchor
   //
   // Candidates sit beside the anchor and beside every reserved rectangle, each moved
-  // inside the viewport. The one with the smallest weighted overlap wins; among equals the
-  // one nearest to the spot just below the anchor (sideways moves count double), then the
-  // first generated. A panel taller or wider than the room is cut to it, so its own
-  // scrolling holds the rest.
+  // inside the viewport. Where a column of the viewport has a free gap between the
+  // rectangles that is shorter than the panel but at least PANEL_MIN_HEIGHT (or the panel's
+  // own height when that is less) high, a candidate cut to that gap joins them. The one with
+  // the smallest weighted overlap wins; among equals the one cut least, then the one nearest
+  // to the spot just below the anchor (sideways moves count double), then the first
+  // generated. A panel taller or wider than the room is cut to it, so its own scrolling
+  // holds the rest.
   // Returns { x, y, w, h, overlap }, `overlap` being the weighted area still covered.
   function placePanel(spec) {
     const size = spec && spec.size;
@@ -406,15 +409,38 @@
       ys.push(r.y - h - gap, r.y + r.h + gap);
     }
     const ideal = keep(wanted);
+    const minHeight = Math.min(h, PANEL_MIN_HEIGHT);
     let best = null;
+    const consider = (x, y, height) => {
+      const spot = { x, y, w, h: height };
+      const overlap = blocked.reduce((sum, r) => sum + r.weight * sharedArea(spot, r), 0);
+      const cut = h - height;
+      const far = 2 * Math.abs(x - ideal.x) + Math.abs(y - ideal.y);
+      const better = !best || overlap < best.overlap - EPSILON
+        || (Math.abs(overlap - best.overlap) <= EPSILON && (cut < best.cut - EPSILON
+          || (Math.abs(cut - best.cut) <= EPSILON && far < best.far - EPSILON)));
+      if (better) best = { x, y, w, h: height, overlap, cut, far };
+    };
     for (const y of ys) {
       for (const x of xs) {
         const at = keep({ x, y });
-        const spot = { x: at.x, y: at.y, w, h };
-        const overlap = blocked.reduce((sum, r) => sum + r.weight * sharedArea(spot, r), 0);
-        const far = 2 * Math.abs(at.x - ideal.x) + Math.abs(at.y - ideal.y);
-        if (!best || overlap < best.overlap - EPSILON || (Math.abs(overlap - best.overlap) <= EPSILON && far < best.far - EPSILON)) {
-          best = { x: at.x, y: at.y, w, h, overlap, far };
+        consider(at.x, at.y, h);
+      }
+    }
+    if (minHeight > 0) {
+      for (const x of xs) {
+        const left = clampTo(x, lo.x, Math.max(lo.x, hi.x - w));
+        const column = blocked.filter((r) => r.x < left + w && left < r.x + r.w).sort((a, b) => a.y - b.y);
+        let top = lo.y;
+        const gaps = [];
+        for (const r of column) {
+          gaps.push({ top, bottom: r.y - gap });
+          top = Math.max(top, r.y + r.h + gap);
+        }
+        gaps.push({ top, bottom: hi.y });
+        for (const free of gaps) {
+          const height = free.bottom - free.top;
+          if (height >= minHeight - EPSILON && height < h - EPSILON) consider(left, free.top, height);
         }
       }
     }
@@ -448,6 +474,9 @@
   // How much more covering the marker's badge costs than covering anything else.
   const BADGE_WEIGHT = 8;
   const ANCHOR_WEIGHT = 2;
+  // The least height a panel is cut to when no free spot holds it whole; its thread scrolls
+  // above a composer that stays in view.
+  const PANEL_MIN_HEIGHT = 180;
   // Elements of a slide deck that carry its navigation.
   const DECK_NAV_SELECTOR = ".deck-bar, nav.slides";
   // The Claude desktop app draws an annotation toolbar over this many pixels at the
@@ -1129,22 +1158,28 @@
 
     function userAgents() {
       if (Array.isArray(options.userAgents)) return options.userAgents;
-      const win = doc.defaultView;
-      const found = [];
-      const read = (find) => {
-        try {
-          const target = find();
-          if (target && target.navigator && typeof target.navigator.userAgent === "string") found.push(target.navigator.userAgent);
-        } catch {
-          // a top window of another origin has no readable navigator
-        }
-      };
-      read(() => win);
-      read(() => win && win.top);
-      return found;
+      try {
+        const win = doc.defaultView;
+        return win && win.navigator && typeof win.navigator.userAgent === "string" ? [win.navigator.userAgent] : [];
+      } catch {
+        return [];
+      }
     }
 
-    const bottomInset = hostBottomInset(userAgents());
+    // Whether the page is the top window of its tab. A page inside a frame (a review bar's
+    // frame, a window whose top cannot be read) sits where its embedder already keeps the
+    // host's bottom strip clear.
+    function isTopWindow() {
+      const win = doc.defaultView;
+      if (!win) return true;
+      try {
+        return win.top === win;
+      } catch {
+        return false;
+      }
+    }
+
+    const bottomInset = isTopWindow() ? hostBottomInset(userAgents()) : 0;
     if (bottomInset > 0) dock.style.bottom = pixels(12 + bottomInset);
 
     // What the open panels are placed against: the viewport in the layer's coordinates and
@@ -1176,8 +1211,8 @@
     }
 
     // Where a note's panel sits: beside its marker, inside the viewport, off the toolbar and
-    // the deck's navigation. The panel's own height is cut to the viewport and its message
-    // list scrolls inside it, the field and buttons staying at its foot.
+    // the deck's navigation. The panel's own height is cut to the room it is given and its
+    // message list scrolls inside it, the field and buttons staying at its foot.
     function placeThread(n, ctx) {
       const v = n.view;
       const box = placedBox(n);
@@ -1197,14 +1232,16 @@
         anchor = badge;
         reserved.push({ ...badge, weight: BADGE_WEIGHT });
       }
+      const asked = { w: Math.min(size.width || THREAD_WIDTH, ctx.view.w > 0 ? ctx.view.w : Infinity), h: Math.min(size.height || THREAD_MIN_HEIGHT, ctx.view.h > 0 ? room : Infinity) };
       const spot = placePanel({
         anchor,
-        size: { w: Math.min(size.width || THREAD_WIDTH, ctx.view.w > 0 ? ctx.view.w : Infinity), h: Math.min(size.height || THREAD_MIN_HEIGHT, ctx.view.h > 0 ? room : Infinity) },
+        size: asked,
         viewport: ctx.view,
         bottomInset,
         reserved,
         gap: THREAD_GAP,
       });
+      if (spot.h < asked.h) v.thread.style.maxHeight = pixels(spot.h);
       v.thread.style.left = pixels(Math.max(0, spot.x));
       v.thread.style.top = pixels(Math.max(0, spot.y));
     }
