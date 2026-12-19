@@ -206,6 +206,54 @@ class Following(WebProject):
         self.assertEqual(len(page.collect_moves()), 1)
         self.assertEqual(len(self.browser), 2, self.browser)
 
+    def test_a_page_whose_review_was_withdrawn_is_still_live_and_gets_the_move(self):
+        """Adversarial where: the live request of a page whose review file is gone
+        is answered 404, so the page never beats, the new review finds no page and
+        opens a second tab while the old one is stranded."""
+        first = self.start(self.doc, self.page)["id"]
+        page = self.open_live_page(first, PAGE_A)
+        self.assertTrue(reviewlib.cancel(self.vault, first))
+        self.wait_until(lambda: len(page.answers) >= 1)
+        self.assertFalse(page.thread.is_alive() and page.answers[-1] is not None)
+        second = self.send(str(self.doc), str(self.page))["id"]
+        self.wait_until(lambda: page.collect_moves())
+        self.assertEqual(page.collect_moves(), [self.address_of(second)])
+        self.assertEqual(len(self.browser), 1, self.browser)
+
+    def test_a_review_sent_while_a_page_is_between_two_reviews_is_queued_for_it(self):
+        """Adversarial where: the service forgets a page the moment it hands out
+        a move, so a review sent before the page loads its new review sees no page
+        and opens a second tab; or the newer address is lost and the page ends on
+        the older review."""
+        first = self.start(self.doc, self.page)["id"]
+        self.close_review(first)
+        slow = mock.patch.object(serve_module(), "LIVE_SECONDS", 8)
+        slow.start()
+        self.addCleanup(slow.stop)
+        page = self.open_live_page(first, PAGE_A, after_move="vanish")
+        with mock.patch.object(web_module(), "deliver", lambda context, request_path: None):
+            second = self.send(str(self.doc), str(self.page))["id"]
+            results = {}
+            offer = threading.Thread(target=lambda: results.update(second=self.service.arrive(second)))
+            offer.start()
+            self.wait_until(lambda: page.collect_moves())
+            third = self.send(str(self.doc), str(self.page))["id"]
+        landed = []
+
+        def land():
+            self.wait_until(lambda: self.service.viewers[PAGE_A]["move"] is not None)
+            landed.append(self.service.beat("pagenewxx01", second))
+            landed.append(self.service.beat("pagenewxx02", third))
+
+        lander = threading.Thread(target=land)
+        lander.start()
+        results["third"] = self.service.arrive(third)
+        offer.join(20)
+        lander.join(20)
+        self.assertEqual(landed, [self.address_of(third), None])
+        self.assertEqual(results, {"second": (1, 0), "third": (1, 0)})
+        self.assertEqual(len(self.browser), 1, self.browser)
+
     def test_a_page_that_stays_on_its_review_counts_as_having_the_address(self):
         """Adversarial where: a page that holds unsaved text and shows a link
         counts as lost, so a second tab opens beside the link."""

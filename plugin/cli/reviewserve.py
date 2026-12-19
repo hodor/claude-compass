@@ -99,7 +99,9 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        a move is waiting for that page, and `{"move":
                                        null}` after `HOLD_SECONDS`. A page whose
                                        request is open, or ended within
-                                       `LIVE_SECONDS`, is live.
+                                       `LIVE_SECONDS`, is live. The route does not
+                                       need the review's request file, so a page
+                                       whose review was withdrawn stays live.
     POST /arrive                       `{"secret", "review"}`: the review `review`
                                        opened. A live page whose review is closed or
                                        lists a document the new review lists is given
@@ -125,6 +127,7 @@ position past the last document is answered 404. Every answer carries
 CORS header.
 """
 
+import collections
 import contextlib
 import copy
 import hashlib
@@ -727,11 +730,11 @@ class Handler(BaseHTTPRequestHandler):
         if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("POST", "verdict"),
                                 ("POST", "open"), ("POST", "done"), ("POST", "record")):
             raise Refusal(404, "not found")
+        if tail == "live":
+            return self.take_live(service, review_id)
         request_path, request = service.open_review(review_id, read_only=verb == "GET")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
-        if tail == "live":
-            return self.take_live(service, review_id)
         if tail == "record":
             if verb == "GET":
                 return self.load_record(service, request)
@@ -787,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
         """Hold the page's request open until a move is waiting for it, the
         page goes, or `HOLD_SECONDS` pass; every tick tells the service the page
         is there."""
+        if not _ID.fullmatch(review_id):
+            raise Refusal(404, "no such review")
         found = parse_qs(urlsplit(self.path).query).get("page") or [""]
         page_id = found[0]
         if not _PAGE.fullmatch(page_id):
@@ -1181,6 +1186,8 @@ class Service:
         self.lock = threading.RLock()
         self.viewers = {}
         self.taken = set()
+        self.superseded = set()
+        self.landings = collections.deque(maxlen=256)
         self.tickets = itertools.count(1)
         self.entered = False
         self.stopped = False
@@ -1254,20 +1261,40 @@ class Service:
 
     def beat(self, page_id, review_id):
         """Note that the page `page_id` is showing review `review_id` and is
-        there now. The address a move waiting for it names, once, else None."""
+        there now. The address a move waiting for it names, once, else None. A
+        page that took a move stays in `viewers`, `moving` to that review, until
+        the page loaded there announces itself or it polls again; a move queued
+        for it meanwhile goes to the page that lands."""
         now = time.monotonic()
         with self.lock:
             for key in [k for k, v in self.viewers.items() if now - v["beat"] > VIEWER_KEEP_SECONDS]:
                 del self.viewers[key]
-            viewer = self.viewers.setdefault(page_id, {"move": None})
+            viewer = self.viewers.get(page_id)
+            if viewer is None:
+                viewer = self.viewers[page_id] = {"move": None, "moving": None}
+                viewer["move"] = self.settle_landing(page_id, review_id, now)
+            viewer["moving"] = None
             viewer["review"] = review_id
             viewer["beat"] = now
             move = viewer["move"]
             if move is None:
                 return None
-            del self.viewers[page_id]
+            viewer["move"] = None
+            viewer["moving"] = move[2]
+            viewer["review"] = move[2]
             self.taken.add(move[1])
             return move[0]
+
+    def settle_landing(self, page_id, review_id, now):
+        """Record that a page just loaded review `review_id`; the move queued for
+        the page that was on its way there, if one is, and the entry of that
+        page is dropped."""
+        self.landings.append((now, review_id))
+        for key, viewer in self.viewers.items():
+            if key != page_id and viewer["moving"] == review_id and now - viewer["beat"] <= LIVE_SECONDS:
+                del self.viewers[key]
+                return viewer["move"]
+        return None
 
     def leaves_for(self, review_id, documents):
         """Whether a page showing review `review_id` moves to a review listing
@@ -1278,66 +1305,72 @@ class Service:
         request = reviewlib.read_json(path)
         return request is not None and bool(documents & set(reviewlib.request_files(request)))
 
-    def count_arrived(self, review_id, here, picked):
-        """How many of the pages that took a move are accounted for: the live
-        pages on review `review_id` beyond the `here` that were already there
-        (a moved page loads the review and polls it), plus the pages of `picked`
-        that polled their old review again (a page that stays)."""
-        now = time.monotonic()
+    def count_arrived(self, started, review_id, picked):
+        """How many of the pages that took a move are accounted for: pages that
+        loaded review `review_id` since `started`, pages of `picked` that polled
+        their old review again (a page that stays) and moves a newer review
+        took over."""
         with self.lock:
-            on_review = sum(1 for v in self.viewers.values() if v["review"] == review_id and now - v["beat"] <= LIVE_SECONDS)
-            stayed = sum(1 for page_id in picked if page_id in self.viewers)
-        return max(on_review - here, 0) + stayed
+            landed = sum(1 for at, landed_on in self.landings if landed_on == review_id and at >= started)
+            stayed = sum(1 for page_id, ticket in picked
+                         if ticket in self.superseded or (page_id in self.viewers and self.viewers[page_id]["moving"] is None))
+        return landed + stayed
 
     def collect_waiting(self, told):
-        """The pages of `told` (page id to ticket) whose move is still on offer
+        """The tickets of `told` (page id to ticket) whose move is still on offer
         to a page that is there."""
         now = time.monotonic()
         with self.lock:
-            waiting = []
-            for page_id, ticket in told.items():
-                viewer = self.viewers.get(page_id)
-                if (ticket not in self.taken and viewer is not None and viewer["move"] is not None
-                        and viewer["move"][1] == ticket and now - viewer["beat"] <= LIVE_SECONDS):
-                    waiting.append(page_id)
-            return waiting
+            offered = {v["move"][1] for v in self.viewers.values()
+                       if v["move"] is not None and now - v["beat"] <= LIVE_SECONDS}
+            return [ticket for ticket in told.values()
+                    if ticket in offered and ticket not in self.taken and ticket not in self.superseded]
 
     def arrive(self, review_id):
         """`(moved, here)` once the open review `review_id` has been offered to
         the live pages. A live page whose review is closed, gone or lists one of
-        the review's documents is given the review's address once. `moved` counts
-        the pages that took it and then showed up: on the review, or again on the
-        old one when the page stays; a page that takes it and vanishes, or does
-        not poll within `MOVE_WAIT_SECONDS`, is not counted. `here` counts the
-        live pages already showing the review."""
+        the review's documents is given the review's address once; a page that is
+        on its way to another review gets it queued, the newest address winning.
+        `moved` counts the pages that took it and then showed up: on the review,
+        or again on the old one when the page stays; a page that takes it and
+        vanishes, or does not poll within `MOVE_WAIT_SECONDS`, is not counted.
+        `here` counts the live pages already showing the review or on their way
+        to it."""
         request_path, request = self.open_review(review_id)
         address = f"/r/{review_id}/{token_for(self.secret, review_id)}"
         documents = set(reviewlib.request_files(request))
         here, told = 0, {}
-        deadline = time.monotonic() + MOVE_WAIT_SECONDS
+        started = time.monotonic()
+        deadline = started + MOVE_WAIT_SECONDS
         try:
             with self.lock:
-                now = time.monotonic()
                 for page_id, viewer in self.viewers.items():
-                    if now - viewer["beat"] > LIVE_SECONDS or viewer["move"] is not None:
+                    if started - viewer["beat"] > LIVE_SECONDS:
                         continue
-                    if viewer["review"] == review_id:
+                    if viewer["moving"] == review_id or (viewer["moving"] is None and viewer["review"] == review_id):
                         here += 1
-                    elif self.leaves_for(viewer["review"], documents):
+                        continue
+                    if viewer["move"] is not None and viewer["moving"] is None:
+                        continue
+                    if self.leaves_for(viewer["review"], documents):
+                        if viewer["move"] is not None:
+                            self.superseded.add(viewer["move"][1])
                         ticket = next(self.tickets)
-                        viewer["move"] = (address, ticket)
+                        viewer["move"] = (address, ticket, review_id)
                         told[page_id] = ticket
             while self.collect_waiting(told) and time.monotonic() < deadline and not self.halted.is_set():
                 self.halted.wait(0.05)
             with self.lock:
-                picked = [page_id for page_id, ticket in told.items() if ticket in self.taken]
-            while (picked and self.count_arrived(review_id, here, picked) < len(picked)
+                picked = [(page_id, ticket) for page_id, ticket in told.items()
+                          if ticket in self.taken or ticket in self.superseded]
+            while (picked and self.count_arrived(started, review_id, picked) < len(picked)
                    and time.monotonic() < deadline and not self.halted.is_set()):
                 self.halted.wait(0.05)
-            return min(len(picked), self.count_arrived(review_id, here, picked)) if picked else 0, here
+            return min(len(picked), self.count_arrived(started, review_id, picked)) if picked else 0, here
         finally:
             with self.lock:
                 self.taken.difference_update(told.values())
+                self.superseded.difference_update(told.values())
                 for page_id, ticket in told.items():
                     viewer = self.viewers.get(page_id)
                     if viewer is not None and viewer["move"] is not None and viewer["move"][1] == ticket:
