@@ -4,8 +4,10 @@
 //
 //   page    = { slides: [slide] }
 //   slide   = { id, title, number, cards: [card] }
-//   card    = { id, title, text, box, runs: [run], elements: [element] }
+//   card    = { id, title, text, box, runs: [run], elements: [element], blocks: [block] }
 //   run     = { start, end, box }     a stretch of card.text and where it is drawn
+//   block   = { start, end, box }     a text block with no id of its own, as offsets into card.text
+//                                     and where it is drawn; the block is optional on a card
 //   element = { id, kind, box }       a picture, diagram node or diagram edge
 //   box     = { x, y, w, h }          page coordinates
 //
@@ -37,6 +39,14 @@
 //                      new note, message, answer or send
 //   options.widgets    a list of { type, factory }: widgets registered with their declared types
 //                      (boot passes the page's CompassWidgets)
+//
+// Select mode: the toolbar's Select button turns it on. The smallest element under the pointer (a card,
+// a text block of card.blocks, or a picture, diagram node or edge of card.elements, all on the slide in
+// view) gets one outline (class "cn-outline"). The surface takes pointermove, click and keydown: ArrowUp
+// moves the outline to the smallest element holding it whole, ArrowDown back down the way Up came,
+// Enter or a click makes a note of the kind chosen on the whole outlined element, anchored as a drawn
+// area over its box is, and Escape leaves select mode. A note ends select mode; a click with nothing
+// outlined makes none and keeps it on.
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
@@ -489,6 +499,7 @@
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
   const MIN_DRAWN = 6;
+  const SELECT_LABEL = "Select an element to note: Up and Down change the element, Enter notes it, Escape leaves select mode";
   const MIN_MARK = 12;
   const DRAG_SLOP = 4;
   const NAME_WORDS = 8;
@@ -574,6 +585,8 @@
     ".cn-finished{font-weight:600}",
     ".cn-surface{position:absolute;inset:0;pointer-events:none}",
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
+    ".cn-layer[data-select] .cn-surface{pointer-events:auto;cursor:pointer}",
+    ".cn-surface:focus{outline:none}",
     ".cn-rubber{position:absolute;border:2px dashed var(--cn-kind);background:transparent;pointer-events:none}",
     ".cn-mark{position:absolute;pointer-events:none}",
     ".cn-verdict{position:absolute;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px;padding:4px;pointer-events:none}",
@@ -583,7 +596,8 @@
     ".cn-layer .cn-mode[data-kind][aria-pressed=true],.cn-layer .cn-verdict button[data-kind][aria-pressed=true]{background:var(--cn-kind);border-color:var(--cn-kind);color:#fff}",
     ".cn-layer .cn-mode[data-kind][aria-pressed=true] .cn-icon,.cn-layer .cn-verdict button[data-kind][aria-pressed=true] .cn-icon{color:#fff}",
     ".cn-verdict-confidence{display:inline-flex;gap:4px}",
-    ".cn-outline{position:absolute;inset:0;border:2px solid var(--cn-kind);border-radius:4px;background:transparent}",
+    ".cn-frame{position:absolute;inset:0;border:2px solid var(--cn-kind);border-radius:4px;background:transparent}",
+    ".cn-outline{position:absolute;border:2px dashed var(--cn-kind);border-radius:4px;background:transparent;pointer-events:none}",
     ".cn-badge{position:absolute;left:-2px;top:-2px;transform:translateY(-100%);white-space:nowrap;border:2px solid var(--cn-kind);background:var(--cn-bg2);color:var(--cn-fg);padding:1px 8px;font-size:12px;font-weight:600}",
     ".cn-badge[data-unread=true]{background:var(--cn-kind);color:var(--cn-bg2)}",
     ".cn-grip{position:absolute;right:-6px;bottom:-6px;width:12px;height:12px;background:var(--cn-kind);border:2px solid var(--cn-bg2);border-radius:3px;cursor:nwse-resize;pointer-events:auto}",
@@ -1030,6 +1044,9 @@
     finishedEl.setAttribute("role", "status");
     finishedEl.setAttribute("aria-live", "polite");
     finishedEl.hidden = true;
+    const selectOutline = el("div", "cn-outline");
+    selectOutline.setAttribute("aria-hidden", "true");
+    selectOutline.hidden = true;
     const modeButtons = {};
     for (const kind of KINDS) {
       const b = el("button", "cn-mode");
@@ -1040,6 +1057,12 @@
       modeButtons[kind] = b;
       bar.appendChild(b);
     }
+    const selectBtn = el("button", "cn-select");
+    selectBtn.setAttribute("type", "button");
+    selectBtn.setAttribute("aria-pressed", "false");
+    for (const part of withIcon("select", "Select")) selectBtn.appendChild(part);
+    selectBtn.addEventListener("click", () => setSelecting(!selecting));
+    bar.appendChild(selectBtn);
     // The kind buttons are the `mark` widget bound to the bar's markup: a press saves a record
     // naming the kind, which the layer takes as the mode to mark in. Without a registered `mark`
     // type each button takes the press itself.
@@ -1117,7 +1140,7 @@
     tourBar.appendChild(tourNext);
     tourBar.appendChild(tourEnd);
 
-    for (const child of [styleEl, surface, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
+    for (const child of [styleEl, surface, selectOutline, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
     if (earlier) earlier();
     mounted.set(root, () => {
@@ -1169,7 +1192,7 @@
     }
 
     surface.addEventListener("pointerdown", (ev) => {
-      if (!mode || (ev.button !== undefined && ev.button !== 0)) return;
+      if (selecting || !mode || (ev.button !== undefined && ev.button !== 0)) return;
       if (typeof ev.preventDefault === "function") ev.preventDefault();
       const origin = layerOrigin();
       const x0 = ev.clientX - origin.x;
@@ -1188,6 +1211,149 @@
         const area = areaAt(e);
         if (area.w >= MIN_DRAWN && area.h >= MIN_DRAWN) drawOnPage(area);
       });
+    });
+
+    // ---- select mode ----
+    // The elements a click can select on the slide in view: each card, then its pictures and diagram
+    // parts, then its text blocks. Each is { cardId, key, box } with a drawn, non-empty box.
+    let selecting = false;
+    let outlinedKey = null;
+    let outlinePath = [];
+    let lastPoint = null;
+
+    function isBlock(card, block) {
+      const length = typeof card.text === "string" ? card.text.length : 0;
+      return isObject(block) && Number.isInteger(block.start) && Number.isInteger(block.end) && block.start >= 0 && block.start < block.end && block.end <= length;
+    }
+
+    function selectables() {
+      const fresh = measurePage();
+      const inView = fresh.slides.filter((s) => slide === null || s.id === slide);
+      const out = [];
+      const add = (cardId, key, box) => {
+        if (isRect(box) && box.w > 0 && box.h > 0) out.push({ cardId, key, box: { x: box.x, y: box.y, w: box.w, h: box.h } });
+      };
+      for (const s of inView.length ? inView : fresh.slides) {
+        for (const card of s.cards) {
+          add(card.id, `card:${card.id}`, card.box);
+          for (const e of card.elements || []) add(card.id, `element:${card.id}:${e.id}`, e.box);
+          (card.blocks || []).forEach((b, i) => { if (isBlock(card, b)) add(card.id, `block:${card.id}:${i}`, b.box); });
+        }
+      }
+      return out;
+    }
+
+    // The smallest selectable holding the point; of two the same size, the one listed later.
+    function smallestAt(list, point) {
+      let best = null;
+      for (const c of list) {
+        const b = c.box;
+        if (point.x < b.x || point.x > b.x + b.w || point.y < b.y || point.y > b.y + b.h) continue;
+        if (best === null || areaOf(c.box) <= areaOf(best.box)) best = c;
+      }
+      return best;
+    }
+
+    // The smallest selectable that holds the one at `at` whole, or null at the card. A selectable of
+    // the same size holds it when it is listed earlier.
+    function parentAt(list, at) {
+      const current = list[at];
+      let best = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (i === at || !contains(list[i].box, current.box)) continue;
+        const bigger = areaOf(list[i].box) > areaOf(current.box) || (areaOf(list[i].box) === areaOf(current.box) && i < at);
+        if (!bigger) continue;
+        if (best < 0 || areaOf(list[i].box) < areaOf(list[best].box) || (areaOf(list[i].box) === areaOf(list[best].box) && i > best)) best = i;
+      }
+      return best < 0 ? null : list[best];
+    }
+
+    // Draws the outline over the outlined selectable, or hides it; returns the selectable.
+    function showOutline() {
+      const target = outlinedKey === null ? null : selectables().find((c) => c.key === outlinedKey) || null;
+      if (target) {
+        selectOutline.setAttribute("data-kind", mode || "note");
+        setBox(selectOutline, target.box);
+      }
+      selectOutline.hidden = !target;
+      return target;
+    }
+
+    // A pointer at a new place outlines the smallest selectable there and drops the Up path.
+    function pointAt(ev) {
+      if (!selecting || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
+      const origin = layerOrigin();
+      const point = { x: ev.clientX - origin.x, y: ev.clientY - origin.y };
+      if (lastPoint && lastPoint.x === point.x && lastPoint.y === point.y) return;
+      lastPoint = point;
+      outlinePath = [];
+      const hit = smallestAt(selectables(), point);
+      outlinedKey = hit ? hit.key : null;
+      showOutline();
+    }
+
+    function moveOutline(up) {
+      if (up) {
+        const list = selectables();
+        const at = list.findIndex((c) => c.key === outlinedKey);
+        const parent = at < 0 ? null : parentAt(list, at);
+        if (!parent) return;
+        outlinePath.push(outlinedKey);
+        outlinedKey = parent.key;
+      } else if (outlinePath.length) {
+        outlinedKey = outlinePath.pop();
+      }
+      showOutline();
+    }
+
+    function setSelecting(on) {
+      if (on && finished) return;
+      selecting = on;
+      outlinedKey = null;
+      outlinePath = [];
+      lastPoint = null;
+      selectOutline.hidden = true;
+      selectBtn.setAttribute("aria-pressed", on ? "true" : "false");
+      if (on) {
+        layerEl.setAttribute("data-select", "true");
+        surface.setAttribute("tabindex", "0");
+        surface.setAttribute("role", "group");
+        surface.setAttribute("aria-label", SELECT_LABEL);
+        surface.focus();
+      } else {
+        layerEl.removeAttribute("data-select");
+        surface.removeAttribute("tabindex");
+        surface.removeAttribute("role");
+        surface.removeAttribute("aria-label");
+      }
+    }
+
+    // A note of the kind chosen on the whole outlined element, anchored as a drawn area over it is.
+    function selectOutlined() {
+      const target = showOutline();
+      if (!target) return;
+      const kind = mode || "note";
+      setMode(null);
+      setSelecting(false);
+      draw({ cardId: target.cardId, area: target.box, kind });
+    }
+
+    surface.addEventListener("pointermove", pointAt);
+    surface.addEventListener("click", (ev) => {
+      if (!selecting) return;
+      pointAt(ev);
+      selectOutlined();
+    });
+    surface.addEventListener("keydown", (ev) => {
+      if (!selecting) return;
+      const handled = ["Escape", "ArrowUp", "ArrowDown", "Enter"].includes(ev.key);
+      if (!handled) return;
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (ev.key === "Escape") {
+        setSelecting(false);
+        selectBtn.focus();
+      } else if (ev.key === "Enter") selectOutlined();
+      else moveOutline(ev.key === "ArrowUp");
     });
 
     // The card on the slide in view that the drawn area covers most.
@@ -1759,7 +1925,7 @@
     // ---- building a note's elements ----
     function buildView(n) {
       const mark = el("div", "cn-mark");
-      const outline = el("div", "cn-outline");
+      const outline = el("div", "cn-frame");
       outline.setAttribute("aria-hidden", "true");
       const badge = el("button", "cn-badge");
       badge.setAttribute("type", "button");
@@ -2332,6 +2498,8 @@
     function finish() {
       finished = true;
       setMode(null);
+      setSelecting(false);
+      selectBtn.disabled = true;
       if (tourActive) endTour();
       for (const kind of KINDS) modeButtons[kind].disabled = true;
       recommendedBtn.disabled = true;
