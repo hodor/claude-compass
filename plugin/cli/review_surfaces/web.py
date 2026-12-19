@@ -562,6 +562,8 @@ def _without_browser(compass_vault, detail):
     status, editor_detail, _ = reviewlib.editor_report(compass_vault)
     if status == "OK" and editor_detail.startswith("reviews open in"):
         return "OK", f"{detail}; this machine has no browser, so {editor_detail}", None
+    if status == "WARN" and "the first review installs it" in editor_detail:
+        return "OK", f"{detail}; this machine has no browser, and {editor_detail}", None
     return ("WARN", f"{detail}; this machine has no browser and no Markdown editor is ready, so reviews are "
             "asked in the terminal", "install a browser, or set up a Markdown editor with `compass review --editor`")
 
