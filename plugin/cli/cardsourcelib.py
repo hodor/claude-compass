@@ -31,7 +31,8 @@ A page is built from a card list. The list is kept beside the page as
     ```
 
 The front block holds `record`, `title`, `round`, `commit` and `used_ids` in
-that order. Each `##` heading opens a card whose headline it holds. A block of
+that order, then `since` (the commit of the last review) when the page opens
+with the "Since your last review" slide. Each `##` heading opens a card whose headline it holds. A block of
 key lines (`id`, `part`, `lines`, `choice`, `source`, `recommended`, `order`)
 follows. Each other block is one paragraph of text, its lines joined with
 newlines; a block that is a single `###` line labels the paragraph after it;
@@ -48,7 +49,9 @@ import re
 KEY_LINE = re.compile(
     r"^(id|part|lines|recommended|choice|source|order): ?(.*)$")
 FRONT_KEYS = ("record", "title", "round", "commit", "used_ids")
+OPTIONAL_FRONT_KEYS = ("since",)
 DOCUMENT_KEYS = FRONT_KEYS + ("cards",)
+DOCUMENT_KEYS_SINCE = FRONT_KEYS + OPTIONAL_FRONT_KEYS + ("cards",)
 CARD_KEYS = ("id", "part", "headline", "picture", "text", "lines",
              "sources", "choices", "recommended")
 REQUIRED_CARD_KEYS = ("id", "part", "headline", "text", "sources")
@@ -97,24 +100,28 @@ def _picture(value, where):
 
 
 def _front(doc):
-    if list(doc) != list(DOCUMENT_KEYS):
-        raise ValueError("the card list holds the keys %s, not exactly %s"
-                         % (list(doc), list(DOCUMENT_KEYS)))
+    if list(doc) not in (list(DOCUMENT_KEYS), list(DOCUMENT_KEYS_SINCE)):
+        raise ValueError("the card list holds the keys %s, not exactly %s or "
+                         "%s" % (list(doc), list(DOCUMENT_KEYS),
+                                 list(DOCUMENT_KEYS_SINCE)))
     if type(doc["round"]) is not int or doc["round"] < 1:
         raise ValueError("round is not a whole number from 1")
     ids = doc["used_ids"]
     if not isinstance(ids, list) or any(
             not isinstance(i, str) or not i or "," in i or i != i.strip()
+            or "\n" in i or "\r" in i
             for i in ids):
-        raise ValueError("used_ids holds an id that is empty, padded or "
-                         "holds a comma")
-    return ["---",
-            "record: " + _single_line(doc["record"], "record"),
-            "title: " + _single_line(doc["title"], "title"),
-            "round: %d" % doc["round"],
-            "commit: " + _single_line(doc["commit"], "commit"),
-            "used_ids: " + ", ".join(ids),
-            "---"]
+        raise ValueError("used_ids holds an id that is empty, padded, spans "
+                         "lines or holds a comma")
+    front = ["---",
+             "record: " + _single_line(doc["record"], "record"),
+             "title: " + _single_line(doc["title"], "title"),
+             "round: %d" % doc["round"],
+             "commit: " + _single_line(doc["commit"], "commit"),
+             "used_ids: " + ", ".join(ids)]
+    if "since" in doc:
+        front.append("since: " + _single_line(doc["since"], "since"))
+    return front + ["---"]
 
 
 def _source_line(source, where):
@@ -161,7 +168,10 @@ def _card_blocks(card):
             if list(item) != ["label", "text"]:
                 raise ValueError("%s: a text item is not {label, text}"
                                  % where)
-            blocks.append("### " + _single_line(item["label"], where))
+            label = _single_line(item["label"], where)
+            if not label.strip():
+                raise ValueError("%s: a text label is empty" % where)
+            blocks.append("### " + label)
             blocks.append(_paragraph(item["text"], where))
         else:
             blocks.append(_paragraph(item, where))
@@ -196,7 +206,8 @@ def _read_front(lines):
     front = {}
     for line in lines[1:end]:
         name, colon, value = line.partition(":")
-        if not colon or name not in FRONT_KEYS or name in front:
+        if (not colon or name not in FRONT_KEYS + OPTIONAL_FRONT_KEYS
+                or name in front):
             raise ValueError("front line %r is not a new front key" % line)
         front[name] = value[1:] if value.startswith(" ") else value
     missing = [k for k in FRONT_KEYS if k not in front]
@@ -208,7 +219,10 @@ def _read_front(lines):
     doc = {"record": front["record"], "title": front["title"],
            "round": int(front["round"]), "commit": front["commit"],
            "used_ids": front["used_ids"].split(", ") if front["used_ids"]
-           else [], "cards": []}
+           else []}
+    if "since" in front:
+        doc["since"] = front["since"]
+    doc["cards"] = []
     return doc, end
 
 

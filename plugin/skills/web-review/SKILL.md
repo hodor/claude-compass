@@ -23,7 +23,7 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 
 The card file:
 
-- `<record>.cards.md` holds a front block (`record`, `title`, `round`, `commit`, `used_ids`), then one `##` heading for each card. Under it come the card's key lines, one paragraph for each text item and the picture in a fenced `svg` block.
+- `<record>.cards.md` holds a front block (`record`, `title`, `round`, `commit`, `used_ids`, and `since` on a page built with `--since`), then one `##` heading for each card. Under it come the card's key lines, one paragraph for each text item and the picture in a fenced `svg` block.
 - Read and edit this file. Search it with `grep` and `git log -S`.
 - To learn what a page says, read its card file. Never read, parse or grep the page's HTML.
 - Keep the page and its card file the same: `compass deck check <page>` fails when they differ, so change the card file and build again.
@@ -76,7 +76,7 @@ Work in this order. Each step needs the one before it.
 3. Propose ideas that follow from the notes inside the note that sparked them. Never apply an idea unasked.
 4. Revise the record first and commit it. A decision the human marked on a card goes into the record's "Decisions from the review" section.
 5. Read the card list back from `<record>.cards.md`, or with `compass deck cards <page>`, which prints it as JSON, and keep every id in it. The ids are what keep notes on their cards, so a fresh list would strand every note. Save the JSON under `.compass/tmp/` and edit it for the new round.
-6. Rebuild against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The build takes the next round and the record's new commit and rewrites the card file. To correct words within the same round, edit `<record>.cards.md` and run `compass deck build <record>.cards.md --since <commit>` with the same commit: it keeps the round and commit in the file's front block. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
+6. Rebuild against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The build takes the next round and the record's new commit and rewrites the card file. To correct words within the same round, edit `<record>.cards.md` and run `compass deck build <record>.cards.md`: it keeps the round, the commit and the `--since` commit in the file's front block, so the page keeps its "Since your last review" slide. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
 7. Place every note the page cannot place. A model reads the note's stored record and the revised page, and proposes a card: `compass review --propose-move <id> <note> <card-id>`. The proposal is asked in the note, and nothing moves until the human accepts it, because a model also places notes whose content was deleted.
 8. Write the tour and store it: `compass review --tour <id> <steps.json>`.
 9. Commit the record, the page and the card file in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. The done status turns Send and the Finish review button on and starts the tour.

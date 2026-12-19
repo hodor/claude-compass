@@ -1434,8 +1434,6 @@ CARDS_BLOCK = re.compile(
     r'<script type="application/json" id="deck-cards">(.*?)</script>', re.S)
 CARD_FILE_SUFFIX = ".cards.md"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-SINCE_COMMIT = re.compile(
-    r"Compared with the page at commit ([0-9a-f]+):")
 ICON_MARKUP = (
     re.compile(r'<div class="sprite-sheet">.*?</div>', re.S),
     re.compile(r'<svg class="icon" aria-hidden="true" focusable="false">'
@@ -2058,6 +2056,16 @@ def _trimmed(value):
     return "\n".join(line.rstrip() for line in value.split("\n")).strip()
 
 
+def _trimmed_item(item):
+    """A labelled text item, trimmed, with `label` before `text` and any other
+    key after them."""
+    if "label" not in item or "text" not in item:
+        return item
+    ordered = {"label": _trimmed(item["label"]), "text": _trimmed(item["text"])}
+    ordered.update((k, v) for k, v in item.items() if k not in ordered)
+    return ordered
+
+
 def _trim_card(card):
     """Trim the words of a card: headline, text, labels, picture and the
     labels of its sources. A card that is not an object is left for the shape
@@ -2069,9 +2077,7 @@ def _trim_card(card):
             card[key] = _trimmed(card[key])
     if isinstance(card.get("text"), list):
         card["text"] = [
-            dict(item, label=_trimmed(item.get("label")),
-                 text=_trimmed(item.get("text")))
-            if isinstance(item, dict) else _trimmed(item)
+            _trimmed_item(item) if isinstance(item, dict) else _trimmed(item)
             for item in card["text"]]
     if isinstance(card.get("sources"), list):
         card["sources"] = [
@@ -2167,7 +2173,10 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
                 number, html.escape(label)))
 
     stored = {"record": record, "title": title, "round": rounds + 1,
-              "commit": commit, "used_ids": sorted(used), "cards": cards}
+              "commit": commit, "used_ids": sorted(used)}
+    if difference is not None:
+        stored["since"] = since
+    stored["cards"] = cards
     icons_attr = ""
     if sprite:
         mapping = {m: icon_name(m) for m in NOTE_ICON_MEANINGS
@@ -2246,8 +2255,9 @@ def build_page(cards_path, since=None):
     """Build the page for a card list beside its record and run the check.
 
     The input is a JSON card list or a `.cards.md` card file. A card file
-    carries the round and the record commit its page is built with; a JSON
-    list takes the next round and the record's last commit. The page and the
+    carries the round and the record commit its page is built with, and the
+    `--since` commit when the page has the "Since your last review" slide; a
+    JSON list takes the next round and the record's last commit. The page and the
     card file `<page stem>.cards.md` beside it are written only when the check
     finds no problem.
 
@@ -2279,6 +2289,9 @@ def build_page(cards_path, since=None):
         commit = _verified_commit(root, doc["commit"], Path(cards_path).name)
         record_lines = _record_lines_at(root, commit, record)
         rounds = doc["round"] - 1
+        if since is None and "since" in doc:
+            since = _verified_commit(root, doc["since"],
+                                     Path(cards_path).name)
     else:
         commit = _record_commit(root, record)
         record_lines = (root / record).read_text(
@@ -2376,11 +2389,11 @@ def card_file_problems(page):
         root = _root_of_page(page, doc["record"], name)
         record = _record_path(root, doc["record"])
         commit = _verified_commit(root, doc["commit"], name)
-        since = SINCE_COMMIT.search(raw)
+        since = (_verified_commit(root, doc["since"], name)
+                 if "since" in doc else None)
         composed = _compose(doc, root, record, commit,
                             _record_lines_at(root, commit, record), None,
-                            since.group(1) if since else None,
-                            doc["round"] - 1)
+                            since, doc["round"] - 1)
     except DeckError as exc:
         return ["%s cannot build this page: %s" % (name, exc)]
     if _without_icons(composed["page"]) != _without_icons(

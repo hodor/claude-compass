@@ -18,8 +18,8 @@ card file is a problem.
 the record's name and `.html`, runs `check` on it and exits 1 when the check
 fails, leaving any earlier page in place. It writes the card list beside the
 page as `<name>.cards.md`, the plain-text source the page is built from. The
-input may be that file: the build then uses the round and record commit its
-front block holds. `--since` names the commit of the human's last review and
+input may be that file: the build then uses the round, the record commit and
+the `--since` commit its front block holds. `--since` names the commit of the human's last review and
 adds the "Since your last review" slide. `cards` prints the card list of a
 page, read from its card file, with its round and record commit.
 """

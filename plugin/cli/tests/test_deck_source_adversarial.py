@@ -132,9 +132,6 @@ def test_a_page_that_cannot_be_replaced_fails_loudly_and_the_retry_heals(
 # ------------------------------------------------------ the since slide
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "the card file stores no `since` commit, so a rebuild from it without "
-    "`--since` drops the slide and `deck check` passes the result"))
 def test_a_rebuild_from_the_card_file_keeps_the_since_slide_it_was_built_with(
         tmp_path):
     """Adversarial where: the card file does not store the commit of the last
@@ -333,9 +330,6 @@ def commit_pool(project, count, page):
     return [line.split()[1] for line in marks.read_text().splitlines()]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "`deck check` resolves the seven-character commit the since slide shows, "
-    "and a repository holding two commits with that prefix cannot resolve it"))
 def test_a_since_page_still_checks_when_its_short_commit_is_shared(tmp_path):
     """Adversarial where: the since slide names the last-review commit by its
     first seven hex digits and `deck check` resolves that prefix again. A
