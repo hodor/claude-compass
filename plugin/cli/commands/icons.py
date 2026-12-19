@@ -235,7 +235,7 @@ def _sheet(args):
         sys.stderr.write(f"compass icons sheet: {error}\n")
         return 1
     sys.stdout.write(f"wrote {target}\n")
-    if "--no-open" not in switches and not launchguard.blocked(target.as_uri()) \
+    if "--no-open" not in switches and not launchguard.blocked_browser(target.as_uri()) \
             and not webbrowser.open(target.as_uri()):
         sys.stderr.write(f"compass icons sheet: no browser opened; open "
                          f"{target} yourself\n")

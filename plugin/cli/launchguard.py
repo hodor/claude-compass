@@ -33,6 +33,18 @@ def blocked_program(argv, what):
     return blocked(what)
 
 
+def blocked_browser(url):
+    """`blocked(url)` for a page handed to `webbrowser.open`; when a test has
+    put its own stand-in in place of `webbrowser.open`, the stand-in decides,
+    so nothing is blocked here."""
+    import webbrowser
+
+    opener = webbrowser.open
+    if getattr(opener, "__module__", None) != "webbrowser" or getattr(opener, "__qualname__", None) != "open":
+        return False
+    return blocked(url)
+
+
 def blocked(what):
     """True when launches are turned off; the launch `what` is then recorded
     in the file `COMPASS_NO_LAUNCH` names."""

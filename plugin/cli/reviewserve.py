@@ -91,6 +91,25 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        nothing.
     GET  /ping                         `{"service", "proof"}`, the proof being a
                                        token only a holder of the secret can make.
+    GET  /r/<id>/<token>/live?page=<page id>
+                                       the request a review bar keeps open while its
+                                       page is shown (`<page id>` is 8 to 40 letters
+                                       and digits the page made up). It is answered
+                                       `{"move": <address of a bar or null>}` when
+                                       a move is waiting for that page, and `{"move":
+                                       null}` after `HOLD_SECONDS`. A page whose
+                                       request is open, or ended within
+                                       `LIVE_SECONDS`, is live. The route does not
+                                       need the review's request file, so a page
+                                       whose review was withdrawn stays live.
+    POST /arrive                       `{"secret", "review"}`: the review `review`
+                                       opened. A live page whose review is closed or
+                                       lists a document the new review lists is given
+                                       the new bar's address in the answer to its
+                                       `live` request, once. Answered `{"moved": <pages
+                                       that took the address within
+                                       `MOVE_WAIT_SECONDS`>, "here": <live pages
+                                       already showing the review>}`.
     POST /stop                         `{"secret"}` ends the service.
 
 A request whose Host is not this service's address (`127.0.0.1:<port>` or
@@ -108,15 +127,18 @@ position past the last document is answered 404. Every answer carries
 CORS header.
 """
 
+import collections
 import contextlib
 import copy
 import hashlib
 import hmac
 import http.client
+import itertools
 import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -149,6 +171,11 @@ LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
 PROBE_SECONDS = 3
+LIVE_SECONDS = 3
+LIVE_TICK_SECONDS = 0.25
+HOLD_SECONDS = 20
+MOVE_WAIT_SECONDS = 3
+VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
@@ -160,6 +187,7 @@ COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
 MARKDOWN_EDITORS = ("obsidian", "vscode", "cursor", "system")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
+_PAGE = re.compile(r"[A-Za-z0-9]{8,40}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
 
 HOST_SCRIPT = r"""
@@ -668,6 +696,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
         if path == "/stop" and verb == "POST":
             return self.stop_service()
+        if path == "/arrive" and verb == "POST":
+            return self.take_arrival(service)
         segments = path.split("/")
         if len(segments) < 3 or segments[0] != "" or segments[1] != "r":
             raise Refusal(404, "not found")
@@ -697,9 +727,11 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
-        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("POST", "verdict"), ("POST", "open"),
-                                ("POST", "done"), ("POST", "record")):
+        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("POST", "verdict"),
+                                ("POST", "open"), ("POST", "done"), ("POST", "record")):
             raise Refusal(404, "not found")
+        if tail == "live":
+            return self.take_live(service, review_id)
         request_path, request = service.open_review(review_id, read_only=verb == "GET")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
@@ -722,8 +754,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the review has no such page")
         return index
 
-    def stop_service(self):
-        service = self.server.service
+    def read_secret_body(self, service):
+        """The JSON object of a small body that carries the service's secret."""
         try:
             body = json.loads(self.read_body(STOP_BODY).decode("utf-8"))
         except (Refusal, ValueError, UnicodeDecodeError):
@@ -731,8 +763,52 @@ class Handler(BaseHTTPRequestHandler):
         given = body.get("secret") if isinstance(body, dict) else None
         if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
             raise Refusal(403, "the secret is needed")
+        return body
+
+    def stop_service(self):
+        service = self.server.service
+        self.read_secret_body(service)
         self.answer(200, {"stopping": True})
         threading.Thread(target=service.stop, daemon=True).start()
+
+    def take_arrival(self, service):
+        review_id = self.read_secret_body(service).get("review")
+        if not isinstance(review_id, str):
+            raise Refusal(400, "the review is an id")
+        moved, here = service.arrive(review_id)
+        self.answer(200, {"moved": moved, "here": here})
+
+    def is_client_gone(self):
+        """Whether the browser closed the connection of the request being held."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def take_live(self, service, review_id):
+        """Hold the page's request open until a move is waiting for it, the
+        page goes, or `HOLD_SECONDS` pass; every tick tells the service the page
+        is there."""
+        if not _ID.fullmatch(review_id):
+            raise Refusal(404, "no such review")
+        found = parse_qs(urlsplit(self.path).query).get("page") or [""]
+        page_id = found[0]
+        if not _PAGE.fullmatch(page_id):
+            raise Refusal(400, "the page is 8 to 40 letters and digits")
+        until = time.monotonic() + HOLD_SECONDS
+        service.count_connection(1)
+        try:
+            while True:
+                if self.is_client_gone():
+                    self.close_connection = True
+                    return
+                move = service.beat(page_id, review_id)
+                if move is not None or service.halted.is_set() or time.monotonic() >= until:
+                    return self.answer(200, {"move": move})
+                service.halted.wait(LIVE_TICK_SECONDS)
+        finally:
+            service.count_connection(-1)
 
     def serve_page(self, service, review_id, index, request_path, request):
         located = reviewlib.locate(service.vault, request)
@@ -1108,6 +1184,11 @@ class Service:
         self.httpd = None
         self.thread = None
         self.lock = threading.RLock()
+        self.viewers = {}
+        self.taken = set()
+        self.superseded = set()
+        self.landings = collections.deque(maxlen=256)
+        self.tickets = itertools.count(1)
         self.entered = False
         self.stopped = False
         self.begun = False
@@ -1177,6 +1258,123 @@ class Service:
     def page(self, review_id, index):
         with self.lock:
             return self.pages.setdefault((review_id, index), Page())
+
+    def beat(self, page_id, review_id):
+        """Note that the page `page_id` is showing review `review_id` and is
+        there now. The address a move waiting for it names, once, else None. A
+        page that took a move stays in `viewers`, `moving` to that review, until
+        the page loaded there announces itself or it polls again; a move queued
+        for it meanwhile goes to the page that lands."""
+        now = time.monotonic()
+        with self.lock:
+            for key in [k for k, v in self.viewers.items() if now - v["beat"] > VIEWER_KEEP_SECONDS]:
+                del self.viewers[key]
+            viewer = self.viewers.get(page_id)
+            if viewer is None:
+                viewer = self.viewers[page_id] = {"move": None, "moving": None}
+                viewer["move"] = self.settle_landing(page_id, review_id, now)
+            viewer["moving"] = None
+            viewer["review"] = review_id
+            viewer["beat"] = now
+            move = viewer["move"]
+            if move is None:
+                return None
+            viewer["move"] = None
+            viewer["moving"] = move[2]
+            viewer["review"] = move[2]
+            self.taken.add(move[1])
+            return move[0]
+
+    def settle_landing(self, page_id, review_id, now):
+        """Record that a page just loaded review `review_id`; the move queued for
+        the page that was on its way there, if one is, and the entry of that
+        page is dropped."""
+        self.landings.append((now, review_id))
+        for key, viewer in self.viewers.items():
+            if key != page_id and viewer["moving"] == review_id and now - viewer["beat"] <= LIVE_SECONDS:
+                del self.viewers[key]
+                return viewer["move"]
+        return None
+
+    def leaves_for(self, review_id, documents):
+        """Whether a page showing review `review_id` moves to a review listing
+        `documents`: its review is closed or gone, or lists one of them."""
+        path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
+        if not path.exists() or reviewlib.closed_path(path).exists():
+            return True
+        request = reviewlib.read_json(path)
+        return request is not None and bool(documents & set(reviewlib.request_files(request)))
+
+    def count_arrived(self, started, review_id, picked):
+        """How many of the pages that took a move are accounted for: pages that
+        loaded review `review_id` since `started`, pages of `picked` that polled
+        their old review again (a page that stays) and moves a newer review
+        took over."""
+        with self.lock:
+            landed = sum(1 for at, landed_on in self.landings if landed_on == review_id and at >= started)
+            stayed = sum(1 for page_id, ticket in picked
+                         if ticket in self.superseded or (page_id in self.viewers and self.viewers[page_id]["moving"] is None))
+        return landed + stayed
+
+    def collect_waiting(self, told):
+        """The tickets of `told` (page id to ticket) whose move is still on offer
+        to a page that is there."""
+        now = time.monotonic()
+        with self.lock:
+            offered = {v["move"][1] for v in self.viewers.values()
+                       if v["move"] is not None and now - v["beat"] <= LIVE_SECONDS}
+            return [ticket for ticket in told.values()
+                    if ticket in offered and ticket not in self.taken and ticket not in self.superseded]
+
+    def arrive(self, review_id):
+        """`(moved, here)` once the open review `review_id` has been offered to
+        the live pages. A live page whose review is closed, gone or lists one of
+        the review's documents is given the review's address once; a page that is
+        on its way to another review gets it queued, the newest address winning.
+        `moved` counts the pages that took it and then showed up: on the review,
+        or again on the old one when the page stays; a page that takes it and
+        vanishes, or does not poll within `MOVE_WAIT_SECONDS`, is not counted.
+        `here` counts the live pages already showing the review or on their way
+        to it."""
+        request_path, request = self.open_review(review_id)
+        address = f"/r/{review_id}/{token_for(self.secret, review_id)}"
+        documents = set(reviewlib.request_files(request))
+        here, told = 0, {}
+        started = time.monotonic()
+        deadline = started + MOVE_WAIT_SECONDS
+        try:
+            with self.lock:
+                for page_id, viewer in self.viewers.items():
+                    if started - viewer["beat"] > LIVE_SECONDS:
+                        continue
+                    if viewer["moving"] == review_id or (viewer["moving"] is None and viewer["review"] == review_id):
+                        here += 1
+                        continue
+                    if viewer["move"] is not None and viewer["moving"] is None:
+                        continue
+                    if self.leaves_for(viewer["review"], documents):
+                        if viewer["move"] is not None:
+                            self.superseded.add(viewer["move"][1])
+                        ticket = next(self.tickets)
+                        viewer["move"] = (address, ticket, review_id)
+                        told[page_id] = ticket
+            while self.collect_waiting(told) and time.monotonic() < deadline and not self.halted.is_set():
+                self.halted.wait(0.05)
+            with self.lock:
+                picked = [(page_id, ticket) for page_id, ticket in told.items()
+                          if ticket in self.taken or ticket in self.superseded]
+            while (picked and self.count_arrived(started, review_id, picked) < len(picked)
+                   and time.monotonic() < deadline and not self.halted.is_set()):
+                self.halted.wait(0.05)
+            return min(len(picked), self.count_arrived(started, review_id, picked)) if picked else 0, here
+        finally:
+            with self.lock:
+                self.taken.difference_update(told.values())
+                self.superseded.difference_update(told.values())
+                for page_id, ticket in told.items():
+                    viewer = self.viewers.get(page_id)
+                    if viewer is not None and viewer["move"] is not None and viewer["move"][1] == ticket:
+                        viewer["move"] = None
 
     def count_connection(self, change):
         with self.lock:
@@ -1495,6 +1693,25 @@ def launch_editor(kind, target):
         obsidian.open_uri(target)
     else:
         raise OSError(f"no way to launch a {kind}")
+
+
+def arrive(info, review_id):
+    """How many live pages of the service `info` names took the address of the
+    open review `review_id` or already show it; 0 when none did or the service
+    does not answer."""
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=MOVE_WAIT_SECONDS + PROBE_SECONDS)
+    try:
+        connection.request("POST", "/arrive", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
+                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0
+    finally:
+        connection.close()
+    if response.status != 200 or not isinstance(answer, dict):
+        return 0
+    return sum(n for n in (answer.get("moved"), answer.get("here")) if type(n) is int)
 
 
 def stop_running(compass_vault):
