@@ -2426,9 +2426,9 @@ class CompassReview extends Plugin {
       const shared = files.some((f) => held.has(f.file));
       if (shared) {
         replaced.push(entry);
-        this.pending.delete(id);
+        this.dropReview(id);
       } else if (this.settled(entry) && files.some((f) => entry.states.has(f.file))) {
-        this.pending.delete(id);
+        this.dropReview(id);
       }
     }
     const known = this.pending.get(request.id);
@@ -3077,7 +3077,7 @@ class CompassReview extends Plugin {
     for (const [id, entry] of this.pending) {
       if (await isClosed(adapter, entry.path, entry.request)) dead.push(id);
     }
-    for (const id of dead) this.pending.delete(id);
+    for (const id of dead) this.dropReview(id);
     if (this.pending.size === 0) this.asideOwed = false;
     this.sweepPages();
     await this.pollPages();
@@ -3359,6 +3359,20 @@ class CompassReview extends Plugin {
             !this.app.workspace.getLeavesOfType(PANEL_TYPE).some((leaf) => leaf.view && leaf.view.contentEl && leaf.view.contentEl.contains(rec.frame)));
       if (gone) this.dropPage(rec);
     }
+  }
+
+  // Removes a review from the pending reviews. Its pages that are still drawn are
+  // told once that the review is finished, so each says what it took.
+  dropReview(id) {
+    const entry = this.pending.get(id);
+    if (entry) {
+      for (const rec of this.pages) {
+        if (rec.entry !== entry || !rec.frame || !rec.loaded || rec.finishedPosted) continue;
+        rec.finishedPosted = true;
+        this.post(rec, { type: "finished" });
+      }
+    }
+    return this.pending.delete(id);
   }
 
   post(rec, message) {
@@ -4343,7 +4357,7 @@ class CompassReview extends Plugin {
   async closeReview(entry) {
     await this.reviewWrite(`close:${entry.path}`, async () => {
       await this.app.vault.adapter.write(closedPathFor(entry.path), "");
-      this.pending.delete(entry.request.id);
+      this.dropReview(entry.request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
     });
@@ -5164,7 +5178,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5172,7 +5186,7 @@ class CompassReview extends Plugin {
     }
     if (this.pending.get(request.id) !== entry) return;
     if (await isClosed(adapter, path, request)) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       this.refresh();
       new Notice(request.revisable === true ? "This review is closed - nothing was sent" : "This review was already answered - nothing was sent");
       this.settleAside(entry);
@@ -5329,7 +5343,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5338,7 +5352,7 @@ class CompassReview extends Plugin {
     if (this.pending.get(request.id) !== entry) return;
     const taken = await answeredPositions(adapter, path, entry.files.length);
     if ((await adapter.exists(verdictPathFor(path))) || open.some((i) => taken.has(i))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       this.refresh();
       new Notice("This review was already answered - nothing was sent");
       this.settleAside(entry);
@@ -5355,7 +5369,7 @@ class CompassReview extends Plugin {
       state.verdict = verdict;
     }
     for (const [file, note] of entry.comments) entry.carriedComments.set(file, note);
-    if (this.settled(entry) && request.revisable !== true) this.pending.delete(request.id);
+    if (this.settled(entry) && request.revisable !== true) this.dropReview(request.id);
     this.refresh();
     new Notice(verdict === "approved" ? "Approved - sent to Claude" : "Changes requested - sent to Claude");
     if (!this.pending.has(request.id) || this.settled(entry)) this.settleAside(entry);
@@ -5368,7 +5382,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await this.app.vault.adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5385,7 +5399,7 @@ class CompassReview extends Plugin {
       }
       for (const [file, note] of entry.comments) entry.carriedComments.set(file, note);
     } else {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
     }
     this.refresh();
     new Notice(verdict === "approved" ? "Approved - sent to Claude" : "Changes requested - sent to Claude");

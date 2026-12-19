@@ -8,9 +8,9 @@
 // rects and groups alone.
 //
 // Looks:
-//   working  the needle turns through a full circle in 24 steps
+//   working  the needle turns through a full circle in four quarter turns
 //   done     the needle points north, the face smiles and a sparkle twinkles
-//   waiting  the needle wobbles near north, the brows lift and an exclamation mark blinks
+//   waiting  the needle swings north, east, north, west, the brows lift and an exclamation mark blinks
 //
 // With the reader's reduced-motion setting on, the SMIL timeline of the figure is paused
 // and the CSS animations are off, so the figure holds still.
@@ -192,12 +192,12 @@
     ],
   };
   // How each look moves its needle and its mark. `rest` is the heading the needle starts at.
-  const SPIN_STEPS = 24;
-  const WOBBLE = [30, -30, 15, -15, 0, 0, 0, 0];
+  const SPIN_STEPS = 4;
+  const WOBBLE = [0, 90, 0, -90];
   const MOTION = {
     working: { rest: 90, seconds: 1.2 },
     done: { rest: 0 },
-    waiting: { rest: 30, seconds: 1.6 },
+    waiting: { rest: 0, seconds: 1.6 },
   };
   const MARK_BLINK = { done: { values: "1;1;1;0", seconds: 1.6 }, waiting: { values: "1;0", seconds: 0.8 } };
 

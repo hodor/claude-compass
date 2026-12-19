@@ -9521,6 +9521,29 @@ describe("page adversarial: the page's own writes and Compass's side arrive in o
     assert.equal(states[states.length - 1], "done", `the page's last status is the newest one, got ${states.join(", ")}`);
   });
 
+  // Adversarial where: a review is closed (its marker written, or its request
+  // removed) while its page is drawn, and the page is never told, so the human who
+  // finished it is shown no word that Compass took the verdict; or the page is
+  // told again on every later recheck.
+  test("page adversarial: a page is told once that its review finished, whichever way the review closes", async (t) => {
+    const ways = [
+      { name: "a closed marker is written", close: (app) => app.store.set(`${PG_DIR}/1.closed`, "") },
+      { name: "the request file is removed", close: (app) => app.store.delete(`${PG_DIR}/1.request.json`) },
+    ];
+    for (const way of ways) {
+      await t.test(way.name, async () => {
+        const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+        const told = () => pxFresh(frame, 0).filter((m) => m && m.type === "finished");
+        assert.equal(told().length, 0, "an open review's page is not told it finished");
+        way.close(app);
+        await plugin.recheck();
+        await plugin.recheck();
+        await pgQuiet();
+        assert.equal(told().length, 1, "the page is told once that the review finished");
+      });
+    }
+  });
+
   // Adversarial where: the add-on's own write is read back by the vault's modify
   // event or by the next poll and posted to the page as if Compass had written
   // it, so every save is followed by replies, a status or a tour the page has.
