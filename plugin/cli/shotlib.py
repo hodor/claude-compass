@@ -61,19 +61,15 @@ class LaunchBlocked(ShotError):
 
 # ----- locations
 
-def home():
-    return sessionslib.compass_home()
-
-
-def state_path(root):
+def get_state_path(root):
     return Path(root) / "shot.json"
 
 
-def profile_path(root):
+def get_profile_path(root):
     return Path(root) / "shot-profile"
 
 
-def lock_path(root):
+def get_lock_path(root):
     return Path(root) / "shot.lock"
 
 
@@ -134,7 +130,7 @@ class FileLock:
 
 def read_state(root):
     try:
-        data = json.loads(state_path(root).read_text(encoding="utf-8"))
+        data = json.loads(get_state_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("port"), int) \
@@ -144,7 +140,7 @@ def read_state(root):
 
 
 def write_state(root, state):
-    path = state_path(root)
+    path = get_state_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_suffix(".json.tmp")
     scratch.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -153,14 +149,14 @@ def write_state(root, state):
 
 def clear_state(root):
     try:
-        state_path(root).unlink()
+        get_state_path(root).unlink()
     except FileNotFoundError:
         pass
 
 
 # ----- processes
 
-def process_name(pid):
+def read_process_name(pid):
     """Lower-case image name of process `pid`, or None when it does not
     exist."""
     try:
@@ -203,10 +199,10 @@ def terminate(pid):
 def wait_gone(pid, seconds):
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if process_name(pid) is None:
+        if read_process_name(pid) is None:
             return True
         time.sleep(0.2)
-    return process_name(pid) is None
+    return read_process_name(pid) is None
 
 
 # ----- browser
@@ -230,7 +226,7 @@ def find_executable():
                     "the browser's executable")
 
 
-def free_port(start=DEFAULT_PORT, tries=PORT_TRIES):
+def find_free_port(start=DEFAULT_PORT, tries=PORT_TRIES):
     for port in range(start, start + tries):
         with socket.socket() as probe:
             try:
@@ -262,24 +258,24 @@ def spawn_browser(executable, port, profile):
     return subprocess.Popen(command, **options).pid
 
 
-def version(port):
+def read_version(port):
     """The browser's `/json/version` answer, or None when nothing answers."""
     try:
-        answer = cdplib.http_json(port, "/json/version")
+        answer = cdplib.fetch_json(port, "/json/version")
     except (OSError, ValueError, cdplib.CdpError):
         return None
     return answer if isinstance(answer, dict) and answer.get("Browser") \
         else None
 
 
-def alive(state):
-    return process_name(state["pid"]) is not None \
-        and version(state["port"]) is not None
+def is_alive(state):
+    return read_process_name(state["pid"]) is not None \
+        and read_version(state["port"]) is not None
 
 
 def discard(root, state):
     """Forget the recorded browser, ending its process when it still runs."""
-    if is_browser_name(process_name(state["pid"])):
+    if is_browser_name(read_process_name(state["pid"])):
         terminate(state["pid"])
         wait_gone(state["pid"], STOP_TIMEOUT)
     clear_state(root)
@@ -289,23 +285,23 @@ def ensure_browser(root, launch=None, executable=None):
     """`(state, started)`: the record of a browser that answers, started
     when the recorded one is missing, dead or silent."""
     state = read_state(root)
-    if state and alive(state):
+    if state and is_alive(state):
         return state, False
     if state:
         discard(root, state)
     launch = launch or spawn_browser
     executable = executable or find_executable()
-    port = free_port()
-    pid = launch(executable, port, profile_path(root))
+    port = find_free_port()
+    pid = launch(executable, port, get_profile_path(root))
     deadline = time.time() + START_TIMEOUT
-    while version(port) is None:
+    while read_version(port) is None:
         if time.time() >= deadline:
             terminate(pid)
             raise ShotError(f"the browser did not answer on port {port} "
                             f"within {START_TIMEOUT} seconds")
         time.sleep(0.2)
     state = {"port": port, "pid": pid, "browser": str(executable),
-             "profile": str(profile_path(root)), "tab": None}
+             "profile": str(get_profile_path(root)), "tab": None}
     write_state(root, state)
     return state, True
 
@@ -314,14 +310,14 @@ def pick_tab(state):
     """The one tab shots use: the recorded one, else the first page, else a
     new blank page."""
     port = state["port"]
-    pages = [target for target in cdplib.http_json(port, "/json/list")
+    pages = [target for target in cdplib.fetch_json(port, "/json/list")
              if target.get("type") == "page"]
     for target in pages:
         if target.get("id") == state.get("tab"):
             return target
     if pages:
         return pages[0]
-    return cdplib.http_json(port, "/json/new?about:blank", "PUT")
+    return cdplib.fetch_json(port, "/json/new?about:blank", "PUT")
 
 
 # ----- capture
@@ -374,9 +370,9 @@ def take_shot(target, out, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
     """Write a PNG of `target` (a URL) to `out`. Returns a dict with the
     output path, its size, the browser pid, the port and `started`, true
     when this call started the browser."""
-    root = Path(root) if root else home()
+    root = Path(root) if root else sessionslib.compass_home()
     out = Path(out)
-    with FileLock(lock_path(root)):
+    with FileLock(get_lock_path(root)):
         for attempt in (1, 2):
             state, started = ensure_browser(root, launch, executable)
             try:
@@ -401,13 +397,13 @@ def take_shot(target, out, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
 def stop(root=None):
     """End the shared browser. Returns the stopped pid, or None when none
     was running."""
-    root = Path(root) if root else home()
-    with FileLock(lock_path(root)):
+    root = Path(root) if root else sessionslib.compass_home()
+    with FileLock(get_lock_path(root)):
         state = read_state(root)
         if not state:
             return None
         pid = state["pid"]
-        info = version(state["port"])
+        info = read_version(state["port"])
         if info and info.get("webSocketDebuggerUrl"):
             try:
                 link = cdplib.Socket(info["webSocketDebuggerUrl"])
@@ -418,7 +414,7 @@ def stop(root=None):
             except (cdplib.CdpError, OSError):
                 pass
         if not wait_gone(pid, STOP_TIMEOUT) \
-                and is_browser_name(process_name(pid)):
+                and is_browser_name(read_process_name(pid)):
             terminate(pid)
             wait_gone(pid, STOP_TIMEOUT)
         clear_state(root)

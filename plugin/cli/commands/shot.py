@@ -82,7 +82,7 @@ def _parse(args):
     return options, positional
 
 
-def _url(target):
+def _to_url(target):
     """The URL for `target`: itself when it is a URL, else the file's
     `file://` address."""
     if URL_START.match(target):
@@ -109,7 +109,7 @@ def run(args):
         if len(positional) != 2:
             return _fail("give a url-or-file and an output png", usage=True)
         shot = shotlib.take_shot(
-            _url(positional[0]), positional[1],
+            _to_url(positional[0]), positional[1],
             width=options.get("width", shotlib.DEFAULT_WIDTH),
             height=options.get("height", shotlib.DEFAULT_HEIGHT),
             wait_ms=options.get("wait_ms", shotlib.DEFAULT_WAIT_MS),

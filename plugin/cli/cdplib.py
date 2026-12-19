@@ -1,6 +1,6 @@
 """A minimal Chrome DevTools Protocol client on the standard library.
 
-`http_json` reads and writes the browser's HTTP endpoints (`/json/version`,
+`fetch_json` reads and writes the browser's HTTP endpoints (`/json/version`,
 `/json/list`, `/json/new`). `Socket` is a WebSocket client for one DevTools
 target: it sends masked text frames, reads text frames (continuations,
 pings and close frames included) and answers each `call` with its result.
@@ -23,7 +23,7 @@ class CdpError(RuntimeError):
     """The browser refused a call or closed the connection."""
 
 
-def http_json(port, path, method="GET", host="127.0.0.1"):
+def fetch_json(port, path, method="GET", host="127.0.0.1"):
     """The decoded JSON body of `method` on `http://host:port/path`."""
     connection = http.client.HTTPConnection(host, port, timeout=HTTP_TIMEOUT)
     try:
@@ -88,7 +88,7 @@ class Socket:
         except OSError as error:
             raise CdpError(f"DevTools connection failed: {error}")
 
-    def _message(self):
+    def _read_message(self):
         """The next complete text message; pings are answered, a close
         frame raises."""
         payload = b""
@@ -120,7 +120,7 @@ class Socket:
                            "params": params or {}}).encode("utf-8")
         self._send(0x1, body)
         while True:
-            message = json.loads(self._message().decode("utf-8"))
+            message = json.loads(self._read_message().decode("utf-8"))
             if message.get("id") == self.next_id:
                 if "error" in message:
                     raise CdpError(f"{method}: {message['error']}")

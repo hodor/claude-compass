@@ -55,7 +55,7 @@ class FakeBrowser:
             def log_message(self, *args):
                 pass
 
-            def _json(self, body):
+            def _send_json(self, body):
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -63,28 +63,30 @@ class FakeBrowser:
                 self.end_headers()
                 self.wfile.write(data)
 
-            def do_PUT(self):
+            def put_request(self):
                 if self.path.startswith("/json/new"):
                     page = {"id": f"new{len(outer.pages)}", "type": "page"}
                     outer.pages.append(page)
                     outer.opened.append(self.path)
-                    self._json(outer.describe(page))
+                    self._send_json(outer.describe(page))
                 else:
                     self.send_error(404)
 
-            def do_GET(self):
+            def get_request(self):
                 if self.headers.get("Upgrade", "").lower() == "websocket":
                     outer.serve_socket(self)
                 elif self.path == "/json/version":
-                    self._json({
+                    self._send_json({
                         "Browser": "Chrome/fake",
                         "webSocketDebuggerUrl":
                             f"ws://127.0.0.1:{outer.port}/devtools/browser/b"})
                 elif self.path == "/json/list":
-                    self._json([outer.describe(page) for page in outer.pages])
+                    self._send_json([outer.describe(page) for page in outer.pages])
                 else:
                     self.send_error(404)
 
+        Handler.do_PUT = Handler.put_request
+        Handler.do_GET = Handler.get_request
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
@@ -115,7 +117,7 @@ class FakeBrowser:
             data += chunk
         return data
 
-    def _frame(self, handler):
+    def _read_frame(self, handler):
         first, second = self._read(handler, 2)
         length = second & 0x7F
         if length == 126:
@@ -153,7 +155,7 @@ class FakeBrowser:
                 return
             polls = 0
             while True:
-                request = json.loads(self._frame(handler).decode("utf-8"))
+                request = json.loads(self._read_frame(handler).decode("utf-8"))
                 method, params = request["method"], request["params"]
                 self.calls.append((method, params))
                 if method == "Page.navigate":
@@ -192,10 +194,10 @@ class FakeBrowser:
                 self.active -= 1
             handler.close_connection = True
 
-    def methods(self):
+    def list_methods(self):
         return [method for method, _ in self.calls]
 
-    def params(self, method):
+    def list_params(self, method):
         return [params for name, params in self.calls if name == method]
 
 
@@ -215,13 +217,13 @@ class World:
         pid = self.next_pid
         self.next_pid += 4
         self.launches.append((str(executable), port, str(profile)))
-        browser = FakeBrowser(port, on_close=self._closed)
+        browser = FakeBrowser(port, on_close=self._handle_close)
         browser.pid = pid
         self.browsers.append(browser)
         self.procs[pid] = "chrome.exe"
         return pid
 
-    def _closed(self, browser):
+    def _handle_close(self, browser):
         self.procs.pop(browser.pid, None)
 
     def shot(self, target="http://localhost/page", out=None, **options):
@@ -230,14 +232,14 @@ class World:
                                  launch=self.launch,
                                  executable=Path("fake-chrome"), **options)
 
-    def state(self):
+    def read_state(self):
         return shotlib.read_state(self.root)
 
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     place = World(tmp_path / "home")
-    monkeypatch.setattr(shotlib, "process_name",
+    monkeypatch.setattr(shotlib, "read_process_name",
                         lambda pid: place.procs.get(pid))
 
     def terminate(pid):
@@ -257,16 +259,16 @@ def test_first_call_starts_one_browser_and_writes_the_png(world):
     assert len(world.launches) == 1
     _, port, profile = world.launches[0]
     assert Path(profile) == world.root / "shot-profile"
-    state = world.state()
+    state = world.read_state()
     assert state["port"] == port and state["pid"] == result["pid"]
     assert state["tab"] == "page0"
     browser = world.browsers[0]
-    assert browser.methods() == [
+    assert browser.list_methods() == [
         "Emulation.setDeviceMetricsOverride", "Page.navigate",
         "Runtime.evaluate", "Page.captureScreenshot"]
-    assert browser.params("Emulation.setDeviceMetricsOverride")[0] == {
+    assert browser.list_params("Emulation.setDeviceMetricsOverride")[0] == {
         "width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": False}
-    assert browser.params("Page.navigate")[0] == {"url": "http://localhost/page"}
+    assert browser.list_params("Page.navigate")[0] == {"url": "http://localhost/page"}
 
 
 def test_second_call_reuses_the_same_browser_and_tab(world):
@@ -275,7 +277,7 @@ def test_second_call_reuses_the_same_browser_and_tab(world):
     assert second["started"] is False
     assert second["pid"] == first["pid"] and second["port"] == first["port"]
     assert len(world.launches) == 1
-    urls = [p["url"] for p in world.browsers[0].params("Page.navigate")]
+    urls = [p["url"] for p in world.browsers[0].list_params("Page.navigate")]
     assert urls == ["http://localhost/page", "http://localhost/other"]
     assert world.browsers[0].opened == []
 
@@ -287,7 +289,7 @@ def test_a_dead_process_is_replaced_by_a_new_browser(world):
     assert second["started"] is True
     assert second["pid"] != first["pid"]
     assert len(world.launches) == 2
-    assert world.state()["pid"] == second["pid"]
+    assert world.read_state()["pid"] == second["pid"]
 
 
 def test_a_silent_port_ends_the_old_browser_and_starts_a_new_one(world):
@@ -296,7 +298,7 @@ def test_a_silent_port_ends_the_old_browser_and_starts_a_new_one(world):
     second = world.shot()
     assert second["started"] is True
     assert world.terminated == [first["pid"]]
-    assert world.state()["port"] == second["port"]
+    assert world.read_state()["port"] == second["port"]
 
 
 def test_a_silent_port_leaves_a_process_that_is_not_a_browser_alone(world):
@@ -310,13 +312,13 @@ def test_a_silent_port_leaves_a_process_that_is_not_a_browser_alone(world):
 
 def test_a_damaged_state_file_is_replaced(world):
     world.root.mkdir(parents=True)
-    shotlib.state_path(world.root).write_text("{not json", encoding="utf-8")
+    shotlib.get_state_path(world.root).write_text("{not json", encoding="utf-8")
     assert world.shot()["started"] is True
 
 
 def test_a_state_file_missing_the_pid_counts_as_no_record(world):
     world.root.mkdir(parents=True)
-    shotlib.state_path(world.root).write_text(
+    shotlib.get_state_path(world.root).write_text(
         json.dumps({"port": 9999}), encoding="utf-8")
     assert shotlib.read_state(world.root) is None
     assert world.shot()["started"] is True
@@ -346,7 +348,7 @@ def test_a_failure_after_a_fresh_start_is_reported_not_retried(world):
 
 def test_full_page_clips_to_the_content_height(world):
     world.shot(full_page=True, height=900)
-    params = world.browsers[0].params("Page.captureScreenshot")[0]
+    params = world.browsers[0].list_params("Page.captureScreenshot")[0]
     assert params["captureBeyondViewport"] is True
     assert params["clip"] == {"x": 0, "y": 0, "width": 1400, "scale": 1,
                               "height": 2500}
@@ -356,7 +358,7 @@ def test_full_page_height_is_capped(world):
     first = world.shot()
     world.browsers[0].page_height = 90000
     world.shot(full_page=True)
-    clip = world.browsers[0].params("Page.captureScreenshot")[-1]["clip"]
+    clip = world.browsers[0].list_params("Page.captureScreenshot")[-1]["clip"]
     assert clip["height"] == shotlib.MAX_PAGE_HEIGHT
     assert first["started"] is True
 
@@ -365,20 +367,20 @@ def test_full_page_never_clips_below_the_viewport(world):
     world.shot()
     world.browsers[0].page_height = 100
     world.shot(full_page=True, height=900)
-    clip = world.browsers[0].params("Page.captureScreenshot")[-1]["clip"]
+    clip = world.browsers[0].list_params("Page.captureScreenshot")[-1]["clip"]
     assert clip["height"] == 900
 
 
 def test_a_plain_shot_sends_no_clip(world):
     world.shot()
-    assert "clip" not in world.browsers[0].params("Page.captureScreenshot")[0]
+    assert "clip" not in world.browsers[0].list_params("Page.captureScreenshot")[0]
 
 
 def test_the_shot_waits_until_the_page_is_complete(world):
     world.shot()
     world.browsers[0].loading_polls = 3
     world.shot()
-    evaluations = world.browsers[0].methods().count("Runtime.evaluate")
+    evaluations = world.browsers[0].list_methods().count("Runtime.evaluate")
     assert evaluations == 1 + 4
 
 
@@ -403,7 +405,7 @@ def test_a_browser_with_no_page_gets_one_blank_tab(world):
     world.browsers[0].pages.clear()
     world.shot()
     assert world.browsers[0].opened == ["/json/new?about:blank"]
-    assert world.state()["tab"] == "new0"
+    assert world.read_state()["tab"] == "new0"
 
 
 def test_the_recorded_tab_is_preferred_over_the_first_page(world):
@@ -411,9 +413,9 @@ def test_the_recorded_tab_is_preferred_over_the_first_page(world):
     browser = world.browsers[0]
     browser.pages.append({"id": "other", "type": "page"})
     browser.pages.insert(0, {"id": "first", "type": "page"})
-    shotlib.write_state(world.root, {**world.state(), "tab": "other"})
+    shotlib.write_state(world.root, {**world.read_state(), "tab": "other"})
     world.shot()
-    assert world.state()["tab"] == "other"
+    assert world.read_state()["tab"] == "other"
 
 
 def test_non_page_targets_are_never_picked(world):
@@ -421,7 +423,7 @@ def test_non_page_targets_are_never_picked(world):
     browser = world.browsers[0]
     browser.pages[:] = [{"id": "worker", "type": "service_worker"}]
     world.shot()
-    assert world.state()["tab"] == "new1"
+    assert world.read_state()["tab"] == "new1"
 
 
 def test_two_calls_at_once_take_turns(world):
@@ -463,8 +465,8 @@ def test_the_lock_gives_up_after_its_timeout(tmp_path):
 def test_stop_closes_the_browser_and_clears_the_record(world):
     result = world.shot()
     assert shotlib.stop(world.root) == result["pid"]
-    assert "Browser.close" in world.browsers[0].methods()
-    assert world.state() is None
+    assert "Browser.close" in world.browsers[0].list_methods()
+    assert world.read_state() is None
     assert world.terminated == []
 
 
@@ -478,7 +480,7 @@ def test_stop_ends_a_browser_that_ignores_the_close_command(world, monkeypatch):
     monkeypatch.setattr(shotlib, "STOP_TIMEOUT", 0.3)
     assert shotlib.stop(world.root) == result["pid"]
     assert world.terminated == [result["pid"]]
-    assert world.state() is None
+    assert world.read_state() is None
 
 
 def test_stop_forgets_a_browser_whose_port_is_silent(world, monkeypatch):
@@ -486,7 +488,7 @@ def test_stop_forgets_a_browser_whose_port_is_silent(world, monkeypatch):
     world.browsers[0].shutdown()
     world.procs.pop(result["pid"])
     assert shotlib.stop(world.root) == result["pid"]
-    assert world.state() is None
+    assert world.read_state() is None
 
 
 def test_a_call_after_stop_starts_a_new_browser(world):
@@ -524,16 +526,16 @@ def test_socket_raises_when_the_browser_answers_with_an_error(world):
 def test_http_json_raises_on_a_missing_path(world):
     world.shot()
     with pytest.raises(cdplib.CdpError):
-        cdplib.http_json(world.browsers[0].port, "/json/absent")
+        cdplib.fetch_json(world.browsers[0].port, "/json/absent")
 
 
 # ----- processes, browsers, ports
 
 def test_process_name_finds_this_process_and_misses_a_finished_one():
-    assert shotlib.process_name(os.getpid())
+    assert shotlib.read_process_name(os.getpid())
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait()
-    assert shotlib.process_name(child.pid) is None
+    assert shotlib.read_process_name(child.pid) is None
 
 
 def test_browser_names_are_recognised():
@@ -546,7 +548,7 @@ def test_browser_names_are_recognised():
 def test_free_port_skips_a_port_in_use():
     holder = FakeBrowser()
     try:
-        assert shotlib.free_port(holder.port, 5) != holder.port
+        assert shotlib.find_free_port(holder.port, 5) != holder.port
     finally:
         holder.shutdown()
 
@@ -555,7 +557,7 @@ def test_free_port_reports_when_the_range_is_taken():
     holder = FakeBrowser()
     try:
         with pytest.raises(shotlib.ShotError):
-            shotlib.free_port(holder.port, 1)
+            shotlib.find_free_port(holder.port, 1)
     finally:
         holder.shutdown()
 
