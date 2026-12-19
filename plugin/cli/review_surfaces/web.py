@@ -270,6 +270,40 @@ button.edit-here { display: inline-flex; align-items: center; gap: 6px; }
 .editor textarea { flex: 1; width: 100%; min-height: 12rem; resize: none; padding: 12px; background: #0e1116;
   color: #e6e9ef; border: 0; font: 13px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap;
   overflow: auto; tab-size: 2; }
+.editor-panes { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.editor-preview { flex: 1; min-height: 12rem; overflow: auto; padding: 12px 16px; background: #151a22;
+  border-top: 1px solid #262e3a; color: #e6e9ef; font: 14px/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }
+@media (min-width: 1500px) {
+  .editor-panes { flex-direction: row; }
+  .editor-preview { border-top: 0; border-left: 1px solid #262e3a; }
+}
+.editor-preview:empty { display: none; }
+.editor-preview > :first-child { margin-top: 0; }
+.editor-preview h1, .editor-preview h2, .editor-preview h3, .editor-preview h4, .editor-preview h5,
+.editor-preview h6 { margin: 1em 0 .4em; line-height: 1.25; }
+.editor-preview h1 { font-size: 1.6em; }
+.editor-preview h2 { font-size: 1.35em; }
+.editor-preview h3 { font-size: 1.15em; }
+.editor-preview p, .editor-preview ul, .editor-preview ol, .editor-preview pre, .editor-preview table,
+.editor-preview blockquote, .editor-preview details { margin: .6em 0; }
+.editor-preview ul, .editor-preview ol { padding-left: 1.6em; }
+.editor-preview code { padding: 1px 5px; border-radius: 4px; background: #232b38;
+  font: 13px ui-monospace, Consolas, monospace; }
+.editor-preview pre { padding: 10px 12px; overflow: auto; border-radius: 6px; background: #0e1116; }
+.editor-preview pre code { padding: 0; background: none; white-space: pre; }
+.editor-preview a { color: #9dc0ff; }
+.editor-preview blockquote { padding: 2px 12px; border-left: 3px solid #3a4658; color: #c4ccd8; }
+.editor-preview .callout { margin: .6em 0; padding: 8px 12px; border-left: 3px solid #3a66c4; border-radius: 4px;
+  background: #1d2a44; }
+.editor-preview .callout-title { margin: 0 0 .3em; }
+.editor-preview .wikilink { color: #b9a6ff; }
+.editor-preview .image { color: #aab3c2; font-style: italic; }
+.editor-preview table { border-collapse: collapse; }
+.editor-preview th, .editor-preview td { padding: 4px 10px; border: 1px solid #323c4b; }
+.editor-preview th { background: #1b212b; }
+.editor-preview hr { border: 0; border-top: 1px solid #323c4b; }
+.editor-preview summary { cursor: pointer; color: #aab3c2; }
+.editor-preview .preview-note { padding: 6px 10px; border-radius: 6px; background: #3a2a10; color: #f0b45a; }
 .editor-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px;
   border-top: 1px solid #262e3a; }
 .editor-state { flex: 1 1 14rem; margin: 0; color: #aab3c2; font-size: 13px; }
@@ -305,6 +339,299 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
 :root {{ --host-inset-bottom: 0px; }}
 html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
 body {{ padding-bottom: var(--host-inset-bottom); }}
+"""
+
+PREVIEW_SCRIPT = r"""
+  var PREVIEW_LIMIT = 200000;
+  var LINE_LIMIT = 4000;
+  var PREVIEW_PAUSE_MS = 150;
+  var TABLE_COLUMNS = 40;
+  var TABLE_ROWS = 1000;
+  var PUNCTUATION = "\\`*_{}[]()#+-.!|~<>&\"'";
+  var ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+  var HEADING = /^\s{0,3}(#{1,6})\s+(.*)$/;
+  var FENCE = /^\s{0,3}(`{3,}|~{3,})/;
+  var QUOTE = /^\s{0,3}>/;
+  var QUOTE_MARK = /^\s{0,3}>\s?/;
+  function esc(text) {
+    return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function isWord(ch) { return ch !== "" && /[A-Za-z0-9]/.test(ch); }
+  function linkAddress(raw) {
+    var first = raw.trim().split(/\s/)[0];
+    return /^(https?:\/\/|mailto:)\S+$/i.test(first) || /^#\S*$/.test(first) ? first : "";
+  }
+  function inline(text, depth, noLinks) {
+    if (text.length > LINE_LIMIT || depth > 3) return esc(text);
+    var out = "";
+    var run = "";
+    var i = 0;
+    var n = text.length;
+    var gone = {};
+    function put(html) {
+      if (run) { out += esc(run); run = ""; }
+      out += html;
+    }
+    function find(needle, from) {
+      if (gone[needle]) return -1;
+      var at = text.indexOf(needle, from);
+      if (at < 0) gone[needle] = true;
+      return at;
+    }
+    function linkAt(start) {
+      var close = find("]", start + 1);
+      if (close < 0 || text.charAt(close + 1) !== "(") return null;
+      var end = find(")", close + 2);
+      if (end < 0) return null;
+      return { label: text.slice(start + 1, close), url: text.slice(close + 2, end), end: end + 1 };
+    }
+    while (i < n) {
+      var c = text.charAt(i);
+      var next = text.charAt(i + 1);
+      var found;
+      if (c === "\\" && next !== "" && PUNCTUATION.indexOf(next) >= 0) { run += next; i += 2; continue; }
+      if (c === "`") {
+        var k = 1;
+        while (text.charAt(i + k) === "`") k++;
+        var ticks = text.slice(i, i + k);
+        var stop = find(ticks, i + k);
+        if (stop > i + k) { put("<code>" + esc(text.slice(i + k, stop).trim()) + "</code>"); i = stop + k; continue; }
+        run += ticks;
+        i += k;
+        continue;
+      }
+      if (c === "!" && next === "[") {
+        found = linkAt(i + 1);
+        if (found) { put('<span class="image">' + esc("[image: " + found.label + "]") + "</span>"); i = found.end; continue; }
+      }
+      if (c === "[") {
+        if (next === "[") {
+          var shut = find("]]", i + 2);
+          if (shut > 0) { put('<span class="wikilink">' + esc(text.slice(i, shut + 2)) + "</span>"); i = shut + 2; continue; }
+        }
+        found = noLinks ? null : linkAt(i);
+        if (found) {
+          var label = inline(found.label, depth + 1, true) || esc(found.url);
+          var address = linkAddress(found.url);
+          put(address ? '<a href="' + esc(address) + '" rel="noopener noreferrer" target="_blank">' + label + "</a>" : label);
+          i = found.end;
+          continue;
+        }
+      }
+      if (c === "*" || c === "_" || c === "~") {
+        var mark = c + c;
+        var intraword = c === "_" && isWord(text.charAt(i - 1));
+        if (next === c) {
+          var shutTwo = intraword ? -1 : find(mark, i + 2);
+          if (shutTwo > i + 2) {
+            var tag = c === "~" ? "del" : "strong";
+            put("<" + tag + ">" + inline(text.slice(i + 2, shutTwo), depth + 1, noLinks) + "</" + tag + ">");
+            i = shutTwo + 2;
+            continue;
+          }
+        } else if (c !== "~" && !intraword && !/\s/.test(next)) {
+          var shutOne = find(c, i + 1);
+          if (shutOne > i + 1 && !/\s/.test(text.charAt(shutOne - 1)) && !(c === "_" && isWord(text.charAt(shutOne + 1)))) {
+            put("<em>" + inline(text.slice(i + 1, shutOne), depth + 1, noLinks) + "</em>");
+            i = shutOne + 1;
+            continue;
+          }
+        }
+      }
+      run += c;
+      i++;
+    }
+    put("");
+    return out;
+  }
+  function cellsOf(line) {
+    var s = line.trim().replace(/\\\|/g, "\u0001");
+    if (s.charAt(0) === "|") s = s.slice(1);
+    if (s.charAt(s.length - 1) === "|") s = s.slice(0, -1);
+    return s.split("|").map(function (cell) { return cell.replace(/\u0001/g, "|").trim(); });
+  }
+  function isSeparator(line) {
+    if (line.indexOf("-") < 0) return false;
+    return cellsOf(line).every(function (cell) { return /^:?-+:?$/.test(cell); });
+  }
+  function tableAt(lines, p) {
+    return p + 1 < lines.length && lines[p].indexOf("|") >= 0 && isSeparator(lines[p + 1]) &&
+      cellsOf(lines[p]).length === cellsOf(lines[p + 1]).length;
+  }
+  function isRule(line) {
+    var s = line.replace(/\s+/g, "");
+    return s.length >= 3 && /^([-*_])\1+$/.test(s);
+  }
+  function startsBlock(line, depth) {
+    return FENCE.test(line) || HEADING.test(line) || isRule(line) || (depth < 5 && QUOTE.test(line)) || ITEM.test(line);
+  }
+  function nest(items, k, base, level) {
+    var ordered = items[k].ordered;
+    var tag = ordered ? "ol" : "ul";
+    var html = "<" + tag + ">";
+    while (k < items.length && items[k].indent >= base && !(items[k].indent === base && items[k].ordered !== ordered)) {
+      var item = items[k];
+      var li = "<li>" + inline(item.text, 0, false);
+      k++;
+      if (level < 6 && k < items.length && items[k].indent > item.indent) {
+        var inner = nest(items, k, items[k].indent, level + 1);
+        li += inner.html;
+        k = inner.next;
+      }
+      html += li + "</li>";
+    }
+    return { html: html + "</" + tag + ">", next: k };
+  }
+  function listAt(lines, p, depth) {
+    var items = [];
+    var n = lines.length;
+    while (p < n) {
+      var m = ITEM.exec(lines[p]);
+      if (m) {
+        items.push({ indent: m[1].replace(/\t/g, "    ").length, ordered: /\d/.test(m[2].charAt(0)), text: m[3] });
+        p++;
+      } else if (lines[p].trim() && items.length && !startsBlock(lines[p], depth)) {
+        items[items.length - 1].text += " " + lines[p].trim();
+        p++;
+      } else if (!lines[p].trim()) {
+        var q = p;
+        while (q < n && !lines[q].trim()) q++;
+        if (q < n && ITEM.test(lines[q])) p = q; else break;
+      } else break;
+    }
+    var html = "";
+    var k = 0;
+    while (k < items.length) {
+      var part = nest(items, k, items[k].indent, 0);
+      html += part.html;
+      k = part.next;
+    }
+    return { html: html, next: p };
+  }
+  function blocks(lines, depth) {
+    var out = "";
+    var p = 0;
+    var n = lines.length;
+    while (p < n) {
+      var line = lines[p];
+      if (!line.trim()) { p++; continue; }
+      var fence = FENCE.exec(line);
+      if (fence) {
+        var code = [];
+        var mark = fence[1];
+        p++;
+        while (p < n) {
+          var shut = lines[p].trim();
+          if (shut.length >= mark.length && shut.charAt(0) === mark.charAt(0) && shut.split(mark.charAt(0)).join("") === "") break;
+          code.push(lines[p]);
+          p++;
+        }
+        p++;
+        out += "<pre><code>" + esc(code.join("\n")) + "</code></pre>";
+        continue;
+      }
+      var heading = HEADING.exec(line);
+      if (heading) {
+        var title = heading[2].trim();
+        var cut = title.length;
+        while (cut > 0 && title.charAt(cut - 1) === "#") cut--;
+        if (cut < title.length && (cut === 0 || /\s/.test(title.charAt(cut - 1)))) title = title.slice(0, cut).trim();
+        out += "<h" + heading[1].length + ">" + inline(title, 0, false) + "</h" + heading[1].length + ">";
+        p++;
+        continue;
+      }
+      if (isRule(line)) { out += "<hr>"; p++; continue; }
+      if (depth < 5 && QUOTE.test(line)) {
+        var inner = [];
+        while (p < n && QUOTE.test(lines[p])) { inner.push(lines[p].replace(QUOTE_MARK, "")); p++; }
+        var callout = /^\[!([A-Za-z-]+)\][+-]?\s*(.*)$/.exec(inner[0]);
+        if (callout) {
+          out += '<div class="callout"><p class="callout-title"><strong>' + esc(callout[1]) + "</strong>" +
+            (callout[2] ? " " + inline(callout[2], 0, false) : "") + "</p>" + blocks(inner.slice(1), depth + 1) + "</div>";
+        } else {
+          out += "<blockquote>" + blocks(inner, depth + 1) + "</blockquote>";
+        }
+        continue;
+      }
+      if (ITEM.test(line)) {
+        var list = listAt(lines, p, depth);
+        out += list.html;
+        p = list.next;
+        continue;
+      }
+      if (tableAt(lines, p)) {
+        var head = cellsOf(line).slice(0, TABLE_COLUMNS);
+        var rows = "";
+        var shownRows = 0;
+        var skipped = 0;
+        p += 2;
+        while (p < n && lines[p].trim() && lines[p].indexOf("|") >= 0) {
+          if (shownRows < TABLE_ROWS) {
+            var cells = cellsOf(lines[p]);
+            rows += "<tr>";
+            for (var c = 0; c < head.length; c++) rows += "<td>" + inline(cells[c] || "", 1, false) + "</td>";
+            rows += "</tr>";
+            shownRows++;
+          } else skipped++;
+          p++;
+        }
+        out += "<table><thead><tr>" + head.map(function (cell) { return "<th>" + inline(cell, 1, false) + "</th>"; }).join("") +
+          "</tr></thead><tbody>" + rows + "</tbody></table>" +
+          (skipped ? '<p class="preview-note">' + skipped + " more table rows are not shown in the preview.</p>" : "");
+        continue;
+      }
+      var para = [line];
+      p++;
+      while (p < n && lines[p].trim() && !startsBlock(lines[p], depth) && !tableAt(lines, p)) { para.push(lines[p]); p++; }
+      out += "<p>" + para.map(function (text) { return inline(text, 0, false); }).join("<br>") + "</p>";
+    }
+    return out;
+  }
+  function renderPreview(source) {
+    var text = String(source);
+    var notes = [];
+    if (text.length > PREVIEW_LIMIT) {
+      notes.push("The preview shows the first " + PREVIEW_LIMIT + " of " + text.length + " characters.");
+      text = text.slice(0, PREVIEW_LIMIT);
+    }
+    var lines = text.replace(/^\ufeff/, "").split(/\r\n|\r|\n/);
+    var longLine = false;
+    lines = lines.map(function (line) {
+      if (line.length <= LINE_LIMIT) return line;
+      longLine = true;
+      return line.slice(0, LINE_LIMIT);
+    });
+    if (longLine) notes.push("Lines longer than " + LINE_LIMIT + " characters are cut in the preview.");
+    var html = notes.length ? '<p class="preview-note">' + esc(notes.join(" ")) + "</p>" : "";
+    if (lines.length && lines[0].trim() === "---") {
+      var end = 1;
+      while (end < lines.length && lines[end].trim() !== "---" && lines[end].trim() !== "...") end++;
+      if (end < lines.length) {
+        html += "<details><summary>Frontmatter</summary><pre>" + esc(lines.slice(1, end).join("\n")) + "</pre></details>";
+        lines = lines.slice(end + 1);
+      }
+    }
+    return html + blocks(lines, 0);
+  }
+  var previewTimers = {};
+  function previewArea(i) { return panel(i).querySelector(".editor-preview"); }
+  function drawPreview(i) {
+    var view = previewArea(i);
+    var box = recordBox(i);
+    if (!view || !box) return;
+    try { view.innerHTML = renderPreview(box.value); }
+    catch (failure) { view.textContent = "The preview could not be drawn. Your text is unchanged."; }
+  }
+  function schedulePreview(i) {
+    if (!previewArea(i) || typeof setTimeout !== "function") return;
+    if (typeof clearTimeout === "function") clearTimeout(previewTimers[i]);
+    previewTimers[i] = setTimeout(function () { drawPreview(i); }, PREVIEW_PAUSE_MS);
+  }
+  tabs.forEach(function (tab) {
+    var box = recordBox(tab.getAttribute("data-document"));
+    if (box && box.addEventListener) box.addEventListener("input", function () { schedulePreview(tab.getAttribute("data-document")); });
+  });
 """
 
 BAR_SCRIPT = r"""
@@ -588,6 +915,7 @@ BAR_SCRIPT = r"""
   var working = {};
   function recordArea(i) { return panel(i).querySelector(".editor"); }
   function recordBox(i) { return panel(i).querySelector(".editor textarea"); }
+__PREVIEW_SCRIPT__
   function recordSay(i, text, phase) {
     var line = panel(i).querySelector(".editor-state");
     if (!line) return;
@@ -598,6 +926,7 @@ BAR_SCRIPT = r"""
     var area = recordArea(i);
     if (area) area.hidden = !on;
     if (on) panel(i).setAttribute("data-editing", ""); else panel(i).removeAttribute("data-editing");
+    if (on) drawPreview(i);
   }
   function recordBusy(i, on) {
     working[i] = on;
@@ -828,7 +1157,7 @@ BAR_SCRIPT = r"""
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
-""".replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
+""".replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1128,8 +1457,12 @@ def _panel(document, question, selected, finished):
         f'<p class="aside" role="status"></p>'
         f'</div>'
         f'<div class="editor" hidden data-document="{position}">'
+        f'<div class="editor-panes">'
         f'<label><span class="sr">Markdown of this record</span>'
         f'<textarea spellcheck="false" data-document="{position}"></textarea></label>'
+        f'<div class="editor-preview" role="region" aria-label="Preview of this Markdown as it will read" '
+        f'tabindex="0" data-document="{position}"></div>'
+        f'</div>'
         f'<div class="editor-bar">'
         f'<button type="button" data-action="save-record" data-document="{position}">Save</button>'
         f'<button type="button" data-action="reload-record" data-document="{position}" '
