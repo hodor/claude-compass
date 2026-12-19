@@ -679,17 +679,38 @@ function filesOf(request) {
 // lowercase hex HMAC-SHA256 of the id keyed with the secret.
 const SERVE_FILE = "serve.json";
 const REQUEST_SUFFIX = ".request.json";
+const REVIEW_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const PROBE_MS = 3000;
+const COMPASS_FOLDER = ".compass/";
 
-// The paths a request may name for `path`: the path itself, and the same
-// document relative to the project when the Obsidian vault is the Compass
-// vault.
-function listedNames(dir, path) {
-  return dir === REVIEW_DIRS[0] ? [path, `.compass/${path}`] : [path];
+// The paths a request's `file` entries may name for the document at `path` of
+// the Obsidian vault, by the surface the request names. A page review's paths
+// are relative to the `.compass` folder, a VS Code or Cursor review's to the
+// project folder, any other review's to the Obsidian vault root. `dir` is the
+// review folder, which tells whether the vault is the Compass vault or the
+// project around it.
+function listedNames(dir, path, surface) {
+  const inCompass = dir === REVIEW_DIRS[0];
+  const fromProject = inCompass ? `${COMPASS_FOLDER}${path}` : path;
+  const fromCompass = inCompass ? path : path.startsWith(COMPASS_FOLDER) ? path.slice(COMPASS_FOLDER.length) : null;
+  if (surface === "web") return [fromCompass, fromProject.startsWith(COMPASS_FOLDER) ? fromProject : null].filter((n) => n !== null);
+  if (surface === "vscode" || surface === "cursor") return [fromProject];
+  return [path];
 }
 
-// The id of the newest open review in `dir` that lists one of `names`, else
-// null. Request files that cannot be read as a request are passed over.
-async function openReviewOf(adapter, dir, names) {
+// The documents a request lists: its `files` entries that name a path, else its
+// `file`. Backslashes are read as separators.
+function requestedPaths(request) {
+  const entries = Array.isArray(request.files) ? request.files : [];
+  let names = entries.filter((f) => f && typeof f.file === "string").map((f) => f.file);
+  if (names.length === 0 && typeof request.file === "string") names = [request.file];
+  return names.map((name) => name.replace(/\\/g, "/"));
+}
+
+// The id of the newest open review in `dir` that lists the document at `path`,
+// else null. Request files that cannot be read as a request, and those whose
+// name holds no valid review id, are passed over.
+async function openReviewOf(adapter, dir, path) {
   const { files } = await adapter.list(dir);
   const requests = files
     .map((full) => full.split("/").pop())
@@ -698,6 +719,7 @@ async function openReviewOf(adapter, dir, names) {
     .reverse();
   for (const name of requests) {
     const id = name.slice(0, -REQUEST_SUFFIX.length);
+    if (!REVIEW_ID.test(id)) continue;
     if (await adapter.exists(`${dir}/${id}.closed`)) continue;
     let request;
     try {
@@ -705,16 +727,16 @@ async function openReviewOf(adapter, dir, names) {
     } catch (_) {
       continue;
     }
-    const listed = request && Array.isArray(request.files) ? request.files : [];
-    const listedFiles = listed.map((f) => (f && typeof f.file === "string" ? f.file.replace(/\\/g, "/") : null));
-    if (listedFiles.some((f) => f !== null && names.includes(f))) return id;
+    if (!request || typeof request !== "object" || Array.isArray(request)) continue;
+    const names = listedNames(dir, path, request.surface);
+    if (requestedPaths(request).some((listed) => names.includes(listed))) return id;
   }
   return null;
 }
 
-// The address of review `id`'s bar from the contents of `serve.json`, or null
-// when they do not name a port and a secret.
-function barAddress(serveText, id) {
+// The `{port, secret}` of the service record text, or null when it does not
+// name a port and a secret.
+function serviceOf(serveText) {
   let info;
   try {
     info = JSON.parse(serveText);
@@ -723,15 +745,45 @@ function barAddress(serveText, id) {
   }
   if (!info || !Number.isInteger(info.port) || info.port <= 0 || info.port > 65535) return null;
   if (typeof info.secret !== "string" || !info.secret) return null;
-  const token = require("crypto").createHmac("sha256", Buffer.from(info.secret, "utf8")).update(id, "utf8").digest("hex");
-  return `http://127.0.0.1:${info.port}/r/${id}/${token}`;
+  return { port: info.port, secret: info.secret };
 }
 
-// Opens an address in the default browser.
-function openInBrowser(url) {
-  const electron = require("electron");
-  if (electron.shell && typeof electron.shell.openExternal === "function") electron.shell.openExternal(url);
-  else window.open(url);
+// The address of review `id`'s bar on `service`.
+function barAddress(service, id) {
+  const token = require("crypto").createHmac("sha256", Buffer.from(service.secret, "utf8")).update(id, "utf8").digest("hex");
+  return `http://127.0.0.1:${service.port}/r/${id}/${token}`;
+}
+
+// Whether something answers on the service's port.
+function serviceAnswers(service) {
+  return new Promise((resolve) => {
+    const request = require("http").get({ host: "127.0.0.1", port: service.port, path: "/ping", timeout: PROBE_MS }, (response) => {
+      response.resume();
+      resolve(true);
+    });
+    request.on("timeout", () => request.destroy());
+    request.on("error", () => resolve(false));
+  });
+}
+
+// Opens an address in the default browser; false when neither Electron's shell
+// nor the window opens it.
+async function openInBrowser(url) {
+  try {
+    const shell = require("electron").shell;
+    if (shell && typeof shell.openExternal === "function") {
+      await shell.openExternal(url);
+      return true;
+    }
+  } catch (_) {
+    // The window opens the address instead.
+  }
+  try {
+    window.open(url);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 class ViewPanelView extends ItemView {
@@ -2284,15 +2336,15 @@ class CompassReview extends Plugin {
     }
     for (const dir of REVIEW_DIRS) {
       if (!(await adapter.exists(dir))) continue;
-      const id = await openReviewOf(adapter, dir, listedNames(dir, file.path));
+      const id = await openReviewOf(adapter, dir, file.path);
       if (id === null) continue;
       const serve = `${dir}/${SERVE_FILE}`;
-      const address = (await adapter.exists(serve)) ? barAddress(await adapter.read(serve), id) : null;
-      if (address === null) {
+      const service = (await adapter.exists(serve)) ? serviceOf(await adapter.read(serve)) : null;
+      if (service === null || !(await serviceAnswers(service))) {
         new Notice("Compass Review: the review service is not running");
         return;
       }
-      openInBrowser(address);
+      if (!(await openInBrowser(barAddress(service, id)))) new Notice("Compass Review: the browser could not be opened");
       return;
     }
     new Notice("Compass Review: no open review lists this document");
