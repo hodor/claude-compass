@@ -39,12 +39,30 @@ DEFAULT_WIDTH = 1400
 DEFAULT_HEIGHT = 900
 DEFAULT_WAIT_MS = 300
 
-BROWSER_NAMES = ("chrome", "msedge", "microsoft-edge", "chromium")
+BROWSER_IMAGES = frozenset((
+    "chrome", "chrome.exe", "msedge", "msedge.exe", "chromium",
+    "chromium.exe", "chromium-browser", "google-chrome",
+    "google-chrome-stable", "microsoft-edge", "microsoft-edge-stable",
+    "google chrome", "microsoft edge", "chromium-browser.exe"))
+# Install folders under each Windows program-files variable.
+WINDOWS_BROWSER_FOLDERS = (
+    ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
+    ("PROGRAMFILES(X86)", "Google/Chrome/Application/chrome.exe"),
+    ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
+    ("PROGRAMFILES(X86)", "Microsoft/Edge/Application/msedge.exe"),
+    ("PROGRAMFILES", "Microsoft/Edge/Application/msedge.exe"),
+    ("LOCALAPPDATA", "Microsoft/Edge/Application/msedge.exe"),
+)
 WINDOWS_BROWSERS = (
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
     "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+)
+MACOS_BROWSERS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
 )
 PATH_BROWSERS = ("google-chrome", "google-chrome-stable", "chromium",
                  "chromium-browser", "chrome", "msedge", "microsoft-edge")
@@ -160,56 +178,148 @@ def clear_state(root):
 
 # ----- processes
 
-def read_process_name(pid):
-    """Lower-case image name of process `pid`, or None when it does not
-    exist."""
-    try:
-        if sys.platform == "win32":
-            done = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=15)
-            line = done.stdout.strip().splitlines()[0] if done.stdout.strip() \
-                else ""
-            if not line.startswith('"'):
-                return None
-            return line.split('","')[0].strip('"').lower()
-        done = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
-                              capture_output=True, text=True, timeout=15)
-        name = done.stdout.strip()
-        return Path(name).name.lower() if name else None
-    except (OSError, subprocess.SubprocessError):
+class LookupFailed(ShotError):
+    """The process table could not be read, so a process is neither known
+    to run nor known to be gone."""
+
+
+def parse_tasklist(done):
+    """Image name from a finished `tasklist` run, or None when it reports no
+    such process."""
+    if done.returncode != 0:
+        raise LookupFailed(f"tasklist failed: {done.stderr.strip()}")
+    lines = done.stdout.strip().splitlines()
+    if not lines or not lines[0].startswith('"'):
         return None
+    return lines[0].split('","')[0].strip('"').lower()
+
+
+def parse_ps(done):
+    """Image name from a finished `ps -p` run, or None when it reports no
+    such process (exit 1 with no output)."""
+    name = done.stdout.strip()
+    if done.returncode == 0 and name:
+        return Path(name).name.lower()
+    if done.returncode == 1 and not name:
+        return None
+    raise LookupFailed(f"ps failed with {done.returncode}: "
+                       f"{done.stderr.strip()}")
+
+
+def run_lookup(command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True,
+                              timeout=15)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LookupFailed(f"{command[0]} could not run: {error}") from error
+
+
+def read_process_name(pid):
+    """Lower-case image name of process `pid`, None when it is confirmed not
+    to exist; raises `LookupFailed` when the process table cannot be read."""
+    if sys.platform == "win32":
+        return parse_tasklist(run_lookup(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]))
+    return parse_ps(run_lookup(["ps", "-p", str(pid), "-o", "comm="]))
+
+
+def read_command_line(pid):
+    """The command line of process `pid`, or None when it does not exist."""
+    if sys.platform == "win32":
+        done = run_lookup([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            "(Get-CimInstance Win32_Process -Filter "
+            f"'ProcessId={int(pid)}').CommandLine"])
+        if done.returncode != 0:
+            raise LookupFailed(f"powershell failed: {done.stderr.strip()}")
+    else:
+        done = run_lookup(["ps", "-p", str(pid), "-o", "args="])
+        if done.returncode == 1 and not done.stdout.strip():
+            return None
+        if done.returncode != 0:
+            raise LookupFailed(f"ps failed with {done.returncode}")
+    return done.stdout.strip() or None
 
 
 def is_browser_name(name):
-    return bool(name) and any(word in name for word in BROWSER_NAMES)
+    """True for the image name of a Chrome, Edge or Chromium browser
+    process; helper programs such as chromedriver do not match."""
+    return bool(name) and name in BROWSER_IMAGES
 
 
-def terminate(pid):
-    """End process `pid` and its children."""
+def terminate(pid, force=False):
+    """End process `pid` and its children; `force` kills where a plain
+    request to exit has failed (taskkill always forces)."""
     try:
         if sys.platform == "win32":
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            capture_output=True, timeout=30)
         else:
+            sent = signal.SIGKILL if force else signal.SIGTERM
             try:
-                os.killpg(pid, signal.SIGTERM)
+                os.killpg(pid, sent)
             except (ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, sent)
     except (OSError, subprocess.SubprocessError):
         pass
 
 
 def wait_gone(pid, seconds):
+    """True once `pid` is confirmed gone within `seconds`; a failed lookup
+    counts as not gone."""
     deadline = time.time() + seconds
-    while time.time() < deadline:
-        if read_process_name(pid) is None:
-            return True
+    while True:
+        try:
+            if read_process_name(pid) is None:
+                return True
+        except LookupFailed:
+            pass
+        if time.time() >= deadline:
+            return False
         time.sleep(0.2)
-    return read_process_name(pid) is None
+
+
+def end_process(pid):
+    """End process `pid`, asking first and forcing second; raises
+    `ShotError` when it still runs afterwards."""
+    for force in (False, True):
+        terminate(pid, force)
+        if wait_gone(pid, STOP_TIMEOUT):
+            return
+    raise ShotError(f"browser process {pid} did not exit; its record is "
+                    "kept so `compass shot --stop` can try again")
+
+
+def classify_process(state):
+    """`"gone"` when the recorded pid no longer runs, `"ours"` when it is a
+    browser started with the recorded profile folder, else `"foreign"`: a
+    pid some other program now holds."""
+    name = read_process_name(state["pid"])
+    if name is None:
+        return "gone"
+    if not is_browser_name(name):
+        return "foreign"
+    command = read_command_line(state["pid"]) or ""
+    profile = str(state.get("profile") or "")
+    if profile and profile.lower() in command.lower():
+        return "ours"
+    return "foreign"
 
 
 # ----- browser
+
+def install_candidates():
+    """Install locations of Chrome and Edge on Windows and macOS."""
+    found = list(WINDOWS_BROWSERS)
+    for variable, tail in WINDOWS_BROWSER_FOLDERS:
+        base = os.environ.get(variable)
+        if base:
+            found.append(str(Path(base) / tail))
+    found.extend(MACOS_BROWSERS)
+    home = Path.home()
+    found.extend(str(home / name.lstrip("/")) for name in MACOS_BROWSERS)
+    return found
+
 
 def find_executable():
     """The Chrome or Edge to start: `COMPASS_SHOT_BROWSER`, else one on the
@@ -223,7 +333,7 @@ def find_executable():
         found = shutil.which(name)
         if found:
             return Path(found)
-    for candidate in WINDOWS_BROWSERS:
+    for candidate in install_candidates():
         if Path(candidate).is_file():
             return Path(candidate)
     raise ShotError("no Chrome or Edge found; set COMPASS_SHOT_BROWSER to "
@@ -290,16 +400,26 @@ def read_version(port):
         else None
 
 
+def owns_port(state):
+    """True when the profile folder of the recorded browser names the
+    recorded port, so the port belongs to the browser that wrote it."""
+    profile = state.get("profile")
+    return bool(profile) and read_port_file(profile) == state["port"]
+
+
 def is_alive(state):
-    return read_process_name(state["pid"]) is not None \
-        and read_version(state["port"]) is not None
+    """True when the recorded pid is a browser image, its profile names the
+    recorded port, and that port answers."""
+    return is_browser_name(read_process_name(state["pid"])) \
+        and owns_port(state) and read_version(state["port"]) is not None
 
 
 def discard(root, state):
-    """Forget the recorded browser, ending its process when it still runs."""
-    if is_browser_name(read_process_name(state["pid"])):
-        terminate(state["pid"])
-        wait_gone(state["pid"], STOP_TIMEOUT)
+    """Forget the recorded browser. Its process is ended only when it is a
+    browser started with the recorded profile; a failure to end it leaves
+    the record in place."""
+    if classify_process(state) == "ours":
+        end_process(state["pid"])
     clear_state(root)
 
 
@@ -321,11 +441,15 @@ def ensure_browser(root, launch=None, executable=None):
     deadline = time.time() + START_TIMEOUT
     port = None
     while port is None or read_version(port) is None:
-        if read_process_name(pid) is None:
+        try:
+            exited = read_process_name(pid) is None
+        except LookupFailed:
+            exited = False
+        if exited:
             raise ShotError("the browser exited before it listened; check "
                             f"that no other browser holds {profile}")
         if time.time() >= deadline:
-            terminate(pid)
+            end_process(pid)
             raise ShotError("the browser did not start listening within "
                             f"{START_TIMEOUT} seconds")
         time.sleep(0.2)
@@ -407,33 +531,47 @@ def take_shot(target, out, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
             state, started = ensure_browser(root, launch, executable)
             try:
                 tab = pick_tab(state)
-                if state.get("tab") != tab.get("id"):
-                    state["tab"] = tab.get("id")
-                    write_state(root, state)
                 png = capture(tab, target, width, height, wait_ms, full_page)
                 break
-            except (cdplib.CdpError, OSError):
+            except cdplib.CdpTransportError:
                 if started or attempt == 2:
                     raise
-                # The browser died between the liveness check and the
-                # capture; the next pass replaces it.
+                # The recorded browser stopped answering between the
+                # liveness check and the capture; the next pass replaces it.
                 discard(root, state)
+        remember_tab(root, state, tab)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(png)
     return {"out": str(out), "bytes": len(png), "pid": state["pid"],
             "port": state["port"], "started": started}
 
 
+def remember_tab(root, state, tab):
+    """Record the tab shots use, so the next call picks the same one. A
+    record that cannot be written costs only the memory of the tab."""
+    if state.get("tab") == tab.get("id"):
+        return
+    state["tab"] = tab.get("id")
+    try:
+        write_state(root, state)
+    except OSError:
+        pass
+
+
 def stop(root=None):
-    """End the shared browser. Returns the stopped pid, or None when none
-    was running."""
+    """End the shared browser. Returns the stopped pid, or None when no
+    recorded browser was running; a stale record is cleared. Raises
+    `ShotError`, keeping the record, when the process cannot be ended."""
     root = Path(root) if root else sessionslib.compass_home()
     with FileLock(get_lock_path(root)):
         state = read_state(root)
         if not state:
             return None
         pid = state["pid"]
-        info = read_version(state["port"])
+        if classify_process(state) != "ours":
+            clear_state(root)
+            return None
+        info = read_version(state["port"]) if owns_port(state) else None
         if info and info.get("webSocketDebuggerUrl"):
             try:
                 link = cdplib.Socket(info["webSocketDebuggerUrl"])
@@ -441,11 +579,9 @@ def stop(root=None):
                     link.call("Browser.close")
                 finally:
                     link.close()
-            except (cdplib.CdpError, OSError):
+            except cdplib.CdpError:
                 pass
-        if not wait_gone(pid, STOP_TIMEOUT) \
-                and is_browser_name(read_process_name(pid)):
-            terminate(pid)
-            wait_gone(pid, STOP_TIMEOUT)
+        if not wait_gone(pid, STOP_TIMEOUT):
+            end_process(pid)
         clear_state(root)
     return pid

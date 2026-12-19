@@ -47,6 +47,7 @@ class FakeBrowser:
         self.loading_polls = 0
         self.navigate_seconds = 0
         self.drop_next_socket = False
+        self.reply_text = None
         self.on_close = on_close
         self.active = 0
         self.max_active = 0
@@ -131,6 +132,10 @@ class FakeBrowser:
         body = self._read(handler, length)
         return bytes(b ^ mask[i % 4] for i, b in enumerate(body))
 
+    def _text_frame(self, text):
+        body = text.encode("utf-8")
+        return bytes([0x81, len(body)]) + body
+
     def _send(self, handler, message):
         body = json.dumps(message).encode("utf-8")
         if len(body) < 126:
@@ -161,6 +166,14 @@ class FakeBrowser:
                 request = json.loads(self._read_frame(handler).decode("utf-8"))
                 method, params = request["method"], request["params"]
                 self.calls.append((method, params))
+                if self.reply_text is not None:
+                    handler.wfile.write(self._text_frame(self.reply_text))
+                    handler.wfile.flush()
+                    continue
+                if method == "Page.navigate" and params["url"] == "http://":
+                    self._send(handler, {"id": request["id"], "error": {
+                        "message": "Cannot navigate to invalid URL"}})
+                    continue
                 if method == "Page.navigate":
                     self._send(handler, {"method": "Page.frameNavigated",
                                          "params": {}})
@@ -212,6 +225,8 @@ class World:
         self.root = root
         self.procs = {}
         self.terminated = []
+        self.forced = []
+        self.stubborn = None
         self.browsers = []
         self.launches = []
         self.port_files_seen = []
@@ -251,10 +266,19 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(shotlib, "read_process_name",
                         lambda pid: place.procs.get(pid))
 
-    def terminate(pid):
-        place.terminated.append(pid)
-        place.procs.pop(pid, None)
+    def read_command_line(pid):
+        if pid not in place.procs:
+            return None
+        profile = place.root / "shot-profile"
+        return f"{place.procs[pid]} --user-data-dir={profile}"
 
+    def terminate(pid, force=False):
+        place.terminated.append(pid)
+        place.forced.append(force)
+        if not place.stubborn or (force and place.stubborn == "soft"):
+            place.procs.pop(pid, None)
+
+    monkeypatch.setattr(shotlib, "read_command_line", read_command_line)
     monkeypatch.setattr(shotlib, "terminate", terminate)
     yield place
     for browser in place.browsers:
@@ -499,7 +523,7 @@ def test_stop_forgets_a_browser_whose_port_is_silent(world):
     result = world.take_shot()
     world.browsers[0].shutdown()
     world.procs.pop(result["pid"])
-    assert shotlib.stop(world.root) == result["pid"]
+    assert shotlib.stop(world.root) is None
     assert world.read_state() is None
 
 
@@ -604,6 +628,287 @@ def test_a_lock_error_that_is_not_contention_fails_at_once(
     assert "disk full" in str(caught.value)
 
 
+# ----- review findings
+
+def test_a_refused_command_leaves_the_healthy_browser_running(world):
+    first = world.take_shot()
+    with pytest.raises(cdplib.CdpCommandError) as caught:
+        world.take_shot(target="http://")
+    assert "invalid URL" in str(caught.value)
+    assert world.terminated == []
+    assert len(world.launches) == 1
+    again = world.take_shot()
+    assert again["started"] is False and again["pid"] == first["pid"]
+
+
+def test_a_refused_command_after_a_launch_block_still_names_the_url(
+        world, monkeypatch):
+    world.take_shot()
+    monkeypatch.setenv("COMPASS_NO_LAUNCH", str(world.root / "l.txt"))
+    with pytest.raises(cdplib.CdpCommandError):
+        shotlib.take_shot("http://", world.root / "o.png", root=world.root)
+    assert world.terminated == []
+
+
+def test_stop_does_not_close_a_browser_when_the_recorded_pid_is_gone(world):
+    result = world.take_shot()
+    world.procs.pop(result["pid"])
+    assert shotlib.stop(world.root) is None
+    assert "Browser.close" not in world.browsers[0].list_methods()
+    assert world.read_state() is None
+
+
+def test_stop_leaves_a_reused_pid_and_its_port_alone(world):
+    result = world.take_shot()
+    world.procs[result["pid"]] = "python.exe"
+    assert shotlib.stop(world.root) is None
+    assert "Browser.close" not in world.browsers[0].list_methods()
+    assert world.terminated == []
+
+
+def test_a_reused_pid_with_a_live_port_is_not_taken_for_the_browser(world):
+    first = world.take_shot()
+    world.procs[first["pid"]] = "python.exe"
+    second = world.take_shot()
+    assert second["started"] is True and second["pid"] != first["pid"]
+    assert world.terminated == []
+    assert "Browser.close" not in world.browsers[0].list_methods()
+
+
+def test_a_port_the_profile_does_not_name_is_not_taken_for_the_browser(world):
+    first = world.take_shot()
+    port_file = world.root / "shot-profile" / shotlib.PORT_FILE
+    port_file.write_text("1\n/devtools/browser/x\n", encoding="utf-8")
+    second = world.take_shot()
+    assert second["started"] is True
+    assert world.terminated == [first["pid"]]
+
+
+def test_a_helper_program_holding_the_pid_is_never_ended(world):
+    first = world.take_shot()
+    world.procs[first["pid"]] = "chromedriver.exe"
+    world.browsers[0].shutdown()
+    world.take_shot()
+    assert world.terminated == []
+
+
+def test_a_browser_image_without_our_profile_is_never_ended(
+        world, monkeypatch):
+    first = world.take_shot()
+    world.browsers[0].shutdown()
+    monkeypatch.setattr(shotlib, "read_command_line",
+                        lambda pid: "chrome.exe --user-data-dir=C:/other")
+    world.take_shot()
+    assert world.terminated == []
+    assert first["pid"] in world.procs
+
+
+def test_a_process_that_ignores_the_first_request_is_forced(
+        world, monkeypatch):
+    first = world.take_shot()
+    world.browsers[0].shutdown()
+    world.stubborn = "soft"
+    monkeypatch.setattr(shotlib, "STOP_TIMEOUT", 0.3)
+    second = world.take_shot()
+    assert second["started"] is True
+    assert world.terminated == [first["pid"]] * 2
+    assert world.forced == [False, True]
+
+
+def test_a_process_that_will_not_exit_keeps_its_record_and_blocks_a_restart(
+        world, monkeypatch):
+    first = world.take_shot()
+    world.browsers[0].shutdown()
+    world.stubborn = "always"
+    monkeypatch.setattr(shotlib, "STOP_TIMEOUT", 0.3)
+    with pytest.raises(shotlib.ShotError) as caught:
+        world.take_shot()
+    assert "did not exit" in str(caught.value)
+    assert len(world.launches) == 1
+    assert world.read_state()["pid"] == first["pid"]
+
+
+def test_stop_reports_failure_and_keeps_the_record_when_the_process_stays(
+        world, monkeypatch):
+    first = world.take_shot()
+    world.browsers[0].on_close = lambda browser: None
+    world.stubborn = "always"
+    monkeypatch.setattr(shotlib, "STOP_TIMEOUT", 0.3)
+    with pytest.raises(shotlib.ShotError):
+        shotlib.stop(world.root)
+    assert world.read_state()["pid"] == first["pid"]
+
+
+def test_a_state_file_that_cannot_be_written_does_not_end_a_healthy_browser(
+        world, monkeypatch):
+    first = world.take_shot()
+    world.browsers[0].pages[:] = [{"id": "fresh", "type": "page"}]
+
+    def refuse_write(root, state):
+        raise PermissionError("held by another program")
+
+    monkeypatch.setattr(shotlib, "write_state", refuse_write)
+    second = world.take_shot()
+    assert second["started"] is False and second["pid"] == first["pid"]
+    assert world.terminated == []
+    assert Path(second["out"]).read_bytes() == PNG
+
+
+def test_a_lookup_failure_during_start_is_not_read_as_an_exit(
+        world, monkeypatch):
+    real = shotlib.read_process_name
+    failures = iter([True, True, False])
+
+    def flaky(pid):
+        if next(failures, False):
+            raise shotlib.LookupFailed("ps could not run")
+        return real(pid)
+
+    monkeypatch.setattr(shotlib, "read_process_name", flaky)
+    assert world.take_shot()["started"] is True
+    assert world.terminated == []
+
+
+def test_a_failed_lookup_is_not_read_as_a_gone_process(monkeypatch):
+    def broken(pid):
+        raise shotlib.LookupFailed("ps could not run")
+
+    monkeypatch.setattr(shotlib, "read_process_name", broken)
+    assert shotlib.wait_gone(1, 0.3) is False
+
+
+def test_a_process_table_that_cannot_run_raises_instead_of_none(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("ps")
+
+    monkeypatch.setattr(shotlib.subprocess, "run", missing)
+    with pytest.raises(shotlib.LookupFailed):
+        shotlib.read_process_name(os.getpid())
+
+
+class Done:
+    def __init__(self, returncode, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def test_tasklist_output_is_a_name_or_a_confirmed_absence():
+    row = '"Chrome.exe","123","Console","1","50,000 K"\n'
+    assert shotlib.parse_tasklist(Done(0, row)) == "chrome.exe"
+    assert shotlib.parse_tasklist(
+        Done(0, "INFO: No tasks are running which match.\n")) is None
+    assert shotlib.parse_tasklist(Done(0, "")) is None
+    with pytest.raises(shotlib.LookupFailed):
+        shotlib.parse_tasklist(Done(1, "", "access denied"))
+
+
+def test_ps_output_is_a_name_or_a_confirmed_absence():
+    assert shotlib.parse_ps(Done(0, "/opt/google/chrome/chrome\n")) == "chrome"
+    assert shotlib.parse_ps(Done(1, "")) is None
+    with pytest.raises(shotlib.LookupFailed):
+        shotlib.parse_ps(Done(127, "", "not found"))
+    with pytest.raises(shotlib.LookupFailed):
+        shotlib.parse_ps(Done(1, "garbled", ""))
+
+
+@pytest.mark.parametrize("text", ["not json", "null", "[1, 2]", '"text"'])
+def test_a_reply_that_is_not_a_devtools_message_is_a_transport_error(
+        world, text):
+    world.take_shot()
+    browser = world.browsers[0]
+    browser.reply_text = text
+    link = cdplib.Socket(browser.describe(
+        browser.pages[0])["webSocketDebuggerUrl"])
+    try:
+        with pytest.raises(cdplib.CdpTransportError):
+            link.call("Page.navigate", {"url": "http://x/"})
+    finally:
+        link.close()
+
+
+def test_a_non_object_result_is_a_transport_error(world):
+    world.take_shot()
+    browser = world.browsers[0]
+    browser.reply_text = '{"id": 1, "result": [1]}'
+    link = cdplib.Socket(browser.describe(
+        browser.pages[0])["webSocketDebuggerUrl"])
+    try:
+        with pytest.raises(cdplib.CdpTransportError):
+            link.call("Page.navigate", {"url": "http://x/"})
+    finally:
+        link.close()
+
+
+def test_a_replaced_browser_that_speaks_nonsense_is_replaced_once(world):
+    world.take_shot()
+    world.browsers[0].reply_text = "not json"
+    result = world.take_shot()
+    assert result["started"] is True
+    assert len(world.launches) == 2
+
+
+@pytest.mark.parametrize("url", [
+    "ws://127.0.0.1:abc/devtools/page/x",
+    "ws://127.0.0.1:99999999/devtools/page/x",
+    "ws://nohost/devtools/page/x",
+    "ws://[::1/devtools/page/x",
+    "not a url",
+    "",
+])
+def test_a_malformed_devtools_address_is_a_transport_error(url):
+    with pytest.raises(cdplib.CdpTransportError):
+        cdplib.Socket(url)
+
+
+def test_stop_survives_a_malformed_browser_address(world, monkeypatch):
+    result = world.take_shot()
+    monkeypatch.setattr(shotlib, "read_version", lambda port: {
+        "Browser": "Chrome", "webSocketDebuggerUrl": "ws://127.0.0.1:abc/x"})
+    world.procs[result["pid"]] = "chrome.exe"
+    assert shotlib.stop(world.root) == result["pid"]
+    assert world.read_state() is None
+
+
+def test_chrome_in_the_per_user_folder_is_found(tmp_path, monkeypatch):
+    chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    chrome.parent.mkdir(parents=True)
+    chrome.write_bytes(b"")
+    monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
+    monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    monkeypatch.setattr(shotlib, "MACOS_BROWSERS", ())
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert shotlib.find_executable() == chrome
+
+
+def test_edge_in_the_per_user_folder_is_found(tmp_path, monkeypatch):
+    edge = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    edge.parent.mkdir(parents=True)
+    edge.write_bytes(b"")
+    monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
+    monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    monkeypatch.setattr(shotlib, "MACOS_BROWSERS", ())
+    monkeypatch.delenv("PROGRAMFILES", raising=False)
+    monkeypatch.delenv("PROGRAMFILES(X86)", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert shotlib.find_executable() == edge
+
+
+def test_a_macos_app_bundle_is_found(tmp_path, monkeypatch):
+    bundle = tmp_path / "Chrome.app" / "Contents" / "MacOS" / "Google Chrome"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"")
+    monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
+    monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    monkeypatch.setattr(shotlib, "MACOS_BROWSERS", (str(bundle),))
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        monkeypatch.delenv(variable, raising=False)
+    assert shotlib.find_executable() == bundle
+
+
 # ----- processes, browsers, ports
 
 def test_process_name_finds_this_process_and_misses_a_finished_one():
@@ -616,6 +921,10 @@ def test_process_name_finds_this_process_and_misses_a_finished_one():
 def test_browser_names_are_recognised():
     assert shotlib.is_browser_name("chrome.exe")
     assert shotlib.is_browser_name("msedge.exe")
+    assert shotlib.is_browser_name("google chrome")
+    assert not shotlib.is_browser_name("chromedriver.exe")
+    assert not shotlib.is_browser_name("chrome_crashpad_handler.exe")
+    assert not shotlib.is_browser_name("chromedriver")
     assert not shotlib.is_browser_name("python.exe")
     assert not shotlib.is_browser_name(None)
 
@@ -698,7 +1007,7 @@ def test_an_environment_browser_that_is_not_a_file_is_an_error(
 def test_no_browser_anywhere_is_an_error_naming_the_variable(monkeypatch):
     monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
     monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
-    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    monkeypatch.setattr(shotlib, "install_candidates", lambda: [])
     with pytest.raises(shotlib.ShotError) as caught:
         shotlib.find_executable()
     assert "COMPASS_SHOT_BROWSER" in str(caught.value)
@@ -919,7 +1228,7 @@ def test_a_missing_browser_does_not_hide_a_blocked_launch(
     monkeypatch.setenv("COMPASS_NO_LAUNCH", str(record))
     monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
     monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
-    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    monkeypatch.setattr(shotlib, "install_candidates", lambda: [])
     with pytest.raises(shotlib.LaunchBlocked):
         shotlib.take_shot("http://x/", tmp_path / "a.png",
                           root=tmp_path / "home")
