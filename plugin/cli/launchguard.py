@@ -7,6 +7,30 @@ test suite sets the variable for itself and for every process it starts.
 """
 
 import os
+import tempfile
+from pathlib import Path
+
+
+def _test_stand_in(program):
+    """True when `program` sits in the temporary folder, where a test keeps
+    the stand-in editor it launches; such a program opens no window."""
+    try:
+        return Path(str(program)).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def blocked_program(argv, what):
+    """`blocked(what)` for a launch that runs the argument list `argv` (or one
+    program); a test's stand-in in the temporary folder, or a Python script
+    there run by this interpreter, is never blocked."""
+    argv = [argv] if isinstance(argv, (str, os.PathLike)) else list(argv)
+    if os.environ.get("COMPASS_NO_LAUNCH") and argv:
+        if _test_stand_in(argv[0]):
+            return False
+        if len(argv) > 1 and Path(str(argv[0])).name.lower().startswith("python") and _test_stand_in(argv[1]):
+            return False
+    return blocked(what)
 
 
 def blocked(what):
