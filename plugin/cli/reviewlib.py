@@ -414,9 +414,10 @@ def editor_report(compass_vault):
     names it or a step only the human can take is waiting; one that the first
     review will install is `OK` when nothing names it. A `review_editor`
     naming no registered surface is a `FAIL`. A `review_editor` naming the
-    browser on a machine with no browser reads as no setting, and the detail
-    says the machine has no browser; with no Markdown editor to take the
-    reviews either, that is a `WARN`."""
+    browser on a machine with no browser reads as no setting. Whenever no
+    setting names the editor and the machine has no browser, the detail says
+    so; with no Markdown editor to take the reviews either, a `review_editor`
+    naming the browser is a `WARN`."""
     named = review_editor(compass_vault)
     where = f"set {EDITOR_SETTING} in .compass/meta/plugin.yaml"
     if named and review_surfaces.named(named) is None:
@@ -426,6 +427,7 @@ def editor_report(compass_vault):
     browserless = _lacks_browser(named)
     if browserless:
         named = None
+    reason = ", because this machine has no browser" if not named and not review_surfaces.web.find_browser() else ""
     chosen = selected_surface(compass_vault)
     if chosen is None:
         if browserless:
@@ -438,18 +440,16 @@ def editor_report(compass_vault):
     if ready:
         if named:
             return "OK", f"reviews open in {named} ({EDITOR_SETTING} in plugin.yaml)", None
-        if browserless:
-            return "OK", f"reviews open in {chosen.NAME}, because this machine has no browser", None
-        return "OK", f"reviews open in {chosen.NAME}", None
+        return "OK", f"reviews open in {chosen.NAME}{reason}", None
     source = f" ({EDITOR_SETTING} in plugin.yaml)" if named else ""
     step = pending_step(chosen, compass_vault)
     if step:
-        return "WARN", f"reviews are meant to open in {chosen.NAME}{source}, which is not set up yet", step
+        return "WARN", f"reviews are meant to open in {chosen.NAME}{source}{reason}, which is not set up yet", step
     if _installable(chosen, compass_vault):
         if named:
             return ("WARN", f"{EDITOR_SETTING} names {chosen.NAME}; its add-on is not installed yet and the first "
                     "review installs it", "run compass review --install to install it now")
-        return "OK", f"reviews open in {chosen.NAME}; its add-on installs on the first review", None
+        return "OK", f"reviews open in {chosen.NAME}{reason}; its add-on installs on the first review", None
     return ("WARN", f"{EDITOR_SETTING} names {chosen.NAME}, which is not set up; reviews are asked in the terminal",
             f"run compass review --install, or {where}")
 

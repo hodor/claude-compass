@@ -448,13 +448,26 @@ BAR_SCRIPT = r"""
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
 
 
+CONSOLE_BROWSERS = ("lynx", "w3m", "links", "elinks", "www-browser")
+
+
+def _is_console_browser(browser):
+    """True for a text-mode browser, which cannot render the review page and
+    holds the terminal until it exits."""
+    name = Path(str(getattr(browser, "name", "") or "")).name.lower()
+    if name.endswith(".exe"):
+        name = name[: -len(".exe")]
+    return name in CONSOLE_BROWSERS
+
+
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
-    such as a server or a container."""
+    such as a server or a container, or with only a text-mode browser."""
     try:
-        return webbrowser.get()
+        browser = webbrowser.get()
     except webbrowser.Error:
         return None
+    return None if _is_console_browser(browser) else browser
 
 
 def configuration(document):
@@ -530,19 +543,35 @@ def prepare(compass_vault):
     return f"the review service answers at {reviewserve.service_address(info)}"
 
 
+def _without_browser(compass_vault, detail):
+    """`("OK", detail, None)` on a machine with a browser. With none, the
+    detail names the browser as missing and the Markdown editor reviews open
+    in instead; the row is a `WARN` when no Markdown editor is ready or can be
+    installed on the first review."""
+    if find_browser():
+        return "OK", detail, None
+    status, editor_detail, _ = reviewlib.editor_report(compass_vault)
+    if status == "OK" and editor_detail.startswith("reviews open in"):
+        return "OK", f"{detail}; this machine has no browser, so {editor_detail}", None
+    return ("WARN", f"{detail}; this machine has no browser and no Markdown editor is ready, so reviews are "
+            "asked in the terminal", "install a browser, or set up a Markdown editor with `compass review --editor`")
+
+
 def doctor(compass_vault):
     """`(status, detail, fix)` for reviewing in the browser: OK with the service
     address while it answers, OK when no service was ever started (the first
     review starts one), WARN when `serve.json` names a service that does not
-    answer or does not hold the project's secret."""
+    answer or does not hold the project's secret. On a machine with no browser
+    the detail also says reviews open in the Markdown editor that takes them,
+    and the row is a WARN when no Markdown editor can."""
     import reviewserve
 
     info = reviewserve.read_info(compass_vault)
     if info is None:
-        return "OK", "starts with the first review", None
+        return _without_browser(compass_vault, "starts with the first review")
     address = reviewserve.service_address(info)
     if reviewserve.probe_service(info):
-        return "OK", f"the review service answers at {address}", None
+        return _without_browser(compass_vault, f"the review service answers at {address}")
     return ("WARN", f"serve.json names a service at {address} that does not answer or does not hold this "
             "project's secret", "run `compass review --serve`")
 
