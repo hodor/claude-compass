@@ -46,7 +46,7 @@ STAMP_SECONDS = 1.1  # a request id's stamp has a one second resolution
 
 
 def top_line(page):
-    found = re.search(r'<body[^>]*>\s*<header class="top">\s*<p class="review-state"([^>]*)>(.*?)</p>', page, re.DOTALL)
+    found = re.search(r'<body[^>]*>\s*(?:<div class="review-band".*?</div>\s*)?<header class="top">\s*<p class="review-state"([^>]*)>(.*?)</p>', page, re.DOTALL)
     return found.group(1), found.group(2)
 
 

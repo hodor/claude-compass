@@ -2225,7 +2225,7 @@ describe("layer: Send to Compass", () => {
     status({ state: "working", text: "Reading your notes", step: null, of: null });
     assert.equal(statusLine().getAttribute("data-state"), "working");
     const css = kit.descendants(ctx.doc.head || ctx.doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
-    assert.match(css, /\.cn-status\[data-state=working\]::before/);
+    assert.match(css, /\.cn-status\[data-state=working\] \.cn-status-mark/);
     assert.match(css, /animation:cn-spin/);
     assert.match(css, /@keyframes cn-spin/);
     status({ state: "done", text: "Ready for your review", step: null, of: null });
@@ -6831,5 +6831,17 @@ describe("layer: Compass working band and status mark", () => {
     }
     wkStatus(ctx, wkWorking());
     assert.match(kit.visibleText(wkAll(ctx, "cn-band")[0]), /Compass is working/);
+  });
+});
+
+describe("layer: Compass working band when the review closes", () => {
+  it("removes the band when the host reports the review finished while the status is working", () => {
+    /** Adversarial where: `finished` is handled apart from the status, so a review closed while Compass
+     *  reports working keeps its band moving over a page nothing works on. */
+    const ctx = startLayer();
+    wkStatus(ctx, wkWorking());
+    assert.equal(wkAll(ctx, "cn-band").length, 1);
+    ctx.layer.receive({ type: "finished" });
+    assert.equal(wkAll(ctx, "cn-band").length, 0, "the band stays on a finished review");
   });
 });
