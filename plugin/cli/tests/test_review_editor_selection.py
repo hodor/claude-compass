@@ -96,15 +96,17 @@ class Selection(un.Editors):
     def plugin_yaml(self):
         return self.vault / "meta" / "plugin.yaml"
 
-    def arrange(self, setting=None, commands=(), extension=False, obsidian="none"):
+    def arrange(self, setting=None, commands=(), extension=False, obsidian="none", prefers=False):
         """Put the project in one state: the `review_editor` line (None for no
-        line), the editor commands on the PATH, whether the editors list the
+        line), whether it holds `review_prefers: markdown`, the editor
+        commands on the PATH, whether the editors list the
         extension, and Obsidian's view of the project (`none`, `unlisted` for a
         `.obsidian/` Obsidian does not list, `listed` for one it lists with the
         plugin installed)."""
         self.plugin_yaml.parent.mkdir(parents=True, exist_ok=True)
         self.plugin_yaml.write_text("plugin:\n  name: compass\n  version: 0.30.0\n"
-                                    + (f"review_editor: {setting}\n" if setting else ""), encoding="utf-8")
+                                    + (f"review_editor: {setting}\n" if setting else "")
+                                    + ("review_prefers: markdown\n" if prefers else ""), encoding="utf-8")
         self.put_on_path(*commands)
         self.installed = [(vs.extension_id(), un.shipped_version())] if extension else []
         self.launched.clear()
@@ -203,7 +205,7 @@ class SharedRule(Selection):
         with self.fakes():
             for obsidian in ("none", "unlisted"):
                 with self.subTest(obsidian=obsidian):
-                    self.arrange(setting="obsidian", commands=("code",), extension=True, obsidian=obsidian)
+                    self.arrange(setting="obsidian", commands=("code",), extension=True, obsidian=obsidian, prefers=True)
                     status, detail, fix = reviewlib.editor_report(self.vault)
                     self.assertEqual(status, "WARN", detail)
                     found = STEP.match(fix or "")
@@ -465,7 +467,7 @@ class InstallStillCoversEveryEditor(Selection):
         `--install` to the selected editor, so a human cannot prepare a second
         editor."""
         with self.fakes():
-            self.arrange(setting="obsidian", commands=("code", "cursor"))
+            self.arrange(setting="obsidian", commands=("code", "cursor"), prefers=True)
             code, out, err = self.review("--install")
             self.assertEqual(code, 0, out + err)
             names = [line.split(":")[0] for line in out.splitlines()]
@@ -477,7 +479,7 @@ class InstallStillCoversEveryEditor(Selection):
         """Adversarial where: `--install --selected` installs into editors the
         project does not review in, or into none."""
         with self.fakes():
-            self.arrange(setting="cursor", commands=("code", "cursor"))
+            self.arrange(setting="cursor", commands=("code", "cursor"), prefers=True)
             code, out, err = self.review("--install", "--selected")
             self.assertEqual(code, 0, out + err)
             installs = [vs._stem(list(a)) for a, _ in self.launched if "--install-extension" in list(a)]

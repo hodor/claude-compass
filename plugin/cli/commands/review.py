@@ -139,15 +139,16 @@ The first stdout line is always one of:
   `requested <id> <file>`   the request went out
   `not configured: <why>`   nothing was sent; ask in the terminal instead
 
-The selected surface is the one `review_editor` names in the vault's
-`meta/plugin.yaml`; with no setting, the first surface ready without
-installing anything, else the first one that can be installed. The browser
-(`web`) is first in that order: a review of a document inside `.compass` opens
-in the browser unless the project names a Markdown editor; the line
-`review_prefers: markdown` in `plugin.yaml` records that a human chose it. A
-machine with no browser, even with `review_editor: web`, and a document outside `.compass`,
-which the browser cannot show, go to the first Markdown editor (Obsidian, VS
-Code, Cursor) that shows it, else print `not configured: <why>`. The selected
+The line `review_prefers: markdown` in the vault's `meta/plugin.yaml` records
+that a human chose a Markdown editor; it decides the selected surface, whatever
+`review_editor` says. With the line, a review goes to the Markdown editor
+`review_editor` names, else the first one ready without installing anything,
+else the first one that can be installed. Without it, a review of a document
+inside `.compass` opens in the browser (`web`). A machine with no browser,
+even with `review_editor: web`, and a document outside `.compass`, which the
+browser cannot show, go to the editor `review_editor` names, else the first
+Markdown editor (Obsidian, VS Code, Cursor) that shows it, else print
+`not configured: <why>`. The selected
 surface's add-on is checked, and installed when it can be, before a request is
 written; a check or install that fails prints `not configured: <why>`, with
 the step only the human can take when there is one.

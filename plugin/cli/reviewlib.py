@@ -223,6 +223,7 @@ PER_USER_EDITORS = ("vscode", "cursor")
 YAML_NULLS = ("null", "Null", "NULL", "~")
 _SETTING_LINE = re.compile(rf"^{EDITOR_SETTING}[ \t]*:[ \t]*(.*)$")
 _PREFERENCE_LINE = re.compile(rf"^{PREFERENCE_SETTING}[ \t]*:")
+_MARKDOWN_EDITOR_LINE = re.compile(rf"^{MARKDOWN_EDITOR_SETTING}[ \t]*:")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
 PROGRESS_STATES = ("working", "done")
 TOUR_STEP_SENTENCES = 2
@@ -279,11 +280,16 @@ def _plugin_setting(compass_vault, name):
     return _setting_value(data.decode("utf-8-sig", errors="replace"), name)
 
 
+def _lowered(value):
+    """`value` lower-cased: editor names are read without regard to case."""
+    return value.lower() if value else None
+
+
 def review_editor(compass_vault):
     """The surface name `review_editor` gives in the vault's
-    `meta/plugin.yaml`, or None when the file or the setting is missing or
-    unreadable."""
-    return _plugin_setting(compass_vault, EDITOR_SETTING)
+    `meta/plugin.yaml`, lower-cased, or None when the file or the setting is
+    missing or unreadable."""
+    return _lowered(_plugin_setting(compass_vault, EDITOR_SETTING))
 
 
 def prefers_markdown(compass_vault):
@@ -297,8 +303,7 @@ def markdown_editor(compass_vault):
     """The program `markdown_editor` names in the vault's `meta/plugin.yaml`
     for opening a record from a browser review, lower-cased, or None when the
     file or the setting is missing or unreadable."""
-    named = _plugin_setting(compass_vault, MARKDOWN_EDITOR_SETTING)
-    return named.lower() if named else None
+    return _lowered(_plugin_setting(compass_vault, MARKDOWN_EDITOR_SETTING))
 
 
 def _vault_of(document):
@@ -309,13 +314,6 @@ def _vault_of(document):
     except OSError:
         return None
     return next((parent for parent in parents if parent.name == ".compass"), None)
-
-
-def _ready_surface(probe):
-    """The first registered surface that can show `probe` as things stand,
-    installing nothing, or None."""
-    with review_surfaces.check_only():
-        return next((s for s in review_surfaces.SURFACES if s.configuration(probe)[0] is not None), None)
 
 
 def _installable(surface, compass_vault):
@@ -351,23 +349,55 @@ def _pick_resolvers(surface):
     return [surface] if surface else _order_browser_last()
 
 
+def _markdown_surfaces():
+    """The registered surfaces other than the browser, in registered order."""
+    return [s for s in review_surfaces.SURFACES if s.NAME != review_surfaces.web.NAME]
+
+
+def _first_ready(surfaces, probe):
+    """The first of `surfaces` that can show `probe` as things stand,
+    installing nothing, or None."""
+    with review_surfaces.check_only():
+        return next((s for s in surfaces if s.configuration(probe)[0] is not None), None)
+
+
 def selected_surface(compass_vault, probe=None):
     """The surface reviews of the vault go to, by one rule for delivery, the
-    automatic install and the doctor report: the surface `review_editor`
-    names; else the first registered surface that is ready without
-    installing anything (the browser leads the registered order, then the
-    Markdown editors); else the first one that can be installed. A `review_editor`
-    naming the browser on a machine with no browser is read as no setting,
-    which leaves the Markdown editors. None when the setting names no
+    automatic install and the doctor report. With `review_prefers: markdown`
+    in plugin.yaml it is a Markdown editor: the one `review_editor` names,
+    else the first one that is ready, else the first one that can be
+    installed, else the browser when the machine has one. Without that line it is the browser whenever the machine has
+    one and the document sits below a `.compass` folder, whatever
+    `review_editor` says; on a machine with no browser it is the Markdown
+    editor `review_editor` names, else the first one that is ready, else the
+    first one that can be installed. None when `review_editor` names no
     registered surface or nothing qualifies. `probe` is the document a
     surface is asked about; it defaults to the vault's `index.md`."""
     named = review_editor(compass_vault)
-    if named and not _lacks_browser(named):
-        return review_surfaces.named(named)
-    ready = _ready_surface(probe or Path(compass_vault) / "index.md")
+    chosen = review_surfaces.named(named) if named else None
+    if named and chosen is None:
+        return None
+    web = review_surfaces.web
+    probe = probe or Path(compass_vault) / "index.md"
+    markdown = _markdown_surfaces()
+    if prefers_markdown(compass_vault):
+        if chosen is not None and chosen.NAME != web.NAME:
+            return chosen
+        ready = _first_ready(markdown, probe)
+    else:
+        if chosen is not None and chosen.NAME == web.NAME and web.find_browser():
+            return chosen
+        ready = _first_ready([web] + markdown, probe)
+        if ready is web:
+            return web
+        if chosen is not None and chosen.NAME != web.NAME:
+            return chosen
     if ready is not None:
         return ready
-    return next((s for s in review_surfaces.SURFACES if _installable(s, compass_vault)), None)
+    installable = next((s for s in markdown if _installable(s, compass_vault)), None)
+    if installable is None and prefers_markdown(compass_vault) and web.find_browser():
+        return web
+    return installable
 
 
 def known_editors():
@@ -395,7 +425,7 @@ def choose(document):
             if context is not None:
                 return surface, context, None
             step = pending_step(surface, vault)
-            lead = f"{EDITOR_SETTING} names {surface.NAME}: " if named and not _lacks_browser(named) else ""
+            lead = f"{EDITOR_SETTING} names {surface.NAME}: " if named == surface.NAME else ""
             return None, None, lead + reason + (f"; {step}" if step else "")
     reasons = []
     for surface in _order_browser_last():
@@ -414,9 +444,9 @@ def editor_report(compass_vault):
     names it or a step only the human can take is waiting; one that the first
     review will install is `OK` when nothing names it. A `review_editor`
     naming no registered surface is a `FAIL`. A `review_editor` naming the
-    browser on a machine with no browser reads as no setting. Whenever no
-    setting names the editor and the machine has no browser, the detail says
-    so; with no Markdown editor to take the reviews either, a `review_editor`
+    browser on a machine with no browser reads as no setting. When no
+    setting and no `review_prefers: markdown` line names the editor and the
+    machine has no browser, the detail says so; with no Markdown editor to take the reviews either, a `review_editor`
     naming the browser is a `WARN`."""
     named = review_editor(compass_vault)
     where = f"set {EDITOR_SETTING} in .compass/meta/plugin.yaml"
@@ -425,9 +455,6 @@ def editor_report(compass_vault):
         return ("FAIL", f"{EDITOR_SETTING} names {named}, which is not a review editor (known: {known})",
                 f"{where} to one of: {known}")
     browserless = _lacks_browser(named)
-    if browserless:
-        named = None
-    reason = ", because this machine has no browser" if not named and not review_surfaces.web.find_browser() else ""
     chosen = selected_surface(compass_vault)
     if chosen is None:
         if browserless:
@@ -435,6 +462,10 @@ def editor_report(compass_vault):
                     "and no Markdown editor is set up; reviews are asked in the terminal",
                     f"install a browser, or {where}")
         return "OK", "no review editor is set up; reviews are asked in the terminal", None
+    named = named if chosen.NAME == named and not browserless else None
+    reason = ""
+    if not named and not prefers_markdown(compass_vault) and not review_surfaces.web.find_browser():
+        reason = ", because this machine has no browser"
     with review_surfaces.check_only():
         ready = chosen.configuration(Path(compass_vault) / "index.md")[0] is not None
     if ready:
@@ -493,6 +524,64 @@ def _with_setting(text, name):
     return bom + "".join(lines)
 
 
+def _replace_file(path, data):
+    """Write `data` to `path` whole: a temporary file in the same folder
+    moved over it, and removed when the move does not happen."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def to_web(compass_vault):
+    """Move a project that names a Markdown editor and holds no preference for
+    one to the browser. When `review_editor` in the vault's `meta/plugin.yaml`
+    names a registered Markdown editor and the file holds no
+    `review_prefers: markdown` line, the line becomes `review_editor: web` and
+    a `markdown_editor` line naming the old editor is written beside it unless
+    the file already has one, so Open on a review page opens the editor the
+    project had. Every other line, line ending, byte-order mark and the last
+    line's missing newline stay as they are. Returns the one line saying so;
+    None when the file is missing, names the browser, another name or none,
+    holds the preference, or was moved before."""
+    path = Path(compass_vault) / "meta" / "plugin.yaml"
+    try:
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    body = text[len(bom):]
+    if _setting_value(body, PREFERENCE_SETTING) == PREFERENCE_MARKDOWN:
+        return None
+    lines = re.findall(r"[^\n]*\n|[^\n]+", body)
+    at = next((i for i, line in enumerate(lines) if _SETTING_LINE.match(line.rstrip("\r\n"))), None)
+    if at is None:
+        return None
+    old = _lowered(_setting_value(lines[at].rstrip("\r\n"))) or ""
+    editor = review_surfaces.named(old)
+    if editor is None or editor.NAME == review_surfaces.web.NAME:
+        return None
+    newline = "\r\n" if "\r\n" in body else "\n"
+    ending = lines[at][len(lines[at].rstrip("\r\n")):]
+    lines[at] = f"{EDITOR_SETTING}: {review_surfaces.web.NAME}{ending}"
+    held = next((i for i, line in enumerate(lines) if _MARKDOWN_EDITOR_LINE.match(line.rstrip("\r\n"))), None)
+    if held is None:
+        lines[at] = lines[at] if ending else lines[at] + newline
+        lines.insert(at + 1, f"{MARKDOWN_EDITOR_SETTING}: {old}{ending}")
+    elif _setting_value(lines[held].rstrip("\r\n"), MARKDOWN_EDITOR_SETTING) is None:
+        held_ending = lines[held][len(lines[held].rstrip("\r\n")):]
+        lines[held] = f"{MARKDOWN_EDITOR_SETTING}: {old}{held_ending}"
+    data = (bom + "".join(lines)).encode("utf-8", errors="surrogateescape")
+    try:
+        _replace_file(path, data)
+    except OSError as exc:
+        return f"reviews could not be moved to your browser: {exc}"
+    return (f"reviews now open in your browser; the Markdown opens in {old} from the page; "
+            f"to review in {old} instead, run compass review --editor {old}")
+
+
 def set_editor(compass_vault, name):
     """Make `name` the vault's review editor: write the `review_editor` line
     in `meta/plugin.yaml` (with the `review_prefers: markdown` line for a
@@ -513,12 +602,7 @@ def set_editor(compass_vault, name):
     except FileNotFoundError:
         text = ""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_bytes(_with_setting(text, name).encode("utf-8", errors="surrogateescape"))
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    _replace_file(path, _with_setting(text, name).encode("utf-8", errors="surrogateescape"))
     lines = [f"{EDITOR_SETTING} set to {name} in {path}"]
     prepare = getattr(surface, "prepare", None)
     if prepare:
@@ -2334,7 +2418,9 @@ def send_round_open(request_path):
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):
-    """Run every surface's install; one `<name>: <what was done>` line each.
+    """Move a project that names a Markdown editor without the preference to
+    the browser (`to_web`, whose line leads the result), then run every
+    surface's install; one `<name>: <what was done>` line each.
     The line for an editor that installs its extension once per user says so.
     An `automatic` install, run by an update rather than asked for, installs a
     per-user editor's extension only when that editor is the vault's
@@ -2342,7 +2428,8 @@ def install(compass_vault, shipped_root=None, automatic=False, notable_only=Fals
     every project. `notable_only` leaves out the lines that report nothing to
     act on: a surface that installed nothing, and a surface whose `refresh`
     found every file current."""
-    lines = []
+    moved = to_web(compass_vault)
+    lines = [moved] if moved else []
     picked = selected_surface(compass_vault) if automatic else None
     for surface in review_surfaces.SURFACES:
         if automatic and surface.NAME in PER_USER_EDITORS and surface is not picked:
