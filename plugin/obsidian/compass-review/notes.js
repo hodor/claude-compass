@@ -67,10 +67,12 @@
 // Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea. A fieldset
 // with data-recommended="<value>" names its recommended choice; the toolbar's "Go with
 // recommended" sets that choice on every answer with no choice yet and says how many it set.
-// As the reader types or chooses, the layer posts answer { id, choice, text, rev },
-// choice being the chosen radio's value or null, always the whole answer; the
-// fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
-// on load and says Saving or Saved as the host's saved message arrives.
+// As the reader types or chooses, the answer widget saves its whole record and the layer posts
+// widget { record: { type, id, choice, text }, rev }, choice being the chosen radio's value or "-"
+// for none; the fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
+// and the record of saved.widgets on load and says Saving or Saved as the host's saved message
+// arrives. An element with data-widget="<type>" and data-answer-id (or data-widget-id) is made
+// into that type's widget the same way; its data-options holds the options of a choice.
 //
 // A finished review: the mount option `finished: true`, or the host message
 // { type: "finished" } sent to an open page, draws "Review finished", switches Send, the
@@ -78,7 +80,7 @@
 // more. The notes stay drawn and readable.
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, answer { id, choice, text, rev }, tour { seen, round },
+// { note, text }, widget { record, rev }, tour { seen, round },
 // move-accepted { note, card_id }.
 // Messages from the host: saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
@@ -914,12 +916,23 @@
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] a widget was not registered", e);
       }
     }
-    // The one path a widget saves through: its record goes to the host as a widget message.
-    const widgetHost = { doc, save: (record) => post({ type: "widget", record }) };
+    // The one path a widget saves through: its whole record goes to the host as a widget
+    // message with a rev, and the host answers saved { rev } once the review file holds it.
+    function saveWidget(record, view) {
+      rev += 1;
+      if (view) view.rev = rev;
+      post({ type: "widget", record, rev });
+      updateSaveState();
+    }
+
+    // The host a widget is made with: `element` is the markup the page already holds for it, if any.
+    function hostFor(element, view) {
+      return { doc, element: element || null, save: (record) => saveWidget(record, view) };
+    }
 
     // Draws the widget a saved record describes into `parent`; the record's type picks the factory.
     function addWidget(record, parent) {
-      const widget = widgets.create(record, widgetHost);
+      const widget = widgets.create(record, hostFor(null, null));
       widget.draw(parent);
       return widget;
     }
@@ -1241,13 +1254,6 @@
       return picked && nonEmptyString(picked.value) ? picked.value : null;
     }
 
-    function postAnswer(view) {
-      rev += 1;
-      view.rev = rev;
-      post({ type: "answer", id: view.id, choice: chosenOf(view), text: view.area.value, rev });
-      updateSaveState();
-    }
-
     // Sets the recommended choice (the fieldset's data-recommended) on every answer with no choice
     // yet; an answer that has a choice is left as it is. Returns how many it set.
     function goWithRecommended() {
@@ -1258,8 +1264,8 @@
         const want = view.set.getAttribute("data-recommended");
         const radio = nonEmptyString(want) ? view.radios.find((r) => r.value === want) : null;
         if (!radio) continue;
-        radio.checked = true;
-        postAnswer(view);
+        view.widget.restore({ ...view.widget.save(), choice: radio.value });
+        saveWidget(view.widget.save(), view);
         set += 1;
       }
       hintEl.textContent = set === 0
@@ -1269,28 +1275,57 @@
       return set;
     }
 
-    function startAnswers() {
+    function savedWidget(type, id) {
+      const held = Array.isArray(saved.widgets) ? saved.widgets : [];
+      return held.find((r) => isObject(r) && r.type === type && r.id === id) || null;
+    }
+
+    // The record a mount point starts from: the widget record the review file holds, the options the
+    // page lists for it, and the answer the file holds for its id (read through the fields the
+    // widget's type declares).
+    function startRecord(type, id, set) {
+      const record = { ...(savedWidget(type, id) || {}), type, id };
+      const declared = widgets.fields(type) || [];
+      let listed = null;
+      try {
+        listed = JSON.parse(set.getAttribute("data-options") || "null");
+      } catch (e) {
+        listed = null;
+      }
+      if (Array.isArray(listed) && declared.includes("options")) record.options = listed;
       const held = isObject(saved.answers) ? saved.answers : {};
-      const sets = root.querySelectorAll("[data-answer-id]");
+      const have = isObject(held[id]) ? held[id] : null;
+      if (have) {
+        if (declared.includes("choice")) record.choice = typeof have.choice === "string" ? have.choice : "-";
+        if (declared.includes("picked")) record.picked = typeof have.choice === "string" ? have.choice : null;
+        if (declared.includes("text") && typeof have.text === "string") record.text = have.text;
+      }
+      return { record, stored: !!have || !!savedWidget(type, id) };
+    }
+
+    // Every element the page marks as a widget or an answer is made into its widget, through the
+    // factory registered for its type: `data-widget` names the type, an answer fieldset
+    // (data-answer-id) is an answer.
+    function startAnswers() {
+      const sets = root.querySelectorAll("[data-answer-id], [data-widget]");
       for (let i = 0; i < sets.length; i++) {
         const set = sets[i];
-        const id = set.getAttribute("data-answer-id");
+        const id = set.getAttribute("data-answer-id") || set.getAttribute("data-widget-id");
+        const type = set.getAttribute("data-widget") || "answer";
         const area = set.querySelector("textarea");
-        if (!nonEmptyString(id) || !area || answerViews.has(id)) continue;
+        if (!nonEmptyString(id) || answerViews.has(id)) continue;
         const radios = Array.from(set.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio");
         const state = el("p", "answer-state");
         state.setAttribute("aria-live", "polite");
+        const view = { id, set, area, radios, state, rev: 0, stored: false, widget: null };
+        const start = startRecord(type, id, set);
+        view.stored = start.stored;
+        view.widget = widgets.create(start.record, hostFor(set, view));
+        view.widget.draw(set);
+        view.area = set.querySelector("textarea");
+        view.radios = Array.from(set.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio");
         set.appendChild(state);
-        const view = { id, set, area, radios, state, rev: 0, stored: false };
-        const have = isObject(held[id]) ? held[id] : null;
-        if (have) {
-          view.stored = true;
-          if (typeof have.text === "string") area.value = have.text;
-          for (const r of radios) r.checked = typeof have.choice === "string" && r.value === have.choice;
-        }
         answerViews.set(id, view);
-        area.addEventListener("input", () => postAnswer(view));
-        for (const r of radios) r.addEventListener("change", () => postAnswer(view));
       }
       if (Array.from(answerViews.values()).some((v) => nonEmptyString(v.set.getAttribute("data-recommended")))) {
         bar.insertBefore(recommendedBtn, sendBtn);
@@ -2280,7 +2315,7 @@
         for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
       }
       for (const view of answerViews.values()) {
-        view.area.disabled = true;
+        if (view.area) view.area.disabled = true;
         for (const r of view.radios) r.disabled = true;
       }
       hintEl.hidden = true;

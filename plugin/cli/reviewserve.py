@@ -832,8 +832,9 @@ class Handler(BaseHTTPRequestHandler):
             if (not isinstance(record, dict) or not isinstance(record.get("type"), str) or not record["type"].strip()
                     or not isinstance(record.get("id"), str) or not record["id"].strip()):
                 raise Refusal(400, "a widget message holds a record with a type and an id")
-            if "choice" in record and "text" in record and record["id"] in (page.fields or {}):
-                self.save_message(page, {"type": "answer", "id": record["id"], "choice": record["choice"] if record["choice"] != "-" else None,
+            word = record.get("choice", record.get("picked"))
+            if ("choice" in record or "picked" in record) and "text" in record and record["id"] in (page.fields or {}):
+                self.save_message(page, {"type": "answer", "id": record["id"], "choice": None if word == "-" else word,
                                          "text": record["text"]}, request_path, index)
             with page.lock:
                 try:

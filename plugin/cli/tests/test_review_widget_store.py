@@ -57,6 +57,18 @@ class WidgetStore(AnswerProject):
         self.assertNotIn("not-on-the-page", body["answers"])
         self.assertIn("verdict:not-on-the-page", body["widgets"])
 
+    def test_a_record_with_a_pick_is_written_as_the_answer_with_the_picked_id(self):
+        """Adversarial where: a choice widget's pick is kept only in `widgets`,
+        so the send reports no answer for a card the human answered."""
+        service = self.serve()
+        self.get_page(service)
+        record = {"type": "choice", "id": "q5", "options": [], "picked": "yes", "text": "because"}
+        self.assertEqual(self.post(service, widget_message(record))[0], 200)
+        answer = self.notes_body()["answers"]["q5"]
+        self.assertEqual((answer["choice"], answer["text"]), ("yes", "because"))
+        self.assertEqual(self.post(service, widget_message({**record, "picked": None}))[0], 200)
+        self.assertIsNone(self.notes_body()["answers"]["q5"]["choice"])
+
     def test_a_widget_message_without_a_type_or_an_id_is_refused_and_writes_nothing(self):
         """Adversarial where: a record with a blank type, a missing id, a number
         for a record or a list of records is stored under a key that collides

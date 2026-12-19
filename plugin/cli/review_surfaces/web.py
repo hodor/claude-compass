@@ -456,15 +456,31 @@ BAR_SCRIPT = r"""
       aside(i, result.status === 200 ? "Opened in your Markdown editor." : "Could not open the editor.");
     }).catch(function () { aside(i, "Could not open the editor."); });
   }
+  var asWidgets = !!(widgets && widgets.fields("done") && widgets.fields("verdict"));
   Array.prototype.forEach.call(document.querySelectorAll("[data-action]"), function (button) {
     var i = button.getAttribute("data-document");
     var action = button.getAttribute("data-action");
+    if (asWidgets && action !== "open") return;
     button.addEventListener("click", function () {
       if (action === "done") finish();
       else if (action === "open") open(i);
       else answer(i, action === "approve" ? "approved" : "changes");
     });
   });
+  if (asWidgets) {
+    widgets.create({ type: "done", id: "review" }, {
+      doc: document, element: doneButton, save: function (record) { if (record.done) finish(); }
+    }).draw(doneButton.parentNode);
+    Array.prototype.forEach.call(document.querySelectorAll("[role=tabpanel]"), function (section) {
+      var i = section.getAttribute("data-document");
+      widgets.create({ type: "verdict", id: i }, {
+        doc: document, element: section,
+        save: function (record) { answer(i, record.choice === "approve" ? "approved" : "changes"); }
+      }).draw(section);
+    });
+  }
+  var typesElement = document.querySelector("[data-widget-types]");
+  if (widgets && typesElement) typesElement.setAttribute("data-widget-types", widgets.types().join(" "));
   var startState = banner ? banner.getAttribute("data-state") : null;
   if (startState === "working" || startState === "preparing" ||
       (doneButton.disabled && !document.body.hasAttribute("data-finished"))) {

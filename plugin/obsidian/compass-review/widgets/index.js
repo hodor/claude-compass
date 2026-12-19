@@ -9,6 +9,10 @@
 // The module exports { builtIns }, a list of { type, factory }. In a page that loads it
 // as a script, the same list is appended to the global CompassWidgets.
 //
+// A host may hold `element`, markup the page already carries for the widget. A
+// widget that can use it binds to it, and its draw(parent) leaves the markup in
+// place and returns it, instead of building new elements.
+//
 // Types and their saved fields:
 //   note     { id, kind, text }              a note with its kind and words
 //   mark     { id, kind }                    a Good or Bad mark
@@ -58,18 +62,19 @@
   }
 
   // The factory for one type. `blank` holds each declared field's value before
-  // anything is restored; `view(doc, data, change)` draws the widget and returns
-  // { root, sync }: `change(patch)` merges a change and saves it, `sync()` shows
-  // `data` again after a restore.
+  // anything is restored; `view(doc, data, change, element)` draws the widget and
+  // returns { root, sync, adopted }: `change(patch)` merges a change and saves it,
+  // `sync()` shows `data` again after a restore, `adopted` is true when the view
+  // bound to the host's `element` and drew nothing new.
   function widgetOf(type, blank, view) {
     return function factory(host) {
       const data = copy(blank);
       let shown = null;
       const widget = {
         draw(parent) {
-          shown = view(host.doc, data, change);
+          shown = view(host.doc, data, change, host.element || null);
           shown.sync();
-          parent.appendChild(shown.root);
+          if (!shown.adopted) parent.appendChild(shown.root);
           return shown.root;
         },
         state() {
@@ -100,6 +105,23 @@
   const WAITING = { name: "waiting", fields: ["id", "choice", "text"] };
   const VERDICT = { name: "verdict", fields: ["id", "choice", "text"] };
   const DONE = { name: "done", fields: ["id", "done"] };
+
+  // The two answer buttons and the note field of a document's panel on the review bar.
+  function adoptVerdict(data, change, element) {
+    const approve = element.querySelector("[data-action=approve]");
+    const changes = element.querySelector("[data-action=changes]");
+    const area = element.querySelector("textarea");
+    if (!approve || !changes || !area) return null;
+    approve.addEventListener("click", () => change({ choice: "approve", text: area.value }));
+    changes.addEventListener("click", () => change({ choice: "changes", text: area.value }));
+    return { root: element, adopted: true, sync() {} };
+  }
+
+  const verdictWords = wordsView(VERDICT, ["approve", "changes"], "Verdict");
+
+  function verdictView(doc, data, change, element) {
+    return (element && adoptVerdict(data, change, element)) || verdictWords(doc, data, change, null);
+  }
 
   function noteView(doc, data, change) {
     const rootEl = make(doc, "div", "cw-note");
@@ -143,7 +165,10 @@
   // One word chosen from a short list, and a text field. The list is the
   // type's own words; a saved word outside it is listed too, so it shows.
   function wordsView(widgetType, words, label) {
-    return function (doc, data, change) {
+    return function (doc, data, change, element) {
+      const radios = element ? Array.from(element.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio") : [];
+      const area = element ? element.querySelector("textarea") : null;
+      if (area && radios.length) return adoptWords(data, change, element, radios, area);
       const rootEl = make(doc, "div", "cw-" + widgetType.name);
       rootEl.setAttribute("data-widget", widgetType.name);
       const group = make(doc, "div", "cw-choices");
@@ -176,6 +201,20 @@
     };
   }
 
+  // The answer markup a page carries: radio inputs and one textarea.
+  function adoptWords(data, change, element, radios, area) {
+    for (const r of radios) r.addEventListener("change", () => change({ choice: r.value }));
+    area.addEventListener("input", () => change({ text: area.value }));
+    return {
+      root: element,
+      adopted: true,
+      sync() {
+        for (const r of radios) r.checked = r.value === data.choice;
+        area.value = data.text;
+      },
+    };
+  }
+
   function optionBody(doc, option) {
     const label = typeof option.label === "string" ? option.label : "";
     if (option.kind === "picture" || option.kind === "video") {
@@ -194,8 +233,11 @@
     return make(doc, "span", "cw-words", typeof option.text === "string" ? option.text : label);
   }
 
-  function choiceView(doc, data, change) {
-    const rootEl = make(doc, "div", "cw-choice");
+  function choiceView(doc, data, change, element) {
+    const rootEl = element || make(doc, "div", "cw-choice");
+    if (element) {
+      for (const child of Array.from(element.childNodes)) if (child.localName !== "legend") element.removeChild(child);
+    }
     rootEl.setAttribute("data-widget", CHOICE.name);
     const group = make(doc, "div", "cw-options");
     group.setAttribute("role", "radiogroup");
@@ -208,6 +250,7 @@
     }
     return {
       root: rootEl,
+      adopted: !!element,
       sync() {
         group.replaceChildren();
         for (const option of Array.isArray(data.options) ? data.options : []) {
@@ -225,7 +268,11 @@
     };
   }
 
-  function doneView(doc, data, change) {
+  function doneView(doc, data, change, element) {
+    if (element) {
+      element.addEventListener("click", () => change({ done: true }));
+      return { root: element, adopted: true, sync() {} };
+    }
     const b = make(doc, "button", "cw-done", "Done");
     b.setAttribute("type", "button");
     b.setAttribute("data-widget", DONE.name);
@@ -245,7 +292,7 @@
     { type: ANSWER, factory: widgetOf(ANSWER, { id: "", choice: "-", text: "" }, wordsView(ANSWER, ["Yes", "No", "Not sure"], "Answer")) },
     { type: CHOICE, factory: widgetOf(CHOICE, { id: "", options: [], picked: null, text: "" }, choiceView) },
     { type: WAITING, factory: widgetOf(WAITING, { id: "", choice: "-", text: "" }, wordsView(WAITING, ["Right", "Wrong", "Not sure"], "Status")) },
-    { type: VERDICT, factory: widgetOf(VERDICT, { id: "", choice: "-", text: "" }, wordsView(VERDICT, ["approve", "changes"], "Verdict")) },
+    { type: VERDICT, factory: widgetOf(VERDICT, { id: "", choice: "-", text: "" }, verdictView) },
     { type: DONE, factory: widgetOf(DONE, { id: "", done: false }, doneView) },
   ];
 });

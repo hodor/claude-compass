@@ -4805,9 +4805,10 @@ describe("notes list: post-build defects", () => {
 // ---- answers on questions and guesses ----
 // Contract: the page holds, for each answer, a fieldset with data-answer-id="<id>"
 // that has radio inputs (a value each) and one textarea. The layer posts
-// { type: "answer", id, choice, text } (choice null when none is chosen) as the
-// reader types or chooses, carrying the whole answer each time, and draws the
-// answers of `saved.answers` ({ id: { choice, text, about, at } }) into the fields.
+// { type: "widget", record: { type: "answer", id, choice, text }, rev } (choice "-" when
+// none is chosen) as the reader types or chooses, carrying the whole answer each time, and
+// draws the answers of `saved.answers` ({ id: { choice, text, about, at } }) into the
+// fields. The widgets come from the mount option `widgets`.
 function answerField(doc, id, choices) {
   const set = doc.createElement("fieldset");
   set.setAttribute("data-answer-id", id);
@@ -4838,7 +4839,7 @@ function startAnswerLayer(saved = {}) {
   const clock = kit.makeClock(T0, 1000);
   const host = kit.makeHost();
   const page = layerPage();
-  const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+  const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, widgets: require("../compass-review/widgets/index.js").builtIns });
   return { doc, root, host, layer };
 }
 const answerSet = (ctx, id) => ctx.doc.querySelectorAll("[data-answer-id]").find((e) => e.getAttribute("data-answer-id") === id);
@@ -4850,7 +4851,10 @@ function chooseRadio(ctx, id, value) {
   for (const type of ["click", "input", "change"]) picked.dispatchEvent({ type, bubbles: true });
 }
 const typeInto = (ctx, id, text) => kit.type(answerSet(ctx, id).querySelector("textarea"), text);
-const lastAnswer = (ctx, id) => ctx.host.of("answer").filter((m) => m.id === id).pop();
+const lastAnswer = (ctx, id) => {
+  const sent = ctx.host.of("widget").filter((m) => m.record.id === id).pop();
+  return sent && { ...sent.record };
+};
 
 describe("layer: answers on questions and guesses", () => {
   it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
@@ -4862,7 +4866,7 @@ describe("layer: answers on questions and guesses", () => {
     let m = lastAnswer(ctx, "q1");
     assert.equal(m.type, "answer");
     assert.equal(m.text, "first\nline \"quoted\" na\u00efve");
-    assert.ok(m.choice === null || m.choice === "" || m.choice === undefined, `choice ${m.choice}`);
+    assert.ok(m.choice === "-" || m.choice === "" || m.choice === undefined, `choice ${m.choice}`);
     chooseRadio(ctx, "q1", "no");
     m = lastAnswer(ctx, "q1");
     assert.equal(m.choice, "no");
@@ -4894,7 +4898,7 @@ describe("layer: answers on questions and guesses", () => {
     assert.equal(answerSet(ctx, "q1").querySelector("textarea").value, "stored\nwords \"q\"");
     assert.deepEqual(radiosOf(answerSet(ctx, "q1.g1")).map((r) => !!r.checked), [false, false, false]);
     assert.equal(answerSet(ctx, "q1.g1").querySelector("textarea").value, "only text");
-    assert.deepEqual(ctx.host.of("answer"), []);
+    assert.deepEqual(ctx.host.of("widget"), []);
     typeInto(ctx, "q1", "stored words, more");
     assert.deepEqual([lastAnswer(ctx, "q1").choice, lastAnswer(ctx, "q1").text], ["yes", "stored words, more"]);
   });
@@ -5022,7 +5026,7 @@ describe("layer: a finished review, answers and tour", () => {
       typeInto(ctx, "q1", "late words");
       chooseRadio(ctx, "q1.g1", "wrong");
       typeInto(ctx, "q1.g1", "late guess");
-      assert.deepEqual(ctx.host.of("answer"), [], `${name}: an answer was posted`);
+      assert.deepEqual(ctx.host.of("widget"), [], `${name}: an answer was posted`);
     }
   });
 
@@ -5038,7 +5042,7 @@ describe("layer: a finished review, answers and tour", () => {
     ctx.layer.receive({ type: "tour", steps });
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready for your review", step: null, of: null } });
     assert.match(pageText(ctx), /step 1 of 2/i, "the tour did not start");
-    const postedBefore = ["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length);
+    const postedBefore = ["notes", "send", "draft", "tour", "answer", "widget"].map((t) => ctx.host.of(t).length);
     ctx.layer.receive({ type: "finished" });
     assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "the tour is still on the page");
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready again", step: null, of: null } });
@@ -5047,7 +5051,7 @@ describe("layer: a finished review, answers and tour", () => {
     assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "a later status or tour started the tour again");
     assert.ok(isOff(sendButton(ctx)), "Send is on again");
     assert.ok(pageText(ctx).includes("Review finished"));
-    assert.deepEqual(["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length), postedBefore, "something was posted after the finish");
+    assert.deepEqual(["notes", "send", "draft", "tour", "answer", "widget"].map((t) => ctx.host.of(t).length), postedBefore, "something was posted after the finish");
   });
 });
 
@@ -6289,7 +6293,7 @@ describe("layer: Go with recommended", () => {
     const clock = kit.makeClock(T0, 1000);
     const host = kit.makeHost();
     const page = layerPage();
-    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, widgets: require("../compass-review/widgets/index.js").builtIns });
     return { doc, root, host, layer };
   }
   const chosen = (ctx, id) => { const r = radiosOf(answerSet(ctx, id)).find((e) => e.checked); return r ? r.value : null; };
@@ -6308,9 +6312,9 @@ describe("layer: Go with recommended", () => {
     assert.deepEqual([lastAnswer(ctx, "q1.g1").choice, lastAnswer(ctx, "q2").choice], ["right", "a"]);
     assert.equal(lastAnswer(ctx, "q3"), undefined, "an answer with no recommendation is not touched");
     assert.ok(pageText(ctx).includes("Set 2 answers"), pageText(ctx));
-    const posts = ctx.host.of("answer").length;
+    const posts = ctx.host.of("widget").length;
     button.click();
-    assert.equal(ctx.host.of("answer").length, posts, "a second press sets nothing");
+    assert.equal(ctx.host.of("widget").length, posts, "a second press sets nothing");
     assert.ok(pageText(ctx).includes("Nothing to set"));
   });
 
