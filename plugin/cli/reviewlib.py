@@ -300,8 +300,9 @@ def review_editor(compass_vault):
 def prefers_markdown(compass_vault):
     """True when the vault's `meta/plugin.yaml` holds the top-level line
     `review_prefers: markdown`: the project's human asked for a Markdown
-    editor, as `compass review --editor` records for a Markdown editor."""
-    return _plugin_setting(compass_vault, PREFERENCE_SETTING) == PREFERENCE_MARKDOWN
+    editor, as `compass review --editor` records for a Markdown editor. The
+    value is read in any letter case."""
+    return _lowered(_plugin_setting(compass_vault, PREFERENCE_SETTING)) == PREFERENCE_MARKDOWN
 
 
 def markdown_editor(compass_vault):

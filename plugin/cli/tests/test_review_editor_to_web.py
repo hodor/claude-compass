@@ -303,3 +303,15 @@ class PreferenceDecides(sel.Selection):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_preference_line_written_by_hand_in_any_letter_case_is_read(tmp_path):
+    """A `review_prefers: Markdown` line typed by hand keeps the project on
+    its Markdown editor, as the lowercase line `--editor` writes does."""
+    import reviewlib
+
+    meta = tmp_path / ".compass" / "meta"
+    meta.mkdir(parents=True)
+    for value in ("Markdown", "MARKDOWN", "markdown"):
+        (meta / "plugin.yaml").write_text(f"review_editor: obsidian\nreview_prefers: {value}\n", encoding="utf-8")
+        assert reviewlib.prefers_markdown(tmp_path / ".compass"), value
