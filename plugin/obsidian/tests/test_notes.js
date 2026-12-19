@@ -6833,3 +6833,15 @@ describe("layer: Compass working band and status mark", () => {
     assert.match(kit.visibleText(wkAll(ctx, "cn-band")[0]), /Compass is working/);
   });
 });
+
+describe("layer: Compass working band when the review closes", () => {
+  it("removes the band when the host reports the review finished while the status is working", () => {
+    /** Adversarial where: `finished` is handled apart from the status, so a review closed while Compass
+     *  reports working keeps its band moving over a page nothing works on. */
+    const ctx = startLayer();
+    wkStatus(ctx, wkWorking());
+    assert.equal(wkAll(ctx, "cn-band").length, 1);
+    ctx.layer.receive({ type: "finished" });
+    assert.equal(wkAll(ctx, "cn-band").length, 0, "the band stays on a finished review");
+  });
+});
