@@ -22,6 +22,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import review_surfaces  # noqa: E402
+import reviewlib  # noqa: E402
 import reviewserve  # noqa: E402
 import test_review_editor_to_web as tw  # noqa: E402
 import test_review_web_first as wf  # noqa: E402
@@ -132,6 +134,40 @@ class BrowserlessDoctorRow(wf.WebFirst):
                     self.assertEqual((status, fix), ("OK", None), detail)
                     self.assertIn("no browser", detail)
                     self.assertIn(name, detail)
+
+
+class MovedProjectKeepsItsEditor(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.vault = self.tmp / ".compass"
+        (self.vault / "meta").mkdir(parents=True)
+        self.path = self.vault / "meta" / "plugin.yaml"
+
+    def test_an_empty_markdown_editor_value_is_unset_and_gets_the_old_editor(self):
+        """Adversarial where: a `markdown_editor` line holding nothing, `null`
+        or `~` counts as set, so the move loses the old editor while the
+        notice says the Markdown opens in it; or the line is added a second
+        time."""
+        for label, held in (("null", "null"), ("tilde", "~"), ("blank", ""), ("empty quotes", '""')):
+            with self.subTest(label):
+                self.path.write_bytes(f"review_editor: obsidian\nmarkdown_editor: {held}\nz: 1\n".encode())
+                self.assertEqual(reviewlib.to_web(self.vault), tw.change_line("obsidian"))
+                self.assertEqual(reviewlib.markdown_editor(self.vault), "obsidian")
+                self.assertEqual(self.path.read_bytes(),
+                                 b"review_editor: web\nmarkdown_editor: obsidian\nz: 1\n")
+
+    def test_editor_names_are_read_without_regard_to_case_everywhere(self):
+        """Adversarial where: `review_editor: Obsidian` moves to the browser
+        in `to_web` but the selection and the doctor row see an unknown
+        editor, or the kept `markdown_editor` keeps its capitals."""
+        self.path.write_bytes(b"review_editor: VSCode\nmarkdown_editor: Cursor\n")
+        self.assertEqual(reviewlib.review_editor(self.vault), "vscode")
+        self.assertEqual(reviewlib.markdown_editor(self.vault), "cursor")
+        self.assertIsNotNone(review_surfaces.named(reviewlib.review_editor(self.vault)))
+        self.assertNotEqual(reviewlib.editor_report(self.vault)[0], "FAIL")
+        self.assertEqual(reviewlib.to_web(self.vault), tw.change_line("vscode"))
+        self.assertEqual(self.path.read_bytes(), b"review_editor: web\nmarkdown_editor: Cursor\n")
 
 
 def reviewlib_report(vault):

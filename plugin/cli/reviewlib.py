@@ -280,11 +280,16 @@ def _plugin_setting(compass_vault, name):
     return _setting_value(data.decode("utf-8-sig", errors="replace"), name)
 
 
+def _lowered(value):
+    """`value` lower-cased: editor names are read without regard to case."""
+    return value.lower() if value else None
+
+
 def review_editor(compass_vault):
     """The surface name `review_editor` gives in the vault's
-    `meta/plugin.yaml`, or None when the file or the setting is missing or
-    unreadable."""
-    return _plugin_setting(compass_vault, EDITOR_SETTING)
+    `meta/plugin.yaml`, lower-cased, or None when the file or the setting is
+    missing or unreadable."""
+    return _lowered(_plugin_setting(compass_vault, EDITOR_SETTING))
 
 
 def prefers_markdown(compass_vault):
@@ -298,8 +303,7 @@ def markdown_editor(compass_vault):
     """The program `markdown_editor` names in the vault's `meta/plugin.yaml`
     for opening a record from a browser review, lower-cased, or None when the
     file or the setting is missing or unreadable."""
-    named = _plugin_setting(compass_vault, MARKDOWN_EDITOR_SETTING)
-    return named.lower() if named else None
+    return _lowered(_plugin_setting(compass_vault, MARKDOWN_EDITOR_SETTING))
 
 
 def _vault_of(document):
@@ -555,16 +559,20 @@ def to_web(compass_vault):
     at = next((i for i, line in enumerate(lines) if _SETTING_LINE.match(line.rstrip("\r\n"))), None)
     if at is None:
         return None
-    old = (_setting_value(lines[at].rstrip("\r\n")) or "").lower()
+    old = _lowered(_setting_value(lines[at].rstrip("\r\n"))) or ""
     editor = review_surfaces.named(old)
     if editor is None or editor.NAME == review_surfaces.web.NAME:
         return None
     newline = "\r\n" if "\r\n" in body else "\n"
     ending = lines[at][len(lines[at].rstrip("\r\n")):]
     lines[at] = f"{EDITOR_SETTING}: {review_surfaces.web.NAME}{ending}"
-    if not any(_MARKDOWN_EDITOR_LINE.match(line.rstrip("\r\n")) for line in lines):
+    held = next((i for i, line in enumerate(lines) if _MARKDOWN_EDITOR_LINE.match(line.rstrip("\r\n"))), None)
+    if held is None:
         lines[at] = lines[at] if ending else lines[at] + newline
         lines.insert(at + 1, f"{MARKDOWN_EDITOR_SETTING}: {old}{ending}")
+    elif _setting_value(lines[held].rstrip("\r\n"), MARKDOWN_EDITOR_SETTING) is None:
+        held_ending = lines[held][len(lines[held].rstrip("\r\n")):]
+        lines[held] = f"{MARKDOWN_EDITOR_SETTING}: {old}{held_ending}"
     data = (bom + "".join(lines)).encode("utf-8", errors="surrogateescape")
     try:
         _replace_file(path, data)
