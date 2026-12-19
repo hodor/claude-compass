@@ -1450,7 +1450,7 @@ PART_WORDS = {"overview": "Overview", "question": "Question",
               "finding": "Finding", "constraint": "Constraint",
               "idea": "Idea", "sources": "Sources"}
 NOTE_ICON_MEANINGS = ("note", "good", "bad", "needs research", "resolved",
-                      "minimize")
+                      "minimize", "select")
 SINCE_TITLE = "Since your last review"
 SINCE_PAGE_ID = "since-page"
 TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"

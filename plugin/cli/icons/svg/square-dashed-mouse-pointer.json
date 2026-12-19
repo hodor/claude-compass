@@ -1,0 +1,19 @@
+{
+  "tags": [
+    "$group:dashed",
+    "inspector",
+    "element",
+    "mouse",
+    "click",
+    "pointer",
+    "box",
+    "browser",
+    "selector",
+    "target",
+    "dom",
+    "node"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/square-dashed-mouse-pointer.svg"
+}
