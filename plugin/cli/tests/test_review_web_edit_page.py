@@ -287,3 +287,35 @@ class EditPage(WebProject):
         log = self.run_steps([{"click": "edit", "reply": RECORD},
                               {"click": "done", "reply": {"status": 200, "body": {"type": "finished"}}}])
         self.assertEqual(log[1]["look"]["reloads"], 1)
+
+    def test_lines_keep_their_own_line_ends_when_others_are_added_removed_or_changed(self):
+        """Adversarial where: an inserted, deleted or changed line moves the
+        line ends of the lines around it, or a new line takes a line end other
+        than the one most of the record uses."""
+        mixed = "one\r\ntwo\r\nthree\nfour\r\n"
+        record = {"status": 200, "body": {"type": "record", "document": 0, "text": mixed, "hash": "m1"}}
+        saved = {"status": 200, "body": {"hash": "m2"}}
+        rows = {
+            "a line inserted in the middle": ("one\ntwo\nnew\nthree\nfour\n", "one\r\ntwo\r\nnew\r\nthree\nfour\r\n"),
+            "a line deleted": ("one\nthree\nfour\n", "one\r\nthree\nfour\r\n"),
+            "a changed line keeps the end of the line it replaces": ("one\nTWO\nTHREE\nfour\n", "one\r\nTWO\r\nTHREE\nfour\r\n"),
+            "a line added at the end of an unterminated record": ("one\ntwo\nthree\nfour\nfive", "one\r\ntwo\r\nthree\nfour\r\nfive"),
+            "a final line end added": ("one\ntwo\nthree\nfour\n\n", "one\r\ntwo\r\nthree\nfour\r\n\r\n"),
+        }
+        for name, (typed, wanted) in rows.items():
+            with self.subTest(name):
+                log = self.run_steps([{"click": "edit", "reply": record},
+                                      {"click": "save-record", "type": typed, "reply": saved}])
+                self.assertEqual(log[1]["calls"][0]["body"]["text"], wanted)
+
+    def test_a_second_save_diffs_against_what_the_first_sent(self):
+        """Adversarial where: the second save of a page diffs against the text
+        first loaded and so rewrites the line ends the first save set."""
+        record = {"status": 200, "body": {"type": "record", "document": 0, "text": "a\r\nb\r\n", "hash": "c1"}}
+        saved = {"status": 200, "body": {"hash": "c2"}}
+        log = self.run_steps([
+            {"click": "edit", "reply": record},
+            {"click": "save-record", "type": "a\nb\nc\n", "reply": saved},
+            {"click": "save-record", "type": "a\nb\nc\nd\n", "reply": saved},
+        ])
+        self.assertEqual(log[2]["calls"][0]["body"]["text"], "a\r\nb\r\nc\r\nd\r\n")

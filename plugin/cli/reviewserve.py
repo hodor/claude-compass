@@ -407,13 +407,29 @@ def refuse_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
-def write_whole(path, data):
-    """Replace the file `path` by `data` through a sibling file moved over it,
-    so a failure part way leaves the old bytes; the hex SHA-256 of the bytes
-    read back from `path`."""
-    staged = path.with_name(f".{path.name}.compass-save")
+_RECORD_LOCKS = {}
+_RECORD_LOCKS_GUARD = threading.Lock()
+
+
+def get_record_lock(path):
+    """The lock that serializes saves of the file `path` across every review
+    this service holds, keyed by the file's resolved path."""
+    key = os.path.normcase(str(path.resolve()))
+    with _RECORD_LOCKS_GUARD:
+        return _RECORD_LOCKS.setdefault(key, threading.Lock())
+
+
+def write_whole(path, data, base):
+    """Replace the file `path` by `data` through a uniquely named sibling moved
+    over it, so a failure part way leaves the old bytes. The bytes of `path`
+    are hashed again just before the move; a hash other than `base` is a
+    Refusal 409 that leaves `path` as it is and removes the sibling. Returns
+    the hex SHA-256 of the bytes read back from `path`."""
+    staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
     try:
         staged.write_bytes(data)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != base:
+            raise Refusal(409, "the record changed since this page loaded it")
         os.replace(staged, path)
     finally:
         with contextlib.suppress(OSError):
@@ -796,6 +812,7 @@ class Handler(BaseHTTPRequestHandler):
         if record.suffix.lower() != ".md":
             raise Refusal(404, "only a Markdown record opens in an editor")
         try:
+            record = record.resolve()
             record.relative_to(located[2].resolve())
         except ValueError:
             raise Refusal(404, "the record is outside the project")
@@ -846,22 +863,24 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(400, "text and base are strings")
         if not text.strip():
             raise Refusal(400, "an empty text would empty the record")
+        if not base.isascii():
+            raise Refusal(400, "base is the hash the record was loaded with")
         try:
             data = text.encode("utf-8")
         except UnicodeEncodeError:
             raise Refusal(400, "the text is not valid Unicode")
         record = self.find_record(service, request, position)
         try:
-            with reviewlib.while_open(request_path):
+            with reviewlib.while_open(request_path), get_record_lock(record):
                 if reviewlib.compass_works(request_path):
                     raise Refusal(409, "Compass is working on your send")
                 try:
                     held = hashlib.sha256(record.read_bytes()).hexdigest()
                 except OSError as error:
                     raise Refusal(503, f"the record could not be read ({error})")
-                if not hmac.compare_digest(held.encode("ascii"), base.encode("utf-8")):
+                if not hmac.compare_digest(held.encode("ascii"), base.encode("ascii")):
                     raise Refusal(409, "the record changed since this page loaded it")
-                written = write_whole(record, data)
+                written = write_whole(record, data, held)
         except reviewlib.AnswerRefused as refused:
             raise Refusal(410, str(refused))
         except reviewlib.LockTimeout as error:

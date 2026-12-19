@@ -551,9 +551,80 @@ BAR_SCRIPT = r"""
     var answer = result && result.answer;
     return answer && answer.error ? String(answer.error).replace(/[.\s]+$/, "") : "";
   }
-  function lineEnd(text) { return /\r\n/.test(text) && !/(^|[^\r])\n/.test(text) ? "\r\n" : "\n"; }
+  function splitLines(text) {
+    var out = [];
+    var pattern = /([^\r\n]*)(\r\n|\n|\r|$)/g;
+    var found;
+    while ((found = pattern.exec(text)) !== null && found[0] !== "") {
+      out.push({ text: found[1], eol: found[2] });
+      if (found[2] === "") break;
+    }
+    return out;
+  }
+  function dominantEol(lines) {
+    var counts = {};
+    var best = "\n";
+    var top = 0;
+    lines.forEach(function (line) {
+      if (!line.eol) return;
+      counts[line.eol] = (counts[line.eol] || 0) + 1;
+      if (counts[line.eol] > top) { top = counts[line.eol]; best = line.eol; }
+    });
+    return best;
+  }
+  function commonLines(left, right) {
+    var rows = left.length + 1;
+    var cols = right.length + 1;
+    if (rows * cols > 1000000) return [];
+    var table = [];
+    for (var a = 0; a < rows; a++) table.push(new Array(cols).fill(0));
+    for (var x = left.length - 1; x >= 0; x--) {
+      for (var y = right.length - 1; y >= 0; y--) {
+        table[x][y] = left[x].text === right[y].text ? table[x + 1][y + 1] + 1 : Math.max(table[x + 1][y], table[x][y + 1]);
+      }
+    }
+    var pairs = [];
+    var i = 0;
+    var j = 0;
+    while (i < left.length && j < right.length) {
+      if (left[i].text === right[j].text) { pairs.push([i, j]); i++; j++; }
+      else if (table[i + 1][j] >= table[i][j + 1]) i++;
+      else j++;
+    }
+    return pairs;
+  }
   function asShown(text) { return text.replace(/\r\n?/g, "\n"); }
-  function sendable(held, shown) { return held.eol === "\r\n" ? shown.replace(/\n/g, "\r\n") : shown; }
+  function sendable(held, shown) {
+    var original = splitLines(held.original);
+    var edited = splitLines(shown);
+    var fallback = dominantEol(original);
+    var head = 0;
+    while (head < original.length && head < edited.length && original[head].text === edited[head].text) head++;
+    var tailO = original.length;
+    var tailE = edited.length;
+    while (tailO > head && tailE > head && original[tailO - 1].text === edited[tailE - 1].text) { tailO--; tailE--; }
+    var ends = new Array(edited.length);
+    var k;
+    for (k = 0; k < head; k++) ends[k] = original[k].eol;
+    for (k = 0; k < edited.length - tailE; k++) ends[tailE + k] = original[tailO + k].eol;
+    var middleO = original.slice(head, tailO);
+    var middleE = edited.slice(head, tailE);
+    var pairs = commonLines(middleO, middleE).concat([[middleO.length, middleE.length]]);
+    var at = 0;
+    var to = 0;
+    pairs.forEach(function (pair) {
+      for (var step = 0; to + step < pair[1]; step++) {
+        if (at + step < pair[0]) ends[head + to + step] = middleO[at + step].eol;
+      }
+      if (pair[0] < middleO.length) ends[head + pair[1]] = middleO[pair[0]].eol;
+      at = pair[0] + 1;
+      to = pair[1] + 1;
+    });
+    return edited.map(function (line, n) {
+      if (line.eol === "") return line.text;
+      return line.text + (ends[n] ? ends[n] : fallback);
+    }).join("");
+  }
   function unsaved(i) {
     var held = records[i];
     var box = held ? recordBox(i) : null;
@@ -593,7 +664,7 @@ BAR_SCRIPT = r"""
         aside(i, "");
         var box = recordBox(i);
         box.value = answer.text;
-        records[i] = { hash: answer.hash, shown: box.value, eol: lineEnd(answer.text) };
+        records[i] = { hash: answer.hash, shown: box.value, original: answer.text };
         recordShown(i, true);
         recordSay(i, "", "");
         box.focus();
@@ -646,7 +717,7 @@ BAR_SCRIPT = r"""
     post("record", { document: Number(i), text: text, base: held.hash }).then(function (result) {
       recordBusy(i, false);
       if (result.status === 200 && result.answer && typeof result.answer.hash === "string") {
-        records[i] = { hash: result.answer.hash, shown: shown, eol: held.eol };
+        records[i] = { hash: result.answer.hash, shown: shown, original: text };
         recordSay(i, "Saved.", "saved");
         return;
       }
