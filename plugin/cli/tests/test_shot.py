@@ -24,13 +24,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cdplib  # noqa: E402
+from compassapi import shot as shotapi  # noqa: E402
 import launchguard  # noqa: E402
-import maincli  # noqa: E402
 import shotlib  # noqa: E402
-from commands import shot  # noqa: E402
 
 PNG = b"\x89PNG\r\n\x1a\nfake-image"
-LAUNCHER = Path(shotlib.__file__).resolve().parent / "compass"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -1070,13 +1068,7 @@ def test_the_launch_guard_stops_the_browser_and_records_the_start(
     assert launchguard.blocked("probe") is True
 
 
-# ----- the command
-
-def run_shot(args, capsys):
-    code = shot.run(args)
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
-
+# ----- the API
 
 @pytest.fixture
 def recorded(monkeypatch):
@@ -1091,97 +1083,80 @@ def recorded(monkeypatch):
     return calls
 
 
-def test_a_url_passes_through_with_the_default_size(recorded, capsys):
-    code, out, err = run_shot(
-        ["http://localhost:8770/r/1", "shot.png"], capsys)
-    assert code == 0, err
+def test_a_url_passes_through_with_the_default_size(recorded, tmp_path):
+    result = shotapi.take("http://localhost:8770/r/1", tmp_path / "a.png")
     target, written, options = recorded[0]
     assert target == "http://localhost:8770/r/1"
-    assert written == "shot.png"
+    assert written == tmp_path / "a.png"
     assert options == {"width": 1400, "height": 900, "wait_ms": 300,
                        "full_page": False}
-    assert "started" in out and "pid 42" in out
+    assert result == shotapi.Shot((tmp_path / "a.png").resolve(), True)
 
 
-def test_the_second_report_says_reused(recorded, capsys):
-    run_shot(["http://x/", "a.png"], capsys)
-    _, out, _ = run_shot(["http://x/", "b.png"], capsys)
-    assert "reused" in out
+def test_the_second_shot_reports_the_browser_as_reused(recorded, tmp_path):
+    first = shotapi.take("http://x/", tmp_path / "a.png")
+    second = shotapi.take("http://x/", tmp_path / "b.png")
+    assert first.started is True and second.started is False
+    assert second.path == (tmp_path / "b.png").resolve()
 
 
-def test_options_reach_the_shot(recorded, capsys):
-    code, _, err = run_shot(["http://x/", "a.png", "--width", "640",
-                             "--height", "480", "--wait-ms", "0",
-                             "--full-page"], capsys)
-    assert code == 0, err
+def test_options_reach_the_shot(recorded, tmp_path):
+    shotapi.take("http://x/", tmp_path / "a.png", width=640, height=480,
+                    wait_ms=0, full_page=True)
     assert recorded[0][2] == {"width": 640, "height": 480, "wait_ms": 0,
                               "full_page": True}
 
 
-def test_a_file_path_becomes_a_file_url(recorded, capsys, tmp_path):
+def test_a_file_path_becomes_a_file_url(recorded, tmp_path):
     page = tmp_path / "deck page.html"
     page.write_text("<p>x</p>", encoding="utf-8")
-    code, _, err = run_shot([str(page), "a.png"], capsys)
-    assert code == 0, err
+    shotapi.take(str(page), tmp_path / "a.png")
     assert recorded[0][0] == page.resolve().as_uri()
     assert recorded[0][0].startswith("file:///")
 
 
-def test_a_missing_file_is_an_error_and_takes_no_shot(
-        recorded, capsys, tmp_path):
-    code, _, err = run_shot([str(tmp_path / "absent.html"), "a.png"], capsys)
-    assert code == 1
-    assert "absent.html" in err
+def test_a_missing_file_raises_and_takes_no_shot(recorded, tmp_path):
+    with pytest.raises(FileNotFoundError) as caught:
+        shotapi.take(tmp_path / "absent.html", tmp_path / "a.png")
+    assert "absent.html" in str(caught.value)
     assert recorded == []
 
 
-@pytest.mark.parametrize("args", [
-    [],
-    ["http://x/"],
-    ["http://x/", "a.png", "extra"],
-    ["http://x/", "a.png", "--width"],
-    ["http://x/", "a.png", "--width", "wide"],
-    ["http://x/", "a.png", "--width", "0"],
-    ["http://x/", "a.png", "--height", "-5"],
-    ["http://x/", "a.png", "--wait-ms", "1.5"],
-    ["http://x/", "a.png", "--bogus"],
-    ["--stop", "http://x/"],
-    ["--stop", "--width", "10"],
-    ["--stop", "--full-page"],
+@pytest.mark.parametrize("options", [
+    {"width": 0}, {"width": -5}, {"width": "wide"}, {"width": 1.5},
+    {"width": True}, {"height": 0}, {"height": None}, {"wait_ms": -1},
+    {"wait_ms": "300"},
 ])
-def test_a_malformed_call_exits_1_with_the_usage(args, recorded, capsys):
-    code, _, err = run_shot(args, capsys)
-    assert code == 1
-    assert "usage: compass shot" in err
+def test_a_bad_size_or_wait_raises_before_any_shot(
+        options, recorded, tmp_path):
+    with pytest.raises(ValueError) as caught:
+        shotapi.take("http://x/", tmp_path / "a.png", **options)
+    assert next(iter(options)) in str(caught.value)
     assert recorded == []
 
 
-def test_a_zero_wait_is_allowed(recorded, capsys):
-    code, _, err = run_shot(["http://x/", "a.png", "--wait-ms", "0"], capsys)
-    assert code == 0, err
+def test_a_zero_wait_is_allowed(recorded, tmp_path):
+    shotapi.take("http://x/", tmp_path / "a.png", wait_ms=0)
+    assert recorded[0][2]["wait_ms"] == 0
 
 
-def test_stop_reports_the_pid_or_that_none_runs(monkeypatch, capsys):
+def test_stop_shot_returns_the_pid_or_none(monkeypatch):
     answers = iter([4242, None])
     monkeypatch.setattr(shotlib, "stop", lambda: next(answers))
-    code, out, _ = run_shot(["--stop"], capsys)
-    assert code == 0 and "4242" in out
-    code, out, _ = run_shot(["--stop"], capsys)
-    assert code == 0 and "no shared browser" in out
+    assert shotapi.stop() == 4242
+    assert shotapi.stop() is None
 
 
-def test_a_shot_error_exits_1_and_names_the_cause(monkeypatch, capsys):
+def test_a_shot_error_passes_through_the_api(monkeypatch, tmp_path):
     def raise_shot_error(*args, **kwargs):
         raise shotlib.ShotError("no Chrome or Edge found")
 
     monkeypatch.setattr(shotlib, "take_shot", raise_shot_error)
-    code, out, err = run_shot(["http://x/", "a.png"], capsys)
-    assert code == 1 and out == ""
-    assert "no Chrome or Edge found" in err
+    with pytest.raises(shotlib.ShotError):
+        shotapi.take("http://x/", tmp_path / "a.png")
 
 
-def test_with_launches_off_the_command_starts_nothing(
-        tmp_path, monkeypatch, capsys):
+def test_with_launches_off_the_api_starts_nothing(tmp_path, monkeypatch):
     record = tmp_path / "launches.txt"
     monkeypatch.setenv("COMPASS_NO_LAUNCH", str(record))
     monkeypatch.setenv("COMPASS_HOME", str(tmp_path / "home"))
@@ -1194,32 +1169,12 @@ def test_with_launches_off_the_command_starts_nothing(
 
     monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
     out_png = tmp_path / "a.png"
-    code, _, err = run_shot(["http://x/", str(out_png)], capsys)
-    assert code == 1
-    assert "COMPASS_NO_LAUNCH" in err
+    with pytest.raises(shotlib.LaunchBlocked) as caught:
+        shotapi.take("http://x/", out_png)
+    assert "COMPASS_NO_LAUNCH" in str(caught.value)
     assert "shot headless browser" in record.read_text(encoding="utf-8")
     assert not out_png.exists()
     assert shotlib.read_state(tmp_path / "home") is None
-
-
-def test_the_launcher_reaches_the_shot_command(tmp_path):
-    names = [name for name, _ in maincli.COMMAND_SPECS]
-    assert "shot" in names
-    done = subprocess.run(
-        [sys.executable, str(LAUNCHER), "shot", "--help"], cwd=tmp_path,
-        capture_output=True, text=True, encoding="utf-8", timeout=60,
-        env={**os.environ, "COMPASS_NO_LAUNCH": str(tmp_path / "l.txt")})
-    assert done.returncode == 0, done.stderr
-    assert "usage: compass shot" in done.stdout
-    assert "--stop" in done.stdout and "--full-page" in done.stdout
-
-
-def test_a_non_ascii_digit_is_not_a_whole_number(recorded, capsys):
-    code, _, err = run_shot(["http://x/", "a.png", "--width", "\u00b2"],
-                            capsys)
-    assert code == 1
-    assert "whole number" in err
-    assert recorded == []
 
 
 def test_a_missing_browser_does_not_hide_a_blocked_launch(
@@ -1233,3 +1188,25 @@ def test_a_missing_browser_does_not_hide_a_blocked_launch(
         shotlib.take_shot("http://x/", tmp_path / "a.png",
                           root=tmp_path / "home")
     assert "shot headless browser" in record.read_text(encoding="utf-8")
+
+
+def test_the_shot_module_is_documented_and_typed():
+    module = shotapi
+    assert module.__doc__.strip().splitlines()[0]
+    for function in (module.take, module.stop):
+        assert function.__doc__ and function.__doc__.strip()
+        hints = function.__annotations__
+        assert "return" in hints, function.__name__
+    take_hints = module.take.__annotations__
+    assert {"target", "out", "width", "height", "wait_ms", "full_page"} \
+        <= set(take_hints)
+
+
+def test_the_shot_module_imports_with_nothing_else_set_up(tmp_path):
+    done = subprocess.run(
+        [sys.executable, "-c", "from compassapi import shot; "
+         "print(shot.take.__name__, shot.stop.__name__)"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "PYTHONPATH": str(Path(shotlib.__file__).parent)})
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "take stop"
