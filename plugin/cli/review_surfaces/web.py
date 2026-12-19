@@ -41,9 +41,10 @@ a review starts the service when none answers and opens the review's address.
 import html
 import posixpath
 import re
+import shlex
 import sys
 import webbrowser
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import reviewlib
 import vaultlib
@@ -453,8 +454,16 @@ CONSOLE_BROWSERS = ("lynx", "w3m", "links", "elinks", "www-browser")
 
 def _is_console_browser(browser):
     """True for a text-mode browser, which cannot render the review page and
-    holds the terminal until it exits."""
-    name = Path(str(getattr(browser, "name", "") or "")).name.lower()
+    holds the terminal until it exits. The browser's command is judged by its
+    first word, so flags (`lynx -dump`) and a quoted or full path
+    (`"C:/Program Files/lynx/lynx.exe" -dump`) do not hide it."""
+    command = str(getattr(browser, "name", "") or "")
+    try:
+        words = shlex.split(command, posix=False)
+    except ValueError:
+        words = command.split()
+    program = words[0].strip("\"'") if words else ""
+    name = PureWindowsPath(program).name.lower()
     if name.endswith(".exe"):
         name = name[: -len(".exe")]
     return name in CONSOLE_BROWSERS

@@ -14,6 +14,8 @@ fakes are the ones of `test_review_web_first.py`.
 import os
 import sys
 import unittest
+import webbrowser
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,6 +86,32 @@ class NoBrowserRows(wf.WebFirst):
         with self.fakes():
             self.arrange("web", (), extension=False)
             self.assertEqual(web.doctor(self.vault), ("OK", "starts with the first review", None))
+
+
+class FlaggedConsoleBrowsers(unittest.TestCase):
+    def test_a_console_browser_given_with_flags_is_not_a_browser_and_a_gui_one_is(self):
+        """Adversarial where: a `BROWSER` value such as `lynx -dump` or a quoted
+        path with flags reads as a browser because only the whole command was
+        compared with the program names, or a graphical browser with flags is
+        refused."""
+        rows = (
+            ("lynx -dump", False),
+            ("w3m -no-cookie", False),
+            ("/usr/bin/elinks -dump", False),
+            ('"C:/Program Files/lynx/lynx.exe" -dump', False),
+            ("C:\\tools\\w3m.exe -v", False),
+            ("LYNX -dump", False),
+            ("lynx -dump 'unclosed", False),
+            ("firefox -new-tab", True),
+            ("/usr/bin/firefox -new-tab %s", True),
+            ('"C:/Program Files/Mozilla Firefox/firefox.exe" -new-tab', True),
+            ("xdg-open", True),
+            ("mylynx -dump", True),
+        )
+        for command, expected in rows:
+            with self.subTest(command), mock.patch.object(
+                    webbrowser, "get", lambda *a, _b=webbrowser.GenericBrowser(command), **k: _b):
+                self.assertEqual(bool(wf.REAL_FIND_BROWSER()), expected)
 
 
 if __name__ == "__main__":
