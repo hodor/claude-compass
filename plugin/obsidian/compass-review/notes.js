@@ -2026,9 +2026,8 @@
     }
 
     function doneWords() {
-      // The tour plays the steps whose note is on the page; a layer that holds no note yet has
-      // nothing to match the steps against, so it counts them as the host sent them.
-      const count = live().length === 0 ? tourSteps.length : tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
+      // The steps the tour plays: those whose note is on the page.
+      const count = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
       if (count === 0) return "All done, thank you! Nothing changed on this page.";
       return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
     }

@@ -68,8 +68,9 @@ const all = (scope) => kit.descendants(scope);
 const named = (scope, cls) => all(scope).filter((e) => e.classList.contains(cls));
 const numbers = (text) => String(text || "").split(/[\s;,]+/).filter(Boolean).map(Number);
 
-// A page with the note layer mounted and the character module given to it.
-function layerWith() {
+// A page with the note layer mounted and the character module given to it. The layer holds
+// the notes n0 .. n(tourNotes - 1), the notes the tour steps of `steps()` name.
+function layerWith(tourNotes = 0) {
   const doc = new kit.FakeDocument();
   const root = doc.createElement("div");
   doc.body.appendChild(root);
@@ -80,8 +81,15 @@ function layerWith() {
   const page = { slides: [{ id: "s1", title: "Budget", number: 1, cards: [card] }] };
   const host = kit.makeHost();
   const clock = kit.makeClock(Date.UTC(2026, 11, 19, 12, 0, 0), 1000);
+  const saved = {
+    notes: Array.from({ length: tourNotes }, (_, i) => ({
+      id: `n${i}`, kind: "note", resolved: false, deleted: false,
+      anchor: { slide_id: "s1", card: "c1", share: { x: 0.02, y: 0.02 + 0.1 * i, w: 0.3, h: 0.08 } },
+      messages: [{ author: "human", at: `2026-12-19T11:0${i}:00.000000+00:00`, text: `note ${i}` }],
+    })),
+  };
   const layer = notes().mount({
-    doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character: character(),
+    doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character: character(), saved,
   });
   return { doc, root, host, layer };
 }
@@ -257,7 +265,7 @@ describe("the layer's messages", () => {
       { name: "an empty tour", order: "tour-first", n: 0, words: "All done, thank you! Nothing changed on this page." },
     ];
     for (const row of rows) {
-      const ctx = layerWith();
+      const ctx = layerWith(row.n);
       ctx.layer.receive({ type: "status", status: WORKING });
       if (row.order === "tour-first") {
         ctx.layer.receive({ type: "tour", steps: steps(row.n) });
@@ -278,7 +286,7 @@ describe("the layer's messages", () => {
     /** Adversarial where: a message cannot be dismissed and stays over the
      *  page, or any state of the character or the layer tells the human to
      *  reload when nothing is waiting to be seen. */
-    const ctx = layerWith();
+    const ctx = layerWith(3);
     const states = [];
     const snap = (label) => states.push([label, kit.visibleText(ctx.doc.body), named(ctx.doc.body, "cn-character-art").map((e) => kit.accName(e)).join(" ")]);
     ctx.layer.receive({ type: "status", status: WORKING });
