@@ -564,16 +564,18 @@ def grid_picture():
 
 
 def choice_picture():
-    """The done look of each variant at 6x, side by side."""
-    cell, height = 110, 150
-    width = cell * len(ALL_ORDER)
+    """The done look of each variant at 6x, in two rows of four."""
+    cell, row_h, per_row = 150, 150, 4
+    width = cell * per_row
+    height = row_h * (-(-len(ALL_ORDER) // per_row))
     parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
               'stroke="%s"/>' % (width - 4, height - 4,
                                  PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
     for c, variant in enumerate(ALL_ORDER):
-        parts_.append(sprite_group(variant, "done", c * cell + 7, 12, 6))
-        parts_.append(_text(c * cell + cell / 2, height - 12,
-                            VARIANTS[variant]["short"], size=14))
+        left, top = (c % per_row) * cell, (c // per_row) * row_h
+        parts_.append(sprite_group(variant, "done", left + 27, top + 12, 6))
+        parts_.append(_text(left + cell / 2, top + row_h - 12,
+                            VARIANTS[variant]["short"], size=15))
     return ('<svg id="pic-choice" role="img" aria-label="The done look of the '
             'eight compass character variants side by side" '
             'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
