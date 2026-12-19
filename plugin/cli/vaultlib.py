@@ -31,6 +31,10 @@ TYPE_TO_DIR = {
     "convention": "conventions",
 }
 
+# A card file (`<page stem>.cards.md`) is the plain-text source of a review
+# page beside its record; it is page data, not a vault document.
+CARD_FILE_SUFFIX = ".cards.md"
+
 # A loop folder is `loops/LOOP-NNN-name/`; only its `index.md` is an artifact.
 LOOP_FOLDER = re.compile(r"^LOOP-\d+-")
 
@@ -125,6 +129,8 @@ def all_markdown_files(vault_root):
     for path in sorted(vault_root.rglob("*.md")):
         rel_parts = path.relative_to(vault_root).parts
         if rel_parts and rel_parts[0] in skip:
+            continue
+        if path.name.endswith(CARD_FILE_SUFFIX):
             continue
         files.append(path)
     return files
@@ -377,6 +383,8 @@ def _scan_type_dir(base, type_dir, unit):
     """
     records = []
     for path in sorted(base.rglob("*.md")):
+        if path.name.endswith(CARD_FILE_SUFFIX):
+            continue
         rel = path.relative_to(base)
         parts = rel.parts
         if type_dir == "loops":

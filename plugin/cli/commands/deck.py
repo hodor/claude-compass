@@ -1,7 +1,7 @@
 """`compass deck` - the review page that sits beside a record.
 
   check <page> [--json] [--units sections|plan]
-  build <cards.json> [--since <commit>]
+  build <cards.json | page.cards.md> [--since <commit>]
   cards <page>
 
 `check` prints one line per problem and exits 1 when there is any; warnings
@@ -10,13 +10,18 @@ print and never change the exit code. With `--json` an unreadable page prints
 a document with `ok` false. The
 page size in bytes prints on every run. `--units sections` also requires that
 every `##` section of the record is named by a card; `--units plan` requires
-a card for each part of a plan page.
+a card for each part of a plan page. A page built from a card file is also
+compared with the page that file builds: a missing, malformed or different
+card file is a problem.
 
 `build` reads the agent's card list, writes the page beside its record with
 the record's name and `.html`, runs `check` on it and exits 1 when the check
-fails, leaving any earlier page in place. `--since` names the commit of the
-human's last review and adds the "Since your last review" slide. `cards`
-prints the card list a page stores, with its round and record commit.
+fails, leaving any earlier page in place. It writes the card list beside the
+page as `<name>.cards.md`, the plain-text source the page is built from. The
+input may be that file: the build then uses the round and record commit its
+front block holds. `--since` names the commit of the human's last review and
+adds the "Since your last review" slide. `cards` prints the card list of a
+page, read from its card file, with its round and record commit.
 """
 
 import json
@@ -26,7 +31,7 @@ import decklib
 
 USAGE = """\
 usage: compass deck check <page> [--json] [--units sections|plan]
-       compass deck build <cards.json> [--since <commit>]
+       compass deck build <cards.json | page.cards.md> [--since <commit>]
        compass deck cards <page>
 
   check   Check a review page against the rules of its record. Exit 1 on any
@@ -35,9 +40,11 @@ usage: compass deck check <page> [--json] [--units sections|plan]
     --units sections  every `##` section of the record is named by a card
     --units plan      every part of a plan page has a card
   build   Build the page for a card list beside its record, then check it.
+          Writes the card list beside the page as <name>.cards.md; that file
+          is also accepted as the input.
     --since <commit>  the commit of the last review: lists what is new,
                       changed and removed since then on the second slide
-  cards   Print the card list a page stores, as JSON.
+  cards   Print the card list of a page, read from its card file, as JSON.
 """
 
 UNITS = ("sections", "plan")
@@ -103,6 +110,7 @@ def _run_build(args):
         return 1
     sys.stdout.write("built %s: %d cards, round %d, %d bytes\n" % (
         report["page"], report["cards"], report["round"], report["size"]))
+    sys.stdout.write("card file %s\n" % report["source"])
     if report["since"] is not None:
         sys.stdout.write("since %s: %d new, %d changed, %d removed\n" % (
             (report["commit"] or "")[:7], report["since"]["new"],
@@ -150,6 +158,11 @@ def run(args):
         else:
             sys.stderr.write("compass deck check: %s\n" % message)
         return 1
+    try:
+        report["problems"].extend(decklib.card_file_problems(page))
+    except OSError as exc:
+        report["problems"].append("cannot read %s: %s" % (
+            page, exc.strerror or exc))
     failed = bool(report["problems"])
     if as_json:
         sys.stdout.write(decklib.render_json(page, report) + "\n")
