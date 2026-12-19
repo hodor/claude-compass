@@ -11008,3 +11008,18 @@ test("with no Electron shell, the address opens through window.open", async (t) 
     assert.ok(opSameAddress(opened[0], opBar(port, OP_ID_A)), `opened ${opened[0]}`);
   }
 });
+
+// Adversarial where: when the Obsidian vault is the project folder, a page
+// review's `file`, relative to `.compass`, is read against the vault root and the
+// document is not found; or a request of another surface is read the same way.
+test("a web request's file is relative to .compass when the vault is the project folder", async (t) => {
+  const webRequest = (file) => req(OP_ID_A, file, { surface: "web", files: [{ file, why: null }] });
+  await t.test("the document is under .compass", (sub) => opRow(sub, {
+    files: (port) => ({ ".compass/specs/a.md": "x", ".compass/tmp/review/serve.json": opServe(port), [`.compass/tmp/review/${OP_ID_A}.request.json`]: webRequest("specs/a.md") }),
+    active: ".compass/specs/a.md", expect: OP_ID_A,
+  }));
+  await t.test("the document of that name at the project root is another document", (sub) => opRow(sub, {
+    files: (port) => ({ "specs/a.md": "x", ".compass/tmp/review/serve.json": opServe(port), [`.compass/tmp/review/${OP_ID_A}.request.json`]: webRequest("specs/a.md") }),
+    active: "specs/a.md", expect: null,
+  }));
+});

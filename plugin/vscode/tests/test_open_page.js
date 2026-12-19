@@ -615,3 +615,22 @@ test("the opened token equals the one the Python service computes", async (t) =>
   await env.run();
   assert.deepEqual(env.host.opened.map((u) => new URL(u).href), [`http://127.0.0.1:${port}/r/${GOLDEN_ID}/${GOLDEN_TOKEN}`]);
 });
+
+// Adversarial where: a path is read against the project folder whatever surface
+// the request names, so a page review, whose `file` is relative to `.compass`
+// (`root / ".compass" / file`), is never found; or the same reading takes a
+// project-root document for the `.compass` document of that name.
+test("a request's file is read against the root of the surface it names", async (t) => {
+  await t.test("a web request lists the document relative to .compass", (sub) => runRow(sub, {
+    setup: (env, port) => { env.show(".compass/specs/a.md"); rawRequest(env, ID_A, { id: ID_A, surface: "web", file: "specs/a.md", files: [{ file: "specs/a.md", why: null }] }); env.serve(port); },
+    expect: ID_A,
+  }));
+  await t.test("a web request for specs/a.md does not list the project-root specs/a.md", (sub) => runRow(sub, {
+    setup: (env, port) => { env.show("specs/a.md"); rawRequest(env, ID_A, { id: ID_A, surface: "web", file: "specs/a.md", files: [{ file: "specs/a.md", why: null }] }); env.serve(port); },
+    expect: null,
+  }));
+  await t.test("a vscode request for specs/a.md does not list .compass/specs/a.md", (sub) => runRow(sub, {
+    setup: (env, port) => { env.show(".compass/specs/a.md"); rawRequest(env, ID_A, { id: ID_A, surface: "vscode", file: "specs/a.md", files: [{ file: "specs/a.md", why: null }] }); env.serve(port); },
+    expect: null,
+  }));
+});
