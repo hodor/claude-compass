@@ -20,7 +20,7 @@ if str(DRAW_DIR) not in sys.path:
 
 import draw  # noqa: E402
 
-COMBOS = [(v, look) for v in draw.VARIANT_ORDER for look in draw.LOOKS]
+COMBOS = [(v, look) for v in draw.ALL_ORDER for look in draw.LOOKS]
 
 
 def centroid(pixels):
@@ -56,15 +56,18 @@ def test_palette_colours_are_hex_and_letters_are_single_characters():
         assert re.fullmatch(r"#[0-9a-f]{6}", colour), colour
 
 
-def test_four_variants_exist_and_differ_from_each_other():
-    assert len(draw.VARIANT_ORDER) == 4
+def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
+    assert len(draw.VARIANT_ORDER) == 4 and len(draw.FACE_ORDER) == 4
+    assert len(draw.ALL_ORDER) == 8
+    assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
+        draw.FACE_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
-        sprites = {tuple(draw.sprite(v, look)) for v in draw.VARIANT_ORDER}
-        assert len(sprites) == 4
+        sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
+        assert len(sprites) == 8
 
 
 def test_every_variant_stays_inside_the_grid_at_every_heading():
-    for variant in draw.VARIANT_ORDER:
+    for variant in draw.ALL_ORDER:
         for heading in range(0, 360, 15):
             canvas = draw.needle_canvas(variant, "working", heading)
             assert any("n" in row for row in canvas.lines())
@@ -79,7 +82,7 @@ def test_unknown_variant_or_look_raises():
 
 # ----- the looks
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_the_three_looks_differ_pairwise(variant):
     seen = {look: draw.sprite(variant, look) for look in draw.LOOKS}
     for a in draw.LOOKS:
@@ -88,13 +91,13 @@ def test_the_three_looks_differ_pairwise(variant):
                 assert seen[a] != seen[b], (variant, a, b)
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_looks_differ_even_with_the_same_needle_heading(variant):
     frames = {look: draw.sprite(variant, look, 0) for look in draw.LOOKS}
     assert len({tuple(f) for f in frames.values()}) == 3
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_done_look_needle_points_north(variant):
     assert draw.LOOK_HEADING["done"] == 0
     rows = draw.sprite(variant, "done")
@@ -106,7 +109,7 @@ def test_done_look_needle_points_north(variant):
     assert cx == 7.5 and cy < 8
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_needle_pixels_at_north_form_a_symmetric_two_wide_column(variant):
     layers = draw.parts(variant, "done")
     tip, tail = draw.needle_pixels(0, layers["fwd"], layers["back"])
@@ -127,7 +130,7 @@ def test_needle_tip_leans_toward_its_heading(heading, axis, sign):
 
 
 def test_a_needle_never_reaches_past_the_grid():
-    for variant in draw.VARIANT_ORDER:
+    for variant in draw.ALL_ORDER:
         layers = draw.parts(variant, "working")
         for heading in range(0, 360, 5):
             for pixels in draw.needle_pixels(heading, layers["fwd"],
@@ -135,7 +138,7 @@ def test_a_needle_never_reaches_past_the_grid():
                 assert all(0 <= x < 16 and 0 <= y < 16 for x, y in pixels)
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_corner_marks_never_cover_the_body(variant):
     done = draw.sprite(variant, "done")
     waiting = draw.sprite(variant, "waiting")
@@ -194,7 +197,7 @@ def animation_values(markup):
     return [v.split(";") for v in re.findall(r'values="([^"]*)"', markup)]
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_working_look_plays_24_needle_frames_and_one_is_visible_at_a_time(
         variant):
     markup = draw.needle_frames(variant, "working")
@@ -208,7 +211,7 @@ def test_working_look_plays_24_needle_frames_and_one_is_visible_at_a_time(
     assert sum(int(o) for _, o in groups) == 1
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_waiting_look_wobbles_on_both_sides_of_north(variant):
     markup = draw.needle_frames(variant, "waiting")
     headings = {int(h) for h in re.findall(r'data-heading="(\d+)"', markup)}
@@ -220,7 +223,7 @@ def test_waiting_look_wobbles_on_both_sides_of_north(variant):
         assert sum(int(t[slot]) for t in tracks) == 1
 
 
-@pytest.mark.parametrize("variant", draw.VARIANT_ORDER)
+@pytest.mark.parametrize("variant", draw.ALL_ORDER)
 def test_done_look_needle_does_not_move(variant):
     markup = draw.needle_frames(variant, "done")
     assert "<animate" not in markup
@@ -254,9 +257,9 @@ def text_runs(markup):
 
 
 @pytest.mark.parametrize("picture", [
-    draw.variant_picture(v) for v in draw.VARIANT_ORDER
+    draw.variant_picture(v) for v in draw.ALL_ORDER
 ] + [draw.grid_picture(), draw.choice_picture()],
-    ids=list(draw.VARIANT_ORDER) + ["grid", "choice"])
+    ids=list(draw.ALL_ORDER) + ["grid", "choice"])
 def test_pictures_are_named_labelled_briefly_and_drawn(picture):
     assert re.search(r'<svg id="pic-[a-z]+" role="img" aria-label="[^"]+"',
                      picture)
@@ -277,11 +280,19 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
-    assert ids[1:-1] == ["c-%s" % v for v in draw.VARIANT_ORDER]
+    assert ids[1:-1] == ["c-%s" % v for v in draw.ALL_ORDER]
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
-    assert listing[-1]["recommended"] in listing[-1]["choices"]
-    assert all(len(c.split()) == 1 for c in listing[-1]["choices"])
+    choices = listing[-1]["choices"]
+    assert listing[-1]["recommended"] in choices
+    assert all(len(c.split()) == 1 for c in choices)
+    assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in draw.ALL_ORDER]
+
+
+def test_the_page_keeps_every_card_id_it_was_first_sent_with():
+    ids = {c["id"] for c in draw.cards(draw.record_text()[1])}
+    assert {"c-overview", "c-pocket", "c-hiker", "c-hub", "c-walker",
+            "q-choice"} <= ids
 
 
 def test_record_cites_lines_that_hold_the_words_it_describes():
@@ -294,10 +305,14 @@ def test_record_cites_lines_that_hold_the_words_it_describes():
 
     assert "round compass" in cited("overview") or "compass" in cited(
         "overview")
-    for variant in draw.VARIANT_ORDER:
+    for variant in draw.ALL_ORDER:
         assert any(s in cited(variant) for s in draw.SECTIONS[variant])
     assert "Done" in cited("looks")
-    assert cited("choice").startswith("- Which of the four characters")
+    assert cited("choice").startswith("- Which of the eight characters")
+    assert "Shine is the Hiker face to pick" in cited("choice")
+    assert draw.NOTE_N1 in cited("decisions")
+    assert "Decisions from the review" in lines[
+        int(cites["decisions"].split("-")[0]) - 2]
     assert "Hub keeps its face clear" in cited("choice")
     assert "Walker is the closest" in cited("choice")
     assert text.startswith("---\ntitle:") and "type: research" in text
@@ -310,3 +325,97 @@ def test_source_and_record_carry_no_em_or_en_dash():
     page = draw.preview_page() + draw.grid_picture()
     for text in (source, record, page):
         assert "\u2014" not in text and "\u2013" not in text
+
+
+# ----- the Hiker faces: the Hiker's case, palette and needle with new eyes
+# and mouth
+
+FACE_COMBOS = [(v, look) for v in draw.FACE_ORDER for look in draw.LOOKS]
+HEADINGS = (None, 0, 15, 90, 195, 345)
+
+
+def face_pixels(variant, look):
+    """The pixels of the over layer, where the eyes, mouth and hub sit."""
+    over = draw.parts(variant, look)["over"]
+    return {(x, y) for y in range(16) for x in range(16)
+            if over.get(x, y) != "."}
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_hiker_face_keeps_the_hiker_dial_needle_and_marks(face, look):
+    hiker, new = draw.parts("hiker", look), draw.parts(face, look)
+    assert new["under"].lines() == hiker["under"].lines()
+    assert (new["fwd"], new["back"], new["tail"]) == (
+        hiker["fwd"], hiker["back"], hiker["tail"])
+    for heading in HEADINGS[1:]:
+        assert (draw.needle_canvas(face, look, heading).lines()
+                == draw.needle_canvas("hiker", look, heading).lines())
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_hiker_face_differs_from_the_hiker_only_in_eye_and_mouth_pixels(
+        face, look):
+    hub = {(7, 7), (8, 7), (7, 8), (8, 8)}
+    for heading in HEADINGS:
+        old, new = (draw.sprite("hiker", look, heading),
+                    draw.sprite(face, look, heading))
+        changed = {(x, y) for y in range(16) for x in range(16)
+                   if old[y][x] != new[y][x]}
+        assert changed, "the face must change something"
+        assert changed <= face_pixels("hiker", look) | face_pixels(face, look)
+        assert not changed & hub
+        assert all(3 <= x <= 12 and 3 <= y <= 12 for x, y in changed)
+        eyes = {p for p in changed if p[1] <= 8}
+        mouth = {p for p in changed if p[1] >= 9}
+        assert eyes and mouth, "both eyes and mouth change"
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_hiker_face_draws_the_hub_and_only_hiker_letters(face, look):
+    over = draw.parts(face, look)["over"]
+    assert all(over.get(x, y) == "w" for x, y in
+               [(7, 7), (8, 7), (7, 8), (8, 8)])
+    hiker_letters = set()
+    for heading in HEADINGS:
+        hiker_letters |= set("".join(draw.sprite("hiker", look, heading)))
+    used = set("".join(over.lines())) - {"."}
+    assert used <= {"w", "d"}
+    for heading in HEADINGS:
+        assert set("".join(draw.sprite(face, look, heading))) <= (
+            hiker_letters | {"y"})
+
+
+@pytest.mark.parametrize("face", draw.FACE_ORDER)
+def test_a_hiker_face_is_mirror_symmetric_in_every_look(face):
+    for look in draw.LOOKS:
+        pixels = face_pixels(face, look)
+        left = {(x, y) for x, y in pixels if x <= 7}
+        right = {(15 - x, y) for x, y in pixels if x >= 8}
+        # the cat's waiting look lifts its left brow above the right one
+        expected = ({(5, 3), (6, 3), (4, 4), (5, 4)}
+                    if (face, look) == ("cat", "waiting") else set())
+        assert left ^ right == expected, (face, look)
+
+
+@pytest.mark.parametrize("face", draw.FACE_ORDER)
+def test_each_hiker_face_has_its_own_eyes_and_mouth(face):
+    others = [f for f in draw.FACE_ORDER if f != face] + ["hiker"]
+    for look in draw.LOOKS:
+        mine = draw.sprite(face, look, 0)
+        for other in others:
+            assert mine != draw.sprite(other, look, 0), (face, other, look)
+
+
+@pytest.mark.parametrize("face", draw.FACE_ORDER)
+def test_a_hiker_face_waits_with_raised_brows_above_its_eyes(face):
+    brows = {p for p in face_pixels(face, "waiting") if p[1] <= 4}
+    assert brows - face_pixels(face, "working")
+
+
+@pytest.mark.parametrize("face", draw.FACE_ORDER)
+def test_a_hiker_face_done_look_smiles_and_keeps_the_needle_north(face):
+    rows = draw.sprite(face, "done")
+    assert {x for x, _ in letters(rows, "n")} <= {7, 8}
+    smile = [(x, y) for x, y in face_pixels(face, "done") if y >= 10]
+    assert len({x for x, _ in smile}) >= 4, "the smile spans four columns"
+    assert any(y >= 11 for _, y in smile)
