@@ -11140,3 +11140,50 @@ test("page: a widget message is written to the notes file, read back at boot and
     assert.deepEqual(pgSavedRevs(frame), []);
   });
 });
+
+// Adversarial where: a review that closed and is held in the panel so its page can say what
+// it took is then reopened, replaced by a newer review of the same file, or told by a page
+// that its message closed while the review is still open. The hold's timer or the page's
+// message then drops a live review, or the replacement is dropped with the old one.
+test("page adversarial: the finished hold never drops a review that is open again or its replacement", async (t) => {
+  const reopen = (app) => app.store.delete(`${PG_DIR}/1.closed`);
+  await t.test("a review reopened during the hold stays when the hold ends", async () => {
+    const { app, plugin } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    plugin.finishedHoldMs = 40;
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    assert.ok(plugin.pending.has("1"), "held while its page says what it took");
+    reopen(app);
+    await plugin.recheck();
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(plugin.pending.has("1"), "the reopened review is still pending when the hold has passed");
+  });
+  await t.test("a review reopened during the hold stays when its page reports the message closed", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    reopen(app);
+    await plugin.recheck();
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "the reopened review is still pending");
+  });
+  await t.test("a page that reports its message closed on an open review does not drop it", async () => {
+    const { plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "only a review in its hold is dropped by the page's message");
+  });
+  await t.test("a newer review of the same file survives the old review's page closing its message", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    for (const [file, text] of Object.entries(reviewFiles("2", PG_REC, { files: [{ file: PG_REC, why: "" }, { file: PG_PAGE, why: "" }] }))) app.store.set(file, text);
+    await plugin.handler({ request: `${PG_DIR}/2.request.json` });
+    assert.ok(plugin.pending.has("2"), "the newer review is pending");
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.equal(plugin.pending.has("1"), false, "the old review leaves once its page said what it took");
+    assert.ok(plugin.pending.has("2"), "the newer review stays");
+  });
+});
