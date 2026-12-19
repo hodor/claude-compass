@@ -80,14 +80,16 @@ A send that carries changed answers ends its lines with one block, after the `no
 
 The lines follow page order. A send with no changed answer has no block. A verdict prints the block `answers <review-id> verdict: <M> of <M>` with every answer. Act on each answer line as you act on an open note: reply where the answer calls for it, revise the record first, and rebuild the page.
 
-After a `changes` verdict, run `compass review --progress <id> working "<what you revise>"` at once, then send the revised document as a new review. The old page shows that text, then links to the new review and moves there. The new review starts with the old review's notes and replies for each document, marked as from the last version.
+After a `changes` verdict, run `compass review --progress <id> working "<what you revise>"` at once, then send the revised document as a new review. The old page shows that text, then links to the new review and moves there. The new review starts with the old review's notes, replies and tour for each document, marked as from the last version.
 
 ## The tour
 
 Make one tour for each send, with one step for each change.
 
+A revision never drops what the human approved or liked without saying so. Its tour names every change and why, and lists anything removed with its reason. A review of a document an earlier review listed starts with that review's tour; `--progress <id> done` is refused until you store a new one with `--tour`, when the review holds notes.
+
 - A step is one or two sentences. Longer steps are refused whole, and model-written steps drift into line-by-line reading.
-- Each step says what changed and why.
+- Each step says what changed and why. One step says what stayed the same.
 - Changes that others build on come first. Items placed last draw fewer comments.
 - Also add each step's text to its note as a message with `--reply`, so the change sits inside the note it answers.
 

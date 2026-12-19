@@ -127,15 +127,14 @@ class SameFile(Carry):
         second = self.later_send(self.doc)
         self.assertFalse(self.notes_path(second).exists())
 
-    def test_the_draft_status_and_tour_do_not_carry(self):
-        """Adversarial where: a draft the human never sent, a status of
-        Compass's work on the earlier review or its tour steps reach the new
-        review."""
+    def test_the_draft_and_status_do_not_carry(self):
+        """Adversarial where: a draft the human never sent or a status of
+        Compass's work on the earlier review reaches the new review."""
         self.start_review([make_note("n1")], draft="unsent words",
                           status={"state": "working", "text": "busy", "step": None, "of": None},
                           tour=[{"note": "n1", "text": "look here"}])
         held = self.read_notes(self.later_send(self.doc))
-        self.assertEqual((held["draft"], held["status"], held["tour"]), ("", None, []))
+        self.assertEqual((held["draft"], held["status"]), ("", None))
 
 
 class Targets(Carry):
@@ -314,3 +313,157 @@ class BeforeAnyPage(Carry):
             with self.assertRaises(OSError):
                 reviewlib.write_request(self.vault, surface, self.vault, self.doc, "again")
         self.assertEqual(sorted(p.name for p in reviewlib.review_dir(self.vault).iterdir()), before)
+
+
+STEPS = [{"note": "n2", "text": "The gate card now names its owner."}, {"note": "n1", "text": "The intro is unchanged."}]
+
+
+class Tours(Carry):
+    def write_steps(self, steps):
+        path = self.base / "steps.json"
+        path.write_text(json.dumps(steps), encoding="utf-8")
+        return path
+
+    def store_tour(self, rid, steps):
+        code, out, err = self.review("--tour", rid, str(self.write_steps(steps)))
+        self.assertEqual(code, 0, (out, err))
+
+    def progress_done(self, rid):
+        return self.review("--progress", rid, "done", "ready for your review")
+
+    def test_the_tour_carries_in_order_and_the_status_does_not(self):
+        """Adversarial where: the new page opens with no tour, the steps come
+        back in another order, or the status of the earlier review rides along."""
+        self.start_review(self.rich_notes(), tour=STEPS,
+                          status={"state": "done", "text": "ready", "step": None, "of": None})
+        held = self.read_notes(self.later_send(self.doc))
+        self.assertEqual(held["tour"], STEPS)
+        self.assertIsNone(held["status"])
+
+    def test_a_tour_step_naming_a_deleted_note_does_not_carry(self):
+        """Adversarial where: a step names a note that was not carried, so the
+        tour points at nothing."""
+        self.start_review([make_note("n1"), make_note("n2", deleted=True)], tour=STEPS)
+        held = self.read_notes(self.later_send(self.doc))
+        self.assertEqual(held["tour"], [STEPS[1]])
+        self.assertEqual([n["id"] for n in held["notes"]], ["n1"])
+
+    def test_every_carried_step_names_a_note_of_the_new_file_when_ids_repeat(self):
+        """Adversarial where: the carry renumbers a repeated note id and the
+        tour keeps naming an id that no longer exists, or names none."""
+        self.start_review([make_note("n1"), make_note("n1")], tour=[{"note": "n1", "text": "Look here."}])
+        held = self.read_notes(self.later_send(self.doc))
+        ids = {n["id"] for n in held["notes"]}
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(held["tour"])
+        self.assertTrue(all(step["note"] in ids for step in held["tour"]), (held["tour"], ids))
+
+    def test_the_carried_tour_is_a_copy_and_the_earlier_file_is_untouched(self):
+        """Adversarial where: the new review shares the earlier tour, so a
+        later --tour changes the earlier review's file."""
+        first = self.start_review(self.rich_notes(), tour=STEPS)
+        before = self.notes_path(first).read_bytes()
+        second = self.later_send(self.doc)
+        self.store_tour(second, [{"note": "n3", "text": "A new step."}])
+        self.assertEqual(self.notes_path(first).read_bytes(), before)
+
+    def test_a_stored_tour_replaces_the_carried_one_whole(self):
+        """Adversarial where: the new tour is appended to the carried steps."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send(self.doc)
+        new = [{"note": "n3", "text": "The plan card lost a row. It was a duplicate."}]
+        self.store_tour(second, new)
+        self.assertEqual(self.read_notes(second)["tour"], new)
+
+    def test_the_tour_carries_through_a_chain_until_replaced(self):
+        """Adversarial where: the chain stops after one hop, or the third
+        review reads the first review's tour past the replacement."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send(self.doc)
+        third = self.later_send(self.doc)
+        self.assertEqual(self.read_notes(third)["tour"], STEPS)
+        new = [{"note": "n3", "text": "Only this changed."}]
+        self.store_tour(third, new)
+        self.assertEqual(self.read_notes(self.later_send(self.doc))["tour"], new)
+        self.assertEqual(self.read_notes(second)["tour"], STEPS)
+
+    def test_a_multi_document_review_carries_each_documents_tour_by_path(self):
+        """Adversarial where: the tour of one document lands in the notes file
+        of another."""
+        first = self.start_trio()
+        self.write_notes(first, [make_note("a1")], index=0, file=PLAN, tour=[{"note": "a1", "text": "One."}])
+        self.write_notes(first, [make_note("b1")], index=2, file=SPEC2, tour=[{"note": "b1", "text": "Two."}])
+        second = self.later_send(self.spec2, self.doc, self.plan)
+        self.assertEqual(self.read_notes(second, 0)["tour"], [{"note": "b1", "text": "Two."}])
+        self.assertEqual(self.read_notes(second, 2)["tour"], [{"note": "a1", "text": "One."}])
+
+    def test_a_first_review_reports_done_without_a_tour(self):
+        """Adversarial where: the refusal reaches a review no earlier review
+        lists."""
+        first = self.start_review(self.rich_notes())
+        code, out, err = self.progress_done(first)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.read_notes(first)["status"]["state"], "done")
+
+    def test_done_on_a_revision_is_refused_without_a_stored_tour(self):
+        """Adversarial where: done is accepted, or the refusal leaves the
+        status changed, or its message does not say what to write."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send(self.doc)
+        code, out, err = self.progress_done(second)
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("what changed and why", err)
+        self.assertIn("stayed the same", err)
+        self.assertIsNone(self.read_notes(second)["status"])
+
+    def test_done_on_a_revision_is_allowed_after_a_tour_is_stored(self):
+        """Adversarial where: a stored tour does not lift the refusal."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send(self.doc)
+        self.store_tour(second, STEPS)
+        code, out, err = self.progress_done(second)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.read_notes(second)["status"]["state"], "done")
+
+    def test_working_on_a_revision_is_never_refused(self):
+        """Adversarial where: the refusal also blocks the working status that
+        comes before the tour."""
+        self.start_review(self.rich_notes())
+        second = self.later_send(self.doc)
+        code, out, err = self.review("--progress", second, "working", "revising")
+        self.assertEqual(code, 0, (out, err))
+
+    def test_the_carried_tour_alone_does_not_lift_the_refusal_in_the_next_review(self):
+        """Adversarial where: a tour stored in one review counts as stored in
+        the review that carried it."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send(self.doc)
+        self.store_tour(second, STEPS)
+        third = self.later_send(self.doc)
+        code, out, err = self.progress_done(third)
+        self.assertEqual(code, 1, (out, err))
+
+    def test_done_is_refused_when_the_earlier_review_was_withdrawn_by_the_new_request(self):
+        """Adversarial where: the withdrawn earlier review's request file is
+        gone, so the new review no longer shows as a revision and done passes
+        without a tour."""
+        self.start_review(self.rich_notes(), tour=STEPS)
+        second = self.later_send_pending(self.doc)
+        self.assertEqual(self.read_notes(second)["tour"], STEPS)
+        code, out, err = self.progress_done(second)
+        self.assertEqual(code, 1, (out, err))
+
+    def test_done_is_allowed_on_a_revision_whose_notes_file_holds_no_note(self):
+        """Adversarial where: a notes file the page made for a draft holds no
+        note, no tour can be stored, and done stays refused for good."""
+        self.send(str(self.doc))
+        second = self.later_send(self.doc)
+        reviewlib.save_draft(self.request_path(second), 0, "n1", "typed words")
+        code, out, err = self.progress_done(second)
+        self.assertEqual(code, 0, (out, err))
+
+    def test_a_malformed_tour_in_the_earlier_file_carries_as_no_tour(self):
+        """Adversarial where: a tour that is not a list raises in the carry."""
+        self.start_review([make_note("n1")], tour=7)
+        held = self.read_notes(self.later_send(self.doc))
+        self.assertEqual(held["tour"], [])
