@@ -939,7 +939,7 @@ def unconfirmed_fix():
 
 
 def open_browser(url):
-    if launchguard.blocked(url):
+    if launchguard.blocked_browser(url):
         return
     webbrowser.open(url)
 
