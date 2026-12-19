@@ -160,32 +160,25 @@ def _without(card, key):
 SILENT_CHANGE = [
     pytest.param(
         _doc(_without(_card(), "sources")),
-        id="a card with no sources key gains an empty one",
-        marks=pytest.mark.xfail(strict=True, reason="reader adds sources")),
+        id="a card with no sources key gains an empty one"),
     pytest.param(
         _doc(_card(text=[{"label": "L", "text": "t", "extra": 1}])),
-        id="a label item loses a key beyond label and text",
-        marks=pytest.mark.xfail(strict=True, reason="writer drops keys")),
+        id="a label item loses a key beyond label and text"),
     pytest.param(
         _doc(_card(text=[{"text": "t", "label": "L"}])),
-        id="a label item written text-first comes back label-first",
-        marks=pytest.mark.xfail(strict=True, reason="reader fixes the order")),
+        id="a label item written text-first comes back label-first"),
     pytest.param(
         _doc(used_ids=[""]),
-        id="an empty used id vanishes",
-        marks=pytest.mark.xfail(strict=True, reason="empty join reads as none")),
+        id="an empty used id vanishes"),
     pytest.param(
         _doc(used_ids=["a, b"]),
-        id="a used id holding a comma splits in two",
-        marks=pytest.mark.xfail(strict=True, reason="split on a comma")),
+        id="a used id holding a comma splits in two"),
     pytest.param(
         _doc(_card(picture="```x")),
-        id="a picture starting with backticks closes its own fence",
-        marks=pytest.mark.xfail(strict=True, reason="fence toggled in body")),
+        id="a picture starting with backticks closes its own fence"),
     pytest.param(
         _doc(since="TASK-1"),
-        id="a top-level key beyond the six is dropped",
-        marks=pytest.mark.xfail(strict=True, reason="writer drops keys")),
+        id="a top-level key beyond the six is dropped"),
 ]
 
 
@@ -204,7 +197,6 @@ def test_markdown_never_changes_a_card_list_without_saying_so(doc):
     assert _same(back, doc), "%s != %s" % (back, doc)
 
 
-@pytest.mark.xfail(strict=True, reason="the writer takes a source as a line")
 def test_markdown_form_carries_a_card_with_a_source():
     """Adversarial where: `deck build` accepts a source as a label with an
     https address, but the writer treats every source as one string and
@@ -246,15 +238,11 @@ DAMAGED = [
     pytest.param("front block never closed", id="front block never closed"),
     pytest.param(
         "trailing spaces stripped, empty used_ids",
-        id="an editor strips the space after an empty front value",
-        marks=pytest.mark.xfail(strict=True, reason="KeyError, not ValueError")),
+        id="an editor strips the space after an empty front value"),
     pytest.param(
-        "record line deleted", id="a front line deleted by hand",
-        marks=pytest.mark.xfail(strict=True, reason="KeyError, not ValueError")),
+        "record line deleted", id="a front line deleted by hand"),
     pytest.param(
-        "closing fence deleted", id="a picture's closing fence deleted",
-        marks=pytest.mark.xfail(
-            strict=True, reason="later cards swallowed into the picture")),
+        "closing fence deleted", id="a picture's closing fence deleted"),
 ]
 
 

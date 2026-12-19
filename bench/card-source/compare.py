@@ -124,6 +124,7 @@ def read_yaml(text):
 
 
 _MD_KEY_LINE = r"^(id|part|lines|recommended|choice|source|order): ?(.*)$"
+_MD_FRONT_KEYS = ("record", "title", "round", "commit", "used_ids", "cards")
 
 
 def _single_line(value, where):
@@ -142,27 +143,58 @@ def _paragraph(value, where):
 
 
 def render_markdown(doc):
+    """The Markdown card source for a card list. Raises ValueError for any
+    card list the file cannot hold so that the reader returns it exactly."""
+    if list(doc) != list(_MD_FRONT_KEYS):
+        raise ValueError("the card list holds the keys %s, not exactly %s"
+                         % (list(doc), list(_MD_FRONT_KEYS)))
+    if type(doc["round"]) is not int:
+        raise ValueError("round is not an integer")
+    ids = doc["used_ids"]
+    if not isinstance(ids, list) or any(
+            not isinstance(i, str) or not i or "," in i or i != i.strip()
+            for i in ids):
+        raise ValueError("used_ids holds an id that is empty, padded or "
+                         "holds a comma")
     front = ["---"]
     front.append("record: " + _single_line(doc["record"], "record"))
     front.append("title: " + _single_line(doc["title"], "title"))
     front.append("round: %d" % doc["round"])
     front.append("commit: " + _single_line(doc["commit"], "commit"))
-    front.append("used_ids: " + ", ".join(doc["used_ids"]))
+    front.append("used_ids: " + ", ".join(ids))
     front.append("---")
     blocks = ["\n".join(front)]
+    if not isinstance(doc["cards"], list):
+        raise ValueError("cards is not a list")
     for card in doc["cards"]:
         where = "card %s" % card.get("id")
         unknown = set(card) - set(CANONICAL_ORDER)
         if unknown:
             raise ValueError("%s has fields %s" % (where, sorted(unknown)))
+        for needed in ("id", "part", "headline", "text", "sources"):
+            if needed not in card:
+                raise ValueError("%s has no %s" % (where, needed))
         keys = ["id: " + _single_line(card["id"], where),
                 "part: " + _single_line(card["part"], where)]
         if "lines" in card:
             keys.append("lines: " + _single_line(card["lines"], where))
-        for choice in card.get("choices", []):
-            keys.append("choice: " + _single_line(choice, where))
-        for source in card.get("sources", []):
-            keys.append("source: " + _single_line(source, where))
+        if "choices" in card:
+            if not isinstance(card["choices"], list) or not card["choices"]:
+                raise ValueError("%s has no choices to write" % where)
+            for choice in card["choices"]:
+                keys.append("choice: " + _single_line(choice, where))
+        if not isinstance(card["sources"], list):
+            raise ValueError("%s: sources is not a list" % where)
+        for source in card["sources"]:
+            if (not isinstance(source, dict)
+                    or list(source) != ["label", "href"]):
+                raise ValueError("%s: a source is not {label, href}" % where)
+            href = _single_line(source["href"], where)
+            if not href or href != href.strip() or " " in href:
+                raise ValueError("%s: a source address is empty or holds "
+                                 "a space" % where)
+            keys.append("source: %s %s" % (
+                href, _single_line(source["label"], where)))
         if "recommended" in card:
             keys.append("recommended: "
                         + _single_line(card["recommended"], where))
@@ -171,86 +203,151 @@ def render_markdown(doc):
             keys.append("order: " + " ".join(card))
         blocks.append("## " + _single_line(card["headline"], where))
         blocks.append("\n".join(keys))
+        if not isinstance(card["text"], list):
+            raise ValueError("%s: text is not a list" % where)
         for item in card["text"]:
             if isinstance(item, dict):
+                if list(item) != ["label", "text"]:
+                    raise ValueError("%s: a text item is not {label, text}"
+                                     % where)
                 blocks.append("### " + _single_line(item["label"], where))
                 blocks.append(_paragraph(item["text"], where))
             else:
                 blocks.append(_paragraph(item, where))
         if "picture" in card:
-            blocks.append("```svg\n" + _single_line(card["picture"], where)
-                          + "\n```")
+            picture = _single_line(card["picture"], where)
+            if picture in ("```", "```svg"):
+                raise ValueError("%s: the picture is a fence line" % where)
+            blocks.append("```svg\n" + picture + "\n```")
     return "\n\n".join(blocks) + "\n"
 
 
 def read_markdown(text):
+    """The card list a Markdown card source holds. Raises ValueError for a
+    file that is not one `render_markdown` writes."""
     import re
     key_line = re.compile(r"^(id|part|lines|recommended|choice|source|order)"
                           r": ?(.*)$")
     canonical = ("id", "part", "headline", "picture", "text", "lines",
                  "sources", "choices", "recommended")
+    front_keys = ("record", "title", "round", "commit", "used_ids")
+
     lines = text.split("\n")
     if lines[0] != "---" or "---" not in lines[1:]:
         raise ValueError("no front block")
     end = lines.index("---", 1)
     front = {}
     for line in lines[1:end]:
-        name, _, value = line.partition(": ")
-        front[name] = value
+        name, colon, value = line.partition(":")
+        if not colon or name not in front_keys or name in front:
+            raise ValueError("front line %r is not a new front key" % line)
+        front[name] = value[1:] if value.startswith(" ") else value
+    missing = [k for k in front_keys if k not in front]
+    if missing:
+        raise ValueError("the front block lacks %s" % ", ".join(missing))
     doc = {"record": front["record"], "title": front["title"],
            "round": int(front["round"]), "commit": front["commit"],
            "used_ids": front["used_ids"].split(", ") if front["used_ids"]
            else [], "cards": []}
 
-    chunks, current, fenced = [], None, False
-    for line in lines[end + 1:]:
-        if line.startswith("```"):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
-            current = [line]
-            chunks.append(current)
-        elif current is not None:
-            current.append(line)
+    state = {"card": None, "label": None, "keys": set()}
 
-    for chunk in chunks:
-        card = {"headline": chunk[0][3:], "text": [], "sources": []}
-        blocks, block, fenced = [], [], False
-        for line in chunk[1:]:
-            if line.startswith("```"):
-                fenced = not fenced
-            if line == "" and not fenced:
-                if block:
-                    blocks.append(block)
-                block = []
-            else:
-                block.append(line)
+    def add_block(block):
+        card = state["card"]
+        if card is None:
+            raise ValueError("text before the first card heading")
+        first = block[0]
+        if first == "```svg":
+            kind = "picture"
+        elif all(key_line.match(line) for line in block):
+            kind = "keys"
+        elif len(block) == 1 and first.startswith("### "):
+            kind = "label"
+        elif len(block) == 1:
+            kind = "paragraph"
+        else:
+            raise ValueError("a paragraph of several lines: %r" % first)
+        if state["label"] is not None and kind != "paragraph":
+            raise ValueError("label %r has no paragraph" % state["label"])
+        if kind == "picture":
+            if "picture" in card:
+                raise ValueError("a card holds two pictures")
+            card["picture"] = "\n".join(block[1:-1])
+        elif kind == "keys":
+            for line in block:
+                name, value = key_line.match(line).groups()
+                if name == "choice":
+                    card.setdefault("choices", []).append(value)
+                elif name == "source":
+                    address, _, label = value.partition(" ")
+                    card["sources"].append({"label": label, "href": address})
+                elif name == "order":
+                    card["#order"] = value.split(" ")
+                elif name in card:
+                    raise ValueError("a card holds two %s lines" % name)
+                else:
+                    card[name] = value
+        elif kind == "label":
+            state["label"] = first[4:]
+        elif state["label"] is not None:
+            card["text"].append({"label": state["label"], "text": first})
+            state["label"] = None
+        else:
+            card["text"].append(first)
+
+    block, fenced = [], False
+
+    def flush():
         if block:
-            blocks.append(block)
-        label = None
-        order = None
-        for block in blocks:
-            if block[0].startswith("```svg"):
-                card["picture"] = "\n".join(block[1:-1])
-            elif all(key_line.match(line) for line in block):
-                for line in block:
-                    name, value = key_line.match(line).groups()
-                    if name == "choice":
-                        card.setdefault("choices", []).append(value)
-                    elif name == "source":
-                        card["sources"].append(value)
-                    elif name == "order":
-                        order = value.split(" ")
-                    else:
-                        card[name] = value
-            elif block[0].startswith("### ") and len(block) == 1:
-                label = block[0][4:]
-            elif label is not None:
-                card["text"].append({"label": label, "text": " ".join(block)})
-                label = None
-            else:
-                card["text"].append(" ".join(block))
-        names = order or [k for k in canonical if k in card]
-        doc["cards"].append({k: card[k] for k in names})
+            add_block(block[:])
+            del block[:]
+
+    for line in lines[end + 1:]:
+        if fenced:
+            if line == "```svg":
+                raise ValueError("a picture fence opens inside a picture")
+            block.append(line)
+            if line == "```":
+                fenced = False
+                flush()
+        elif line == "```svg":
+            flush()
+            fenced = True
+            block.append(line)
+        elif line.startswith("```"):
+            raise ValueError("a fence line outside a picture: %r" % line)
+        elif line.startswith("## "):
+            flush()
+            if state["label"] is not None:
+                raise ValueError("label %r has no paragraph" % state["label"])
+            state["card"] = {"headline": line[3:], "text": [], "sources": []}
+            doc["cards"].append(state["card"])
+        elif line == "":
+            flush()
+        else:
+            block.append(line)
+    if fenced:
+        raise ValueError("a picture fence is never closed")
+    flush()
+    if state["label"] is not None:
+        raise ValueError("label %r has no paragraph" % state["label"])
+
+    cards = []
+    for card in doc["cards"]:
+        order = card.pop("#order", None)
+        for needed in ("id", "part"):
+            if needed not in card:
+                raise ValueError("card %r has no %s line" % (
+                    card["headline"], needed))
+        names = [k for k in canonical if k in card]
+        if order is not None:
+            if sorted(order) != sorted(names):
+                raise ValueError("the order line of card %r names other "
+                                 "fields than the card holds"
+                                 % card["headline"])
+            names = order
+        cards.append({k: card[k] for k in names})
+    doc["cards"] = cards
     return doc
 
 
