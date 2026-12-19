@@ -205,7 +205,7 @@ class Editor:
     def deliver(self, context, request_path):
         """Raise the editor window holding the folder, or open one on it. The
         extension in that window finds the request on its own."""
-        if launchguard.blocked(f"{context['command']} {context['root']}"):
+        if launchguard.blocked_program(context["command"], f"{context['command']} {context['root']}"):
             return
         subprocess.Popen(
             _command_line(context["command"], str(context["root"])),
