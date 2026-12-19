@@ -47,13 +47,12 @@ function layer() {
 }
 
 describe("the line of each look", () => {
-  it("is said when the look changes, one line per look, and not before any change", () => {
-    /** Adversarial where: the line is drawn at creation before the look has
-     *  changed, a change to the look already shown says it again, or one
-     *  look speaks another look's line. */
+  it("is said at creation and when the look changes, one line per look", () => {
+    /** Adversarial where: a fresh figure stays silent, a change to the look
+     *  already shown says it again, or one look speaks another look's line. */
     for (const first of Object.keys(LINES)) {
       const { made, line } = standalone(first);
-      assert.equal(line(), null, `${first}: nothing is said before a change`);
+      assert.equal(line(), LINES[first], `${first}: the first look speaks at creation`);
       for (const next of Object.keys(LINES).filter((l) => l !== first)) {
         made.setLook(next);
         assert.equal(line(), LINES[next], `${first} to ${next}`);
@@ -66,6 +65,7 @@ describe("the line of each look", () => {
      *  line back, or a later look change stays silent because an earlier line
      *  was closed. */
     const { made, line, changes } = standalone("waiting");
+    assert.equal(line(), LINES.waiting);
     made.setLook("working");
     assert.equal(line(), LINES.working);
     made.dismiss();
@@ -74,7 +74,7 @@ describe("the line of each look", () => {
     assert.equal(line(), null, "the same look does not speak again");
     made.setLook("done");
     assert.equal(line(), LINES.done, "a later change speaks its own line");
-    assert.ok(changes.length >= 3, "the owner is told of each show and hide");
+    assert.ok(changes.length >= 4, "the owner is told of each show and hide");
   });
 
   it("does not speak for a look it refuses", () => {
@@ -118,6 +118,12 @@ describe("the line of each look", () => {
 });
 
 describe("the line on the review layer", () => {
+  it("shows Waiting on you on a fresh page", () => {
+    /** Adversarial where: a page that has not changed look yet shows the
+     *  figure with no words. */
+    assert.equal(layer().line(), LINES.waiting);
+  });
+
   it("shows Working on your notes while Compass works, then Ready for you words once done", () => {
     /** Adversarial where: the layer closes the working line in the same step
      *  that draws it, or the done look shows the working line. */

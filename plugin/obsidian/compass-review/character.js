@@ -19,11 +19,11 @@
 //     draws one element of class "cn-character" into `root`. It carries data-look and holds
 //     the figure (class "cn-character-art", role "img", named by look) and the message
 //     (class "cn-character-message", role "status", aria-live "polite"). The message is
-//     hidden until say(text) fills it, and a click, Enter, Space or Escape on it hides it
+//     hidden until say(text) or a look's line fills it, and a click, Enter, Space or Escape on it hides it
 //     again; the figure stays. `onChange()` is called after the message shows or hides, since the
 //     figure's box changes with it. setLook(look) to a look the figure does not have also says
 //     that look's line: working "Working on your notes", done "Ready for you", waiting "Waiting
-//     on you". The look given to create is drawn without a line. The needle is the element with data-part="needle"; its
+//     on you". create says the line of its first look. The needle is the element with data-part="needle"; its
 //     data-heading is its heading in degrees clockwise from north when the animation starts.
 //   place({ view, size, avoid }) -> { x, y, w, h, overlap }
 //     the spot of a box `size` inside `view` ({ x, y, w, h }, x and y 0 when absent) that
@@ -431,6 +431,7 @@
     el.appendChild(message);
     draw(LOOKS.includes(options.look) ? options.look : "waiting");
     options.root.appendChild(el);
+    say(LINES[look]);
     if (win && typeof win.matchMedia === "function") {
       reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
       onReducedChange = () => holdStill();

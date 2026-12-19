@@ -149,7 +149,7 @@ describe("its message", () => {
      *  message shows before any is said. */
     const { doc, made } = standalone("done");
     const shown = () => named(doc.body, "cn-character-message").filter((e) => !kit.isHidden(e));
-    assert.equal(shown().length, 0, "no message before say()");
+    assert.deepEqual(shown().map((e) => kit.visibleText(e)), ["Ready for you"], "only the look's own line before any say()");
     made.say("All done, thank you! Nothing changed on this page.");
     assert.equal(shown().length, 1);
     const message = shown()[0];
