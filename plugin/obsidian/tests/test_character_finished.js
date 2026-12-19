@@ -1,7 +1,3 @@
-// Tests for the host message { type: "finished-seen" }: a host that sets
-// `host.ackFinished` keeps a finished page drawn, and the layer tells it once the
-// finished words of the character were closed. Run with `node --test`.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

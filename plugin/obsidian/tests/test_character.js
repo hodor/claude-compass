@@ -1,40 +1,3 @@
-// Tests for the Compass character of the review page
-// (`plugin/obsidian/compass-review/character.js`, shown by the note layer in
-// `notes.js`), run with `node --test`.
-//
-// What they pin.
-//
-//   character.js exports create(options), place(spec) and LOOKS (the same object is
-//   the browser global CompassCharacter).
-//
-//   create({ doc, root, look }) draws into `root` one element of class "cn-character"
-//   carrying data-look ("working", "done" or "waiting") and returns
-//   { el, setLook(look), say(text), dismiss() }.
-//     - The figure is an inline SVG (class "cn-character-art") on a 16 by 16 grid:
-//       viewBox "0 0 16 16", shape-rendering "crispEdges", role "img", an accessible
-//       name that holds "Compass" and differs between the three looks. Its pixels are
-//       <rect> elements on whole-number cells inside the grid.
-//     - The needle is the element with data-part="needle" and data-heading, the angle
-//       in degrees clockwise from north. working: SMIL <animateTransform type="rotate">
-//       repeating indefinitely through a full turn. done: still, data-heading "0". waiting:
-//       an indefinite <animateTransform type="rotate"> that stays within 90 degrees of
-//       north (a wobble, not a spin).
-//     - Only CSS and SMIL move it: no script, foreignObject, image or external url.
-//     - say(text) fills the element of class "cn-character-message", role "status",
-//       aria-live "polite" and shows it; a click on it hides it; the figure stays.
-//   place({ view, size, avoid }) -> { x, y, w, h, overlap }: where the figure and its
-//   message sit, inside `view`, off every rect of `avoid`; `overlap` is the area still
-//   shared with `avoid` (0 when a free spot exists). An entry of `avoid` that is not a
-//   rect is ignored.
-//
-// The note layer takes the module as the mount option `character`. It shows the
-// working look on a status { state: "working" }; on status { state: "done" } the done
-// look and the message "All done, thank you! N changes: the tour starts now." (N the
-// steps of the tour; "1 change" for one) or "All done, thank you! Nothing changed on this
-// page." with no step. A finished review (host message { type: "finished" }) gets the
-// message "Got it: <n> marked <Kind>." naming what it took, before it reads as closed.
-// No message the layer or the character shows says "reload".
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -68,8 +31,6 @@ const all = (scope) => kit.descendants(scope);
 const named = (scope, cls) => all(scope).filter((e) => e.classList.contains(cls));
 const numbers = (text) => String(text || "").split(/[\s;,]+/).filter(Boolean).map(Number);
 
-// A page with the note layer mounted and the character module given to it. The layer holds
-// the notes n0 .. n(tourNotes - 1), the notes the tour steps of `steps()` name.
 function layerWith(tourNotes = 0) {
   const doc = new kit.FakeDocument();
   const root = doc.createElement("div");
@@ -211,7 +172,6 @@ describe("place", () => {
   const ROWS = [
     { name: "no obstacle", avoid: [], free: true },
     { name: "toolbar strip and an open note", avoid: [{ x: 0, y: 640, w: 1000, h: 60 }, { x: 600, y: 200, w: 400, h: 440 }], free: true },
-    // The only room left is the 120 by 96 cell at the top left, touching both obstacles along an edge.
     { name: "an exact fit that only touches", avoid: [{ x: 120, y: 0, w: 880, h: 700 }, { x: 0, y: 96, w: 120, h: 604 }], free: true, at: { x: 0, y: 0 } },
     { name: "a malformed entry beside real ones", avoid: [{ x: "left", y: null, w: NaN, h: 5 }, null, { x: 0, y: 640, w: 1000, h: 60 }, { x: 600, y: 0, w: 400, h: 640 }], free: true },
     { name: "no free spot at all", avoid: [{ x: 0, y: 0, w: 1000, h: 700 }], free: false },

@@ -2,10 +2,10 @@
 template: it sends the page first, in plain words and in the words of the icon
 set.
 
-Adversarial themes: a sentence of the agreed text reworded, dropped or
-reordered, the `web-review` skill, the `--editor web` return path or the
-"waiting on you" icon words lost, and the rule's old jargon ("guess", "gate's
-subject", "gate subject") surviving anywhere in the paragraph.
+Adversarial themes: a sentence of the rule reworded, dropped or reordered,
+the `web-review` skill, the `--editor web` return path or the "waiting on you"
+icon words lost, and a banned word ("guess", "gate's subject", "gate subject")
+anywhere in the paragraph.
 """
 
 import re
@@ -41,9 +41,8 @@ def review_paragraph():
 
 class ReviewRulePageFirst(unittest.TestCase):
     def test_new_text_sentences_appear_word_for_word_in_order(self):
-        """Adversarial where: a sentence of the agreed text is reworded, dropped
-        or moved, so the rule teaches agents different words than the human
-        approved."""
+        """Adversarial where: a sentence of the rule is reworded, dropped or
+        moved, so the rule teaches agents words other than the listed ones."""
         paragraph = review_paragraph()
         cursor = -1
         for sentence in NEW_SENTENCES:
@@ -54,7 +53,7 @@ class ReviewRulePageFirst(unittest.TestCase):
                 cursor = at
 
     def test_paragraph_names_the_skill_the_return_path_and_the_icon_words(self):
-        """Adversarial where: the rewrite keeps the prose but loses `web-review`
+        """Adversarial where: the paragraph keeps the prose but loses `web-review`
         (the page is never built), `--editor web` (no way back to the page) or
         "waiting on you" (the unchecked-point icon has no name)."""
         paragraph = review_paragraph()
@@ -63,9 +62,8 @@ class ReviewRulePageFirst(unittest.TestCase):
                 self.assertIn(needle, paragraph)
 
     def test_paragraph_has_none_of_the_old_jargon(self):
-        """Adversarial where: the retired words ("a guess",
-        "gate's subject", "gate subject") survive in a sentence the rewrite kept
-        from the old paragraph, in any letter case."""
+        """Adversarial where: a banned word ("guess", "gate's subject", "gate
+        subject") appears in any sentence of the paragraph, in any letter case."""
         paragraph = review_paragraph().lower()
         for banned in ("guess", "gate's subject", "gate subject"):
             with self.subTest(banned=banned):

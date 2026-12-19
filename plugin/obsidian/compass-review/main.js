@@ -367,8 +367,6 @@ const RELOAD_RETRY_MS = 2000;
 // so the instance the reload loaded knows it too.
 const RELOAD_MARK = "compassReviewReloadedFor";
 const RECHECK_MS = 5000;
-// How long a closed review's card and page stay in the panel so the page can say what it took,
-// unless the page reports that its message was closed first.
 const FINISHED_HOLD_MS = 6000;
 // A revisable review closes this long after its newest answer or revision.
 const REVISE_MS = 24 * 3600 * 1000;
@@ -676,23 +674,12 @@ function filesOf(request) {
   return [{ file: request.file, why: "" }];
 }
 
-// The review page of a document, in the browser. The note service of the
-// project writes `<dir>/serve.json` ({"port", "pid", "secret"}); a review is
-// open while `<dir>/<id>.request.json` exists and `<id>.closed` does not; its
-// bar is `http://127.0.0.1:<port>/r/<id>/<token>`, the token being the
-// lowercase hex HMAC-SHA256 of the id keyed with the secret.
 const SERVE_FILE = "serve.json";
 const REQUEST_SUFFIX = ".request.json";
 const REVIEW_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const PROBE_MS = 3000;
 const COMPASS_FOLDER = ".compass/";
 
-// The paths a request's `file` entries may name for the document at `path` of
-// the Obsidian vault, by the surface the request names. A page review's paths
-// are relative to the `.compass` folder, a VS Code or Cursor review's to the
-// project folder, any other review's to the Obsidian vault root. `dir` is the
-// review folder, which tells whether the vault is the Compass vault or the
-// project around it.
 function listedNames(dir, path, surface) {
   const inCompass = dir === REVIEW_DIRS[0];
   const fromProject = inCompass ? `${COMPASS_FOLDER}${path}` : path;
@@ -702,8 +689,6 @@ function listedNames(dir, path, surface) {
   return [path];
 }
 
-// The documents a request lists: its `files` entries that name a path, else its
-// `file`. Backslashes are read as separators.
 function requestedPaths(request) {
   const entries = Array.isArray(request.files) ? request.files : [];
   let names = entries.filter((f) => f && typeof f.file === "string").map((f) => f.file);
@@ -711,9 +696,6 @@ function requestedPaths(request) {
   return names.map((name) => name.replace(/\\/g, "/"));
 }
 
-// The id of the newest open review in `dir` that lists the document at `path`,
-// else null. Request files that cannot be read as a request, and those whose
-// name holds no valid review id, are passed over.
 async function openReviewOf(adapter, dir, path) {
   const { files } = await adapter.list(dir);
   const requests = files
@@ -738,8 +720,6 @@ async function openReviewOf(adapter, dir, path) {
   return null;
 }
 
-// The `{port, secret}` of the service record text, or null when it does not
-// name a port and a secret.
 function serviceOf(serveText) {
   let info;
   try {
@@ -752,13 +732,11 @@ function serviceOf(serveText) {
   return { port: info.port, secret: info.secret };
 }
 
-// The address of review `id`'s bar on `service`.
 function barAddress(service, id) {
   const token = require("crypto").createHmac("sha256", Buffer.from(service.secret, "utf8")).update(id, "utf8").digest("hex");
   return `http://127.0.0.1:${service.port}/r/${id}/${token}`;
 }
 
-// Whether something answers on the service's port.
 function serviceAnswers(service) {
   return new Promise((resolve) => {
     const request = require("http").get({ host: "127.0.0.1", port: service.port, path: "/ping", timeout: PROBE_MS }, (response) => {
@@ -770,8 +748,6 @@ function serviceAnswers(service) {
   });
 }
 
-// Opens an address in the default browser; false when neither Electron's shell
-// nor the window opens it.
 async function openInBrowser(url) {
   try {
     const shell = require("electron").shell;
@@ -780,7 +756,6 @@ async function openInBrowser(url) {
       return true;
     }
   } catch (_) {
-    // The window opens the address instead.
   }
   try {
     window.open(url);
@@ -1959,11 +1934,7 @@ function pipelineFor(specPath, docs) {
 // reads it, and each send into `<id>.send.<n>.json`.
 
 const NOTES_LAYER_FILE = "notes.js";
-// The built-in widgets, a script that adds its widget list to the page's
-// `CompassWidgets`, which the layer reads when it mounts.
 const WIDGETS_FILE = "widgets/index.js";
-// The Compass character, a script that sets the page's `CompassCharacter`, which
-// the layer reads when it mounts.
 const CHARACTER_FILE = "character.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
@@ -1997,8 +1968,6 @@ function parseNotesBody(text) {
   return body !== null && Array.isArray(body.notes) ? body : null;
 }
 
-// The records of the widgets a notes body holds, oldest first; a body with none, or an entry
-// of the wrong shape, adds none.
 function heldWidgets(body) {
   if (!isPlain(body.widgets)) return [];
   const entries = Object.values(body.widgets).filter((e) => isPlain(e) && isPlain(e.record));
@@ -2006,8 +1975,6 @@ function heldWidgets(body) {
   return entries.map((e) => e.record);
 }
 
-// The key a widget record is stored under: its type and id as one JSON list, so no two
-// records share a key.
 function widgetKey(record) {
   return JSON.stringify([record.type, record.id]);
 }
@@ -2353,8 +2320,6 @@ class CompassReview extends Plugin {
     document.querySelectorAll(".compass-review-bar").forEach((el) => el.remove());
   }
 
-  // Opens, in the browser, the page of the open review that lists the document
-  // in view; one line says so when there is none.
   async openReviewPage() {
     const adapter = this.app.vault.adapter;
     const file = this.app.workspace.getActiveFile();
@@ -3370,10 +3335,6 @@ class CompassReview extends Plugin {
     }
   }
 
-  // Removes a review from the pending reviews. Its pages that are still drawn are
-  // told once that the review is finished, and the review stays pending until a
-  // page reports its message closed or `finishedHoldMs` pass, so each page can say
-  // what it took. A review with no drawn page leaves at once.
   dropReview(id) {
     const entry = this.pending.get(id);
     if (!entry) return false;
@@ -3398,9 +3359,6 @@ class CompassReview extends Plugin {
     return this.pending.delete(id);
   }
 
-  // Ends the hold of a closed review whose page said what it took, or whose hold time
-  // passed: the review leaves when it is still closed. A review that is open again
-  // stays, with its hold cleared and its finished pages drawn anew.
   async releaseHold(entry) {
     if (this.unloaded || entry.holdUntil === undefined || this.pending.get(entry.request.id) !== entry) return;
     let closed = true;
@@ -3501,8 +3459,6 @@ class CompassReview extends Plugin {
     }
     rec.deliveredTurn = turn;
     this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
-    // The tour goes before the status, so a page that hears done already holds the steps
-    // its done words count.
     if (Array.isArray(body.tour) && body.tour.length > 0 && JSON.stringify(body.tour) !== rec.lastTour) {
       rec.lastTour = JSON.stringify(body.tour);
       this.post(rec, { type: "tour", steps: body.tour });
@@ -3597,8 +3553,6 @@ class CompassReview extends Plugin {
         if (!isPlain(record) || typeof record.type !== "string" || record.type.trim() === "" ||
             typeof record.id !== "string" || record.id.trim() === "") return;
         const rev = Number.isInteger(data.rev) ? data.rev : null;
-        // A record that names a pick and a text for an answer of the page is also written as that
-        // answer, which the sends read.
         const word = record.choice !== undefined ? record.choice : record.picked;
         const asAnswer = (record.choice !== undefined || record.picked !== undefined) && typeof record.text === "string" &&
           rec.answerFields && rec.answerFields.has(record.id);

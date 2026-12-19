@@ -1,10 +1,3 @@
-// Edge and failure-path tests for the Compass character (character.js) and the words the
-// note layer (notes.js) gives it. Run with `node --test`.
-//
-// Themes: place() given degenerate boxes and malformed obstacles; a page whose character
-// module is missing or broken; a done status of an earlier send round; the counts of the
-// "Got it" words with mixed marks, choices and widgets that fail.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -48,7 +41,6 @@ function widgetSet(doc, type, id) {
   return set;
 }
 
-// A layer over a one-card page. `module` is the character module handed to mount.
 function layerWith({ module = character, hostFlags = {}, extraWidgets = [], sets = [] } = {}) {
   const doc = new kit.FakeDocument();
   const root = doc.createElement("div");

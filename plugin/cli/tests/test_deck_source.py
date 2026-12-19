@@ -104,8 +104,6 @@ def assert_cards_match(doc, stored):
             assert by_id[card["id"]][key] == card[key], (card["id"], key)
 
 
-# ------------------------------------------------------- the file a build writes
-
 
 def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     """Adversarial where: a build that writes no card file, writes it under
@@ -131,8 +129,6 @@ def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     for markup in ("<html", "<script", "<style", "<section", "<svg"):
         assert markup not in outside_pictures, markup
 
-
-# ------------------------------------------------ the page is built from the file
 
 
 def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
@@ -160,8 +156,6 @@ def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
     assert QUESTION_HEADLINE not in html
     assert EDITED_HEADLINE in card_file.read_text(encoding="utf-8")
 
-
-# ----------------------------------------------------------------- deck check
 
 
 def page_headline_edit(project):
@@ -236,8 +230,6 @@ def test_deck_check_fails_exactly_when_the_page_and_its_card_file_differ(
     assert "cards.md" in run.out, run.out
 
 
-# ------------------------------------------------------------------ deck cards
-
 
 def test_deck_cards_reads_the_card_file_and_never_parses_the_html(tmp_path):
     """Adversarial where: `deck cards` that still digs the list out of the
@@ -265,8 +257,6 @@ def test_deck_cards_reads_the_card_file_and_never_parses_the_html(tmp_path):
                  for c in json.loads(edited.stdout)["cards"]}
     assert headlines["c-question"] == EDITED_HEADLINE
 
-
-# ---------------------------------------------------------- lossless or refused
 
 
 LOSSLESS_TEXT = {
@@ -340,8 +330,6 @@ def test_text_the_card_file_cannot_carry_is_refused_loudly_with_no_page(
     assert not card_file_of(project).exists()
 
 
-# ------------------------------------------------------------ a damaged file
-
 
 def damage_with_crlf(project):
     path = card_file_of(project)
@@ -397,8 +385,6 @@ def test_a_damaged_card_file_is_read_exactly_or_rejected_without_a_traceback(
     check = run_deck(project, "check", str(project.page))
     assert_loud_failure(check)
 
-
-# ----------------------------------------------------------------------- skill
 
 
 def skill_lines():

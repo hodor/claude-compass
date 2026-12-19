@@ -67,8 +67,6 @@ def built_two_rounds(base):
     return project, first, second
 
 
-# ------------------------------------------------------ a half-replaced pair
-
 
 def test_a_page_left_at_the_old_round_is_flagged_and_a_rebuild_heals_it(
         tmp_path):
@@ -129,8 +127,6 @@ def test_a_page_that_cannot_be_replaced_fails_loudly_and_the_retry_heals(
     assert run_deck(project, "check", str(project.page)).code == 0
 
 
-# ------------------------------------------------------ the since slide
-
 
 def test_a_rebuild_from_the_card_file_keeps_the_since_slide_it_was_built_with(
         tmp_path):
@@ -152,8 +148,6 @@ def test_a_rebuild_from_the_card_file_keeps_the_since_slide_it_was_built_with(
     assert again.code == 0, again.out
     assert read_html(project) == with_slide
 
-
-# ------------------------------------------------ line breaks and padding
 
 BREAKING_TEXT = {
     "line separator U+2028 inside a line": "before\u2028after",
@@ -252,8 +246,6 @@ def test_a_padded_single_line_value_is_refused_or_stored_so_the_file_checks(
     assert checked.code == 0, checked.out
 
 
-# ------------------------------------------------------ a page before the file
-
 
 def strip_source(project):
     text = read_html(project)
@@ -281,8 +273,6 @@ def test_a_page_built_before_the_card_file_existed_still_checks_and_reads(
     assert run_deck(project, "check", str(project.page)).code == 0
 
 
-# ------------------------------------------------------------ the vault scan
-
 
 def test_compass_validate_does_not_read_a_card_file_as_an_artifact(tmp_path):
     """Adversarial where: `compass validate` that lists `<stem>.cards.md`
@@ -305,8 +295,6 @@ def test_compass_validate_does_not_read_a_card_file_as_an_artifact(tmp_path):
     assert "PLAN-001-a.md" in out, out
     assert "cards.md" not in out, out
 
-
-# ------------------------------------------------ a short commit that repeats
 
 
 def commit_pool(project, count, page):

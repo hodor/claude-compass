@@ -1,16 +1,8 @@
-// Edges of select mode that only the implementation reveals, run with `node --test`.
-//
-// Themes: elements of equal size, a layer whose origin is not the window's, a layout that changes under
-// a visible outline, a keyboard with no pointer, an open thread with a draft, a finished review, and
-// malformed entries among good ones in card.blocks and card.elements.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-// The helpers of test_notes.js (its stand-in DOM, page models and finders) are read from its source with
-// `describe` and `it` made inert, so this file shares them without changing that file.
 const helpers = (() => {
   const source = fs.readFileSync(path.join(__dirname, "test_notes.js"), "utf8");
   const inert = { describe: () => {}, it: () => {} };
@@ -92,8 +84,7 @@ describe("select mode edges: equal boxes, offset layers, keyboard only, open thr
 
   it("lets a keyboard-only person reach an element: Tab to Select, press it, then arrows and Enter with no pointer ever moved", () => {
     /** Adversarial where: select mode outlines only after a pointer move, so with no pointer yet ArrowUp,
-     *  ArrowDown and Enter do nothing and a keyboard user can never reach any element, which the plan
-     *  states as the reason for the arrow keys ("so a keyboard reaches every element"). */
+     *  ArrowDown and Enter do nothing and a keyboard user can never reach any element. */
     const ctx = startSel(layerPage());
     selBtn(ctx).focus();
     selBtn(ctx).click();

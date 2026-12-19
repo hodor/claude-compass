@@ -1,7 +1,7 @@
 """Tests for how the setup and update skills describe the review choice: the
 browser listed first and recommended, the Markdown editors offered as a
 preference, the review rule in `verify.md`, and the update report relaying the
-change of an old project to the browser.
+move of a project that names a Markdown editor to the browser.
 
 The skills are text the orchestrator follows, so the tests read the shipped
 files and hold the words that make the behavior: order, the one label, the
@@ -12,8 +12,8 @@ Options are bullet lines, as the file's own CLAUDE.md question writes them.
 Adversarial themes: the recommendation left on Obsidian or on a second option;
 the browser listed after an editor; an editor offered without saying it is a
 preference, or without its PATH condition; a second question for
-`markdown_editor`; the stale question and recommendation sentences surviving
-beside the new ones; the rule in `verify.md` still putting the editor first;
+`markdown_editor`; the banned question or recommendation sentence anywhere in
+the skills; the rule in `verify.md` still putting the editor first;
 the update skill reporting the change without relaying the line.
 """
 
@@ -57,10 +57,10 @@ class SetupChoice(unittest.TestCase):
         self.block = section(SETUP, "4b.")
 
     def test_the_question_is_where_reviews_open_and_the_old_wording_is_gone(self):
-        """Adversarial where: the new question is added beside the old one, or
-        the old recommendation (Obsidian for a project with a `.obsidian/`
-        folder) survives in setup, `verify.md` or the update skill and still
-        steers the choice away from the browser."""
+        """Adversarial where: setup also asks "Which editor should reviews open
+        in?", or the recommendation of Obsidian for a project with a
+        `.obsidian/` folder appears in setup, `verify.md` or the update skill
+        and steers the choice away from the browser."""
         self.assertIn("Where should reviews open?", self.block)
         self.assertNotIn("Which editor should reviews open in?", SETUP)
         for name, text in (("setup", SETUP), ("verify.md", VERIFY), ("update", UPDATE)):
@@ -114,7 +114,7 @@ class SetupChoice(unittest.TestCase):
 
 class VerifyRule(unittest.TestCase):
     def test_the_rule_puts_the_browser_before_the_editors_and_names_the_preference(self):
-        """Adversarial where: `verify.md` still describes the setting, then the
+        """Adversarial where: `verify.md` describes the setting, then the
         first ready editor, so a person or agent checking a review reads the
         browser out of the rule, or the preference line is not named."""
         paragraph = rule_paragraph(VERIFY)
@@ -127,7 +127,7 @@ class VerifyRule(unittest.TestCase):
 
 class UpdateReport(unittest.TestCase):
     def test_the_report_relays_the_change_line_as_it_is(self):
-        """Adversarial where: the update changes an old project to the browser
+        """Adversarial where: the update moves a project to the browser
         and the report of `/compass:update` never mentions it, so the human
         finds the change by surprise, or the skill rewords the line instead of
         relaying it."""

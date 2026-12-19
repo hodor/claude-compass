@@ -10625,17 +10625,6 @@ test("page: an answer is stored with the keys the service writes, a padded choic
   assert.ok(!pgSavedRevs(frame).includes(3), "a refused answer was called saved");
 });
 
-// ---- Open review page: the record open in Obsidian opens its page in the browser ----
-//
-// The note service is found from `tmp/review/serve.json` (`{"port", "pid",
-// "secret"}`) in the vault folder, a review is open while its
-// `<id>.request.json` exists and `<id>.closed` does not, and the command opens
-// the review bar `http://127.0.0.1:<port>/r/<id>/<token>`, `<token>` being the
-// lowercase hex HMAC-SHA256 of the review id keyed with the secret. The browser
-// is reached through `window.open` or Electron's `shell.openExternal`; a test
-// reads both. The service is a real HTTP server on 127.0.0.1 that answers every
-// request.
-
 const OP_SECRET = "obsidian-secret-Vt5-19ac-unrelated-to-any-default";
 const OP_ID_A = "20261218T101500-a1b2c3";
 const OP_ID_B = "20261218T101600-d4e5f6";
@@ -10654,8 +10643,6 @@ async function opStandInService(t) {
   return server.address().port;
 }
 
-// A plugin loaded over `files` with every command it registers kept, and the
-// browser reached through either door recorded in `opened`.
 async function opLoaded(t, files) {
   const original = Plugin.prototype.addCommand;
   const commands = [];
@@ -10838,16 +10825,6 @@ test("with no open review of the document, the command shows one single-line mes
   }
 });
 
-// ---- Open review page: what the note service record and the request files can hold ----
-//
-// The rows below drive the same command through the shapes the Compass writer and
-// the service leave on disk: a request for one document that carries only `file`,
-// request files that cannot be used, paths written for a project folder or with
-// Windows separators, a service record that names no usable port, and a record
-// whose service has ended.
-
-// The token the Python service computes for OP_GOLDEN_ID keyed with
-// OP_GOLDEN_SECRET (`hmac.new(secret.encode(), id.encode(), sha256).hexdigest()`).
 const OP_GOLDEN_SECRET = "Zk7_q-Un0ther-secret_AbC123";
 const OP_GOLDEN_ID = "20261218T101500-a1b2c3";
 const OP_GOLDEN_TOKEN = "ef96dd45a698df1ae7205fdc7533656c3391d736773db200ff6a63faa9de137b";
@@ -10862,8 +10839,6 @@ async function opDeadPort() {
 
 const opServe = (port, extra = {}) => JSON.stringify({ port, pid: 1, secret: OP_SECRET, ...extra });
 
-// Runs one row: `files(port)` is the vault, `active` the document in view; `expect`
-// is the review id whose bar opens, or null for one line and nothing opened.
 async function opRow(sub, row) {
   const port = await opStandInService(sub);
   const { app, commands, opened } = await opLoaded(sub, row.files(port));

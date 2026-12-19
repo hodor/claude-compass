@@ -1,30 +1,3 @@
-// Tests for the widget interface of the review layer, run with `node --test`.
-//
-// Every control on a page is a widget made by a factory registered with a
-// declared type. The layer creates a widget only through that factory, never
-// by looking a name up. The interface the tests pin:
-//
-//   notes.js exports createWidgetRegistry() -> registry
-//   registry.register(type, factory)   type = { name, fields }, factory = (host) => widget
-//                                      throws when type or factory is missing or malformed,
-//                                      or when type.name is already registered; the
-//                                      registry is unchanged by a refused call
-//   registry.types()                   -> [name], registration order
-//   registry.fields(name)              -> the declared fields, or null for an unknown name
-//   registry.create(record, host)      -> widget restored from a saved record; a record whose
-//                                      type has no factory gives a plain marker widget that
-//                                      keeps the record whole
-//   widget.draw(parent)                -> appends the widget's elements to parent, returns the root
-//   widget.state()                     -> plain data of the declared fields (no `type`)
-//   widget.save()                      -> { type, ...state() }, a fresh copy on every call
-//   widget.restore(record)             -> sets the widget (and what it drew) from a saved record
-//   host                               = { doc, save(record) }; a widget calls host.save(widget.save())
-//                                        after the human changes it, the layer's one save path
-//   widgets/index.js exports builtIns  -> [{ type, factory }] for the seven built-in widgets
-//
-// A marker for an unregistered type is an element with data-widget-missing
-// holding the type name and the type name in its text.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -37,8 +10,6 @@ const WIDGETS_INDEX = path.join(LAYER_DIR, "widgets", "index.js");
 function notes() { return require(NOTES_PATH); }
 function builtIns() { return require(WIDGETS_INDEX).builtIns; }
 
-// The stand-in DOM of test_notes.js: its source block is evaluated here so the
-// two suites share one fake document.
 const kit = (() => {
   const source = fs.readFileSync(path.join(__dirname, "test_notes.js"), "utf8");
   const start = source.indexOf("const kit = (() => {");
@@ -70,9 +41,6 @@ function registryWithBuiltIns() {
 const elementsOf = (parent) => kit.descendants(parent);
 const withAttr = (parent, name, value) => elementsOf(parent).filter((e) => e.getAttribute(name) === value);
 
-// Two saved records per built-in type: a populated one and a boundary one
-// (empty text, nothing picked, done switched off). Field values avoid the
-// obvious defaults so a restore that falls back to a default shows.
 const SAMPLES = {
   note: [
     { type: "note", id: "n-41", kind: "needs research", text: "The p95 figure is for one region only" },
@@ -113,7 +81,6 @@ const SAMPLES = {
 };
 const fieldsOf = (sample) => Object.keys(sample).filter((k) => k !== "type").sort();
 
-// An example widget written the way the web-review skill teaches: one counter.
 const EXAMPLE_TYPE = { name: "example-counter", fields: ["id", "count"] };
 function exampleFactory(host) {
   let count = 0;

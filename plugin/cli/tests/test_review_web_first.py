@@ -74,7 +74,6 @@ def web_module():
     return importlib.import_module("review_surfaces.web")
 
 
-# The function as written, taken before any fixture replaces it.
 REAL_FIND_BROWSER = getattr(web_module(), "find_browser", None)
 
 

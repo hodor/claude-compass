@@ -1,7 +1,3 @@
-// Edges of the widgets the layer makes from a page's markup, run with `node --test`.
-//
-// Themes: a pick the card no longer offers, and a review file written by an older layer.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

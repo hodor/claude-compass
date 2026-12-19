@@ -47,17 +47,16 @@
     waiting: "Compass character, waiting on you",
   };
   const PALETTE = {
-    o: "#0b1118", // outline
-    b: "#82c4ff", // case
-    B: "#4a86c4", // case shade
-    d: "#252e3a", // dial
-    r: "#ff8078", // north mark
-    w: "#f1f4f8", // face and hub
-    n: "#ff5a52", // needle tip
-    y: "#ffd166", // sparkle and exclamation mark
+    o: "#0b1118",
+    b: "#82c4ff",
+    B: "#4a86c4",
+    d: "#252e3a",
+    r: "#ff8078",
+    w: "#f1f4f8",
+    n: "#ff5a52",
+    y: "#ffd166",
   };
 
-  // The case, the dial, the north mark and three ticks, drawn under the needle.
   const UNDER = [
     "......oooo......",
     "....oobbbboo....",
@@ -76,7 +75,6 @@
     "....ooBBBBoo....",
     "......oooo......",
   ];
-  // The needle pointing north: a red tip and a blue tail, turned about the hub.
   const NEEDLE = [
     "................",
     "................",
@@ -95,7 +93,6 @@
     "................",
     "................",
   ];
-  // The face and the hub of each look, drawn over the needle.
   const FACE = {
     working: [
       "................",
@@ -152,7 +149,6 @@
       "................",
     ],
   };
-  // The corner mark of a look: a sparkle when done, an exclamation mark when waiting.
   const MARK = {
     done: [
       "................",
@@ -191,7 +187,6 @@
       "................",
     ],
   };
-  // How each look moves its needle and its mark. `rest` is the heading the needle starts at.
   const SPIN_STEPS = 4;
   const WOBBLE = [0, 90, 0, -90];
   const MOTION = {
@@ -244,8 +239,6 @@
     const lastX = Math.max(vx, vx + vw - w);
     const lastY = Math.max(vy, vy + vh - h);
 
-    // A spot that is free can always slide until it touches the view or a rect, so these
-    // coordinates hold every spot worth testing.
     const along = (first, last, edges) => {
       const found = new Set([first, last]);
       for (const edge of edges) if (edge >= first && edge <= last) found.add(edge);
@@ -266,7 +259,6 @@
     return { x: best.x, y: best.y, w, h, overlap: best.overlap };
   }
 
-  // The horizontal runs of each letter in `rows`, as { letter, x, y, length }.
   function runsOf(rows) {
     const found = [];
     rows.forEach((row, y) => {
@@ -313,7 +305,6 @@
       return node;
     }
 
-    // One group of rects for each letter of `rows`, filled with the letter's colour.
     function pixels(parent, rows) {
       const byLetter = new Map();
       for (const run of runsOf(rows)) {
@@ -379,7 +370,6 @@
       return picture;
     }
 
-    // Pauses the figure's animation timeline while the reader asks for reduced motion.
     function holdStill() {
       if (!art || typeof art.pauseAnimations !== "function") return;
       if (reduced && reduced.matches) art.pauseAnimations();

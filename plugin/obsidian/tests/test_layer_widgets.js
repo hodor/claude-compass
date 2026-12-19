@@ -1,11 +1,3 @@
-// Tests for the widgets the layer makes from a page's markup, run with `node --test`.
-//
-// An element of the page with data-widget="<type>" and data-answer-id (or
-// data-widget-id) is made into that type's widget through the factory registered for
-// the type in the mount option `widgets`. Every widget saves through one path: the
-// layer posts widget { record, rev } to the host. The record the review file holds
-// (saved.widgets) and the answer it holds for the id (saved.answers) start the widget.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

@@ -125,8 +125,6 @@ def test_a_drawing_that_wears_the_icon_class_and_aria_hidden_is_still_checked():
         assert has(found, "no id"), (name, found)
 
 
-# Markers inside code ticks are not points of the first slide for the page
-# check, so one record line can hold a marker of every shape.
 MULTI_RECORD_LINE = ("- Try a packed archive `[guess: packed wins]` or "
                      "`[GUESS:  smaller   files ]` or `[guess]` instead.")
 LINE_NUMBER = 15

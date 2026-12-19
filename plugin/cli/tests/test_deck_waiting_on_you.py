@@ -52,7 +52,6 @@ SECOND_SENTENCE = "The nested layout read the same files in 31 seconds."
 TWO_MARKS = ("Two marks: first one [guess: alpha words] then another "
              "[guess: beta words] end.")
 
-# card id, the sentence that opens the paragraph, the words after each mark
 MARK_ROWS = [
     ("words_after_the_mark", "c-overview", FIRST_SENTENCE,
      ["the disk was idle"]),

@@ -514,7 +514,6 @@
   const DRAG_SLOP = 4;
   const NAME_WORDS = 8;
   const NAME_CHARS = 80;
-  // The elements of a card that hold text a person can select as a block.
   const TEXT_BLOCK_SELECTOR = "p,li,h1,h2,h3,h4,h5,h6,blockquote,pre,figcaption,dt,dd,td,th";
   const SELECT_LABEL = "Select an element to note: Up and Down change the element, Enter notes it, Escape leaves select mode";
   const SELECT_KEYS = ["Escape", "ArrowUp", "ArrowDown", "Enter"];
@@ -533,10 +532,8 @@
   // The least height a panel is cut to when no free spot holds it whole; its thread scrolls
   // above a composer that stays in view.
   const PANEL_MIN_HEIGHT = 180;
-  // What the character is taken to cover before it is measured, and the space it keeps from the edges of the viewport.
   const CHARACTER_SIZE = { w: 64, h: 64 };
   const CHARACTER_MARGIN = 12;
-  // The mark kinds and the words each is counted in when a finished review says what it took.
   const MARK_WORDS = {
     good: (count) => `${count} marked Good`,
     bad: (count) => `${count} marked Bad`,
@@ -667,10 +664,6 @@
     return typeof value === "string" && value !== "";
   }
 
-  // ---- widgets ----
-
-  // The widget a record of an unregistered type becomes: a plain marker naming the
-  // type that keeps the record whole, so saving it back loses nothing.
   function missingWidget(host) {
     let kept = {};
     return {
@@ -968,8 +961,6 @@
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] a widget was not registered", e);
       }
     }
-    // The one path a widget saves through: its whole record goes to the host as a widget
-    // message with a rev, and the host answers saved { rev } once the review file holds it.
     function saveWidget(record, view) {
       rev += 1;
       if (view) view.rev = rev;
@@ -977,7 +968,6 @@
       updateSaveState();
     }
 
-    // The host a widget is made with: `element` is the markup the page already holds for it, if any.
     function hostFor(element, view) {
       return { doc, element: element || null, save: (record) => saveWidget(record, view) };
     }
@@ -1104,9 +1094,6 @@
     for (const part of withIcon("select", "Select")) selectBtn.appendChild(part);
     selectBtn.addEventListener("click", () => setSelecting(!selecting));
     bar.appendChild(selectBtn);
-    // The kind buttons are the `mark` widget bound to the bar's markup: a press saves a record
-    // naming the kind, which the layer takes as the mode to mark in. Without a registered `mark`
-    // type each button takes the press itself.
     if (widgets.fields("mark")) {
       widgets.create({ type: "mark", id: "mode", kind: "" }, {
         doc,
@@ -1255,9 +1242,6 @@
       });
     });
 
-    // ---- select mode ----
-    // The elements a click can select on the slide in view: each card, then its pictures and diagram
-    // parts, then its text blocks. Each is { cardId, key, box } with a drawn, non-empty box.
     let selecting = false;
     let outlinedKey = null;
     let outlinePath = [];
@@ -1285,7 +1269,6 @@
       return out;
     }
 
-    // The smallest selectable holding the point; of two the same size, the one listed later.
     function smallestAt(list, point) {
       let best = null;
       for (const c of list) {
@@ -1296,8 +1279,6 @@
       return best;
     }
 
-    // The smallest selectable that holds the one at `at` whole, or null at the card. A selectable of
-    // the same size holds it when it is listed earlier.
     function parentAt(list, at) {
       const current = list[at];
       let best = -1;
@@ -1310,8 +1291,6 @@
       return best < 0 ? null : list[best];
     }
 
-    // The largest selectable inside the one at `at`, or null at a leaf. A selectable of the same size
-    // is inside it when it is listed later.
     function childAt(list, at) {
       const current = list[at];
       let best = -1;
@@ -1324,7 +1303,6 @@
       return best < 0 ? null : list[best];
     }
 
-    // Draws the outline over the outlined selectable, or hides it; returns the selectable.
     function showOutline() {
       const target = outlinedKey === null ? null : selectables().find((c) => c.key === outlinedKey) || null;
       if (target) {
@@ -1335,14 +1313,12 @@
       return target;
     }
 
-    // The pointer event's place in the layer's coordinates, or null when it carries none.
     function pointOf(ev) {
       if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
       const origin = layerOrigin();
       return { x: ev.clientX - origin.x, y: ev.clientY - origin.y };
     }
 
-    // A pointer at a new place outlines the smallest selectable there and drops the Up path.
     function pointAt(ev) {
       const point = selecting ? pointOf(ev) : null;
       if (!point) return;
@@ -1354,7 +1330,6 @@
       showOutline();
     }
 
-    // Takes the outline off: nothing is outlined and the Up path is dropped.
     function clearOutline() {
       outlinedKey = null;
       outlinePath = [];
@@ -1362,9 +1337,6 @@
       selectOutline.hidden = true;
     }
 
-    // Up goes to the smallest selectable holding the outlined one whole, Down back the way Up came or,
-    // with no path, to the largest selectable inside it. With nothing outlined either key outlines the
-    // first card of the slide in view, so a keyboard alone reaches an element.
     function moveOutline(up) {
       const list = selectables();
       const at = list.findIndex((c) => c.key === outlinedKey);
@@ -1407,7 +1379,6 @@
       }
     }
 
-    // A note of the kind chosen on the whole outlined element, anchored as a drawn area over it is.
     function selectOutlined() {
       const target = showOutline();
       if (!target) return;
@@ -1417,7 +1388,6 @@
       draw({ cardId: target.cardId, area: target.box, kind });
     }
 
-    // Escape anywhere in the layer leaves select mode before a thread or the notes list sees the key.
     layerEl.addEventListener("keydown", (ev) => {
       if (ev.key !== "Escape" || !selecting) return;
       ev.stopPropagation();
@@ -1430,8 +1400,6 @@
     surface.addEventListener("pointerleave", () => {
       if (selecting) clearOutline();
     });
-    // A click inside the outlined element's box notes that element, so Up then a click keeps the
-    // parent; a click elsewhere outlines what lies under it as a pointer move does.
     surface.addEventListener("click", (ev) => {
       if (!selecting) return;
       const point = pointOf(ev);
@@ -1548,9 +1516,6 @@
       return held.find((r) => isObject(r) && r.type === type && r.id === id) || null;
     }
 
-    // The record a mount point starts from: the widget record the review file holds, the options the
-    // page lists for it, and the answer the file holds for its id (read through the fields the
-    // widget's type declares).
     function startRecord(type, id, set) {
       const record = { ...(savedWidget(type, id) || {}), type, id };
       const declared = widgets.fields(type) || [];
@@ -1568,15 +1533,11 @@
         if (declared.includes("picked")) record.picked = typeof have.choice === "string" ? have.choice : null;
         if (declared.includes("text") && typeof have.text === "string") record.text = have.text;
       }
-      // A pick the card no longer offers is no pick.
       if (declared.includes("picked") && Array.isArray(record.options) && record.picked !== null && record.picked !== undefined &&
           !record.options.some((o) => isObject(o) && o.id === record.picked)) record.picked = null;
       return { record, stored: !!have || !!savedWidget(type, id) };
     }
 
-    // Every element the page marks as a widget or an answer is made into its widget, through the
-    // factory registered for its type: `data-widget` names the type, an answer fieldset
-    // (data-answer-id) is an answer.
     function startAnswers() {
       const sets = root.querySelectorAll("[data-answer-id], [data-widget]");
       for (let i = 0; i < sets.length; i++) {
@@ -1685,7 +1646,6 @@
       return { origin, view, reserved };
     }
 
-    // The page's elements that overlays stay off: what `options.avoid()` lists, or none when it fails.
     function pageAvoided() {
       if (typeof options.avoid !== "function") return [];
       try {
@@ -1964,7 +1924,6 @@
       openNote(n, true);
     }
 
-    // ---- the character ----
     function characterLook() {
       if (finished) return "done";
       if (sendPending) return "working";
@@ -1979,7 +1938,6 @@
       return { x: r.left === undefined ? r.x : r.left, y: r.top === undefined ? r.y : r.top, w: r.width, h: r.height };
     }
 
-    // Puts the character in the corner of the viewport that covers the fewest controls and open notes.
     function placeCharacter() {
       if (!character || typeof options.character.place !== "function") return;
       const win = doc.defaultView;
@@ -2012,7 +1970,6 @@
       acknowledgeFinished();
     }
 
-    // A host that keeps the page drawn until the finished words are read hears when they are closed.
     function acknowledgeFinished() {
       if (!finishedSaid || !character || !host || host.ackFinished !== true || typeof host.post !== "function") return;
       const words = character.el.querySelector(".cn-character-message");
@@ -2026,13 +1983,11 @@
     }
 
     function doneWords() {
-      // The steps the tour plays: those whose note is on the page.
       const count = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
       if (count === 0) return "All done, thank you! Nothing changed on this page.";
       return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
     }
 
-    // Says the done words when their wording differs from the words last said.
     function speakRoundEnd() {
       const words = doneWords();
       if (words === spoken) return;
@@ -2040,7 +1995,6 @@
       speak(words);
     }
 
-    // What a finished review hands to Compass, in words: the marks counted by kind and each picked choice.
     function finishedWords() {
       const counts = { good: 0, bad: 0, research: 0, note: 0 };
       for (const n of live()) counts[KINDS.includes(n.kind) ? n.kind : "note"] += 1;
@@ -2205,9 +2159,6 @@
       composer.appendChild(ta);
       composer.appendChild(actions);
       for (const child of [head, callout, proposal, list, composer]) thread.appendChild(child);
-      // The kind select and the message field are the `note` widget bound to the thread's markup:
-      // a change saves a record, which the layer reads as a new kind or as new draft words.
-      // Without a registered `note` type the two elements take their events themselves.
       if (widgets.fields("note")) {
         widgets.create({ type: "note", id: n.id, kind: n.kind, text: "" }, {
           doc,

@@ -223,8 +223,6 @@ def with_project_env(test_case, project_root):
             os.environ["CLAUDE_PROJECT_DIR"] = old
 
     test_case.addCleanup(restore)
-    # The suite hides the browser; these projects are doctored as on a machine
-    # that has one, so the web review row reads as it does there.
     from review_surfaces import web as web_surface
     patcher = mock.patch.object(web_surface, "find_browser", lambda: object())
     patcher.start()

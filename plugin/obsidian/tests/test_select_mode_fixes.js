@@ -1,15 +1,8 @@
-// Select mode where the pointer, the keyboard, the layout and the slide in view meet, run with `node --test`.
-//
-// Themes: a click away from the pointer position the outline came from, a keyboard with no pointer, an
-// outline that survives a slide change, Escape pressed inside an open note, a slide id the page does not
-// hold, and a pointer that leaves the page.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-// The helpers of test_notes.js are read from its source with `describe` and `it` made inert.
 const helpers = (() => {
   const source = fs.readFileSync(path.join(__dirname, "test_notes.js"), "utf8");
   const inert = { describe: () => {}, it: () => {} };

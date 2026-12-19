@@ -4811,13 +4811,6 @@ describe("notes list: post-build defects", () => {
   });
 });
 
-// ---- answers on questions and guesses ----
-// Contract: the page holds, for each answer, a fieldset with data-answer-id="<id>"
-// that has radio inputs (a value each) and one textarea. The layer posts
-// { type: "widget", record: { type: "answer", id, choice, text }, rev } (choice "-" when
-// none is chosen) as the reader types or chooses, carrying the whole answer each time, and
-// draws the answers of `saved.answers` ({ id: { choice, text, about, at } }) into the
-// fields. The widgets come from the mount option `widgets`.
 function answerField(doc, id, choices) {
   const set = doc.createElement("fieldset");
   set.setAttribute("data-answer-id", id);
@@ -6412,27 +6405,6 @@ describe("layer: note and mark controls are made by the registered factories", (
   });
 });
 
-// ======================================================================
-// TASK-691: select any element of the page to note it
-// ======================================================================
-//
-// DOM and model contract the tests read:
-//   control   a `button` in the toolbar named exactly "Select", aria-pressed "false" or
-//             "true", drawn with a `use` of the icon map's `select` symbol before its label.
-//   outline   one element with the class "cn-outline", visible while select mode is on and
-//             an element lies under the pointer, with style left, top, width and height
-//             in pixels equal to the outlined element's box. Absent or hidden otherwise.
-//   pointer   `pointermove`, `pointerdown`, `pointerup` and `click` events on the
-//             element with the class "cn-surface", carrying clientX and clientY.
-//   keys      `keydown` events (ArrowUp, ArrowDown, Enter, Escape) on that surface.
-//   model     a card may hold `blocks: [{ start, end, box }]`, text blocks with no id of
-//             their own, `start` and `end` offsets into the card's text. The candidates
-//             at a point are the cards of the slide in view, their blocks and their
-//             elements; the one with the smallest box that holds the point is outlined.
-//             The parent of a candidate is the smallest candidate whose box holds it
-//             entirely; Down returns along the path Up took.
-//   result    a click or Enter makes a note whose anchor equals the anchor a drawn
-//             area equal to the element's whole box makes; select mode then ends.
 describe("select mode: any element of the page can be noted", () => {
   const SELECT_ICON = "ic-select-91";
   const BLOCK_A = { x: 0, y: 10, w: 224, h: 50 };
@@ -6473,7 +6445,6 @@ describe("select mode: any element of the page can be noted", () => {
   const outlineOf = (ctx) => everything(ctx).find((e) => /(^|\s)cn-outline(\s|$)/.test(e.getAttribute("class") || "") && !kit.isHidden(e)) || null;
   const outlineBox = (el) => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), w: parseFloat(el.style.width), h: parseFloat(el.style.height) });
   const onlyBadge = (ctx) => { assert.equal(badges(ctx).length, 1, "one note was expected"); return badges(ctx)[0].getAttribute("data-note-id"); };
-  // The anchor a drawn area makes in a fresh layer on the same page.
   function drawnAnchor(cardId, area, kind = "note") {
     const ctx = startSelect();
     return JSON.stringify(savedNote(ctx, writeNote(ctx, cardId, area, "x", kind)).anchor);
@@ -6690,15 +6661,6 @@ describe("select mode: any element of the page can be noted", () => {
   });
 });
 
-// ---- TASK-693: Compass working band and status mark ----
-// Names the layer settles on:
-//   .cn-band          the band along the top edge: present only while the status is `working`,
-//                     role="status", its words "Compass is working", pointer-events none
-//   .cn-status        the status line (existing), role="status", holds the mark
-//   .cn-status-mark   the moving mark inside the status line; draws a <use> of options.icons.current
-//                     while working and options.icons.ready once done
-//   @media (prefers-reduced-motion: reduce) stops the animation of .cn-band and .cn-status-mark
-//   @keyframes of the band is named by the band rule's own `animation`
 const WK_ICONS = { current: "ic-current-693", ready: "ic-ready-693" };
 const wkClasses = (e) => String(e.getAttribute("class") || "").split(/\s+/);
 const wkAll = (ctx, cls) => kit.descendants(ctx.doc.body).filter((e) => wkClasses(e).includes(cls));
@@ -6708,7 +6670,6 @@ const wkDone = { state: "done", text: "Plan revised", step: null, of: null };
 function wkCss(ctx) {
   return kit.descendants(ctx.doc.head || ctx.doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
 }
-// The text between the braces of the first block opened by `head` (an at-rule or a selector).
 function wkBlock(css, head) {
   const at = head.exec(css);
   if (!at) return null;

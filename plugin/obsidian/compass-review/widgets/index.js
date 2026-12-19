@@ -11,7 +11,7 @@
 //
 // A host may hold `element`, markup the page already carries for the widget. A
 // widget that can use it binds to it, and its draw(parent) leaves the markup in
-// place and returns it, instead of building new elements.
+// place and returns it.
 //
 // Types and their saved fields:
 //   note     { id, kind, text }              a note with its kind and words
@@ -44,7 +44,6 @@
     return ta;
   }
 
-  // A radio element: a div that takes a click, Enter or Space.
   function radio(doc, id, onPick) {
     const r = make(doc, "div", "cw-option");
     r.setAttribute("role", "radio");
@@ -61,11 +60,6 @@
     return r;
   }
 
-  // The factory for one type. `blank` holds each declared field's value before
-  // anything is restored; `view(doc, data, change, element)` draws the widget and
-  // returns { root, sync, adopted }: `change(patch)` merges a change and saves it,
-  // `sync()` shows `data` again after a restore, `adopted` is true when the view
-  // bound to the host's `element` and drew nothing new.
   function widgetOf(type, blank, view) {
     return function factory(host) {
       const data = copy(blank);
@@ -106,7 +100,6 @@
   const VERDICT = { name: "verdict", fields: ["id", "choice", "text"] };
   const DONE = { name: "done", fields: ["id", "done"] };
 
-  // The two answer buttons and the note field of a document's panel on the review bar.
   function adoptVerdict(data, change, element) {
     const approve = element.querySelector("[data-action=approve]");
     const changes = element.querySelector("[data-action=changes]");
@@ -123,7 +116,6 @@
     return (element && adoptVerdict(data, change, element)) || verdictWords(doc, data, change, null);
   }
 
-  // The kind select and the message field of a note's thread on the page.
   function adoptNote(data, change, element) {
     const kinds = element.querySelector(".cn-kind-select");
     const area = element.querySelector("textarea");
@@ -151,7 +143,6 @@
     };
   }
 
-  // The buttons a page already holds, each marked with the kind it stands for.
   function adoptMark(data, change, element) {
     const buttons = Array.from(element.querySelectorAll("[data-kind]"));
     if (!buttons.length) return null;
@@ -184,8 +175,6 @@
     return { root: rootEl, sync: paint };
   }
 
-  // One word chosen from a short list, and a text field. The list is the
-  // type's own words; a saved word outside it is listed too, so it shows.
   function wordsView(widgetType, words, label) {
     return function (doc, data, change, element) {
       const radios = element ? Array.from(element.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio") : [];
@@ -223,7 +212,6 @@
     };
   }
 
-  // The answer markup a page carries: radio inputs and one textarea.
   function adoptWords(data, change, element, radios, area) {
     for (const r of radios) r.addEventListener("change", () => change({ choice: r.value }));
     area.addEventListener("input", () => change({ text: area.value }));
@@ -237,7 +225,6 @@
     };
   }
 
-  // The inside of a tile: the picture, the video or the text on top, the label below.
   function optionBody(doc, option) {
     const label = typeof option.label === "string" ? option.label : "";
     const body = make(doc, "div", "cw-body");
@@ -261,9 +248,6 @@
   }
 
 
-  // The look of the choice widget: a grid of equal tiles, each with its medium on top and its
-  // label below, a radio mark in the corner, and the picked tile in the accent colour. The
-  // colours are the page's own variables, with the deck page's values as fallbacks.
   const CHOICE_CSS = [
     ".cw-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:var(--gap,1rem);margin:0 0 .75rem}",
     ".cw-option{position:relative;display:flex;flex-direction:column;box-sizing:border-box;min-width:0;overflow:hidden;cursor:pointer;",
@@ -286,7 +270,6 @@
   ].join("");
   const styled = new WeakSet();
 
-  // Adds the choice widget's style to the document once.
   function ensureStyle(doc) {
     if (styled.has(doc)) return;
     styled.add(doc);

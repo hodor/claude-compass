@@ -1,8 +1,3 @@
-// Offsets of card.blocks as the page's measuring script (`boot` in notes.js) writes them, run with `node --test`.
-//
-// Themes: text blocks measured over words that hold astral characters, combining marks and CRLF line ends;
-// blocks that hold only text the layer skips; nested blocks.
-
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -11,14 +6,12 @@ const layer = require(path.join(__dirname, "..", "compass-review", "notes.js"));
 
 const rect = (x, y, w, h) => ({ left: x, top: y, width: w, height: h });
 const node = (value, holder) => ({ nodeValue: value, parentNode: holder });
-// A text block element holding the given text nodes; `within` names the selectors its closest() answers.
 function block(name, nodes, box, { within = [] } = {}) {
   const el = { nodeName: name, getBoundingClientRect: () => box, contains: (n) => nodes.includes(n), closest: (sel) => (within.includes(sel) ? el : null) };
   for (const n of nodes) n.parentNode = { nodeName: name, closest: (sel) => (within.includes(sel) ? el : null) };
   return el;
 }
 
-// Boots the layer on a one-card page and returns the card as measured.
 function measuredCard(blocks, nodes) {
   const cardEl = {
     getAttribute: (k) => (k === "data-card-id" ? "c1" : null),

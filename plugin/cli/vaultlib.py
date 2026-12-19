@@ -31,8 +31,6 @@ TYPE_TO_DIR = {
     "convention": "conventions",
 }
 
-# A card file (`<page stem>.cards.md`) is the plain-text source of a review
-# page beside its record; it is page data, not a vault document.
 CARD_FILE_SUFFIX = ".cards.md"
 
 # A loop folder is `loops/LOOP-NNN-name/`; only its `index.md` is an artifact.
