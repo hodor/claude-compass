@@ -25,7 +25,8 @@
       ]
     },
     "commands": [
-      { "command": "compassReview.reveal", "title": "Compass Review: show the panel" }
+      { "command": "compassReview.reveal", "title": "Compass Review: show the panel" },
+      { "command": "compassReview.openPage", "title": "Compass Review: Open review page" }
     ]
   }
 }
