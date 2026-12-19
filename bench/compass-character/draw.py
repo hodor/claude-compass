@@ -1,0 +1,720 @@
+"""Pixel-art Compass character: four design variants on a 16x16 grid.
+
+Each variant is a round compass case with a face and a needle, drawn pixel by
+pixel into a 16x16 grid of palette letters ('.' is clear). A variant has three
+looks:
+
+  working   the needle spins through 24 headings
+  done      the needle points north, the face smiles, a sparkle twinkles
+  waiting   the needle wobbles, the brows lift, an exclamation mark blinks
+
+The needle is a set of pixels rasterised for a heading in degrees (0 is north,
+90 is east). Animated drawings hold one group of needle pixels for each
+heading and switch them with SMIL `animate` elements on opacity, so every
+frame is a crisp pixel image. Nothing here needs a script or a library.
+
+Commands (run from the repository root):
+
+  python bench/compass-character/draw.py record    write the Markdown record
+  python bench/compass-character/draw.py cards     write the card list
+  python bench/compass-character/draw.py build     card list, then the page
+  python bench/compass-character/draw.py preview <out.html>
+                                                   every look at 1x, 4x, 8x
+"""
+
+import html
+import json
+import math
+import os
+import subprocess
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+COMPASS = REPO / "plugin" / "cli" / "compass"
+VAULT_DIR = REPO / "bench" / "compass-character" / "page"
+RECORD = VAULT_DIR / "compass-character.md"
+PAGE = VAULT_DIR / "compass-character.html"
+SCRATCH = REPO / ".compass" / "tmp" / "compass-character"
+TODAY = "2026-12-19"
+
+GRID = 16
+LOOKS = ("working", "done", "waiting")
+LOOK_NAMES = {"working": "working", "done": "done", "waiting": "waiting on you"}
+LOOK_HEADING = {"working": 90, "done": 0, "waiting": 30}
+SPIN_HEADINGS = [15 * i for i in range(24)]
+SPIN_SECONDS = 1.2
+WOBBLE_HEADINGS = [0, 30, -30, 15, -15, 0, 0, 0]
+WOBBLE_SECONDS = 1.6
+HUB = 8.0
+
+PALETTE = {
+    "o": "#0b1118",   # outline and face ink
+    "y": "#ffd166",   # gold, amber marks
+    "Y": "#c98f1a",   # gold shade
+    "c": "#fff1cf",   # cream dial
+    "b": "#82c4ff",   # blue case
+    "B": "#4a86c4",   # blue shade
+    "d": "#252e3a",   # dark dial
+    "w": "#f1f4f8",   # white
+    "g": "#62d68f",   # green case
+    "G": "#2f9a60",   # green shade
+    "e": "#1d3b30",   # deep green dial
+    "v": "#c4a5ff",   # violet case
+    "V": "#8666cf",   # violet shade
+    "l": "#ece4ff",   # light violet dial
+    "n": "#ff5a52",   # needle tip
+    "r": "#ff8078",   # north mark on a bezel
+    "z": "#5d6b80",   # slate needle tail
+    "p": "#ff9eb5",   # cheeks
+}
+
+# The dark page of the review pages (plugin/cli/deck_template.html).
+PAGE_COLOURS = {"bg": "#12161c", "surface": "#1b212a", "surface2": "#252e3a",
+                "fg": "#f1f4f8", "muted": "#b9c3d0", "border": "#46546a",
+                "accent": "#82c4ff"}
+
+
+class Canvas:
+    """A 16x16 grid of palette letters."""
+
+    def __init__(self):
+        self.rows = [["."] * GRID for _ in range(GRID)]
+
+    def get(self, x, y):
+        return self.rows[y][x]
+
+    def put(self, points, char):
+        for x, y in points:
+            if 0 <= x < GRID and 0 <= y < GRID:
+                self.rows[y][x] = char
+
+    def put_clear(self, points, char):
+        """Put a letter only on pixels nothing else has drawn."""
+        for x, y in points:
+            if 0 <= x < GRID and 0 <= y < GRID and self.rows[y][x] == ".":
+                self.rows[y][x] = char
+
+    def fill(self, x0, y0, x1, y1, char):
+        self.put([(x, y) for y in range(y0, y1 + 1)
+                  for x in range(x0, x1 + 1)], char)
+
+    def disk(self, cx, cy, radius, char):
+        self.put([(x, y) for y in range(GRID) for x in range(GRID)
+                  if math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= radius], char)
+
+    def shade(self, cx, cy, inner, outer, char, bias=2.6):
+        """Colour the lower right of a ring between two radii."""
+        self.put([(x, y) for y in range(GRID) for x in range(GRID)
+                  if inner < math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= outer
+                  and (x + 0.5 - cx) + (y + 0.5 - cy) > bias],
+                 char)
+
+    def lines(self):
+        return ["".join(row) for row in self.rows]
+
+
+@lru_cache(maxsize=None)
+def needle_pixels(heading, fwd, back, half_width=0.55):
+    """The needle for a heading as two pixel sets, (tip, tail).
+
+    The needle is sampled along its length from the hub at (8, 8). Its width
+    tapers from `half_width` toward the point and never drops below 0.3, so a
+    needle pointing north is two pixels wide at every row."""
+    angle = math.radians(heading)
+    dx, dy = math.sin(angle), -math.cos(angle)
+    px, py = math.cos(angle), math.sin(angle)
+
+    def side(length, sign):
+        pixels, reach = set(), 0.0
+        while reach <= length:
+            width = max(0.3, half_width * (1 - 0.6 * reach / length))
+            for step in range(-4, 5):
+                across = width * step / 4
+                x = HUB + sign * reach * dx + across * px
+                y = HUB + sign * reach * dy + across * py
+                pixels.add((math.floor(x + 1e-9), math.floor(y + 1e-9)))
+            reach += 0.2
+        return frozenset(p for p in pixels
+                         if 0 <= p[0] < GRID and 0 <= p[1] < GRID)
+
+    return side(fwd, 1), side(back, -1)
+
+
+def eyes_arc(left, right, y):
+    """Two closed-eye arcs (^ ^) whose peaks sit on row `y`."""
+    points = []
+    for x in (left, right):
+        points += [(x - 1, y + 1), (x, y), (x + 1, y + 1)]
+    return points
+
+
+def corner_marks(look):
+    """The corner mark of a look: a sparkle when done, an exclamation mark
+    when waiting. Returned as the pixels it covers."""
+    if look == "done":
+        return [(1, 1), (0, 2), (1, 2), (2, 2), (1, 3)]
+    if look == "waiting":
+        return [(14, 0), (15, 0), (14, 1), (15, 1), (14, 2), (15, 2),
+                (14, 4), (15, 4)]
+    return []
+
+
+# ----- the four variants
+
+def _pocket(look):
+    """Gold pocket compass: a crown on top, cream dial, the needle over a
+    face with cheeks."""
+    under, over = Canvas(), Canvas()
+    under.put([(7, 0), (8, 0)], "Y")
+    under.put([(6, 0), (9, 0)], "o")
+    under.disk(8, 8, 7.1, "o")
+    under.disk(8, 8, 6.2, "y")
+    under.shade(8, 8, 4.9, 6.2, "Y")
+    under.disk(8, 8, 4.9, "c")
+    over.put([(4, 8), (11, 8)], "p")
+    if look == "working":
+        over.put([(5, 5), (5, 6), (10, 5), (10, 6)], "o")
+        over.put([(7, 11), (8, 11)], "o")
+    elif look == "done":
+        over.put(eyes_arc(5, 10, 5), "o")
+        over.put([(5, 10), (6, 11), (7, 12), (8, 12), (9, 11), (10, 10)], "o")
+    else:
+        over.put([(5, 6), (5, 7), (10, 6), (10, 7)], "o")
+        over.put([(5, 4), (6, 4), (9, 4), (10, 4)], "o")
+        over.put([(7, 11), (8, 11), (7, 12), (8, 12)], "o")
+    over.fill(7, 7, 8, 8, "Y")
+    return {"under": under, "over": over, "fwd": 4.4, "back": 2.6, "tail": "z"}
+
+
+def _hiker(look):
+    """Blue hiking compass: dark dial, bezel ticks with a red north mark,
+    big square eyes."""
+    under, over = Canvas(), Canvas()
+    under.disk(8, 8, 7.7, "o")
+    under.disk(8, 8, 6.9, "b")
+    under.shade(8, 8, 5.2, 6.9, "B")
+    under.disk(8, 8, 5.2, "d")
+    under.put([(7, 2), (8, 2)], "r")
+    under.put([(13, 7), (13, 8), (7, 13), (8, 13), (2, 7), (2, 8)], "o")
+    if look == "working":
+        over.fill(4, 5, 5, 6, "w")
+        over.fill(10, 5, 11, 6, "w")
+        over.put([(7, 11), (8, 11)], "w")
+    elif look == "done":
+        over.put(eyes_arc(5, 10, 5), "w")
+        over.put([(5, 10), (6, 11), (7, 12), (8, 12), (9, 11), (10, 10)], "w")
+    else:
+        over.fill(4, 6, 5, 7, "w")
+        over.fill(10, 6, 11, 7, "w")
+        over.put([(4, 4), (5, 4), (10, 4), (11, 4)], "w")
+        over.put([(7, 11), (8, 11), (7, 12), (8, 12)], "w")
+    over.fill(7, 7, 8, 8, "w")
+    return {"under": under, "over": over, "fwd": 4.6, "back": 2.6, "tail": "b"}
+
+
+def _hub(look):
+    """Green compass whose hub is the face: a cream head sits on top of a
+    long needle, so only the point and the tail show around it."""
+    under, over = Canvas(), Canvas()
+    under.disk(8, 8, 7.2, "o")
+    under.disk(8, 8, 6.4, "g")
+    under.shade(8, 8, 5.4, 6.4, "G")
+    under.disk(8, 8, 5.4, "e")
+    over.disk(8, 8, 3.9, "o")
+    over.disk(8, 8, 3.1, "c")
+    if look == "working":
+        over.put([(6, 7), (6, 8), (9, 7), (9, 8)], "o")
+        over.put([(7, 10), (8, 10)], "o")
+    elif look == "done":
+        over.put([(5, 7), (6, 7), (9, 7), (10, 7)], "o")
+        over.put([(6, 9), (7, 10), (8, 10), (9, 9)], "o")
+        over.put([(5, 9), (10, 9)], "p")
+    else:
+        over.put([(6, 6), (6, 7), (6, 8), (9, 6), (9, 7), (9, 8)], "o")
+        over.put([(7, 10), (8, 10)], "o")
+    return {"under": under, "over": over, "fwd": 6.5, "back": 5.0, "tail": "w"}
+
+
+def _walker(look):
+    """Violet compass with a hanging loop, arms and feet; the arms rise when
+    Compass is done or waits."""
+    under, over = Canvas(), Canvas()
+    under.fill(6, 0, 9, 0, "o")
+    under.put([(6, 1), (9, 1)], "o")
+    under.disk(8, 8, 5.9, "o")
+    under.disk(8, 8, 5.1, "v")
+    under.shade(8, 8, 4.0, 5.1, "V")
+    under.disk(8, 8, 4.0, "l")
+    under.fill(5, 14, 6, 15, "V")
+    under.fill(9, 14, 10, 15, "V")
+    if look == "working":
+        under.fill(0, 8, 1, 9, "V")
+        under.fill(14, 8, 15, 9, "V")
+        over.put([(5, 6), (5, 7), (10, 6), (10, 7)], "o")
+        over.put([(7, 11), (8, 11)], "o")
+    elif look == "done":
+        under.fill(0, 4, 1, 5, "V")
+        under.fill(14, 4, 15, 5, "V")
+        over.put(eyes_arc(5, 10, 6), "o")
+        over.put([(5, 10), (6, 11), (7, 11), (8, 11), (9, 11), (10, 10)], "o")
+    else:
+        under.fill(0, 4, 1, 5, "V")
+        under.fill(14, 8, 15, 9, "V")
+        over.put([(5, 6), (5, 7), (10, 6), (10, 7)], "o")
+        over.put([(5, 5), (10, 5)], "o")
+        over.put([(7, 11), (8, 11), (7, 12), (8, 12)], "o")
+    over.fill(7, 7, 8, 8, "V")
+    return {"under": under, "over": over, "fwd": 3.5, "back": 2.0, "tail": "z"}
+
+
+VARIANTS = {
+    "pocket": {"name": "Pocket", "draw": _pocket},
+    "hiker": {"name": "Hiker", "draw": _hiker},
+    "hub": {"name": "Hub", "draw": _hub},
+    "walker": {"name": "Walker", "draw": _walker},
+}
+VARIANT_ORDER = ("pocket", "hiker", "hub", "walker")
+
+
+def parts(variant, look):
+    """The layers of one look: under, over, the needle size and tail letter."""
+    if variant not in VARIANTS or look not in LOOKS:
+        raise ValueError("unknown variant or look: %r %r" % (variant, look))
+    return VARIANTS[variant]["draw"](look)
+
+
+def needle_canvas(variant, look, heading):
+    """The needle pixels of a heading as a canvas: tip in 'n', tail in the
+    variant's tail letter."""
+    layers = parts(variant, look)
+    tip, tail = needle_pixels(heading % 360, layers["fwd"], layers["back"])
+    canvas = Canvas()
+    canvas.put(tail, layers["tail"])
+    canvas.put(tip, "n")
+    return canvas
+
+
+def sprite(variant, look, heading=None):
+    """A look as 16 strings of 16 palette letters. `heading` is the needle's
+    heading in degrees; None uses the look's own resting heading."""
+    layers = parts(variant, look)
+    heading = LOOK_HEADING[look] if heading is None else heading
+    out = Canvas()
+    for canvas in (layers["under"], needle_canvas(variant, look, heading),
+                   layers["over"]):
+        for y in range(GRID):
+            for x in range(GRID):
+                if canvas.get(x, y) != ".":
+                    out.rows[y][x] = canvas.get(x, y)
+    out.put_clear(corner_marks(look), "y")
+    return out.lines()
+
+
+# ----- SVG
+
+def runs(rows):
+    """Horizontal runs of equal letters as (letter, x, y, length)."""
+    found = []
+    for y, row in enumerate(rows):
+        x = 0
+        while x < len(row):
+            char = row[x]
+            if char == ".":
+                x += 1
+                continue
+            end = x
+            while end + 1 < len(row) and row[end + 1] == char:
+                end += 1
+            found.append((char, x, y, end - x + 1))
+            x = end + 1
+    return found
+
+
+def rects(rows):
+    """One `g` for each colour, holding one rect for each run of that colour."""
+    by_colour = {}
+    for char, x, y, length in runs(rows):
+        by_colour.setdefault(char, []).append(
+            '<rect x="%d" y="%d" width="%d" height="1"/>' % (x, y, length))
+    return "".join('<g fill="%s">%s</g>' % (PALETTE[char], "".join(items))
+                   for char, items in by_colour.items())
+
+
+def _animate(values, seconds):
+    return ('<animate attributeName="opacity" calcMode="discrete" '
+            'values="%s" dur="%.1fs" repeatCount="indefinite"/>' % (
+                ";".join(str(v) for v in values), seconds))
+
+
+def needle_frames(variant, look):
+    """The needle groups of a look and the headings that play, in order.
+    A static look holds one group."""
+    if look == "working":
+        sequence, seconds = SPIN_HEADINGS, SPIN_SECONDS
+    elif look == "waiting":
+        sequence, seconds = WOBBLE_HEADINGS, WOBBLE_SECONDS
+    else:
+        sequence, seconds = [LOOK_HEADING[look]], None
+    sequence = [h % 360 for h in sequence]
+    out = []
+    for heading in dict.fromkeys(sequence):
+        canvas = needle_canvas(variant, look, heading)
+        if seconds is None:
+            out.append('<g data-heading="%d">%s</g>' % (
+                heading, rects(canvas.lines())))
+            continue
+        values = [1 if h == heading else 0 for h in sequence]
+        out.append('<g data-heading="%d" opacity="%d">%s%s</g>' % (
+            heading, values[0], rects(canvas.lines()),
+            _animate(values, seconds)))
+    return "".join(out)
+
+
+def mark_group(look):
+    pixels = corner_marks(look)
+    if not pixels:
+        return ""
+    canvas = Canvas()
+    canvas.put(pixels, "y")
+    blink = {"done": ([1, 1, 1, 0], 1.6), "waiting": ([1, 0], 0.8)}[look]
+    return '<g data-mark="%s">%s%s</g>' % (
+        look, rects(canvas.lines()), _animate(*blink))
+
+
+def sprite_group(variant, look, x=0, y=0, scale=1, animated=True):
+    """A look as an SVG group drawn at (x, y) at `scale` user units for each
+    pixel. The group sets its own stroke and shape rendering so the page's
+    picture styles do not outline the pixels."""
+    layers = parts(variant, look)
+    needle = (needle_frames(variant, look) if animated else
+              '<g>%s</g>' % rects(
+                  needle_canvas(variant, look, LOOK_HEADING[look]).lines()))
+    marks = mark_group(look) if animated else (
+        '<g>%s</g>' % rects(_marks_canvas(look).lines()))
+    return ('<g transform="translate(%s %s) scale(%s)" '
+            'shape-rendering="crispEdges" stroke="none" '
+            'data-variant="%s" data-look="%s">%s%s%s%s</g>' % (
+                x, y, scale, variant, look, rects(layers["under"].lines()),
+                needle, rects(layers["over"].lines()), marks))
+
+
+def _marks_canvas(look):
+    canvas = Canvas()
+    canvas.put(corner_marks(look), "y")
+    return canvas
+
+
+COLUMN = 160
+VARIANT_W, VARIANT_H = COLUMN * 3, 252
+
+
+def _text(x, y, words, size=14, anchor="middle"):
+    return ('<text x="%s" y="%s" text-anchor="%s" font-size="%s">%s</text>'
+            % (x, y, anchor, size, html.escape(words)))
+
+
+def variant_picture(variant):
+    """One variant: a column for each look, each showing the look at 8x, 4x
+    and 1x with its label below."""
+    parts_ = []
+    for i, look in enumerate(LOOKS):
+        left = i * COLUMN
+        parts_.append(
+            '<rect x="%d" y="2" width="%d" height="%d" rx="6" fill="%s" '
+            'stroke="%s"/>' % (left + 3, COLUMN - 6, VARIANT_H - 4,
+                               PAGE_COLOURS["surface"], PAGE_COLOURS["border"]))
+        parts_.append(sprite_group(variant, look, left + 16, 10, 8))
+        parts_.append(sprite_group(variant, look, left + 20, 150, 4))
+        parts_.append(sprite_group(variant, look, left + 116, 198, 1))
+        parts_.append(_text(left + COLUMN / 2, 240, LOOK_NAMES[look]))
+    name = VARIANTS[variant]["name"]
+    return ('<svg id="pic-%s" role="img" aria-label="The %s compass character '
+            'in three looks, each at 8x, 4x and 1x" viewBox="0 0 %d %d">'
+            '<title>The %s compass character in three looks</title>%s</svg>'
+            % (variant, name, VARIANT_W, VARIANT_H, name, "".join(parts_)))
+
+
+def grid_picture():
+    """All four variants side by side: a column for each variant and a row
+    for each look, at 4x."""
+    cell, label_w, height = 112, 120, 3 * 76 + 40
+    width = label_w + cell * len(VARIANT_ORDER)
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
+    for r, look in enumerate(LOOKS):
+        parts_.append(_text(label_w - 12, 42 + r * 76, LOOK_NAMES[look],
+                            anchor="end"))
+    for c, variant in enumerate(VARIANT_ORDER):
+        left = label_w + c * cell + (cell - 64) // 2
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, left, 6 + r * 76, 4))
+        parts_.append(_text(label_w + c * cell + cell / 2, height - 12,
+                            VARIANTS[variant]["name"], size=15))
+    return ('<svg id="pic-grid" role="img" aria-label="Four compass character '
+            'variants in a grid, one column each, three looks in rows" '
+            'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
+
+
+def choice_picture():
+    """The done look of each variant at 6x, side by side."""
+    cell, height = 120, 150
+    width = cell * len(VARIANT_ORDER)
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
+    for c, variant in enumerate(VARIANT_ORDER):
+        parts_.append(sprite_group(variant, "done", c * cell + 12, 12, 6))
+        parts_.append(_text(c * cell + cell / 2, height - 12,
+                            VARIANTS[variant]["name"], size=15))
+    return ('<svg id="pic-choice" role="img" aria-label="The done look of the '
+            'four compass character variants side by side" '
+            'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
+
+
+def preview_page():
+    """A page that draws every look of every variant at true pixel sizes:
+    1x (16 px), 4x and 8x, on the page's dark colours."""
+    rows = []
+    for variant in VARIANT_ORDER:
+        cells = []
+        for look in LOOKS:
+            sizes = "".join(
+                '<svg width="%d" height="%d" viewBox="0 0 16 16">%s</svg>' % (
+                    16 * s, 16 * s, sprite_group(variant, look, 0, 0, 1))
+                for s in (8, 4, 1))
+            cells.append('<div class="cell">%s<p>%s</p></div>' % (
+                sizes, html.escape(LOOK_NAMES[look])))
+        rows.append('<h2>%s</h2><div class="row">%s</div>' % (
+            html.escape(VARIANTS[variant]["name"]), "".join(cells)))
+    return ('<!doctype html><meta charset="utf-8"><title>Compass character '
+            'sizes</title><style>body{background:%s;color:%s;font:16px '
+            'system-ui;margin:24px}.row{display:flex;gap:24px}.cell{'
+            'background:%s;border:1px solid %s;border-radius:8px;padding:12px;'
+            'display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;'
+            'width:330px}.cell p{flex-basis:100%%;margin:4px 0 0;color:%s}'
+            'svg{display:block}</style>%s' % (
+                PAGE_COLOURS["bg"], PAGE_COLOURS["fg"], PAGE_COLOURS["surface"],
+                PAGE_COLOURS["border"], PAGE_COLOURS["muted"], "".join(rows)))
+
+
+# ----- the record and the cards
+
+OVERVIEW = ("You decide which of four compass characters Compass uses on the "
+            "review pages: a round case with a face and a needle.")
+
+SECTIONS = {
+    "pocket": [
+        "A gold pocket compass with a crown on top and a cream dial.",
+        "Pink cheeks sit under the eyes; the needle sits behind the face.",
+        "Done: closed happy eyes, a wide smile, a sparkle in the top left.",
+    ],
+    "hiker": [
+        "A blue hiking compass with a dark dial and four marks on the rim.",
+        "The mark at the top is red, so a needle pointing north meets it.",
+        "Done: white closed eyes and a white smile on the dark dial.",
+    ],
+    "hub": [
+        "A green compass whose centre is the face, drawn over a long needle.",
+        "Only the red point and the pale tail show around the face.",
+        "Done: closed eyes, a smile and pink cheeks on the face itself.",
+    ],
+    "walker": [
+        "A violet compass with a hanging loop, two arms and two feet.",
+        "The arms are down while it works, one is raised while it waits "
+        "and both are raised when it is done.",
+        "Done: both arms up, closed eyes and a wide smile.",
+    ],
+}
+
+LOOK_LINES = [
+    "Working: the needle spins through 24 headings in 1.2 seconds.",
+    "Done: the needle points north and a sparkle twinkles.",
+    "Waiting on you: the needle wobbles in 1.6 seconds, the brows lift and "
+    "an exclamation mark blinks.",
+]
+
+
+def record_text(commit="", branch=""):
+    """The page's Markdown record and the lines each card cites."""
+    lines = [
+        "---",
+        'title: "Compass character: four pixel-art designs"',
+        "type: research",
+        "status: draft",
+        "confidence: low",
+        "area: frontend",
+        "tags: [character, pixel-art, "
+        "prototype]",
+        "created: %s" % TODAY,
+        "updated: %s" % TODAY,
+        'summary: "Four original pixel-art compass characters on a 16 by 16 '
+        'grid, each with a working, a done and a waiting look drawn in plain '
+        'SVG animation; you pick the one the review pages use"',
+        'git_branch: "%s"' % branch,
+        'git_commit: "%s"' % commit,
+        'author: "builder agent"',
+        "---",
+        "",
+        "# Compass character: four pixel-art designs",
+        "",
+    ]
+    cites = {}
+    lines.append(OVERVIEW)
+    cites["overview"] = str(len(lines))
+    lines += ["", "Each design is a 16 by 16 pixel grid with crisp edges, "
+              "drawn with the colours of the review pages and one palette of "
+              "%d colours. Every design has three looks:" % len(PALETTE)]
+    lines += ["- %s" % line for line in LOOK_LINES]
+    cites["looks"] = "%d-%d" % (len(lines) - 2, len(lines))
+    lines.append("")
+    for key in VARIANT_ORDER:
+        lines.append("## %s" % VARIANTS[key]["name"])
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
+    lines += [
+        "## Question",
+        "- Which of the four characters should Compass use on the review "
+        "pages?",
+        "- Hub keeps its face clear at the smallest size, because the needle "
+        "sits behind the face and a bare point shows around it.",
+        "- Walker is the closest to a mascot with arms and feet; its face is "
+        "the smallest of the four.",
+        "",
+    ]
+    cites["choice"] = "%d-%d" % (len(lines) - 3, len(lines) - 1)
+    return "\n".join(lines), cites
+
+
+def read_cites():
+    """The cited lines of the record as it is written now."""
+    return record_text()[1]
+
+
+def cards(cites):
+    out = [{
+        "id": "c-overview", "part": "overview",
+        "headline": "You decide which of four compass characters the review "
+                    "pages use.",
+        "picture": grid_picture(),
+        "text": [
+            "Each character is a round compass with a face and a needle, drawn "
+            "pixel by pixel on a 16 by 16 grid. Every one has a working look "
+            "where the needle spins, a done look where it points north and "
+            "smiles, and a waiting look where it wobbles.",
+            "The pictures move. They use plain animation inside the picture "
+            "itself, with no script and no library.",
+            "Each design card shows its three looks large (8x), medium (4x) "
+            "and smallest (1x).",
+        ],
+        "lines": cites["overview"],
+    }]
+    for key in VARIANT_ORDER:
+        name = VARIANTS[key]["name"]
+        out.append({
+            "id": "c-%s" % key, "part": "finding",
+            "headline": "The %s compass character has three looks and keeps "
+                        "its face at actual size." % name,
+            "picture": variant_picture(key),
+            "text": [
+                {"label": "What was done",
+                 "text": "Drew the %s design on a 16 by 16 grid and animated "
+                         "its three looks." % name},
+                {"label": "What was found",
+                 "text": " ".join(SECTIONS[key])},
+                {"label": "Why it matters to this project",
+                 "text": "The character gives the review page's messages a "
+                         "face, and its needle shows at a glance whether "
+                         "Compass is working, finished or waiting on you."},
+            ],
+            "lines": cites[key],
+        })
+    out.append({
+        "id": "q-choice", "part": "question",
+        "headline": "Which of the four characters should Compass use on the "
+                    "review pages?",
+        "picture": choice_picture(),
+        "choices": ["Pocket", "Hiker", "Hub", "Walker", "None"],
+        "recommended": "Hub",
+        "text": ["Hub keeps its face clear at the smallest size, because the "
+                 "needle sits behind the face and a bare point shows around "
+                 "it.",
+                 "Walker is the closest to a mascot with arms and feet; its "
+                 "face is the smallest of the four.",
+                 "Pick one, or say none and tell me what to change."],
+        "lines": cites["choice"],
+    })
+    return out
+
+
+def _git(*args):
+    done = subprocess.run(["git", *args], cwd=str(REPO), capture_output=True,
+                          timeout=60)
+    return done.stdout.decode("utf-8", errors="replace").strip()
+
+
+def write_record():
+    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    text, _ = record_text(commit=_git("rev-parse", "--short", "HEAD"),
+                          branch=_git("branch", "--show-current"))
+    RECORD.write_bytes((text + "\n").encode("utf-8"))
+
+
+def write_cards():
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    listing = SCRATCH / "cards.json"
+    listing.write_text(json.dumps({
+        "record": RECORD.relative_to(REPO).as_posix(),
+        "title": "Compass character",
+        "cards": cards(read_cites())}), encoding="utf-8")
+    return listing
+
+
+def _compass(*args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["CLAUDE_PROJECT_DIR"] = str(REPO)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run([sys.executable, str(COMPASS), *args],
+                          cwd=str(REPO), env=env, capture_output=True,
+                          timeout=300)
+
+
+def build_page():
+    """Build the review page from the committed record, then check it."""
+    built = _compass("deck", "build", str(write_cards()))
+    out = built.stdout.decode("utf-8", errors="replace")
+    if built.returncode != 0:
+        raise RuntimeError("deck build failed:\n%s%s" % (
+            out, built.stderr.decode("utf-8", errors="replace")))
+    checked = _compass("deck", "check", str(PAGE))
+    return out + checked.stdout.decode("utf-8", errors="replace"), \
+        checked.returncode
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = argv[0] if argv else ""
+    if command == "record":
+        write_record()
+        print(RECORD)
+    elif command == "cards":
+        print(write_cards())
+    elif command == "build":
+        out, code = build_page()
+        print(out)
+        return code
+    elif command == "preview" and len(argv) == 2:
+        Path(argv[1]).write_text(preview_page(), encoding="utf-8")
+        print(argv[1])
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
