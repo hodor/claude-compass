@@ -237,8 +237,11 @@
     };
   }
 
+  // The inside of a tile: the picture, the video or the text on top, the label below.
   function optionBody(doc, option) {
     const label = typeof option.label === "string" ? option.label : "";
+    const body = make(doc, "div", "cw-body");
+    const media = make(doc, "div", "cw-media");
     if (option.kind === "picture" || option.kind === "video") {
       const medium = make(doc, option.kind === "picture" ? "img" : "video");
       medium.setAttribute("src", String(option.src || ""));
@@ -247,15 +250,55 @@
         medium.setAttribute("controls", "");
         medium.setAttribute("aria-label", label);
       }
-      const frame = make(doc, "div", "cw-medium");
-      frame.appendChild(medium);
-      if (label) frame.appendChild(make(doc, "span", "cw-caption", label));
-      return frame;
+      media.setAttribute("class", "cw-media cw-media-visual");
+      media.appendChild(medium);
+    } else {
+      media.appendChild(make(doc, "span", "cw-words", typeof option.text === "string" ? option.text : label));
     }
-    return make(doc, "span", "cw-words", typeof option.text === "string" ? option.text : label);
+    body.appendChild(media);
+    if (label && (option.kind !== "text" || option.text)) body.appendChild(make(doc, "div", "cw-label", label));
+    return body;
+  }
+
+
+  // The look of the choice widget: a grid of equal tiles, each with its medium on top and its
+  // label below, a radio mark in the corner, and the picked tile in the accent colour. The
+  // colours are the page's own variables, with the deck page's values as fallbacks.
+  const CHOICE_CSS = [
+    ".cw-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:var(--gap,1rem);margin:0 0 .75rem}",
+    ".cw-option{position:relative;display:flex;flex-direction:column;box-sizing:border-box;min-width:0;overflow:hidden;cursor:pointer;",
+    "border:2px solid var(--border,#46546a);border-radius:10px;background:var(--surface,#1b212a);color:var(--fg,#f1f4f8)}",
+    ".cw-option:hover{border-color:var(--muted,#b9c3d0)}",
+    ".cw-option:focus-visible{outline:3px solid var(--accent,#82c4ff);outline-offset:2px}",
+    ".cw-option.cw-picked,.cw-option[aria-checked=true]{border-color:var(--accent,#82c4ff)}",
+    ".cw-body{display:flex;flex:1 1 auto;flex-direction:column;min-width:0}",
+    ".cw-media{flex:1 1 auto;display:flex;align-items:stretch;background:var(--bg,#12161c)}",
+    ".cw-media-visual{aspect-ratio:16/9;flex:none}",
+    ".cw-media img,.cw-media video{display:block;width:100%;height:100%;object-fit:cover}",
+    ".cw-words{display:block;padding:2.25rem .85rem .85rem;font-size:var(--fs-small,1.05rem);line-height:1.4}",
+    ".cw-label{padding:.5rem .85rem .65rem;font-size:var(--fs-small,1.05rem);color:var(--muted,#b9c3d0)}",
+    ".cw-dot{position:absolute;top:.55rem;left:.55rem;z-index:1;width:1.15rem;height:1.15rem;box-sizing:border-box;pointer-events:none;",
+    "border:2px solid var(--fg,#f1f4f8);border-radius:50%;background:rgba(18,22,28,.75)}",
+    ".cw-option.cw-picked .cw-dot,.cw-option[aria-checked=true] .cw-dot{border-color:var(--accent,#82c4ff);background:var(--accent,#82c4ff);",
+    "box-shadow:inset 0 0 0 .2rem var(--bg,#12161c)}",
+    ".cw-choice .cw-text,.cw-text{display:block;width:100%;box-sizing:border-box;min-height:4.5rem;padding:.6rem .75rem;resize:vertical;",
+    "border:1px solid var(--border,#46546a);border-radius:8px;background:var(--surface,#1b212a);color:var(--fg,#f1f4f8);font:inherit}",
+  ].join("");
+  const styled = new WeakSet();
+
+  // Adds the choice widget's style to the document once.
+  function ensureStyle(doc) {
+    if (styled.has(doc)) return;
+    styled.add(doc);
+    const parent = doc.head || doc.body || doc.documentElement;
+    if (!parent) return;
+    const style = make(doc, "style", "", CHOICE_CSS);
+    style.setAttribute("data-widget-style", CHOICE.name);
+    parent.appendChild(style);
   }
 
   function choiceView(doc, data, change, element) {
+    ensureStyle(doc);
     const rootEl = element || make(doc, "div", "cw-choice");
     if (element) {
       for (const child of Array.from(element.childNodes)) if (child.localName !== "legend") element.removeChild(child);
@@ -265,10 +308,15 @@
     group.setAttribute("role", "radiogroup");
     group.setAttribute("aria-label", "Options");
     const ta = field(doc, "Your words", (text) => change({ text }));
+    ta.setAttribute("placeholder", "Why (optional)");
     rootEl.appendChild(group);
     rootEl.appendChild(ta);
     function paint() {
-      for (const r of group.children) r.setAttribute("aria-checked", r.getAttribute("data-option") === data.picked ? "true" : "false");
+      for (const r of group.children) {
+        const on = r.getAttribute("data-option") === data.picked;
+        r.setAttribute("aria-checked", on ? "true" : "false");
+        r.setAttribute("class", on ? "cw-option cw-picked" : "cw-option");
+      }
     }
     return {
       root: rootEl,
@@ -278,9 +326,12 @@
         for (const option of Array.isArray(data.options) ? data.options : []) {
           if (!option || typeof option.id !== "string") continue;
           const r = radio(doc, option.id, (picked) => {
+            if (data.picked === picked) return;
             change({ picked });
             paint();
           });
+          r.appendChild(make(doc, "span", "cw-dot"));
+          r.lastChild.setAttribute("aria-hidden", "true");
           r.appendChild(optionBody(doc, option));
           group.appendChild(r);
         }

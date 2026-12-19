@@ -69,6 +69,46 @@ function start({ saved = {}, extra = [], mark = null } = {}) {
 const radios = (ctx) => kit.descendants(ctx.root).filter((e) => e.getAttribute("role") === "radio");
 const picked = (ctx) => radios(ctx).filter((e) => e.getAttribute("aria-checked") === "true").map((e) => e.getAttribute("data-option"));
 
+describe("layer: the choice tiles show what is picked", () => {
+  const tiles = (ctx) => radios(ctx);
+  const classes = (e) => (e.getAttribute("class") || "").split(/\s+/);
+
+  it("marks the picked tile with aria-checked and the picked class, and only that tile", () => {
+    /* Adversarial where: a pick is read by a screen reader but not drawn (or drawn but not
+       announced), the previous tile stays marked, or a restored pick shows no mark. */
+    const ctx = start();
+    assert.ok(tiles(ctx).length >= 2, "the fieldset lists options");
+    assert.deepEqual(tiles(ctx).map((t) => classes(t).includes("cw-picked")), tiles(ctx).map(() => false));
+    tiles(ctx)[1].click();
+    assert.deepEqual(tiles(ctx).map((t) => t.getAttribute("aria-checked")), tiles(ctx).map((_, i) => (i === 1 ? "true" : "false")));
+    assert.deepEqual(tiles(ctx).map((t) => classes(t).includes("cw-picked")), tiles(ctx).map((_, i) => i === 1));
+    tiles(ctx)[0].click();
+    assert.deepEqual(tiles(ctx).map((t) => classes(t).includes("cw-picked")), tiles(ctx).map((_, i) => i === 0));
+  });
+
+  it("saves once for a tile pressed twice, as a video's controls press it more than once", () => {
+    /* Adversarial where: each click on the tile (a play press inside a video tile bubbles to it)
+       saves again, so the review file is rewritten for a pick that did not change. */
+    const ctx = start();
+    tiles(ctx)[1].click();
+    const saved = ctx.host.of("widget").length;
+    tiles(ctx)[1].click();
+    tiles(ctx)[1].click();
+    assert.equal(ctx.host.of("widget").length, saved);
+  });
+
+  it("gives each tile a radio mark, the text field a placeholder, and the document one style element", () => {
+    /* Adversarial where: tiles have no mark to show which is picked, the field has no prompt, or
+       every widget drawn adds its own copy of the style. */
+    const ctx = start();
+    for (const t of tiles(ctx)) assert.ok(kit.descendants(t).some((e) => classes(e).includes("cw-dot")), "a tile has no radio mark");
+    const area = kit.descendants(ctx.root).find((e) => e.localName === "textarea");
+    assert.equal(area.getAttribute("placeholder"), "Why (optional)");
+    const styles = kit.descendants(ctx.doc.body).filter((e) => e.localName === "style" && e.getAttribute("data-widget-style") === "choice");
+    assert.equal(styles.length, 1);
+  });
+});
+
 describe("layer: a choice from the page's markup", () => {
   it("draws the listed options with the choice widget and saves the pick and the text as one widget record", () => {
     /* Adversarial where: the page's plain radios stay beside the widget (two
