@@ -1639,7 +1639,7 @@ def _sprite_and_icons():
 
     def name(meaning):
         try:
-            found = iconlib.icon_id(meaning)
+            found = iconlib.icon_id(meaning.replace(" ", "-"))
         except (LookupError, ValueError, TypeError, AttributeError):
             return None
         return found if found in held else None

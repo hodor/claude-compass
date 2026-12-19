@@ -93,7 +93,7 @@ def test_the_real_build_embeds_the_shipped_sprite_once_and_maps_real_ids(
     mapping = json.loads(maps[0])
     assert set(mapping) == set(ICON_MEANINGS)
     for meaning, symbol in mapping.items():
-        assert symbol == iconlib.icon_id(meaning)
+        assert symbol == iconlib.icon_id(meaning.replace(" ", "-"))
         assert symbol in held
     assert tree.find_all("img") == []
     for use in tree.find_all("use"):
