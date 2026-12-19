@@ -45,7 +45,19 @@ def header(page):
 
 
 def labels(markup, action):
+    """The accessible names of the buttons for `action`."""
+    return re.findall(rf'<button[^>]*data-action="{action}"[^>]*aria-label="([^"]*)"', markup)
+
+
+def contents(markup, action):
     return re.findall(rf'<button[^>]*data-action="{action}"[^>]*>(.*?)</button>', markup, re.DOTALL)
+
+
+def visible_text(markup):
+    """The text a reader sees: tags, attribute values and the screen-reader-only labels removed."""
+    markup = re.sub(r'<span class="sr">.*?</span>', "", markup, flags=re.DOTALL)
+    markup = re.sub(r"<script>.*?</script>|<style>.*?</style>", "", markup, flags=re.DOTALL)
+    return re.sub(r"<[^>]*>", " ", markup)
 
 
 def test_every_panel_carries_the_answer_buttons_and_their_hint():
@@ -55,7 +67,12 @@ def test_every_panel_carries_the_answer_buttons_and_their_hint():
     for panel in found:
         assert labels(panel, "approve") == ["Approve this document"]
         assert labels(panel, "changes") == ["Needs changes"]
-        assert panel.count(ANSWER_HINT) == 1
+        for action in ("approve", "changes"):
+            [inside] = contents(panel, action)
+            assert inside.startswith('<svg class="ico"') and not visible_text(inside).strip(), action
+        assert panel.count(ANSWER_HINT) == 2
+        assert ANSWER_HINT not in visible_text(panel)
+        assert "What should change?" not in visible_text(panel)
         assert labels(panel, "done") == []
 
 
@@ -63,6 +80,9 @@ def test_finish_review_sits_in_the_bar_header_with_its_hint_and_outside_every_pa
     page = web_module().bar_html("Ship it?", DOCS)
     assert labels(header(page), "done") == ["Finish review"]
     assert FINISH_HINT in header(page)
+    assert FINISH_HINT not in visible_text(header(page))
+    [inside] = contents(header(page), "done")
+    assert inside.startswith('<svg class="ico"') and not visible_text(inside).strip()
     assert ANSWER_HINT not in header(page)
     assert all("Finish review" not in panel and FINISH_HINT not in panel for panel in panels(page))
     assert 'data-action="done"' in page

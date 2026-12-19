@@ -32,7 +32,7 @@ service of `test_review_serve.py` and the review bar of `test_review_web.py`).
         token, Host or Origin answers 403 as the other bar routes do.
 
     GET  /r/<id>/<token>             the review bar. An open review's bar holds
-        exactly one control `data-action="done"` whose text is "Finish review"; it is
+        exactly one control `data-action="done"` whose accessible name is "Finish review"; it is
         `disabled` while Compass works (the same test as `finish`). A closed
         review's bar answers 200 (a closed review was 410 before), says "Review
         finished", and every `data-action="done"`, `approve` and `changes`
@@ -365,8 +365,8 @@ class Reload(DoneProject):
         status, _, text = self.bar()
         self.assertEqual(status, 200)
         self.assertNotIn('class="finished"', text)
-        done = re.findall(r'<button[^>]*data-action="done"[^>]*>(.*?)</button>', text, re.DOTALL)
-        self.assertEqual([part.strip() for part in done], ["Finish review"])
+        done = re.findall(r'<button[^>]*data-action="done"[^>]*aria-label="([^"]*)"', text)
+        self.assertEqual(done, ["Finish review"])
         self.assertFalse(any(is_off(tag) for tag in controls(text, "done")))
         self.assertEqual(self.done()[0], 200)
         status, _, text = self.bar()

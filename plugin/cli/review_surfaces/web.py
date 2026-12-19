@@ -44,6 +44,23 @@ import reviewlib
 import vaultlib
 from review_surfaces import vscode
 
+ICON_SVG_DIR = Path(__file__).resolve().parent.parent / "icons" / "svg"
+ICON_SHAPES = re.compile(r"<(?:path|circle|rect|line|polyline|polygon|ellipse)\b[^>]*/>")
+
+
+def icon_svg(file_name):
+    """The shipped icon `file_name` (a Lucide svg under icons/svg) as inline
+    markup sized to the text, hidden from screen readers; "" when the file is
+    missing, so the control keeps its accessible name alone."""
+    try:
+        text = (ICON_SVG_DIR / file_name).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    shapes = "".join(ICON_SHAPES.findall(text))
+    return ('<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" '
+            'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+            f'{shapes}</svg>')
+
 NAME = "web"
 label = "Browser"
 TITLE_BYTES = 256 * 1024
@@ -77,13 +94,15 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9e
   border-bottom: 1px solid #262e3a; }
 [role=tablist] { flex: 1; min-width: 0; display: flex; gap: 4px; padding: 8px 12px 0;
   overflow-x: auto; }
-.finish { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 22rem;
-  padding: 8px 14px; border-left: 1px solid #323c4b; }
+.finish { display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+  border-left: 1px solid #323c4b; }
 .finish .done-note, .finish .finish-hint { margin: 0; color: #aab3c2; font-size: 12px; text-align: right; }
 .finish .done-note:empty { display: none; }
 .finish .finished { margin: 0; color: #6fd39b; font-weight: 600; }
-button[data-action=done] { background: #5b3aa8; border-color: #7d5bd0; color: #ffffff; font-weight: 700;
-  padding: 10px 20px; }
+button[data-action=done] { background: #5b3aa8; border-color: #7d5bd0; color: #ffffff; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.ico { width: 18px; height: 18px; display: block; }
+button.icon-only { padding: 6px; line-height: 0; }
 [role=tab] { background: transparent; color: #aab3c2; border: 1px solid transparent;
   border-bottom: none; border-radius: 8px 8px 0 0; padding: 8px 14px; font: inherit;
   cursor: pointer; white-space: nowrap; }
@@ -99,16 +118,15 @@ button[data-action=done] { background: #5b3aa8; border-color: #7d5bd0; color: #f
   background: #1d2a44; color: #9dc0ff; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; }
 .decision .question { margin: 16px 0 0; font-size: 26px; line-height: 1.3; }
 .decision .record { margin: 12px 0 0; color: #8d97a8; }
-.controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 12px;
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px;
   background: #151a22; border-top: 1px solid #262e3a; }
 .controls label { flex: 1 1 18rem; display: flex; flex-direction: column; gap: 4px; color: #aab3c2;
   font-size: 13px; }
-.controls textarea { min-height: 3.2em; resize: vertical; background: #0e1116; color: #e6e9ef;
+.controls textarea { min-height: 0; height: 30px; padding: 4px 8px !important; line-height: 20px; resize: vertical; background: #0e1116; color: #e6e9ef;
   border: 1px solid #323c4b; border-radius: 8px; padding: 8px 10px; font: inherit; }
-button { font: inherit; border-radius: 8px; padding: 9px 16px; cursor: pointer;
+button { font: inherit; font-size: 13px; border-radius: 6px; padding: 5px 10px; cursor: pointer;
   border: 1px solid #323c4b; background: #1b212b; color: #e6e9ef; }
-.answer { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid #323c4b;
-  border-radius: 10px; }
+.answer { display: flex; gap: 6px; }
 .answer .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .answer .hint { margin: 0; color: #8d97a8; font-size: 12px; }
 button[data-action=approve] { background: #1f6f43; border-color: #2a8f58; color: #ffffff; }
@@ -553,13 +571,15 @@ def _panel(document, question, selected, finished):
     return (
         f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
         f'data-document="{position}"{"" if selected else " hidden"}>{stage}'
-        f'<div class="controls"><label>What should change?'
-        f'<textarea rows="2" data-document="{position}"{off}></textarea></label>'
-        f'<div class="answer"><div class="buttons">'
-        f'<button type="button" data-action="approve" data-document="{position}"{off}{held["approved"]}>{APPROVE_LABEL}</button>'
-        f'<button type="button" data-action="changes" data-document="{position}"{off}{held["changes"]}>{CHANGES_LABEL}</button>'
-        f'</div><p class="hint">{ANSWER_HINT}</p></div>'
-        f'<button type="button" data-action="open" data-document="{position}">Open in your Markdown editor</button>'
+        f'<div class="controls"><label><span class="sr">What should change?</span>'
+        f'<textarea rows="1" placeholder="What should change" data-document="{position}"{off}></textarea></label>'
+        f'<div class="answer">'
+        f'<button type="button" class="icon-only" data-action="approve" data-document="{position}" '
+        f'aria-label="{APPROVE_LABEL}" title="{APPROVE_LABEL}. {ANSWER_HINT}"{off}{held["approved"]}>{icon_svg("thumbs-up.svg")}</button>'
+        f'<button type="button" class="icon-only" data-action="changes" data-document="{position}" '
+        f'aria-label="{CHANGES_LABEL}" title="{CHANGES_LABEL}. {ANSWER_HINT}"{off}{held["changes"]}>{icon_svg("pencil-line.svg")}</button>'
+        f'</div>'
+        f'<button type="button" data-action="open" data-document="{position}" title="Open in your Markdown editor">Open .md</button>'
         f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
         f'<p class="aside" role="status"></p>'
         f'</div></section>')
@@ -614,9 +634,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     note = (f'<p class="finished" role="status">{html.escape(STATE_WORDS["closed"])}</p>' if finished else
             '<p class="done-note" role="status">Compass is working on your send.</p>' if working else
             '<p class="done-note" role="status"></p>')
-    hint = "" if finished else f'<p class="finish-hint">{FINISH_HINT}</p>'
-    done = (f'<div class="finish"><button type="button" data-action="done"{off}>{FINISH_LABEL}</button>'
-            f'{hint}{note}</div>')
+    tip = FINISH_LABEL if finished else f"{FINISH_LABEL}. {FINISH_HINT}"
+    done = (f'<div class="finish"><button type="button" class="icon-only" data-action="done" '
+            f'aria-label="{FINISH_LABEL}" title="{tip}"{off}>{icon_svg("square-check.svg")}</button>'
+            f'{note}</div>')
     marked = " data-finished" if finished else ""
     state, words, url = _state_line(finished, working, activity, following)
     if url:
