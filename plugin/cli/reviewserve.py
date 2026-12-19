@@ -69,6 +69,26 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        position opens through `launch_editor` and
                                        is answered `{"type": "opened"}`. A document
                                        is named by its position.
+    GET  /r/<id>/<token>/record?document=<i>
+                                       the Markdown record of the listed position
+                                       `<i>` (a page position names the `.md`
+                                       beside it): `{"type": "record",
+                                       "document", "text", "hash"}`, the hash being
+                                       the lowercase hex SHA-256 of the bytes on
+                                       disk and the text those bytes decoded as
+                                       UTF-8 with the line ends kept.
+    POST /r/<id>/<token>/record        `{"document", "text", "base"}`: while
+                                       the review's answer lock is held, the record
+                                       is replaced whole by `text` (UTF-8, line
+                                       ends untouched) only when its bytes on disk
+                                       still have the hash `base`, then read back
+                                       and answered `{"type": "saved", "document",
+                                       "hash"}` with the hash of the bytes read.
+                                       A stale `base` and a review whose Compass
+                                       works on a send are answered 409; an empty
+                                       `text` and a `text` or `base` that is not a
+                                       string are answered 400; a refusal writes
+                                       nothing.
     GET  /ping                         `{"service", "proof"}`, the proof being a
                                        token only a holder of the secret can make.
     POST /stop                         `{"secret"}` ends the service.
@@ -105,7 +125,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlencode
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import proctree
 import reviewlib
@@ -387,6 +407,20 @@ def refuse_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
+def write_whole(path, data):
+    """Replace the file `path` by `data` through a sibling file moved over it,
+    so a failure part way leaves the old bytes; the hex SHA-256 of the bytes
+    read back from `path`."""
+    staged = path.with_name(f".{path.name}.compass-save")
+    try:
+        staged.write_bytes(data)
+        os.replace(staged, path)
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink()
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 class Refusal(Exception):
     """A request the service answers with `status` and writes nothing for."""
 
@@ -606,11 +640,16 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
-        if (verb, tail) not in (("GET", ""), ("POST", "verdict"), ("POST", "open"), ("POST", "done")):
+        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("POST", "verdict"), ("POST", "open"),
+                                ("POST", "done"), ("POST", "record")):
             raise Refusal(404, "not found")
-        request_path, request = service.open_review(review_id, read_only=tail == "")
+        request_path, request = service.open_review(review_id, read_only=verb == "GET")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
+        if tail == "record":
+            if verb == "GET":
+                return self.load_record(service, request)
+            return self.save_record(service, request_path, request)
         if tail == "verdict":
             return self.take_verdict(request_path, request)
         if tail == "done":
@@ -687,13 +726,14 @@ class Handler(BaseHTTPRequestHandler):
                            activity=activity, following=following)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
-    def read_object(self, keys):
-        """The JSON object in the body, holding no key outside `keys`."""
+    def read_object(self, keys, limit=BAR_BODY, exact=False):
+        """The JSON object in the body, holding no key outside `keys` (and,
+        with `exact`, every one of them)."""
         try:
-            body = json.loads(self.read_body(BAR_BODY).decode("utf-8"), parse_constant=refuse_constant)
+            body = json.loads(self.read_body(limit).decode("utf-8"), parse_constant=refuse_constant)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
-        if not isinstance(body, dict) or not set(body) <= keys:
+        if not isinstance(body, dict) or not set(body) <= keys or (exact and set(body) != keys):
             raise Refusal(400, f"the body is an object holding {', '.join(sorted(keys))} only")
         return body
 
@@ -744,9 +784,9 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "finished", "documents": positions})
 
-    def open_record(self, service, request):
-        body = self.read_object({"document"})
-        position = self.position_in(request, body)
+    def record_of(self, service, request, position):
+        """The Markdown record file of the listed document at `position`: the
+        `.md` beside a page, the document itself when it is Markdown."""
         located = reviewlib.locate(service.vault, request)
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
@@ -761,12 +801,74 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the record is outside the project")
         if not record.is_file():
             raise Refusal(404, "no record beside this document")
+        return record
+
+    def open_record(self, service, request):
+        body = self.read_object({"document"})
+        position = self.position_in(request, body)
+        record = self.record_of(service, request, position)
         kind, target = editor_launch(service.vault, record)
         try:
             launch_editor(kind, target)
         except OSError as error:
             raise Refusal(502, f"the editor could not be started ({error})")
         self.answer(200, {"type": "opened"})
+
+    def load_record(self, service, request):
+        """Answer the record at `?document=<i>` with its text and the hash of
+        its bytes."""
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        values = query.get("document", [])
+        if set(query) != {"document"} or len(values) != 1 or not re.fullmatch(r"[0-9]{1,6}", values[0]):
+            raise Refusal(400, "document is the position of a listed document, a whole number")
+        position = int(values[0])
+        if position >= len(reviewlib.request_files(request)):
+            raise Refusal(404, "the review has no such document")
+        record = self.record_of(service, request, position)
+        try:
+            data = record.read_bytes()
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refusal(422, "the record is not UTF-8 text")
+        except OSError as error:
+            raise Refusal(503, f"the record could not be read ({error})")
+        self.answer(200, {"type": "record", "document": position, "text": text,
+                          "hash": hashlib.sha256(data).hexdigest()})
+
+    def save_record(self, service, request_path, request):
+        """Replace the record at the body's `document` with its `text` when its
+        bytes still have the hash `base`, then answer the hash of what the disk
+        holds."""
+        body = self.read_object({"document", "text", "base"}, limit=MAX_BODY, exact=True)
+        position = self.position_in(request, body)
+        text, base = body["text"], body["base"]
+        if not isinstance(text, str) or not isinstance(base, str):
+            raise Refusal(400, "text and base are strings")
+        if not text:
+            raise Refusal(400, "an empty text would empty the record")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Refusal(400, "the text is not valid Unicode")
+        record = self.record_of(service, request, position)
+        try:
+            with reviewlib.while_open(request_path):
+                if reviewlib.compass_works(request_path):
+                    raise Refusal(409, "Compass is working on your send")
+                try:
+                    held = hashlib.sha256(record.read_bytes()).hexdigest()
+                except OSError as error:
+                    raise Refusal(503, f"the record could not be read ({error})")
+                if not hmac.compare_digest(held.encode("ascii"), base.encode("utf-8")):
+                    raise Refusal(409, "the record changed since this page loaded it")
+                written = write_whole(record, data)
+        except reviewlib.AnswerRefused as refused:
+            raise Refusal(410, str(refused))
+        except reviewlib.LockTimeout as error:
+            raise Refusal(503, str(error))
+        except OSError as error:
+            raise Refusal(503, f"the record could not be written ({error})")
+        self.answer(200, {"type": "saved", "document": position, "hash": written})
 
     def take_message(self, service, review_id, index, request_path):
         raw = self.read_body(MAX_BODY)
