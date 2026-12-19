@@ -283,7 +283,6 @@ REFUSED_TEXT = {
     "a paragraph that is a key line": "id: x",
     "a paragraph that is a choice line": "choice: Yes",
     "a paragraph that opens a fence": "```py",
-    "a paragraph with a trailing space": "ends with a space ",
     "a paragraph with a blank line inside": "line one\n\nline two",
 }
 
@@ -292,6 +291,18 @@ def doc_with_question_text(value):
     doc = load_cards()
     pick_card(doc, "c-question")["text"][0] = value
     return doc
+
+
+def test_spaces_around_a_paragraph_are_dropped_from_the_card_file(tmp_path):
+    """Spaces around a paragraph are invisible on the page, so the card list
+    stores the paragraph without them and an editor that trims line ends
+    leaves the file equal to its page."""
+    project = create_project(tmp_path)
+    doc = doc_with_question_text(" ends with a space ")
+    run = build(project, doc)
+    assert run.code == 0, run.out
+    stored = pick_card(read_cards(project), "c-question")
+    assert stored["text"][0] == "ends with a space"
 
 
 @pytest.mark.parametrize("name", sorted(LOSSLESS_TEXT))

@@ -29,6 +29,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
+import cardsourcelib
+
 HEADLINE_WORD_LIMIT = 25
 MAX_RANGE = 100000
 MAX_LINE_DIGITS = 9
@@ -1430,6 +1432,14 @@ SINCE_PAGE_ID = "since-page"
 TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"
 CARDS_BLOCK = re.compile(
     r'<script type="application/json" id="deck-cards">(.*?)</script>', re.S)
+CARD_FILE_SUFFIX = ".cards.md"
+FULL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+ICON_MARKUP = (
+    re.compile(r'<div class="sprite-sheet">.*?</div>', re.S),
+    re.compile(r'<svg class="icon" aria-hidden="true" focusable="false">'
+               r'<use href="#[^"]*"/></svg> '),
+    re.compile(r' data-icons="[^"]*"'),
+)
 SLOT = re.compile(r"@@(\w+)@@")
 PICTURE_START = re.compile(r"\s*<(?:svg|img)\b", re.I)
 ICONS_BUILD_COMMAND = "compass icons build"
@@ -1600,10 +1610,21 @@ def _check_card_shape(card, position):
 
 
 def read_stored_cards(page):
-    """The card list stored in a built page. Raises OSError when the page is
-    unreadable and DeckError when it holds no list."""
-    text = Path(page).read_bytes().decode("utf-8", errors="replace")
-    return _stored_in(text, Path(page).name)
+    """The card list of a page: the one in its card file when the file is
+    beside it, else the one stored in the page. Raises OSError when the page
+    is unreadable and DeckError when it holds no list."""
+    page = Path(page)
+    if page.name.endswith(CARD_FILE_SUFFIX):
+        return _read_card_file(page)
+    source = _card_file_beside(page)
+    if source.is_file():
+        return _read_card_file(source)
+    text = page.read_bytes().decode("utf-8", errors="replace")
+    stored = _stored_in(text, page.name)
+    if isinstance(stored, dict) and "source" in stored:
+        raise DeckError("%s is built from %s, which is missing"
+                        % (page.name, source.name))
+    return stored
 
 
 def _stored_in(text, name):
@@ -2027,38 +2048,77 @@ def _json_block(doc):
         "&", "\\u0026")
 
 
-def build_page(cards_path, since=None):
-    """Build the page for a card list beside its record and run the check.
+def _trimmed(value):
+    """A text without spaces around it or at the end of any of its lines, as
+    an editor that trims line ends leaves it. Other values stay as they are."""
+    if not isinstance(value, str):
+        return value
+    return "\n".join(line.rstrip() for line in value.split("\n")).strip()
 
-    Returns `{"page", "cards", "round", "size", "since", "pictures",
-    "problems", "warnings"}`; the page is written only when the check finds
-    no problem. Raises DeckError for input the builder cannot use."""
-    doc = _load_card_list(cards_path)
-    root = _project_root()
-    record = _record_path(root, doc["record"])
-    commit = _record_commit(root, record)
+
+def _trimmed_item(item):
+    """A labelled text item, trimmed, with `label` before `text` and any other
+    key after them."""
+    if "label" not in item or "text" not in item:
+        return item
+    ordered = {"label": _trimmed(item["label"]), "text": _trimmed(item["text"])}
+    ordered.update((k, v) for k, v in item.items() if k not in ordered)
+    return ordered
+
+
+def _trim_card(card):
+    """Trim the words of a card: headline, text, labels, picture and the
+    labels of its sources. A card that is not an object is left for the shape
+    check."""
+    if not isinstance(card, dict):
+        return
+    for key in ("headline", "picture"):
+        if key in card:
+            card[key] = _trimmed(card[key])
+    if isinstance(card.get("text"), list):
+        card["text"] = [
+            _trimmed_item(item) if isinstance(item, dict) else _trimmed(item)
+            for item in card["text"]]
+    if isinstance(card.get("sources"), list):
+        card["sources"] = [
+            dict(source, label=_trimmed(source.get("label")))
+            if isinstance(source, dict) and "label" in source else source
+            for source in card["sources"]]
+
+
+def _compose(doc, root, record, commit, record_lines, previous, since,
+             rounds):
+    """The page text and stored card list for a card list.
+
+    `previous` is the card list stored in the page being replaced (None when
+    there is none), `rounds` the number of rounds before this one, and `since`
+    the commit of the last review or None. Returns `{"page", "stored",
+    "cards", "since", "difference", "icon_warning"}`; raises DeckError for a
+    card list the builder cannot use."""
     stem = Path(record).stem
     page_relative = record[:-3] + ".html"
-    page_file = root / page_relative
-    title = doc.get("title") if isinstance(doc.get("title"), str) \
+    title = _trimmed(doc.get("title")) if isinstance(doc.get("title"), str) \
         and doc["title"].strip() else stem
 
-    previous = None
-    if page_file.is_file():
-        previous = _stored_in(
-            page_file.read_bytes().decode("utf-8", errors="replace"),
-            page_relative)
     cards = copy.deepcopy(doc["cards"])
     for position, card in enumerate(cards):
+        _trim_card(card)
         _check_card_shape(card, position)
+        card.setdefault("text", [])
+        if card.get("sources") is None:
+            card["sources"] = []
+        for key in ("picture", "choices", "recommended"):
+            if key in card and card[key] is None:
+                del card[key]
+        card["sources"] = [
+            {"label": s["label"], "href": s["href"]}
+            if set(s) == {"label", "href"} else s for s in card["sources"]]
     known = list((previous or {}).get("used_ids", [])) + [
         c["id"] for c in (previous or {}).get("cards", []) if "id" in c]
     known += [i for i in doc.get("used_ids", []) if isinstance(i, str)]
     live = None if previous is None else {
         c["id"] for c in previous.get("cards", []) if "id" in c}
     used = _assign_ids(cards, known, live)
-    rounds = previous.get("round", 0) if previous else 0
-    rounds = rounds if isinstance(rounds, int) else 0
 
     difference = None
     if since is not None:
@@ -2076,8 +2136,6 @@ def build_page(cards_path, since=None):
         raise DeckError("a card id makes a slide id that another slide holds")
 
     sprite, _, icon_name, icon_warning = _sprite_and_icons()
-    record_lines = (root / record).read_text(
-        encoding="utf-8", errors="replace").splitlines()
     slides, nav = [], []
     for card in ordered:
         slide = ['<section class="slide" data-slide-id="%s">'
@@ -2115,7 +2173,10 @@ def build_page(cards_path, since=None):
                 number, html.escape(label)))
 
     stored = {"record": record, "title": title, "round": rounds + 1,
-              "commit": commit, "used_ids": sorted(used), "cards": cards}
+              "commit": commit, "used_ids": sorted(used)}
+    if difference is not None:
+        stored["since"] = since
+    stored["cards"] = cards
     icons_attr = ""
     if sprite:
         mapping = {m: icon_name(m) for m in NOTE_ICON_MEANINGS
@@ -2129,27 +2190,216 @@ def build_page(cards_path, since=None):
         "NEXT": _icon(icon_name, "next slide") + "Next",
         "NAV": "\n".join(nav_html), "SLIDES": "\n".join(slides),
         "SINCE": since_page, "SINCE_BUTTON": since_button,
-        "CARDS_JSON": _json_block(stored),
+        "CARDS_JSON": _json_block(dict(stored, source=_card_file_name(stem))),
     }
     template = TEMPLATE.read_text(encoding="utf-8")
-    page_text = SLOT.sub(lambda m: values.get(m.group(1), ""), template)
+    return {
+        "page": SLOT.sub(lambda m: values.get(m.group(1), ""), template),
+        "stored": stored, "cards": cards, "since": since,
+        "difference": difference, "icon_warning": icon_warning,
+    }
+
+
+def _card_file_name(stem):
+    return stem + CARD_FILE_SUFFIX
+
+
+def _card_file_beside(page):
+    page = Path(page)
+    return page.with_name(_card_file_name(page.stem))
+
+
+def _read_card_file(path):
+    """The card list a card file holds. Raises OSError when the file cannot be
+    read and DeckError when it is not a card file. Line endings written as
+    CRLF read as LF."""
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DeckError("%s is not UTF-8 text" % Path(path).name)
+    try:
+        return cardsourcelib.read_markdown(text.replace("\r\n", "\n"))
+    except ValueError as exc:
+        raise DeckError("%s is not a card file: %s" % (Path(path).name, exc))
+
+
+def _render_card_file(stored, name):
+    try:
+        return cardsourcelib.render_markdown(stored)
+    except ValueError as exc:
+        raise DeckError("the cards cannot be written to %s: %s" % (name, exc))
+
+
+def _verified_commit(root, commit, name):
+    if not FULL_COMMIT.fullmatch(commit):
+        raise DeckError("%s: commit %r is not a full commit hash"
+                        % (name, commit))
+    found = (_run_git(root, ["rev-parse", "--verify", "--quiet",
+                             commit + "^{commit}"]) or "").strip()
+    if found != commit:
+        raise DeckError("%s: commit %s is not in this repository"
+                        % (name, commit))
+    return commit
+
+
+def _record_lines_at(root, commit, record):
+    text = _run_git(root, ["show", "%s:%s" % (commit, record)])
+    if text is None:
+        raise DeckError("record %s does not exist at commit %s"
+                        % (record, commit[:7]))
+    return text.splitlines()
+
+
+def build_page(cards_path, since=None):
+    """Build the page for a card list beside its record and run the check.
+
+    The input is a JSON card list or a `.cards.md` card file. A card file
+    carries the round and the record commit its page is built with, and the
+    `--since` commit when the page has the "Since your last review" slide; a
+    JSON list takes the next round and the record's last commit. The page and the
+    card file `<page stem>.cards.md` beside it are written only when the check
+    finds no problem.
+
+    Returns `{"page", "source", "cards", "round", "size", "since", "pictures",
+    "problems", "warnings"}`. Raises DeckError for input the builder cannot
+    use."""
+    from_file = Path(cards_path).name.endswith(CARD_FILE_SUFFIX)
+    try:
+        doc = _read_card_file(cards_path) if from_file \
+            else _load_card_list(cards_path)
+    except OSError as exc:
+        raise DeckError("cannot read %s: %s" % (cards_path,
+                                                 exc.strerror or exc))
+    root = _project_root()
+    record = _record_path(root, doc["record"])
+    page_relative = record[:-3] + ".html"
+    page_file = root / page_relative
+
+    previous = None
+    if page_file.is_file():
+        try:
+            previous = _stored_in(
+                page_file.read_bytes().decode("utf-8", errors="replace"),
+                page_relative)
+        except DeckError:
+            if not from_file:
+                raise
+    if from_file:
+        commit = _verified_commit(root, doc["commit"], Path(cards_path).name)
+        record_lines = _record_lines_at(root, commit, record)
+        rounds = doc["round"] - 1
+        if since is None and "since" in doc:
+            since = _verified_commit(root, doc["since"],
+                                     Path(cards_path).name)
+    else:
+        commit = _record_commit(root, record)
+        record_lines = (root / record).read_text(
+            encoding="utf-8", errors="replace").splitlines()
+        rounds = (previous or {}).get("round", 0)
+        rounds = rounds if isinstance(rounds, int) else 0
+    composed = _compose(doc, root, record, commit, record_lines, previous,
+                        since, rounds)
+    stored = composed["stored"]
+    source_file = page_file.with_name(_card_file_name(page_file.stem))
+    source_text = _render_card_file(stored, source_file.name)
 
     scratch = page_file.with_name(page_file.name + ".tmp")
-    scratch.write_bytes(page_text.encode("utf-8"))
+    source_scratch = source_file.with_name(source_file.name + ".tmp")
     try:
+        scratch.write_bytes(composed["page"].encode("utf-8"))
         report = check_page(scratch)
         if not report["problems"]:
+            source_scratch.write_bytes(source_text.encode("utf-8"))
+            os.replace(str(source_scratch), str(source_file))
             os.replace(str(scratch), str(page_file))
     finally:
-        if scratch.exists():
-            scratch.unlink()
+        for leftover in (scratch, source_scratch):
+            if leftover.exists():
+                leftover.unlink()
+    difference = composed["difference"]
+    icon_warning = composed["icon_warning"]
     return {
-        "page": page_relative, "cards": len(cards), "round": rounds + 1,
+        "page": page_relative,
+        "source": source_file.relative_to(root).as_posix(),
+        "cards": len(composed["cards"]), "round": stored["round"],
         "size": report["size"], "problems": report["problems"],
         "warnings": report["warnings"] + (
-            [icon_warning] if icon_warning else []), "commit": since,
+            [icon_warning] if icon_warning else []),
+        "commit": composed["since"],
         "since": None if difference is None else {
             k: len(difference[k]) for k in ("new", "changed", "removed")},
         "pictures": [] if difference is None else [
             (c["id"], c["headline"]) for c in difference["picture"]],
     }
+
+
+def _root_of_page(page, record, name):
+    """The project root, taken from where the page sits and the record path
+    its card file names."""
+    parts = Path(record).parts
+    resolved = page.resolve()
+    if (Path(record).is_absolute() or ".." in parts or not parts
+            or len(resolved.parents) < len(parts)):
+        raise DeckError("%s names the record %s, outside the project"
+                        % (name, record))
+    root = resolved.parents[len(parts) - 1]
+    if (root / (record[:-3] + ".html")).resolve() != resolved:
+        raise DeckError("%s names the record %s, which does not belong to "
+                        "the page %s" % (name, record, page.name))
+    return root
+
+
+def _without_icons(text):
+    """The page text without its sprite, its icon marks and its icon map: what
+    the icons look like depends on the sprite built where the page was made,
+    and the words and structure of the page do not."""
+    for markup in ICON_MARKUP:
+        text = markup.sub("", text)
+    return text
+
+
+def card_file_problems(page):
+    """The problems a page has against its card file: the file is missing or
+    malformed, or the page is not the page the file builds. A page whose
+    stored list names no source has no card file and no problems. Raises
+    OSError when the page cannot be read."""
+    page = Path(page)
+    raw_bytes = page.read_bytes()
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    found = CARDS_BLOCK.search(raw)
+    try:
+        stored = json.loads(found.group(1)) if found else None
+    except ValueError:
+        stored = None
+    if not isinstance(stored, dict) or "source" not in stored:
+        return []
+    source = _card_file_beside(page)
+    name = source.name
+    if not source.is_file():
+        return ["the page is built from %s, which is missing; restore it "
+                "from git or write it again" % name]
+    try:
+        doc = _read_card_file(source)
+    except OSError as exc:
+        return ["cannot read %s: %s" % (name, exc.strerror or exc)]
+    except DeckError as exc:
+        return [str(exc)]
+    try:
+        root = _root_of_page(page, doc["record"], name)
+        record = _record_path(root, doc["record"])
+        commit = _verified_commit(root, doc["commit"], name)
+        since = (_verified_commit(root, doc["since"], name)
+                 if "since" in doc else None)
+        composed = _compose(doc, root, record, commit,
+                            _record_lines_at(root, commit, record), None,
+                            since, doc["round"] - 1)
+    except DeckError as exc:
+        return ["%s cannot build this page: %s" % (name, exc)]
+    if _without_icons(composed["page"]) != _without_icons(
+            raw.replace("\r\n", "\n")):
+        return ["%s differs from the page %s builds (round %d); build it "
+                "again with `compass deck build %s`, after copying any change "
+                "made to the page into the card file"
+                % (page.name, name, doc["round"], source.as_posix())]
+    return []
