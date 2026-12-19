@@ -2225,7 +2225,7 @@ describe("layer: Send to Compass", () => {
     status({ state: "working", text: "Reading your notes", step: null, of: null });
     assert.equal(statusLine().getAttribute("data-state"), "working");
     const css = kit.descendants(ctx.doc.head || ctx.doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
-    assert.match(css, /\.cn-status\[data-state=working\]::before/);
+    assert.match(css, /\.cn-status\[data-state=working\] \.cn-status-mark/);
     assert.match(css, /animation:cn-spin/);
     assert.match(css, /@keyframes cn-spin/);
     status({ state: "done", text: "Ready for your review", step: null, of: null });

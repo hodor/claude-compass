@@ -27,7 +27,7 @@
 //   options.measure()  the page model above, read again on every view
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
-//   options.icons      the page's data-icons map: { note, good, bad, needs research, resolved, minimize, select } -> symbol id
+//   options.icons      the page's data-icons map: { note, good, bad, needs research, resolved, minimize, select, current, ready } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
@@ -583,8 +583,17 @@
     ".cn-row-first{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-tour{top:12px;border-color:var(--cn-accent)}",
     ".cn-status{font-weight:600}",
-    ".cn-status[data-state=working]::before{content:\"\";display:inline-block;width:.85em;height:.85em;margin-right:.5em;vertical-align:-.1em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:cn-spin .9s linear infinite}",
+    ".cn-status-mark{display:inline-flex;align-items:center;justify-content:center;width:1.1em;height:1.1em;margin-right:.5em;vertical-align:-.2em;color:var(--cn-accent)}",
+    ".cn-status-mark .cn-icon{width:100%;height:100%}",
+    ".cn-status[data-state=working] .cn-status-mark{animation:cn-spin 1.4s linear infinite}",
+    ".cn-status[data-state=done] .cn-status-mark{animation:cn-settle .7s ease-out}",
+    ".cn-status[data-state=working] .cn-status-mark:empty::before{content:\"\";width:.85em;height:.85em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}",
+    ".cn-status[data-state=done] .cn-status-mark:empty::before{content:\"\\2713\"}",
     "@keyframes cn-spin{to{transform:rotate(360deg)}}",
+    "@keyframes cn-settle{0%{transform:scale(.6);opacity:.4}60%{transform:scale(1.2);opacity:1}100%{transform:scale(1)}}",
+    ".cn-band{position:fixed;top:0;left:0;right:0;height:5px;overflow:hidden;pointer-events:none;background-color:var(--cn-accent);background-color:color-mix(in srgb,var(--cn-accent) 30%,transparent);background-image:linear-gradient(90deg,transparent 0,var(--cn-accent) 35%,#fff 50%,var(--cn-accent) 65%,transparent 100%);background-size:40% 100%;background-repeat:no-repeat;background-position:50% 0;box-shadow:0 0 10px var(--cn-accent);animation:cn-sweep 1.8s ease-in-out infinite}",
+    ".cn-band-words{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}",
+    "@keyframes cn-sweep{from{background-position:-100% 0}to{background-position:200% 0}}",
     ".cn-finished{font-weight:600}",
     ".cn-surface{position:absolute;inset:0;pointer-events:none}",
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
@@ -621,7 +630,8 @@
     ".cn-text{white-space:pre-wrap;overflow-wrap:anywhere}",
     ".cn-callout,.cn-proposal{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-accent);background:var(--cn-bg)}",
     ".cn-thread textarea{width:100%;font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-line);border-radius:6px;padding:6px 8px;resize:vertical}",
-    ".cn-actions{display:flex;flex-wrap:wrap;gap:6px}"
+    ".cn-actions{display:flex;flex-wrap:wrap;gap:6px}",
+    "@media (prefers-reduced-motion:reduce){.cn-layer .cn-band,.cn-layer .cn-status .cn-status-mark{animation:none}}"
   ].join("\n");
 
   function cloneData(value) {
@@ -1044,6 +1054,9 @@
     hintEl.setAttribute("role", "status");
     hintEl.setAttribute("aria-live", "polite");
     hintEl.hidden = true;
+    const bandEl = el("div", "cn-band");
+    bandEl.setAttribute("role", "status");
+    bandEl.appendChild(el("span", "cn-band-words", "Compass is working"));
     const finishedEl = el("span", "cn-finished", "Review finished");
     finishedEl.setAttribute("role", "status");
     finishedEl.setAttribute("aria-live", "polite");
@@ -1924,6 +1937,9 @@
 
     function renderStatus() {
       sendBtn.disabled = finished || busy();
+      if (status && status.state === "working") {
+        if (!bandEl.parentNode) layerEl.appendChild(bandEl);
+      } else bandEl.remove();
       if (!status) {
         statusEl.hidden = true;
         statusEl.textContent = "";
@@ -1937,7 +1953,11 @@
         if (status.text) text += `: ${status.text}`;
         if (status.step !== null) text += ` (step ${status.step} of ${status.of})`;
       }
-      statusEl.textContent = text;
+      const mark = el("span", "cn-status-mark");
+      mark.setAttribute("aria-hidden", "true");
+      const markIcon = iconFor(status.state === "done" ? "ready" : "current");
+      if (markIcon) mark.appendChild(markIcon);
+      statusEl.replaceChildren(mark, el("span", "cn-status-words", text));
       statusEl.setAttribute("data-state", status.state);
       statusEl.hidden = false;
     }
