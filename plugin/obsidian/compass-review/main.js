@@ -1948,8 +1948,8 @@ function pipelineFor(specPath, docs) {
 //
 // A listed `.html` page (a deck built from the record beside it) is drawn in a
 // `srcdoc` frame that runs scripts without same-origin access. The frame holds
-// the page, the note layer (`notes.js` in the plugin folder), the state of the
-// page's notes file and a small script that measures the page for the layer.
+// the page, the note layer (`notes.js` in the plugin folder) with its widgets
+// and character, the state of the page's notes file and a small script that measures the page for the layer.
 // The layer and the add-on talk through `postMessage`; the add-on writes each
 // note into `<id>.notes.<i>.json` beside the request, where `compass review`
 // reads it, and each send into `<id>.send.<n>.json`.
@@ -1958,6 +1958,9 @@ const NOTES_LAYER_FILE = "notes.js";
 // The built-in widgets, a script that adds its widget list to the page's
 // `CompassWidgets`, which the layer reads when it mounts.
 const WIDGETS_FILE = "widgets/index.js";
+// The Compass character, a script that sets the page's `CompassCharacter`, which
+// the layer reads when it mounts.
+const CHARACTER_FILE = "character.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
@@ -3248,6 +3251,11 @@ class CompassReview extends Plugin {
       layer += "\n" + (await this.app.vault.adapter.read(`${this.manifest.dir}/${WIDGETS_FILE}`));
     } catch (e) {
       console.warn(`[compass-review] the widgets ${WIDGETS_FILE} could not be read`, e);
+    }
+    try {
+      layer += "\n" + (await this.app.vault.adapter.read(`${this.manifest.dir}/${CHARACTER_FILE}`));
+    } catch (e) {
+      console.warn(`[compass-review] the character ${CHARACTER_FILE} could not be read`, e);
     }
     let saved = { notes: [], draft: "", status: null, tour: [], answers: {}, widgets: [] };
     let seenRound = 0;
