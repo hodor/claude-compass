@@ -1964,6 +1964,7 @@
     // ---- the character ----
     function characterLook() {
       if (finished) return "done";
+      if (sendPending) return "working";
       if (!status) return "waiting";
       return status.state === "working" ? "working" : "done";
     }
@@ -2004,9 +2005,7 @@
     }
 
     function speak(words) {
-      if (!character) return;
-      character.say(words);
-      placeCharacter();
+      if (character) character.say(words);
     }
 
     function doneWords() {
@@ -2580,6 +2579,8 @@
       tourSteps = [];
       if (tourActive) endTour();
       post({ type: "send", n: sends, at, notes: ids });
+      spoken = null;
+      if (character) character.dismiss();
       renderStatus();
     }
 
@@ -2772,7 +2773,7 @@
     }
     if (options.character && typeof options.character.create === "function") {
       try {
-        character = options.character.create({ doc, root: layerEl, look: characterLook() });
+        character = options.character.create({ doc, root: layerEl, look: characterLook(), onChange: placeCharacter });
       } catch (e) {
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] the character was not drawn", e);
       }

@@ -15,12 +15,13 @@
 // With the reader's reduced-motion setting on, the SMIL timeline of the figure is paused
 // and the CSS animations are off, so the figure holds still.
 //
-//   create({ doc, root, look }) -> { el, setLook(look), say(text), dismiss(), dispose() }
+//   create({ doc, root, look, onChange }) -> { el, setLook(look), say(text), dismiss(), dispose() }
 //     draws one element of class "cn-character" into `root`. It carries data-look and holds
 //     the figure (class "cn-character-art", role "img", named by look) and the message
 //     (class "cn-character-message", role "status", aria-live "polite"). The message is
 //     hidden until say(text) fills it, and a click, Enter, Space or Escape on it hides it
-//     again; the figure stays. The needle is the element with data-part="needle"; its
+//     again; the figure stays. `onChange()` is called after the message shows or hides, since the
+//     figure's box changes with it. The needle is the element with data-part="needle"; its
 //     data-heading is its heading in degrees clockwise from north when the animation starts.
 //   place({ view, size, avoid }) -> { x, y, w, h, overlap }
 //     the spot of a box `size` inside `view` ({ x, y, w, h }, x and y 0 when absent) that
@@ -400,13 +401,20 @@
       holdStill();
     }
 
+    function changed() {
+      if (typeof options.onChange === "function") options.onChange();
+    }
+
     function dismiss() {
+      if (message.hidden) return;
       message.hidden = true;
+      changed();
     }
 
     function say(text) {
       message.textContent = String(text);
       message.hidden = false;
+      changed();
     }
 
     message.addEventListener("click", dismiss);
