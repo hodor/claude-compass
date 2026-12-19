@@ -141,10 +141,16 @@ The first stdout line is always one of:
 
 The selected surface is the one `review_editor` names in the vault's
 `meta/plugin.yaml`; with no setting, the first surface ready without
-installing anything, else the first one that can be installed. It checks, and
-installs when it can, the add-on that shows requests before one is written;
-a check or install that fails prints `not configured: <why>`, with the step
-only the human can take when there is one.
+installing anything, else the first one that can be installed. The browser
+(`web`) is first in that order: a review of a document inside `.compass` opens
+in the browser unless the project names a Markdown editor; the line
+`review_prefers: markdown` in `plugin.yaml` records that a human chose it. A
+machine with no browser, even with `review_editor: web`, and a document outside `.compass`,
+which the browser cannot show, go to the first Markdown editor (Obsidian, VS
+Code, Cursor) that shows it, else print `not configured: <why>`. The selected
+surface's add-on is checked, and installed when it can be, before a request is
+written; a check or install that fails prints `not configured: <why>`, with
+the step only the human can take when there is one.
 
 The request goes to the `.compass` vault that holds the documents. A new
 request for a document already waiting withdraws the older request, several
@@ -203,12 +209,16 @@ as the top window goes to its review's bar. A start that finds a running
 service starts nothing and prints the same. The service needs a `.compass` vault (exit 1 without one)
 and no other mode, file or option except `--port`, `--detach` and `--stop`.
 
-`--editor <name>` makes `<name>` (`obsidian`, `vscode`, `cursor`, `web`) the
+`--editor <name>` makes `<name>` (`web`, `obsidian`, `vscode`, `cursor`) the
 editor the project's reviews open in: it writes or replaces the top-level
 `review_editor` line in `.compass/meta/plugin.yaml`, leaving every other line
 as it is, and prepares that editor for the project, printing one line for
-what was done. For `web` that starts the note service, and reviews then open in
-your browser as `<service address>/r/<id>/<token>`. For Obsidian that gives
+what was done. A Markdown editor (`obsidian`, `vscode`, `cursor`) also writes
+the line `review_prefers: markdown` beside it, the record that the project's
+human prefers a Markdown editor to the browser; `web` removes that line. For
+`web` that starts the note service, and reviews then open in your browser as
+`<service address>/r/<id>/<token>`; on a machine with no browser they open in
+the first Markdown editor that shows the document. For Obsidian that gives
 `.compass` a `.obsidian/` folder when no vault holds the project and installs
 and enables the plugin; Obsidian's own vault list is not edited. When Obsidian
 does not list the vault yet, the last line is the one step only the human can take: `In Obsidian: Open folder
@@ -249,7 +259,7 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
          "       compass review --tour <id> <steps.json>\n"
          "       compass review --propose-move <id> <note> <card-id>\n"
          "       compass review --install [--selected]\n"
-         "       compass review --editor <obsidian|vscode|cursor|web>\n"
+         "       compass review --editor <web|obsidian|vscode|cursor>\n"
          "       compass review --serve [--port N]\n"
          "       compass review --serve --detach [--port N]\n"
          "       compass review --serve --stop\n")

@@ -3,7 +3,11 @@
 No test starts or queries a real VS Code or Cursor: `code` and `cursor` are
 hidden from `shutil.which` unless a test installs its own lookup (as
 `test_review_vscode.py` does), so the VS Code family review surfaces read as
-not set up on every machine.
+not set up on every machine. The browser is hidden the same way: `webbrowser.get`
+raises `webbrowser.Error`, so `web.find_browser` finds none until a test
+installs its own lookup. A test that reaches the real `webbrowser.open` (or
+`open_new`, `open_new_tab`) fails at teardown, so no review opens a browser
+window.
 
 No test writes into the repository's own vault: the station log, the subagent
 capture files and the capture state are write-guarded, and a test that reaches
@@ -15,6 +19,7 @@ the real vault.
 import os
 import shutil
 import sys
+import webbrowser
 from pathlib import Path
 
 import pytest
@@ -39,6 +44,28 @@ def no_real_editors(monkeypatch):
         return real_which(cmd, *args, **kwargs)
 
     monkeypatch.setattr(shutil, "which", which)
+
+
+@pytest.fixture(autouse=True)
+def no_real_browser(monkeypatch):
+    """Hide the browser from `webbrowser.get`, and record every call of the
+    real `webbrowser.open`; a call left in the record fails the test at
+    teardown. A test that installs its own `webbrowser.open` replaces the
+    recorder for its duration."""
+    opened = []
+
+    def no_browser(*args, **kwargs):
+        raise webbrowser.Error("no browser in the test suite")
+
+    def recorded(url, *args, **kwargs):
+        opened.append(str(url))
+        return False
+
+    monkeypatch.setattr(webbrowser, "get", no_browser)
+    monkeypatch.setattr(webbrowser, "open", recorded)
+    yield opened
+    if opened:
+        pytest.fail("test reached the real webbrowser.open: " + "; ".join(opened))
 
 
 def _in_real_vault(vault_root):

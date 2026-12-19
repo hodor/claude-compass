@@ -33,9 +33,9 @@ lists the same documents, then "Next version is ready" with a link to that
 review; the page polls its own address and moves there when it sees the change.
 
 The browser is configured for a document when the document sits below a
-`.compass` vault whose `meta/plugin.yaml` names `web` as `review_editor`. The
-request's `file` is relative to the vault. Delivering a review starts the
-service when none answers and opens the review's address.
+`.compass` vault and the machine has a browser (`find_browser`), whatever
+`review_editor` says. The request's `file` is relative to the vault. Delivering
+a review starts the service when none answers and opens the review's address.
 """
 
 import html
@@ -448,17 +448,25 @@ BAR_SCRIPT = r"""
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
 
 
+def find_browser():
+    """The browser `webbrowser.get()` finds, or None on a machine with none,
+    such as a server or a container."""
+    try:
+        return webbrowser.get()
+    except webbrowser.Error:
+        return None
+
+
 def configuration(document):
     """`({"root", "file_root"}, None)` when `document` sits below a `.compass`
-    vault that names `web` as its `review_editor`, else `(None, reason)`. `root`
-    is the folder holding the vault; `file_root` is the vault itself, which the
+    vault and the machine has a browser, else `(None, reason)`. `root` is the
+    folder holding the vault; `file_root` is the vault itself, which the
     request's `file` names are relative to."""
     root = vscode.vault_folder(document)
     if root is None:
         return None, f"no .compass vault contains {document}"
-    named = reviewlib.review_editor(root / ".compass")
-    if named != NAME:
-        return None, "the browser opens reviews only when review_editor names web"
+    if not find_browser():
+        return None, "this machine has no browser"
     return {"root": root, "file_root": root / ".compass"}, None
 
 
