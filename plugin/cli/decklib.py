@@ -67,7 +67,8 @@ SHORTHAND = re.compile(r"(?<![\w-])(?:[A-Z]{1,3}\d{1,3}|[A-Z]{2,6})(?![\w-])")
 SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
 GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
 INLINE_CODE = re.compile(r"`[^`]*`")
-GUESS_LABEL = "Guess"
+WAITING_LABEL = "Waiting on you"
+WAITING_MEANING = "waiting on you"
 QUESTION_CHOICES = ("Yes", "No", "Not sure")
 GUESS_CHOICES = ("Right", "Wrong", "Not sure")
 GUESS_RECOMMENDED = "Right"
@@ -341,6 +342,14 @@ def _is_hidden(attrs):
     return False
 
 
+def _is_icon_mark(attrs, classes):
+    """True for a drawn icon of the icon set: an `svg` with the class `icon`
+    that is hidden from assistive technology. It decorates a word and is not a
+    card's picture."""
+    return "icon" in classes and (
+        (attrs.get("aria-hidden") or "").strip().lower() == "true")
+
+
 def _is_styled_away(attrs):
     """True when the element's own style or presentation attributes remove it
     from view (aria-hidden leaves it visible)."""
@@ -590,7 +599,7 @@ class _PageParser(HTMLParser):
             card.ids.append(identifier)
         self._note_answer(card, tag, attrs)
         if tag == "svg":
-            if self._svg_depth == 0:
+            if self._svg_depth == 0 and not _is_icon_mark(attrs, classes):
                 self._picture = _Picture("svg", attrs, line)
                 card.pictures.append(self._picture)
             self._svg_depth += 1
@@ -1214,8 +1223,9 @@ def _note_of(card):
 
 def _guess_is_marked(shown, first_text, marked):
     """True when the first slide shows the record line's sentence and holds an
-    element marked as a guess carrying the guess's words (a bare `[guess]`
-    needs an element carrying only the label). The element is used up."""
+    element marked as an unchecked point carrying the point's words (a bare
+    `[guess]` needs an element carrying only the "Waiting on you" label). The
+    element is used up."""
     found = GUESS_IN_TEXT.search(shown)
     if not found:
         return False
@@ -1227,7 +1237,7 @@ def _guess_is_marked(shown, first_text, marked):
     words = " ".join((found.group(1) or "").split()).lower()
     for held in marked:
         text = held.lower()
-        if (words and words in text) or (not words and text == GUESS_LABEL.lower()):
+        if (words and words in text) or (not words and text == WAITING_LABEL.lower()):
             marked.remove(held)
             return True
     return False
@@ -1695,18 +1705,30 @@ def guess_record_line(record_lines, numbers, words):
     return None
 
 
-def _render_words(text, more=None):
+def _render_record_line(line):
+    """A record line as a reader sees it: each `[guess: words]` marker reads
+    `(Waiting on you: words)`, a bare `[guess]` reads `(Waiting on you)`."""
+    def show(found):
+        words = " ".join((found.group(1) or "").split())
+        return "(%s%s)" % (WAITING_LABEL, ": " + words if words else "")
+    return GUESS_IN_TEXT.sub(show, line)
+
+
+def _render_words(text, more=None, icon_name=None):
     """Escaped text; each `[guess: words]` of the record becomes its own marked
-    element with the word "Guess" and the guess's words. `more(words)` gives
-    the full record line the guess came from, carried in `data-more`."""
+    element with the "waiting on you" icon (when `icon_name` names one), the
+    words "Waiting on you" and the point's words. `more(words)` gives the full
+    record line the point came from, carried in `data-more`."""
     out, last = [], 0
+    icon = _icon(icon_name, WAITING_MEANING) if icon_name else ""
     for found in GUESS_IN_TEXT.finditer(text):
         out.append(html.escape(text[last:found.start()]))
         words = " ".join((found.group(1) or "").split())
         line = more(words) if more else None
         attr = ' data-more="%s"' % html.escape(line, quote=True) if line else ""
-        out.append('<span class="guess"%s><strong>%s</strong>%s</span>' % (
-            attr, GUESS_LABEL, " " + html.escape(words) if words else ""))
+        out.append('<span class="guess"%s><strong>%s%s</strong>%s</span>' % (
+            attr, icon, WAITING_LABEL,
+            " " + html.escape(words) if words else ""))
         last = found.end()
     out.append(html.escape(text[last:]))
     return "".join(out)
@@ -1754,11 +1776,12 @@ def _guesses_of(item):
             for found in GUESS_IN_TEXT.finditer(text)]
 
 
-def _render_text(item, more=None):
+def _render_text(item, more=None, icon_name=None):
     if isinstance(item, dict):
         return "<p><strong>%s</strong> %s</p>" % (
-            html.escape(item["label"]), _render_words(item["text"], more))
-    return "<p>%s</p>" % _render_words(item, more)
+            html.escape(item["label"]),
+            _render_words(item["text"], more, icon_name))
+    return "<p>%s</p>" % _render_words(item, more, icon_name)
 
 
 def _render_decide(headline):
@@ -1772,7 +1795,7 @@ def _render_decide(headline):
             % (DECIDE_LABEL, html.escape(question)))
 
 
-def _render_card(card, stem, commit, mark, record_lines=()):
+def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
     attrs = ['data-card-id="%s"' % html.escape(card["id"], quote=True),
              'data-part="%s"' % card["part"]]
     if card.get("lines"):
@@ -1795,15 +1818,16 @@ def _render_card(card, stem, commit, mark, record_lines=()):
         numbers = None
 
     def more(words):
-        return guess_record_line(record_lines, numbers, words)
+        line = guess_record_line(record_lines, numbers, words)
+        return _render_record_line(line) if line else None
     guess_number = 0
     for item in card.get("text", []):
-        parts.append(_render_text(item, more))
+        parts.append(_render_text(item, more, icon_name))
         for words in _guesses_of(item):
             guess_number += 1
             parts.append(_render_answer(
                 _guess_answer_id(card["id"], guess_number), words,
-                "Is this guess right?", GUESS_CHOICES, GUESS_CHOICES,
+                "Is this right?", GUESS_CHOICES, GUESS_CHOICES,
                 GUESS_RECOMMENDED))
     if card["part"] == "question":
         parts.append(_render_answer(
@@ -2040,7 +2064,7 @@ def build_page(cards_path, since=None):
         slide.append('<p class="kicker">%s%s</p>' % (
             _icon(icon_name, card["part"]), PART_WORDS[card["part"]]))
         slide.append(_render_card(card, stem, commit, marks.get(card["id"]),
-                                  record_lines))
+                                  record_lines, icon_name))
         slide.append("</section>")
         slides.append("\n".join(slide))
         nav.append((slide_of[card["id"]], card["part"], card["headline"]))

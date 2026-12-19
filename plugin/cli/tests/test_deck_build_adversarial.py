@@ -153,9 +153,9 @@ def test_the_slide_list_needs_no_scrollbar_to_reach_slide_thirty(
 def test_a_guess_is_a_marked_element_with_its_words_and_never_bracket_text(
         starting_page):
     """Adversarial where: a record line `[guess: the disk was idle]` reaches
-    the page as the raw bracket text, or the guess is an unmarked paragraph
-    with no visible "Guess" word, so the human cannot tell a guess from a
-    finding."""
+    the page as the raw bracket text, or the point is an unmarked paragraph
+    with no visible "Waiting on you" word, so the human cannot tell a point
+    the agent did not check from a finding."""
     run, tree = starting_page["run"], starting_page["tree"]
     assert run.code == 0, run.out
     assert "[guess" not in visible_text(tree).lower(), visible_text(tree)
@@ -163,7 +163,7 @@ def test_a_guess_is_a_marked_element_with_its_words_and_never_bracket_text(
     marked = nodes_with_class_part(first, "guess")
     assert len(marked) == 2, [m.attrs for m in marked]
     for node in marked:
-        assert re.search(r"\bguess\b", node.text(), re.I), node.text()
+        assert re.search(r"\bwaiting on you\b", node.text(), re.I), node.text()
     assert any("the disk was idle" in n.text() for n in marked)
     assert "The flat layout read 400 files in 12 seconds." in squeeze(
         first.text())
