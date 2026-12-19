@@ -1,13 +1,15 @@
 """Tests for the text that runs the approval loop of a spec, plan or research
 document: the review rule sends the document to the human for review and each verdict
-button has a stated result; the plain-text walkthrough and the
-`AskUserQuestion` gates hold where no review surface is configured.
+button has a stated result; the terminal says one line while the review waits;
+the plain-text walkthrough and the `AskUserQuestion` gates hold where no review
+surface is configured.
 
 Adversarial themes: a chat walkthrough that stays unconditional ahead of the
-review branch, a research axes gate with no review-surface branch, a review
-rule that sends the files without committing them first, a Needs changes press
-that never returns a next version, an Approve press with no stated result, and
-an edit that grows an always-loaded file."""
+review branch, a research axes gate with no review-surface branch, a terminal
+line that omits the title, id or commit, a Needs changes press that never
+opens the returned document with a "Since your last review" box, a "You
+decide" box that stays in an approved file, a review rule that sends the files
+without committing them first, and an edit that grows an always-loaded file."""
 
 import re
 import unittest
@@ -155,6 +157,37 @@ class ApprovalLoopTextTest(unittest.TestCase):
             has_block(read(PIPELINE), r"press approve", r"does the work that follows"),
             "the rule does not say an Approve press has the agent do the work that follows",
         )
+
+    def test_a_needs_changes_press_returns_a_document_opening_with_since_your_last_review(self):
+        """Adversarial where: a revised document goes back for review with no
+        change list at the top, so the human re-reads the whole document to
+        find what moved."""
+        self.assertTrue(
+            has_block(read(PIPELINE), r"press needs changes", r"your notes and your edits", r"\"since your last review\" box that lists each change"),
+            "the rule does not open a returned document with the Since your last review box",
+        )
+
+    def test_the_you_decide_box_leaves_the_file_at_approval(self):
+        """Adversarial where: nothing in the approval text removes the
+        "You decide" box, so an approved file keeps asking a question it has
+        already been answered."""
+        self.assertTrue(
+            has_block(read(PIPELINE), r"press approve, the agent removes the \"you decide\" box from the document"),
+            "the rule does not remove the box at approval",
+        )
+
+    def test_the_terminal_line_names_title_id_and_commit_and_nothing_else(self):
+        """Adversarial where: the one terminal line names the document only by
+        file name, or omits the commit, or the agent writes more or asks a
+        question there, so the human cannot match the review to the version he
+        is asked about."""
+        body = read(PIPELINE).split("**Review in a visual surface.**", 1)[1].split("\n\n", 1)[0]
+        match = re.search(r"writes one line in the terminal: ([^.]*)\. It writes nothing else there and asks you nothing there", body)
+        self.assertIsNotNone(match, "the review rule states no one-line terminal message")
+        clause = match.group(1).lower()
+        self.assertIn("title", clause)
+        self.assertRegex(clause, r"\bid\b")
+        self.assertIn("commit", clause)
 
     def test_the_rule_commits_the_record_and_the_page_before_sending_them(self):
         """Adversarial where: the review rule sends the files without a commit,

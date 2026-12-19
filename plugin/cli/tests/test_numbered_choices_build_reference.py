@@ -107,7 +107,8 @@ class BuildReferenceTest(unittest.TestCase):
         paragraph above describes"; an insertion or reorder between the two
         paragraphs makes "above" name a different paragraph. The review
         paragraph's own text (the send for review, the verdict presses, the
-        outside-`.compass` case) must also survive the edit untouched."""
+        outside-`.compass` case, the `not configured` fallback, the cancel
+        and the foreground host) must also survive the edit untouched."""
         paras = paragraphs(section(PIPELINE.read_text(encoding="utf-8"), ASK_HEADING))
         ask_index = next(
             i
@@ -122,6 +123,9 @@ class BuildReferenceTest(unittest.TestCase):
             "when you press approve, the agent does the work that follows.",
             "when you press needs changes, the agent changes the document and sends you the next version.",
             "a document outside `.compass` goes to your markdown editor.",
+            "when no review page can open (`not configured`), the agent asks you in the terminal with numbered options",
+            "the agent runs `compass review --cancel <id>` and takes that reply as your answer",
+            "a host that cannot wake the agent in the background runs the command in the foreground.",
         ):
             with self.subTest(clause=needle[:40]):
                 self.assertIn(needle, low)

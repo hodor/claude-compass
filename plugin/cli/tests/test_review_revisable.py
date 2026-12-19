@@ -263,8 +263,8 @@ class NewerRequest(Revisable):
 class Docs(Revisable):
     def test_the_contract_and_the_rule_name_the_close(self):
         """Adversarial where: the protocol omits the flag, the marker or the
-        24 hours, or the rule never tells the agent that pressing Done
-        approves and closes the review."""
+        24 hours, or the rule never tells the agent to wait for `closed` and
+        to close the review, or that pressing Done approves and closes it."""
         from pathlib import Path
         from commands import review as module
         for text in ('"revisable": true', "<id>.closed", "24 hours"):
@@ -275,6 +275,10 @@ class Docs(Revisable):
             encoding="utf-8")
         paragraph = next(line for line in rule.splitlines() if line.startswith("**Review in a visual surface.**"))
         self.assertIn("When you press Done, the review is approved and closed.", paragraph)
+        self.assertIn("running until it prints `closed <id>`", paragraph)
+        self.assertIn("`compass review --close <id>` when the work your answer started is committed", paragraph)
+        self.assertIn("A new review of a document closes the older answered review of it.", paragraph)
+        self.assertIn("A review you have not answered stays open, for days if necessary.", paragraph)
 
 
 if __name__ == "__main__":

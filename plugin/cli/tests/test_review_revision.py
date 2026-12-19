@@ -238,13 +238,16 @@ class WaitHandsRevisionsOn(Revisions):
 class RuleText(Revisions):
     def test_the_pipeline_rule_waits_again_after_a_note_and_acts_on_each_verdict_button(self):
         """Adversarial where: the review rule an agent follows lets it stop
-        waiting after it answers the notes, or says nothing of what an Approve
-        or a Needs changes press asks of it."""
+        waiting before the review closes, or says nothing of what a changed
+        answer, an Approve or a Needs changes press asks of it."""
         from pathlib import Path
         rule = (Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md").read_text(
             encoding="utf-8")
         paragraph = next(line for line in rule.splitlines() if line.startswith("**Review in a visual surface.**"))
         self.assertIn("the agent answers each note on the page and waits again", paragraph)
+        self.assertIn("You can change any answer until the review closes.", paragraph)
+        self.assertIn("The agent keeps `compass review --wait <id>` running until it prints `closed <id>`.", paragraph)
+        self.assertIn("A line `revised <file>: <old> -> <new>` is your new answer for that document.", paragraph)
         self.assertIn("When you press Approve, the agent does the work that follows.", paragraph)
         self.assertIn("When you press Needs changes, the agent changes the document and sends you the next version.",
                       paragraph)
