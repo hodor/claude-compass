@@ -10,5 +10,6 @@ module a task needs and import it:
 
 Modules:
 
+- anim: Ready-to-embed CSS and SMIL animations for review pages, no library.
 - shot: Page screenshots from one shared headless browser.
 """
