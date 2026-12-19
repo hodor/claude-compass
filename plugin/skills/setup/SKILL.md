@@ -15,7 +15,7 @@ Sets up Compass in a project for the first time:
 2. Installs agents, rules, skills, and the compass CLI from the plugin to `.claude/`.
 3. Configures hooks and permissions.
 4. Creates the `.compass/` vault, and a git repository with a first commit when the project has none.
-5. Asks which editor reviews open in and sets it up.
+5. Asks where reviews open and sets it up.
 6. Proposes CLAUDE.md additions - human approves before any write.
 7. Kicks off vision capture for new projects.
 
@@ -303,11 +303,18 @@ Show the draft, then ask through `AskUserQuestion`, exactly one question per cal
 
 Never put several questions in one message or one call. Write only after approval.
 
-### 4b. Choose the review editor
+### 4b. Choose where reviews open
 
-Every document the human is asked to judge opens in one editor. Ask once, through `AskUserQuestion`, exactly one question per call: "Which editor should reviews open in?" The options are the editors that can work: Obsidian always, VS Code when `code` is on the PATH, Cursor when `cursor` is on the PATH. The recommended option comes first, labelled "(Recommended)": Obsidian when the project already has a `.obsidian/` folder or the human has named it, otherwise the first of VS Code and Cursor that is on the PATH, otherwise Obsidian. Each option is one short line saying what choosing it does; "Other" stays open for free text.
+Every document the human is asked to judge opens in one place. Ask once, through `AskUserQuestion`, exactly one question per call: "Where should reviews open?" The browser comes first and carries "(Recommended)"; the editors follow, each one short line saying what choosing it does; "Other" stays open for free text.
 
-Then run the answer (`obsidian`, `vscode` or `cursor`):
+- **Your browser (Recommended):** opens reviews on a page in your browser, where you can answer and edit; runs `compass review --editor web`.
+- **Obsidian:** opens reviews in Obsidian and is your preference for this project.
+- **VS Code:** opens reviews in VS Code and is your preference for this project; offered when `code` is on the PATH.
+- **Cursor:** opens reviews in Cursor and is your preference for this project; offered when `cursor` is on the PATH.
+
+`markdown_editor` is left unset; unset, the Open control on a review page uses Obsidian for an Obsidian vault, else VS Code, else the system's own app for Markdown files. `/compass:setup migrate` asks the same question, and a project that already holds `review_prefers: markdown` in plugin.yaml shows its editor first.
+
+Then run the answer (`web`, `obsidian`, `vscode` or `cursor`):
 
 ```bash
 if command -v python3 >/dev/null 2>&1; then
@@ -317,7 +324,7 @@ else
 fi
 ```
 
-It writes `review_editor` into `.compass/meta/plugin.yaml` and installs the add-on. For Obsidian it also creates `.compass/.obsidian/` when no vault holds the project and enables the plugin. When its last line is a step for the human ("In Obsidian: Open folder as vault, ..."), give it to the human as it is: Obsidian lists a vault only after he opens it once, and Compass does not edit Obsidian's own vault list.
+It writes `review_editor` into `.compass/meta/plugin.yaml`, with `review_prefers: markdown` beside it for an editor, and installs what the choice needs. For Obsidian it also creates `.compass/.obsidian/` when no vault holds the project and enables the plugin. When its last line is a step for the human ("In Obsidian: Open folder as vault, ..."), give it to the human as it is: Obsidian lists a vault only after he opens it once, and Compass does not edit Obsidian's own vault list.
 
 ### 5. Verify with `compass doctor`
 
