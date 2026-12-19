@@ -312,7 +312,7 @@ Every document the human is asked to judge opens in one place. Ask once, through
 - **VS Code:** opens reviews in VS Code and is your preference for this project; offered when `code` is on the PATH.
 - **Cursor:** opens reviews in Cursor and is your preference for this project; offered when `cursor` is on the PATH.
 
-`markdown_editor` is left unset; unset, the Open control on a review page uses Obsidian for an Obsidian vault, else VS Code, else the system's own app for Markdown files. `/compass:setup migrate` asks the same question, and a project that already holds `review_prefers: markdown` in plugin.yaml shows its editor first.
+Leave `markdown_editor` unset: the Open control on a review page then uses Obsidian for an Obsidian vault, else VS Code, else the system's own app for Markdown files. `/compass:setup migrate` asks the same question, and a project that already holds `review_prefers: markdown` in plugin.yaml shows its editor first.
 
 Then run the answer (`web`, `obsidian`, `vscode` or `cursor`):
 

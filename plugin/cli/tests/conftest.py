@@ -64,15 +64,15 @@ def no_real_browser(monkeypatch):
     recorder for its duration."""
     opened = []
 
-    def no_browser(*args, **kwargs):
+    def refuse_browser(*args, **kwargs):
         raise webbrowser.Error("no browser in the test suite")
 
-    def recorded(url, *args, **kwargs):
+    def record_open(url, *args, **kwargs):
         opened.append(str(url))
         return False
 
-    monkeypatch.setattr(webbrowser, "get", no_browser)
-    monkeypatch.setattr(webbrowser, "open", recorded)
+    monkeypatch.setattr(webbrowser, "get", refuse_browser)
+    monkeypatch.setattr(webbrowser, "open", record_open)
     yield opened
     if opened:
         pytest.fail("test reached the real webbrowser.open: " + "; ".join(opened))
