@@ -199,3 +199,30 @@ class UncomparableBase(EditProject):
         self.assertIn(status, (400, 409))
         self.untouched(before_files, before)
         self.assertEqual(self.save(0, OTHER_TEXT, self.loaded_hash(0))[0], 200)
+
+
+class HardLinkedRecord(EditProject):
+    def test_a_save_of_a_hard_linked_record_shows_in_every_name_and_leaves_no_backup(
+        self,
+    ):
+        """Adversarial where: the save replaces one name with a new file so
+        the other name of the same record keeps showing the old text, or the
+        in-place write leaves its backup sibling behind after a good save, or a
+        longer old text keeps its tail after a shorter new one."""
+        twin = self.doc.with_name("SPEC-001-twin.md")
+        try:
+            os.link(self.doc, twin)
+        except OSError:
+            self.skipTest("hard links are not available here")
+        self.start(self.doc)
+        before_names = sorted(p.name for p in self.doc.parent.iterdir())
+        shorter = "short\n"
+        self.assertLess(len(shorter), len(self.record_bytes()))
+        status, answer = self.save(0, shorter, self.loaded_hash(0))
+        self.assertEqual(status, 200)
+        self.assertEqual(twin.read_bytes(), shorter.encode("utf-8"))
+        self.assertEqual(self.record_bytes(), shorter.encode("utf-8"))
+        self.assertEqual(answer["hash"], sha(shorter.encode("utf-8")))
+        self.assertEqual(
+            sorted(p.name for p in self.doc.parent.iterdir()), before_names
+        )
