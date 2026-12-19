@@ -14,8 +14,8 @@ One review service answers every test that only needs a running service:
 `shared_review_service` starts a `reviewserve.Service` on one port the first
 time a test asks and stops it when the run ends. A test attaches its project's
 `.compass` folder to it with `attach`, which gives that project its own
-secret and `serve.json` and empties the page sessions, and detaches at the
-end of the test. A test of starting, stopping, port search or detaching starts
+secret and `serve.json` and clears every page, viewer and landing of an
+earlier test, and detaches at the end of the test. A test of starting, stopping, port search or detaching starts
 a service of its own.
 
 No test writes into the repository's own vault: the station log, the subagent
@@ -26,7 +26,6 @@ the real vault.
 """
 
 import os
-import secrets
 import shutil
 import sys
 import tempfile
@@ -134,6 +133,9 @@ class SharedReviewService:
     """The run's one `reviewserve.Service`. It binds on the first `attach` and
     never idles out; `close` ends it."""
 
+    RUNTIME_FIELDS = frozenset({"port", "idle_seconds", "halted", "connections", "httpd", "thread", "lock",
+                                "entered", "stopped", "begun"})
+
     def __init__(self, home):
         self.home = Path(home)
         self.service = None
@@ -145,31 +147,35 @@ class SharedReviewService:
     def attach(self, compass_vault):
         """Serve the project whose `.compass` folder is `compass_vault`: the
         service answers for that vault with the secret its `serve.json` holds,
-        or a new one, and keeps no page session of an earlier test."""
+        or a new one, and keeps none of the page, viewer or landing state of an
+        earlier test."""
         import reviewserve
 
         if not self.is_running():
             self.service = reviewserve.Service(self.home, port=0, idle_seconds=None)
             self.service.start()
+        self.point_at(compass_vault)
         service = self.service
-        held = reviewserve.read_info(compass_vault)
-        secret = held["secret"] if held else secrets.token_urlsafe(32)
-        with service.lock:
-            service.vault = Path(compass_vault)
-            service.secret = secret
-            service.pages = {}
-        reviewserve.write_info(compass_vault, {"port": service.port, "pid": os.getpid(), "secret": secret})
+        reviewserve.write_info(compass_vault, {"port": service.port, "pid": os.getpid(), "secret": service.secret})
         return service
+
+    def point_at(self, compass_vault):
+        """Give the service the state a new `Service` for `compass_vault` holds
+        in every field that belongs to a project; the port, the lock, the
+        thread and the lifecycle flags stay."""
+        import reviewserve
+
+        fresh = reviewserve.Service(compass_vault)
+        with self.service.lock:
+            for name, value in vars(fresh).items():
+                if name not in self.RUNTIME_FIELDS:
+                    setattr(self.service, name, value)
 
     def release(self):
         """Point the service back at its own folder, so no later request reaches
         the project of a finished test."""
-        service = self.service
-        if service is None:
-            return
-        with service.lock:
-            service.vault = self.home
-            service.pages = {}
+        if self.service is not None:
+            self.point_at(self.home)
 
     def close(self):
         if self.service is not None:
