@@ -6411,3 +6411,281 @@ describe("layer: note and mark controls are made by the registered factories", (
     assert.equal(modeButton(ctx, "bad").getAttribute("aria-pressed"), "false");
   });
 });
+
+// ======================================================================
+// TASK-691: select any element of the page to note it
+// ======================================================================
+//
+// DOM and model contract the tests read:
+//   control   a `button` in the toolbar named exactly "Select", aria-pressed "false" or
+//             "true", drawn with a `use` of the icon map's `select` symbol before its label.
+//   outline   one element with the class "cn-outline", visible while select mode is on and
+//             an element lies under the pointer, with style left, top, width and height
+//             in pixels equal to the outlined element's box. Absent or hidden otherwise.
+//   pointer   `pointermove`, `pointerdown`, `pointerup` and `click` events on the
+//             element with the class "cn-surface", carrying clientX and clientY.
+//   keys      `keydown` events (ArrowUp, ArrowDown, Enter, Escape) on that surface.
+//   model     a card may hold `blocks: [{ start, end, box }]`, text blocks with no id of
+//             their own, `start` and `end` offsets into the card's text. The candidates
+//             at a point are the cards of the slide in view, their blocks and their
+//             elements; the one with the smallest box that holds the point is outlined.
+//             The parent of a candidate is the smallest candidate whose box holds it
+//             entirely; Down returns along the path Up took.
+//   result    a click or Enter makes a note whose anchor equals the anchor a drawn
+//             area equal to the element's whole box makes; select mode then ends.
+describe("select mode: any element of the page can be noted", () => {
+  const SELECT_ICON = "ic-select-91";
+  const BLOCK_A = { x: 0, y: 10, w: 224, h: 50 };
+  const BLOCK_B = { x: 232, y: 10, w: 280, h: 50 };
+  const NODE_A = { x: 40, y: 540, w: 100, h: 50 };
+  const NODE_B = { x: 200, y: 540, w: 100, h: 50 };
+  const IN_NODE_B = { x: 210, y: 550 };
+  const CARD_C1 = { x: 0, y: 0, w: 700, h: 400 };
+  const CARD_C2 = { x: 0, y: 420, w: 700, h: 400 };
+  const PIC = { x: 20, y: 520, w: 400, h: 200 };
+  const IN_NODE_A = { x: 50, y: 550 };
+  const IN_PIC_ONLY = { x: 300, y: 640 };
+  const IN_C2_ONLY = { x: 500, y: 600 };
+  const IN_BLOCK_A = { x: 50, y: 30 };
+  const IN_BLOCK_B = { x: 300, y: 30 };
+  const BETWEEN_BLOCKS = { x: 228, y: 30 };
+  const IN_C1_ONLY = { x: 600, y: 300 };
+
+  function selectPage() {
+    const page = layerPage();
+    const c1 = cardOf(page, "c1");
+    c1.blocks = [{ start: 0, end: 28, box: { ...BLOCK_A } }, { start: 29, end: 64, box: { ...BLOCK_B } }];
+    return page;
+  }
+  function startSelect(page) {
+    return startLayer({ page: page || selectPage(), options: { icons: { ...ICONS, select: SELECT_ICON } } });
+  }
+  const selectButton = (ctx) => buttonNamed(ctx, /^Select$/);
+  const hover = (ctx, p) => surfaceOf(ctx).dispatchEvent({ type: "pointermove", bubbles: true, pointerId: 1, clientX: p.x, clientY: p.y });
+  function clickAt(ctx, p) {
+    const base = { bubbles: true, pointerId: 1, clientX: p.x, clientY: p.y, button: 0 };
+    surfaceOf(ctx).dispatchEvent({ ...base, type: "pointermove" });
+    surfaceOf(ctx).dispatchEvent({ ...base, type: "pointerdown" });
+    surfaceOf(ctx).dispatchEvent({ ...base, type: "pointerup" });
+    surfaceOf(ctx).dispatchEvent({ ...base, type: "click" });
+  }
+  const press = (ctx, name) => kit.key(surfaceOf(ctx), name);
+  const outlineOf = (ctx) => everything(ctx).find((e) => /(^|\s)cn-outline(\s|$)/.test(e.getAttribute("class") || "") && !kit.isHidden(e)) || null;
+  const outlineBox = (el) => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), w: parseFloat(el.style.width), h: parseFloat(el.style.height) });
+  const onlyBadge = (ctx) => { assert.equal(badges(ctx).length, 1, "one note was expected"); return badges(ctx)[0].getAttribute("data-note-id"); };
+  // The anchor a drawn area makes in a fresh layer on the same page.
+  function drawnAnchor(cardId, area, kind = "note") {
+    const ctx = startSelect();
+    return JSON.stringify(savedNote(ctx, writeNote(ctx, cardId, area, "x", kind)).anchor);
+  }
+  const boxOf = (page, cardId, elementId) => {
+    const card = cardOf(page, cardId);
+    return elementId ? card.elements.find((e) => e.id === elementId).box : card.box;
+  };
+
+  it("offers Select as a named toggle button with its icon and label", () => {
+    /** Adversarial where: the control is an icon alone with no name, aria-pressed is missing or stuck
+     *  after a second press, the icon is a mark of the layer's own instead of the page's `select`
+     *  symbol, or a page whose icon map has no `select` draws a use of `#undefined`. */
+    const ctx = startSelect();
+    addSprite(ctx, [...Object.values(ICONS), SELECT_ICON]);
+    const button = selectButton(ctx);
+    assert.ok(nlBar(ctx).contains(button), "Select sits in the toolbar");
+    assert.equal(button.getAttribute("aria-pressed"), "false");
+    assert.deepEqual(kit.descendants(button).filter((e) => e.localName === "use").map(kit.useId), [SELECT_ICON]);
+    assert.ok(kit.visibleText(button).includes("Select"), "the label is shown beside the icon");
+    button.click();
+    assert.equal(selectButton(ctx).getAttribute("aria-pressed"), "true");
+    selectButton(ctx).click();
+    assert.equal(selectButton(ctx).getAttribute("aria-pressed"), "false");
+    const bare = startLayer({ page: selectPage(), options: { icons: ICONS } });
+    assert.equal(kit.descendants(selectButton(bare)).filter((e) => e.localName === "use").length, 0, "a use of a symbol the map does not name");
+  });
+
+  it("outlines the smallest element under the pointer, and nothing when select mode is off or nothing is selectable there", () => {
+    /** Adversarial where: the outline takes the first candidate in the list instead of the smallest, a
+     *  node is outlined as its picture or its card, a text block with no id is skipped, the gap between two
+     *  blocks is given to a block, a card of a slide that is not in view is outlined, or the outline
+     *  follows the pointer with select mode off. */
+    const rows = [
+      { name: "a diagram node inside a picture inside a card", at: IN_NODE_A, box: NODE_A },
+      { name: "the picture outside both nodes", at: IN_PIC_ONLY, box: PIC },
+      { name: "the card outside its picture", at: IN_C2_ONLY, box: CARD_C2 },
+      { name: "a text block with no id", at: IN_BLOCK_A, box: BLOCK_A },
+      { name: "the next text block", at: IN_BLOCK_B, box: BLOCK_B },
+      { name: "the gap between two text blocks is the card", at: BETWEEN_BLOCKS, box: CARD_C1 },
+      { name: "the card outside its blocks", at: IN_C1_ONLY, box: CARD_C1 },
+    ];
+    const ctx = startSelect();
+    hover(ctx, IN_NODE_A);
+    assert.equal(outlineOf(ctx), null, "an outline with select mode off");
+    selectButton(ctx).click();
+    for (const row of rows) {
+      hover(ctx, row.at);
+      const outline = outlineOf(ctx);
+      assert.ok(outline, `${row.name}: no outline`);
+      closeBox(outlineBox(outline), row.box, row.name);
+    }
+    for (const [name, at] of [["empty space", { x: 900, y: 10 }], ["a card of a slide that is not in view", { x: 50, y: 950 }]]) {
+      hover(ctx, at);
+      assert.equal(outlineOf(ctx), null, name);
+    }
+  });
+
+  it("moves the outline to the parent with Up and back to the child with Down, and stops at the card and at the leaf", () => {
+    /** Adversarial where: Up from a node jumps to the card and skips the picture, Down goes to the first
+     *  child in the list instead of the one Up came from, Up at the card leaves the page or throws, Down
+     *  at the smallest element moves on, or a key press makes a note. */
+    const ctx = startSelect();
+    selectButton(ctx).click();
+    hover(ctx, IN_NODE_A);
+    const seen = (label, box) => closeBox(outlineBox(outlineOf(ctx)), box, label);
+    press(ctx, "ArrowUp");
+    seen("parent of the node", PIC);
+    press(ctx, "ArrowUp");
+    seen("parent of the picture", CARD_C2);
+    press(ctx, "ArrowUp");
+    seen("Up at the card", CARD_C2);
+    press(ctx, "ArrowDown");
+    seen("child of the card", PIC);
+    press(ctx, "ArrowDown");
+    seen("child of the picture is the node Up came from", NODE_A);
+    press(ctx, "ArrowDown");
+    seen("Down at the leaf", NODE_A);
+    hover(ctx, IN_NODE_B);
+    seen("a new pointer position starts again at the smallest element", NODE_B);
+    press(ctx, "ArrowUp");
+    press(ctx, "ArrowDown");
+    seen("Up then Down under node b", NODE_B);
+    assert.equal(badges(ctx).length, 0, "an arrow key made a note");
+  });
+
+  it("makes a note on the whole clicked element, anchored as a drawn area over it is, and ends select mode", () => {
+    /** Adversarial where: the note anchors to the card when the click was on a node, takes the pointer's
+     *  point as a tiny area instead of the element's whole box, drops the quote of a block with no id,
+     *  records a block by its place in the card with no quote, ignores the kind chosen, or leaves select
+     *  mode on so the next click makes a second note. */
+    const rows = [
+      { name: "a diagram node", at: IN_NODE_A, cardId: "c2", elementId: "node-a", whole: boxOf(selectPage(), "c2", "node-a") },
+      { name: "a picture", at: IN_PIC_ONLY, cardId: "c2", elementId: "pic", whole: boxOf(selectPage(), "c2", "pic") },
+      { name: "a text block with no id", at: IN_BLOCK_A, cardId: "c1", elementId: null, whole: BLOCK_A, quote: "p99 target looks too low" },
+      { name: "the second text block", at: IN_BLOCK_B, cardId: "c1", elementId: null, whole: BLOCK_B, quote: "checkout during the sale window" },
+      { name: "a card", at: IN_C1_ONLY, cardId: "c1", elementId: null, whole: CARD_C1 },
+    ];
+    for (const row of rows) {
+      const ctx = startSelect();
+      selectButton(ctx).click();
+      clickAt(ctx, row.at);
+      const anchor = savedNote(ctx, onlyBadge(ctx)).anchor;
+      assert.equal(anchor.card_id, row.cardId, row.name);
+      assert.equal(anchor.element_id ?? null, row.elementId, row.name);
+      assert.equal(JSON.stringify(anchor), drawnAnchor(row.cardId, row.whole), `${row.name}: not the anchor of a drawn area over the whole element`);
+      if (row.quote) assert.ok(anchor.quote.includes(row.quote), `${row.name}: quote ${JSON.stringify(anchor.quote)}`);
+      assert.equal(selectButton(ctx).getAttribute("aria-pressed"), "false", `${row.name}: select mode stayed on`);
+      assert.equal(outlineOf(ctx), null, `${row.name}: the outline stayed`);
+      clickAt(ctx, IN_C1_ONLY);
+      assert.equal(badges(ctx).length, 1, `${row.name}: a second click made a second note`);
+    }
+  });
+
+  it("makes the note of the kind chosen before Select", () => {
+    /** Adversarial where: a note made by select mode is always a plain note, so a Good or Bad chosen in
+     *  the toolbar is lost the moment Select is pressed. */
+    for (const [button, kind] of [["Good", "good"], ["Bad", "bad"], ["Needs research", "research"]]) {
+      const ctx = startSelect();
+      buttonNamed(ctx, new RegExp(`^${button}$`)).click();
+      selectButton(ctx).click();
+      clickAt(ctx, IN_NODE_A);
+      const id = onlyBadge(ctx);
+      assert.equal(savedNote(ctx, id).kind, kind, button);
+      assert.equal(badgeOf(ctx, id).getAttribute("data-kind"), kind, button);
+    }
+    const plain = startSelect();
+    selectButton(plain).click();
+    clickAt(plain, IN_NODE_A);
+    assert.equal(savedNote(plain, onlyBadge(plain)).kind, "note", "no kind chosen");
+  });
+
+  it("makes a note on the element the keys moved the outline to, with Enter or a click, and on nothing when no element is outlined", () => {
+    /** Adversarial where: Enter or the click notes the element under the pointer instead of the one the
+     *  arrow keys chose, so a keyboard user reaches only the smallest element, or Enter with no outline
+     *  makes an empty note. */
+    for (const [name, act] of [["Enter", (ctx) => press(ctx, "Enter")], ["a click where the pointer stands", (ctx) => clickAt(ctx, IN_NODE_A)]]) {
+      const ctx = startSelect();
+      selectButton(ctx).click();
+      hover(ctx, IN_NODE_A);
+      press(ctx, "ArrowUp");
+      act(ctx);
+      const anchor = savedNote(ctx, onlyBadge(ctx)).anchor;
+      assert.equal(anchor.element_id, "pic", `${name}: the note is not on the picture`);
+    }
+    const idle = startSelect();
+    selectButton(idle).click();
+    press(idle, "Enter");
+    assert.equal(badges(idle).length, 0, "Enter with no outline made a note");
+    assert.equal(idle.host.of("notes").length, 0);
+  });
+
+  it("makes no note for a click where nothing is selectable, and stays in select mode", () => {
+    /** Adversarial where: a click on empty space or on a card of another slide notes the nearest card, or
+     *  ends select mode so the human must press Select again after a missed click. */
+    const ctx = startSelect();
+    selectButton(ctx).click();
+    clickAt(ctx, { x: 900, y: 10 });
+    clickAt(ctx, { x: 50, y: 950 });
+    assert.equal(badges(ctx).length, 0);
+    assert.equal(ctx.host.of("notes").length, 0);
+    assert.equal(selectButton(ctx).getAttribute("aria-pressed"), "true");
+    clickAt(ctx, IN_NODE_A);
+    assert.equal(badges(ctx).length, 1, "select mode did not survive the missed click");
+  });
+
+  it("leaves select mode on Escape without making a note, and a click afterwards makes none", () => {
+    /** Adversarial where: Escape closes the outline but leaves the mode on, makes a note of the outlined
+     *  element, or leaves select mode on after the second Escape. */
+    const ctx = startSelect();
+    selectButton(ctx).click();
+    hover(ctx, IN_NODE_A);
+    assert.ok(outlineOf(ctx));
+    press(ctx, "Escape");
+    assert.equal(selectButton(ctx).getAttribute("aria-pressed"), "false");
+    assert.equal(outlineOf(ctx), null);
+    assert.equal(badges(ctx).length, 0);
+    assert.equal(ctx.host.of("notes").length, 0);
+    clickAt(ctx, IN_NODE_A);
+    hover(ctx, IN_NODE_A);
+    assert.equal(badges(ctx).length, 0, "a click after Escape made a note");
+    assert.equal(outlineOf(ctx), null, "the outline came back after Escape");
+  });
+
+  it("keeps a selected note on the same element when 10 slides are inserted before it and the page is laid out again", () => {
+    /** Adversarial where: the note is placed by the slide's number or its position in the deck, or by the
+     *  card's title (an inserted slide reuses the title "Results" and a card titled like the note's
+     *  card), so after ten inserted slides and a shifted layout the mark sits on another element or
+     *  on none. */
+    const DY = 100;
+    const rows = [
+      { name: "a diagram node", at: IN_NODE_A, area: (page) => boxOf(page, "c2", "node-a") },
+      { name: "a text block with no id", at: IN_BLOCK_B, area: (page) => cardOf(page, "c1").blocks[1].box },
+    ];
+    for (const row of rows) {
+      const ctx = startSelect();
+      selectButton(ctx).click();
+      clickAt(ctx, row.at);
+      const id = onlyBadge(ctx);
+      const moved = clone(ctx.page);
+      for (const c of moved.slides[0].cards) {
+        const shift = (b) => { b.y += DY; };
+        shift(c.box);
+        c.runs.forEach((r) => shift(r.box));
+        c.elements.forEach((e) => shift(e.box));
+        (c.blocks || []).forEach((b) => shift(b.box));
+      }
+      ctx.page = insertSlides(moved, 0, 10);
+      ctx.layer.refresh();
+      const expected = { ...row.area(moved) };
+      closeBox(ctx.layer.markBox(id), expected, row.name);
+      assert.equal(badgeOf(ctx, id).getAttribute("data-note-id"), id);
+    }
+  });
+});
