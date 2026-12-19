@@ -33,16 +33,20 @@ for the human, and has nothing to prepare:
 - `prepare(compass_vault)`: what `compass review --editor` does for the
   surface beyond naming it; one line saying what was done.
 
-`SURFACES` lists them in the order a review prefers them when no editor is named.
-`web` is configured only for a vault whose `review_editor` names it, so its
-place in the list never decides a choice.
+`SURFACES` lists them in the order a review prefers them when no editor is
+named: the browser (`web`), then the Markdown editors Obsidian, VS Code and
+Cursor. `web` is configured for a document inside a `.compass` vault when the
+machine has a browser, whatever `review_editor` says, so a project that names
+no editor reviews in the browser, and the line `review_prefers: markdown` in
+`meta/plugin.yaml` records a human's choice of a Markdown editor; a machine with no browser, or a document
+outside `.compass`, goes to the first Markdown editor that shows it.
 """
 
 from contextlib import contextmanager
 
 from review_surfaces import obsidian, vscode, web
 
-SURFACES = [obsidian, vscode, vscode.CURSOR, web]
+SURFACES = [web, obsidian, vscode, vscode.CURSOR]
 
 _check_only = 0
 

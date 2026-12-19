@@ -69,7 +69,8 @@ class ReportsStayReadOnly(un.Editors):
             self.installed = [(vs.extension_id(), un.shipped_version())]
             with mock.patch.object(reviewlib, "review_editor", lambda v: None):
                 status, detail, _ = reviewlib.editor_report(vault)
-            self.assertEqual((status, detail), ("OK", "reviews open in vscode"))
+            self.assertEqual((status, detail),
+                             ("OK", "reviews open in vscode, because this machine has no browser"))
             boom = mock.patch.object(vscode_module(), "configuration", side_effect=RuntimeError("boom"))
             with boom, mock.patch.object(reviewlib, "review_editor", lambda v: None):
                 with self.assertRaises(RuntimeError):

@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -222,6 +223,12 @@ def with_project_env(test_case, project_root):
             os.environ["CLAUDE_PROJECT_DIR"] = old
 
     test_case.addCleanup(restore)
+    # The suite hides the browser; these projects are doctored as on a machine
+    # that has one, so the web review row reads as it does there.
+    from review_surfaces import web as web_surface
+    patcher = mock.patch.object(web_surface, "find_browser", lambda: object())
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
 
 
 def write_plugin_yaml(project_root, version="0.4.0"):

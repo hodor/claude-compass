@@ -81,10 +81,13 @@ const vscode = require("vscode");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const http = require("http");
 
 const VIEW_ID = "compassReview.panel";
 const CONTAINER_COMMAND = "workbench.view.extension.compassReview";
 const REVEAL_COMMAND = "compassReview.reveal";
+const OPEN_PAGE_COMMAND = "compassReview.openPage";
+const SERVE_FILE = "serve.json";
 const REVIEW_PARTS = [".compass", "tmp", "review"];
 const REQUEST_SUFFIX = ".request.json";
 const SURFACES = new Set(["vscode", "cursor"]);
@@ -245,6 +248,97 @@ function exists(file) {
   }
 }
 
+// The review page of a document, in the browser. The note service of the
+// project writes `<folder>/.compass/tmp/review/serve.json` ({"port", "pid",
+// "secret"}); a review is open while its `<id>.request.json` exists and
+// `<id>.closed` does not; its bar is `http://127.0.0.1:<port>/r/<id>/<token>`,
+// the token being the lowercase hex HMAC-SHA256 of the id keyed with the
+// secret.
+const REVIEW_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const PROBE_MS = 3000;
+const COMPASS_FOLDER = ".compass/";
+
+// The documents a request lists, as paths in the form its `file` entries are
+// written: its `files` entries that name a path, else its `file`. Backslashes
+// are read as separators.
+function requestedPaths(request) {
+  const entries = Array.isArray(request.files) ? request.files : [];
+  let names = entries.filter((f) => f && typeof f.file === "string").map((f) => f.file);
+  if (names.length === 0 && typeof request.file === "string") names = [request.file];
+  return names.map((name) => name.replace(/\\/g, "/")).filter(isFolderRelative);
+}
+
+// The files a request's `file` entries name under `folder`. A page review's
+// paths are relative to the `.compass` folder (a path already starting with
+// `.compass/` is the project-relative form of the same document); every other
+// review's are relative to the project folder.
+function listedFiles(folder, request) {
+  const root = request.surface === "web" ? path.join(folder, ".compass") : folder;
+  return requestedPaths(request).map((name) => {
+    const fromProject = request.surface === "web" && name.startsWith(COMPASS_FOLDER);
+    return path.join(fromProject ? folder : root, name);
+  });
+}
+
+// The id of the newest open review under `folder` that lists `document`, else
+// null. Request files that cannot be read as a request, and those whose name
+// holds no valid review id, are passed over.
+function openReviewOf(folder, document) {
+  const dir = path.join(folder, ...REVIEW_PARTS);
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    return null;
+  }
+  const requests = names.filter((name) => name.endsWith(REQUEST_SUFFIX)).sort().reverse();
+  for (const name of requests) {
+    const id = name.slice(0, -REQUEST_SUFFIX.length);
+    if (!REVIEW_ID.test(id) || exists(path.join(dir, `${id}.closed`))) continue;
+    let request;
+    try {
+      request = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+    } catch (e) {
+      continue;
+    }
+    if (!request || typeof request !== "object" || Array.isArray(request)) continue;
+    if (listedFiles(folder, request).some((file) => sameFile(file, document))) return id;
+  }
+  return null;
+}
+
+// The `{port, secret}` of the service record under `folder`; null when there is
+// no record naming a port and a secret.
+function serviceOf(folder) {
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(path.join(folder, ...REVIEW_PARTS, SERVE_FILE), "utf8"));
+  } catch (e) {
+    return null;
+  }
+  if (!info || !Number.isInteger(info.port) || info.port <= 0 || info.port > 65535) return null;
+  if (typeof info.secret !== "string" || !info.secret) return null;
+  return { port: info.port, secret: info.secret };
+}
+
+// The address of review `id`'s bar on `service`.
+function barAddress(service, id) {
+  const token = crypto.createHmac("sha256", Buffer.from(service.secret, "utf8")).update(id, "utf8").digest("hex");
+  return `http://127.0.0.1:${service.port}/r/${id}/${token}`;
+}
+
+// Whether something answers on the service's port.
+function serviceAnswers(service) {
+  return new Promise((resolve) => {
+    const request = http.get({ host: "127.0.0.1", port: service.port, path: "/ping", timeout: PROBE_MS }, (response) => {
+      response.resume();
+      resolve(true);
+    });
+    request.on("timeout", () => request.destroy());
+    request.on("error", () => resolve(false));
+  });
+}
+
 class CompassReview {
   constructor(context) {
     this.context = context;
@@ -280,12 +374,45 @@ class CompassReview {
       vscode.workspace.onDidChangeTextDocument((event) => this.onDocumentChange(event)),
       vscode.workspace.onDidSaveTextDocument((doc) => this.onDocumentSave(doc)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.refreshFolders()),
-      vscode.commands.registerCommand(REVEAL_COMMAND, () => this.reveal())
+      vscode.commands.registerCommand(REVEAL_COMMAND, () => this.reveal()),
+      vscode.commands.registerCommand(OPEN_PAGE_COMMAND, () => this.openPage())
     );
     this.timer = setInterval(() => this.recheck(), RECHECK_MS);
     if (this.timer.unref) this.timer.unref();
     subscriptions.push({ dispose: () => this.dispose() });
     this.refreshFolders();
+  }
+
+  // Opens, in the browser, the page of the open review that lists the document
+  // in the active editor; one line says so when there is none.
+  async openPage() {
+    const editor = vscode.window.activeTextEditor;
+    const document = editor && editor.document && editor.document.uri ? editor.document.uri.fsPath : null;
+    if (!document) {
+      vscode.window.showInformationMessage("Compass Review: no document is open");
+      return;
+    }
+    const folder = this.folders().find((f) => {
+      const inside = path.relative(f, document);
+      return !inside.startsWith("..") && !path.isAbsolute(inside);
+    });
+    const id = folder ? openReviewOf(folder, document) : null;
+    if (id === null) {
+      vscode.window.showInformationMessage("Compass Review: no open review lists this document");
+      return;
+    }
+    const service = serviceOf(folder);
+    if (service === null || !(await serviceAnswers(service))) {
+      vscode.window.showInformationMessage("Compass Review: the review service is not running");
+      return;
+    }
+    let opened = false;
+    try {
+      opened = await vscode.env.openExternal(vscode.Uri.parse(barAddress(service, id)));
+    } catch (e) {
+      opened = false;
+    }
+    if (!opened) vscode.window.showInformationMessage("Compass Review: the browser could not be opened");
   }
 
   dispose() {
