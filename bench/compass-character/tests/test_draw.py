@@ -287,7 +287,7 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert listing[-1]["recommended"] in choices
-    assert all(len(c.split()) <= 2 for c in choices)
+    assert all(len(c.split()) == 1 for c in choices)
     assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in
                             draw.ALL_ORDER + draw.SIMPLE_ORDER]
     assert listing[-1]["recommended"] in {

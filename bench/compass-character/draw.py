@@ -478,15 +478,15 @@ VARIANTS = {
               "draw": _hiker_face(_face_shine)},
     "hub": {"name": "Hub", "short": "Hub", "draw": _hub},
     "walker": {"name": "Walker", "short": "Walker", "draw": _walker},
-    "simple": {"name": "Simple Hiker", "short": "Simple Hiker",
+    "simple": {"name": "Simple Hiker", "short": "Simple-Hiker",
                "draw": _simple_layers(_simple_face_hiker)},
-    "simple_dots": {"name": "Simple Dots", "short": "Simple Dots",
+    "simple_dots": {"name": "Simple Dots", "short": "Simple-Dots",
                     "draw": _simple_layers(_simple_face_dots)},
-    "simple_cat": {"name": "Simple Cat", "short": "Simple Cat",
+    "simple_cat": {"name": "Simple Cat", "short": "Simple-Cat",
                    "draw": _simple_layers(_simple_face_cat)},
-    "simple_sleepy": {"name": "Simple Sleepy", "short": "Simple Sleepy",
+    "simple_sleepy": {"name": "Simple Sleepy", "short": "Simple-Sleepy",
                       "draw": _simple_layers(_simple_face_sleepy)},
-    "simple_shine": {"name": "Simple Shine", "short": "Simple Shine",
+    "simple_shine": {"name": "Simple Shine", "short": "Simple-Shine",
                      "draw": _simple_layers(_simple_face_shine)},
 }
 # The four designs, then the Hiker with its four other faces.
@@ -679,20 +679,21 @@ def grid_picture():
 
 
 def choice_picture():
-    """The done look of each variant at 6x, in two rows of four."""
-    cell, row_h, per_row = 150, 150, 4
+    """The done look of every variant at 6x, in rows of five."""
+    order = ALL_ORDER + SIMPLE_ORDER
+    cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
-    height = row_h * (-(-len(ALL_ORDER) // per_row))
+    height = row_h * (-(-len(order) // per_row))
     parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
               'stroke="%s"/>' % (width - 4, height - 4,
                                  PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
-    for c, variant in enumerate(ALL_ORDER):
+    for c, variant in enumerate(order):
         left, top = (c % per_row) * cell, (c // per_row) * row_h
         parts_.append(sprite_group(variant, "done", left + 27, top + 12, 6))
         parts_.append(_text(left + cell / 2, top + row_h - 12,
                             VARIANTS[variant]["short"], size=15))
-    return ('<svg id="pic-choice" role="img" aria-label="The done look of the '
-            'eight compass character variants side by side" '
+    return ('<svg id="pic-choice" role="img" aria-label="The done look of '
+            'every compass character variant side by side" '
             'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
 
 
@@ -700,17 +701,17 @@ def simple_picture():
     """The original Hiker beside the five simple faces: a column for each, the
     three looks at 8x one under another, and the three looks at 1x below."""
     order = ("hiker",) + SIMPLE_ORDER
-    cell, label_w, big, strip = 136, 112, 128, 40
+    cell, label_w, big, strip = 136, 160, 128, 40
     top = 8
     width = label_w + cell * len(order)
-    height = top + 3 * (big + 8) + strip + 38
+    height = top + 3 * (big + 8) + strip + 44
     parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
               'stroke="%s"/>' % (width - 4, height - 4,
                                  PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
     for r, look in enumerate(LOOKS):
         parts_.append(_text(label_w - 12, top + r * (big + 8) + big // 2 + 5,
-                            LOOK_NAMES[look], anchor="end"))
-    parts_.append(_text(label_w - 12, top + 3 * (big + 8) + 26, "1x",
+                            LOOK_NAMES[look], size=20, anchor="end"))
+    parts_.append(_text(label_w - 12, top + 3 * (big + 8) + 28, "1x", size=20,
                         anchor="end"))
     for c, variant in enumerate(order):
         left = label_w + c * cell + (cell - big) // 2
@@ -721,8 +722,7 @@ def simple_picture():
             parts_.append(sprite_group(variant, look, left + 8 + r * 40,
                                        top + 3 * (big + 8) + 12, 1))
         parts_.append(_text(label_w + c * cell + cell / 2, height - 14,
-                            VARIANTS[variant]["name"] if variant != "hiker"
-                            else "Hiker", size=14))
+                            VARIANTS[variant]["name"], size=20))
     return ('<svg id="pic-simple" role="img" aria-label="The original Hiker and '
             'the five simple Hiker faces, three looks each, at 8x and 1x" '
             'viewBox="0 0 %d %d"><title>The original Hiker beside the five '
@@ -826,7 +826,7 @@ SIMPLE_LINES = [
 
 SIMPLE_ASK = "A simpler Hiker body keeps the face readable at 16 px."
 
-SIMPLE_RECOMMENDED = "Simple Shine"
+SIMPLE_RECOMMENDED = "Simple-Shine"
 
 SIMPLE_CHOICE_NOTE = ("Simple Shine is the simple face to pick: at the "
                       "smallest size its wide eyes and wide grin are the "
