@@ -236,15 +236,17 @@ def has_focus():
 
 
 def open_uri(uri):
-    """Hand `uri` to the OS handler for its scheme."""
+    """Hand `uri` to the OS handler for its scheme. False when launches are
+    turned off and nothing was handed over, else True."""
     if launchguard.blocked(uri):
-        return
+        return False
     if sys.platform == "win32":
         os.startfile(uri)
     elif sys.platform == "darwin":
         subprocess.run(["open", uri], check=False)
     else:
         subprocess.run(["xdg-open", uri], check=False)
+    return True
 
 
 def shipped_plugin_dir(plugin_id=PLUGIN_ID):
