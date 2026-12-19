@@ -1949,7 +1949,8 @@ function pipelineFor(specPath, docs) {
 // A listed `.html` page (a deck built from the record beside it) is drawn in a
 // `srcdoc` frame that runs scripts without same-origin access. The frame holds
 // the page, the note layer (`notes.js` in the plugin folder) with its widgets
-// and character, the state of the page's notes file and a small script that measures the page for the layer.
+// and character, the state of the page's notes file and a small script that
+// measures the page for the layer.
 // The layer and the add-on talk through `postMessage`; the add-on writes each
 // note into `<id>.notes.<i>.json` beside the request, where `compass review`
 // reads it, and each send into `<id>.send.<n>.json`.

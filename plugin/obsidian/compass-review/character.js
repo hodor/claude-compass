@@ -4,8 +4,8 @@
 //
 // The figure is an inline SVG on a 16 by 16 grid of whole-cell rects with crisp edges: a
 // blue case with a dark dial, a red north mark, a needle and a face. Colours are the
-// character's own and do not follow the page. Only CSS and SMIL move it; the module runs
-// no timer and the SVG holds no script, image or outside reference.
+// character's own and do not follow the page. Only CSS and SMIL move it, and the SVG is made of
+// rects and groups alone.
 //
 // Looks:
 //   working  the needle turns through a full circle in 24 steps
@@ -195,7 +195,7 @@
   const WOBBLE = [30, -30, 15, -15, 0, 0, 0, 0];
   const MOTION = {
     working: { rest: 90, seconds: 1.2 },
-    done: { rest: 0, seconds: 0 },
+    done: { rest: 0 },
     waiting: { rest: 30, seconds: 1.6 },
   };
   const MARK_BLINK = { done: { values: "1;1;1;0", seconds: 1.6 }, waiting: { values: "1;0", seconds: 0.8 } };
@@ -424,7 +424,7 @@
     if (win && typeof win.matchMedia === "function") {
       reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
       onReducedChange = () => holdStill();
-      if (reduced && typeof reduced.addEventListener === "function") reduced.addEventListener("change", onReducedChange);
+      if (typeof reduced.addEventListener === "function") reduced.addEventListener("change", onReducedChange);
       holdStill();
     }
 

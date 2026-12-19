@@ -739,7 +739,7 @@ class Handler(BaseHTTPRequestHandler):
         document = located[1][index][1]
         try:
             page_text = Path(document).read_bytes().decode("utf-8", errors="replace")
-            layer = "\n".join(f.read_text(encoding="utf-8") for f in (LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
+            layer = "\n".join(path.read_text(encoding="utf-8") for path in (LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)

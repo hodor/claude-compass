@@ -1183,6 +1183,7 @@
     if (earlier) earlier();
     mounted.set(root, () => {
       disposed = true;
+      if (character) character.dispose();
       layerEl.remove();
     });
     root.appendChild(layerEl);
@@ -1677,16 +1678,18 @@
       hold(bar);
       if (!notesPanel.hidden) hold(notesPanel);
       if (!tourBar.hidden) hold(tourBar);
-      if (typeof options.avoid === "function") {
-        let kept = [];
-        try {
-          kept = Array.from(options.avoid() || []);
-        } catch {
-          kept = [];
-        }
-        for (const element of kept) hold(element);
-      }
+      for (const element of pageAvoided()) hold(element);
       return { origin, view, reserved };
+    }
+
+    // The page's elements that overlays stay off: what `options.avoid()` lists, or none when it fails.
+    function pageAvoided() {
+      if (typeof options.avoid !== "function") return [];
+      try {
+        return Array.from(options.avoid() || []);
+      } catch {
+        return [];
+      }
     }
 
     // Where a note's panel sits: beside its marker, inside the viewport, off the toolbar and
@@ -1986,15 +1989,7 @@
       };
       for (const element of [bar, notesPanel, tourBar, tray]) hold(element);
       for (const n of live()) if (n.view && !n.view.thread.hidden) hold(n.view.thread);
-      if (typeof options.avoid === "function") {
-        let kept = [];
-        try {
-          kept = Array.from(options.avoid() || []);
-        } catch {
-          kept = [];
-        }
-        for (const element of kept) hold(element);
-      }
+      for (const element of pageAvoided()) hold(element);
       if (bottomInset > 0) avoid.push({ x: 0, y: win.innerHeight - bottomInset, w: win.innerWidth, h: bottomInset });
       const spot = options.character.place({
         view: { x: CHARACTER_MARGIN, y: CHARACTER_MARGIN, w: win.innerWidth - 2 * CHARACTER_MARGIN, h: win.innerHeight - 2 * CHARACTER_MARGIN },
@@ -2020,7 +2015,7 @@
       return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
     }
 
-    // Says the done words once for each wording, so a status sent again does not bring back a closed message.
+    // Says the done words when their wording differs from the words last said.
     function speakDone() {
       const words = doneWords();
       if (words === spoken) return;
@@ -2035,7 +2030,12 @@
       const parts = ["good", "bad", "research", "note"].filter((kind) => counts[kind] > 0).map((kind) => MARK_WORDS[kind](counts[kind]));
       const chosen = [];
       for (const view of answerViews.values()) {
-        const record = view.widget && typeof view.widget.save === "function" ? view.widget.save() : null;
+        let record = null;
+        try {
+          record = view.widget && typeof view.widget.save === "function" ? view.widget.save() : null;
+        } catch {
+          record = null;
+        }
         if (!isObject(record) || !Array.isArray(record.options) || !nonEmptyString(record.picked)) continue;
         const option = record.options.find((o) => isObject(o) && o.id === record.picked);
         const label = option && nonEmptyString(option.label) ? option.label : option && nonEmptyString(option.text) ? option.text : record.picked;
