@@ -27,7 +27,7 @@
 //   options.measure()  the page model above, read again on every view
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
-//   options.icons      the page's data-icons map: { note, good, bad, needs research, resolved, minimize } -> symbol id
+//   options.icons      the page's data-icons map: { note, good, bad, needs research, resolved, minimize, select } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
@@ -499,11 +499,14 @@
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
   const MIN_DRAWN = 6;
-  const SELECT_LABEL = "Select an element to note: Up and Down change the element, Enter notes it, Escape leaves select mode";
   const MIN_MARK = 12;
   const DRAG_SLOP = 4;
   const NAME_WORDS = 8;
   const NAME_CHARS = 80;
+  // The elements of a card that hold text a person can select as a block.
+  const TEXT_BLOCK_SELECTOR = "p,li,h1,h2,h3,h4,h5,h6,blockquote,pre,figcaption,dt,dd,td,th";
+  const SELECT_LABEL = "Select an element to note: Up and Down change the element, Enter notes it, Escape leaves select mode";
+  const SELECT_KEYS = ["Escape", "ArrowUp", "ArrowDown", "Enter"];
   const NAME_SCAN = 2000;
   // The width of a thread (26rem) and the height it needs before it is measured.
   const THREAD_WIDTH = 416;
@@ -1057,7 +1060,7 @@
       modeButtons[kind] = b;
       bar.appendChild(b);
     }
-    const selectBtn = el("button", "cn-select");
+    const selectBtn = el("button");
     selectBtn.setAttribute("type", "button");
     selectBtn.setAttribute("aria-pressed", "false");
     for (const part of withIcon("select", "Select")) selectBtn.appendChild(part);
@@ -1338,6 +1341,11 @@
       draw({ cardId: target.cardId, area: target.box, kind });
     }
 
+    bar.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || !selecting) return;
+      setSelecting(false);
+      selectBtn.focus();
+    });
     surface.addEventListener("pointermove", pointAt);
     surface.addEventListener("click", (ev) => {
       if (!selecting) return;
@@ -1346,8 +1354,7 @@
     });
     surface.addEventListener("keydown", (ev) => {
       if (!selecting) return;
-      const handled = ["Escape", "ArrowUp", "ArrowDown", "Enter"].includes(ev.key);
-      if (!handled) return;
+      if (!SELECT_KEYS.includes(ev.key)) return;
       if (typeof ev.preventDefault === "function") ev.preventDefault();
       if (ev.key === "Escape") {
         setSelecting(false);
@@ -2585,8 +2592,8 @@
 
   const bootedLayers = new WeakMap();
 
-  // Measures the page (slides, cards, card words and where they are drawn, pictures and
-  // diagram parts with an id), mounts the layer and wires it to the page's slide navigation
+  // Measures the page (slides, cards, card words and where they are drawn, text blocks,
+  // pictures and diagram parts with an id), mounts the layer and wires it to the page's slide navigation
   // and to `host`, { post(message), listen(handler) }: `post` takes each message the layer
   // sends, `listen` takes a handler called with each message object for the layer. A second
   // call on the same document returns the first layer. Reads the page's document, window,
@@ -2624,6 +2631,7 @@
       const drawn = box.w > 0 && box.h > 0;
       let text = "";
       const runs = [];
+      const spans = [];
       const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null);
       let node;
       while ((node = walker.nextNode())) {
@@ -2631,9 +2639,15 @@
         if (!holder || skipped.test(holder.nodeName) || (holder.closest && (holder.closest(".cn-layer") || holder.closest("[data-answer-id]")))) continue;
         const words = /\S+/g;
         let hit;
+        let span = null;
         while ((hit = words.exec(node.nodeValue))) {
           const start = text.length ? text.length + 1 : 0;
+          if (!span) {
+            span = { node, start, end: start };
+            spans.push(span);
+          }
           text += (text.length ? " " : "") + hit[0];
+          span.end = text.length;
           if (!drawn) continue;
           const range = document.createRange();
           range.setStart(node, hit.index);
@@ -2652,7 +2666,19 @@
         const kind = tag === "svg" || tag === "img" ? "picture" : /edge|arrow|link/i.test(el.id + " " + (el.getAttribute("class") || "")) ? "edge" : "node";
         elements.push({ id: el.id, kind, box: boxOf(el, origin) });
       }
-      return { id, title: headingOf(card, id), text, box, runs, elements };
+      const blocks = [];
+      if (drawn) {
+        const found = card.querySelectorAll(TEXT_BLOCK_SELECTOR);
+        for (let i = 0; i < found.length; i++) {
+          const holder = found[i];
+          if (holder.closest(".cn-layer") || holder.closest("[data-answer-id]") || holder.closest("svg")) continue;
+          const inside = spans.filter((sp) => holder.contains(sp.node));
+          if (!inside.length) continue;
+          const blockBox = boxOf(holder, origin);
+          if (blockBox.w > 0 && blockBox.h > 0) blocks.push({ start: inside[0].start, end: inside[inside.length - 1].end, box: blockBox });
+        }
+      }
+      return { id, title: headingOf(card, id), text, box, runs, elements, blocks };
     }
 
     function measure() {
