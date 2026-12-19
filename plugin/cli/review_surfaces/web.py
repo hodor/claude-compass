@@ -13,7 +13,11 @@ navigation row, and the bar's Previous, Next and What changed icons send
 `compass-deck-command` messages to it. A document that is an `.html` page shows its page, served with
 the note layer; every tab has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
-in `meta/plugin.yaml`. An answer is written to the same review files the
+in `meta/plugin.yaml`, and "Edit here", which shows the record's Markdown in a
+text area beside the document, saves it into the record through the service's
+`record` route and says "Saved" once the service has read it back. A save the
+service refuses because the record changed meanwhile keeps the text in the
+area and says so. An answer is written to the same review files the
 Obsidian add-on writes (`reviewlib.answer_document`). Two groups of buttons
 answer at two levels. Inside a document's panel, "Approve this document" and
 "Needs changes" answer that document alone; the review stays open, so notes,
@@ -88,6 +92,7 @@ VERDICT_WORDS = {"approved": "You approved this document", "changes": "You asked
 APPROVE_LABEL = "Approve this document"
 CHANGES_LABEL = "Needs changes"
 ANSWER_HINT = "The review stays open: you can keep adding notes or change your answer."
+EDIT_LABEL = "Edit here"
 FINISH_LABEL = "Finish review"
 FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
@@ -230,6 +235,27 @@ button:disabled { opacity: .55; cursor: default; }
 .state[data-phase=sent][data-verdict=changes] { color: #f0b45a; background: #3a2a10; border-color: #b0771d; }
 .aside { flex-basis: 100%; margin: 0; color: #aab3c2; font-size: 13px; }
 .aside:empty { display: none; }
+button.edit-here { display: inline-flex; align-items: center; gap: 6px; }
+.editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #151a22;
+  border-left: 1px solid #262e3a; }
+.editor[hidden] { display: none; }
+.editor label { flex: 1; display: flex; min-height: 0; }
+.editor textarea { flex: 1; width: 100%; min-height: 12rem; resize: none; padding: 12px; background: #0e1116;
+  color: #e6e9ef; border: 0; font: 13px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap;
+  overflow: auto; tab-size: 2; }
+.editor-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px;
+  border-top: 1px solid #262e3a; }
+.editor-state { flex: 1 1 14rem; margin: 0; color: #aab3c2; font-size: 13px; }
+.editor-state:empty { display: none; }
+.editor-state[data-phase=saved] { color: #6fd39b; }
+.editor-state[data-phase=sending] { color: #9dc0ff; }
+.editor-state[data-phase=failed] { color: #ff9a9a; }
+[role=tabpanel][data-editing] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto; }
+[role=tabpanel][data-editing][hidden] { display: none; }
+[data-editing] .stage { grid-column: 1; grid-row: 1; }
+[data-editing] .controls { grid-column: 1; grid-row: 2; }
+[data-editing] .editor { grid-column: 2; grid-row: 1 / span 2; }
 button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #ffffff55; }
 .review-state { flex: 0 1 auto; min-width: 0; max-width: 40%; margin: 0; padding: 4px 10px;
   border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden;
@@ -374,7 +400,7 @@ BAR_SCRIPT = r"""
   function finish() {
     doneButton.disabled = true;
     post("done", {}).then(function (result) {
-      if (result.status === 200 || result.status === 410) { location.reload(); return; }
+      if (result.status === 200 || result.status === 410) { reviewClosed(); return; }
       doneButton.disabled = false;
       doneNote.textContent = result.status === 409
         ? "Compass is still working on your send. __FINISH_LABEL__ is ready when Compass is done."
@@ -428,7 +454,7 @@ BAR_SCRIPT = r"""
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
     }).then(function (text) {
-      if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { location.reload(); return; }
+      if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { reviewClosed(); return; }
       if (lastBar !== null && text !== lastBar) pollDelay = 3000;
       lastBar = text;
       var seen = readBanner(text);
@@ -499,14 +525,223 @@ BAR_SCRIPT = r"""
       aside(i, result.status === 200 ? "Opened in your Markdown editor." : "Could not open the editor.");
     }).catch(function () { aside(i, "Could not open the editor."); });
   }
+  var records = {};
+  var working = {};
+  function recordArea(i) { return panel(i).querySelector(".editor"); }
+  function recordBox(i) { return panel(i).querySelector(".editor textarea"); }
+  function recordSay(i, text, phase) {
+    var line = panel(i).querySelector(".editor-state");
+    if (!line) return;
+    line.textContent = text;
+    if (phase) line.setAttribute("data-phase", phase); else line.removeAttribute("data-phase");
+  }
+  function recordShown(i, on) {
+    var area = recordArea(i);
+    if (area) area.hidden = !on;
+    if (on) panel(i).setAttribute("data-editing", ""); else panel(i).removeAttribute("data-editing");
+  }
+  function recordBusy(i, on) {
+    working[i] = on;
+    ["save-record", "reload-record"].forEach(function (name) {
+      var button = panel(i).querySelector("[data-action=" + name + "]");
+      if (button) button.disabled = on;
+    });
+  }
+  function recordWhy(result) {
+    var answer = result && result.answer;
+    return answer && answer.error ? String(answer.error).replace(/[.\s]+$/, "") : "";
+  }
+  function splitLines(text) {
+    var out = [];
+    var pattern = /([^\r\n]*)(\r\n|\n|\r|$)/g;
+    var found;
+    while ((found = pattern.exec(text)) !== null && found[0] !== "") {
+      out.push({ text: found[1], eol: found[2] });
+      if (found[2] === "") break;
+    }
+    return out;
+  }
+  function dominantEol(lines) {
+    var counts = {};
+    var best = "\n";
+    var top = 0;
+    lines.forEach(function (line) {
+      if (!line.eol) return;
+      counts[line.eol] = (counts[line.eol] || 0) + 1;
+      if (counts[line.eol] > top) { top = counts[line.eol]; best = line.eol; }
+    });
+    return best;
+  }
+  function commonLines(left, right) {
+    var rows = left.length + 1;
+    var cols = right.length + 1;
+    if (rows * cols > 1000000) return [];
+    var table = [];
+    for (var a = 0; a < rows; a++) table.push(new Array(cols).fill(0));
+    for (var x = left.length - 1; x >= 0; x--) {
+      for (var y = right.length - 1; y >= 0; y--) {
+        table[x][y] = left[x].text === right[y].text ? table[x + 1][y + 1] + 1 : Math.max(table[x + 1][y], table[x][y + 1]);
+      }
+    }
+    var pairs = [];
+    var i = 0;
+    var j = 0;
+    while (i < left.length && j < right.length) {
+      if (left[i].text === right[j].text) { pairs.push([i, j]); i++; j++; }
+      else if (table[i + 1][j] >= table[i][j + 1]) i++;
+      else j++;
+    }
+    return pairs;
+  }
+  function asShown(text) { return text.replace(/\r\n?/g, "\n"); }
+  function sendable(held, shown) {
+    var original = splitLines(held.original);
+    var edited = splitLines(shown);
+    var fallback = dominantEol(original);
+    var head = 0;
+    while (head < original.length && head < edited.length && original[head].text === edited[head].text) head++;
+    var tailO = original.length;
+    var tailE = edited.length;
+    while (tailO > head && tailE > head && original[tailO - 1].text === edited[tailE - 1].text) { tailO--; tailE--; }
+    var ends = new Array(edited.length);
+    var k;
+    for (k = 0; k < head; k++) ends[k] = original[k].eol;
+    for (k = 0; k < edited.length - tailE; k++) ends[tailE + k] = original[tailO + k].eol;
+    var middleO = original.slice(head, tailO);
+    var middleE = edited.slice(head, tailE);
+    var pairs = commonLines(middleO, middleE).concat([[middleO.length, middleE.length]]);
+    var at = 0;
+    var to = 0;
+    pairs.forEach(function (pair) {
+      for (var step = 0; to + step < pair[1]; step++) {
+        if (at + step < pair[0]) ends[head + to + step] = middleO[at + step].eol;
+      }
+      if (pair[0] < middleO.length) ends[head + pair[1]] = middleO[pair[0]].eol;
+      at = pair[0] + 1;
+      to = pair[1] + 1;
+    });
+    return edited.map(function (line, n) {
+      if (line.eol === "") return line.text;
+      return line.text + (ends[n] ? ends[n] : fallback);
+    }).join("");
+  }
+  function unsaved(i) {
+    var held = records[i];
+    var box = held ? recordBox(i) : null;
+    return !!(box && box.value !== held.shown);
+  }
+  function anyUnsaved() {
+    return tabs.some(function (tab) { return unsaved(tab.getAttribute("data-document")); });
+  }
+  function reviewClosed() {
+    if (!anyUnsaved()) { location.reload(); return; }
+    closed = true;
+    tabs.forEach(function (tab) {
+      var i = tab.getAttribute("data-document");
+      var edit = panel(i).querySelector("[data-action=edit]");
+      var save = panel(i).querySelector("[data-action=save-record]");
+      if (edit) edit.disabled = true;
+      if (save) save.disabled = true;
+      if (unsaved(i)) recordSay(i, "The review is closed, so this text can no longer be saved. It is kept here: copy it if you need it.", "failed");
+    });
+  }
+  function loadRecord(i) {
+    if (working[i]) return;
+    recordBusy(i, true);
+    aside(i, "Loading the record...");
+    fetch(base + "/record?document=" + encodeURIComponent(i), { cache: "no-store", referrerPolicy: "no-referrer" })
+      .then(function (response) {
+        return response.json().catch(function () { return {}; }).then(function (answer) {
+          return { status: response.status, answer: answer };
+        });
+      }).then(function (result) {
+        recordBusy(i, false);
+        var answer = result.answer;
+        if (result.status !== 200 || !answer || typeof answer.text !== "string" || typeof answer.hash !== "string") {
+          aside(i, "Could not load the record" + (recordWhy(result) ? ": " + recordWhy(result) : "") + ".");
+          return;
+        }
+        aside(i, "");
+        var box = recordBox(i);
+        box.value = answer.text;
+        records[i] = { hash: answer.hash, shown: box.value, original: answer.text };
+        recordShown(i, true);
+        recordSay(i, "", "");
+        box.focus();
+      }).catch(function () { recordBusy(i, false); aside(i, "Could not load the record."); });
+  }
+  function editRecord(i) {
+    if (closed || working[i]) return;
+    var box = recordBox(i);
+    if (unsaved(i)) {
+      recordShown(i, true);
+      recordSay(i, "Your unsaved text is back. Save it, or reload to take the record as it is now.", "");
+      box.focus();
+      return;
+    }
+    loadRecord(i);
+  }
+  function recordFailure(i, result) {
+    var status = result ? result.status : 0;
+    var why = recordWhy(result);
+    if (status === 409 && /changed/.test(why)) {
+      recordSay(i, "Not saved: the record changed since you opened it. Your text is kept here. " +
+        "Choose Discard my text and reload to see the record as it is now.", "failed");
+    } else if (status === 409) {
+      recordSay(i, "Not saved: Compass is working on your send. Your text is kept here. Try again when it is done.", "failed");
+    } else if (status === 410) {
+      closed = true;
+      reviewClosed();
+      recordSay(i, "Not saved: this review is closed. Your text is kept here.", "failed");
+    } else if (status === 400 || status === 404 || status === 413 || status === 422) {
+      recordSay(i, "Not saved: " + (why || "Compass refused it") + ". Your text is kept here.", "failed");
+    } else if (status === 503) {
+      recordSay(i, "Not saved: Compass could not write the record just now. Your text is kept here. Try again.", "failed");
+    } else {
+      recordSay(i, "Not saved: could not reach Compass. Your text is kept here. Run compass review --serve.", "failed");
+    }
+  }
+  function saveRecord(i) {
+    var held = records[i];
+    var box = recordBox(i);
+    if (working[i]) return;
+    if (!held) { recordSay(i, "Not saved: the record is not loaded.", "failed"); return; }
+    if (!box.value.trim()) {
+      recordSay(i, "Not saved: an empty text would empty the record.", "failed");
+      return;
+    }
+    var shown = box.value;
+    var text = sendable(held, shown);
+    recordSay(i, "Saving...", "sending");
+    recordBusy(i, true);
+    post("record", { document: Number(i), text: text, base: held.hash }).then(function (result) {
+      recordBusy(i, false);
+      if (result.status === 200 && result.answer && typeof result.answer.hash === "string") {
+        records[i] = { hash: result.answer.hash, shown: shown, original: text };
+        recordSay(i, "Saved.", "saved");
+        return;
+      }
+      recordFailure(i, result);
+    }, function () { recordBusy(i, false); recordFailure(i, null); });
+  }
+  function reloadRecord(i) {
+    if (working[i]) return;
+    delete records[i];
+    loadRecord(i);
+  }
   var asWidgets = !!(widgets && widgets.fields("done") && widgets.fields("verdict"));
+  var plainActions = { open: true, edit: true, "save-record": true, "reload-record": true, "close-record": true };
   Array.prototype.forEach.call(document.querySelectorAll("[data-action]"), function (button) {
     var i = button.getAttribute("data-document");
     var action = button.getAttribute("data-action");
-    if (asWidgets && action !== "open") return;
+    if (asWidgets && !plainActions[action]) return;
     button.addEventListener("click", function () {
       if (action === "done") finish();
       else if (action === "open") open(i);
+      else if (action === "edit") editRecord(i);
+      else if (action === "save-record") saveRecord(i);
+      else if (action === "reload-record") reloadRecord(i);
+      else if (action === "close-record") recordShown(i, false);
       else answer(i, action === "approve" ? "approved" : "changes");
     });
   });
@@ -777,9 +1012,21 @@ def _panel(document, question, selected, finished):
         f'</div>'
         f'<button type="button" class="icon-only" data-action="open" data-document="{position}" '
         f'aria-label="Open in your Markdown editor" title="Open in your Markdown editor">{icon_svg("file-pen-line.svg")}</button>'
+        f'<button type="button" class="edit-here" data-action="edit" data-document="{position}" '
+        f'title="Show the record\'s Markdown here and edit it"{off}>{icon_svg("pencil-line.svg")}{EDIT_LABEL}</button>'
         f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
         f'<p class="aside" role="status"></p>'
-        f'</div></section>')
+        f'</div>'
+        f'<div class="editor" hidden data-document="{position}">'
+        f'<label><span class="sr">Markdown of this record</span>'
+        f'<textarea spellcheck="false" data-document="{position}"></textarea></label>'
+        f'<div class="editor-bar">'
+        f'<button type="button" data-action="save-record" data-document="{position}">Save</button>'
+        f'<button type="button" data-action="reload-record" data-document="{position}" '
+        f'title="Replace the text here with the record as it is now">Discard my text and reload</button>'
+        f'<button type="button" data-action="close-record" data-document="{position}">Close</button>'
+        f'<p class="editor-state" role="status" aria-live="polite"></p>'
+        f'</div></div></section>')
 
 
 def _activity_words(activity):
