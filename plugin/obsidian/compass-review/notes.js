@@ -94,7 +94,8 @@
 // more. The notes stay drawn and readable.
 //
 // The character: working while Compass works, done once Compass reports done, waiting at every
-// other moment the review is open, since then the review waits on the reader. A done status makes
+// other moment the review is open, since then the review waits on the reader. Each change of look
+// makes it say that look's line ("Working on your notes", "Ready for you", "Waiting on you"). A done status makes
 // it say "All done, thank you! N changes: the tour starts now." (N the steps of the tour) or "All
 // done, thank you! Nothing changed on this page."; a finished review makes it say what it took,
 // "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
@@ -2715,10 +2716,7 @@
         startTourIfReady();
         if (!finished) {
           if (status && status.state === "done") speakRoundEnd();
-          else if (character) {
-            spoken = null;
-            character.dismiss();
-          }
+          else spoken = null;
         }
       } else if (message.type === "tour") {
         if (!Array.isArray(message.steps) || tourActive) return;

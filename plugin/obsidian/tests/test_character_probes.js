@@ -166,7 +166,7 @@ describe("a done status of an earlier send round", () => {
     ctx.send();
     ctx.layer.receive({ type: "tour", steps: [{ note: "ghost", text: "An old change." }] });
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Done", step: null, of: null, after_send: 0 } });
-    assert.deepEqual(spoken(ctx), [], "an earlier round's done is not spoken");
+    assert.deepEqual(spoken(ctx), ["Working on your notes"], "an earlier round's done is not spoken; the working line stays");
     const looks = kit.descendants(ctx.doc.body).filter((e) => e.classList.contains("cn-character")).map((e) => e.getAttribute("data-look"));
     assert.deepEqual(looks, ["working"], "the figure keeps working");
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Done", step: null, of: null, after_send: 1 } });

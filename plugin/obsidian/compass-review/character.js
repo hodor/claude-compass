@@ -21,7 +21,9 @@
 //     (class "cn-character-message", role "status", aria-live "polite"). The message is
 //     hidden until say(text) fills it, and a click, Enter, Space or Escape on it hides it
 //     again; the figure stays. `onChange()` is called after the message shows or hides, since the
-//     figure's box changes with it. The needle is the element with data-part="needle"; its
+//     figure's box changes with it. setLook(look) to a look the figure does not have also says
+//     that look's line: working "Working on your notes", done "Ready for you", waiting "Waiting
+//     on you". The look given to create is drawn without a line. The needle is the element with data-part="needle"; its
 //     data-heading is its heading in degrees clockwise from north when the animation starts.
 //   place({ view, size, avoid }) -> { x, y, w, h, overlap }
 //     the spot of a box `size` inside `view` ({ x, y, w, h }, x and y 0 when absent) that
@@ -45,6 +47,11 @@
     working: "Compass character, working",
     done: "Compass character, done",
     waiting: "Compass character, waiting on you",
+  };
+  const LINES = {
+    working: "Working on your notes",
+    done: "Ready for you",
+    waiting: "Waiting on you",
   };
   const PALETTE = {
     o: "#0b1118",
@@ -378,6 +385,11 @@
 
     function setLook(next) {
       if (!LOOKS.includes(next) || next === look) return;
+      draw(next);
+      say(LINES[next]);
+    }
+
+    function draw(next) {
       const previous = art;
       look = next;
       art = figure(next);
@@ -417,7 +429,7 @@
 
     el.appendChild(style);
     el.appendChild(message);
-    setLook(LOOKS.includes(options.look) ? options.look : "waiting");
+    draw(LOOKS.includes(options.look) ? options.look : "waiting");
     options.root.appendChild(el);
     if (win && typeof win.matchMedia === "function") {
       reduced = win.matchMedia("(prefers-reduced-motion: reduce)");

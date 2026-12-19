@@ -207,7 +207,7 @@ describe("the layer's messages", () => {
     const look = () => named(ctx.doc.body, "cn-character").map((e) => e.getAttribute("data-look"));
     ctx.layer.receive({ type: "status", status: WORKING });
     assert.deepEqual(look(), ["working"]);
-    assert.equal(messageOf(ctx).length, 0, "no done message while working");
+    assert.deepEqual(messageOf(ctx).map((e) => kit.visibleText(e)), ["Working on your notes"], "only the working line, no done message, while working");
     ctx.layer.receive({ type: "status", status: DONE });
     assert.deepEqual(look(), ["done"]);
     assert.match(kit.visibleText(messageOf(ctx)[0]), /^All done, thank you!/);
