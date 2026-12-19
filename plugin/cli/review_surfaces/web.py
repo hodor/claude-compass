@@ -39,9 +39,12 @@ a review starts the service when none answers and opens the review's address.
 """
 
 import html
+import json
 import posixpath
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import webbrowser
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -99,19 +102,57 @@ def script_text(source):
     return re.sub(r"<!--", r"<\\!--", re.sub(r"</(script)", r"<\\/\1", source, flags=re.IGNORECASE))
 
 
+_TYPES_SEEN = {}
+_TYPES_PROBE = """
+const dir = process.argv[1];
+const layer = require(dir + "/notes.js");
+const registry = layer.createWidgetRegistry();
+for (const entry of require(dir + "/widgets/index.js").builtIns) registry.register(entry.type, entry.factory);
+process.stdout.write(JSON.stringify(registry.types()));
+"""
+
+
+def registry_types():
+    """The widget types the layer's registry holds once the built-in widgets are
+    registered, asked of the registry itself by running the layer under Node.
+    `None` when Node is missing or the run fails."""
+    try:
+        stamp = tuple(p.stat().st_mtime_ns for p in (LAYER_DIR / "notes.js", LAYER_DIR / "widgets" / "index.js"))
+    except OSError:
+        return None
+    if stamp in _TYPES_SEEN:
+        return _TYPES_SEEN[stamp]
+    node = shutil.which("node")
+    if not node:
+        return None
+    try:
+        done = subprocess.run([node, "-e", _TYPES_PROBE, str(LAYER_DIR)], capture_output=True,
+                              text=True, encoding="utf-8", timeout=20)
+        names = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+        return None
+    _TYPES_SEEN[stamp] = names
+    return names
+
+
 def widget_layer():
     """The script text of the review layer and its built-in widgets, which the
-    bar loads, and the names of the widget types the widgets file declares in
-    order. `("", [])` when the files cannot be read."""
+    bar loads, and the names of the widget types the layer's registry holds
+    with them, in registration order. The bar's script sets the list again from
+    the registry in the page. `("", [])` when the files cannot be read."""
     try:
         layer = (LAYER_DIR / "notes.js").read_text(encoding="utf-8")
         widgets = (LAYER_DIR / "widgets" / "index.js").read_text(encoding="utf-8")
     except OSError:
         return "", []
-    names = []
-    for name in _WIDGET_TYPE_NAME.findall(widgets):
-        if name not in names:
-            names.append(name)
+    names = registry_types()
+    if names is None:
+        names = []
+        for name in _WIDGET_TYPE_NAME.findall(widgets):
+            if name not in names:
+                names.append(name)
     return script_text(layer) + "\n" + script_text(widgets), names
 
 DECK_NAV = (
