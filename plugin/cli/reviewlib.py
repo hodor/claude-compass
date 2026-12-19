@@ -216,10 +216,13 @@ ORPHAN_SECONDS = 3600
 REVISE_SECONDS = 24 * 3600
 STAMP = 15
 EDITOR_SETTING = "review_editor"
+PREFERENCE_SETTING = "review_prefers"
+PREFERENCE_MARKDOWN = "markdown"
 MARKDOWN_EDITOR_SETTING = "markdown_editor"
 PER_USER_EDITORS = ("vscode", "cursor")
 YAML_NULLS = ("null", "Null", "NULL", "~")
 _SETTING_LINE = re.compile(rf"^{EDITOR_SETTING}[ \t]*:[ \t]*(.*)$")
+_PREFERENCE_LINE = re.compile(rf"^{PREFERENCE_SETTING}[ \t]*:")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
 PROGRESS_STATES = ("working", "done")
 TOUR_STEP_SENTENCES = 2
@@ -283,6 +286,13 @@ def review_editor(compass_vault):
     return _plugin_setting(compass_vault, EDITOR_SETTING)
 
 
+def prefers_markdown(compass_vault):
+    """True when the vault's `meta/plugin.yaml` holds the top-level line
+    `review_prefers: markdown`: the project's human asked for a Markdown
+    editor, as `compass review --editor` records for a Markdown editor."""
+    return _plugin_setting(compass_vault, PREFERENCE_SETTING) == PREFERENCE_MARKDOWN
+
+
 def markdown_editor(compass_vault):
     """The program `markdown_editor` names in the vault's `meta/plugin.yaml`
     for opening a record from a browser review, lower-cased, or None when the
@@ -323,16 +333,36 @@ def pending_step(surface, compass_vault):
     return step(compass_vault) if step else None
 
 
+def _lacks_browser(named):
+    """True when `named` is the browser surface and this machine has no
+    browser, so reviews go where a setting-less project's reviews go."""
+    return named == review_surfaces.web.NAME and not review_surfaces.web.find_browser()
+
+
+def _order_browser_last():
+    """Every registered surface with the browser last: the Markdown editors in
+    their registered order, then `web`."""
+    return sorted(review_surfaces.SURFACES, key=lambda s: s.NAME == review_surfaces.web.NAME)
+
+
+def _pick_resolvers(surface):
+    """The surfaces a request is resolved against: its own surface, else every
+    registered one with the browser last."""
+    return [surface] if surface else _order_browser_last()
+
+
 def selected_surface(compass_vault, probe=None):
     """The surface reviews of the vault go to, by one rule for delivery, the
     automatic install and the doctor report: the surface `review_editor`
     names; else the first registered surface that is ready without
-    installing anything; else the first one that can be installed. None when
-    the setting names no registered surface or nothing qualifies. `probe` is
-    the document a surface is asked about; it defaults to the vault's
-    `index.md`."""
+    installing anything (the browser leads the registered order, then the
+    Markdown editors); else the first one that can be installed. A `review_editor`
+    naming the browser on a machine with no browser is read as no setting,
+    which leaves the Markdown editors. None when the setting names no
+    registered surface or nothing qualifies. `probe` is the document a
+    surface is asked about; it defaults to the vault's `index.md`."""
     named = review_editor(compass_vault)
-    if named:
+    if named and not _lacks_browser(named):
         return review_surfaces.named(named)
     ready = _ready_surface(probe or Path(compass_vault) / "index.md")
     if ready is not None:
@@ -351,7 +381,9 @@ def choose(document):
     document's own vault, and the reason names what stops it, with the step
     the human takes when there is one. A document in no vault, or a vault
     where no surface is ready or installable, is offered to every surface in
-    turn and the reasons are joined."""
+    turn and the reasons are joined; the browser takes only a document inside
+    a `.compass` vault, so any other goes to the first Markdown editor that
+    shows it."""
     vault = _vault_of(document)
     if vault is not None:
         named = review_editor(vault)
@@ -363,10 +395,10 @@ def choose(document):
             if context is not None:
                 return surface, context, None
             step = pending_step(surface, vault)
-            lead = f"{EDITOR_SETTING} names {surface.NAME}: " if named else ""
+            lead = f"{EDITOR_SETTING} names {surface.NAME}: " if named and not _lacks_browser(named) else ""
             return None, None, lead + reason + (f"; {step}" if step else "")
     reasons = []
-    for surface in review_surfaces.SURFACES:
+    for surface in _order_browser_last():
         context, reason = surface.configuration(document)
         if context is not None:
             return surface, context, None
@@ -381,31 +413,43 @@ def editor_report(compass_vault):
     selected editor that cannot show reviews yet is a `WARN` when the setting
     names it or a step only the human can take is waiting; one that the first
     review will install is `OK` when nothing names it. A `review_editor`
-    naming no registered surface is a `FAIL`."""
+    naming no registered surface is a `FAIL`. A `review_editor` naming the
+    browser on a machine with no browser reads as no setting. Whenever no
+    setting names the editor and the machine has no browser, the detail says
+    so; with no Markdown editor to take the reviews either, a `review_editor`
+    naming the browser is a `WARN`."""
     named = review_editor(compass_vault)
     where = f"set {EDITOR_SETTING} in .compass/meta/plugin.yaml"
     if named and review_surfaces.named(named) is None:
         known = known_editors()
         return ("FAIL", f"{EDITOR_SETTING} names {named}, which is not a review editor (known: {known})",
                 f"{where} to one of: {known}")
+    browserless = _lacks_browser(named)
+    if browserless:
+        named = None
+    reason = ", because this machine has no browser" if not named and not review_surfaces.web.find_browser() else ""
     chosen = selected_surface(compass_vault)
     if chosen is None:
+        if browserless:
+            return ("WARN", f"{EDITOR_SETTING} names {review_surfaces.web.NAME}, but this machine has no browser "
+                    "and no Markdown editor is set up; reviews are asked in the terminal",
+                    f"install a browser, or {where}")
         return "OK", "no review editor is set up; reviews are asked in the terminal", None
     with review_surfaces.check_only():
         ready = chosen.configuration(Path(compass_vault) / "index.md")[0] is not None
     if ready:
         if named:
             return "OK", f"reviews open in {named} ({EDITOR_SETTING} in plugin.yaml)", None
-        return "OK", f"reviews open in {chosen.NAME}", None
+        return "OK", f"reviews open in {chosen.NAME}{reason}", None
     source = f" ({EDITOR_SETTING} in plugin.yaml)" if named else ""
     step = pending_step(chosen, compass_vault)
     if step:
-        return "WARN", f"reviews are meant to open in {chosen.NAME}{source}, which is not set up yet", step
+        return "WARN", f"reviews are meant to open in {chosen.NAME}{source}{reason}, which is not set up yet", step
     if _installable(chosen, compass_vault):
         if named:
             return ("WARN", f"{EDITOR_SETTING} names {chosen.NAME}; its add-on is not installed yet and the first "
                     "review installs it", "run compass review --install to install it now")
-        return "OK", f"reviews open in {chosen.NAME}; its add-on installs on the first review", None
+        return "OK", f"reviews open in {chosen.NAME}{reason}; its add-on installs on the first review", None
     return ("WARN", f"{EDITOR_SETTING} names {chosen.NAME}, which is not set up; reviews are asked in the terminal",
             f"run compass review --install, or {where}")
 
@@ -414,24 +458,46 @@ def _with_setting(text, name):
     """`text` of a plugin.yaml with the first top-level `review_editor` line
     set to `name`, every other line kept as it is; the line is appended when
     the text has none. A replaced line keeps its line ending and a leading
-    byte-order mark."""
-    lines = re.findall(r"[^\n]*\n|[^\n]+", text)
-    for i, line in enumerate(lines):
-        bom = "\ufeff" if line.startswith("\ufeff") else ""
-        body = line[len(bom):]
-        bare = body.rstrip("\r\n")
-        if _SETTING_LINE.match(bare):
-            lines[i] = f"{bom}{EDITOR_SETTING}: {name}{body[len(bare):]}"
-            return "".join(lines)
+    byte-order mark. A Markdown editor also gets the line `review_prefers:
+    markdown`, which stays beside the editor line when it exists and is
+    otherwise added right after it, never twice; `web` removes every
+    top-level `review_prefers` line."""
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    lines = re.findall(r"[^\n]*\n|[^\n]+", text[len(bom):])
     newline = "\r\n" if "\r\n" in text else "\n"
-    if lines and not lines[-1].endswith(("\n", "\r")):
-        lines[-1] += newline
-    return "".join(lines) + f"{EDITOR_SETTING}: {name}{newline}"
+    at = next((i for i, line in enumerate(lines) if _SETTING_LINE.match(line.rstrip("\r\n"))), None)
+    if at is None:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += newline
+        lines.append(f"{EDITOR_SETTING}: {name}{newline}")
+        at = len(lines) - 1
+    else:
+        bare = lines[at].rstrip("\r\n")
+        lines[at] = f"{EDITOR_SETTING}: {name}{lines[at][len(bare):]}"
+    marked = [i for i, line in enumerate(lines) if _PREFERENCE_LINE.match(line.rstrip("\r\n"))]
+    if name == review_surfaces.web.NAME:
+        lines = [line for i, line in enumerate(lines) if i not in marked]
+    else:
+        preference = f"{PREFERENCE_SETTING}: {PREFERENCE_MARKDOWN}"
+        if marked:
+            first = marked[0]
+            bare = lines[first].rstrip("\r\n")
+            lines[first] = preference + lines[first][len(bare):]
+            lines = [line for i, line in enumerate(lines) if i == first or i not in marked]
+        else:
+            ending = lines[at][len(lines[at].rstrip("\r\n")):]
+            if not ending:
+                lines[at] += newline
+                ending = newline
+            lines.insert(at + 1, preference + ending)
+    return bom + "".join(lines)
 
 
 def set_editor(compass_vault, name):
     """Make `name` the vault's review editor: write the `review_editor` line
-    in `meta/plugin.yaml` and let the surface prepare itself for the project.
+    in `meta/plugin.yaml` (with the `review_prefers: markdown` line for a
+    Markdown editor, without it for `web`) and let the surface prepare itself
+    for the project.
     Returns `(lines, step)`: what was done, one line each, and the step only
     the human can take before reviews open there, or None. A line starting
     `<name>: failed` or `<name>: skipped` says the surface could not be
@@ -529,7 +595,7 @@ def move_out(compass_vault, request, target):
     surface = review_surfaces.named(request.get("surface"))
     names = request_files(request)
     for i in sorted(waiting_indexes(path, request)):
-        for candidate in [surface] if surface else review_surfaces.SURFACES:
+        for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": names[i]}, compass_vault)
             if listed is not None and _same_path(Path(listed).resolve(), target):
                 moved_path(path, i).write_bytes(b"")
@@ -570,7 +636,7 @@ def _listed_paths(request, compass_vault):
     found = []
     for name in request_files(request):
         placed = None
-        for candidate in [surface] if surface else review_surfaces.SURFACES:
+        for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
                 placed = Path(listed).resolve()
@@ -868,7 +934,7 @@ def _earlier_commits(compass_vault, documents):
             continue
         surface = review_surfaces.named(request.get("surface"))
         for name in request_files(request):
-            for candidate in [surface] if surface else review_surfaces.SURFACES:
+            for candidate in _pick_resolvers(surface):
                 listed = candidate.resolve({**request, "file": name}, compass_vault)
                 if listed is None:
                     continue
@@ -1201,7 +1267,7 @@ def _placed(request, compass_vault, only=None):
     for position, name in enumerate(request_files(request)):
         if only is not None and position not in only:
             continue
-        for candidate in [surface] if surface else review_surfaces.SURFACES:
+        for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
                 found.append(Path(listed).resolve())
@@ -1336,7 +1402,7 @@ def under_review(compass_vault, target):
         for i, name in enumerate(request_files(request)):
             if i not in waiting:
                 continue
-            for candidate in [surface] if surface else review_surfaces.SURFACES:
+            for candidate in _pick_resolvers(surface):
                 listed = candidate.resolve({**request, "file": name}, compass_vault)
                 if listed is not None and _same_path(Path(listed).resolve(), target):
                     return request
@@ -2295,8 +2361,9 @@ def install(compass_vault, shipped_root=None, automatic=False, notable_only=Fals
 
 
 def doctor_rows(compass_vault):
-    """`(name, status, detail, fix)` per surface, for `compass doctor`."""
-    return [(s.NAME, *s.doctor(compass_vault)) for s in review_surfaces.SURFACES]
+    """`(name, status, detail, fix)` per surface, for `compass doctor`: the
+    Markdown editors first, then the browser."""
+    return [(s.NAME, *s.doctor(compass_vault)) for s in _order_browser_last()]
 
 
 def extra_doctor_rows(compass_vault):

@@ -33,17 +33,18 @@ lists the same documents, then "Next version is ready" with a link to that
 review; the page polls its own address and moves there when it sees the change.
 
 The browser is configured for a document when the document sits below a
-`.compass` vault whose `meta/plugin.yaml` names `web` as `review_editor`. The
-request's `file` is relative to the vault. Delivering a review starts the
-service when none answers and opens the review's address.
+`.compass` vault and the machine has a browser (`find_browser`), whatever
+`review_editor` says. The request's `file` is relative to the vault. Delivering
+a review starts the service when none answers and opens the review's address.
 """
 
 import html
 import posixpath
 import re
+import shlex
 import sys
 import webbrowser
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import reviewlib
 import vaultlib
@@ -448,17 +449,46 @@ BAR_SCRIPT = r"""
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
 
 
+CONSOLE_BROWSERS = ("lynx", "w3m", "links", "elinks", "www-browser")
+
+
+def _is_console_browser(browser):
+    """True for a text-mode browser, which cannot render the review page and
+    holds the terminal until it exits. The browser's command is judged by its
+    first word, so flags (`lynx -dump`) and a quoted or full path
+    (`"C:/Program Files/lynx/lynx.exe" -dump`) do not hide it."""
+    command = str(getattr(browser, "name", "") or "")
+    try:
+        words = shlex.split(command, posix=False)
+    except ValueError:
+        words = command.split()
+    program = words[0].strip("\"'") if words else ""
+    name = PureWindowsPath(program).name.lower()
+    if name.endswith(".exe"):
+        name = name[: -len(".exe")]
+    return name in CONSOLE_BROWSERS
+
+
+def find_browser():
+    """The browser `webbrowser.get()` finds, or None on a machine with none,
+    such as a server or a container, or with only a text-mode browser."""
+    try:
+        browser = webbrowser.get()
+    except webbrowser.Error:
+        return None
+    return None if _is_console_browser(browser) else browser
+
+
 def configuration(document):
     """`({"root", "file_root"}, None)` when `document` sits below a `.compass`
-    vault that names `web` as its `review_editor`, else `(None, reason)`. `root`
-    is the folder holding the vault; `file_root` is the vault itself, which the
+    vault and the machine has a browser, else `(None, reason)`. `root` is the
+    folder holding the vault; `file_root` is the vault itself, which the
     request's `file` names are relative to."""
     root = vscode.vault_folder(document)
     if root is None:
         return None, f"no .compass vault contains {document}"
-    named = reviewlib.review_editor(root / ".compass")
-    if named != NAME:
-        return None, "the browser opens reviews only when review_editor names web"
+    if not find_browser():
+        return None, "this machine has no browser"
     return {"root": root, "file_root": root / ".compass"}, None
 
 
@@ -522,19 +552,35 @@ def prepare(compass_vault):
     return f"the review service answers at {reviewserve.service_address(info)}"
 
 
+def _without_browser(compass_vault, detail):
+    """`("OK", detail, None)` on a machine with a browser. With none, the
+    detail names the browser as missing and the Markdown editor reviews open
+    in instead; the row is a `WARN` when no Markdown editor is ready or can be
+    installed on the first review."""
+    if find_browser():
+        return "OK", detail, None
+    status, editor_detail, _ = reviewlib.editor_report(compass_vault)
+    if status == "OK" and editor_detail.startswith("reviews open in"):
+        return "OK", f"{detail}; this machine has no browser, so {editor_detail}", None
+    return ("WARN", f"{detail}; this machine has no browser and no Markdown editor is ready, so reviews are "
+            "asked in the terminal", "install a browser, or set up a Markdown editor with `compass review --editor`")
+
+
 def doctor(compass_vault):
     """`(status, detail, fix)` for reviewing in the browser: OK with the service
     address while it answers, OK when no service was ever started (the first
     review starts one), WARN when `serve.json` names a service that does not
-    answer or does not hold the project's secret."""
+    answer or does not hold the project's secret. On a machine with no browser
+    the detail also says reviews open in the Markdown editor that takes them,
+    and the row is a WARN when no Markdown editor can."""
     import reviewserve
 
     info = reviewserve.read_info(compass_vault)
     if info is None:
-        return "OK", "starts with the first review", None
+        return _without_browser(compass_vault, "starts with the first review")
     address = reviewserve.service_address(info)
     if reviewserve.probe_service(info):
-        return "OK", f"the review service answers at {address}", None
+        return _without_browser(compass_vault, f"the review service answers at {address}")
     return ("WARN", f"serve.json names a service at {address} that does not answer or does not hold this "
             "project's secret", "run `compass review --serve`")
 
