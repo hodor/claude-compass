@@ -1,13 +1,13 @@
 """Tests for the text that runs the approval loop of a spec, plan or research
-document: with a review surface (a markdown editor set up to receive reviews)
-the document itself reaches the human and the terminal says one line; without
-one, the plain-text walkthrough and the `AskUserQuestion` gates hold.
+document: the review rule sends the document to the human for review and each verdict
+button has a stated result; the plain-text walkthrough and the
+`AskUserQuestion` gates hold where no review surface is configured.
 
 Adversarial themes: a chat walkthrough that stays unconditional ahead of the
-review branch, a research axes gate with no review-surface branch, a terminal
-line that omits the title, id or commit, a changes verdict that never opens
-with a "Since your last review" callout, a "You decide" callout that stays in
-an approved file, and an edit that grows an always-loaded file."""
+review branch, a research axes gate with no review-surface branch, a review
+rule that sends the files without committing them first, a Needs changes press
+that never returns a next version, an Approve press with no stated result, and
+an edit that grows an always-loaded file."""
 
 import re
 import unittest
@@ -138,35 +138,31 @@ class ApprovalLoopTextTest(unittest.TestCase):
         self.assertEqual(len(bullets), 1, "expected one rule bullet about the planned axes")
         self.assertRegex(squash(bullets[0]), SURFACE + r"|draft research document")
 
-    def test_a_changes_verdict_returns_a_document_opening_with_since_your_last_review(self):
-        """Adversarial where: a revised document goes back for review with no
-        change list at the top, so the human re-reads the whole document to
-        find what moved. The phrase may live in the shared review rule or in
-        every gate."""
-        in_rules = "Since your last review" in read(PIPELINE)
-        in_every_gate = all("Since your last review" in b for b in gate_sections().values())
-        self.assertTrue(in_rules or in_every_gate, "no text opens a returned document with the callout")
+    def test_pressing_needs_changes_returns_the_next_version_of_the_document(self):
+        """Adversarial where: the review rule leaves a Needs changes press with
+        no stated result, so a document the human sent back never returns in a
+        new version for him to judge."""
+        self.assertTrue(
+            has_block(read(PIPELINE), r"needs changes", r"changes the document", r"next version"),
+            "the rule does not say a Needs changes press returns the next version",
+        )
 
-    def test_the_you_decide_callout_leaves_the_file_at_approval(self):
-        """Adversarial where: nothing in the approval text removes the
-        "You decide" callout, so an approved file keeps asking a question it
-        has already been answered."""
-        pattern = (r"you decide", r"remov|leav|delet|drop", r"approv")
-        in_rules = has_block(read(PIPELINE), *pattern)
-        in_every_gate = all(has_block(b, *pattern) for b in gate_sections().values())
-        self.assertTrue(in_rules or in_every_gate, "no text removes the callout at approval")
+    def test_pressing_approve_has_the_agent_do_the_work_that_follows(self):
+        """Adversarial where: the review rule leaves an Approve press with no
+        stated result, so an approved document ends the turn with nothing done
+        and the reader must ask again."""
+        self.assertTrue(
+            has_block(read(PIPELINE), r"press approve", r"does the work that follows"),
+            "the rule does not say an Approve press has the agent do the work that follows",
+        )
 
-    def test_the_terminal_line_names_title_id_and_commit(self):
-        """Adversarial where: the one terminal line names the document only by
-        file name, or omits the commit, so the human cannot match the review to
-        the version he is asked about."""
+    def test_the_rule_commits_the_record_and_the_page_before_sending_them(self):
+        """Adversarial where: the review rule sends the files without a commit,
+        so the human judges a version no commit names and `git diff` cannot
+        show what changed after his answer."""
         body = read(PIPELINE).split("**Review in a visual surface.**", 1)[1].split("\n\n", 1)[0]
-        match = re.search(r"one line([^;.]*)", body)
-        self.assertIsNotNone(match, "the review rule states no one-line terminal message")
-        clause = match.group(1).lower()
-        self.assertIn("title", clause)
-        self.assertRegex(clause, r"\bid\b|identifier|\b(spec|plan|research)-\d+")
-        self.assertIn("commit", clause)
+        match = re.search(r"commits the record and the page together before it sends them", body)
+        self.assertIsNotNone(match, "the review rule does not commit before it sends")
 
     def test_research_codebase_gate_sends_the_research_with_its_spec_as_one_review(self):
         """Adversarial where: the research gate of `/compass:research-codebase`

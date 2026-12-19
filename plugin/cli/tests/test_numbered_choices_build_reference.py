@@ -106,8 +106,8 @@ class BuildReferenceTest(unittest.TestCase):
         """Adversarial where: the review paragraph says "ask ... as the
         paragraph above describes"; an insertion or reorder between the two
         paragraphs makes "above" name a different paragraph. The review
-        paragraph's own gate text (`not configured` fallback, verdict
-        handling) must also survive the edit untouched."""
+        paragraph's own text (the send for review, the verdict presses, the
+        outside-`.compass` case) must also survive the edit untouched."""
         paras = paragraphs(section(PIPELINE.read_text(encoding="utf-8"), ASK_HEADING))
         ask_index = next(
             i
@@ -118,11 +118,10 @@ class BuildReferenceTest(unittest.TestCase):
         low = squash(review)
         self.assertTrue(review.startswith("**Review in a visual surface.**"))
         for needle in (
-            "on `not configured`, the gate asks through `askuserquestion` as the paragraph above describes",
-            "an approved verdict is the gate's recommended approve option",
-            "a changes verdict applies the notes",
-            "`compass review --cancel <id>`",
-            "a host with no background wake-up runs the command in the foreground",
+            "when an agent needs your decision on a document, it sends the document to you for review.",
+            "when you press approve, the agent does the work that follows.",
+            "when you press needs changes, the agent changes the document and sends you the next version.",
+            "a document outside `.compass` goes to your markdown editor.",
         ):
             with self.subTest(clause=needle[:40]):
                 self.assertIn(needle, low)

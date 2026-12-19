@@ -180,18 +180,17 @@ class DocumentedShape(unittest.TestCase):
         self.assertIn("approved|changes read|unread", doc)
         self.assertNotIn("`file <path> read|unread", doc)
 
-    def test_the_pipeline_rule_applies_each_files_verdict_to_that_document_alone(self):
+    def test_the_pipeline_rule_gives_each_verdict_press_its_own_result(self):
         """Adversarial where: the rule in the 'Review in a visual surface'
-        paragraph still tells the caller to treat a several-document review
-        as one approve or one send-back, so a document approved beside a
-        revised one is revised again or the approved one waits."""
+        paragraph gives an Approve press and a Needs changes press one shared
+        result, so a document approved is revised again or one sent back is
+        treated as approved."""
         with open(PIPELINE_RULE, encoding="utf-8") as fh:
             text = fh.read()
         paragraph = re.search(r"^\*\*Review in a visual surface\.\*\*.*$", text, re.M).group(0)
-        self.assertIn("`file` line", paragraph)
-        self.assertRegex(paragraph, r"\balone\b")
-        self.assertRegex(paragraph, r"\bapproved document\b")
-        self.assertRegex(paragraph, r"\bchanges document\b")
+        self.assertIn("When you press Approve, the agent does the work that follows.", paragraph)
+        self.assertIn("When you press Needs changes, the agent changes the document and sends you the next version.",
+                      paragraph)
 
 
 if __name__ == "__main__":
