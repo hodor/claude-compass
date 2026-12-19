@@ -61,7 +61,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
     assert len(draw.ALL_ORDER) == 8
     assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
         draw.FACE_ORDER)
-    assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) == set(draw.VARIANTS)
+    assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
+        draw.CHIBI_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -282,22 +283,23 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
     assert ids[1:-1] == ["c-%s" % v for v in draw.ALL_ORDER] + [
-        "c-simple-hiker"]
+        "c-simple-hiker", "c-chibi-hiker"]
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert listing[-1]["recommended"] in choices
     assert all(len(c.split()) == 1 for c in choices)
     assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in
-                            draw.ALL_ORDER + draw.SIMPLE_ORDER]
+                            draw.ALL_ORDER + draw.SIMPLE_ORDER
+                            + draw.CHIBI_ORDER]
     assert listing[-1]["recommended"] in {
-        draw.VARIANTS[v]["short"] for v in draw.SIMPLE_ORDER}
+        draw.VARIANTS[v]["short"] for v in draw.CHIBI_ORDER}
 
 
 def test_the_page_keeps_every_card_id_it_was_first_sent_with():
     ids = {c["id"] for c in draw.cards(draw.record_text()[1])}
     assert {"c-overview", "c-pocket", "c-hiker", "c-hub", "c-walker",
-            "q-choice"} <= ids
+            "c-simple-hiker", "q-choice"} <= ids
 
 
 def test_record_cites_lines_that_hold_the_words_it_describes():
@@ -316,6 +318,8 @@ def test_record_cites_lines_that_hold_the_words_it_describes():
     assert cited("choice").startswith("- Which character should Compass")
     assert any(s in cited("simple") for s in draw.SIMPLE_LINES)
     assert draw.SIMPLE_ASK in cited("decisions")
+    assert any(s in cited("chibi") for s in draw.CHIBI_LINES)
+    assert draw.CHIBI_ASK in cited("decisions")
     assert "Shine is the Hiker face to pick" in cited("choice")
     assert draw.NOTE_N1 in cited("decisions")
     assert "Decisions from the review" in lines[
@@ -329,7 +333,8 @@ def test_record_cites_lines_that_hold_the_words_it_describes():
 def test_source_and_record_carry_no_em_or_en_dash():
     source = (DRAW_DIR / "draw.py").read_text(encoding="utf-8")
     record = draw.record_text()[0]
-    page = draw.preview_page() + draw.grid_picture() + draw.simple_picture()
+    page = (draw.preview_page() + draw.grid_picture() + draw.simple_picture()
+            + draw.chibi_picture())
     for text in (source, record, page):
         assert "\u2014" not in text and "\u2013" not in text
 
@@ -546,4 +551,209 @@ def test_the_original_hiker_and_its_faces_are_unchanged_by_the_simple_body():
     assert draw.VARIANT_ORDER == ("pocket", "hiker", "hub", "walker")
     assert draw.FACE_ORDER == ("dots", "cat", "sleepy", "shine")
     assert "".join(draw.sprite("hiker", "done")).count("B") > 0
+    assert len(draw.ALL_ORDER) == 8
+
+
+# ----- the chibi Hiker: the simple Hiker's colours with a body that is mostly
+# head, low wide eyes, blush, a tiny mouth and small feet or hands
+
+CHIBI_COMBOS = [(v, look) for v in draw.CHIBI_ORDER for look in draw.LOOKS]
+
+
+def chibi_headings(look):
+    """The headings a look's needle takes: all of them while working, the
+    wobble while waiting and north when done."""
+    if look == "working":
+        return set(draw.SPIN_HEADINGS) | set(range(0, 360, 5))
+    if look == "waiting":
+        return {h % 360 for h in draw.WOBBLE_HEADINGS} | set(
+            range(-35, 36, 5))
+    return {0}
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_a_chibi_sprite_is_16_by_16_and_uses_only_the_palette(variant, look):
+    for heading in HEADINGS:
+        rows = draw.sprite(variant, look, heading)
+        assert len(rows) == 16 and all(len(row) == 16 for row in rows)
+        assert set("".join(rows)) <= set(draw.PALETTE) | {"."}
+
+
+def test_the_chibi_hiker_has_three_distinct_bodies_in_every_look():
+    assert len(draw.CHIBI_ORDER) == 3
+    assert set(draw.CHIBI_ORDER) <= set(draw.VARIANTS)
+    assert not set(draw.CHIBI_ORDER) & (
+        set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER))
+    for look in draw.LOOKS:
+        sprites = {tuple(draw.sprite(v, look, 0)) for v in draw.CHIBI_ORDER}
+        assert len(sprites) == 3, look
+
+
+@pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
+def test_the_chibi_looks_differ_pairwise(variant):
+    for look_a in draw.LOOKS:
+        for look_b in draw.LOOKS:
+            if look_a < look_b:
+                assert (draw.sprite(variant, look_a, 0)
+                        != draw.sprite(variant, look_b, 0)), (look_a, look_b)
+
+
+@pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
+def test_the_chibi_done_look_points_the_needle_north(variant):
+    tip = letters(draw.sprite(variant, "done"), "n")
+    assert tip and {x for x, _ in tip} <= {7, 8}
+    assert max(y for _, y in tip) <= 8
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_the_chibi_needle_never_overlaps_an_eye_brow_or_mouth_pixel(
+        variant, look):
+    layers = draw.parts(variant, look)
+    face = pixel_set(layers["face"])
+    assert face, "the face draws something"
+    for heading in chibi_headings(look):
+        tip, tail = draw.needle_pixels(heading % 360, layers["fwd"],
+                                       layers["back"])
+        assert not (tip | tail) & face, (variant, look, heading)
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_the_chibi_face_draws_over_the_needle_it_never_hides_the_face(
+        variant, look):
+    face = draw.parts(variant, look)["face"]
+    for heading in chibi_headings(look):
+        rows = draw.sprite(variant, look, heading)
+        for y in range(16):
+            for x in range(16):
+                if face.get(x, y) != ".":
+                    assert rows[y][x] == face.get(x, y), (x, y, heading)
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_a_chibi_has_big_eyes_low_and_wide_with_one_shine_pixel_each(
+        variant, look):
+    face = draw.parts(variant, look)["face"].lines()
+    if look == "done":
+        eyes = {p for p in pixel_set(draw.parts(variant, look)["face"])
+                if 8 <= p[1] <= 9}
+        assert {x for x, _ in eyes} == {3, 4, 5, 10, 11, 12}
+        return
+    white = letters(face, "w")
+    for lo, hi in ((3, 4), (11, 12)):
+        eye = [(x, y) for x, y in white if lo <= x <= hi and 8 <= y <= 10]
+        shine = [(x, y) for x, y in letters(face, "b") if lo <= x <= hi]
+        assert len(eye) == 5 and len(shine) == 1
+        assert shine[0][1] == 8
+    assert not any(y < 8 for _, y in letters(face, "b"))
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_a_chibi_has_one_pink_cheek_pixel_each_side_and_a_tiny_mouth(
+        variant, look):
+    face = draw.parts(variant, look)["face"].lines()
+    cheeks = letters(face, "p")
+    assert len(cheeks) == 2 and cheeks[0][1] == cheeks[1][1]
+    assert cheeks[0][0] + cheeks[1][0] == 15
+    assert "p" in draw.PALETTE
+    mouth = [p for p in letters(face, "w") if p[1] >= 11]
+    assert 2 <= len(mouth) <= 4
+    assert all(6 <= x <= 9 for x, _ in mouth)
+
+
+@pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
+def test_the_chibi_waiting_look_lifts_slanted_brows_above_the_eyes(variant):
+    waiting = pixel_set(draw.parts(variant, "waiting")["face"])
+    working = pixel_set(draw.parts(variant, "working")["face"])
+    brows = {p for p in waiting - working if p[1] <= 7}
+    assert len(brows) == 4 and {x for x, _ in brows} == {3, 4, 11, 12}
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_the_chibi_case_keeps_the_simple_ring_dial_and_one_north_mark(
+        variant, look):
+    under = draw.parts(variant, look)["under"].lines()
+    assert len(letters(under, "r")) == 2
+    assert {x for x, _ in letters(under, "r")} == {7, 8}
+    assert letters(under, "b") and letters(under, "d")
+    assert set("".join(under)) <= {".", "b", "d", "r", "B", "y"}
+
+
+@pytest.mark.parametrize("variant,look", CHIBI_COMBOS)
+def test_the_chibi_head_is_most_of_the_figure(variant, look):
+    under = draw.parts(variant, look)["under"].lines()
+    head = len(letters(under, "b")) + len(letters(under, "d")) + len(
+        letters(under, "r"))
+    extras = len(letters(under, "B")) + len(letters(under, "y"))
+    assert 0 < extras <= 8 and head > 10 * extras
+
+
+def test_chibi_feet_and_hands_are_one_to_two_pixels_across():
+    for look in draw.LOOKS:
+        feet = letters(draw.parts("chibi_feet", look)["under"].lines(), "B")
+        assert {y for _, y in feet} == {15}
+        assert {x for x, _ in feet} == {5, 6, 9, 10}
+        assert letters(draw.parts("chibi_hands", look)["under"].lines(),
+                       "B") != feet
+    for look in draw.LOOKS:
+        hands = letters(draw.parts("chibi_hands", look)["under"].lines(), "B")
+        assert len(hands) == 8
+        assert all(x in (0, 1, 14, 15) for x, _ in hands)
+
+
+def test_the_chibi_loop_adds_a_gold_loop_to_the_feet_body():
+    for look in draw.LOOKS:
+        loop = draw.parts("chibi_loop", look)["under"].lines()
+        feet = draw.parts("chibi_feet", look)["under"].lines()
+        assert letters(loop, "y") and not letters(feet, "y")
+        assert letters(loop, "B") == letters(feet, "B")
+        assert all(y == 0 for _, y in letters(loop, "y"))
+
+
+def test_the_chibi_hands_rise_when_done_and_the_left_hand_when_waiting():
+    def hand_rows(look, side):
+        under = draw.parts("chibi_hands", look)["under"].lines()
+        return {y for x, y in letters(under, "B")
+                if (x <= 1) == (side == "left")}
+
+    assert hand_rows("working", "left") == hand_rows("working", "right") == {
+        9, 10}
+    assert hand_rows("done", "left") == hand_rows("done", "right") == {4, 5}
+    assert hand_rows("waiting", "left") == {4, 5}
+    assert hand_rows("waiting", "right") == {9, 10}
+
+
+@pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
+def test_a_chibi_never_covers_a_corner_mark(variant):
+    assert draw.sprite(variant, "done")[2][1] == "y"
+    assert draw.sprite(variant, "done")[3][1] == "y"
+    assert draw.sprite(variant, "waiting")[0][14] == "y"
+    assert draw.sprite(variant, "waiting")[4][14] == "y"
+
+
+@pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
+def test_the_chibi_working_look_spins_and_waiting_wobbles_in_smil(variant):
+    working = draw.sprite_group(variant, "working")
+    assert working.count('attributeName="opacity"') >= 24
+    assert "<script" not in working
+    waiting = draw.sprite_group(variant, "waiting")
+    assert waiting.count("data-heading=") == len(set(
+        h % 360 for h in draw.WOBBLE_HEADINGS))
+
+
+def test_the_chibi_picture_shows_simple_shine_and_three_chibis_at_8x_and_1x():
+    picture = draw.chibi_picture()
+    assert picture.count("scale(8)") == 12 and picture.count("scale(1)") >= 12
+    for variant in ("simple_shine",) + draw.CHIBI_ORDER:
+        assert 'data-variant="%s"' % variant in picture
+    assert all(len(w.split()) <= 3 for w in text_runs(picture))
+    assert "shape-rendering" in picture
+
+
+def test_the_chibi_hiker_leaves_every_earlier_variant_unchanged():
+    assert draw.VARIANT_ORDER == ("pocket", "hiker", "hub", "walker")
+    assert draw.FACE_ORDER == ("dots", "cat", "sleepy", "shine")
+    assert draw.SIMPLE_ORDER == ("simple", "simple_dots", "simple_cat",
+                                 "simple_sleepy", "simple_shine")
+    assert draw.CHIBI_ORDER == ("chibi_feet", "chibi_loop", "chibi_hands")
+    assert draw.PALETTE["p"] == "#ff9eb5"
     assert len(draw.ALL_ORDER) == 8

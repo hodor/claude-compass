@@ -410,6 +410,88 @@ def _simple_face_shine(look, over):
         over.put([(x, 3) for x in (3, 4, 5, 10, 11, 12)], "w")
 
 
+# ----- the chibi Hiker: a body that is mostly head, low wide eyes, blush, a
+# tiny mouth and small feet or hands
+
+CHIBI_FWD, CHIBI_BACK = 2.8, 1.6
+
+
+def _chibi_dial():
+    """The chibi case: a blue ring with a plain dark dial that fills the head,
+    and one red north mark on the ring. Row 0 and row 15 stay free for a loop
+    and feet, and columns 0 and 15 for hands."""
+    under = Canvas()
+    under.disk(8, 8, 7.0, "b")
+    under.disk(8, 8, 6.0, "d")
+    under.put([(7, 1), (8, 1)], "r")
+    return under
+
+
+def _chibi_face(look, face):
+    """Big white eyes with a blue shine, set low and wide, a blush pixel under
+    each, and a tiny mouth. The open eyes and brows sit left of
+    column 5 or right of column 10 and the mouth below row 10, so the short
+    needle never reaches them while it spins or wobbles. Done closes the eyes
+    into ^ ^ while the needle points north; waiting lifts slanted brows."""
+    if look == "done":
+        face.put([(3, 9), (4, 8), (5, 9), (10, 9), (11, 8), (12, 9)], "w")
+        face.put([(6, 11), (7, 12), (8, 12), (9, 11)], "w")
+    else:
+        for left in (3, 11):
+            face.fill(left, 8, left + 1, 10, "w")
+        face.put([(3, 8), (11, 8)], "b")
+        if look == "working":
+            face.put([(7, 12), (8, 12)], "w")
+        else:
+            face.put([(3, 7), (4, 6), (11, 6), (12, 7)], "w")
+            face.put([(7, 12), (8, 12), (7, 13), (8, 13)], "w")
+    face.put([(5, 11), (10, 11)], "p")
+
+
+def _chibi_feet(look, under):
+    """Two small feet under the case."""
+    under.fill(5, 15, 6, 15, "B")
+    under.fill(9, 15, 10, 15, "B")
+
+
+def _chibi_loop(look, under):
+    """A gold hanging loop on top, like a pocket compass bow, and small feet."""
+    under.fill(6, 0, 9, 0, "y")
+    _chibi_feet(look, under)
+
+
+def _chibi_hands(look, under):
+    """Two small hands gripping the sides of the case: both low while working,
+    the left one up while waiting, both up when done."""
+    low_left, low_right = (0, 9), (14, 9)
+    high_left, high_right = (0, 4), (14, 4)
+    if look == "working":
+        spots = [low_left, low_right]
+    elif look == "done":
+        spots = [high_left, high_right]
+    else:
+        spots = [high_left, low_right]
+    for x, y in spots:
+        under.fill(x, y, x + 1, y + 1, "B")
+
+
+def _chibi_layers(body):
+    """A chibi Hiker look builder: the chibi dial, the chibi face over it and
+    the body parts `body` draws."""
+    def draw_look(look):
+        face, over, under = Canvas(), Canvas(), _chibi_dial()
+        _chibi_face(look, face)
+        for y in range(GRID):
+            for x in range(GRID):
+                if face.get(x, y) != ".":
+                    over.rows[y][x] = face.get(x, y)
+        over.fill(7, 7, 8, 8, "w")
+        body(look, under)
+        return {"under": under, "over": over, "face": face,
+                "fwd": CHIBI_FWD, "back": CHIBI_BACK, "tail": "b"}
+    return draw_look
+
+
 def _hub(look):
     """Green compass whose hub is the face: a cream head sits on top of a
     long needle, so only the point and the tail show around it."""
@@ -488,6 +570,12 @@ VARIANTS = {
                       "draw": _simple_layers(_simple_face_sleepy)},
     "simple_shine": {"name": "Simple Shine", "short": "Simple-Shine",
                      "draw": _simple_layers(_simple_face_shine)},
+    "chibi_feet": {"name": "Chibi Feet", "short": "Chibi-Feet",
+                   "draw": _chibi_layers(_chibi_feet)},
+    "chibi_loop": {"name": "Chibi Loop", "short": "Chibi-Loop",
+                   "draw": _chibi_layers(_chibi_loop)},
+    "chibi_hands": {"name": "Chibi Hands", "short": "Chibi-Hands",
+                    "draw": _chibi_layers(_chibi_hands)},
 }
 # The four designs, then the Hiker with its four other faces.
 VARIANT_ORDER = ("pocket", "hiker", "hub", "walker")
@@ -496,6 +584,8 @@ ALL_ORDER = ("pocket", "hiker") + FACE_ORDER + ("hub", "walker")
 # The simple Hiker with its four other faces, in the same order as the Hiker.
 SIMPLE_ORDER = ("simple", "simple_dots", "simple_cat", "simple_sleepy",
                 "simple_shine")
+# The chibi Hiker: feet, a loop with feet, and hands.
+CHIBI_ORDER = ("chibi_feet", "chibi_loop", "chibi_hands")
 
 
 def parts(variant, look):
@@ -680,7 +770,7 @@ def grid_picture():
 
 def choice_picture():
     """The done look of every variant at 6x, in rows of five."""
-    order = ALL_ORDER + SIMPLE_ORDER
+    order = ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
     cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
     height = row_h * (-(-len(order) // per_row))
@@ -729,11 +819,43 @@ def simple_picture():
             'simple faces</title>%s</svg>' % (width, height, "".join(parts_)))
 
 
+def chibi_picture():
+    """Simple Shine beside the three chibi Hikers: a column for each, the
+    three looks at 8x one under another, and the three looks at 1x below."""
+    order = ("simple_shine",) + CHIBI_ORDER
+    cell, label_w, big, strip = 150, 160, 128, 40
+    top = 8
+    width = label_w + cell * len(order)
+    height = top + 3 * (big + 8) + strip + 44
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
+    for r, look in enumerate(LOOKS):
+        parts_.append(_text(label_w - 12, top + r * (big + 8) + big // 2 + 5,
+                            LOOK_NAMES[look], size=20, anchor="end"))
+    parts_.append(_text(label_w - 12, top + 3 * (big + 8) + 28, "1x", size=20,
+                        anchor="end"))
+    for c, variant in enumerate(order):
+        left = label_w + c * cell + (cell - big) // 2
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, left,
+                                       top + r * (big + 8), 8))
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, left + 8 + r * 40,
+                                       top + 3 * (big + 8) + 12, 1))
+        parts_.append(_text(label_w + c * cell + cell / 2, height - 14,
+                            VARIANTS[variant]["name"], size=20))
+    return ('<svg id="pic-chibi" role="img" aria-label="Simple Shine and the '
+            'three chibi Hikers, three looks each, at 8x and 1x" '
+            'viewBox="0 0 %d %d"><title>Simple Shine beside the three chibi '
+            'Hikers</title>%s</svg>' % (width, height, "".join(parts_)))
+
+
 def preview_page():
     """A page that draws every look of every variant at true pixel sizes:
     1x (16 px), 4x and 8x, on the page's dark colours."""
     rows = []
-    for variant in ALL_ORDER + SIMPLE_ORDER:
+    for variant in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER:
         cells = []
         for look in LOOKS:
             sizes = "".join(
@@ -833,6 +955,28 @@ SIMPLE_CHOICE_NOTE = ("Simple Shine is the simple face to pick: at the "
                       "two shapes that still read, and the needle stays "
                       "clear of both.")
 
+CHIBI_LINES = [
+    "The simple Hiker's blue ring, dark dial and red north mark with a chibi "
+    "face: big white eyes with a blue shine, set low and wide, a pink blush "
+    "pixel under each eye and a tiny mouth.",
+    "Three bodies: Chibi Feet has two small feet. Chibi Loop adds a gold loop "
+    "on top, like a pocket compass bow. Chibi Hands has two small hands that "
+    "grip the case and rise when it is done.",
+    "Working: the needle spins. Done: the needle points north and the eyes "
+    "close into ^ ^. Waiting: the needle wobbles and slanted brows lift. The "
+    "needle never touches an eye, a brow or the mouth.",
+]
+
+CHIBI_ASK = ("The character is drawn chibi: tiny, cute and mostly "
+             "head.")
+
+CHIBI_RECOMMENDED = "Chibi-Feet"
+
+CHIBI_CHOICE_NOTE = ("Chibi Feet is the chibi to pick: at the smallest size "
+                     "its two feet give the plainest round outline, so the "
+                     "low wide eyes, the blush and the tiny mouth are what "
+                     "you see.")
+
 NOTE_N1 = ("The Hiker keeps its colour scheme and gains alternative "
            "eyes and mouths.")
 
@@ -863,7 +1007,7 @@ def record_text(commit="", branch=""):
         "updated: %s" % TODAY,
         'summary: "Four original pixel-art compass characters and four other '
         'faces for the Hiker on a 16 by 16 grid, plus a simple Hiker with five '
-        'faces, each with a working, a done and a waiting look drawn in plain '
+        'faces and a chibi Hiker with three bodies, each with a working, a done and a waiting look drawn in plain '
         'SVG animation; you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
         'git_commit: "%s"' % commit,
@@ -893,6 +1037,11 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in SIMPLE_LINES]
     cites["simple"] = "%d-%d" % (first, len(lines))
     lines.append("")
+    lines.append("## Chibi Hiker")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in CHIBI_LINES]
+    cites["chibi"] = "%d-%d" % (first, len(lines))
+    lines.append("")
     lines += [
         "## Question",
         "- Which character should Compass use on the review pages?",
@@ -902,9 +1051,10 @@ def record_text(commit="", branch=""):
         "the smallest of the four designs.",
         "- %s" % FACE_NOTE,
         "- %s" % SIMPLE_CHOICE_NOTE,
+        "- %s" % CHIBI_CHOICE_NOTE,
         "",
     ]
-    cites["choice"] = "%d-%d" % (len(lines) - 5, len(lines) - 1)
+    cites["choice"] = "%d-%d" % (len(lines) - 6, len(lines) - 1)
     lines += [
         "## Decisions from the review",
         "- Hiker faces: %s" % NOTE_N1,
@@ -916,9 +1066,15 @@ def record_text(commit="", branch=""):
         "less: one blue ring, a plain dial, one red north mark and a short "
         "needle that never crosses the face. All five faces were redrawn in "
         "it.",
+        "- Chibi Hiker: %s" % CHIBI_ASK,
+        "- The character is chibi, tiny and cute: the chibi Hiker keeps the "
+        "Hiker's colours and gives the case a body that is mostly head, big "
+        "eyes set low and wide with one shine pixel, a blush pixel under each "
+        "eye, a tiny mouth and small feet or hands. Three bodies were drawn "
+        "on the simple Hiker.",
         "",
     ]
-    cites["decisions"] = "%d-%d" % (len(lines) - 4, len(lines) - 1)
+    cites["decisions"] = "%d-%d" % (len(lines) - 6, len(lines) - 1)
     return "\n".join(lines), cites
 
 
@@ -929,6 +1085,9 @@ def read_cites():
 
 SIMPLE_HEADLINE = ("The simple Hiker keeps the colours and draws far less, so "
                    "the face stays clear.")
+
+CHIBI_HEADLINE = ("The chibi Hiker is tiny and cute: mostly head, low wide "
+                  "eyes, blush and small feet or hands.")
 
 HEADLINES = {
     "pocket": "Pocket is a gold pocket compass with a crown and cheeks.",
@@ -1005,12 +1164,32 @@ def cards(cites):
         "lines": cites["simple"],
     })
     out.append({
+        "id": "c-chibi-hiker", "part": "finding",
+        "headline": CHIBI_HEADLINE,
+        "picture": chibi_picture(),
+        "text": [
+            {"label": "What was done",
+             "text": "Drew three chibi Hikers on the simple Hiker's body and "
+                     "set them beside Simple Shine, each in three looks at 8x "
+                     "and 1x."},
+            {"label": "What was found",
+             "text": " ".join(CHIBI_LINES)},
+            {"label": "Why it matters to this project",
+             "text": "The character is tiny and cute. A "
+                     "body that is mostly head with low wide eyes and blush "
+                     "is the chibi shape, and small feet or hands give it a "
+                     "body without spending face pixels."},
+        ],
+        "lines": cites["chibi"],
+    })
+    out.append({
         "id": "q-choice", "part": "question",
         "headline": "Which character should Compass use on the review pages?",
         "picture": choice_picture(),
         "choices": [VARIANTS[key]["short"]
-                    for key in ALL_ORDER + SIMPLE_ORDER] + ["None"],
-        "recommended": SIMPLE_RECOMMENDED,
+                    for key in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER] + [
+                        "None"],
+        "recommended": CHIBI_RECOMMENDED,
         "text": ["Hub keeps its face clear at the smallest size, because the "
                  "needle sits behind the face and a bare point shows around "
                  "it.",
@@ -1018,6 +1197,7 @@ def cards(cites):
                  "face is the smallest of the four designs.",
                  FACE_NOTE,
                  SIMPLE_CHOICE_NOTE,
+                 CHIBI_CHOICE_NOTE,
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
     })
