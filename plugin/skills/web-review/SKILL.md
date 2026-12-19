@@ -27,15 +27,16 @@ The card list is JSON with `record` and `cards`, one object per card with `id`, 
 
 Card rules, each with its reason:
 
-- The first card is the overview. It says what the page shows and what the human decides, and it names every guess in the record.
-- Make each card stand alone. State what it is about and what it answers first: an answer shown without its question cannot be judged.
+- Make the first card the overview: it says what the page shows and what the human decides, and names every guess in the record.
+- Make each card stand alone. State what it is about and answers first: an answer without its question cannot be judged.
 - Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
 - A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended"; see `card-format.md`.
 - A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
-- Never ask the human to download, save or move a file. The page saves each answer itself.
+- Never ask the human to download, save or move a file: the page saves each answer.
+- For motion (working band, card entry, the Compass character), read `animations.md`.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
 - A picture on a claim sits with its source, because pictures raise belief more than understanding.
@@ -47,11 +48,11 @@ Card rules, each with its reason:
 
 ## Waiting for a send
 
-Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note, and the review stays open. The human may send again, so start a new wait after each round.
+Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note. The review stays open. Start a new wait after each round.
 
 The address you give the human is the review bar's (`/r/<id>/<token>`, as `--serve` prints it), never a page's.
 
-The page has two levels of answer. Inside each document's panel, "Approve this document" and "Needs changes" answer that document alone and leave the review open: the human can keep adding notes or change the answer. At the end of the bar, "Finish review" approves every document still open in this review and closes it (a document a newer review lists or took over is left as it is), so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Finish review, stop waiting on the review and run no `--close`: the page already closed it. Finish review is off while you work on a send, so finish the round with `--progress <id> done` first.
+The page has two levels of answer. In each document's panel, "Approve this document" and "Needs changes" answer that document alone and leave the review open: the human can keep adding notes or change the answer. At the end of the bar, "Finish review" approves every document still open in this review and closes it (a document a newer review lists or took over is left as it is), so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Finish review, stop waiting on the review and run no `--close`: the page already closed it. Finish review is off while you work on a send, so finish the round with `--progress <id> done` first.
 
 ## Answering a send
 
@@ -114,6 +115,6 @@ CompassNotes.createWidgetRegistry().register({ name: "example-counter", fields: 
 - Building the page before the record is committed. Its source lines then point at text that moved.
 - Rebuilding from a fresh card list. Every id changes and every note loses its card.
 - Committing the page without its card file. History then holds the words only inside HTML.
-- Never add a tour button: the tour starts by itself when you report done.
-- Never queue sends: while Compass works Send is off, and notes written meanwhile are saved like any other.
-- Moving a note without asking. Propose it in the note and wait for the human.
+- Never add a tour button: the tour starts when you report done.
+- Never queue sends: Send is off while Compass works; notes written meanwhile are saved.
+- Moving a note without asking: propose it in the note and wait.
