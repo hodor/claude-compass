@@ -1037,9 +1037,20 @@
       b.setAttribute("aria-pressed", "false");
       b.setAttribute("data-kind", kind);
       for (const part of withIcon(kind, KIND_LABEL[kind])) b.appendChild(part);
-      b.addEventListener("click", () => setMode(mode === kind ? null : kind));
       modeButtons[kind] = b;
       bar.appendChild(b);
+    }
+    // The kind buttons are the `mark` widget bound to the bar's markup: a press saves a record
+    // naming the kind, which the layer takes as the mode to mark in. Without a registered `mark`
+    // type each button takes the press itself.
+    if (widgets.fields("mark")) {
+      widgets.create({ type: "mark", id: "mode", kind: "" }, {
+        doc,
+        element: bar,
+        save: (record) => setMode(mode === record.kind ? null : record.kind),
+      }).draw(bar);
+    } else {
+      for (const kind of KINDS) modeButtons[kind].addEventListener("click", () => setMode(mode === kind ? null : kind));
     }
     let listOpen = false;
     let listFilter = "all";
@@ -1771,10 +1782,6 @@
         kinds.appendChild(option);
       }
       kinds.value = n.kind;
-      kinds.addEventListener("change", () => {
-        setKind(n, kinds.value);
-        kinds.value = n.kind;
-      });
       const minimize = iconButton("minimize", "Minimize", "Minimize this note", () => {
         closeNote(n);
         badge.focus();
@@ -1798,11 +1805,17 @@
       ta.setAttribute("placeholder", "Write a message");
       ta.setAttribute("rows", "2");
       ta.style.setProperty("field-sizing", "content");
-      ta.addEventListener("input", () => {
+      const kindPicked = (kind) => {
+        kinds.value = kind;
+        setKind(n, kind);
+        kinds.value = n.kind;
+      };
+      const draftTyped = (text) => {
+        if (ta.value !== text) ta.value = text;
         sizeField(ta);
-        post({ type: "draft", note: n.id, text: ta.value });
+        post({ type: "draft", note: n.id, text });
         startTourIfReady();
-      });
+      };
       ta.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
           ev.preventDefault();
@@ -1818,6 +1831,19 @@
       composer.appendChild(ta);
       composer.appendChild(actions);
       for (const child of [head, callout, proposal, list, composer]) thread.appendChild(child);
+      // The kind select and the message field are the `note` widget bound to the thread's markup:
+      // a change saves a record, which the layer reads as a new kind or as new draft words.
+      // Without a registered `note` type the two elements take their events themselves.
+      if (widgets.fields("note")) {
+        widgets.create({ type: "note", id: n.id, kind: n.kind, text: "" }, {
+          doc,
+          element: thread,
+          save: (record) => (record.kind !== n.kind ? kindPicked(record.kind) : draftTyped(record.text)),
+        }).draw(thread);
+      } else {
+        kinds.addEventListener("change", () => kindPicked(kinds.value));
+        ta.addEventListener("input", () => draftTyped(ta.value));
+      }
       thread.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
           ev.stopPropagation();

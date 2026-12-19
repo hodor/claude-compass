@@ -123,7 +123,19 @@
     return (element && adoptVerdict(data, change, element)) || verdictWords(doc, data, change, null);
   }
 
-  function noteView(doc, data, change) {
+  // The kind select and the message field of a note's thread on the page.
+  function adoptNote(data, change, element) {
+    const kinds = element.querySelector(".cn-kind-select");
+    const area = element.querySelector("textarea");
+    if (!kinds || !area) return null;
+    kinds.addEventListener("change", () => change({ kind: kinds.value, text: area.value }));
+    area.addEventListener("input", () => change({ kind: kinds.value, text: area.value }));
+    return { root: element, adopted: true, sync() {} };
+  }
+
+  function noteView(doc, data, change, element) {
+    const adopted = element && adoptNote(data, change, element);
+    if (adopted) return adopted;
     const rootEl = make(doc, "div", "cw-note");
     rootEl.setAttribute("data-widget", NOTE.name);
     const badge = make(doc, "span", "cw-kind");
@@ -139,7 +151,17 @@
     };
   }
 
-  function markView(doc, data, change) {
+  // The buttons a page already holds, each marked with the kind it stands for.
+  function adoptMark(data, change, element) {
+    const buttons = Array.from(element.querySelectorAll("[data-kind]"));
+    if (!buttons.length) return null;
+    for (const b of buttons) b.addEventListener("click", () => change({ kind: b.getAttribute("data-kind") }));
+    return { root: element, adopted: true, sync() {} };
+  }
+
+  function markView(doc, data, change, element) {
+    const adopted = element && adoptMark(data, change, element);
+    if (adopted) return adopted;
     const rootEl = make(doc, "div", "cw-mark");
     rootEl.setAttribute("data-widget", MARK.name);
     rootEl.setAttribute("role", "group");

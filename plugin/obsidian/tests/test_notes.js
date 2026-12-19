@@ -6340,3 +6340,65 @@ describe("layer: Go with recommended", () => {
     assert.equal(chosen(ctx, "q1"), null);
   });
 });
+
+describe("layer: note and mark controls are made by the registered factories", () => {
+  const builtIns = require("../compass-review/widgets/index.js").builtIns;
+  const storedNote = () => ({ notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "", status: null, tour: [] });
+  const without = (...types) => builtIns.filter((w) => !types.includes(w.type.name));
+  const modeButton = (ctx, kind) => everything(ctx).find((e) => e.localName === "button" && e.getAttribute("data-kind") === kind && /cn-mode/.test(e.getAttribute("class") || ""));
+  const kindSelectOf = (ctx, id) => kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-kind-select");
+
+  it("takes the kind select and the message field of a thread through the note factory, whose record the layer reads", () => {
+    /** Adversarial where: the thread listens to its select itself, so a replaced note factory is never
+     *  asked and a custom note control cannot change a note's kind or its draft words. */
+    const hosts = [];
+    const standIn = { type: { name: "note", fields: ["id", "kind", "text"] }, factory: (host) => { hosts.push(host); return { draw() {}, state: () => ({}), save: () => ({}), restore() {} }; } };
+    const ctx = startLayer({ options: { saved: storedNote(), widgets: without("note").concat(standIn) } });
+    assert.equal(hosts.length, 1, "one note widget for one note");
+    assert.equal(hosts[0].element.getAttribute("data-note-id"), "n1", "the widget is handed the thread's markup");
+    hosts[0].save({ type: "note", id: "n1", kind: "bad", text: "" });
+    assert.equal(lastNotes(ctx).find((n) => n.id === "n1").kind, "bad");
+    hosts[0].save({ type: "note", id: "n1", kind: "bad", text: "half a thought" });
+    assert.equal(ctx.host.last("draft").text, "half a thought");
+  });
+
+  it("changes a note's kind and posts its draft through the built-in note widget", () => {
+    /** Adversarial where: the widget binds to the markup but its saved record is read wrongly, so a
+     *  kind switch posts nothing or a typed word is lost. */
+    const ctx = startLayer({ options: { saved: storedNote(), widgets: builtIns } });
+    badges(ctx).find((b) => b.getAttribute("data-note-id") === "n1").click();
+    const select = kindSelectOf(ctx, "n1");
+    select.value = "good";
+    select.dispatchEvent({ type: "change", bubbles: true });
+    assert.equal(lastNotes(ctx).find((n) => n.id === "n1").kind, "good");
+    const field = kit.descendants(threadOf(ctx, "n1")).find((e) => e.localName === "textarea");
+    kit.type(field, "typed words");
+    assert.equal(ctx.host.last("draft").text, "typed words");
+  });
+
+  it("sets the marking kind through the mark factory and shows the pressed button", () => {
+    /** Adversarial where: the kind buttons take their own clicks, so a replaced mark factory never sees
+     *  the bar, or a second press of the same kind leaves the mode on. */
+    const hosts = [];
+    const standIn = { type: { name: "mark", fields: ["id", "kind"] }, factory: (host) => { hosts.push(host); return { draw() {}, state: () => ({}), save: () => ({}), restore() {} }; } };
+    const ctx = startLayer({ options: { widgets: without("mark").concat(standIn) } });
+    assert.equal(hosts.length, 1);
+    hosts[0].save({ type: "mark", id: "mode", kind: "good" });
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "true");
+    hosts[0].save({ type: "mark", id: "mode", kind: "good" });
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false");
+    modeButton(ctx, "good").click();
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false", "the button takes no press of its own");
+  });
+
+  it("presses the kind buttons through the built-in mark widget", () => {
+    /** Adversarial where: the adopted buttons bind twice or not at all, so a press toggles the mode
+     *  twice (and ends off) or does nothing. */
+    const ctx = startLayer({ options: { widgets: builtIns } });
+    modeButton(ctx, "bad").click();
+    assert.equal(modeButton(ctx, "bad").getAttribute("aria-pressed"), "true");
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false");
+    modeButton(ctx, "bad").click();
+    assert.equal(modeButton(ctx, "bad").getAttribute("aria-pressed"), "false");
+  });
+});
