@@ -423,19 +423,39 @@ def write_whole(path, data, base):
     """Replace the content of the file `path` by `data`. A file with one name
     is replaced through a uniquely named sibling moved over it, so a failure
     part way leaves the old bytes. A file with several hard links is written in
-    place, so every name keeps showing it: the new bytes go over the old ones
-    and the file is cut to their length, never to zero first. Either way the
-    bytes of `path` are hashed again just before the change; a hash other than
-    `base` is a Refusal 409 that leaves `path` as it is. Returns the hex
-    SHA-256 of the bytes read back from `path`."""
+    place, so every name keeps showing it: its old bytes are first copied to a
+    uniquely named sibling backup and synced, the new bytes go over the old
+    ones and the file is cut to their length, and the backup is removed once
+    the new bytes are synced. A backup that cannot be written is an OSError
+    with nothing written to `path`; a failure while writing in place leaves
+    the backup and says its name in the OSError. Either way the bytes of `path`
+    are hashed again just before the change; a hash other than `base` is a
+    Refusal 409 that leaves `path` as it is. Returns the hex SHA-256 of the
+    bytes read back from `path`."""
     if path.stat().st_nlink > 1:
-        if hashlib.sha256(path.read_bytes()).hexdigest() != base:
+        old = path.read_bytes()
+        if hashlib.sha256(old).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
-        with open(path, "r+b") as handle:
-            handle.write(data)
-            handle.truncate()
-            handle.flush()
-            os.fsync(handle.fileno())
+        backup = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-backup")
+        try:
+            with open(backup, "xb") as copy:
+                copy.write(old)
+                copy.flush()
+                os.fsync(copy.fileno())
+        except OSError:
+            with contextlib.suppress(OSError):
+                backup.unlink()
+            raise
+        try:
+            with open(path, "r+b") as handle:
+                handle.write(data)
+                handle.truncate()
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as error:
+            raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
+        with contextlib.suppress(OSError):
+            backup.unlink()
         return hashlib.sha256(path.read_bytes()).hexdigest()
     staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
     try:
