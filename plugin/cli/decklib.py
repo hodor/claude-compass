@@ -342,12 +342,23 @@ def _is_hidden(attrs):
     return False
 
 
-def _is_icon_mark(attrs, classes):
-    """True for a drawn icon of the icon set: an `svg` with the class `icon`
-    that is hidden from assistive technology. It decorates a word and is not a
-    card's picture."""
-    return "icon" in classes and (
-        (attrs.get("aria-hidden") or "").strip().lower() == "true")
+def _may_be_icon_mark(attrs, classes):
+    """True for an `svg` shaped like a drawn icon of the icon set at its start
+    tag: the class `icon`, hidden from assistive technology, with no id."""
+    return ("icon" in classes and not (attrs.get("id") or "").strip()
+            and (attrs.get("aria-hidden") or "").strip().lower() == "true")
+
+
+def _is_icon_mark(picture):
+    """True when a picture that may be an icon holds exactly what the page
+    builder writes: one `use` pointing into the page's sprite, and at most a
+    `title` or `desc` beside it. It decorates a word and is not a card's
+    picture."""
+    if not picture.icon_candidate:
+        return False
+    parts = [part for part in picture.inner if part[0] not in ("title", "desc")]
+    return (len(parts) == 1 and parts[0][0] == "use"
+            and parts[0][1].startswith("#"))
 
 
 def _is_styled_away(attrs):
@@ -368,6 +379,8 @@ class _Picture:
         self.named = bool((attrs.get("aria-label") or "").strip()
                           or (tag == "img" and (attrs.get("alt") or "").strip()))
         self.hidden = _is_hidden(attrs)
+        self.icon_candidate = False
+        self.inner = []
         self.shapes = 0
         self.drawn = 0
         self.runs = []
@@ -598,9 +611,13 @@ class _PageParser(HTMLParser):
         if identifier:
             card.ids.append(identifier)
         self._note_answer(card, tag, attrs)
+        if self._svg_depth and self._picture is not None:
+            self._picture.inner.append((tag, (
+                attrs.get("href") or attrs.get("xlink:href") or "").strip()))
         if tag == "svg":
-            if self._svg_depth == 0 and not _is_icon_mark(attrs, classes):
+            if self._svg_depth == 0:
                 self._picture = _Picture("svg", attrs, line)
+                self._picture.icon_candidate = _may_be_icon_mark(attrs, classes)
                 card.pictures.append(self._picture)
             self._svg_depth += 1
         elif tag == "img":
@@ -707,6 +724,9 @@ class _PageParser(HTMLParser):
             if tag == "svg" and self._svg_depth:
                 self._svg_depth -= 1
                 if self._svg_depth == 0:
+                    if self._picture is not None and _is_icon_mark(
+                            self._picture):
+                        self._card.pictures.remove(self._picture)
                     self._end_picture()
             elif tag == "title" and self._title_chunks is not None:
                 if "".join(self._title_chunks).strip() and self._picture:
@@ -1222,25 +1242,35 @@ def _note_of(card):
 
 
 def _guess_is_marked(shown, first_text, marked):
-    """True when the first slide shows the record line's sentence and holds an
-    element marked as an unchecked point carrying the point's words (a bare
-    `[guess]` needs an element carrying only the "Waiting on you" label). The
-    element is used up."""
-    found = GUESS_IN_TEXT.search(shown)
+    """True when the first slide shows the record line's sentences and holds,
+    for each marker of the line outside code ticks, an element marked as an
+    unchecked point carrying the point's words (a bare `[guess]` needs an
+    element carrying only the "Waiting on you" label). The elements are used
+    up only when every marker of the line has one."""
+    shown = RECORD_LINE_MARKS.sub("", shown)
+    spans = [m.span() for m in INLINE_CODE.finditer(shown)]
+    found = [m for m in GUESS_IN_TEXT.finditer(shown)
+             if not any(a <= m.start() < b for a, b in spans)]
     if not found:
         return False
-    before = shown[:found.start()].strip()
-    after = shown[found.end():].strip()
-    if (before and before not in first_text) or (after and after not in
-                                                  first_text):
-        return False
-    words = " ".join((found.group(1) or "").split()).lower()
-    for held in marked:
-        text = held.lower()
-        if (words and words in text) or (not words and text == WAITING_LABEL.lower()):
-            marked.remove(held)
-            return True
-    return False
+    edges = [0] + [x for m in found for x in m.span()] + [len(shown)]
+    for start, end in zip(edges[::2], edges[1::2]):
+        piece = shown[start:end].strip()
+        if piece and piece not in first_text:
+            return False
+    left = list(marked)
+    for marker in found:
+        words = " ".join((marker.group(1) or "").split()).lower()
+        for held in left:
+            text = held.lower()
+            if (words and words in text) or (
+                    not words and text == WAITING_LABEL.lower()):
+                left.remove(held)
+                break
+        else:
+            return False
+    marked[:] = left
+    return True
 
 
 def _check_overview(parser, records, problems):
