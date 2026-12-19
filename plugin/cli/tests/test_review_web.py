@@ -5,15 +5,16 @@ behind its buttons, the `markdown_editor` setting, and the doctor row.
 The interface these tests hold the builder to (builds on `reviewserve`, see
 `test_review_serve.py`).
 
-    review_surfaces.web          the last entry of `review_surfaces.SURFACES`.
+    review_surfaces.web          the first entry of `review_surfaces.SURFACES`.
         NAME == "web". `label` is a short name a person reads. The whole surface
         interface of `review_surfaces/__init__.py` holds.
         configuration(document): `({"root": <folder holding the .compass vault>},
-            None)` when the vault holding `document` (found from the document's
-            own path, never from the environment) names `web` as `review_editor`;
-            else `(None, <reason>)`: no setting, another editor named, or a
-            document outside any `.compass` vault. The request's `file` is
-            relative to `root`.
+            None)` when `document` sits below a `.compass` folder (found from the
+            document's own path, never from the environment) and
+            `find_browser()` finds a browser, whatever `review_editor` says;
+            else `(None, <reason>)`: no browser, or a document outside any
+            `.compass` vault. The request's `file` is relative to `root`.
+            `test_review_web_first.py` holds the rule in full.
         deliver(context, request_path): starts the service as `compass review
             --serve --detach` does when none answers (serve.json names a service
             that proves it holds the secret), then calls
@@ -170,12 +171,14 @@ class WebProject(NotesProject):
         path.write_bytes((body.replace("\n", "\r\n") if crlf else body).encode("utf-8"))
 
     def stand_ins(self):
-        """Replace the browser opener and the editor launcher with recorders."""
+        """Replace the browser lookup, the browser opener and the editor
+        launcher with recorders; the lookup finds a browser."""
         for target, name, record in (
+            (web_module(), "find_browser", lambda: object()),
             (web_module(), "open_browser", self.browser.append),
             (serve_module(), "launch_editor", lambda kind, target: self.launched.append((kind, target))),
         ):
-            patcher = mock.patch.object(target, name, record)
+            patcher = mock.patch.object(target, name, record, create=name == "find_browser")
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -269,12 +272,12 @@ class WebProject(NotesProject):
 
 
 class SurfaceContract(WebProject):
-    def test_web_is_the_last_registered_surface_with_the_whole_interface(self):
-        """Adversarial where: the surface is registered first (so the review
-        goes to the browser before the editor the project already uses), is not
+    def test_web_is_the_first_registered_surface_with_the_whole_interface(self):
+        """Adversarial where: the surface is registered after the editors (so a
+        review of a vault document never reaches the browser first), is not
         reachable by its name, steals focus, or lacks part of the interface."""
         web = web_module()
-        self.assertIs(review_surfaces.SURFACES[-1], web)
+        self.assertIs(review_surfaces.SURFACES[0], web)
         self.assertIs(review_surfaces.named("web"), web)
         self.assertEqual(web.NAME, "web")
         for attr in ("label", "configuration", "deliver", "has_focus", "resolve", "install", "doctor",
@@ -284,45 +287,25 @@ class SurfaceContract(WebProject):
         self.assertIn("compass review --serve", web.unconfirmed_fix())
         self.assertIsInstance(web.install(self.vault), str)
 
-    def test_configuration_gives_a_context_only_when_the_setting_names_web(self):
-        """Adversarial where: a browser is always ready, so the surface answers
-        for a project that never asked for it; the setting is read by a rule that
-        misses a quoted or commented spelling; or a document outside any vault
-        is given to the browser because a project elsewhere names web."""
-        web = web_module()
+    def test_a_document_outside_any_vault_is_not_given_to_the_browser(self):
+        """Adversarial where: a document outside any vault is given to the
+        browser because a project elsewhere names web and a browser exists."""
+        self.stand_ins()
+        self.setting("review_editor: web\n")
         outside = self.base / "elsewhere" / "n.md"
         outside.parent.mkdir()
         outside.write_text("# n\n", encoding="utf-8")
-        rows = {
-            "no setting": ("", None),
-            "another editor named": ("review_editor: vscode\n", None),
-            "web": ("review_editor: web\n", self.tmp),
-            "web in quotes": ('review_editor: "web"\n', self.tmp),
-            "web with a trailing comment": ("review_editor: web   # browser\n", self.tmp),
-        }
-        for name, (text, root) in rows.items():
-            with self.subTest(name):
-                self.setting(text)
-                context, reason = web.configuration(self.doc)
-                if root is None:
-                    self.assertIsNone(context)
-                    self.assertTrue(reason)
-                else:
-                    self.assertIsNone(reason)
-                    self.assertEqual(Path(context["root"]).resolve(), root.resolve())
-        with self.subTest("a document outside any vault"):
-            self.setting("review_editor: web\n")
-            context, reason = web.configuration(outside)
-            self.assertIsNone(context)
-            self.assertTrue(reason)
-            surface, context, reason = reviewlib.choose(outside)
-            self.assertIsNone(surface)
-            self.assertTrue(reason)
+        context, reason = web_module().configuration(outside)
+        self.assertIsNone(context)
+        self.assertTrue(reason)
+        surface, context, reason = reviewlib.choose(outside)
+        self.assertIsNone(surface)
+        self.assertTrue(reason)
 
     def test_with_no_setting_a_vault_whose_addon_is_not_installed_still_selects_obsidian(self):
-        """Adversarial where: the browser, which is always ready, is chosen ahead
-        of an editor the project could still install into, or is chosen when no
-        editor can be had at all."""
+        """Adversarial where: with no browser found, the browser surface is
+        chosen ahead of an editor the project could still install into, or is
+        chosen when no editor can be had at all."""
         self.setting("")
         self.configure(plugin="absent")
         self.assertEqual(reviewlib.selected_surface(self.vault).NAME, "obsidian")
