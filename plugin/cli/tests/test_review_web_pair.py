@@ -233,10 +233,10 @@ class OneTab(WebProject):
         self.assertNotIn("data-verdict", markup)
         self.assertEqual(self.verdict(0, "approved"), 200)
         text = self.bar()[2]
-        self.assertRegex(text, r'data-verdict="approved">Sent to Compass: Approved</p>')
+        self.assertRegex(text, r'data-verdict="approved">You approved this document</p>')
         self.assertEqual(self.verdict(1, "changes", "rework"), 200)
         text = self.bar()[2]
-        self.assertRegex(text, r'data-verdict="changes">Sent to Compass: Needs changes</p>')
+        self.assertRegex(text, r'data-verdict="changes">You asked for changes</p>')
 
     def test_a_pair_whose_halves_differ_shows_changes_but_offers_every_answer(self):
         """Adversarial where: a record approved and a page sent back (answered
@@ -253,7 +253,7 @@ class OneTab(WebProject):
                 "edited": [], "files": [{"file": name, "read": True, "verdict": word, "index": index}]})
         text = self.bar()[2]
         markup = re.sub(r"<(style|script)>.*?</\1>", "", text, flags=re.DOTALL)
-        self.assertRegex(markup, r'data-verdict="changes" data-settled="false">Sent to Compass: Needs changes</p>')
+        self.assertRegex(markup, r'data-verdict="changes" data-settled="false">You asked for changes</p>')
         self.assertNotIn("data-sent", markup)
 
     def test_open_on_the_pair_opens_the_markdown_record(self):

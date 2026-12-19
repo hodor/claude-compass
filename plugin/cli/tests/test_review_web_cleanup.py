@@ -112,7 +112,7 @@ class BarBackoff(unittest.TestCase):
         """Adversarial where: a steady 3 s poll (a bar left open for an hour
         asks 1200 times), a backoff that grows past 30 s, or one that stays
         slow after the page changed."""
-        waiting, other = "<button data-action=done disabled>Done</button>", "<button data-action=done disabled>Done</button>x"
+        waiting, other = "<button data-action=done disabled>Finish review</button>", "<button data-action=done disabled>Finish review</button>x"
         delays = poll_delays([waiting] * 6 + [other] * 3, 8)
         self.assertEqual(delays[:8], [3000, 6000, 12000, 24000, 30000, 30000, 3000, 6000])
 

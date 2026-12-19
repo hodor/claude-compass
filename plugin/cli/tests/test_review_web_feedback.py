@@ -10,8 +10,8 @@ What they pin (builds on `test_review_web.py`).
       - Pressing Approve or Needs changes sets "Sending..." (phase `sending`)
         at once and switches both answer buttons of the tab off while the
         request runs.
-      - A 200 answer sets "Sent to Compass: Approved" or "Sent to Compass:
-        Needs changes" (phase `sent`, `data-verdict` set), marks the pressed
+      - A 200 answer sets "You approved this document. Sent to Compass." or
+        "You asked for changes. Sent to Compass." (phase `sent`, `data-verdict` set), marks the pressed
         button `data-sent` and `aria-disabled`, and switches the buttons back on.
       - Pressing the verdict that was already sent says "Already sent to
         Compass: <word>." and sends nothing.
@@ -185,11 +185,11 @@ class Feedback(WebProject):
         """Adversarial where: the success text is the small line it was before,
         names no verdict, leaves the buttons off, or does not mark the answered
         button."""
-        for word, label in (("changes", "Needs changes"), ("approve", "Approved")):
+        for word, label in (("changes", "You asked for changes"), ("approve", "You approved this document")):
             with self.subTest(word):
                 log = self.press(word, {"status": 200, "body": {"documents": [0]}})
                 after = log[1]["after"]
-                self.assertEqual(after["text"], f"Sent to Compass: {label}")
+                self.assertEqual(after["text"], f"{label}. Sent to Compass.")
                 self.assertEqual((after["phase"], after["verdict"]), ("sent", "approved" if word == "approve" else word))
                 self.assertFalse(after["approve"]["disabled"] or after["changes"]["disabled"])
                 self.assertTrue(after[word]["sent"])
@@ -212,7 +212,7 @@ class Feedback(WebProject):
                          more=[{"panel": 0, "click": "changes", "note": "again", "reply": {"status": 200}}])
         again = log[2]
         self.assertEqual(again["posts"], 0)
-        self.assertEqual(again["after"]["text"], "Already sent to Compass: Needs changes.")
+        self.assertEqual(again["after"]["text"], "You asked for changes. Already sent to Compass.")
         self.assertEqual(again["after"]["phase"], "sent")
 
     def test_the_other_verdict_after_a_sent_one_is_sent(self):
@@ -221,7 +221,7 @@ class Feedback(WebProject):
         log = self.press("approve", {"status": 200, "body": {"documents": [0]}}, note="",
                          more=[{"panel": 0, "click": "changes", "note": "rework", "reply": {"status": 200}}])
         self.assertEqual(log[2]["posts"], 1)
-        self.assertEqual(log[2]["after"]["text"], "Sent to Compass: Needs changes")
+        self.assertEqual(log[2]["after"]["text"], "You asked for changes. Sent to Compass.")
         self.assertTrue(log[2]["after"]["changes"]["sent"])
         self.assertFalse(log[2]["after"]["approve"]["sent"])
 
@@ -252,7 +252,7 @@ class Feedback(WebProject):
         already arrived."""
         log = self.press("changes", {"status": 200, "nullBody": True})
         after = log[1]["after"]
-        self.assertTrue(after["text"].startswith("Sent to Compass: Needs changes."), after["text"])
+        self.assertTrue(after["text"].startswith("You asked for changes. Sent to Compass."), after["text"])
         self.assertNotIn("could not reach", after["text"])
         self.assertFalse(after["approve"]["disabled"] or after["changes"]["disabled"])
 
@@ -269,7 +269,7 @@ class Feedback(WebProject):
         log = self.run_script([{"id": 0, "verdict": "changes", "settled": False}],
                               [{"panel": 0, "click": "changes", "note": "rework", "reply": {"status": 200}}])
         self.assertEqual(log[1]["posts"], 1)
-        self.assertEqual(log[1]["after"]["text"], "Sent to Compass: Needs changes")
+        self.assertEqual(log[1]["after"]["text"], "You asked for changes. Sent to Compass.")
 
     def test_a_409_that_says_the_document_already_holds_the_verdict_counts_as_sent(self):
         """Adversarial where: an answer another surface already wrote shows an
@@ -277,7 +277,7 @@ class Feedback(WebProject):
         reply = {"status": 409, "body": {"error": "the document already holds the verdict approved"}}
         after = self.press("approve", reply, note="")[1]["after"]
         self.assertEqual((after["text"], after["phase"], after["verdict"]),
-                         ("Already sent to Compass: Approved.", "sent", "approved"))
+                         ("You approved this document. Already sent to Compass.", "sent", "approved"))
         self.assertTrue(after["approve"]["sent"])
 
     def test_a_needs_changes_press_with_a_blank_note_says_what_to_do_and_sends_nothing(self):
@@ -295,7 +295,7 @@ class Feedback(WebProject):
         log = self.run_script([{"id": 0, "verdict": "changes"}],
                               [{"panel": 0, "click": "changes", "note": "x", "reply": {"status": 200}}])
         self.assertEqual(log[1]["posts"], 0)
-        self.assertEqual(log[1]["after"]["text"], "Already sent to Compass: Needs changes.")
+        self.assertEqual(log[1]["after"]["text"], "You asked for changes. Already sent to Compass.")
         self.assertTrue(log[1]["after"]["changes"]["sent"])
 
     def test_open_reports_in_its_own_line_and_leaves_the_sent_state(self):
@@ -304,7 +304,7 @@ class Feedback(WebProject):
                          more=[{"panel": 0, "click": "open", "reply": {"status": 200}}])
         after = log[2]["after"]
         self.assertEqual(after["aside"], "Opened in your Markdown editor.")
-        self.assertEqual(after["text"], "Sent to Compass: Approved")
+        self.assertEqual(after["text"], "You approved this document. Sent to Compass.")
 
     def test_a_closed_review_keeps_its_buttons_off_through_a_press(self):
         """Adversarial where: the press path switches the buttons of a finished
@@ -333,7 +333,7 @@ class ServedState(WebProject):
         self.assertEqual(self.verdict(0, "changes", "rework"), 200)
         text = self.bar()[2]
         line = re.search(r'<p class="state"([^>]*)>([^<]*)</p>', text)
-        self.assertEqual(line.group(2), "Sent to Compass: Needs changes")
+        self.assertEqual(line.group(2), "You asked for changes")
         self.assertIn('data-phase="sent"', line.group(1))
         self.assertIn('data-verdict="changes"', line.group(1))
         changes = re.search(r'<button[^>]*data-action="changes"[^>]*>', text).group(0)

@@ -1,4 +1,4 @@
-"""Tests for Done: a button on the review bar that approves the review and closes
+"""Tests for Finish review: a button on the review bar that approves the review and closes
 it, so `compass review` ends with `closed` and the page shows the review is
 finished and asks for no more sends.
 
@@ -32,7 +32,7 @@ service of `test_review_serve.py` and the review bar of `test_review_web.py`).
         token, Host or Origin answers 403 as the other bar routes do.
 
     GET  /r/<id>/<token>             the review bar. An open review's bar holds
-        exactly one control `data-action="done"` whose text is "Done"; it is
+        exactly one control `data-action="done"` whose text is "Finish review"; it is
         `disabled` while Compass works (the same test as `finish`). A closed
         review's bar answers 200 (a closed review was 410 before), says "Review
         finished", and every `data-action="done"`, `approve` and `changes`
@@ -358,20 +358,20 @@ class Reload(DoneProject):
     def test_a_reload_of_a_closed_review_shows_it_finished_and_an_open_one_does_not(self):
         """Adversarial where: the bar of a closed review answers 410 so the
         person sees an error instead of the finished review, a finished bar
-        still offers Done, Approve or Needs changes, an open bar already says it
-        is finished or has no Done, a review closed by the agent's `--close`
+        still offers Finish review, Approve or Needs changes, an open bar already says it
+        is finished or has no Finish review, a review closed by the agent's `--close`
         shows as open, or an unknown or withdrawn review is shown as finished."""
         self.start(self.plan, self.spec2)
         status, _, text = self.bar()
         self.assertEqual(status, 200)
-        self.assertNotIn("Review finished", text)
+        self.assertNotIn('class="finished"', text)
         done = re.findall(r'<button[^>]*data-action="done"[^>]*>(.*?)</button>', text, re.DOTALL)
-        self.assertEqual([part.strip() for part in done], ["Done"])
+        self.assertEqual([part.strip() for part in done], ["Finish review"])
         self.assertFalse(any(is_off(tag) for tag in controls(text, "done")))
         self.assertEqual(self.done()[0], 200)
         status, _, text = self.bar()
         self.assertEqual(status, 200)
-        self.assertIn("Review finished", text)
+        self.assertIn('<p class="finished" role="status">Review finished: closed, read-only</p>', text)
         for action in ("done", "approve", "changes"):
             for tag in controls(text, action):
                 self.assertTrue(is_off(tag), (action, tag))
@@ -383,7 +383,7 @@ class Reload(DoneProject):
             self.assertEqual(code, 0, out)
             status, _, text = self.bar()
             self.assertEqual(status, 200)
-            self.assertIn("Review finished", text)
+            self.assertIn('class="finished"', text)
             self.assertTrue(all(is_off(tag) for tag in controls(text, "done")))
         with self.subTest("an unknown review"):
             status, _, text = self.bar(rid="nope", token=token_for(self.secret(), "nope"))
@@ -415,16 +415,16 @@ class Reload(DoneProject):
 
 class Skill(unittest.TestCase):
     def test_the_skill_says_that_closed_after_done_ends_the_waiting_and_runs_no_close(self):
-        """Adversarial where: the skill is silent on `closed <id>` after Done, so
+        """Adversarial where: the skill is silent on `closed <id>` after Finish review, so
         the agent keeps waiting on a finished review or runs `--close` on a
         review the page already closed; or it still tells the agent to run
         `--close` with no condition."""
         lines = SKILL.read_text(encoding="utf-8").splitlines()
         named = [line for line in lines if "closed <id>" in line]
-        rule = [line for line in named if "Done" in line and "--close" in line and NEGATION.search(line)]
+        rule = [line for line in named if "Finish review" in line and "--close" in line and NEGATION.search(line)]
         stops = [line for line in rule if re.search(r"(?i)\bstop", line)]
         unconditional = [line for line in lines if "--close" in line and not NEGATION.search(line)]
-        held = {"a line names `closed <id>`": len(named), "a line pairs Done with no --close": len(rule),
+        held = {"a line names `closed <id>`": len(named), "a line pairs Finish review with no --close": len(rule),
                 "that line says the agent stops waiting": len(stops)}
         for what, count in held.items():
             with self.subTest(what):

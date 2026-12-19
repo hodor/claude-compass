@@ -62,7 +62,7 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `--close` writes it only once no document of the review waits on the
   human: a document he has not answered keeps the review open, for as long
   as he leaves it.
-  The Done button of the review bar writes it through `finish`: it first
+  The Finish review button of the review bar writes it through `finish`: it first
   approves every document not yet approved, with an answer or a revision, and
   refuses while Compass works on a send.
 
