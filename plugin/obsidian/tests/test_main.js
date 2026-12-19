@@ -10564,3 +10564,216 @@ test("page: an answer is stored with the keys the service writes, a padded choic
   }
   assert.ok(!pgSavedRevs(frame).includes(3), "a refused answer was called saved");
 });
+
+// ---- Open review page: the record open in Obsidian opens its page in the browser ----
+//
+// The note service is found from `tmp/review/serve.json` (`{"port", "pid",
+// "secret"}`) in the vault folder, a review is open while its
+// `<id>.request.json` exists and `<id>.closed` does not, and the command opens
+// the review bar `http://127.0.0.1:<port>/r/<id>/<token>`, `<token>` being the
+// lowercase hex HMAC-SHA256 of the review id keyed with the secret. The browser
+// is reached through `window.open` or Electron's `shell.openExternal`; a test
+// reads both. The service is a real HTTP server on 127.0.0.1 that answers every
+// request.
+
+const OP_SECRET = "obsidian-secret-Vt5-19ac-unrelated-to-any-default";
+const OP_ID_A = "20261218T101500-a1b2c3";
+const OP_ID_B = "20261218T101600-d4e5f6";
+const OP_ID_C = "20261218T101700-0f9e8d";
+const opToken = (secret, id) => require("node:crypto").createHmac("sha256", Buffer.from(secret, "utf8")).update(id, "utf8").digest("hex");
+const opBar = (port, id, secret = OP_SECRET) => `http://127.0.0.1:${port}/r/${id}/${opToken(secret, id)}`;
+const opSameAddress = (a, b) => new URL(a).href === new URL(b).href;
+
+async function opStandInService(t) {
+  const server = require("node:http").createServer((rq, rs) => { rs.writeHead(200, { "content-type": "text/html" }); rs.end("<html></html>"); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    if (server.closeAllConnections) server.closeAllConnections();
+    server.close(() => resolve());
+  }));
+  return server.address().port;
+}
+
+// A plugin loaded over `files` with every command it registers kept, and the
+// browser reached through either door recorded in `opened`.
+async function opLoaded(t, files) {
+  const original = Plugin.prototype.addCommand;
+  const commands = [];
+  Plugin.prototype.addCommand = function (command) { commands.push(command); };
+  const opened = [];
+  const hadOpen = Object.prototype.hasOwnProperty.call(globalThis, "open");
+  const originalOpen = globalThis.open;
+  globalThis.open = (url) => { opened.push(String(url)); return null; };
+  const hadShell = "shell" in stubs.electron;
+  const originalShell = stubs.electron.shell;
+  stubs.electron.shell = { openExternal: async (url) => { opened.push(String(url)); return true; } };
+  t.after(() => {
+    Plugin.prototype.addCommand = original;
+    if (hadOpen) globalThis.open = originalOpen; else delete globalThis.open;
+    if (hadShell) stubs.electron.shell = originalShell; else delete stubs.electron.shell;
+  });
+  const { app, plugin } = await loaded(files);
+  Plugin.prototype.addCommand = original;
+  return { app, plugin, commands, opened };
+}
+
+const OP_NAME = /open review page/i;
+const opCommandOf = (commands) => {
+  const found = commands.filter((c) => OP_NAME.test(c.name));
+  assert.equal(found.length, 1, `commands registered: ${JSON.stringify(commands.map((c) => c.name))}`);
+  return found[0];
+};
+async function opRun(command) {
+  if (typeof command.callback === "function") await command.callback();
+  else {
+    assert.equal(typeof command.checkCallback, "function", "the command has neither callback nor checkCallback");
+    assert.ok(command.checkCallback(true), "the command is not available");
+    await command.checkCallback(false);
+  }
+  await sleep();
+  await sleep();
+}
+const opRequest = (id, files, extra = {}) => req(id, files[0], { files: files.map((file) => ({ file, why: "" })), surface: "web", return: false, ...extra });
+
+// Adversarial where: the command is never registered, is registered twice, or is
+// registered under a name that misses "Open review page".
+test("the plugin registers one command named Open review page, with an id", async (t) => {
+  const { commands } = await opLoaded(t, { "a.md": "x" });
+  const command = opCommandOf(commands);
+  assert.equal(typeof command.id, "string");
+  assert.ok(command.id.trim());
+});
+
+// Adversarial where: the opened address is built from the wrong review (the first
+// request found, not the one listing the document), from a token not keyed by the
+// secret or bound to another review id, from the wrong port, or a listing that
+// matches only the first file, or stops at a request file it cannot parse.
+test("with one open review listing the document, the command opens that review's bar address and nothing else", async (t) => {
+  const rows = [
+    {
+      name: "one review of the document",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+      active: "specs/a.md", expect: OP_ID_A,
+    },
+    {
+      name: "the document is the third of the listed files",
+      files: (port) => ({ "specs/a.md": "x", "plans/c.md": "x", "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md", "plans/b.md", "plans/c.md"]) }),
+      active: "plans/c.md", expect: OP_ID_A,
+    },
+    {
+      name: "two open reviews, only the later one lists the document",
+      files: (port) => ({
+        "specs/a.md": "x",
+        "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }),
+        [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/other.md"]),
+        [`tmp/review/${OP_ID_B}.request.json`]: opRequest(OP_ID_B, ["specs/a.md"]),
+      }),
+      active: "specs/a.md", expect: OP_ID_B,
+    },
+    {
+      name: "a request that is not JSON and one with a numeric file sit beside the good one",
+      files: (port) => ({
+        "specs/a.md": "x",
+        "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }),
+        [`tmp/review/${OP_ID_A}.request.json`]: "{not json",
+        [`tmp/review/${OP_ID_B}.request.json`]: JSON.stringify({ id: OP_ID_B, file: 1, files: 7 }),
+        [`tmp/review/${OP_ID_C}.request.json`]: opRequest(OP_ID_C, ["specs/a.md"]),
+      }),
+      active: "specs/a.md", expect: OP_ID_C,
+    },
+    {
+      name: "a closed review of the document sits beside an open one",
+      files: (port) => ({
+        "specs/a.md": "x",
+        "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }),
+        [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+        [`tmp/review/${OP_ID_A}.closed`]: "",
+        [`tmp/review/${OP_ID_B}.request.json`]: opRequest(OP_ID_B, ["specs/a.md"]),
+      }),
+      active: "specs/a.md", expect: OP_ID_B,
+    },
+    {
+      name: "the vault is the project folder and the review folder sits under .compass",
+      files: (port) => ({
+        ".compass/specs/a.md": "x",
+        ".compass/tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }),
+        [`.compass/tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, [".compass/specs/a.md"]),
+      }),
+      active: ".compass/specs/a.md", expect: OP_ID_A,
+    },
+  ];
+  for (const row of rows) {
+    await t.test(row.name, async (sub) => {
+      const port = await opStandInService(sub);
+      const { app, commands, opened } = await opLoaded(sub, row.files(port));
+      app.active = mdFile(row.active);
+      await opRun(opCommandOf(commands));
+      assert.equal(opened.length, 1, `opened: ${JSON.stringify(opened)}`);
+      assert.ok(opSameAddress(opened[0], opBar(port, row.expect)), `opened ${opened[0]}`);
+    });
+  }
+});
+
+// Adversarial where: a review of another document is opened because the listing
+// is matched by file name, suffix or prefix; a closed review, a missing or
+// unreadable service record, or no active document opens a page or throws
+// instead of saying so in one line; the command shows a multi-line or empty
+// message, shows two, or opens a blank address.
+test("with no open review of the document, the command shows one single-line message and opens nothing", async (t) => {
+  const service = (port) => ({ "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_SECRET }) });
+  const rows = [
+    { name: "no review at all", files: (port) => ({ "specs/a.md": "x", ...service(port) }), active: "specs/a.md" },
+    {
+      name: "a review lists only another document",
+      files: (port) => ({ "specs/a.md": "x", ...service(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/b.md"]) }),
+      active: "specs/a.md",
+    },
+    {
+      name: "reviews list the same name in another folder, a longer name, and the path as a suffix",
+      files: (port) => ({
+        "specs/a.md": "x", ...service(port),
+        [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["plans/a.md", "specs/a.md.bak", "specs/aa.md", "xx/specs/a.md", "a.md"]),
+      }),
+      active: "specs/a.md",
+    },
+    {
+      name: "the only review of the document is closed",
+      files: (port) => ({ "specs/a.md": "x", ...service(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]), [`tmp/review/${OP_ID_A}.closed`]: "" }),
+      active: "specs/a.md",
+    },
+    {
+      name: "a review lists the document and no service record exists",
+      files: () => ({ "specs/a.md": "x", [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+      active: "specs/a.md",
+    },
+    {
+      name: "a review lists the document and the service record is not JSON",
+      files: () => ({ "specs/a.md": "x", "tmp/review/serve.json": "{port: ", [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+      active: "specs/a.md",
+    },
+    {
+      name: "a review lists the document and the service record has no secret",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": JSON.stringify({ port, pid: 1 }), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+      active: "specs/a.md",
+    },
+    {
+      name: "no document is active",
+      files: (port) => ({ "specs/a.md": "x", ...service(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+      active: null,
+    },
+  ];
+  for (const row of rows) {
+    await t.test(row.name, async (sub) => {
+      const port = await opStandInService(sub);
+      const { app, commands, opened } = await opLoaded(sub, row.files(port));
+      app.active = row.active ? mdFile(row.active) : null;
+      const before = notices.length;
+      await opRun(opCommandOf(commands));
+      assert.deepEqual(opened, [], "opened an address");
+      const shown = notices.slice(before);
+      assert.equal(shown.length, 1, `notices: ${JSON.stringify(shown)}`);
+      assert.ok(String(shown[0]).trim().length > 0, "an empty message");
+      assert.ok(!/[\r\n]/.test(String(shown[0])), `the message spans lines: ${JSON.stringify(shown[0])}`);
+    });
+  }
+});
