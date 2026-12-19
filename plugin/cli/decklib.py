@@ -2050,6 +2050,36 @@ def _json_block(doc):
         "&", "\\u0026")
 
 
+def _trimmed(value):
+    """A text without spaces around it or at the end of any of its lines, as
+    an editor that trims line ends leaves it. Other values stay as they are."""
+    if not isinstance(value, str):
+        return value
+    return "\n".join(line.rstrip() for line in value.split("\n")).strip()
+
+
+def _trim_card(card):
+    """Trim the words of a card: headline, text, labels, picture and the
+    labels of its sources. A card that is not an object is left for the shape
+    check."""
+    if not isinstance(card, dict):
+        return
+    for key in ("headline", "picture"):
+        if key in card:
+            card[key] = _trimmed(card[key])
+    if isinstance(card.get("text"), list):
+        card["text"] = [
+            dict(item, label=_trimmed(item.get("label")),
+                 text=_trimmed(item.get("text")))
+            if isinstance(item, dict) else _trimmed(item)
+            for item in card["text"]]
+    if isinstance(card.get("sources"), list):
+        card["sources"] = [
+            dict(source, label=_trimmed(source.get("label")))
+            if isinstance(source, dict) and "label" in source else source
+            for source in card["sources"]]
+
+
 def _compose(doc, root, record, commit, record_lines, previous, since,
              rounds):
     """The page text and stored card list for a card list.
@@ -2061,11 +2091,12 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
     card list the builder cannot use."""
     stem = Path(record).stem
     page_relative = record[:-3] + ".html"
-    title = doc.get("title") if isinstance(doc.get("title"), str) \
+    title = _trimmed(doc.get("title")) if isinstance(doc.get("title"), str) \
         and doc["title"].strip() else stem
 
     cards = copy.deepcopy(doc["cards"])
     for position, card in enumerate(cards):
+        _trim_card(card)
         _check_card_shape(card, position)
         card.setdefault("text", [])
         if card.get("sources") is None:

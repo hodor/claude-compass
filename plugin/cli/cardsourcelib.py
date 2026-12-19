@@ -59,6 +59,9 @@ WHOLE_NUMBER = re.compile(r"[0-9]+")
 def _single_line(value, where):
     if not isinstance(value, str) or "\n" in value or "\r" in value:
         raise ValueError("%s is not a single-line string" % where)
+    if value != value.rstrip():
+        raise ValueError("%s ends with a space, which an editor may trim"
+                         % where)
     return value
 
 
@@ -69,6 +72,9 @@ def _paragraph(value, where):
         raise ValueError("%s: a paragraph is empty or not text without a "
                          "carriage return" % where)
     lines = value.split("\n")
+    if any(line != line.rstrip() for line in lines):
+        raise ValueError("%s: a line of a paragraph ends with a space, which "
+                         "an editor may trim" % where)
     if (lines[0].startswith("### ") or any(
             not line or line.startswith(("## ", "```")) or KEY_LINE.match(line)
             for line in lines)):
@@ -81,8 +87,12 @@ def _picture(value, where):
     if not isinstance(value, str) or "\r" in value:
         raise ValueError("%s: the picture is not text without a carriage "
                          "return" % where)
-    if any(line in FENCE_LINES for line in value.split("\n")):
+    lines = value.split("\n")
+    if any(line in FENCE_LINES for line in lines):
         raise ValueError("%s: a line of the picture is a fence line" % where)
+    if any(line != line.rstrip() for line in lines):
+        raise ValueError("%s: a line of the picture ends with a space, which "
+                         "an editor may trim" % where)
     return value
 
 
@@ -320,8 +330,9 @@ def _ordered(card):
 
 def read_markdown(text):
     """The card list a Markdown card file holds. Raises ValueError for a file
-    that `render_markdown` could not have written."""
-    lines = text.split("\n")
+    that `render_markdown` could not have written. Spaces at the end of a line
+    are dropped, as an editor that trims line ends drops them."""
+    lines = [line.rstrip() for line in text.split("\n")]
     doc, end = _read_front(lines)
     reader = _CardReader(doc)
     for line in lines[end + 1:]:
