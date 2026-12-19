@@ -11023,3 +11023,25 @@ test("a web request's file is relative to .compass when the vault is the project
     active: "specs/a.md", expect: null,
   }));
 });
+
+// Adversarial where: the page frame holds the layer but not the built-in widgets, so the layer
+// mounts with no widget types and every control is drawn as a missing-widget marker; or the
+// widgets come before the layer defines what they register into; or a vault that holds no
+// widgets file loses the frame.
+test("page: the frame holds the widgets file after the layer, and a missing widgets file leaves the layer", async (t) => {
+  const WIDGETS_MARK = "WIDGETS-SOURCE-4d9";
+  const widgets = `/* ${WIDGETS_MARK} */\nwindow.CompassWidgets = [];\n`;
+  await t.test("both files are in the page, the layer first, each once", async () => {
+    const { frame } = await pgOpen({ [`${PLUGIN_DIR}/widgets/index.js`]: widgets });
+    const doc = pgDoc(frame);
+    assert.equal(doc.split(WIDGETS_MARK).length - 1, 1, "the widgets once");
+    assert.ok(doc.indexOf(PG_LAYER_MARK) >= 0 && doc.indexOf(PG_LAYER_MARK) < doc.indexOf(WIDGETS_MARK), "the layer comes first");
+    assert.ok(doc.indexOf(WIDGETS_MARK) < doc.lastIndexOf("</body>"), "the widgets sit before the closing body tag");
+  });
+  await t.test("with no widgets file the page still holds the layer", async () => {
+    const { frame } = await pgOpen();
+    const doc = pgDoc(frame);
+    assert.equal(doc.split(PG_LAYER_MARK).length - 1, 1);
+    assert.equal(doc.includes(WIDGETS_MARK), false);
+  });
+});

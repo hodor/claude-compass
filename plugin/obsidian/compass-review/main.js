@@ -1954,6 +1954,9 @@ function pipelineFor(specPath, docs) {
 // reads it, and each send into `<id>.send.<n>.json`.
 
 const NOTES_LAYER_FILE = "notes.js";
+// The built-in widgets, a script that adds its widget list to the page's
+// `CompassWidgets`, which the layer reads when it mounts.
+const WIDGETS_FILE = "widgets/index.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
@@ -3224,6 +3227,11 @@ class CompassReview extends Plugin {
       layer = await this.app.vault.adapter.read(`${this.manifest.dir}/${NOTES_LAYER_FILE}`);
     } catch (e) {
       console.warn(`[compass-review] the note layer ${NOTES_LAYER_FILE} could not be read`, e);
+    }
+    try {
+      layer += "\n" + (await this.app.vault.adapter.read(`${this.manifest.dir}/${WIDGETS_FILE}`));
+    } catch (e) {
+      console.warn(`[compass-review] the widgets ${WIDGETS_FILE} could not be read`, e);
     }
     let saved = { notes: [], draft: "", status: null, tour: [], answers: {} };
     let seenRound = 0;

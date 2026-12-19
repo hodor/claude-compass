@@ -347,6 +347,7 @@ class Install(ReviewProject):
         self.src = self.tmp / "shipped"
         self.src.mkdir()
         for name in obsidian_surface.PLUGIN_FILES:
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
             (self.src / name).write_text(f"// {name}", encoding="utf-8")
 
     def test_no_obsidian_folder_is_left_alone(self):

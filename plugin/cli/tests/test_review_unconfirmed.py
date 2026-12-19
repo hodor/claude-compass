@@ -264,6 +264,7 @@ class ObsidianCheck(ReviewProject):
         folder.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             if data is not None:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
                 (folder / name).write_bytes(data)
         if enabled is not None:
             (self.vault / ".obsidian" / "community-plugins.json").write_text(json.dumps(enabled), encoding="utf-8")
