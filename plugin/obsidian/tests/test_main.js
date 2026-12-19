@@ -10777,3 +10777,234 @@ test("with no open review of the document, the command shows one single-line mes
     });
   }
 });
+
+// ---- Open review page: what the note service record and the request files can hold ----
+//
+// The rows below drive the same command through the shapes the Compass writer and
+// the service leave on disk: a request for one document that carries only `file`,
+// request files that cannot be used, paths written for a project folder or with
+// Windows separators, a service record that names no usable port, and a record
+// whose service has ended.
+
+// The token the Python service computes for OP_GOLDEN_ID keyed with
+// OP_GOLDEN_SECRET (`hmac.new(secret.encode(), id.encode(), sha256).hexdigest()`).
+const OP_GOLDEN_SECRET = "Zk7_q-Un0ther-secret_AbC123";
+const OP_GOLDEN_ID = "20261218T101500-a1b2c3";
+const OP_GOLDEN_TOKEN = "ef96dd45a698df1ae7205fdc7533656c3391d736773db200ff6a63faa9de137b";
+
+async function opDeadPort() {
+  const server = require("node:http").createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+const opServe = (port, extra = {}) => JSON.stringify({ port, pid: 1, secret: OP_SECRET, ...extra });
+
+// Runs one row: `files(port)` is the vault, `active` the document in view; `expect`
+// is the review id whose bar opens, or null for one line and nothing opened.
+async function opRow(sub, row) {
+  const port = await opStandInService(sub);
+  const { app, commands, opened } = await opLoaded(sub, row.files(port));
+  app.active = row.active ? mdFile(row.active) : null;
+  const before = notices.length;
+  await opRun(opCommandOf(commands));
+  const shown = notices.slice(before);
+  if (row.expect === null) {
+    assert.deepEqual(opened, [], "opened an address");
+    assert.equal(shown.length, 1, `notices: ${JSON.stringify(shown)}`);
+    assert.ok(!/[\r\n]/.test(String(shown[0])), `the message spans lines: ${JSON.stringify(shown[0])}`);
+  } else {
+    assert.equal(opened.length, 1, `opened: ${JSON.stringify(opened)}; notices: ${JSON.stringify(shown)}`);
+    assert.ok(opSameAddress(opened[0], opBar(port, row.expect)), `opened ${opened[0]}`);
+  }
+}
+
+// Adversarial where: only a request's `files` list is read, so the review of one
+// document, whose request carries just `file`, is never found; or a request with an
+// empty or unusable `files` list loses the `file` it falls back to.
+test("a request that lists the document only through its file field opens that review", async (t) => {
+  const request = (extra) => (port) => ({
+    "specs/a.md": "x",
+    "tmp/review/serve.json": opServe(port),
+    [`tmp/review/${OP_ID_A}.request.json`]: req(OP_ID_A, "specs/a.md", { surface: "web", ...extra }),
+  });
+  const rows = [
+    { name: "no files list at all", files: request({}) },
+    { name: "an empty files list", files: request({ files: [] }) },
+    { name: "a files list of entries without a path", files: request({ files: [null, 3, { why: "x" }] }) },
+    { name: "a files list that is a string", files: request({ files: "specs/a.md" }) },
+  ];
+  for (const row of rows) {
+    await t.test(row.name, (sub) => opRow(sub, { ...row, active: "specs/a.md", expect: OP_ID_A }));
+  }
+});
+
+// Adversarial where: a request that cannot be used (empty, `null`, an array, a
+// `files` list of junk) ends the search or throws, so the good review beside it is
+// not found; or junk entries before the document's own entry hide it.
+test("requests that cannot be used are passed over, even when they are newer than the good one", async (t) => {
+  const junk = { empty: "", "JSON null": "null", "a JSON array": "[]", "a JSON string": '"specs/a.md"', "not JSON": "{not json" };
+  for (const [name, text] of Object.entries(junk)) {
+    await t.test(`${name} newer than the good review`, (sub) => opRow(sub, {
+      files: (port) => ({
+        "specs/a.md": "x",
+        "tmp/review/serve.json": opServe(port),
+        [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+        [`tmp/review/${OP_ID_B}.request.json`]: text,
+        [`tmp/review/${OP_ID_C}.request.json`]: text,
+      }),
+      active: "specs/a.md", expect: OP_ID_A,
+    }));
+  }
+  await t.test("junk entries come before the document in the files list", (sub) => opRow(sub, {
+    files: (port) => ({
+      "specs/a.md": "x",
+      "tmp/review/serve.json": opServe(port),
+      [`tmp/review/${OP_ID_A}.request.json`]: req(OP_ID_A, "specs/a.md", { surface: "web", files: [null, 3, { file: null }, { file: 7 }, { file: "specs/a.md", why: "" }] }),
+    }),
+    active: "specs/a.md", expect: OP_ID_A,
+  }));
+});
+
+// Adversarial where: the document is matched against the wrong path form: a request
+// written for the project folder is missed when the vault is the Compass folder;
+// a project-folder path is taken for the vault path of another document when the
+// vault is the project folder; or Windows separators in a listed path hide the document.
+test("a listed path names the document in the vault's own form, the project form or with Windows separators", async (t) => {
+  const rows = [
+    {
+      name: "the vault is the Compass folder and the request lists the project-relative path",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, [".compass/specs/a.md"]) }),
+      active: "specs/a.md", expect: OP_ID_A,
+    },
+    {
+      name: "the vault is the project folder and the request lists the Compass-folder path of another document",
+      files: (port) => ({ "specs/a.md": "x", ".compass/tmp/review/serve.json": opServe(port), [`.compass/tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, [".compass/specs/a.md"]) }),
+      active: "specs/a.md", expect: null,
+    },
+    {
+      name: "the request lists the path with backslashes",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs\\a.md"]) }),
+      active: "specs/a.md", expect: OP_ID_A,
+    },
+    {
+      name: "the request lists the project-relative path with backslashes",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, [".compass\\specs\\a.md"]) }),
+      active: "specs/a.md", expect: OP_ID_A,
+    },
+  ];
+  for (const row of rows) await t.test(row.name, (sub) => opRow(sub, row));
+});
+
+// Adversarial where: with two reviews listing the document the oldest opens, or a
+// closed newer review hides the open older one.
+test("of several reviews listing the document, the newest open one opens", async (t) => {
+  const base = (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port) });
+  await t.test("two open reviews list the document", (sub) => opRow(sub, {
+    files: (port) => ({ ...base(port), [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]), [`tmp/review/${OP_ID_B}.request.json`]: opRequest(OP_ID_B, ["specs/a.md"]) }),
+    active: "specs/a.md", expect: OP_ID_B,
+  }));
+  await t.test("the newest is closed", (sub) => opRow(sub, {
+    files: (port) => ({
+      ...base(port),
+      [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+      [`tmp/review/${OP_ID_B}.request.json`]: opRequest(OP_ID_B, ["specs/a.md"]),
+      [`tmp/review/${OP_ID_B}.closed`]: "",
+    }),
+    active: "specs/a.md", expect: OP_ID_A,
+  }));
+});
+
+// Adversarial where: a file that is not an open request counts as one (the temporary
+// file of a request being written, an answer file) or a vault with no review folder
+// throws instead of saying so.
+test("files in the review folder that are not requests, and a vault with no review folder, count as no review", async (t) => {
+  const rows = [
+    { name: "no review folder at all", files: () => ({ "specs/a.md": "x" }) },
+    {
+      name: "the temporary file of a request being written",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port), [`tmp/review/${OP_ID_A}.request.json.4242.tmp`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+    },
+    {
+      name: "an answer file that lists the document",
+      files: (port) => ({ "specs/a.md": "x", "tmp/review/serve.json": opServe(port), [`tmp/review/${OP_ID_A}.verdict.json`]: opRequest(OP_ID_A, ["specs/a.md"]) }),
+    },
+  ];
+  for (const row of rows) await t.test(row.name, (sub) => opRow(sub, { ...row, active: "specs/a.md", expect: null }));
+});
+
+// Adversarial where: a service record whose port or secret is out of range or of the
+// wrong type still builds an address (port 0, 65536, a fractional or string port, an
+// empty or numeric secret), or a record that is not an object throws.
+test("a service record without a usable port and secret opens nothing and says so in one line", async (t) => {
+  const record = (text) => () => ({ "specs/a.md": "x", "tmp/review/serve.json": text, [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]) });
+  const rows = {
+    "port 0": JSON.stringify({ port: 0, pid: 1, secret: OP_SECRET }),
+    "port 65536": JSON.stringify({ port: 65536, pid: 1, secret: OP_SECRET }),
+    "a negative port": JSON.stringify({ port: -4, pid: 1, secret: OP_SECRET }),
+    "a fractional port": JSON.stringify({ port: 8080.5, pid: 1, secret: OP_SECRET }),
+    "a string port": JSON.stringify({ port: "8080", pid: 1, secret: OP_SECRET }),
+    "an empty secret": JSON.stringify({ port: 8080, pid: 1, secret: "" }),
+    "a numeric secret": JSON.stringify({ port: 8080, pid: 1, secret: 12345 }),
+    "JSON null": "null",
+    "a JSON array": "[]",
+  };
+  for (const [name, text] of Object.entries(rows)) {
+    await t.test(name, (sub) => opRow(sub, { files: record(text), active: "specs/a.md", expect: null }));
+  }
+});
+
+// Adversarial where: `serve.json` is left behind when the service ends, and the
+// command opens an address nothing answers on instead of saying the service is not
+// running.
+test("a service record whose service has ended opens nothing and says so in one line", async (t) => {
+  const port = await opDeadPort();
+  const { app, commands, opened } = await opLoaded(t, {
+    "specs/a.md": "x",
+    "tmp/review/serve.json": opServe(port),
+    [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+  });
+  app.active = mdFile("specs/a.md");
+  const before = notices.length;
+  await opRun(opCommandOf(commands));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const shown = notices.slice(before);
+  assert.deepEqual(opened, [], "opened an address nothing answers on");
+  assert.equal(shown.length, 1, `notices: ${JSON.stringify(shown)}`);
+});
+
+// Adversarial where: the token is not the lowercase hex HMAC-SHA256 the Python
+// service computes (another digest, upper case, a key or message in another
+// encoding, the two swapped).
+test("the opened token equals the one the Python service computes", async (t) => {
+  const port = await opStandInService(t);
+  const { app, commands, opened } = await opLoaded(t, {
+    "specs/a.md": "x",
+    "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_GOLDEN_SECRET }),
+    [`tmp/review/${OP_GOLDEN_ID}.request.json`]: opRequest(OP_GOLDEN_ID, ["specs/a.md"]),
+  });
+  app.active = mdFile("specs/a.md");
+  await opRun(opCommandOf(commands));
+  assert.deepEqual(opened.map((u) => new URL(u).href), [`http://127.0.0.1:${port}/r/${OP_GOLDEN_ID}/${OP_GOLDEN_TOKEN}`]);
+});
+
+// Adversarial where: the address is opened only through Electron's shell, so a
+// window without `shell.openExternal` opens nothing.
+test("with no Electron shell, the address opens through window.open", async (t) => {
+  const port = await opStandInService(t);
+  const { app, commands, opened } = await opLoaded(t, {
+    "specs/a.md": "x",
+    "tmp/review/serve.json": opServe(port),
+    [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+  });
+  app.active = mdFile("specs/a.md");
+  for (const shell of [undefined, {}, { openExternal: "not a function" }]) {
+    opened.length = 0;
+    if (shell === undefined) delete stubs.electron.shell; else stubs.electron.shell = shell;
+    await opRun(opCommandOf(commands));
+    assert.equal(opened.length, 1, `shell ${JSON.stringify(shell)}: opened ${JSON.stringify(opened)}`);
+    assert.ok(opSameAddress(opened[0], opBar(port, OP_ID_A)), `opened ${opened[0]}`);
+  }
+});

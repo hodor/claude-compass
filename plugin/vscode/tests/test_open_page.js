@@ -396,3 +396,222 @@ test("with no open review of the document, the command shows one single-line mes
     });
   }
 });
+
+// ---- what the note service record and the request files can hold ----
+//
+// The rows below drive the command through the shapes the Compass writer and the
+// service leave on disk: a request for one document that carries only `file`,
+// request files that cannot be used, the same relative path in another workspace
+// folder, a document named in another case or with Windows separators, a service
+// record that names no usable port, and a record whose service has ended.
+
+const GOLDEN_SECRET = "Zk7_q-Un0ther-secret_AbC123";
+const GOLDEN_ID = "20261218T101500-a1b2c3";
+// `hmac.new(secret.encode(), id.encode(), sha256).hexdigest()` of the Python service.
+const GOLDEN_TOKEN = "ef96dd45a698df1ae7205fdc7533656c3391d736773db200ff6a63faa9de137b";
+const WINDOWS_ONLY = { skip: process.platform !== "win32" && "paths are case-blind and use backslashes on Windows only" };
+
+async function deadPort() {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+// Runs one row: `setup(env, port)` lays out the project, `expect` is the review id
+// whose bar opens, or null for one line and nothing opened.
+async function runRow(sub, row) {
+  const port = await standInService(sub);
+  const env = await begin(sub, { folders: row.folders });
+  await row.setup(env, port);
+  await activated(env);
+  await env.run();
+  if (row.expect === null) {
+    assert.deepEqual(env.host.opened, [], "opened an address");
+    assert.equal(env.host.messages.length, 1, `messages: ${JSON.stringify(env.host.messages)}`);
+    assert.ok(!/[\r\n]/.test(env.host.messages[0].text), `the message spans lines: ${JSON.stringify(env.host.messages[0].text)}`);
+  } else {
+    assert.equal(env.host.opened.length, 1, `opened: ${JSON.stringify(env.host.opened)}; messages: ${JSON.stringify(env.host.messages)}`);
+    assert.ok(sameAddress(env.host.opened[0], env.barOf(port, row.expect)), `opened ${env.host.opened[0]}`);
+  }
+}
+
+const rawRequest = (env, id, body) => env.put(`.compass/tmp/review/${id}.request.json`, typeof body === "string" ? body : JSON.stringify(body));
+
+// Adversarial where: only a request's `files` list is read, so the review of one
+// document, whose request carries just `file`, is never found; or a request with an
+// empty or unusable `files` list loses the `file` it falls back to.
+test("a request that lists the document only through its file field opens that review", async (t) => {
+  const request = (extra) => (env, port) => {
+    env.show(".compass/specs/a.md");
+    rawRequest(env, ID_A, { id: ID_A, surface: "vscode", file: ".compass/specs/a.md", title: "T", return: true, ...extra });
+    env.serve(port);
+  };
+  const rows = [
+    { name: "no files list at all", setup: request({}) },
+    { name: "an empty files list", setup: request({ files: [] }) },
+    { name: "a files list of entries without a path", setup: request({ files: [null, 3, { why: "x" }] }) },
+    { name: "a files list that is a string", setup: request({ files: ".compass/specs/a.md" }) },
+  ];
+  for (const row of rows) await t.test(row.name, (sub) => runRow(sub, { ...row, expect: ID_A }));
+});
+
+// Adversarial where: a request that cannot be used (empty, `null`, an array, a
+// `files` list of junk) ends the search or throws, so the good review beside it is
+// not found; or junk entries before the document's own entry hide it.
+test("requests that cannot be used are passed over, even when they are newer than the good one", async (t) => {
+  const junk = { empty: "", "JSON null": "null", "a JSON array": "[]", "a JSON string": '"x"', "not JSON": "{not json" };
+  for (const [name, text] of Object.entries(junk)) {
+    await t.test(`${name} newer than the good review`, (sub) => runRow(sub, {
+      setup: (env, port) => {
+        env.show(".compass/specs/a.md");
+        env.request(ID_A, [".compass/specs/a.md"]);
+        rawRequest(env, ID_B, text);
+        rawRequest(env, ID_C, text);
+        env.serve(port);
+      },
+      expect: ID_A,
+    }));
+  }
+  await t.test("junk entries come before the document in the files list", (sub) => runRow(sub, {
+    setup: (env, port) => {
+      env.show(".compass/specs/a.md");
+      rawRequest(env, ID_A, { id: ID_A, surface: "web", file: ".compass/specs/a.md", files: [null, 3, { file: null }, { file: 7 }, { file: "../a.md" }, { file: ".compass/specs/a.md", why: "" }] });
+      env.serve(port);
+    },
+    expect: ID_A,
+  }));
+});
+
+// Adversarial where: the document is matched against the wrong folder's reviews
+// (the same relative path in another workspace folder), a document outside every
+// folder is matched by a path that leaves the folder, or on Windows a listed path
+// with backslashes or a document path in another case hides the document.
+test("a review lists the document only when its path names this document in its own folder", async (t) => {
+  await t.test("another workspace folder holds a review of the same relative path", (sub) => runRow(sub, {
+    folders: ["orchard", "harbor"],
+    setup: (env, port) => {
+      env.show(".compass/specs/a.md", env.dirs[0]);
+      env.put(".compass/specs/a.md", "x\n", env.dirs[1]);
+      env.request(ID_B, [".compass/specs/a.md"], {}, env.dirs[1]);
+      env.serve(port, SECRET, env.dirs[1]);
+    },
+    expect: null,
+  }));
+  await t.test("the document sits outside every workspace folder and a review lists a path that leaves the folder", (sub) => runRow(sub, {
+    setup: (env, port) => {
+      const outside = path.join(env.root, "elsewhere", "a.md");
+      fs.mkdirSync(path.dirname(outside), { recursive: true });
+      fs.writeFileSync(outside, "x\n");
+      env.host.active = { document: { uri: env.host.uri(outside), fileName: outside, languageId: "markdown", getText: () => "x\n" }, viewColumn: 1 };
+      env.request(ID_A, ["../elsewhere/a.md"]);
+      env.serve(port);
+    },
+    expect: null,
+  }));
+  await t.test("the request lists the path with backslashes", WINDOWS_ONLY, (sub) => runRow(sub, {
+    setup: (env, port) => { env.show(".compass/specs/a.md"); env.request(ID_A, [".compass\\specs\\a.md"]); env.serve(port); },
+    expect: ID_A,
+  }));
+  await t.test("the document path is in another case than the listed path", WINDOWS_ONLY, (sub) => runRow(sub, {
+    setup: (env, port) => {
+      env.show(".compass/specs/a.md");
+      const shouted = env.abs(".compass/specs/a.md").toUpperCase();
+      env.host.active = { document: { uri: env.host.uri(shouted), fileName: shouted, languageId: "markdown", getText: () => "x\n" }, viewColumn: 1 };
+      env.request(ID_A, [".compass/specs/a.md"]);
+      env.serve(port);
+    },
+    expect: ID_A,
+  }));
+});
+
+// Adversarial where: with two reviews listing the document the oldest opens, or a
+// closed newer review hides the open older one.
+test("of several reviews listing the document, the newest open one opens", async (t) => {
+  await t.test("two open reviews list the document", (sub) => runRow(sub, {
+    setup: (env, port) => { env.show(".compass/specs/a.md"); env.request(ID_A, [".compass/specs/a.md"]); env.request(ID_B, [".compass/specs/a.md"]); env.serve(port); },
+    expect: ID_B,
+  }));
+  await t.test("the newest is closed", (sub) => runRow(sub, {
+    setup: (env, port) => {
+      env.show(".compass/specs/a.md");
+      env.request(ID_A, [".compass/specs/a.md"]);
+      env.request(ID_B, [".compass/specs/a.md"]);
+      env.put(`.compass/tmp/review/${ID_B}.closed`, "");
+      env.serve(port);
+    },
+    expect: ID_A,
+  }));
+});
+
+// Adversarial where: a file that is not an open request counts as one (the temporary
+// file of a request being written, an answer file) or a project with no review
+// folder throws instead of saying so.
+test("files in the review folder that are not requests, and a project with no review folder, count as no review", async (t) => {
+  const rows = [
+    { name: "no review folder at all", setup: (env) => { env.show(".compass/specs/a.md"); } },
+    {
+      name: "the temporary file of a request being written",
+      setup: (env, port) => { env.show(".compass/specs/a.md"); env.put(`.compass/tmp/review/${ID_A}.request.json.4242.tmp`, JSON.stringify({ id: ID_A, file: ".compass/specs/a.md" })); env.serve(port); },
+    },
+    {
+      name: "an answer file that lists the document",
+      setup: (env, port) => { env.show(".compass/specs/a.md"); env.put(`.compass/tmp/review/${ID_A}.verdict.json`, JSON.stringify({ id: ID_A, file: ".compass/specs/a.md", files: [{ file: ".compass/specs/a.md" }] })); env.serve(port); },
+    },
+  ];
+  for (const row of rows) await t.test(row.name, (sub) => runRow(sub, { ...row, expect: null }));
+});
+
+// Adversarial where: a service record whose port or secret is out of range or of the
+// wrong type still builds an address (port 0, 65536, a fractional or string port, an
+// empty or numeric secret), or a record that is not an object throws.
+test("a service record without a usable port and secret opens nothing and says so in one line", async (t) => {
+  const rows = {
+    "port 0": { port: 0, pid: 1, secret: SECRET },
+    "port 65536": { port: 65536, pid: 1, secret: SECRET },
+    "a negative port": { port: -4, pid: 1, secret: SECRET },
+    "a fractional port": { port: 8080.5, pid: 1, secret: SECRET },
+    "a string port": { port: "8080", pid: 1, secret: SECRET },
+    "an empty secret": { port: 8080, pid: 1, secret: "" },
+    "a numeric secret": { port: 8080, pid: 1, secret: 12345 },
+    "JSON null": null,
+    "a JSON array": [],
+  };
+  for (const [name, record] of Object.entries(rows)) {
+    await t.test(name, (sub) => runRow(sub, {
+      setup: (env) => { env.show(".compass/specs/a.md"); env.request(ID_A, [".compass/specs/a.md"]); env.put(".compass/tmp/review/serve.json", JSON.stringify(record)); },
+      expect: null,
+    }));
+  }
+});
+
+// Adversarial where: `serve.json` is left behind when the service ends, and the
+// command opens an address nothing answers on instead of saying the service is not
+// running.
+test("a service record whose service has ended opens nothing and says so in one line", async (t) => {
+  const port = await deadPort();
+  const env = await begin(t);
+  env.show(".compass/specs/a.md");
+  env.request(ID_A, [".compass/specs/a.md"]);
+  env.serve(port);
+  await activated(env);
+  await env.run();
+  await sleep(300);
+  assert.deepEqual(env.host.opened, [], "opened an address nothing answers on");
+  assert.equal(env.host.messages.length, 1, `messages: ${JSON.stringify(env.host.messages)}`);
+});
+
+// Adversarial where: the token is not the lowercase hex HMAC-SHA256 the Python
+// service computes (another digest, upper case, a key or message in another
+// encoding, the two swapped).
+test("the opened token equals the one the Python service computes", async (t) => {
+  const port = await standInService(t);
+  const env = await begin(t);
+  env.show(".compass/specs/a.md");
+  env.request(GOLDEN_ID, [".compass/specs/a.md"]);
+  env.serve(port, GOLDEN_SECRET);
+  await activated(env);
+  await env.run();
+  assert.deepEqual(env.host.opened.map((u) => new URL(u).href), [`http://127.0.0.1:${port}/r/${GOLDEN_ID}/${GOLDEN_TOKEN}`]);
+});
