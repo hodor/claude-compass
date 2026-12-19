@@ -581,8 +581,12 @@ BAR_SCRIPT = r"""
   }
   function open(i) {
     post("open", { document: Number(i) }).then(function (result) {
-      aside(i, result.status === 200 ? "Opened in your Markdown editor." : "Could not open the editor.");
-    }).catch(function () { aside(i, "Could not open the editor."); });
+      var answer = result.answer || {};
+      var why = answer.error ? String(answer.error).replace(/[.\s]+$/, "") : "";
+      if (answer.type === "blocked") aside(i, "Not opened: " + (why || "launches are off in this service") + ".");
+      else if (result.status === 200) aside(i, "Opened in " + (answer.editor || "your Markdown editor") + ".");
+      else aside(i, "Could not open the editor" + (why ? ": " + why : "") + ".");
+    }).catch(function () { aside(i, "Could not open the editor: the service did not answer."); });
   }
   var records = {};
   var working = {};

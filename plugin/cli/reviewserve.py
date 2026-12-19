@@ -67,8 +67,14 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        ends.
     POST /r/<id>/<token>/open          `{"document"}`: the record of that listed
                                        position opens through `launch_editor` and
-                                       is answered `{"type": "opened"}`. A document
-                                       is named by its position.
+                                       is answered `{"type": "opened", "editor":
+                                       <name of the editor>}`. When launches are
+                                       turned off in the service
+                                       (`COMPASS_NO_LAUNCH`) nothing starts and it
+                                       is answered 503 `{"type": "blocked",
+                                       "error"}`; a launch that fails is answered
+                                       502 with its reason. A document is named by
+                                       its position.
     GET  /r/<id>/<token>/record?document=<i>
                                        the Markdown record of the listed position
                                        `<i>` (a page position names the `.md`
@@ -125,6 +131,12 @@ names a document that is not a whole number, or gives a verdict that is not
 position past the last document is answered 404. Every answer carries
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and none carries a
 CORS header.
+
+A service started by the command line watches its own code (`list_code_files`)
+and, once one of those files differs from what it loaded, no ordinary request is
+in flight and the new code imports, starts `compass review --serve` on the same
+port and leaves; the secret in `serve.json` carries over, so open pages keep
+working.
 """
 
 import collections
@@ -143,6 +155,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -177,6 +190,9 @@ HOLD_SECONDS = 20
 MOVE_WAIT_SECONDS = 3
 VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
+CODE_TICK_SECONDS = 1.0
+CODE_WATCH_JOIN_SECONDS = 10
+IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 LOCK_NAME = "serve.lock"
@@ -185,6 +201,7 @@ WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
 CHARACTER_FILE = LAYER_FILE.with_name("character.js")
 COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
 MARKDOWN_EDITORS = ("obsidian", "vscode", "cursor", "system")
+LAUNCHES_OFF = "launches are off in this service; stop it with compass review --serve --stop, then open the review again"
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _PAGE = re.compile(r"[A-Za-z0-9]{8,40}")
@@ -669,6 +686,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_verb(self, verb):
         self.body_taken = False
+        path = self.path.split("?", 1)[0]
+        service = self.server.service
+        with contextlib.nullcontext() if path.endswith(("/events", "/live")) else service.count_request():
+            self.answer_verb(verb)
+
+    def answer_verb(self, verb):
         try:
             self.dispatch(verb)
         except Refusal as refusal:
@@ -944,9 +967,11 @@ class Handler(BaseHTTPRequestHandler):
         kind, target = editor_launch(service.vault, record)
         try:
             launch_editor(kind, target)
+        except LaunchBlocked:
+            return self.answer(503, {"type": "blocked", "error": LAUNCHES_OFF})
         except OSError as error:
             raise Refusal(502, f"the editor could not be started ({error})")
-        self.answer(200, {"type": "opened"})
+        self.answer(200, {"type": "opened", "editor": name_editor(kind, target)})
 
     def load_record(self, service, request):
         """Answer the record at `?document=<i>` with its text and the hash of
@@ -1192,6 +1217,9 @@ class Service:
         self.entered = False
         self.stopped = False
         self.begun = False
+        self.requests = 0
+        self.code_watch = None
+        self.respawned = False
 
     @property
     def address(self):
@@ -1380,6 +1408,71 @@ class Service:
         with self.lock:
             self.connections += change
 
+    @contextlib.contextmanager
+    def count_request(self):
+        """Count one ordinary request as in flight while the block runs; a
+        stream or a long poll is not one, since it stays open for as long as a
+        page is shown."""
+        with self.lock:
+            self.requests += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.requests -= 1
+
+    def watch_code(self, paths, interval=CODE_TICK_SECONDS, restart=None, baseline=None):
+        """Start a thread that calls `restart` (by default `respawn`) once the
+        contents of `paths` differ from `baseline` (what they are now when not
+        given), at a moment when no ordinary request is in flight. A Python
+        file that does not compile restarts nothing, and is looked at again
+        after its next change."""
+        restart = restart or self.respawn
+        if baseline is None:
+            baseline = read_code_signature(paths)
+
+        def watch():
+            nonlocal baseline
+            while not self.halted.wait(interval):
+                signature = read_code_signature(paths)
+                if signature == baseline:
+                    continue
+                if not check_syntax(paths):
+                    baseline = signature
+                    continue
+                with self.lock:
+                    idle = self.requests == 0
+                if not idle:
+                    continue
+                try:
+                    restart()
+                except Exception as error:  # noqa: BLE001
+                    sys.stderr.write(f"compass review: the service could not restart on its new code ({error})\n")
+                baseline = signature
+
+        self.code_watch = threading.Thread(target=watch, daemon=True)
+        self.code_watch.start()
+
+    def respawn(self):
+        """Free the port, then start `compass review --serve` on it again in
+        the project; the secret stays in `serve.json`. Does nothing the second
+        time, after the service was stopped, or when the new code does not
+        import."""
+        with self.lock:
+            if self.respawned or self.stopped:
+                return
+            port = self.port
+        if not imports_cleanly():
+            return
+        with self.lock:
+            if self.respawned or self.stopped:
+                return
+            self.respawned = True
+        self.stop()
+        project = self.vault.resolve().parent
+        spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
+                      cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
+
     def bind(self):
         """Take the first free port from `port` upward and write `serve.json`."""
         with self.lock:
@@ -1472,6 +1565,54 @@ class Service:
             elif time.monotonic() - busy_at >= self.idle_seconds:
                 self.stop()
                 return
+
+
+def list_code_files():
+    """The files a running service is stale without: this module, the review
+    library, the launch guard, the process helper, the review surfaces it
+    imports and the three layer files."""
+    here = Path(__file__).resolve()
+    surfaces = [Path(module.__file__).resolve() for module in (web, obsidian, vscode)]
+    return [here, here.with_name("reviewlib.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
+            *surfaces, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
+
+
+def read_code_signature(paths):
+    """A digest of the contents of `paths`, each framed by its own length so
+    text moved from one file to the next changes it; a file that cannot be read
+    counts as absent."""
+    digest = hashlib.sha256()
+    for path in paths:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            data = None
+        digest.update(b"-" if data is None else b"+%d:" % len(data))
+        digest.update(data or b"")
+    return digest.hexdigest()
+
+
+def imports_cleanly():
+    """Whether a fresh interpreter imports this module from its folder, so a
+    restart onto the code on disk starts."""
+    try:
+        done = subprocess.run([sys.executable, "-c", "import reviewserve"], cwd=Path(__file__).resolve().parent,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=IMPORT_CHECK_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def check_syntax(paths):
+    """Whether every Python file of `paths` that exists compiles."""
+    for path in paths:
+        if Path(path).suffix != ".py":
+            continue
+        try:
+            compile(Path(path).read_bytes(), str(path), "exec")
+        except (OSError, SyntaxError, ValueError):
+            return False
+    return True
 
 
 def take_file_lock(handle):
@@ -1590,10 +1731,13 @@ def run_foreground(compass_vault, port):
         announce(compass_vault, running)
         return 0
     announce(compass_vault, {"port": service.port, "secret": service.secret})
+    service.watch_code(list_code_files(), baseline=LOADED_SIGNATURE)
     try:
         service.serve_forever()
     except KeyboardInterrupt:
         service.stop()
+    if service.code_watch is not None:
+        service.code_watch.join(CODE_WATCH_JOIN_SECONDS)
     return 0
 
 
@@ -1613,6 +1757,26 @@ def spawn_service(argv, cwd=None, env=None):
     return subprocess.Popen(argv, **options, **kwargs)
 
 
+def is_under_temporary_folder(path):
+    """Whether `path`, once resolved, lies inside the system's temporary
+    folder, where a test keeps the project it builds."""
+    try:
+        return Path(path).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def build_service_environment(compass_vault, project):
+    """The environment of a service started for the project `compass_vault`:
+    this process's own, with `COMPASS_NO_LAUNCH` (the test suite's switch that
+    turns every launch off) removed unless the project is under the temporary
+    folder."""
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+    if not is_under_temporary_folder(compass_vault):
+        env.pop("COMPASS_NO_LAUNCH", None)
+    return env
+
+
 def start_detached(compass_vault, port):
     """`serve.json` of the project's service, started in a background process
     when none answers; None when it did not start in time."""
@@ -1621,7 +1785,7 @@ def start_detached(compass_vault, port):
         return running
     project = Path(compass_vault).resolve().parent
     child = spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
-                          cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
+                          cwd=project, env=build_service_environment(compass_vault, project))
     deadline = time.monotonic() + DETACH_SECONDS
     while running is None and time.monotonic() < deadline:
         running = find_running(compass_vault)
@@ -1680,17 +1844,37 @@ def editor_launch(compass_vault, record):
     raise Refusal(422, f"markdown_editor names {name}, which is not one of {', '.join(MARKDOWN_EDITORS)}")
 
 
+class LaunchBlocked(OSError):
+    """Nothing was started: launches are turned off in this process
+    (`COMPASS_NO_LAUNCH`)."""
+
+
+EDITOR_LABELS = {"code": "VS Code", "cursor": "Cursor"}
+
+
+def name_editor(kind, target):
+    """The name the page shows for the editor `launch_editor(kind, target)`
+    starts."""
+    if kind == "uri":
+        return "Obsidian"
+    if kind == "command":
+        return EDITOR_LABELS.get(Path(str(target[0])).stem.lower(), "your Markdown editor")
+    return "your system's Markdown app"
+
+
 def launch_editor(kind, target):
     """Start the editor: `uri` hands an address to the system's handler,
     `command` runs an argument list, `system` hands a file to the system's own
-    app for it. Raises OSError when nothing starts."""
+    app for it. Raises `LaunchBlocked` when launches are turned off and OSError
+    when nothing starts."""
     if kind == "command":
         if launchguard.blocked_program(target, f"{kind} {target}"):
-            return
+            raise LaunchBlocked(LAUNCHES_OFF)
         subprocess.Popen(vscode._command_line(target[0], *target[1:]), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=vscode._no_console())
     elif kind in ("uri", "system"):
-        obsidian.open_uri(target)
+        if obsidian.open_uri(target) is False:
+            raise LaunchBlocked(LAUNCHES_OFF)
     else:
         raise OSError(f"no way to launch a {kind}")
 
@@ -1743,3 +1927,6 @@ def stop_running(compass_vault):
         time.sleep(0.05)
     print(f"stopped the review service on port {info['port']}")
     return 0
+
+
+LOADED_SIGNATURE = read_code_signature(list_code_files())
