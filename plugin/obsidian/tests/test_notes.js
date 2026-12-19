@@ -6689,3 +6689,147 @@ describe("select mode: any element of the page can be noted", () => {
     }
   });
 });
+
+// ---- TASK-693: Compass working band and status mark ----
+// Names the layer settles on:
+//   .cn-band          the band along the top edge: present only while the status is `working`,
+//                     role="status", its words "Compass is working", pointer-events none
+//   .cn-status        the status line (existing), role="status", holds the mark
+//   .cn-status-mark   the moving mark inside the status line; draws a <use> of options.icons.current
+//                     while working and options.icons.ready once done
+//   @media (prefers-reduced-motion: reduce) stops the animation of .cn-band and .cn-status-mark
+//   @keyframes of the band is named by the band rule's own `animation`
+const WK_ICONS = { current: "ic-current-693", ready: "ic-ready-693" };
+const wkClasses = (e) => String(e.getAttribute("class") || "").split(/\s+/);
+const wkAll = (ctx, cls) => kit.descendants(ctx.doc.body).filter((e) => wkClasses(e).includes(cls));
+const wkStatus = (ctx, s) => ctx.layer.receive({ type: "status", status: s });
+const wkWorking = (text = "Revising the plan", extra = {}) => ({ state: "working", text, step: null, of: null, ...extra });
+const wkDone = { state: "done", text: "Plan revised", step: null, of: null };
+function wkCss(ctx) {
+  return kit.descendants(ctx.doc.head || ctx.doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
+}
+// The text between the braces of the first block opened by `head` (an at-rule or a selector).
+function wkBlock(css, head) {
+  const at = head.exec(css);
+  if (!at) return null;
+  const open = css.indexOf("{", at.index);
+  let depth = 0;
+  let end = open;
+  for (; end < css.length; end++) {
+    if (css[end] === "{") depth++;
+    else if (css[end] === "}" && --depth === 0) break;
+  }
+  return css.slice(open + 1, end);
+}
+
+describe("layer: Compass working band and status mark", () => {
+  it("shows one band and the status mark, each a status region with the words, on every slide and with the notes list open", () => {
+    /** Adversarial where: the band is drawn inside a note panel or the status line, so it vanishes with
+     *  a closed note, the open notes list or a slide change; a second working status stacks a second
+     *  band; the band or the mark lacks role=status or the words; the band is built hidden or covers
+     *  the toolbar by taking the pointer. */
+    const rows = [
+      { name: "no text", status: wkWorking(""), words: /Compass is working/ },
+      { name: "text and step", status: wkWorking("Reading your notes", { step: 2, of: 5 }), words: /Compass is working/ },
+    ];
+    for (const row of rows) {
+      const ctx = startLayer({ options: { ...nlSaved([cliNote("a", "c1", "Latency budget", [msg("human", "one", 0)])]), icons: WK_ICONS } });
+      assert.equal(wkAll(ctx, "cn-band").length, 0, `${row.name}: a band before any status`);
+      wkStatus(ctx, row.status);
+      wkStatus(ctx, row.status);
+      const check = (where) => {
+        const bands = wkAll(ctx, "cn-band");
+        assert.equal(bands.length, 1, `${row.name} ${where}: bands`);
+        const band = bands[0];
+        assert.equal(band.getAttribute("role"), "status", `${row.name} ${where}`);
+        assert.ok(!kit.isHidden(band), `${row.name} ${where}: hidden`);
+        assert.match(kit.visibleText(band), row.words, `${row.name} ${where}`);
+        for (let n = band.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+          assert.notEqual(n.getAttribute("role"), "comment", `${row.name} ${where}: inside a note`);
+        }
+        const line = wkAll(ctx, "cn-status")[0];
+        assert.equal(line.getAttribute("role"), "status", `${row.name} ${where}: status line`);
+        assert.match(kit.visibleText(line), row.words, `${row.name} ${where}: status words`);
+        assert.equal(wkAll(ctx, "cn-status-mark").filter((m) => line.contains ? line.contains(m) : kit.descendants(line).includes(m)).length, 1, `${row.name} ${where}: mark`);
+      };
+      check("closed list");
+      nlControl(ctx).click();
+      assert.equal(nlControl(ctx).getAttribute("aria-expanded"), "true");
+      check("list open");
+      ctx.layer.viewSlide("s2");
+      check("slide s2 with the list open");
+      nlControl(ctx).click();
+      ctx.layer.viewSlide("s1");
+      check("slide s1");
+    }
+  });
+
+  it("removes the band when the status turns done or null, shows ready, ignores a bogus state and returns on a new working status", () => {
+    /** Adversarial where: the band stays after done (Compass looks busy forever), the done line keeps
+     *  the working words or lacks "ready", a null status leaves the band, a status with an unknown
+     *  state draws a band, or the band cannot come back for a second send. */
+    const ctx = startLayer({ options: { icons: WK_ICONS } });
+    wkStatus(ctx, wkWorking());
+    assert.equal(wkAll(ctx, "cn-band").length, 1);
+    wkStatus(ctx, wkDone);
+    assert.equal(wkAll(ctx, "cn-band").length, 0, "band after done");
+    const line = wkAll(ctx, "cn-status")[0];
+    assert.match(kit.visibleText(line), /ready/i);
+    assert.doesNotMatch(kit.visibleText(line), /Compass is working/);
+    wkStatus(ctx, wkWorking("Again"));
+    assert.equal(wkAll(ctx, "cn-band").length, 1, "band on the second send");
+    wkStatus(ctx, null);
+    assert.equal(wkAll(ctx, "cn-band").length, 0, "band after null");
+    wkStatus(ctx, wkWorking());
+    wkStatus(ctx, { state: "loading", text: "x", step: null, of: null });
+    assert.equal(wkAll(ctx, "cn-band").filter((b) => !kit.isHidden(b)).length, 1, "an unknown state must leave the last good status as it was");
+    wkStatus(ctx, wkDone);
+    wkStatus(ctx, { state: "loading", text: "x", step: null, of: null });
+    assert.equal(wkAll(ctx, "cn-band").length, 0, "an unknown state after done");
+  });
+
+  it("draws the mark with the icon set's current icon while working and its ready icon once done, and words alone with no icon map", () => {
+    /** Adversarial where: the mark uses the note icons or one icon for both states, the done mark keeps
+     *  the working icon, or a page with no icon map breaks the status line or prints `#undefined`. */
+    const uses = (ctx) => wkAll(ctx, "cn-status-mark").flatMap((m) => kit.descendants(m).filter((e) => e.localName === "use").map(kit.useId));
+    const ctx = startLayer({ options: { icons: WK_ICONS } });
+    addSprite(ctx, Object.values(WK_ICONS));
+    wkStatus(ctx, wkWorking());
+    assert.deepEqual(uses(ctx), [WK_ICONS.current]);
+    wkStatus(ctx, wkDone);
+    assert.deepEqual(uses(ctx), [WK_ICONS.ready]);
+    for (const icons of [undefined, {}, { ready: WK_ICONS.ready }]) {
+      const bare = startLayer({ options: { icons } });
+      wkStatus(bare, wkWorking());
+      assert.equal(wkAll(bare, "cn-band").length, 1, JSON.stringify(icons));
+      assert.match(kit.visibleText(wkAll(bare, "cn-status")[0]), /Compass is working/);
+      assert.ok(!uses(bare).includes("undefined") && !uses(bare).includes(undefined), JSON.stringify(icons));
+    }
+  });
+
+  it("moves the band by a style rule and stops it, keeping it shown with its words, under reduced motion", () => {
+    /** Adversarial where: the band has no keyframes so it never moves, the animation names a keyframe
+     *  that is not defined, reduced motion leaves the band or the mark moving, reduced motion hides
+     *  the band (so the human cannot tell Compass works), or the band takes pointer events. */
+    const ctx = startLayer();
+    const css = wkCss(ctx);
+    const media = wkBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+    assert.ok(media, "no prefers-reduced-motion block");
+    const bandRule = wkBlock(css.replace(media, ""), /\.cn-band\s*\{/);
+    assert.ok(bandRule, "no .cn-band rule outside the media block");
+    const named = /animation\s*:\s*([A-Za-z_][\w-]*)/.exec(bandRule);
+    assert.ok(named, `the band rule has no animation: ${bandRule}`);
+    assert.match(css, new RegExp(`@keyframes\\s+${named[1]}\\b`));
+    assert.match(bandRule, /pointer-events\s*:\s*none/);
+    assert.match(bandRule, /position\s*:\s*fixed/);
+    assert.match(bandRule, /top\s*:\s*0/);
+    for (const cls of ["cn-band", "cn-status-mark"]) {
+      const rule = wkBlock(media, new RegExp(`\\.${cls}[^{]*\\{`));
+      assert.ok(rule, `reduced motion does not mention .${cls}`);
+      assert.match(rule, /animation(-name)?\s*:\s*none/, cls);
+      assert.doesNotMatch(rule, /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\s*[;}]/, `${cls} hidden under reduced motion`);
+    }
+    wkStatus(ctx, wkWorking());
+    assert.match(kit.visibleText(wkAll(ctx, "cn-band")[0]), /Compass is working/);
+  });
+});
