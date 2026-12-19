@@ -36,10 +36,19 @@ while it works. A closed review whose human asked for changes says
 lists the same documents, then "Next version is ready" with a link to that
 review; the page polls its own address and moves there when it sees the change.
 
+A page also keeps one request to the service's `live` route open, naming itself
+with a random page id (`FOLLOW_SCRIPT`). The service tells a live page, in the
+answer to that request, the address of a review that opened for the same
+documents or after the page's review closed, and the page moves there with
+`location.replace`, so one tab follows the human from review to review. A page
+holding unsaved "Edit here" text stays and shows "A new review is waiting" with
+a link.
+
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
 `review_editor` says. The request's `file` is relative to the vault. Delivering
-a review starts the service when none answers and opens the review's address.
+a review starts the service when none answers; the review's address opens in the
+browser only when no live page of the project took it (`reviewserve.arrive`).
 """
 
 import html
@@ -89,6 +98,8 @@ STATE_WORDS = {
     "ready": "Next version is ready",
 }
 NEXT_LINK_WORDS = "Open the next version"
+WAITING_WORDS = "A new review is waiting "
+WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
 VERDICT_WORDS = {"approved": "You approved this document", "changes": "You asked for changes"}
 APPROVE_LABEL = "Approve this document"
@@ -289,6 +300,8 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
   border-radius: 50%; animation: review-spin .9s linear infinite; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
+.review-waiting { margin: 0; padding: 6px 12px; background: #1d2a44; color: #dbe6ff; font-size: 13px; }
+.review-waiting a { margin-left: 8px; color: inherit; text-decoration: underline; }
 """ + BAND_STYLE + f"""
 :root {{ --host-inset-bottom: 0px; }}
 html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
@@ -680,6 +693,7 @@ BAR_SCRIPT = r"""
   function anyUnsaved() {
     return tabs.some(function (tab) { return unsaved(tab.getAttribute("data-document")); });
   }
+  scope.compassUnsaved = anyUnsaved;
   function reviewClosed() {
     syncBand({ state: "closed" });
     if (!anyUnsaved()) { location.reload(); return; }
@@ -821,6 +835,49 @@ BAR_SCRIPT = r"""
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
 
+FOLLOW_SCRIPT = r"""
+(function () {
+  if (typeof fetch !== "function" || typeof location === "undefined") return;
+  var scope = typeof window !== "undefined" ? window : {};
+  var base = location.pathname.replace(/\/+$/, "");
+  var letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+  var id = "";
+  while (id.length < 20) id += letters.charAt(Math.floor(Math.random() * letters.length));
+  var notice = null;
+  function offer(address) {
+    if (!document.createElement || !document.body) return;
+    if (!notice) {
+      notice = document.createElement("p");
+      notice.setAttribute("class", "review-waiting");
+      notice.setAttribute("role", "status");
+      notice.appendChild(document.createTextNode("__WAITING_WORDS__"));
+      var link = document.createElement("a");
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener");
+      link.textContent = "__WAITING_LINK__";
+      notice.appendChild(link);
+      document.body.insertBefore(notice, document.body.firstChild);
+    }
+    notice.getElementsByTagName("a")[0].setAttribute("href", address);
+  }
+  function live() {
+    var asked = Date.now();
+    fetch(base + "/live?page=" + id, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      if (!response.ok) throw new Error("refused");
+      return response.json();
+    }).then(function (answer) {
+      var address = answer && answer.move;
+      if (typeof address === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(address)) {
+        if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(address);
+        else { location.replace(address); return; }
+      }
+      if (Date.now() - asked < 250) setTimeout(live, 250); else live();
+    }).catch(function () { setTimeout(live, 5000); });
+  }
+  live();
+})();
+""".replace("__WAITING_WORDS__", WAITING_WORDS).replace("__WAITING_LINK__", WAITING_LINK)
+
 
 CONSOLE_BROWSERS = ("lynx", "w3m", "links", "elinks", "www-browser")
 
@@ -891,9 +948,10 @@ def open_browser(url):
 
 
 def deliver(context, request_path):
-    """Start the service when none answers, then open the review's address in
-    the browser. A service that does not start leaves the request in place for
-    the waiter's hint."""
+    """Start the service when none answers, then hand the review to a live page
+    of the project (`reviewserve.arrive`), or open its address in the browser
+    when no page took it. A service that does not start leaves the request in
+    place for the waiter's hint."""
     import reviewserve
 
     request_path = Path(request_path)
@@ -903,6 +961,8 @@ def deliver(context, request_path):
         sys.stderr.write("compass review: the review service did not start; run compass review --serve\n")
         return
     review_id = request_path.name[: -len(".request.json")]
+    if reviewserve.arrive(info, review_id):
+        return
     open_browser(f"{reviewserve.service_address(info)}/r/{review_id}/{reviewserve.token_for(info['secret'], review_id)}")
 
 
@@ -1157,4 +1217,4 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
             f'{band}<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
             f'{panels}<div hidden data-widget-types="{types}"></div>'
-            f'<script>{layer_script}\n{BAR_SCRIPT}</script></body></html>')
+            f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
