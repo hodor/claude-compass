@@ -10,9 +10,6 @@ values that a `: ` or `, ` split cuts, reader branches that fill in or drop
 keys, damaged files the reader must reject with a `ValueError`, and
 measurements (grep, `git log -S`, diff lines) that depend on those branches.
 
-Rows marked `xfail(strict=True)` pin a confirmed defect: the row fails today,
-and the day the defect is fixed it turns into an unexpected pass that forces
-the marker off.
 """
 
 import copy
