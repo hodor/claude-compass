@@ -196,9 +196,11 @@ upward is taken). `--serve --detach [--port N]` starts it in a background
 process, with no input or output of its own, and returns once it answers.
 `--serve --stop` ends the running one with its secret. A start prints the
 service's address `http://127.0.0.1:<port>` and, for each open review, one
-line `<file>: <page address>` per `.html` document, the address being
-`.../r/<id>/<i>/<token>`; a start that finds a running service starts nothing
-and prints the same. The service needs a `.compass` vault (exit 1 without one)
+line `<review id> "<title>": <bar address>`, the address being
+`.../r/<id>/<token>`: the review bar (Approve, Needs changes, Done, state line)
+that holds the review's pages, the address a human opens. A page opened alone
+as the top window goes to its review's bar. A start that finds a running
+service starts nothing and prints the same. The service needs a `.compass` vault (exit 1 without one)
 and no other mode, file or option except `--port`, `--detach` and `--stop`.
 
 `--editor <name>` makes `<name>` (`obsidian`, `vscode`, `cursor`, `web`) the

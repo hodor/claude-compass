@@ -279,11 +279,22 @@ def script_safe(source):
     return re.sub(r"<!--", r"<\\!--", re.sub(r"</(script)", r"<\\/\1", source, flags=re.IGNORECASE))
 
 
+REDIRECT_SCRIPT = r"""
+if (window.top === window.self) {
+  var bar = location.pathname.replace(/^(\/r\/[^\/]+)\/[0-9]+\/([0-9a-f]{64})\/*$/, "$1/$2");
+  if (bar !== location.pathname) location.replace(bar);
+}
+"""
+
+
 def build_page(page_text, layer_source, state):
-    """`page_text` with the state block, the layer and the script that boots it
-    inserted before its last closing body tag that is real markup (appended when
-    there is none)."""
+    """`page_text` with the state block, the redirect script, the layer and the
+    script that boots it inserted before its last closing body tag that is real
+    markup (appended when there is none). The redirect sends a page opened as the
+    top window to its review's bar, the page address without its document index;
+    the page inside the bar's frame stays where it is."""
     tail = (f'<script type="application/json" id="compass-notes-state">{json_for_script(state)}</script>'
+            f"<script>{script_safe(REDIRECT_SCRIPT)}</script>"
             f"<script>{script_safe(layer_source)}</script>"
             f"<script>{script_safe(HOST_SCRIPT)}</script>")
     closes = list(re.finditer(r"</body\s*>", mask_inert(page_text), flags=re.IGNORECASE))
@@ -1157,9 +1168,9 @@ def find_running(compass_vault):
     return info if info is not None and probe_service(info) else None
 
 
-def list_open_pages(compass_vault):
-    """`(review id, index, file)` for each `.html` document of each open
-    review of the vault."""
+def list_open_reviews(compass_vault):
+    """`(review id, title)` for each open review of the vault; a review with no
+    title is named by its first document. A title is one line with no double quote."""
     directory = reviewlib.review_dir(compass_vault)
     found = []
     for path in sorted(directory.glob("*.request.json")):
@@ -1169,17 +1180,20 @@ def list_open_pages(compass_vault):
         review_id = request.get("id") if request else None
         if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
             continue
-        for index, name in enumerate(reviewlib.request_files(request)):
-            if name.lower().endswith(".html"):
-                found.append((review_id, index, name))
+        title = request.get("title")
+        if not isinstance(title, str) or not title.strip():
+            files = reviewlib.request_files(request)
+            title = files[0] if files else review_id
+        found.append((review_id, " ".join(title.replace('"', "'").split())))
     return found
 
 
 def announce(compass_vault, info):
-    """Print the service's address and the address of each open page."""
+    """Print the service's address and, for each open review, its id, title and
+    the address of its review bar: the address a human opens."""
     print(f"http://{HOST}:{info['port']}", flush=True)
-    for review_id, index, name in list_open_pages(compass_vault):
-        print(f"{name}: http://{HOST}:{info['port']}/r/{review_id}/{index}/{token_for(info['secret'], review_id)}",
+    for review_id, title in list_open_reviews(compass_vault):
+        print(f'{review_id} "{title}": http://{HOST}:{info["port"]}/r/{review_id}/{token_for(info["secret"], review_id)}',
               flush=True)
 
 

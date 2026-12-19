@@ -114,11 +114,13 @@ import os
 import queue
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -140,7 +142,8 @@ SEND_SECONDS = 2.0
 DETACH_SECONDS = 2.0
 HOSTILE_TEXT = "</script><script>alert(1)</script><!-- open comment"
 STATE_BLOCK = re.compile(r'<script[^>]*id="compass-notes-state"[^>]*>(.*?)</script>', re.DOTALL)
-PAGE_ADDRESS = re.compile(r"http://127\.0\.0\.1:(\d+)/r/([^/\s]+)/(\d+)/([0-9a-f]{64})")
+BAR_LINE = re.compile(r'^(\S+) "([^"\n]*)": http://127\.0\.0\.1:(\d+)/r/([^/\s]+)/([0-9a-f]{64})$', re.MULTILINE)
+PAGE_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+/r/[^/\s]+/\d+/[0-9a-f]{64}")
 SERVICE_ADDRESS = re.compile(r"http://127\.0\.0\.1:(\d+)")
 
 
@@ -409,6 +412,12 @@ class ServeProject(NotesProject):
         directory = reviewlib.review_dir(self.vault)
         return {p.name: p.read_bytes() for p in sorted(directory.iterdir())
                 if p.is_file() and not p.name.startswith("serve.")}
+
+    def set_title(self, rid, title):
+        path = self.request_path(rid)
+        request = json.loads(path.read_text(encoding="utf-8"))
+        request["title"] = title
+        path.write_text(json.dumps(request), encoding="utf-8")
 
     def seen(self, rid=None):
         return reviewlib.seen_path(self.request_path(rid or self.rid))
@@ -1077,6 +1086,72 @@ class Starting(ServeProject):
             self.assertTrue(wait_port_closed(closing.port, 8), "the service outlived its last review")
 
 
+class BarAddress(ServeProject):
+    def redirect_target(self, text, pathname, framed):
+        """What `location.replace` receives when the served page's redirect script
+        runs in node as the top window (`framed` False) or inside a frame; None
+        when it is not called."""
+        found = re.search(r"<script>(\s*if \(window\.top === window\.self\).*?)</script>", text, re.DOTALL)
+        self.assertIsNotNone(found, "the served page holds no top-window redirect")
+        harness = ("var calls = []; var window = {}; window.self = window; window.top = "
+                   + ("{}" if framed else "window")
+                   + "; var location = {pathname: process.argv[1], replace: function (u) { calls.push(u); }};"
+                   + found.group(1) + "; console.log(JSON.stringify(calls));")
+        result = subprocess.run(["node", "-e", harness, pathname], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = json.loads(result.stdout)
+        self.assertLessEqual(len(calls), 1)
+        return calls[0] if calls else None
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the page script")
+    def test_a_page_opened_as_the_top_window_goes_to_its_own_bar_and_a_framed_page_stays(self):
+        """Adversarial where: the redirect is missing from the served page, the bar address
+        keeps the document index or loses the token, the guard is absent so the page inside
+        the bar's frame loops back to the bar, or the redirect fires on an address that is
+        already a bar."""
+        service = self.serve()
+        status, _, text = self.get_page(service)
+        self.assertEqual(status, 200)
+        page_path = self.path()
+        bar = f"/r/{self.rid}/{self.token()}"
+        self.assertEqual(self.redirect_target(text, page_path, framed=False), bar)
+        self.assertIsNone(self.redirect_target(text, page_path, framed=True))
+        self.assertIsNone(self.redirect_target(text, bar, framed=False))
+        self.assertLess(text.index("window.top === window.self"), text.index("CompassNotes.boot("))
+        bar_status, _, bar_body = http_request(service.port, "GET", bar)
+        self.assertEqual(bar_status, 200)
+        self.assertIn(f"/r/{self.rid}/{PAGE_INDEX}/{self.token()}", bar_body.decode("utf-8", "replace"))
+        self.assertNotIn("window.top === window.self", bar_body.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the page script")
+    def test_each_review_page_goes_to_its_own_review_bar(self):
+        """Adversarial where: the bar address names the first review served."""
+        service = self.serve()
+        second = self.send(str(self.doc), str(self.page))["id"]
+        self.assertNotEqual(second, self.rid)
+        _, _, text = self.get_page(service, rid=second)
+        self.assertEqual(self.redirect_target(text, self.path(rid=second), framed=False),
+                         f"/r/{second}/{self.token(second)}")
+        digits = f"/r/12345/{'a' * 64}"
+        self.assertIsNone(self.redirect_target(text, digits, framed=False), "a bar address with a numeric id moved")
+
+    def test_the_start_output_names_each_open_review_on_one_line_and_collapses_a_hostile_title(self):
+        """Adversarial where: a title with a newline or a quote splits the one line per
+        review, or a review with no title prints an empty name."""
+        second_page = self.vault / "specs" / "SPEC-002-y.html"
+        second_page.write_bytes(self.page.read_bytes())
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "second page")
+        titled = self.send(str(self.spec2), str(second_page))["id"]
+        self.set_title(titled, 'two\nlines "quoted"')
+        out = self.command("--serve", "--detach", "--port", str(free_start_port(1))).stdout
+        lines = [line for line in out.splitlines() if "/r/" in line]
+        self.assertEqual(len(lines), 2, out)
+        self.assertEqual({m[0]: m[1] for m in BAR_LINE.findall(out)}.get(titled), "two lines 'quoted'", out)
+        self.assertTrue(any(line.startswith(f"{self.rid} \"specs/") for line in lines), out)
+        self.assertIsNone(PAGE_ADDRESS.search(out))
+
+
 class CommandLine(ServeProject):
     def start_port(self, count=2):
         return free_start_port(count)
@@ -1089,6 +1164,7 @@ class CommandLine(ServeProject):
         command that started it never reaches end of file, the command waits for
         the service to end, the printed address is not the service's, or a
         printed page address carries no working token."""
+        self.set_title(self.rid, "Round 2 deck")
         port = self.start_port()
         started = time.monotonic()
         proc = subprocess.Popen([sys.executable, str(COMPASS), "review", "--serve", "--detach", "--port", str(port)],
@@ -1103,10 +1179,13 @@ class CommandLine(ServeProject):
         self.assertNotEqual(info["pid"], proc.pid)
         self.assertTrue(pid_alive(info["pid"]))
         self.assertIn(f"http://127.0.0.1:{port}", out)
-        pages = PAGE_ADDRESS.findall(out)
-        self.assertIn((str(port), self.rid, str(PAGE_INDEX), token_for(info["secret"], self.rid)), pages)
-        self.assertNotIn(f"/r/{self.rid}/0/", out)
-        status, _, body = http_request(port, "GET", f"/r/{self.rid}/{PAGE_INDEX}/{token_for(info['secret'], self.rid)}")
+        bars = BAR_LINE.findall(out)
+        self.assertIn((self.rid, "Round 2 deck", str(port), self.rid, token_for(info["secret"], self.rid)), bars)
+        self.assertIsNone(PAGE_ADDRESS.search(out), "a bare page address is printed")
+        token = token_for(info["secret"], self.rid)
+        status, _, body = http_request(port, "GET", f"/r/{self.rid}/{token}")
+        self.assertEqual(status, 200)
+        status, _, body = http_request(port, "GET", f"/r/{self.rid}/{PAGE_INDEX}/{token}")
         self.assertEqual(status, 200)
         self.assertIn(b"CompassNotes.boot(", body)
 
@@ -1128,10 +1207,10 @@ class CommandLine(ServeProject):
         self.assertEqual(listening, [chosen])
         self.assertTrue(pid_alive(json.loads(self.serve_json.read_text(encoding="utf-8"))["pid"]))
 
-    def test_a_start_that_finds_a_service_starts_nothing_and_prints_each_open_page_but_not_a_closed_one(self):
+    def test_a_start_that_finds_a_service_starts_nothing_and_prints_each_open_review_bar_but_not_a_closed_one(self):
         """Adversarial where: a second start makes a second service, prints no page
-        address (the reason it is run), prints the page of a review that is
-        closed, or prints the record as a page."""
+        address (the reason it is run), prints the review bar of a
+        review that is closed, or prints a bare page address."""
         port = self.start_port(2)
         self.detach(port)
         info = json.loads(self.serve_json.read_text(encoding="utf-8"))
@@ -1145,10 +1224,11 @@ class CommandLine(ServeProject):
         self.assertEqual(self.service_port(), port)
         self.assertFalse(port_open(port + 1))
         self.assertIn(f"http://127.0.0.1:{port}", result.stdout)
-        pages = {(m[1], m[2]): m[3] for m in PAGE_ADDRESS.findall(result.stdout)}
-        self.assertEqual(pages.get((self.rid, str(PAGE_INDEX))), token_for(info["secret"], self.rid))
+        bars = {m[0]: m[4] for m in BAR_LINE.findall(result.stdout)}
+        self.assertEqual(bars.get(self.rid), token_for(info["secret"], self.rid))
         self.assertNotIn(closed_id, result.stdout)
-        self.assertNotIn((self.rid, "0"), pages)
+        self.assertEqual(len(bars), 1)
+        self.assertIsNone(PAGE_ADDRESS.search(result.stdout))
 
     def test_stop_ends_the_service_and_a_restart_keeps_the_secret_so_a_page_left_open_still_works(self):
         """Adversarial where: stop leaves the process or the port, the secret is
