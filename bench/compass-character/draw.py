@@ -595,6 +595,15 @@ def read_cites():
     return record_text()[1]
 
 
+HEADLINES = {
+    "pocket": "Pocket is a gold pocket compass with a crown and cheeks.",
+    "hiker": "Hiker is a blue compass with a dark dial and a red north mark.",
+    "hub": "Hub is a green compass whose face sits over a long needle.",
+    "walker": "Walker is a violet compass with arms and feet that raise "
+              "with its mood.",
+}
+
+
 def cards(cites):
     out = [{
         "id": "c-overview", "part": "overview",
@@ -617,8 +626,7 @@ def cards(cites):
         name = VARIANTS[key]["name"]
         out.append({
             "id": "c-%s" % key, "part": "finding",
-            "headline": "The %s compass character has three looks and keeps "
-                        "its face at actual size." % name,
+            "headline": HEADLINES[key],
             "picture": variant_picture(key),
             "text": [
                 {"label": "What was done",
