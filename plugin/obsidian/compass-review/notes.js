@@ -35,10 +35,17 @@
 //   options.seenRound  the highest round whose tour was already shown
 //   options.finished   true when the review is closed: the layer shows "Review finished" and takes no
 //                      new note, message, answer or send
+//   options.widgets    a list of { type, factory }: widgets registered with their declared types
+//                      (boot passes the page's CompassWidgets)
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
-// refresh(), reposition(), receive(message), goWithRecommended() -> count set.
+// refresh(), reposition(), receive(message), goWithRecommended() -> count set,
+// addWidget(record, parent) -> widget, drawn through the factory registered for record.type.
+// The layer's `widgets` is its registry, from createWidgetRegistry(): register(type, factory)
+// with type { name, fields }, types(), fields(name), create(record, host). A widget has
+// draw(parent), state(), save() -> { type, ...state }, restore(record). A record whose type
+// has no factory is kept whole and drawn as a marker holding data-widget-missing.
 //
 // Kinds: note, good, bad and research ("Needs research"); a note of any other kind reads as note.
 // Each kind has its own colour (blue, green, red, purple) and its own icon.
@@ -609,6 +616,70 @@
     return typeof value === "string" && value !== "";
   }
 
+  // ---- widgets ----
+
+  // The widget a record of an unregistered type becomes: a plain marker naming the
+  // type that keeps the record whole, so saving it back loses nothing.
+  function missingWidget(host) {
+    let kept = {};
+    return {
+      draw(parent) {
+        const type = typeof kept.type === "string" ? kept.type : "";
+        const marker = host.doc.createElement("div");
+        marker.setAttribute("data-widget-missing", type);
+        marker.textContent = type ? "Widget type not loaded: " + type : "Widget type not loaded";
+        parent.appendChild(marker);
+        return marker;
+      },
+      state() {
+        const rest = cloneData(kept);
+        delete rest.type;
+        return rest;
+      },
+      save() {
+        return cloneData(kept);
+      },
+      restore(record) {
+        kept = isObject(record) ? cloneData(record) : {};
+      },
+    };
+  }
+
+  // A registry of widget factories, each registered with a declared type
+  // { name, fields }. The type names the saved data the widget owns. A widget is
+  // created only through the factory registered for the type a saved record names.
+  function createWidgetRegistry() {
+    const entries = new Map();
+
+    function register(type, factory) {
+      if (!isObject(type) || !nonEmptyString(type.name)) throw new Error("a widget type is { name, fields } with a name");
+      if (!Array.isArray(type.fields) || type.fields.length === 0 || !type.fields.every(nonEmptyString)) {
+        throw new Error("a widget type declares its fields as a list of names");
+      }
+      if (typeof factory !== "function") throw new Error("a widget is registered with a factory function");
+      if (entries.has(type.name)) throw new Error("the widget type " + type.name + " is already registered");
+      entries.set(type.name, { fields: type.fields.slice(), factory });
+    }
+
+    function types() {
+      return Array.from(entries.keys());
+    }
+
+    function fields(name) {
+      const entry = entries.get(name);
+      return entry ? entry.fields.slice() : null;
+    }
+
+    function create(record, host) {
+      const entry = isObject(record) && typeof record.type === "string" ? entries.get(record.type) : undefined;
+      const widget = entry ? entry.factory(host) : missingWidget(host);
+      widget.restore(record);
+      return widget;
+    }
+
+    return { register, types, fields, create };
+  }
+
   function pixels(value) {
     return `${Math.round(value * 100) / 100}px`;
   }
@@ -833,6 +904,24 @@
 
     function post(message) {
       if (!disposed && !finished && host && typeof host.post === "function") host.post(message);
+    }
+
+    const widgets = createWidgetRegistry();
+    for (const entry of Array.isArray(options.widgets) ? options.widgets : []) {
+      try {
+        widgets.register(entry.type, entry.factory);
+      } catch (e) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] a widget was not registered", e);
+      }
+    }
+    // The one path a widget saves through: its record goes to the host as a widget message.
+    const widgetHost = { doc, save: (record) => post({ type: "widget", record }) };
+
+    // Draws the widget a saved record describes into `parent`; the record's type picks the factory.
+    function addWidget(record, parent) {
+      const widget = widgets.create(record, widgetHost);
+      widget.draw(parent);
+      return widget;
     }
 
     function el(tag, className, text) {
@@ -2259,7 +2348,7 @@
     startTourIfReady();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, widgets, addWidget };
   }
 
   const bootedLayers = new WeakMap();
@@ -2364,6 +2453,7 @@
       sends: state.sends || 0,
       seenRound: state.seen_round || 0,
       finished: state.finished === true,
+      widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
     });
     host.listen((message) => layer.receive(message));
     document.addEventListener("deck:slide", (event) => {
@@ -2387,6 +2477,6 @@
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry };
   return api;
 });

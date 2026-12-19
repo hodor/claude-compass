@@ -108,6 +108,58 @@ A revision never drops what the human approved or liked without saying so. Its t
  {"note": "n-2", "text": "The second picture shows both options side by side."}]
 ```
 
+## Adding a widget
+
+A widget is a control with one factory and one type. The type says what the widget shows and what saved data it owns. Register the factory with its type. The layer needs no other change.
+
+- Declare the type as `{ name, fields }`. Give `name` a short word nothing else uses. List the saved data in `fields`.
+- Write the factory as a function that takes a host, `{ doc, save(record) }`, and returns the widget.
+- Give the widget `draw(parent)`, which puts it on the page and returns its root element.
+- Give the widget `state()`, which returns its fields.
+- Give the widget `save()`, which returns `{ type, ...state() }`.
+- Give the widget `restore(record)`, which sets it from a saved record, so it comes back after a reload.
+- Call `host.save(widget.save())` after each change by the human. This is the one way a widget saves.
+- Register each type once. The registry refuses a factory with no type, and a type that is taken.
+- Expect a saved record whose type has no factory to stay in the file whole. The page draws it as a marker with `data-widget-missing`.
+- Find the built-in widgets in `plugin/obsidian/compass-review/widgets/index.js`: `note`, `mark`, `answer`, `choice`, `waiting`, `verdict` and `done`. The `choice` widget offers a pick between pictures, texts or videos.
+
+A small widget that counts clicks:
+
+```js
+const type = { name: "example-counter", fields: ["id", "count"] };
+
+function factory(host) {
+  let id = "";
+  let count = 0;
+  let label = null;
+  const widget = {
+    draw(parent) {
+      const button = host.doc.createElement("button");
+      label = host.doc.createTextNode(String(count));
+      button.appendChild(label);
+      button.addEventListener("click", () => {
+        count += 1;
+        label.nodeValue = String(count);
+        host.save(widget.save());
+      });
+      parent.appendChild(button);
+      return button;
+    },
+    state() { return { id, count }; },
+    save() { return { type: type.name, id, count }; },
+    restore(record) {
+      id = record.id || "";
+      count = record.count || 0;
+      if (label) label.nodeValue = String(count);
+    },
+  };
+  return widget;
+}
+
+const registry = CompassNotes.createWidgetRegistry();
+registry.register(type, factory);
+```
+
 ## Failure modes worth naming
 
 - Building the page before the record is committed. Its source lines then point at text that moved.

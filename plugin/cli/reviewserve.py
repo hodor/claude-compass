@@ -133,6 +133,7 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
+WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
 COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
 MARKDOWN_EDITORS = ("obsidian", "vscode", "system")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -644,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
         document = located[1][index][1]
         try:
             page_text = Path(document).read_bytes().decode("utf-8", errors="replace")
-            layer = LAYER_FILE.read_text(encoding="utf-8")
+            layer = LAYER_FILE.read_text(encoding="utf-8") + "\n" + WIDGETS_FILE.read_text(encoding="utf-8")
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)

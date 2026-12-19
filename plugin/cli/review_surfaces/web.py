@@ -89,6 +89,30 @@ FINISH_LABEL = "Finish review"
 FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+LAYER_DIR = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review"
+_WIDGET_TYPE_NAME = re.compile(r'\{\s*name:\s*"([a-z][a-z0-9-]*)"\s*,\s*fields:')
+
+
+def script_text(source):
+    """`source` safe to sit inside a script element: no closing script tag and
+    no comment opener is left in it."""
+    return re.sub(r"<!--", r"<\\!--", re.sub(r"</(script)", r"<\\/\1", source, flags=re.IGNORECASE))
+
+
+def widget_layer():
+    """The script text of the review layer and its built-in widgets, which the
+    bar loads, and the names of the widget types the widgets file declares in
+    order. `("", [])` when the files cannot be read."""
+    try:
+        layer = (LAYER_DIR / "notes.js").read_text(encoding="utf-8")
+        widgets = (LAYER_DIR / "widgets" / "index.js").read_text(encoding="utf-8")
+    except OSError:
+        return "", []
+    names = []
+    for name in _WIDGET_TYPE_NAME.findall(widgets):
+        if name not in names:
+            names.append(name)
+    return script_text(layer) + "\n" + script_text(widgets), names
 
 DECK_NAV = (
     '<div class="deck-nav" hidden>'
@@ -187,6 +211,12 @@ body {{ padding-bottom: var(--host-inset-bottom); }}
 
 BAR_SCRIPT = r"""
 (function () {
+  var scope = typeof window !== "undefined" ? window : {};
+  var widgets = scope.CompassNotes ? scope.CompassNotes.createWidgetRegistry() : null;
+  if (widgets) (scope.CompassWidgets || []).forEach(function (entry) {
+    try { widgets.register(entry.type, entry.factory); } catch (e) { console.warn("a widget was not registered", e); }
+  });
+  scope.compassWidgets = widgets;
   if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
   var base = location.pathname.replace(/\/+$/, "");
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=tab]'));
@@ -756,9 +786,12 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
                   f'{html.escape(words)}</p>')
     heading = (f'<p class="ask" title="{html.escape(ask)}">{html.escape(ask)}</p>'
                if any(d["paired"] for d in entries) else '<span class="spacer"></span>')
+    layer_script, widget_names = widget_layer()
+    types = html.escape(" ".join(widget_names), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>'
             f'<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
-            f'{panels}<script>{BAR_SCRIPT}</script></body></html>')
+            f'{panels}<div hidden data-widget-types="{types}"></div>'
+            f'<script>{layer_script}\n{BAR_SCRIPT}</script></body></html>')

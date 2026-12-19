@@ -1,0 +1,251 @@
+// Built-in widgets of the Compass Review layer.
+//
+// A widget is made by a factory registered with a declared type (see
+// createWidgetRegistry in notes.js). Each factory takes a host, { doc, save(record) },
+// and returns a widget with draw(parent), state(), save() and restore(record).
+// save() returns { type, ...state() }; a widget calls host.save(widget.save())
+// after the human changes it.
+//
+// The module exports { builtIns }, a list of { type, factory }. In a page that loads it
+// as a script, the same list is appended to the global CompassWidgets.
+//
+// Types and their saved fields:
+//   note     { id, kind, text }              a note with its kind and words
+//   mark     { id, kind }                    a Good or Bad mark
+//   answer   { id, choice, text }            a question's answer: one word and a text field;
+//                                            a choice of "-" means none was chosen
+//   choice   { id, options, picked, text }   a pick between pictures, texts or videos, and a text field
+//   waiting  { id, choice, text }            a point waiting on you with its status choices
+//   verdict  { id, choice, text }            the bar's verdict: approve or changes, and a note
+//   done     { id, done }                    the Done control
+
+(function (root, factory) {
+  const builtIns = factory();
+  if (typeof module === "object" && module.exports) module.exports = { builtIns };
+  else root.CompassWidgets = (Array.isArray(root.CompassWidgets) ? root.CompassWidgets : []).concat(builtIns);
+})(typeof self !== "undefined" ? self : this, function () {
+  const copy = (value) => JSON.parse(JSON.stringify(value));
+
+  function make(doc, tag, className, text) {
+    const e = doc.createElement(tag);
+    if (className) e.setAttribute("class", className);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function field(doc, label, onInput) {
+    const ta = make(doc, "textarea", "cw-text");
+    ta.setAttribute("aria-label", label);
+    ta.addEventListener("input", () => onInput(ta.value));
+    return ta;
+  }
+
+  // A radio element: a div that takes a click, Enter or Space.
+  function radio(doc, id, onPick) {
+    const r = make(doc, "div", "cw-option");
+    r.setAttribute("role", "radio");
+    r.setAttribute("tabindex", "0");
+    r.setAttribute("data-option", id);
+    r.setAttribute("aria-checked", "false");
+    r.addEventListener("click", () => onPick(id));
+    r.addEventListener("keydown", (ev) => {
+      if (ev.target === r && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault();
+        onPick(id);
+      }
+    });
+    return r;
+  }
+
+  // The factory for one type. `blank` holds each declared field's value before
+  // anything is restored; `view(doc, data, change)` draws the widget and returns
+  // { root, sync }: `change(patch)` merges a change and saves it, `sync()` shows
+  // `data` again after a restore.
+  function widgetOf(type, blank, view) {
+    return function factory(host) {
+      const data = copy(blank);
+      let shown = null;
+      const widget = {
+        draw(parent) {
+          shown = view(host.doc, data, change);
+          shown.sync();
+          parent.appendChild(shown.root);
+          return shown.root;
+        },
+        state() {
+          return copy(data);
+        },
+        save() {
+          return Object.assign({ type: type.name }, copy(data));
+        },
+        restore(record) {
+          for (const name of type.fields) {
+            if (record && record[name] !== undefined) data[name] = copy(record[name]);
+          }
+          if (shown) shown.sync();
+        },
+      };
+      function change(patch) {
+        Object.assign(data, patch);
+        host.save(widget.save());
+      }
+      return widget;
+    };
+  }
+
+  const NOTE = { name: "note", fields: ["id", "kind", "text"] };
+  const MARK = { name: "mark", fields: ["id", "kind"] };
+  const ANSWER = { name: "answer", fields: ["id", "choice", "text"] };
+  const CHOICE = { name: "choice", fields: ["id", "options", "picked", "text"] };
+  const WAITING = { name: "waiting", fields: ["id", "choice", "text"] };
+  const VERDICT = { name: "verdict", fields: ["id", "choice", "text"] };
+  const DONE = { name: "done", fields: ["id", "done"] };
+
+  function noteView(doc, data, change) {
+    const rootEl = make(doc, "div", "cw-note");
+    rootEl.setAttribute("data-widget", NOTE.name);
+    const badge = make(doc, "span", "cw-kind");
+    const ta = field(doc, "Your note", (text) => change({ text }));
+    rootEl.appendChild(badge);
+    rootEl.appendChild(ta);
+    return {
+      root: rootEl,
+      sync() {
+        badge.textContent = data.kind;
+        ta.value = data.text;
+      },
+    };
+  }
+
+  function markView(doc, data, change) {
+    const rootEl = make(doc, "div", "cw-mark");
+    rootEl.setAttribute("data-widget", MARK.name);
+    rootEl.setAttribute("role", "group");
+    rootEl.setAttribute("aria-label", "Mark");
+    const buttons = [];
+    for (const [kind, label] of [["good", "Good"], ["bad", "Bad"]]) {
+      const b = make(doc, "button", "cw-mark-" + kind, label);
+      b.setAttribute("type", "button");
+      b.setAttribute("data-kind", kind);
+      b.addEventListener("click", () => {
+        change({ kind });
+        paint();
+      });
+      rootEl.appendChild(b);
+      buttons.push(b);
+    }
+    function paint() {
+      for (const b of buttons) b.setAttribute("aria-pressed", b.getAttribute("data-kind") === data.kind ? "true" : "false");
+    }
+    return { root: rootEl, sync: paint };
+  }
+
+  // One word chosen from a short list, and a text field. The list is the
+  // type's own words; a saved word outside it is listed too, so it shows.
+  function wordsView(widgetType, words, label) {
+    return function (doc, data, change) {
+      const rootEl = make(doc, "div", "cw-" + widgetType.name);
+      rootEl.setAttribute("data-widget", widgetType.name);
+      const group = make(doc, "div", "cw-choices");
+      group.setAttribute("role", "radiogroup");
+      group.setAttribute("aria-label", label);
+      const ta = field(doc, "Your words", (text) => change({ text }));
+      rootEl.appendChild(group);
+      rootEl.appendChild(ta);
+      function paint() {
+        for (const r of group.children) r.setAttribute("aria-checked", r.getAttribute("data-option") === data.choice ? "true" : "false");
+      }
+      return {
+        root: rootEl,
+        sync() {
+          const shownWords = words.slice();
+          if (data.choice && data.choice !== "-" && !shownWords.includes(data.choice)) shownWords.push(data.choice);
+          group.replaceChildren();
+          for (const word of shownWords) {
+            const r = radio(doc, word, (picked) => {
+              change({ choice: picked });
+              paint();
+            });
+            r.textContent = word;
+            group.appendChild(r);
+          }
+          ta.value = data.text;
+          paint();
+        },
+      };
+    };
+  }
+
+  function optionBody(doc, option) {
+    const label = typeof option.label === "string" ? option.label : "";
+    if (option.kind === "picture" || option.kind === "video") {
+      const medium = make(doc, option.kind === "picture" ? "img" : "video");
+      medium.setAttribute("src", String(option.src || ""));
+      if (option.kind === "picture") medium.setAttribute("alt", label);
+      else {
+        medium.setAttribute("controls", "");
+        medium.setAttribute("aria-label", label);
+      }
+      const frame = make(doc, "div", "cw-medium");
+      frame.appendChild(medium);
+      if (label) frame.appendChild(make(doc, "span", "cw-caption", label));
+      return frame;
+    }
+    return make(doc, "span", "cw-words", typeof option.text === "string" ? option.text : label);
+  }
+
+  function choiceView(doc, data, change) {
+    const rootEl = make(doc, "div", "cw-choice");
+    rootEl.setAttribute("data-widget", CHOICE.name);
+    const group = make(doc, "div", "cw-options");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", "Options");
+    const ta = field(doc, "Your words", (text) => change({ text }));
+    rootEl.appendChild(group);
+    rootEl.appendChild(ta);
+    function paint() {
+      for (const r of group.children) r.setAttribute("aria-checked", r.getAttribute("data-option") === data.picked ? "true" : "false");
+    }
+    return {
+      root: rootEl,
+      sync() {
+        group.replaceChildren();
+        for (const option of Array.isArray(data.options) ? data.options : []) {
+          if (!option || typeof option.id !== "string") continue;
+          const r = radio(doc, option.id, (picked) => {
+            change({ picked });
+            paint();
+          });
+          r.appendChild(optionBody(doc, option));
+          group.appendChild(r);
+        }
+        ta.value = data.text;
+        paint();
+      },
+    };
+  }
+
+  function doneView(doc, data, change) {
+    const b = make(doc, "button", "cw-done", "Done");
+    b.setAttribute("type", "button");
+    b.setAttribute("data-widget", DONE.name);
+    b.addEventListener("click", () => {
+      change({ done: !data.done });
+      paint();
+    });
+    function paint() {
+      b.setAttribute("aria-pressed", data.done ? "true" : "false");
+    }
+    return { root: b, sync: paint };
+  }
+
+  return [
+    { type: NOTE, factory: widgetOf(NOTE, { id: "", kind: "note", text: "" }, noteView) },
+    { type: MARK, factory: widgetOf(MARK, { id: "", kind: "" }, markView) },
+    { type: ANSWER, factory: widgetOf(ANSWER, { id: "", choice: "-", text: "" }, wordsView(ANSWER, ["Yes", "No", "Not sure"], "Answer")) },
+    { type: CHOICE, factory: widgetOf(CHOICE, { id: "", options: [], picked: null, text: "" }, choiceView) },
+    { type: WAITING, factory: widgetOf(WAITING, { id: "", choice: "-", text: "" }, wordsView(WAITING, ["Right", "Wrong", "Not sure"], "Status")) },
+    { type: VERDICT, factory: widgetOf(VERDICT, { id: "", choice: "-", text: "" }, wordsView(VERDICT, ["approve", "changes"], "Verdict")) },
+    { type: DONE, factory: widgetOf(DONE, { id: "", done: false }, doneView) },
+  ];
+});
