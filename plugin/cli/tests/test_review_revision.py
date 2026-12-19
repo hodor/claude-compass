@@ -248,6 +248,8 @@ class RuleText(Revisions):
         self.assertIn("You can change any answer until the review closes.", paragraph)
         self.assertIn("The agent keeps `compass review --wait <id>` running until it prints `closed <id>`.", paragraph)
         self.assertIn("A line `revised <file>: <old> -> <new>` is your new answer for that document.", paragraph)
+        self.assertIn("If the new answer is Needs changes, the agent changes the document and sends it again.", paragraph)
+        self.assertIn("If the new answer is Approve, the agent stops any change it started for that document.", paragraph)
         self.assertIn("When you press Approve, the agent does the work that follows.", paragraph)
         self.assertIn("When you press Needs changes, the agent changes the document and sends you the next version.",
                       paragraph)
