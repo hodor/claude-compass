@@ -1544,7 +1544,7 @@ const kit = (() => {
 const T0 = Date.UTC(2026, 0, 5, 10, 0, 0, 0);
 const isoMicro = (ms) => new Date(ms).toISOString().replace("Z", "000+00:00");
 const STAMP_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/;
-const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", resolved: "ic-resolved-91", minimize: "ic-minimize-91" };
+const ICONS = { note: "ic-note-91", good: "ic-good-91", bad: "ic-bad-91", "needs research": "ic-research-91", resolved: "ic-resolved-91", minimize: "ic-minimize-91" };
 
 const LAYER_TEXT = {
   c1: "The p99 target looks too low for checkout during the sale window",
@@ -5721,7 +5721,7 @@ describe("layer: the open panel's kind switch", () => {
   const kindSelect = (ctx, id) => kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-kind-select");
   const choose = (select, value) => { select.value = value; select.dispatchEvent({ type: "change", bubbles: true }); };
 
-  it("shows the note's kind and lists note, good and bad", () => {
+  it("shows the note's kind and lists note, good, bad and research", () => {
     /** Adversarial where: the switch always starts on Note, so a Good note reads as a Note and the next
      *  change is made from the wrong state. */
     const ctx = placedLayer();
@@ -5730,7 +5730,7 @@ describe("layer: the open panel's kind switch", () => {
     const select = kindSelect(ctx, id);
     assert.ok(select, "no kind switch in the panel");
     assert.equal(select.value, "good");
-    assert.deepEqual(kit.descendants(select).filter((e) => e.localName === "option").map((e) => e.getAttribute("value")), ["note", "good", "bad"]);
+    assert.deepEqual(kit.descendants(select).filter((e) => e.localName === "option").map((e) => e.getAttribute("value")), ["note", "good", "bad", "research"]);
     assert.ok(kit.accName(select).trim().length > 0, "the switch has no name");
   });
 
@@ -5930,7 +5930,7 @@ describe("layer: a verdict on each card", () => {
   const liveNotes = (ctx) => lastNotes(ctx).filter((n) => !n.deleted);
   const wholeCard = { x: 0, y: 0, w: 1, h: 1 };
 
-  it("saves one note on the whole card when good is pressed, with no message until a confidence is chosen", () => {
+  it("saves one note on the whole card when good is pressed, seeded with one human message holding the verdict word", () => {
     /** Adversarial where: the verdict anchors to a quote or an element, the share is not the whole
      *  card, a second press makes a second note, the kind is saved as a plain note, or the button does
      *  not say it is pressed. */
@@ -5939,14 +5939,14 @@ describe("layer: a verdict on each card", () => {
     const notes = liveNotes(ctx);
     assert.equal(notes.length, 1);
     assert.equal(notes[0].kind, "good");
-    assert.deepEqual(notes[0].messages, []);
+    assert.deepEqual(notes[0].messages.map((m) => [m.author, m.text]), [["human", "good"]]);
     assert.equal(notes[0].anchor.card_id, "c1");
     assert.equal(notes[0].anchor.card, "Latency budget");
     assert.equal(notes[0].anchor.element_id, null);
     assert.equal(notes[0].anchor.quote, "");
     assert.deepEqual(notes[0].anchor.share, wholeCard);
     assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [true, false]);
-    assert.equal(openThreads(ctx).length, 0, "the thread stays closed");
+    assert.equal(openThreads(ctx).length, 1, "the thread opens for a comment");
   });
 
   it("hides the confidence choices until a verdict is given", () => {
@@ -5980,12 +5980,12 @@ describe("layer: a verdict on each card", () => {
     markOf(ctx, "c1", "good").click();
     sureOf(ctx, "c1", "sure").click();
     sureOf(ctx, "c1", "sure").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "sure"]]);
+    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"]]);
     sureOf(ctx, "c1", "maybe").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "sure"], ["human", "maybe"]]);
+    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"], ["human", "maybe"]]);
     assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
     const stamps = liveNotes(ctx)[0].messages.map((m) => m.at);
-    assert.ok(stamps[0] < stamps[1], "the later choice has the later time");
+    assert.ok(stamps[0] < stamps[1] && stamps[1] < stamps[2], "each later message has the later time");
   });
 
   it("keeps a half-typed message in the note's thread when a confidence is pressed", () => {
@@ -6016,7 +6016,7 @@ describe("layer: a verdict on each card", () => {
     const again = liveNotes(ctx);
     assert.equal(again.length, 1);
     assert.notEqual(again[0].id, first);
-    assert.deepEqual(again[0].messages, [], "no confidence is carried over");
+    assert.deepEqual(again[0].messages.map((m) => m.text), ["bad"], "no confidence is carried over");
   });
 
   it("restores the kind and the confidence from saved notes", () => {
@@ -6058,7 +6058,7 @@ describe("layer: a verdict on each card", () => {
     for (const row of rows) {
       const group = groupOf(row.ctx, "c1");
       const buttons = kit.descendants(group).filter((e) => e.localName === "button");
-      assert.equal(buttons.length, 5, row.name);
+      assert.equal(buttons.length, 6, row.name);
       for (const b of buttons) assert.ok(isOff(b), `${row.name}: ${kit.accName(b)} is on`);
       const before = row.ctx.host.of("notes").length;
       markOf(row.ctx, "c1", "good").click();
@@ -6077,7 +6077,7 @@ describe("layer: a verdict on each card", () => {
     sureOf(ctx, "c1", "sure").click();
     markOf(ctx, "c2", "bad").click();
     sureOf(ctx, "c2", "maybe").click();
-    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text)]), [["c1", "good", ["sure"]], ["c2", "bad", ["maybe"]]]);
+    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text)]), [["c1", "good", ["good", "sure"]], ["c2", "bad", ["bad", "maybe"]]]);
     markOf(ctx, "c1", "good").click();
     assert.deepEqual(liveNotes(ctx).map((n) => n.anchor.card_id), ["c2"]);
     assert.deepEqual([pressed(markOf(ctx, "c2", "bad")), pressed(sureOf(ctx, "c2", "maybe"))], [true, true]);
@@ -6135,5 +6135,204 @@ describe("layer: a verdict on each card", () => {
     assert.equal(kit.visibleText(markOf(bare, "c1", "good")), "Good");
     assert.equal(kit.visibleText(markOf(bare, "c1", "bad")), "Bad");
     assert.deepEqual(kit.descendants(groupOf(bare, "c1")).filter((e) => ["svg", "use", "img"].includes(e.localName)), []);
+  });
+});
+
+// ======================================================================
+// The research kind, one colour per kind, verdict comments and Go with recommended.
+// ======================================================================
+describe("layer: research kind and kind colours", () => {
+  const kindSelect = (ctx, id) => kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-kind-select");
+  const choose = (select, value) => { select.value = value; select.dispatchEvent({ type: "change", bubbles: true }); };
+  const KIND_WORDS = [["note", "Note"], ["good", "Good"], ["bad", "Bad"], ["research", "Needs research"]];
+  const layerCss = (ctx) => kit.descendants(ctx.root).find((e) => e.localName === "style").textContent;
+  const colourOf = (css, kind) => new RegExp(`\\[data-kind=${kind}\\]\\{--cn-kind:var\\((--cn-[a-z]+)\\)\\}`).exec(css)
+    || (kind === "note" ? /\[data-kind\]\{--cn-kind:var\((--cn-[a-z]+)\)\}/.exec(css) : null);
+  const valueOf = (css, variable) => new RegExp(`${variable}:var\\([^,]+,var\\([^,]+,(#[0-9a-f]{6})\\)\\)`).exec(css)[1];
+
+  it("round-trips a research note through save and reload, and reads an unknown kind as a note", () => {
+    /** Adversarial where: research is saved as a plain note, lost on reload, or a kind the layer does
+     *  not know is kept and drawn with no colour or label. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "needs a source", "research");
+    assert.equal(savedNote(ctx, id).kind, "research");
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx) } } });
+    assert.equal(badgeOf(reloaded, id).getAttribute("data-kind"), "research");
+    assert.ok(kit.visibleText(badgeOf(reloaded, id)).includes("Needs research"));
+    const odd = startLayer({ options: { saved: { notes: [{ ...cliNote("n1", "c1", "Latency budget", [msg("human", "x", 1)]), kind: "banana" }] } } });
+    assert.equal(badgeOf(odd, "n1").getAttribute("data-kind"), "note");
+    const refused = startLayer();
+    const rid = writeNote(refused, "c1", AREA.first, "words", "good");
+    refused.layer.setKind(rid, "banana");
+    assert.equal(savedNote(refused, rid).kind, "good", "an unknown kind is refused");
+  });
+
+  it("offers Needs research in the toolbar modes and the panel's kind switch, with its icon", () => {
+    /** Adversarial where: the kind is missing from one of the places a kind is chosen, or has no icon. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    addSprite(ctx);
+    const mode = buttonNamed(ctx, /^Needs research$/);
+    assert.equal(mode.getAttribute("data-kind"), "research");
+    assert.ok(kit.descendants(mode).some((e) => e.localName === "use" && e.getAttribute("href") === `#${ICONS["needs research"]}`), "the mode button carries the research icon");
+    mode.click();
+    assert.equal(mode.getAttribute("aria-pressed"), "true");
+    const id = writeNote(ctx, "c1", AREA.first, "words", "research");
+    const select = kindSelect(ctx, id);
+    choose(select, "note");
+    assert.equal(savedNote(ctx, id).kind, "note");
+    choose(select, "research");
+    assert.equal(savedNote(ctx, id).kind, "research");
+  });
+
+  it("gives each kind its own colour on the marker, the panel and the verdict buttons", () => {
+    /** Adversarial where: two kinds share a colour, the research kind falls back to the note colour, a
+     *  surface (badge, thread, verdict button) lacks the kind attribute the colour hangs on, or the
+     *  colour is the only cue because the label or icon is missing. */
+    const ctx = startLayer({ options: { icons: ICONS } });
+    addSprite(ctx);
+    const css = layerCss(ctx);
+    const variables = KIND_WORDS.map(([kind]) => colourOf(css, kind)[1]);
+    assert.equal(new Set(variables).size, 4, `kinds share a colour variable: ${variables}`);
+    assert.equal(new Set(variables.map((v) => valueOf(css, v))).size, 4, "kinds share a colour value");
+    for (const [kind, label] of KIND_WORDS) {
+      const id = writeNote(ctx, "c1", AREA.first, "words", kind);
+      assert.equal(badgeOf(ctx, id).getAttribute("data-kind"), kind);
+      assert.equal(ensureOpen(ctx, id).getAttribute("data-kind"), kind);
+      assert.ok(kit.visibleText(badgeOf(ctx, id)).includes(label), `${kind} badge names itself`);
+    }
+    for (const kind of ["good", "bad", "research"]) {
+      const b = kit.descendants(ctx.doc.body).find((e) => e.localName === "button" && e.getAttribute("class") === "cn-verdict-kind" && e.getAttribute("data-kind") === kind);
+      assert.ok(b, `no verdict button of kind ${kind}`);
+      assert.ok(kit.descendants(b).some((e) => e.localName === "use"), `${kind} verdict button has an icon`);
+      assert.ok(kit.accName(b).length > 0);
+    }
+  });
+});
+
+describe("layer: a verdict press opens its note for a comment", () => {
+  const TITLE = "Latency budget";
+  const group = (ctx) => kit.descendants(ctx.doc.body).find((e) => e.getAttribute("aria-label") === `Verdict on ${TITLE}`);
+  const inGroup = (ctx, pattern) => kit.descendants(group(ctx)).find((e) => e.localName === "button" && pattern.test(kit.accName(e)));
+  const live = (ctx) => lastNotes(ctx).filter((n) => !n.deleted);
+
+  it("focuses the note's text field after Good, Bad, Needs research and a confidence, and a typed comment lands in that note", () => {
+    /** Adversarial where: the press leaves the thread closed or focus elsewhere, the comment starts a
+     *  second note, replaces the verdict word, or a confidence press does not open the note. */
+    for (const [button, kind, word] of [[/^Mark this card good$/, "good", "good"], [/^Mark this card bad$/, "bad", "bad"], [/^Mark this card needs research$/, "research", "needs research"]]) {
+      const ctx = startLayer();
+      inGroup(ctx, button).click();
+      const id = live(ctx)[0].id;
+      assert.equal(live(ctx)[0].kind, kind);
+      assert.equal(ctx.doc.activeElement, textareaOf(ctx, id), `${kind}: the text field has focus`);
+      kit.type(textareaOf(ctx, id), "because the budget is too low");
+      buttonNamed(ctx, /^Add message$/, threadOf(ctx, id)).click();
+      assert.equal(live(ctx).length, 1, "one note");
+      assert.deepEqual(live(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", word], ["human", "because the budget is too low"]]);
+    }
+    const ctx = startLayer();
+    inGroup(ctx, /^Mark this card good$/).click();
+    const id = live(ctx)[0].id;
+    buttonNamed(ctx, /^Minimize this note$/, threadOf(ctx, id)).click();
+    assert.equal(threadOf(ctx, id), null);
+    inGroup(ctx, /^sure$/).click();
+    assert.equal(ctx.doc.activeElement, textareaOf(ctx, id), "a confidence press opens the note with the field focused");
+    kit.type(textareaOf(ctx, id), "sure about it");
+    buttonNamed(ctx, /^Add message$/, threadOf(ctx, id)).click();
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["good", "sure", "sure about it"]);
+  });
+
+  it("keeps the confidence reading and the seed word when the verdict is changed", () => {
+    /** Adversarial where: a switch from Good to Bad leaves "good" as the seed text, drops a typed
+     *  comment, or the seed word is read as a confidence. */
+    const ctx = startLayer();
+    inGroup(ctx, /^Mark this card good$/).click();
+    inGroup(ctx, /^Mark this card bad$/).click();
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["bad"]);
+    inGroup(ctx, /^Mark this card needs research$/).click();
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["needs research"]);
+    assert.equal(inGroup(ctx, /^sure$/).getAttribute("aria-pressed"), "false");
+    const id = live(ctx)[0].id;
+    ctx.layer.say(id, "my comment");
+    inGroup(ctx, /^Mark this card good$/).click();
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["needs research", "my comment"], "a comment is never rewritten");
+    assert.equal(live(ctx)[0].kind, "good");
+  });
+
+  it("makes a bare verdict an open note that Send hands on", () => {
+    /** Adversarial where: a verdict with no confidence and no comment has no message, so Send reports
+     *  nothing to send; a pressed-off verdict (a deleted note) is still sent. */
+    const ctx = startLayer();
+    inGroup(ctx, /^Mark this card bad$/).click();
+    const id = live(ctx)[0].id;
+    sendButton(ctx).click();
+    const sent = ctx.host.last("send");
+    assert.deepEqual(sent.notes, [id]);
+    const none = startLayer();
+    inGroup(none, /^Mark this card bad$/).click();
+    inGroup(none, /^Mark this card bad$/).click();
+    sendButton(none).click();
+    assert.equal(none.host.of("send").length, 0, "a cleared verdict is not sent");
+  });
+});
+
+describe("layer: Go with recommended", () => {
+  function recommendedLayer(saved = {}) {
+    const doc = new kit.FakeDocument();
+    const root = doc.createElement("div");
+    doc.body.appendChild(root);
+    const rows = [["q1", ["yes", "no", "not-sure"], "yes"], ["q2", ["a", "b"], "b"], ["q3", ["yes", "no"], null], ["q1.g1", ["right", "wrong", "not-sure"], "right"]];
+    for (const [id, choices, want] of rows) {
+      const set = answerField(doc, id, choices);
+      if (want) set.setAttribute("data-recommended", want);
+      root.appendChild(set);
+    }
+    const clock = kit.makeClock(T0, 1000);
+    const host = kit.makeHost();
+    const page = layerPage();
+    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+    return { doc, root, host, layer };
+  }
+  const chosen = (ctx, id) => { const r = radiosOf(answerSet(ctx, id)).find((e) => e.checked); return r ? r.value : null; };
+
+  it("sets the recommended choice on every unanswered answer, never overwrites, and says how many", () => {
+    /** Adversarial where: an answer the reader already gave is replaced, an answer with no recommended
+     *  choice gets a guess, a typed comment is wiped, a set answer is not posted, or the count is wrong. */
+    const ctx = recommendedLayer();
+    chooseRadio(ctx, "q2", "a");
+    typeInto(ctx, "q1", "my words");
+    const button = buttonNamed(ctx, /^Go with recommended$/);
+    button.click();
+    assert.deepEqual(["q1", "q2", "q3", "q1.g1"].map((id) => chosen(ctx, id)), ["yes", "a", null, "right"]);
+    assert.equal(answerSet(ctx, "q1").querySelector("textarea").value, "my words");
+    assert.deepEqual([lastAnswer(ctx, "q1").choice, lastAnswer(ctx, "q1").text], ["yes", "my words"]);
+    assert.deepEqual([lastAnswer(ctx, "q1.g1").choice, lastAnswer(ctx, "q2").choice], ["right", "a"]);
+    assert.equal(lastAnswer(ctx, "q3"), undefined, "an answer with no recommendation is not touched");
+    assert.ok(pageText(ctx).includes("Set 2 answers"), pageText(ctx));
+    const posts = ctx.host.of("answer").length;
+    button.click();
+    assert.equal(ctx.host.of("answer").length, posts, "a second press sets nothing");
+    assert.ok(pageText(ctx).includes("Nothing to set"));
+  });
+
+  it("leaves a stored answer alone and is absent from a page with no recommendation", () => {
+    /** Adversarial where: a stored answer from an earlier session is replaced on load or by the press,
+     *  or the control shows on a page that has nothing to set. */
+    const ctx = recommendedLayer({ answers: { q1: { choice: "no", text: "", about: "x", at: isoMicro(T0) } } });
+    buttonNamed(ctx, /^Go with recommended$/).click();
+    assert.equal(chosen(ctx, "q1"), "no");
+    assert.equal(chosen(ctx, "q2"), "b");
+    const plain = startAnswerLayer();
+    assert.equal(hasButton(plain, /^Go with recommended$/), false);
+    const bare = startLayer();
+    assert.equal(hasButton(bare, /^Go with recommended$/), false);
+  });
+
+  it("is switched off when the review is finished", () => {
+    /** Adversarial where: a finished review still sets answers. */
+    const ctx = recommendedLayer();
+    ctx.layer.receive({ type: "finished" });
+    assert.ok(isOff(buttonNamed(ctx, /^Go with recommended$/)));
+    assert.equal(ctx.layer.goWithRecommended(), 0);
+    assert.equal(chosen(ctx, "q1"), null);
   });
 });

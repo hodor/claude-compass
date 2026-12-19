@@ -113,6 +113,7 @@ card source (tests/fixtures/source.json)
      "overview": <card>, "cards": [<card> x 12]}
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -356,3 +357,32 @@ def test_the_command_line_prints_the_report_and_refuses_a_missing_assignment(tmp
     assert missing.returncode == 1
     assert "Traceback" not in missing.stderr
     assert missing.stderr.strip()
+
+
+def test_confidence_is_read_from_a_later_message_after_a_seeded_verdict_word(tmp_path):
+    """Adversarial where: a verdict press seeds the note with its own word, so
+    the first human message ("good") holds no confidence; a reader that takes
+    the first message only loses the confidence, and one that takes the first
+    recognised word instead of the latest keeps a replaced confidence. A
+    bare verdict reads None, and the mark's time stays the seed's."""
+    score = load_module("score")
+
+    def note(note_id, card, texts):
+        return {
+            "id": note_id, "kind": "good", "resolved": False, "deleted": False,
+            "anchor": {"card_id": card},
+            "messages": [{"author": "human", "at": "2026-01-01T00:00:%02d.000000Z" % (10 + i),
+                          "text": text} for i, text in enumerate(texts)],
+        }
+
+    notes = [
+        note("n1", "c01", ["good", "maybe", "sure", "it looks right to me"]),
+        note("n2", "c02", ["good", "because the label reads well"]),
+        note("n3", "c03", ["good"]),
+    ]
+    (tmp_path / "review.notes.0.json").write_text(
+        json.dumps({"notes": notes}), encoding="utf-8")
+    marks = score.read_marks(tmp_path)
+    assert {card: mark["confidence"] for card, mark in marks.items()} == {
+        "c01": 3, "c02": None, "c03": None}
+    assert marks["c01"]["at"] == "2026-01-01T00:00:10.000000Z"

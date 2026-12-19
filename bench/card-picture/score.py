@@ -3,7 +3,8 @@
     python score.py ASSIGNMENT NOTES_DIR [--start ISO]
 
 A mark is a live note of kind "good" or "bad" anchored on a card; the first
-word of its first human message says how sure the reviewer was.
+word of its latest human message that starts with sure, maybe or guess says
+how sure the reviewer was; the time of the mark is its first human message.
 """
 
 import argparse
@@ -28,6 +29,17 @@ def _moment(value):
 def _confidence(text):
     words = text.split() if isinstance(text, str) else []
     return CONFIDENCE.get(words[0].lower().rstrip(".,;:!?")) if words else None
+
+
+def _latest_confidence(said):
+    """The confidence of the latest human message whose first word is one, else
+    None. A verdict press seeds the note with its own word, so the confidence
+    can sit in any later message."""
+    for _, message in sorted(said, key=lambda pair: pair[0], reverse=True):
+        found = _confidence(message.get("text"))
+        if found is not None:
+            return found
+    return None
 
 
 def _human_messages(note):
@@ -73,7 +85,7 @@ def read_marks(notes_dir):
             if card in marks and _moment(marks[card]["at"]) >= moment:
                 continue
             marks[card] = {"call": note["kind"],
-                           "confidence": _confidence(first.get("text")),
+                           "confidence": _latest_confidence(said),
                            "at": first["at"]}
     return marks
 
