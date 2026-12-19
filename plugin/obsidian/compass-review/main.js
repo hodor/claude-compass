@@ -3381,7 +3381,11 @@ class CompassReview extends Plugin {
       const drawn = [...this.pages].filter((rec) => rec.entry === entry && rec.frame && rec.loaded);
       if (drawn.length > 0) {
         entry.holdUntil = Date.now() + this.finishedHoldMs;
-        for (const rec of drawn) this.post(rec, { type: "finished" });
+        for (const rec of drawn) {
+          rec.finishedTold = true;
+          rec.finishedSeen = false;
+          this.post(rec, { type: "finished" });
+        }
         const timer = setTimeout(() => {
           this.releaseHold(entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }, this.finishedHoldMs);
@@ -3417,6 +3421,7 @@ class CompassReview extends Plugin {
   }
 
   clearHold(entry) {
+    for (const rec of this.pages) if (rec.entry === entry) { rec.finishedTold = false; rec.finishedSeen = false; }
     if (entry.holdTimer) clearTimeout(entry.holdTimer);
     delete entry.holdTimer;
     delete entry.holdUntil;
@@ -3520,6 +3525,9 @@ class CompassReview extends Plugin {
       if (!rec || !rec.entry) return;
       if (data.type === "finished-seen") {
         if (rec.entry.holdUntil !== undefined) {
+          rec.finishedSeen = true;
+          const waiting = [...this.pages].some((r) => r.entry === rec.entry && r.frame && r.loaded && r.finishedTold && !r.finishedSeen);
+          if (waiting) return;
           this.releaseHold(rec.entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }
         return;

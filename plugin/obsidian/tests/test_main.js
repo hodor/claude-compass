@@ -11168,6 +11168,28 @@ test("page adversarial: the finished hold never drops a review that is open agai
     await pgQuiet();
     assert.ok(plugin.pending.has("1"), "the reopened review is still pending");
   });
+  await t.test("with two frames of one review drawn, the hold ends when both have closed their message", async () => {
+    const opened = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const { app, plugin, frame: reviewFrame } = opened;
+    await openDoc(app, PG_REC);
+    await plugin.openViewPanel();
+    await settle();
+    const viewFrame = await pgUntil(() => pgFrameIn(viewEl(app)), "the page in the view panel");
+    await pgLoad(viewFrame);
+    await pgQuiet();
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    await pgQuiet();
+    const told = (f) => pxFresh(f, 0).filter((m) => m && m.type === "finished").length;
+    assert.equal(told(reviewFrame), 1, "the panel's frame is told");
+    assert.equal(told(viewFrame), 1, "the view panel's frame is told");
+    await pgFromFrame(reviewFrame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "one frame closing its message does not end the hold");
+    await pgFromFrame(viewFrame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.equal(plugin.pending.has("1"), false, "the review leaves once every frame closed its message");
+  });
   await t.test("a page that reports its message closed on an open review does not drop it", async () => {
     const { plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
     await pgFromFrame(frame, { type: "finished-seen" });

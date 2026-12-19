@@ -2033,7 +2033,7 @@
     }
 
     // Says the done words when their wording differs from the words last said.
-    function speakDone() {
+    function speakRoundEnd() {
       const words = doneWords();
       if (words === spoken) return;
       spoken = words;
@@ -2763,7 +2763,7 @@
         renderStatus();
         startTourIfReady();
         if (!finished) {
-          if (status && status.state === "done") speakDone();
+          if (status && status.state === "done") speakRoundEnd();
           else if (character) {
             spoken = null;
             character.dismiss();
@@ -2773,7 +2773,7 @@
         if (!Array.isArray(message.steps) || tourActive) return;
         tourSteps = validSteps(message.steps);
         startTourIfReady();
-        if (status && status.state === "done" && !finished) speakDone();
+        if (status && status.state === "done" && !finished) speakRoundEnd();
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
         if (n) setProposal(n, message.card_id, null);
@@ -2810,7 +2810,7 @@
     renderStatus();
     const tourUnseen = Math.max(sends, 1) > seenRound;
     startTourIfReady();
-    if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakDone();
+    if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakRoundEnd();
     if (finished) finish();
 
     return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, widgets, addWidget };
