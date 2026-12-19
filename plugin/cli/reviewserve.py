@@ -86,7 +86,7 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        "hash"}` with the hash of the bytes read.
                                        A stale `base` and a review whose Compass
                                        works on a send are answered 409; an empty
-                                       `text` and a `text` or `base` that is not a
+                                       `text` (or one of only spaces) and a `text` or `base` that is not a
                                        string are answered 400; a refusal writes
                                        nothing.
     GET  /ping                         `{"service", "proof"}`, the proof being a
@@ -784,7 +784,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "finished", "documents": positions})
 
-    def record_of(self, service, request, position):
+    def find_record(self, service, request, position):
         """The Markdown record file of the listed document at `position`: the
         `.md` beside a page, the document itself when it is Markdown."""
         located = reviewlib.locate(service.vault, request)
@@ -806,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
     def open_record(self, service, request):
         body = self.read_object({"document"})
         position = self.position_in(request, body)
-        record = self.record_of(service, request, position)
+        record = self.find_record(service, request, position)
         kind, target = editor_launch(service.vault, record)
         try:
             launch_editor(kind, target)
@@ -824,7 +824,7 @@ class Handler(BaseHTTPRequestHandler):
         position = int(values[0])
         if position >= len(reviewlib.request_files(request)):
             raise Refusal(404, "the review has no such document")
-        record = self.record_of(service, request, position)
+        record = self.find_record(service, request, position)
         try:
             data = record.read_bytes()
             text = data.decode("utf-8")
@@ -844,13 +844,13 @@ class Handler(BaseHTTPRequestHandler):
         text, base = body["text"], body["base"]
         if not isinstance(text, str) or not isinstance(base, str):
             raise Refusal(400, "text and base are strings")
-        if not text:
+        if not text.strip():
             raise Refusal(400, "an empty text would empty the record")
         try:
             data = text.encode("utf-8")
         except UnicodeEncodeError:
             raise Refusal(400, "the text is not valid Unicode")
-        record = self.record_of(service, request, position)
+        record = self.find_record(service, request, position)
         try:
             with reviewlib.while_open(request_path):
                 if reviewlib.compass_works(request_path):
