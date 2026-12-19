@@ -7,7 +7,8 @@ not set up on every machine. The browser is hidden the same way: `webbrowser.get
 raises `webbrowser.Error`, so `web.find_browser` finds none until a test
 installs its own lookup. A test that reaches the real `webbrowser.open` (or
 `open_new`, `open_new_tab`) fails at teardown, so no review opens a browser
-window.
+window. `COMPASS_NO_LAUNCH` turns every launch off in this process and in
+every process a test starts, so no test opens Obsidian, an editor or a page.
 
 No test writes into the repository's own vault: the station log, the subagent
 capture files and the capture state are write-guarded, and a test that reaches
@@ -19,6 +20,7 @@ the real vault.
 import os
 import shutil
 import sys
+import tempfile
 import webbrowser
 from pathlib import Path
 
@@ -66,6 +68,25 @@ def no_real_browser(monkeypatch):
     yield opened
     if opened:
         pytest.fail("test reached the real webbrowser.open: " + "; ".join(opened))
+
+
+LAUNCH_RECORD = Path(tempfile.gettempdir()) / f"compass-test-launches-{os.getpid()}.txt"
+os.environ["COMPASS_NO_LAUNCH"] = str(LAUNCH_RECORD)
+
+
+@pytest.fixture(autouse=True)
+def no_window_opens():
+    """`COMPASS_NO_LAUNCH` is set for this process and every process a test
+    starts, so `launchguard` records each launch instead of opening a window;
+    a launch recorded during a test fails it at teardown. A test that checks a
+    launch installs its own `open_uri` or `open_browser` stand-in."""
+    os.environ["COMPASS_NO_LAUNCH"] = str(LAUNCH_RECORD)
+    LAUNCH_RECORD.write_text("", encoding="utf-8")
+    yield
+    launched = LAUNCH_RECORD.read_text(encoding="utf-8").strip()
+    LAUNCH_RECORD.write_text("", encoding="utf-8")
+    if launched:
+        pytest.fail("test tried to open a window: " + launched.replace("\n", "; "))
 
 
 def _in_real_vault(vault_root):

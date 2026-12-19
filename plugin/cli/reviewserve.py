@@ -128,6 +128,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import proctree
+import launchguard
 import reviewlib
 from review_surfaces import obsidian, vscode, web
 
@@ -1485,6 +1486,8 @@ def launch_editor(kind, target):
     """Start the editor: `uri` hands an address to the system's handler,
     `command` runs an argument list, `system` hands a file to the system's own
     app for it. Raises OSError when nothing starts."""
+    if launchguard.blocked(f"{kind} {target}"):
+        return
     if kind == "command":
         subprocess.Popen(vscode._command_line(target[0], *target[1:]), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=vscode._no_console())

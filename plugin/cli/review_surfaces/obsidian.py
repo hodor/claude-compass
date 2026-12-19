@@ -24,6 +24,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import launchguard
 import review_surfaces
 from review_surfaces import foreground
 
@@ -236,6 +237,8 @@ def has_focus():
 
 def open_uri(uri):
     """Hand `uri` to the OS handler for its scheme."""
+    if launchguard.blocked(uri):
+        return
     if sys.platform == "win32":
         os.startfile(uri)
     elif sys.platform == "darwin":

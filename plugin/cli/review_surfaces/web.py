@@ -43,6 +43,7 @@ a review starts the service when none answers and opens the review's address.
 """
 
 import html
+import os
 import json
 import posixpath
 import re
@@ -53,6 +54,7 @@ import sys
 import webbrowser
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+import launchguard
 import reviewlib
 import vaultlib
 from review_surfaces import vscode
@@ -843,6 +845,8 @@ def _is_console_browser(browser):
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
     such as a server or a container, or with only a text-mode browser."""
+    if os.environ.get("COMPASS_NO_LAUNCH"):
+        return None
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
@@ -881,6 +885,8 @@ def unconfirmed_fix():
 
 
 def open_browser(url):
+    if launchguard.blocked(url):
+        return
     webbrowser.open(url)
 
 

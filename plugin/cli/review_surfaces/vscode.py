@@ -27,6 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import launchguard
 import review_surfaces
 from review_surfaces import foreground
 
@@ -204,6 +205,8 @@ class Editor:
     def deliver(self, context, request_path):
         """Raise the editor window holding the folder, or open one on it. The
         extension in that window finds the request on its own."""
+        if launchguard.blocked(f"{context['command']} {context['root']}"):
+            return
         subprocess.Popen(
             _command_line(context["command"], str(context["root"])),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
