@@ -3081,6 +3081,10 @@ class CompassReview extends Plugin {
     const dead = [];
     for (const [id, entry] of this.pending) {
       if (await isClosed(adapter, entry.path, entry.request)) dead.push(id);
+      else if (entry.holdUntil !== undefined) {
+        this.clearHold(entry);
+        for (const rec of [...this.pages]) if (rec.entry === entry) this.dropPage(rec);
+      }
     }
     for (const id of dead) this.dropReview(id);
     if (this.pending.size === 0) this.asideOwed = false;
@@ -3379,16 +3383,43 @@ class CompassReview extends Plugin {
         entry.holdUntil = Date.now() + this.finishedHoldMs;
         for (const rec of drawn) this.post(rec, { type: "finished" });
         const timer = setTimeout(() => {
-          if (this.unloaded) return;
-          this.dropReview(id);
-          this.refresh();
+          this.releaseHold(entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }, this.finishedHoldMs);
         if (timer && typeof timer.unref === "function") timer.unref();
+        entry.holdTimer = timer;
         return true;
       }
     }
-    if (entry.holdUntil !== undefined && !entry.finishedSeen && Date.now() < entry.holdUntil) return true;
+    if (entry.holdUntil !== undefined && Date.now() < entry.holdUntil) return true;
     return this.pending.delete(id);
+  }
+
+  // Ends the hold of a closed review whose page said what it took, or whose hold time
+  // passed: the review leaves when it is still closed. A review that is open again
+  // stays, with its hold cleared and its finished pages drawn anew.
+  async releaseHold(entry) {
+    if (this.unloaded || entry.holdUntil === undefined || this.pending.get(entry.request.id) !== entry) return;
+    let closed = true;
+    try {
+      closed = await isClosed(this.app.vault.adapter, entry.path, entry.request);
+    } catch (e) {
+      console.warn("[compass-review] a held review could not be checked", e);
+    }
+    if (this.unloaded || this.pending.get(entry.request.id) !== entry) return;
+    if (closed) {
+      this.clearHold(entry);
+      this.pending.delete(entry.request.id);
+    } else {
+      this.clearHold(entry);
+      for (const rec of [...this.pages]) if (rec.entry === entry) this.dropPage(rec);
+    }
+    this.refresh();
+  }
+
+  clearHold(entry) {
+    if (entry.holdTimer) clearTimeout(entry.holdTimer);
+    delete entry.holdTimer;
+    delete entry.holdUntil;
   }
 
   post(rec, message) {
@@ -3447,7 +3478,7 @@ class CompassReview extends Plugin {
     }
   }
 
-  // Posts the replies, status and tour of the notes file to the page. A file
+  // Posts the replies, tour and status of the notes file to the page. A file
   // that is not whole, or is the one the page already has, posts nothing, and a
   // read that began before a newer read was posted is dropped.
   async pushNotes(rec, force) {
@@ -3465,13 +3496,15 @@ class CompassReview extends Plugin {
     }
     rec.deliveredTurn = turn;
     this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
-    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
-      rec.lastStatus = JSON.stringify(body.status);
-      this.post(rec, { type: "status", status: body.status });
-    }
+    // The tour goes before the status, so a page that hears done already holds the steps
+    // its done words count.
     if (Array.isArray(body.tour) && body.tour.length > 0 && JSON.stringify(body.tour) !== rec.lastTour) {
       rec.lastTour = JSON.stringify(body.tour);
       this.post(rec, { type: "tour", steps: body.tour });
+    }
+    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
+      rec.lastStatus = JSON.stringify(body.status);
+      this.post(rec, { type: "status", status: body.status });
     }
   }
 
@@ -3487,9 +3520,7 @@ class CompassReview extends Plugin {
       if (!rec || !rec.entry) return;
       if (data.type === "finished-seen") {
         if (rec.entry.holdUntil !== undefined) {
-          rec.entry.finishedSeen = true;
-          this.dropReview(rec.entry.request.id);
-          this.refresh();
+          this.releaseHold(rec.entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }
         return;
       }

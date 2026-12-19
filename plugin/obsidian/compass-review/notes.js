@@ -2026,7 +2026,9 @@
     }
 
     function doneWords() {
-      const count = tourSteps.length;
+      // The tour plays the steps whose note is on the page; a layer that holds no note yet has
+      // nothing to match the steps against, so it counts them as the host sent them.
+      const count = live().length === 0 ? tourSteps.length : tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
       if (count === 0) return "All done, thank you! Nothing changed on this page.";
       return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
     }
@@ -2055,7 +2057,8 @@
         if (!isObject(record) || !Array.isArray(record.options) || !nonEmptyString(record.picked)) continue;
         const option = record.options.find((o) => isObject(o) && o.id === record.picked);
         const label = option && nonEmptyString(option.label) ? option.label : option && nonEmptyString(option.text) ? option.text : record.picked;
-        chosen.push(`Chosen: ${label.replace(/[.\s]+$/, "")}.`);
+        const words = label.replace(/[.\s]+$/, "");
+        if (words !== "") chosen.push(`Chosen: ${words}.`);
       }
       if (parts.length === 0 && chosen.length === 0) return "Got it: your review is in.";
       return ["Got it:" + (parts.length ? ` ${parts.join(", ")}.` : ""), ...chosen].join(" ");

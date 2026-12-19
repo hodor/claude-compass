@@ -529,7 +529,8 @@ class Stream:
         self.sent = {}
 
     def next_messages(self, page, body):
-        """The host messages the notes `body` calls for, and note what is sent."""
+        """The host messages the notes `body` calls for (replies, tour, status, move proposals,
+        in that order, so a done status finds its tour held), and note what is sent."""
         with page.lock:
             ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
@@ -538,14 +539,14 @@ class Stream:
         if holds_more(notes, [known, self.sent]):
             out.append({"type": "replies", "notes": notes})
             remember_notes(self.sent, notes)
-        status = body.get("status")
-        if isinstance(status, dict) and json.dumps(status, sort_keys=True) != self.status:
-            self.status = json.dumps(status, sort_keys=True)
-            out.append({"type": "status", "status": status})
         tour = body.get("tour")
         if isinstance(tour, list) and tour and json.dumps(tour, sort_keys=True) != self.tour:
             self.tour = json.dumps(tour, sort_keys=True)
             out.append({"type": "tour", "steps": tour})
+        status = body.get("status")
+        if isinstance(status, dict) and json.dumps(status, sort_keys=True) != self.status:
+            self.status = json.dumps(status, sort_keys=True)
+            out.append({"type": "status", "status": status})
         back = {file_id: page_id for page_id, file_id in ids.items()}
         current = proposals_of(body["notes"])
         for note_id, card_id, _ in sorted(current - self.proposals, key=str):
