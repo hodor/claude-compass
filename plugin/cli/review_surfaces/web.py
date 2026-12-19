@@ -679,6 +679,7 @@ BAR_SCRIPT = r"""
     return tabs.some(function (tab) { return unsaved(tab.getAttribute("data-document")); });
   }
   function reviewClosed() {
+    syncBand({ state: "closed" });
     if (!anyUnsaved()) { location.reload(); return; }
     closed = true;
     tabs.forEach(function (tab) {

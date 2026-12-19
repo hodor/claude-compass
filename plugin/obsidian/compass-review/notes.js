@@ -585,7 +585,7 @@
     ".cn-status{font-weight:600}",
     ".cn-status-mark{display:inline-flex;align-items:center;justify-content:center;width:1.1em;height:1.1em;margin-right:.5em;vertical-align:-.2em;color:var(--cn-accent)}",
     ".cn-status-mark .cn-icon{width:100%;height:100%}",
-    ".cn-status[data-state=working] .cn-status-mark{animation:cn-spin 1.4s linear infinite}",
+    ".cn-status[data-state=working]:not([data-finished]) .cn-status-mark{animation:cn-spin 1.4s linear infinite}",
     ".cn-status[data-state=done] .cn-status-mark{animation:cn-settle .7s ease-out}",
     ".cn-status[data-state=working] .cn-status-mark:empty::before{content:\"\";width:.85em;height:.85em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}",
     ".cn-status[data-state=done] .cn-status-mark:empty::before{content:\"\\2713\"}",
@@ -1937,9 +1937,11 @@
 
     function renderStatus() {
       sendBtn.disabled = finished || busy();
-      if (status && status.state === "working") {
+      if (status && status.state === "working" && !finished) {
         if (!bandEl.parentNode) layerEl.appendChild(bandEl);
       } else bandEl.remove();
+      if (finished) statusEl.setAttribute("data-finished", "true");
+      else statusEl.removeAttribute("data-finished");
       if (!status) {
         statusEl.hidden = true;
         statusEl.textContent = "";
