@@ -775,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise Refusal(400, "the body is not JSON")
         page = service.page(review_id, index)
-        if isinstance(message, dict) and message.get("type") == "answer" and page.fields is None:
+        if isinstance(message, dict) and message.get("type") in ("answer", "widget") and page.fields is None:
             page.fields = self.read_fields(service, request_path, index)
         try:
             with reviewlib.while_open(request_path):
@@ -809,7 +809,7 @@ class Handler(BaseHTTPRequestHandler):
         """Check one message of the layer and write it; the rev it carries."""
         kind = message.get("type") if isinstance(message, dict) else None
         rev = message.get("rev") if isinstance(message, dict) else None
-        if kind in ("notes", "draft", "answer") and rev is not None and (type(rev) is not int or rev < 0):
+        if kind in ("notes", "draft", "answer", "widget") and rev is not None and (type(rev) is not int or rev < 0):
             raise Refusal(400, "a rev is a whole number")
         if kind == "answer":
             answer_id, choice, text = message.get("id"), message.get("choice"), message.get("text")
@@ -826,6 +826,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(400, "the page does not offer that choice")
             with page.lock:
                 reviewlib.save_answer(request_path, index, answer_id, choice, text, field["about"])
+            return rev
+        if kind == "widget":
+            record = message.get("record")
+            if (not isinstance(record, dict) or not isinstance(record.get("type"), str) or not record["type"].strip()
+                    or not isinstance(record.get("id"), str) or not record["id"].strip()):
+                raise Refusal(400, "a widget message holds a record with a type and an id")
+            if "choice" in record and "text" in record and record["id"] in (page.fields or {}):
+                self.save_message(page, {"type": "answer", "id": record["id"], "choice": record["choice"] if record["choice"] != "-" else None,
+                                         "text": record["text"]}, request_path, index)
+            with page.lock:
+                try:
+                    reviewlib.save_widget(request_path, index, record)
+                except reviewlib.NotesError as error:
+                    raise Refusal(400, str(error))
             return rev
         if kind == "notes":
             if not isinstance(message.get("notes"), list):
@@ -968,7 +982,7 @@ class Service:
             if body is not None or text is None:
                 break
             time.sleep(0.02)
-        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "answers": {}}
+        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "answers": {}, "widgets": []}
         seen_round = 0
         if body is not None:
             saved = {"notes": body["notes"],
@@ -976,7 +990,8 @@ class Service:
                      "draft_note": body["draft_note"] if isinstance(body.get("draft_note"), str) else None,
                      "status": body["status"] if isinstance(body.get("status"), dict) else None,
                      "tour": body["tour"] if isinstance(body.get("tour"), list) else [],
-                     "answers": body["answers"] if isinstance(body.get("answers"), dict) else {}}
+                     "answers": body["answers"] if isinstance(body.get("answers"), dict) else {},
+                     "widgets": reviewlib.held_widgets(body)}
             seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
         sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
         return {"saved": saved, "sends": sends, "seen_round": seen_round}, text, body
