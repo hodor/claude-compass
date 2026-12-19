@@ -47,6 +47,16 @@ PLUGIN_YAML = (
     "    # review_editor: cursor\n"
     "    kept as written.\n"
 )
+PREFERENCE_LINE = re.compile(r"^review_prefers: markdown\r?\n?", re.MULTILINE)
+
+
+def without_preference(text):
+    """`text` with the `review_prefers: markdown` line a Markdown editor adds
+    taken out, so a test of the editor line alone holds wherever the
+    preference line sits beside it."""
+    return PREFERENCE_LINE.sub("", text)
+
+
 STEP = re.compile(r"^In Obsidian: Open folder as vault, (?P<path>.+), then turn on Compass Review$")
 
 
@@ -283,7 +293,7 @@ class EditorFlag(Selection):
                     self.plugin_yaml.write_bytes(text.encode("utf-8"))
                     code, out, err = self.review("--editor", "vscode")
                     self.assertEqual(code, 0, out + err)
-                    written = self.plugin_yaml.read_bytes().decode("utf-8")
+                    written = without_preference(self.plugin_yaml.read_bytes().decode("utf-8"))
                     newline = "\r\n" if "\r\n" in text else "\n"
                     self.assertTrue(written.startswith(text.rstrip("\r\n")), written)
                     self.assertTrue(written.endswith(f"review_editor: vscode{newline}"), repr(written))
@@ -306,7 +316,8 @@ class EditorFlag(Selection):
                     self.assertEqual(self.review("--editor", target)[0], 0)
                     expected = list(lines)
                     expected[1] = f"review_editor: {target}\n"
-                    self.assertEqual(self.plugin_yaml.read_text(encoding="utf-8"), "".join(expected))
+                    self.assertEqual(without_preference(self.plugin_yaml.read_text(encoding="utf-8")),
+                                     "".join(expected))
                     self.assertEqual(reviewlib.review_editor(self.vault), target)
 
     def test_a_yaml_null_line_and_a_replaced_line_with_a_bom_are_replaced(self):
@@ -319,7 +330,7 @@ class EditorFlag(Selection):
                     self.plugin_yaml.parent.mkdir(parents=True, exist_ok=True)
                     self.plugin_yaml.write_bytes(text.encode("utf-8"))
                     self.assertEqual(self.review("--editor", "cursor")[0], 0)
-                    written = self.plugin_yaml.read_bytes().decode("utf-8")
+                    written = without_preference(self.plugin_yaml.read_bytes().decode("utf-8"))
                     self.assertEqual(written, text.split("review_editor")[0] + "review_editor: cursor\nname: x\n")
                     self.assertEqual(reviewlib.review_editor(self.vault), "cursor")
 

@@ -179,10 +179,10 @@ class EditorFakes(unittest.TestCase):
 class Registry(unittest.TestCase):
     def test_the_surfaces_are_registered_after_obsidian_under_their_own_names(self):
         """Adversarial where: a surface is missing from SURFACES, registered
-        ahead of Obsidian (changing which editor a project without a setting
-        gets), or both variants answer to one name."""
+        ahead of Obsidian among the Markdown editors (changing which editor a
+        project without a browser gets), or both variants answer to one name."""
         module = importlib.import_module("review_surfaces.vscode")
-        names = [s.NAME for s in review_surfaces.SURFACES]
+        names = [s.NAME for s in review_surfaces.SURFACES if s.NAME != "web"]
         self.assertEqual(names[0], "obsidian")
         self.assertEqual(len(names), len(set(names)))
         for name in COMMANDS:
