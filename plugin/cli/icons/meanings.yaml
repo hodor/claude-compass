@@ -89,6 +89,11 @@ meanings:
     icon: "minimize-2.svg"
     shows: ["plugin/obsidian/compass-review/notes.js: const minimize = iconButton("]
     terminal: null
+  - id: "open-in-editor"
+    word: "open in your Markdown editor"
+    icon: "file-pen-line.svg"
+    shows: ["plugin/cli/review_surfaces/web.py: icon_svg(\"file-pen-line.svg\")"]
+    terminal: null
   - id: "passed"
     word: "passed"
     icon: "check.svg"

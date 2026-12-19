@@ -579,7 +579,8 @@ def _panel(document, question, selected, finished):
         f'<button type="button" class="icon-only" data-action="changes" data-document="{position}" '
         f'aria-label="{CHANGES_LABEL}" title="{CHANGES_LABEL}. {ANSWER_HINT}"{off}{held["changes"]}>{icon_svg("pencil-line.svg")}</button>'
         f'</div>'
-        f'<button type="button" data-action="open" data-document="{position}" title="Open in your Markdown editor">Open .md</button>'
+        f'<button type="button" class="icon-only" data-action="open" data-document="{position}" '
+        f'aria-label="Open in your Markdown editor" title="Open in your Markdown editor">{icon_svg("file-pen-line.svg")}</button>'
         f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
         f'<p class="aside" role="status"></p>'
         f'</div></section>')

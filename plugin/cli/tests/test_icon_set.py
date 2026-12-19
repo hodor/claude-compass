@@ -51,6 +51,7 @@ ICON_WORDS = {
     "needs research", "just an idea", "done", "current", "ready",
     "waiting on another task", "intent only", "good", "bad", "resolved",
     "passed", "warning", "failed", "info", "minimize",
+    "open in your Markdown editor",
 }
 USE_NAMED_STEMS = {
     "review", "view", "waiting-on-you", "approved", "needs-changes", "note",
@@ -119,12 +120,12 @@ def read_source_name(source):
     return names[-1] if names else None
 
 
-def test_meanings_with_icons_are_the_planned_twenty_one():
+def test_meanings_with_icons_are_the_listed_twenty_two():
     """Adversarial where: an edit of `meanings.yaml` that drops a meaning's
     icon, adds an icon to a word-only meaning (confidence, read, line marks),
     or renames a word would leave the other tests green on a smaller or
-    larger set; the words with an icon must be exactly the twenty-one meanings
-    the plan names, and every word-only meaning keeps `icon: null`."""
+    larger set; the words with an icon must be exactly the twenty-two
+    meanings named here, and every word-only meaning keeps `icon: null`."""
     entries = load_shipped_entries()
     with_icon = {e["word"] for e in entries if e.get("icon")}
     assert with_icon == ICON_WORDS
@@ -138,7 +139,7 @@ def test_every_listed_icon_has_a_passing_file_and_nothing_else_is_there():
     meaning lists, and a metadata file without its drawing (or the reverse)
     each leave a meaning without its icon or ship a stray drawing."""
     entries = list_icon_entries()
-    assert len(entries) == 21
+    assert len(entries) == 22
     loaded = iconlib.load()
     assert len(loaded) == len(load_shipped_entries())
     listed = {e["icon"] for e in entries}
@@ -169,14 +170,14 @@ def test_icons_check_command_passes_the_shipped_folder():
     rejects, or the reverse, ships a set whose own check fails. The count is
     pinned so an empty scan cannot pass."""
     files = [str(p) for p in list_svg_files()]
-    assert len(files) == 21
+    assert len(files) == 22
     for label, args in (("scan", ["icons", "check"]),
                         ("named", ["icons", "check", *files])):
         result = subprocess.run(
             [sys.executable, str(LAUNCHER), *args],
             capture_output=True, text=True, encoding="utf-8", timeout=60)
         assert result.returncode == 0, f"{label}: {result.stdout}{result.stderr}"
-        assert "21 icon files passed" in result.stdout, label
+        assert "22 icon files passed" in result.stdout, label
 
 
 def test_icon_files_are_named_for_the_picture_not_the_use():
@@ -223,8 +224,8 @@ def test_no_two_meanings_share_one_drawing():
             problems.append(
                 f"{entry['id']} and {seen_shapes[shapes]} draw the same shapes")
         seen_shapes[shapes] = entry["id"]
-    assert len(seen_files) == 21
-    assert drawn == 21
+    assert len(seen_files) == 22
+    assert drawn == 22
     assert not problems, problems
 
 
@@ -312,7 +313,7 @@ def test_lucide_sources_exist_at_the_commit_and_changes_match_the_drawing():
             problems.append(f"{stem}: copy of {name} but changes are listed")
         if not same and not changes:
             problems.append(f"{stem}: differs from {name} but lists no change")
-    assert checked == 21
+    assert checked == 22
     assert not problems, problems
 
 

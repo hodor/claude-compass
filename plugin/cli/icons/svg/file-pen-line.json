@@ -1,0 +1,9 @@
+{
+  "tags": [
+    "$extends:file-pen",
+    "$group:pen"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/file-pen-line.svg"
+}
