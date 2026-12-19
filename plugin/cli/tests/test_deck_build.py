@@ -62,7 +62,7 @@ from .test_deck_check import (
 CLI_DIR = LAUNCHER.parent
 CARDS_PATH = ".compass/tmp/cards.json"
 SINCE_TITLE = "Since your last review"
-ICON_MEANINGS = ("note", "good", "bad", "resolved", "minimize")
+ICON_MEANINGS = ("note", "good", "bad", "needs research", "resolved", "minimize")
 TAGS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
         "iota", "kappa")
 GROUP_PARTS = ("question", "finding", "constraint")
@@ -1093,7 +1093,8 @@ STAND_IN_SOURCE = '''
 
 # ---- stand-in appended by the deck build tests
 _STAND_WORDS = (
-    "note", "good", "bad", "resolved", "overview", "question", "finding",
+    "note", "good", "bad", "needs research", "resolved", "overview", "question",
+    "finding",
     "constraint", "idea", "sources", "decide", "changed", "new", "removed",
     "next", "previous", "slides", "link", "open", "list")
 
@@ -1176,7 +1177,7 @@ def test_with_a_sprite_the_page_embeds_it_once_and_draws_every_icon_as_a_use(
     tree = parse_page(html)
     assert html.count('id="stand-sprite"') == 1
     symbols = {n.attrs["id"] for n in tree.find_all("symbol")}
-    assert symbols >= {"stand-" + m for m in ICON_MEANINGS}
+    assert symbols >= {"stand-" + m.replace(" ", "-") for m in ICON_MEANINGS}
     assert tree.find_all("img") == []
     icons = []
     for node in tree.find_all("svg"):
@@ -1195,7 +1196,7 @@ def test_with_a_sprite_the_page_embeds_it_once_and_draws_every_icon_as_a_use(
                      if s.tag != "svg"))
         assert re.search(r"[A-Za-z]{3,}", word), (href, node.parent.attrs)
     assert read_icon_map(tree) == {
-        m: "stand-" + m for m in ICON_MEANINGS}
+        m: "stand-" + m.replace(" ", "-") for m in ICON_MEANINGS}
 
 
 def test_without_a_sprite_the_page_has_no_icon_and_shows_words_alone(

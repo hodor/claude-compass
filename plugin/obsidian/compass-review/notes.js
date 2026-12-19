@@ -25,7 +25,7 @@
 //   options.measure()  the page model above, read again on every view
 //   options.host       { post(message) }
 //   options.now()      milliseconds since the epoch
-//   options.icons      the page's data-icons map: { note, good, bad, resolved, minimize } -> symbol id
+//   options.icons      the page's data-icons map: { note, good, bad, needs research, resolved, minimize } -> symbol id
 //   options.avoid()    the page's elements an open note panel stays off, as a list
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
@@ -38,13 +38,18 @@
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
-// refresh(), reposition(), receive(message).
+// refresh(), reposition(), receive(message), goWithRecommended() -> count set.
 //
-// Verdicts: each card on a slide in view gets a control at its top right with a Good and a Bad
-// button and, once one is pressed, sure / maybe / guess. The verdict is one note anchored to the
-// whole card (no element, no quote, the whole-card share) whose kind is the verdict; each
-// confidence chosen is a human message holding that word, and the latest one is the confidence.
-// Pressing the active verdict again deletes the note. The control is read from the notes, so it
+// Kinds: note, good, bad and research ("Needs research"); a note of any other kind reads as note.
+// Each kind has its own colour (blue, green, red, purple) and its own icon.
+//
+// Verdicts: each card on a slide in view gets a control at its top right with a Good, a Bad and a
+// Needs research button and, once one is pressed, sure / maybe / guess. The verdict is one note
+// anchored to the whole card (no element, no quote, the whole-card share) whose kind is the
+// verdict. A press seeds the note with one human message holding the verdict word, so Compass
+// sees the verdict as an open note at once, and opens the note with its text field focused so a
+// comment can be typed; each confidence chosen is a human message holding that word, and the
+// latest one is the confidence. Pressing the active verdict again deletes the note. The control is read from the notes, so it
 // shows the saved state after a reload and after replies arrive, and is disabled when finished.
 //
 // An open note panel is placed by placePanel, which keeps it inside the viewport and
@@ -52,7 +57,9 @@
 // deck's navigation, DECK_NAV_SELECTOR) and, in a host that draws its own controls over
 // the bottom of the page, off that strip (`hostBottomInset`).
 //
-// Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea.
+// Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea. A fieldset
+// with data-recommended="<value>" names its recommended choice; the toolbar's "Go with
+// recommended" sets that choice on every answer with no choice yet and says how many it set.
 // As the reader types or chooses, the layer posts answer { id, choice, text, rev },
 // choice being the chosen radio's value or null, always the whole answer; the
 // fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
@@ -459,11 +466,15 @@
   // ======================================================================
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const KINDS = ["note", "good", "bad"];
-  const KIND_LABEL = { note: "Note", good: "Good", bad: "Bad" };
+  const KINDS = ["note", "good", "bad", "research"];
+  const KIND_LABEL = { note: "Note", good: "Good", bad: "Bad", research: "Needs research" };
+  // The icon meaning each kind is drawn with.
+  const KIND_ICON = { note: "note", good: "good", bad: "bad", research: "needs research" };
+  // The word a verdict press seeds its note with.
+  const VERDICT_WORD = { good: "good", bad: "bad", research: "needs research" };
   // The words a card's verdict is given a confidence by, and the share of a card its note covers.
   const CONFIDENCES = ["sure", "maybe", "guess"];
-  const VERDICT_KINDS = ["good", "bad"];
+  const VERDICT_KINDS = ["good", "bad", "research"];
   const WHOLE_CARD = { x: 0, y: 0, w: 1, h: 1 };
   const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "proposal"];
   // Where a note with no recorded area sits on its card, as fractions of the card.
@@ -512,13 +523,15 @@
     "--cn-line:var(--background-modifier-border,var(--border,var(--line,GrayText)));",
     "--cn-accent:var(--interactive-accent,var(--accent,Highlight));",
     "--cn-on-accent:var(--text-on-accent,HighlightText);",
-    "--cn-good:var(--color-green,var(--good,#2ea043));--cn-bad:var(--color-red,var(--bad,#f85149));",
+    "--cn-good:var(--color-green,var(--good,#2da44e));--cn-bad:var(--color-red,var(--bad,#e5534b));",
+    "--cn-note:var(--color-blue,var(--note,#3b82f6));--cn-research:var(--color-purple,var(--research,#8b5cf6));",
     "color:var(--cn-fg)}",
     ".cn-layer *{box-sizing:border-box}",
     ".cn-layer [hidden]{display:none !important}",
-    ".cn-layer [data-kind]{--cn-kind:var(--cn-accent)}",
+    ".cn-layer [data-kind]{--cn-kind:var(--cn-note)}",
     ".cn-layer [data-kind=good]{--cn-kind:var(--cn-good)}",
     ".cn-layer [data-kind=bad]{--cn-kind:var(--cn-bad)}",
+    ".cn-layer [data-kind=research]{--cn-kind:var(--cn-research)}",
     ".cn-layer button{font:inherit;color:var(--cn-fg);background:var(--cn-bg2);border:1px solid var(--cn-line);border-radius:6px;padding:4px 10px;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;gap:6px}",
     ".cn-layer button:hover:not(:disabled){border-color:var(--cn-accent)}",
     ".cn-layer button:disabled{opacity:.55;cursor:not-allowed}",
@@ -556,7 +569,10 @@
     ".cn-mark{position:absolute;pointer-events:none}",
     ".cn-verdict{position:absolute;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px;padding:4px;pointer-events:none}",
     ".cn-verdict button{padding:2px 6px;font-size:12px}",
-    ".cn-verdict button[data-kind][aria-pressed=true]{background:var(--cn-kind);border-color:var(--cn-kind)}",
+    ".cn-layer .cn-mode[data-kind],.cn-layer .cn-verdict button[data-kind]{border-color:var(--cn-kind)}",
+    ".cn-layer .cn-mode[data-kind] .cn-icon,.cn-layer .cn-verdict button[data-kind] .cn-icon{color:var(--cn-kind)}",
+    ".cn-layer .cn-mode[data-kind][aria-pressed=true],.cn-layer .cn-verdict button[data-kind][aria-pressed=true]{background:var(--cn-kind);border-color:var(--cn-kind);color:#fff}",
+    ".cn-layer .cn-mode[data-kind][aria-pressed=true] .cn-icon,.cn-layer .cn-verdict button[data-kind][aria-pressed=true] .cn-icon{color:#fff}",
     ".cn-verdict-confidence{display:inline-flex;gap:4px}",
     ".cn-outline{position:absolute;inset:0;border:2px solid var(--cn-kind);border-radius:4px;background:transparent}",
     ".cn-badge{position:absolute;left:-2px;top:-2px;transform:translateY(-100%);white-space:nowrap;border:2px solid var(--cn-kind);background:var(--cn-bg2);color:var(--cn-fg);padding:1px 8px;font-size:12px;font-weight:600}",
@@ -566,7 +582,7 @@
     ".cn-tray .cn-mark{position:static}",
     ".cn-tray .cn-badge{position:static;transform:none}",
     ".cn-thread{position:absolute;width:min(26rem,calc(100vw - 24px));display:flex;flex-direction:column;gap:8px;overflow-y:auto;padding:10px 12px;background:var(--cn-bg2);color:var(--cn-fg);border:1px solid var(--cn-line);border-left:5px solid var(--cn-kind);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.4);pointer-events:auto}",
-    ".cn-head{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-weight:600}",
+    ".cn-head{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-weight:600;padding-bottom:6px;border-bottom:2px solid var(--cn-kind)}",
     ".cn-title{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-kind-select{font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-kind);border-radius:6px;padding:2px 6px;pointer-events:auto}",
     ".cn-save{font-weight:400;color:var(--cn-muted)}",
@@ -834,7 +850,7 @@
     }
 
     function iconFor(meaning) {
-      const id = iconIds[meaning];
+      const id = iconIds[KIND_ICON[meaning] || meaning];
       if (!nonEmptyString(id)) return null;
       const svg = doc.createElementNS(SVG_NS, "svg");
       svg.setAttribute("class", "cn-icon");
@@ -936,6 +952,8 @@
     });
     marksToggle.setAttribute("aria-pressed", "false");
     const sendBtn = button("Send to Compass", () => send());
+    const recommendedBtn = button("Go with recommended", () => goWithRecommended());
+    recommendedBtn.setAttribute("data-action", "recommended");
     bar.appendChild(marksToggle);
     bar.appendChild(sendBtn);
     bar.appendChild(statusEl);
@@ -1141,6 +1159,27 @@
       updateSaveState();
     }
 
+    // Sets the recommended choice (the fieldset's data-recommended) on every answer with no choice
+    // yet; an answer that has a choice is left as it is. Returns how many it set.
+    function goWithRecommended() {
+      if (finished) return 0;
+      let set = 0;
+      for (const view of answerViews.values()) {
+        if (chosenOf(view) !== null) continue;
+        const want = view.set.getAttribute("data-recommended");
+        const radio = nonEmptyString(want) ? view.radios.find((r) => r.value === want) : null;
+        if (!radio) continue;
+        radio.checked = true;
+        postAnswer(view);
+        set += 1;
+      }
+      hintEl.textContent = set === 0
+        ? "Nothing to set: every answer has a choice or no recommendation"
+        : `Set ${set} ${set === 1 ? "answer" : "answers"} to the recommended choice`;
+      hintEl.hidden = false;
+      return set;
+    }
+
     function startAnswers() {
       const held = isObject(saved.answers) ? saved.answers : {};
       const sets = root.querySelectorAll("[data-answer-id]");
@@ -1163,6 +1202,9 @@
         answerViews.set(id, view);
         area.addEventListener("input", () => postAnswer(view));
         for (const r of radios) r.addEventListener("change", () => postAnswer(view));
+      }
+      if (Array.from(answerViews.values()).some((v) => nonEmptyString(v.set.getAttribute("data-recommended")))) {
+        bar.insertBefore(recommendedBtn, sendBtn);
       }
     }
 
@@ -1748,6 +1790,7 @@
         n.view.kinds.value = kind;
         return;
       }
+      if (isSeedOnly(n)) n.messages = [{ ...n.messages[0], text: VERDICT_WORD[kind] || kind }];
       n.kind = kind;
       refreshView();
       commit();
@@ -1826,21 +1869,32 @@
       return null;
     }
 
+    // Whether the note's only message is the word its verdict press seeded it with.
+    function isSeedOnly(n) {
+      return n.messages.length === 1 && n.messages[0].author === "human" && n.messages[0].text === (VERDICT_WORD[n.kind] || n.kind) && isVerdict(n);
+    }
+
     function pressVerdict(cardId, kind) {
       if (finished || !VERDICT_KINDS.includes(kind)) return;
       const existing = verdictNoteOf(cardId);
       if (existing) {
-        if (existing.kind === kind) deleteNote(existing);
-        else setKind(existing, kind);
+        if (existing.kind === kind) {
+          deleteNote(existing);
+          return;
+        }
+        setKind(existing, kind);
+        openNote(existing, true);
         return;
       }
       const target = cardEntry(measurePage(), cardId);
       if (!target) return;
       const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [] });
+      n.messages = [{ author: "human", at: stampFor(n), text: VERDICT_WORD[kind] }];
       n.view = buildView(n);
       notes.push(n);
       renderMessages(n);
       relayout();
+      openNote(n, true);
       commit();
     }
 
@@ -1850,7 +1904,7 @@
       if (finished || !n || !CONFIDENCES.includes(word) || confidenceOf(n) === word) return;
       n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text: word }]);
       renderMessages(n);
-      refreshView();
+      openNote(n, true);
       commit();
       startTourIfReady();
     }
@@ -1860,7 +1914,7 @@
       box.setAttribute("role", "group");
       const marks = {};
       for (const kind of VERDICT_KINDS) {
-        const b = iconButton(kind, KIND_LABEL[kind], `Mark this card ${kind}`, () => pressVerdict(cardId, kind), "cn-verdict-kind");
+        const b = iconButton(kind, KIND_LABEL[kind], `Mark this card ${KIND_LABEL[kind].toLowerCase()}`, () => pressVerdict(cardId, kind), "cn-verdict-kind");
         b.setAttribute("data-kind", kind);
         b.setAttribute("aria-pressed", "false");
         marks[kind] = b;
@@ -2127,6 +2181,7 @@
       setMode(null);
       if (tourActive) endTour();
       for (const kind of KINDS) modeButtons[kind].disabled = true;
+      recommendedBtn.disabled = true;
       for (const n of notes) {
         const v = n.view;
         if (!v) continue;
@@ -2204,7 +2259,7 @@
     startTourIfReady();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended };
   }
 
   const bootedLayers = new WeakMap();

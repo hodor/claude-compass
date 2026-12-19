@@ -70,6 +70,7 @@ INLINE_CODE = re.compile(r"`[^`]*`")
 GUESS_LABEL = "Guess"
 QUESTION_CHOICES = ("Yes", "No", "Not sure")
 GUESS_CHOICES = ("Right", "Wrong", "Not sure")
+GUESS_RECOMMENDED = "Right"
 ABOUT_NAME_LIMIT = 80
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -1382,7 +1383,8 @@ PART_RANK = {"overview": 0, "question": 1, "finding": 1, "constraint": 1,
 PART_WORDS = {"overview": "Overview", "question": "Question",
               "finding": "Finding", "constraint": "Constraint",
               "idea": "Idea", "sources": "Sources"}
-NOTE_ICON_MEANINGS = ("note", "good", "bad", "resolved", "minimize")
+NOTE_ICON_MEANINGS = ("note", "good", "bad", "needs research", "resolved",
+                      "minimize")
 SINCE_TITLE = "Since your last review"
 SINCE_PAGE_ID = "since-page"
 TEMPLATE = Path(__file__).resolve().parent / "deck_template.html"
@@ -1541,6 +1543,11 @@ def _check_card_shape(card, position):
                 isinstance(c, str) and c.strip() and len(c.split()) == 1
                 for c in choices)):
         raise DeckError("%s: choices is not a list of one-word strings"
+                        % where)
+    recommended = card.get("recommended")
+    if recommended is not None and recommended not in (
+            choices or QUESTION_CHOICES):
+        raise DeckError("%s: recommended is not one of the card's choices"
                         % where)
     if not isinstance(card.get("lines", ""), str):
         raise DeckError("%s: lines is not a string" % where)
@@ -1711,9 +1718,11 @@ def _choice_value(word, defaults):
     return word.lower().replace(" ", "-") if word in defaults else word
 
 
-def _render_answer(answer_id, about, legend, choices, defaults):
+def _render_answer(answer_id, about, legend, choices, defaults,
+                   recommended=None):
     """One answer: a group of radio choices and a text field, in a fieldset
-    named by `data-answer-id`; `about` holds the words answered."""
+    named by `data-answer-id`; `about` holds the words answered. The choice
+    `recommended` is named by `data-recommended` as the radio's value."""
     shown = " ".join(about.split())
     name = html.escape("answer-" + answer_id, quote=True)
     radios = "".join(
@@ -1721,13 +1730,17 @@ def _render_answer(answer_id, about, legend, choices, defaults):
         '<span>%s</span></label>' % (
             name, html.escape(_choice_value(word, defaults), quote=True),
             html.escape(word)) for word in choices)
+    wanted = (' data-recommended="%s"' % html.escape(
+        _choice_value(recommended, defaults), quote=True)
+        if recommended else "")
     return (
-        '<fieldset class="answer" data-answer-id="%s" data-about="%s">'
+        '<fieldset class="answer" data-answer-id="%s" data-about="%s"%s>'
         '<legend>%s</legend><div class="choices">%s</div>'
         '<textarea name="%s-text" rows="3" aria-label="%s"></textarea>'
         '</fieldset>' % (
             html.escape(answer_id, quote=True),
-            html.escape(shown, quote=True), html.escape(legend), radios, name,
+            html.escape(shown, quote=True), wanted, html.escape(legend),
+            radios, name,
             html.escape("Your words on: " + shown[:ABOUT_NAME_LIMIT],
                         quote=True)))
 
@@ -1790,11 +1803,13 @@ def _render_card(card, stem, commit, mark, record_lines=()):
             guess_number += 1
             parts.append(_render_answer(
                 _guess_answer_id(card["id"], guess_number), words,
-                "Is this guess right?", GUESS_CHOICES, GUESS_CHOICES))
+                "Is this guess right?", GUESS_CHOICES, GUESS_CHOICES,
+                GUESS_RECOMMENDED))
     if card["part"] == "question":
         parts.append(_render_answer(
             card["id"], card["headline"], "Your answer",
-            card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES))
+            card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES,
+            card.get("recommended")))
     sources = card.get("sources") or []
     if sources:
         parts.append('<p class="src-title">Source</p><ul class="sources">')
