@@ -34,8 +34,8 @@ class WidgetStore(AnswerProject):
         self.post(service, widget_message({"type": "mark", "id": "ch-3", "kind": "good"}))
         self.post(service, widget_message({**choice, "picked": None, "text": "changed"}))
         held = self.notes_body()["widgets"]
-        self.assertEqual(sorted(held), ["choice:ch-3", "mark:ch-3"])
-        self.assertEqual(held["choice:ch-3"]["record"], {**choice, "picked": None, "text": "changed"})
+        self.assertEqual(sorted(held), ['["choice","ch-3"]', '["mark","ch-3"]'])
+        self.assertEqual(held['["choice","ch-3"]']["record"], {**choice, "picked": None, "text": "changed"})
         state = self.page_state(self.get_page(service)[2])
         records = state["saved"]["widgets"]
         self.assertEqual(sorted(r["type"] for r in records), ["choice", "mark"])
@@ -55,7 +55,7 @@ class WidgetStore(AnswerProject):
         self.assertEqual((body["answers"]["q3"]["choice"], body["answers"]["q3"]["text"]), ("no", "kept"))
         self.assertEqual((body["answers"]["q4"]["choice"], body["answers"]["q4"]["text"]), (None, "no word"))
         self.assertNotIn("not-on-the-page", body["answers"])
-        self.assertIn("verdict:not-on-the-page", body["widgets"])
+        self.assertIn('["verdict","not-on-the-page"]', body["widgets"])
 
     def test_a_record_with_a_pick_is_written_as_the_answer_with_the_picked_id(self):
         """Adversarial where: a choice widget's pick is kept only in `widgets`,
