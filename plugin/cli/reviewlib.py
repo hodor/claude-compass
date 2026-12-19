@@ -165,6 +165,11 @@ handed on after it closes, by the next waiter.
   null, `text` a string, `about` the words of the question or guess answered and
   `at` an ISO time. The page's surface writes an answer whole each time, through
   `save_answer`; a write of notes, a draft or a send leaves `answers` as it is.
+- Widgets: the notes file of a page also holds `widgets`, `{"[<type>, <id>]":
+  {"record", "at"}}` (the key a JSON list of the type and the id), the whole record each widget of the page last saved, written
+  through `save_widget` and read with `held_widgets`. A widget record whose id is
+  an answer of the page is also written as that answer, so `answers` stays the
+  source of the sends.
   `sent_answers`, `{<id>: {"choice", "text"}}`, holds what the sends handed on
   printed, and is written only by the waiter that prints a send.
 
@@ -2059,6 +2064,46 @@ def save_answer(request_path, index, answer_id, choice, text, about=""):
         body["answers"] = answers
 
     return _write_page(request_path, index, change)
+
+
+def save_widget(request_path, index, record):
+    """Store a widget's record whole in the notes file of the document at
+    `index`, under `widgets` keyed by the JSON list `[type, id]`: `{"record", "at"}`. `record`
+    is the data the widget's `save()` gave: a `type` and an `id`, each a
+    non-blank string, and its other fields as JSON. A later record of the same
+    type and id replaces the earlier one; the notes, answers and draft stay as
+    they are."""
+    _require(isinstance(record, dict), "a widget record is an object")
+    for name in ("type", "id"):
+        _require(isinstance(record.get(name), str) and record[name].strip() != "", f"a widget record names its {name}")
+    try:
+        json.dumps(record)
+    except (TypeError, ValueError):
+        raise NotesError("a widget record is JSON data")
+    key = json.dumps([record["type"], record["id"]], ensure_ascii=False, separators=(",", ":"))
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    def change(body):
+        held = body.get("widgets")
+        widgets = held if isinstance(held, dict) else {}
+        old = widgets.get(f"{record['type']}:{record['id']}")
+        if isinstance(old, dict) and isinstance(old.get("record"), dict) and (
+                old["record"].get("type"), old["record"].get("id")) == (record["type"], record["id"]):
+            del widgets[f"{record['type']}:{record['id']}"]
+        widgets[key] = {"record": record, "at": stamp}
+        body["widgets"] = widgets
+
+    return _write_page(request_path, index, change)
+
+
+def held_widgets(body):
+    """The widget records a notes body holds, oldest first: the `record` of
+    each entry of `widgets`. A body with no `widgets` holds none."""
+    held = body.get("widgets") if isinstance(body, dict) else None
+    if not isinstance(held, dict):
+        return []
+    entries = [e for e in held.values() if isinstance(e, dict) and isinstance(e.get("record"), dict)]
+    return [e["record"] for e in sorted(entries, key=lambda e: str(e.get("at", "")))]
 
 
 def _held_answers(body):

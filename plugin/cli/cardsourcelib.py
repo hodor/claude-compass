@@ -33,8 +33,11 @@ A page is built from a card list. The list is kept beside the page as
 The front block holds `record`, `title`, `round`, `commit` and `used_ids` in
 that order, then `since` (the commit of the last review) when the page opens
 with the "Since your last review" slide. Each `##` heading opens a card whose headline it holds. A block of
-key lines (`id`, `part`, `lines`, `choice`, `source`, `recommended`, `order`)
-follows. Each other block is one paragraph of text, its lines joined with
+key lines (`id`, `part`, `lines`, `choice`, `option`, `source`, `recommended`,
+`order`) follows. An `option` line holds one JSON object on one line, an option of
+the card's choice between pictures, texts or videos: `id`, `kind` (`picture`,
+`text` or `video`), `src` for a picture or a video, `text` for a text, and an
+optional `label`. Each other block is one paragraph of text, its lines joined with
 newlines; a block that is a single `###` line labels the paragraph after it;
 a fenced `svg` block is the picture. `order` names the card's keys when they are not in the usual order.
 
@@ -44,16 +47,18 @@ ValueError for a file `render_markdown` could not have written. Only the
 standard library is used.
 """
 
+import json
 import re
 
 KEY_LINE = re.compile(
-    r"^(id|part|lines|recommended|choice|source|order): ?(.*)$")
+    r"^(id|part|lines|recommended|choice|option|source|order): ?(.*)$")
+OPTION_KINDS = ("picture", "text", "video")
 FRONT_KEYS = ("record", "title", "round", "commit", "used_ids")
 OPTIONAL_FRONT_KEYS = ("since",)
 DOCUMENT_KEYS = FRONT_KEYS + ("cards",)
 DOCUMENT_KEYS_SINCE = FRONT_KEYS + OPTIONAL_FRONT_KEYS + ("cards",)
 CARD_KEYS = ("id", "part", "headline", "picture", "text", "lines",
-             "sources", "choices", "recommended")
+             "sources", "choices", "options", "recommended")
 REQUIRED_CARD_KEYS = ("id", "part", "headline", "text", "sources")
 FENCE_LINES = ("```", "```svg")
 WHOLE_NUMBER = re.compile(r"[0-9]+")
@@ -97,6 +102,30 @@ def _picture(value, where):
         raise ValueError("%s: a line of the picture ends with a space, which "
                          "an editor may trim" % where)
     return value
+
+
+def _check_option(option, where):
+    """Raises ValueError unless `option` is one the card file can hold: an object
+    with an id, a kind of picture, text or video, its src or text, and an optional
+    label, all strings."""
+    if not isinstance(option, dict) or option.get("kind") not in OPTION_KINDS:
+        raise ValueError("%s: an option is not an object of kind picture, "
+                         "text or video" % where)
+    if not isinstance(option.get("id"), str) or not option["id"].strip():
+        raise ValueError("%s: an option has no id" % where)
+    held = "src" if option["kind"] != "text" else "text"
+    if not isinstance(option.get(held), str):
+        raise ValueError("%s: a %s option has no %s" % (where, option["kind"], held))
+    if not set(option) <= {"id", "kind", "src", "text", "label"} or not all(
+            isinstance(v, str) for v in option.values()):
+        raise ValueError("%s: an option holds a field that is not text" % where)
+
+
+def _option_line(option, where):
+    """The `option:` line of one option: a JSON object on one line."""
+    _check_option(option, where)
+    return "option: " + json.dumps(option, ensure_ascii=False,
+                                   separators=(",", ":"))
 
 
 def _front(doc):
@@ -153,6 +182,10 @@ def _card_blocks(card):
             raise ValueError("%s has no choices to write" % where)
         keys.extend("choice: " + _single_line(c, where)
                     for c in card["choices"])
+    if "options" in card:
+        if not isinstance(card["options"], list) or not card["options"]:
+            raise ValueError("%s has no options to write" % where)
+        keys.extend(_option_line(o, where) for o in card["options"])
     if not isinstance(card["sources"], list):
         raise ValueError("%s: sources is not a list" % where)
     keys.extend(_source_line(s, where) for s in card["sources"])
@@ -246,6 +279,13 @@ class _CardReader:
             name, value = KEY_LINE.match(line).groups()
             if name == "choice":
                 card.setdefault("choices", []).append(value)
+            elif name == "option":
+                try:
+                    option = json.loads(value)
+                except ValueError:
+                    raise ValueError("an option line is not JSON: %s" % value)
+                _check_option(option, "an option line")
+                card.setdefault("options", []).append(option)
             elif name == "source":
                 address, _, label = value.partition(" ")
                 card["sources"].append({"label": label, "href": address})

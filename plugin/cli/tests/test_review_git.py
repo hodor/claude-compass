@@ -109,6 +109,7 @@ class GitReviewBase(unittest.TestCase):
         plugin.mkdir(parents=True, exist_ok=True)
         shipped = obsidian_surface.shipped_plugin_dir()
         for name in obsidian_surface.PLUGIN_FILES:
+            (plugin / name).parent.mkdir(parents=True, exist_ok=True)
             (plugin / name).write_bytes((shipped / name).read_bytes())
         (obsidian / "community-plugins.json").write_text(
             json.dumps([obsidian_surface.PLUGIN_ID]), encoding="utf-8")

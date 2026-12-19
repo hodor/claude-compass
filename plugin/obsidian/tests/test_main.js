@@ -11023,3 +11023,60 @@ test("a web request's file is relative to .compass when the vault is the project
     active: "specs/a.md", expect: null,
   }));
 });
+
+// Adversarial where: the page frame holds the layer but not the built-in widgets, so the layer
+// mounts with no widget types and every control is drawn as a missing-widget marker; or the
+// widgets come before the layer defines what they register into; or a vault that holds no
+// widgets file loses the frame.
+test("page: the frame holds the widgets file after the layer, and a missing widgets file leaves the layer", async (t) => {
+  const WIDGETS_MARK = "WIDGETS-SOURCE-4d9";
+  const widgets = `/* ${WIDGETS_MARK} */\nwindow.CompassWidgets = [];\n`;
+  await t.test("both files are in the page, the layer first, each once", async () => {
+    const { frame } = await pgOpen({ [`${PLUGIN_DIR}/widgets/index.js`]: widgets });
+    const doc = pgDoc(frame);
+    assert.equal(doc.split(WIDGETS_MARK).length - 1, 1, "the widgets once");
+    assert.ok(doc.indexOf(PG_LAYER_MARK) >= 0 && doc.indexOf(PG_LAYER_MARK) < doc.indexOf(WIDGETS_MARK), "the layer comes first");
+    assert.ok(doc.indexOf(WIDGETS_MARK) < doc.lastIndexOf("</body>"), "the widgets sit before the closing body tag");
+  });
+  await t.test("with no widgets file the page still holds the layer", async () => {
+    const { frame } = await pgOpen();
+    const doc = pgDoc(frame);
+    assert.equal(doc.split(PG_LAYER_MARK).length - 1, 1);
+    assert.equal(doc.includes(WIDGETS_MARK), false);
+  });
+});
+
+// Adversarial where: the add-on drops a widget message (an answer or choice pick is never written),
+// writes it where the page does not read it on reload, keys two records whose type and id join to
+// the same text under one key, or never answers the layer's rev so the field says Saving for good.
+test("page: a widget message is written to the notes file, read back at boot and answered with its rev", async (t) => {
+  const record = { type: "choice", id: "c-q", options: [{ id: "opt-a", kind: "text", text: "A" }], picked: "opt-a", text: "because" };
+  const keyOf = (r) => JSON.stringify([r.type, r.id]);
+  await t.test("a widget record is stored whole and the layer is told saved", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record, rev: 7 });
+    await pgUntil(() => pgSavedRevs(frame).length, "saved");
+    assert.deepEqual(pgSavedRevs(frame), [7]);
+    assert.deepEqual(pgRead(app).widgets[keyOf(record)].record, record);
+  });
+  await t.test("the frame of a notes file that holds a record boots with it", async () => {
+    const seeded = pgSeed(pgBody([], { widgets: { [keyOf(record)]: { record, at: "2026-01-01T00:00:00Z" }, bad: "x", worse: { at: "y" } } }));
+    const { frame } = await pgOpen(seeded);
+    const state = JSON.parse(/<script type="application\/json" id="compass-notes-state">([\s\S]*?)<\/script>/.exec(pgDoc(frame))[1]);
+    assert.deepEqual(state.saved.widgets, [record]);
+  });
+  await t.test("two records whose type and id join to the same text are both kept", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record: { type: "a:b", id: "c", n: 1 }, rev: 1 });
+    await pgFromFrame(frame, { type: "widget", record: { type: "a", id: "b:c", n: 2 }, rev: 2 });
+    await pgUntil(() => pgSavedRevs(frame).length >= 2, "both saved");
+    assert.deepEqual(Object.values(pgRead(app).widgets).map((e) => e.record.n).sort(), [1, 2]);
+  });
+  await t.test("a record with no id writes no widget", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record: { type: "choice" }, rev: 1 });
+    await pgQuiet();
+    assert.equal(app.store.has(PG_NOTES), false);
+    assert.deepEqual(pgSavedRevs(frame), []);
+  });
+});

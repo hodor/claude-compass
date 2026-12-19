@@ -1126,6 +1126,30 @@ def _guess_answer_id(card_id, number):
     return "%s.g%d" % (card_id, number)
 
 
+def _answer_ids(card):
+    """The ids of the answers a card's page draws: the card's own id when it is
+    a question or lists options, and one for each marked guess."""
+    ids = [card["id"]] if card["part"] == "question" or card.get("options") else []
+    number = 0
+    for item in card.get("text", []):
+        for _ in _guesses_of(item):
+            number += 1
+            ids.append(_guess_answer_id(card["id"], number))
+    return ids
+
+
+def _check_answer_ids(cards):
+    """Refuses a document in which two answers on the page share an id, since the
+    review layer makes one widget for each id and would leave the second out."""
+    seen = {}
+    for card in cards:
+        for answer_id in _answer_ids(card):
+            if answer_id in seen:
+                raise DeckError("card %s: the answer id %s is also used by "
+                                "card %s" % (card["id"], answer_id, seen[answer_id]))
+            seen[answer_id] = card["id"]
+
+
 def _check_answers(parser, problems):
     """Every question card and every marked guess has an answer: a `fieldset`
     with `data-answer-id` holding a textarea with an accessible name."""
@@ -1594,8 +1618,19 @@ def _check_card_shape(card, position):
                 for c in choices)):
         raise DeckError("%s: choices is not a list of one-word strings"
                         % where)
+    options = card.get("options")
+    if options is not None:
+        _check_options(options, where)
+        if choices is not None:
+            raise DeckError("%s: a card lists choices or options, not both"
+                            % where)
     recommended = card.get("recommended")
-    if recommended is not None and recommended not in (
+    if options is not None:
+        offered = [o["id"] for o in options]
+        if recommended is not None and recommended not in offered:
+            raise DeckError("%s: recommended is not one of the card's "
+                            "options" % where)
+    elif recommended is not None and recommended not in (
             choices or QUESTION_CHOICES):
         raise DeckError("%s: recommended is not one of the card's choices"
                         % where)
@@ -1791,28 +1826,80 @@ def _choice_value(word, defaults):
     return word.lower().replace(" ", "-") if word in defaults else word
 
 
+OPTION_KINDS = ("picture", "text", "video")
+OPTION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _check_options(options, where):
+    """A card's options are a list of objects with an `id` (one word of
+    letters, digits, `_`, `.` and `-`, each id once), a `kind` of picture, text
+    or video, the `src` of a picture or a video or the `text` of a text, and an
+    optional `label`; anything else raises DeckError."""
+    if not (isinstance(options, list) and options):
+        raise DeckError("%s: options is not a non-empty list" % where)
+    seen = set()
+    for option in options:
+        if not (isinstance(option, dict) and option.get("kind") in OPTION_KINDS
+                and isinstance(option.get("id"), str)
+                and OPTION_ID.fullmatch(option["id"])):
+            raise DeckError("%s: an option is not an object with an id and a "
+                            "kind of picture, text or video" % where)
+        held = "text" if option["kind"] == "text" else "src"
+        if not (isinstance(option.get(held), str) and option[held].strip()):
+            raise DeckError("%s: the %s option %s has no %s"
+                            % (where, option["kind"], option["id"], held))
+        if not set(option) <= {"id", "kind", "src", "text", "label"} or not all(
+                isinstance(v, str) for v in option.values()):
+            raise DeckError("%s: the option %s holds a field that is not "
+                            "text" % (where, option["id"]))
+        if option["id"] in seen:
+            raise DeckError("%s: two options have the id %s"
+                            % (where, option["id"]))
+        seen.add(option["id"])
+
+
+def _option_words(option):
+    return option.get("label") or option.get("text") or option["id"]
+
+
+def _render_options(card):
+    """A card's choice between options: an answer whose radio values are the
+    option ids. The `data-options` attribute holds the options for the review
+    layer, which draws them with the choice widget; the radios and the text
+    field are what a page without the layer shows."""
+    options = card["options"]
+    return _render_answer(
+        card["id"], card["headline"], "Pick one", [o["id"] for o in options],
+        (), card.get("recommended"), options=options)
+
+
 def _render_answer(answer_id, about, legend, choices, defaults,
-                   recommended=None):
+                   recommended=None, options=None):
     """One answer: a group of radio choices and a text field, in a fieldset
     named by `data-answer-id`; `about` holds the words answered. The choice
     `recommended` is named by `data-recommended` as the radio's value."""
     shown = " ".join(about.split())
     name = html.escape("answer-" + answer_id, quote=True)
+    words = {o["id"]: _option_words(o) for o in options or ()}
     radios = "".join(
         '<label class="choice"><input type="radio" name="%s" value="%s">'
         '<span>%s</span></label>' % (
             name, html.escape(_choice_value(word, defaults), quote=True),
-            html.escape(word)) for word in choices)
+            html.escape(words.get(word, word))) for word in choices)
+    widget = (' data-widget="choice" data-options="%s"' % html.escape(
+        json.dumps(options, ensure_ascii=False, separators=(",", ":")),
+        quote=True) if options else "")
     wanted = (' data-recommended="%s"' % html.escape(
         _choice_value(recommended, defaults), quote=True)
         if recommended else "")
     return (
-        '<fieldset class="answer" data-answer-id="%s" data-about="%s"%s>'
+        '<fieldset class="answer" data-answer-id="%s" data-about="%s"%s%s>'
         '<legend>%s</legend><div class="choices">%s</div>'
         '<textarea name="%s-text" rows="3" aria-label="%s"></textarea>'
         '</fieldset>' % (
             html.escape(answer_id, quote=True),
-            html.escape(shown, quote=True), wanted, html.escape(legend),
+            html.escape(shown, quote=True), wanted, widget,
+            html.escape(legend),
             radios, name,
             html.escape("Your words on: " + shown[:ABOUT_NAME_LIMIT],
                         quote=True)))
@@ -1880,7 +1967,9 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
                 _guess_answer_id(card["id"], guess_number), words,
                 "Is this right?", GUESS_CHOICES, GUESS_CHOICES,
                 GUESS_RECOMMENDED))
-    if card["part"] == "question":
+    if card.get("options"):
+        parts.append(_render_options(card))
+    elif card["part"] == "question":
         parts.append(_render_answer(
             card["id"], card["headline"], "Your answer",
             card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES,
@@ -2107,7 +2196,7 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
         card.setdefault("text", [])
         if card.get("sources") is None:
             card["sources"] = []
-        for key in ("picture", "choices", "recommended"):
+        for key in ("picture", "choices", "options", "recommended"):
             if key in card and card[key] is None:
                 del card[key]
         card["sources"] = [
@@ -2119,6 +2208,7 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
     live = None if previous is None else {
         c["id"] for c in previous.get("cards", []) if "id" in c}
     used = _assign_ids(cards, known, live)
+    _check_answer_ids(cards)
 
     difference = None
     if since is not None:

@@ -110,5 +110,34 @@ class NoteLayerShipping(unittest.TestCase):
                         self.assertEqual((folder / "notes.js").read_bytes(), shipped.read_bytes())
                         self.assertTrue(obsidian.plugin_current(vault))
 
+    def test_the_widgets_file_in_its_folder_is_listed_installed_and_kept_current(self):
+        """Adversarial where: widgets/index.js is left out of PLUGIN_FILES so Obsidian
+        boots the layer with no widget types; the install writes it flat or not at all
+        because its folder is missing in the vault; or an installed copy that differs
+        or is absent counts as current."""
+        obsidian = self.surface()
+        self.assertIn("widgets/index.js", obsidian.PLUGIN_FILES)
+        shipped = PLUGIN_DIR / "compass-review" / "widgets" / "index.js"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            vault = tmp / "project" / ".compass"
+            (vault / ".obsidian").mkdir(parents=True)
+            env = {"COMPASS_OBSIDIAN_CONFIG": str(tmp / "obsidian.json"), "CLAUDE_PROJECT_DIR": str(vault.parent)}
+            with mock.patch.dict(os.environ, env):
+                obsidian.install(vault)
+                installed = vault / ".obsidian" / "plugins" / "compass-review" / "widgets" / "index.js"
+                self.assertEqual(installed.read_bytes(), shipped.read_bytes())
+                self.assertFalse((installed.parent.parent / "index.js").exists(), "the file is not installed flat")
+                self.assertTrue(obsidian.plugin_current(vault))
+                installed.write_bytes(b"// an older copy\n")
+                self.assertFalse(obsidian.plugin_current(vault))
+                obsidian.install(vault)
+                self.assertEqual(installed.read_bytes(), shipped.read_bytes())
+                installed.parent.rename(installed.parent.with_name("widgets.moved"))
+                self.assertFalse(obsidian.plugin_current(vault))
+                obsidian.install(vault)
+                self.assertEqual(installed.read_bytes(), shipped.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

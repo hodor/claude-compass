@@ -2317,6 +2317,15 @@ describe("layer: the tour", () => {
     assert.equal(stepShown(working), null);
   });
 
+  it("names the tour's closing button End tour, so no button but the bar's reads Done", () => {
+    /** Adversarial where: the tour's button reads Done, a word reserved for finishing the review, so a
+     *  person (or a test of the bar) takes ending the tour for finishing the review. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    finishRound(ctx);
+    assert.ok(hasButton(ctx, /^End tour$/), "no End tour button");
+    assert.ok(!hasButton(ctx, /^Done$/), "a button reads Done");
+  });
+
   it("moves between steps with Back and Next and ends with Done", () => {
     /** Adversarial where: Next skips a step or stays on the slide of the last one, Back is missing, the
      *  step text stays in the previous note, or Done leaves the tour on the page. */
@@ -2330,7 +2339,7 @@ describe("layer: the tour", () => {
     assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"]);
     assert.equal(ctx.currentSlide, "s2");
     buttonNamed(ctx, /^Next$/).click();
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(stepShown(ctx), null);
   });
 
@@ -2356,7 +2365,7 @@ describe("layer: the tour", () => {
     const ctx = startLayer({ options: tourSaved(null, []) });
     finishRound(ctx);
     buttonNamed(ctx, /^Next$/).click();
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     ctx.layer.receive({ type: "status", status: DONE });
     ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
     ctx.layer.receive({ type: "status", status: DONE });
@@ -3448,7 +3457,7 @@ describe("layer adversarial: the tour", () => {
     const nextEl = kit.descendants(ctx.doc.body).find((e) => e.localName === "button" && e.textContent === "Next");
     nextEl.dispatchEvent({ type: "click", bubbles: true });
     assert.equal(label(ctx), "2/2");
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(label(ctx), null);
   });
 
@@ -3459,7 +3468,7 @@ describe("layer adversarial: the tour", () => {
     assert.ok(!hasButton(ctx, /^Next$/));
     assert.ok(isOff(buttonNamed(ctx, /^Back$/)));
     assert.equal(ctx.currentSlide, "s2");
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(label(ctx), null);
   });
 
@@ -4805,9 +4814,10 @@ describe("notes list: post-build defects", () => {
 // ---- answers on questions and guesses ----
 // Contract: the page holds, for each answer, a fieldset with data-answer-id="<id>"
 // that has radio inputs (a value each) and one textarea. The layer posts
-// { type: "answer", id, choice, text } (choice null when none is chosen) as the
-// reader types or chooses, carrying the whole answer each time, and draws the
-// answers of `saved.answers` ({ id: { choice, text, about, at } }) into the fields.
+// { type: "widget", record: { type: "answer", id, choice, text }, rev } (choice "-" when
+// none is chosen) as the reader types or chooses, carrying the whole answer each time, and
+// draws the answers of `saved.answers` ({ id: { choice, text, about, at } }) into the
+// fields. The widgets come from the mount option `widgets`.
 function answerField(doc, id, choices) {
   const set = doc.createElement("fieldset");
   set.setAttribute("data-answer-id", id);
@@ -4838,7 +4848,7 @@ function startAnswerLayer(saved = {}) {
   const clock = kit.makeClock(T0, 1000);
   const host = kit.makeHost();
   const page = layerPage();
-  const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+  const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, widgets: require("../compass-review/widgets/index.js").builtIns });
   return { doc, root, host, layer };
 }
 const answerSet = (ctx, id) => ctx.doc.querySelectorAll("[data-answer-id]").find((e) => e.getAttribute("data-answer-id") === id);
@@ -4850,7 +4860,10 @@ function chooseRadio(ctx, id, value) {
   for (const type of ["click", "input", "change"]) picked.dispatchEvent({ type, bubbles: true });
 }
 const typeInto = (ctx, id, text) => kit.type(answerSet(ctx, id).querySelector("textarea"), text);
-const lastAnswer = (ctx, id) => ctx.host.of("answer").filter((m) => m.id === id).pop();
+const lastAnswer = (ctx, id) => {
+  const sent = ctx.host.of("widget").filter((m) => m.record.id === id).pop();
+  return sent && { ...sent.record };
+};
 
 describe("layer: answers on questions and guesses", () => {
   it("posts the whole answer as the reader types and as the reader chooses, keeping the other half", () => {
@@ -4862,7 +4875,7 @@ describe("layer: answers on questions and guesses", () => {
     let m = lastAnswer(ctx, "q1");
     assert.equal(m.type, "answer");
     assert.equal(m.text, "first\nline \"quoted\" na\u00efve");
-    assert.ok(m.choice === null || m.choice === "" || m.choice === undefined, `choice ${m.choice}`);
+    assert.ok(m.choice === "-" || m.choice === "" || m.choice === undefined, `choice ${m.choice}`);
     chooseRadio(ctx, "q1", "no");
     m = lastAnswer(ctx, "q1");
     assert.equal(m.choice, "no");
@@ -4894,7 +4907,7 @@ describe("layer: answers on questions and guesses", () => {
     assert.equal(answerSet(ctx, "q1").querySelector("textarea").value, "stored\nwords \"q\"");
     assert.deepEqual(radiosOf(answerSet(ctx, "q1.g1")).map((r) => !!r.checked), [false, false, false]);
     assert.equal(answerSet(ctx, "q1.g1").querySelector("textarea").value, "only text");
-    assert.deepEqual(ctx.host.of("answer"), []);
+    assert.deepEqual(ctx.host.of("widget"), []);
     typeInto(ctx, "q1", "stored words, more");
     assert.deepEqual([lastAnswer(ctx, "q1").choice, lastAnswer(ctx, "q1").text], ["yes", "stored words, more"]);
   });
@@ -5022,7 +5035,7 @@ describe("layer: a finished review, answers and tour", () => {
       typeInto(ctx, "q1", "late words");
       chooseRadio(ctx, "q1.g1", "wrong");
       typeInto(ctx, "q1.g1", "late guess");
-      assert.deepEqual(ctx.host.of("answer"), [], `${name}: an answer was posted`);
+      assert.deepEqual(ctx.host.of("widget"), [], `${name}: an answer was posted`);
     }
   });
 
@@ -5038,7 +5051,7 @@ describe("layer: a finished review, answers and tour", () => {
     ctx.layer.receive({ type: "tour", steps });
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready for your review", step: null, of: null } });
     assert.match(pageText(ctx), /step 1 of 2/i, "the tour did not start");
-    const postedBefore = ["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length);
+    const postedBefore = ["notes", "send", "draft", "tour", "answer", "widget"].map((t) => ctx.host.of(t).length);
     ctx.layer.receive({ type: "finished" });
     assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "the tour is still on the page");
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready again", step: null, of: null } });
@@ -5047,7 +5060,7 @@ describe("layer: a finished review, answers and tour", () => {
     assert.doesNotMatch(pageText(ctx), /step \d+ of \d+/i, "a later status or tour started the tour again");
     assert.ok(isOff(sendButton(ctx)), "Send is on again");
     assert.ok(pageText(ctx).includes("Review finished"));
-    assert.deepEqual(["notes", "send", "draft", "tour", "answer"].map((t) => ctx.host.of(t).length), postedBefore, "something was posted after the finish");
+    assert.deepEqual(["notes", "send", "draft", "tour", "answer", "widget"].map((t) => ctx.host.of(t).length), postedBefore, "something was posted after the finish");
   });
 });
 
@@ -6289,7 +6302,7 @@ describe("layer: Go with recommended", () => {
     const clock = kit.makeClock(T0, 1000);
     const host = kit.makeHost();
     const page = layerPage();
-    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved });
+    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, widgets: require("../compass-review/widgets/index.js").builtIns });
     return { doc, root, host, layer };
   }
   const chosen = (ctx, id) => { const r = radiosOf(answerSet(ctx, id)).find((e) => e.checked); return r ? r.value : null; };
@@ -6308,9 +6321,9 @@ describe("layer: Go with recommended", () => {
     assert.deepEqual([lastAnswer(ctx, "q1.g1").choice, lastAnswer(ctx, "q2").choice], ["right", "a"]);
     assert.equal(lastAnswer(ctx, "q3"), undefined, "an answer with no recommendation is not touched");
     assert.ok(pageText(ctx).includes("Set 2 answers"), pageText(ctx));
-    const posts = ctx.host.of("answer").length;
+    const posts = ctx.host.of("widget").length;
     button.click();
-    assert.equal(ctx.host.of("answer").length, posts, "a second press sets nothing");
+    assert.equal(ctx.host.of("widget").length, posts, "a second press sets nothing");
     assert.ok(pageText(ctx).includes("Nothing to set"));
   });
 
@@ -6334,5 +6347,67 @@ describe("layer: Go with recommended", () => {
     assert.ok(isOff(buttonNamed(ctx, /^Go with recommended$/)));
     assert.equal(ctx.layer.goWithRecommended(), 0);
     assert.equal(chosen(ctx, "q1"), null);
+  });
+});
+
+describe("layer: note and mark controls are made by the registered factories", () => {
+  const builtIns = require("../compass-review/widgets/index.js").builtIns;
+  const storedNote = () => ({ notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "", status: null, tour: [] });
+  const without = (...types) => builtIns.filter((w) => !types.includes(w.type.name));
+  const modeButton = (ctx, kind) => everything(ctx).find((e) => e.localName === "button" && e.getAttribute("data-kind") === kind && /cn-mode/.test(e.getAttribute("class") || ""));
+  const kindSelectOf = (ctx, id) => kit.descendants(threadOf(ctx, id)).find((e) => e.getAttribute("class") === "cn-kind-select");
+
+  it("takes the kind select and the message field of a thread through the note factory, whose record the layer reads", () => {
+    /** Adversarial where: the thread listens to its select itself, so a replaced note factory is never
+     *  asked and a custom note control cannot change a note's kind or its draft words. */
+    const hosts = [];
+    const standIn = { type: { name: "note", fields: ["id", "kind", "text"] }, factory: (host) => { hosts.push(host); return { draw() {}, state: () => ({}), save: () => ({}), restore() {} }; } };
+    const ctx = startLayer({ options: { saved: storedNote(), widgets: without("note").concat(standIn) } });
+    assert.equal(hosts.length, 1, "one note widget for one note");
+    assert.equal(hosts[0].element.getAttribute("data-note-id"), "n1", "the widget is handed the thread's markup");
+    hosts[0].save({ type: "note", id: "n1", kind: "bad", text: "" });
+    assert.equal(lastNotes(ctx).find((n) => n.id === "n1").kind, "bad");
+    hosts[0].save({ type: "note", id: "n1", kind: "bad", text: "half a thought" });
+    assert.equal(ctx.host.last("draft").text, "half a thought");
+  });
+
+  it("changes a note's kind and posts its draft through the built-in note widget", () => {
+    /** Adversarial where: the widget binds to the markup but its saved record is read wrongly, so a
+     *  kind switch posts nothing or a typed word is lost. */
+    const ctx = startLayer({ options: { saved: storedNote(), widgets: builtIns } });
+    badges(ctx).find((b) => b.getAttribute("data-note-id") === "n1").click();
+    const select = kindSelectOf(ctx, "n1");
+    select.value = "good";
+    select.dispatchEvent({ type: "change", bubbles: true });
+    assert.equal(lastNotes(ctx).find((n) => n.id === "n1").kind, "good");
+    const field = kit.descendants(threadOf(ctx, "n1")).find((e) => e.localName === "textarea");
+    kit.type(field, "typed words");
+    assert.equal(ctx.host.last("draft").text, "typed words");
+  });
+
+  it("sets the marking kind through the mark factory and shows the pressed button", () => {
+    /** Adversarial where: the kind buttons take their own clicks, so a replaced mark factory never sees
+     *  the bar, or a second press of the same kind leaves the mode on. */
+    const hosts = [];
+    const standIn = { type: { name: "mark", fields: ["id", "kind"] }, factory: (host) => { hosts.push(host); return { draw() {}, state: () => ({}), save: () => ({}), restore() {} }; } };
+    const ctx = startLayer({ options: { widgets: without("mark").concat(standIn) } });
+    assert.equal(hosts.length, 1);
+    hosts[0].save({ type: "mark", id: "mode", kind: "good" });
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "true");
+    hosts[0].save({ type: "mark", id: "mode", kind: "good" });
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false");
+    modeButton(ctx, "good").click();
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false", "the button takes no press of its own");
+  });
+
+  it("presses the kind buttons through the built-in mark widget", () => {
+    /** Adversarial where: the adopted buttons bind twice or not at all, so a press toggles the mode
+     *  twice (and ends off) or does nothing. */
+    const ctx = startLayer({ options: { widgets: builtIns } });
+    modeButton(ctx, "bad").click();
+    assert.equal(modeButton(ctx, "bad").getAttribute("aria-pressed"), "true");
+    assert.equal(modeButton(ctx, "good").getAttribute("aria-pressed"), "false");
+    modeButton(ctx, "bad").click();
+    assert.equal(modeButton(ctx, "bad").getAttribute("aria-pressed"), "false");
   });
 });

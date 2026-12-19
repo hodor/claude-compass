@@ -21,30 +21,17 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.
 7. Send both in one review: `compass review <record> <page> --title "<the question>"`. One review holds both files, and one verdict covers them.
 
-The card file:
+The card file `<record>.cards.md` is the page's text source: read and edit it, search it with `grep` and `git log -S`, never read the page's HTML; `compass deck check <page>` fails when they differ. Its format: `plugin/skills/web-review/card-format.md`.
 
-- `<record>.cards.md` holds a front block (`record`, `title`, `round`, `commit`, `used_ids`, and `since` when the page is built with `--since`), then one `##` heading for each card, with its key lines, its paragraphs and its picture in a fenced `svg` block.
-- Read and edit this file, and search it with `grep` and `git log -S`. Never read, parse or grep the page's HTML.
-- `compass deck check <page>` fails when the page and the card file differ, so change the card file and build again.
-- The build refuses a paragraph with a line that is a `##` heading, a fence, a `key: value` line or blank, and writes no file.
-- A page with no card file reads its list from the page; the next build writes the file.
-
-The card list as JSON, the input of a new page:
-
-```json
-{"record": "path/to/record.md",
- "cards": [{"id": "c-gate", "part": "finding", "headline": "One plain sentence.",
-            "picture": "<svg>...</svg>", "text": ["..."],
-            "sources": [{"label": "Name", "href": "https://example.org"}],
-            "lines": "10-14"}]}
-```
+The card list is JSON with `record` and `cards`, one object per card with `id`, `part`, `headline`, `picture`, `text`, `sources` and `lines`; its shape: `card-format.md`.
 
 Card rules, each with its reason:
 
 - The first card is the overview. It says what the page shows and what the human decides, and it names every guess in the record.
 - Make each card stand alone. State what it is about and what it answers first: an answer shown without its question cannot be judged.
 - Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
-- A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess. Each marked guess gets Right, Wrong and Not sure and its own text field, so the human answers where the question stands.
+- A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended"; see `card-format.md`.
+- A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw every card where the answer is no.
@@ -106,6 +93,20 @@ A revision never drops what the human approved or liked without saying so. Its t
 ```json
 [{"note": "n-1", "text": "The gate card now names its owner. You asked who decides."},
  {"note": "n-2", "text": "The second picture shows both options side by side."}]
+```
+
+## Adding a widget
+
+A widget is a control made by one factory registered with one type; the layer needs no other change.
+
+- Declare the type `{ name, fields }`, a unique short `name` and the saved fields.
+- Write the factory `(host) => widget`; `host` is `{ doc, save(record) }`.
+- The widget has `draw(parent)`, `state()`, `save()` giving `{ type, ...state() }` and `restore(record)`; it calls `host.save(widget.save())` after each change, its one way to save.
+- Register each type once; a factory with no type or a taken type is refused. A saved record of an unregistered type stays in the file, drawn as a `data-widget-missing` marker.
+- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `plugin/skills/web-review/widget-example.md`.
+
+```js
+CompassNotes.createWidgetRegistry().register({ name: "example-counter", fields: ["id", "count"] }, factory);
 ```
 
 ## Failure modes worth naming

@@ -30,7 +30,7 @@ from review_surfaces import foreground
 NAME = "obsidian"
 label = "Obsidian"
 PLUGIN_ID = "compass-review"
-PLUGIN_FILES = ("main.js", "manifest.json", "styles.css", "notes.js")
+PLUGIN_FILES = ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js")
 FOUNTAIN_FILES = ("main.js", "manifest.json", "styles.css", "LICENSE")
 BUNDLED_PLUGINS = (
     {"id": PLUGIN_ID, "files": PLUGIN_FILES, "review": True},
@@ -270,6 +270,7 @@ def install_bases(compass_vault, src=None):
 def _atomic_bytes(target, data):
     """Replace one file using a unique temporary file in its own directory."""
     target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as handle:

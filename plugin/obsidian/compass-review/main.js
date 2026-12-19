@@ -1954,6 +1954,9 @@ function pipelineFor(specPath, docs) {
 // reads it, and each send into `<id>.send.<n>.json`.
 
 const NOTES_LAYER_FILE = "notes.js";
+// The built-in widgets, a script that adds its widget list to the page's
+// `CompassWidgets`, which the layer reads when it mounts.
+const WIDGETS_FILE = "widgets/index.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
@@ -1984,6 +1987,21 @@ function sendStemFor(requestPath) {
 function parseNotesBody(text) {
   const body = parseObject(text);
   return body !== null && Array.isArray(body.notes) ? body : null;
+}
+
+// The records of the widgets a notes body holds, oldest first; a body with none, or an entry
+// of the wrong shape, adds none.
+function heldWidgets(body) {
+  if (!isPlain(body.widgets)) return [];
+  const entries = Object.values(body.widgets).filter((e) => isPlain(e) && isPlain(e.record));
+  entries.sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
+  return entries.map((e) => e.record);
+}
+
+// The key a widget record is stored under: its type and id as one JSON list, so no two
+// records share a key.
+function widgetKey(record) {
+  return JSON.stringify([record.type, record.id]);
 }
 
 function unescapeAttribute(value) {
@@ -3225,7 +3243,12 @@ class CompassReview extends Plugin {
     } catch (e) {
       console.warn(`[compass-review] the note layer ${NOTES_LAYER_FILE} could not be read`, e);
     }
-    let saved = { notes: [], draft: "", status: null, tour: [], answers: {} };
+    try {
+      layer += "\n" + (await this.app.vault.adapter.read(`${this.manifest.dir}/${WIDGETS_FILE}`));
+    } catch (e) {
+      console.warn(`[compass-review] the widgets ${WIDGETS_FILE} could not be read`, e);
+    }
+    let saved = { notes: [], draft: "", status: null, tour: [], answers: {}, widgets: [] };
     let seenRound = 0;
     let sends = 0;
     rec.answerFields = pageAnswerFields(pageText);
@@ -3250,6 +3273,7 @@ class CompassReview extends Plugin {
           status: isPlain(body.status) ? body.status : null,
           tour: Array.isArray(body.tour) ? body.tour : [],
           answers: isPlain(body.answers) ? body.answers : {},
+          widgets: heldWidgets(body),
         };
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
@@ -3479,6 +3503,41 @@ class CompassReview extends Plugin {
             body.answers[id] = { choice, text, about, at };
             return true;
           }, (read) => isPlain(read.answers) && isPlain(read.answers[id]) && read.answers[id].text === text && read.answers[id].choice === choice);
+          if (whole && rev !== null) this.post(rec, { type: "saved", rev });
+        });
+      } else if (data.type === "widget") {
+        const record = data.record;
+        if (!isPlain(record) || typeof record.type !== "string" || record.type.trim() === "" ||
+            typeof record.id !== "string" || record.id.trim() === "") return;
+        const rev = Number.isInteger(data.rev) ? data.rev : null;
+        // A record that names a pick and a text for an answer of the page is also written as that
+        // answer, which the sends read.
+        const word = record.choice !== undefined ? record.choice : record.picked;
+        const asAnswer = (record.choice !== undefined || record.picked !== undefined) && typeof record.text === "string" &&
+          rec.answerFields && rec.answerFields.has(record.id);
+        let choice = null;
+        if (asAnswer) {
+          if (word !== null && word !== undefined && typeof word !== "string") return;
+          choice = typeof word === "string" && word.trim() !== "" && word !== "-" ? word.trim() : null;
+          if (choice !== null && (/\s/.test(choice) || ![...rec.answerFields.values()].some((held) => held.choices.includes(choice)))) return;
+        }
+        const at = new Date().toISOString();
+        const key = widgetKey(record);
+        this.enqueueNotes(rec, async () => {
+          const whole = await this.writeNotes(rec, (body) => {
+            if (!isPlain(body.widgets)) body.widgets = {};
+            const legacy = body.widgets[`${record.type}:${record.id}`];
+            if (isPlain(legacy) && isPlain(legacy.record) && legacy.record.type === record.type && legacy.record.id === record.id) {
+              delete body.widgets[`${record.type}:${record.id}`];
+            }
+            body.widgets[key] = { record: cloneJson(record), at };
+            if (asAnswer) {
+              if (!isPlain(body.answers)) body.answers = {};
+              body.answers[record.id] = { choice, text: record.text, about: rec.answerFields.get(record.id).about, at };
+            }
+            return true;
+          }, (read) => isPlain(read.widgets) && isPlain(read.widgets[key]) &&
+            JSON.stringify(read.widgets[key].record) === JSON.stringify(record));
           if (whole && rev !== null) this.post(rec, { type: "saved", rev });
         });
       } else if (data.type === "tour") {

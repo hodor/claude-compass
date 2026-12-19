@@ -35,10 +35,17 @@
 //   options.seenRound  the highest round whose tour was already shown
 //   options.finished   true when the review is closed: the layer shows "Review finished" and takes no
 //                      new note, message, answer or send
+//   options.widgets    a list of { type, factory }: widgets registered with their declared types
+//                      (boot passes the page's CompassWidgets)
 //
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
-// refresh(), reposition(), receive(message), goWithRecommended() -> count set.
+// refresh(), reposition(), receive(message), goWithRecommended() -> count set,
+// addWidget(record, parent) -> widget, drawn through the factory registered for record.type.
+// The layer's `widgets` is its registry, from createWidgetRegistry(): register(type, factory)
+// with type { name, fields }, types(), fields(name), create(record, host). A widget has
+// draw(parent), state(), save() -> { type, ...state }, restore(record). A record whose type
+// has no factory is kept whole and drawn as a marker holding data-widget-missing.
 //
 // Kinds: note, good, bad and research ("Needs research"); a note of any other kind reads as note.
 // Each kind has its own colour (blue, green, red, purple) and its own icon.
@@ -60,10 +67,12 @@
 // Answers: a fieldset with data-answer-id="<id>" holds radio inputs and one textarea. A fieldset
 // with data-recommended="<value>" names its recommended choice; the toolbar's "Go with
 // recommended" sets that choice on every answer with no choice yet and says how many it set.
-// As the reader types or chooses, the layer posts answer { id, choice, text, rev },
-// choice being the chosen radio's value or null, always the whole answer; the
-// fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
-// on load and says Saving or Saved as the host's saved message arrives.
+// As the reader types or chooses, the answer widget saves its whole record and the layer posts
+// widget { record: { type, id, choice, text }, rev }, choice being the chosen radio's value or "-"
+// for none; the fieldset shows the answer of saved.answers ({ id: { choice, text, about, at } })
+// and the record of saved.widgets on load and says Saving or Saved as the host's saved message
+// arrives. An element with data-widget="<type>" and data-answer-id (or data-widget-id) is made
+// into that type's widget the same way; its data-options holds the options of a choice.
 //
 // A finished review: the mount option `finished: true`, or the host message
 // { type: "finished" } sent to an open page, draws "Review finished", switches Send, the
@@ -71,7 +80,7 @@
 // more. The notes stay drawn and readable.
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
-// { note, text }, answer { id, choice, text, rev }, tour { seen, round },
+// { note, text }, widget { record, rev }, tour { seen, round },
 // move-accepted { note, card_id }.
 // Messages from the host: saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
@@ -609,6 +618,70 @@
     return typeof value === "string" && value !== "";
   }
 
+  // ---- widgets ----
+
+  // The widget a record of an unregistered type becomes: a plain marker naming the
+  // type that keeps the record whole, so saving it back loses nothing.
+  function missingWidget(host) {
+    let kept = {};
+    return {
+      draw(parent) {
+        const type = typeof kept.type === "string" ? kept.type : "";
+        const marker = host.doc.createElement("div");
+        marker.setAttribute("data-widget-missing", type);
+        marker.textContent = type ? "Widget type not loaded: " + type : "Widget type not loaded";
+        parent.appendChild(marker);
+        return marker;
+      },
+      state() {
+        const rest = cloneData(kept);
+        delete rest.type;
+        return rest;
+      },
+      save() {
+        return cloneData(kept);
+      },
+      restore(record) {
+        kept = isObject(record) ? cloneData(record) : {};
+      },
+    };
+  }
+
+  // A registry of widget factories, each registered with a declared type
+  // { name, fields }. The type names the saved data the widget owns. A widget is
+  // created only through the factory registered for the type a saved record names.
+  function createWidgetRegistry() {
+    const entries = new Map();
+
+    function register(type, factory) {
+      if (!isObject(type) || !nonEmptyString(type.name)) throw new Error("a widget type is { name, fields } with a name");
+      if (!Array.isArray(type.fields) || type.fields.length === 0 || !type.fields.every(nonEmptyString)) {
+        throw new Error("a widget type declares its fields as a list of names");
+      }
+      if (typeof factory !== "function") throw new Error("a widget is registered with a factory function");
+      if (entries.has(type.name)) throw new Error("the widget type " + type.name + " is already registered");
+      entries.set(type.name, { fields: type.fields.slice(), factory });
+    }
+
+    function types() {
+      return Array.from(entries.keys());
+    }
+
+    function fields(name) {
+      const entry = entries.get(name);
+      return entry ? entry.fields.slice() : null;
+    }
+
+    function create(record, host) {
+      const entry = isObject(record) && typeof record.type === "string" ? entries.get(record.type) : undefined;
+      const widget = entry ? entry.factory(host) : missingWidget(host);
+      widget.restore(record);
+      return widget;
+    }
+
+    return { register, types, fields, create };
+  }
+
   function pixels(value) {
     return `${Math.round(value * 100) / 100}px`;
   }
@@ -835,6 +908,35 @@
       if (!disposed && !finished && host && typeof host.post === "function") host.post(message);
     }
 
+    const widgets = createWidgetRegistry();
+    for (const entry of Array.isArray(options.widgets) ? options.widgets : []) {
+      try {
+        widgets.register(entry.type, entry.factory);
+      } catch (e) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] a widget was not registered", e);
+      }
+    }
+    // The one path a widget saves through: its whole record goes to the host as a widget
+    // message with a rev, and the host answers saved { rev } once the review file holds it.
+    function saveWidget(record, view) {
+      rev += 1;
+      if (view) view.rev = rev;
+      post({ type: "widget", record, rev });
+      updateSaveState();
+    }
+
+    // The host a widget is made with: `element` is the markup the page already holds for it, if any.
+    function hostFor(element, view) {
+      return { doc, element: element || null, save: (record) => saveWidget(record, view) };
+    }
+
+    // Draws the widget a saved record describes into `parent`; the record's type picks the factory.
+    function addWidget(record, parent) {
+      const widget = widgets.create(record, hostFor(null, null));
+      widget.draw(parent);
+      return widget;
+    }
+
     function el(tag, className, text) {
       const e = doc.createElement(tag);
       if (className) e.className = className;
@@ -935,9 +1037,20 @@
       b.setAttribute("aria-pressed", "false");
       b.setAttribute("data-kind", kind);
       for (const part of withIcon(kind, KIND_LABEL[kind])) b.appendChild(part);
-      b.addEventListener("click", () => setMode(mode === kind ? null : kind));
       modeButtons[kind] = b;
       bar.appendChild(b);
+    }
+    // The kind buttons are the `mark` widget bound to the bar's markup: a press saves a record
+    // naming the kind, which the layer takes as the mode to mark in. Without a registered `mark`
+    // type each button takes the press itself.
+    if (widgets.fields("mark")) {
+      widgets.create({ type: "mark", id: "mode", kind: "" }, {
+        doc,
+        element: bar,
+        save: (record) => setMode(mode === record.kind ? null : record.kind),
+      }).draw(bar);
+    } else {
+      for (const kind of KINDS) modeButtons[kind].addEventListener("click", () => setMode(mode === kind ? null : kind));
     }
     let listOpen = false;
     let listFilter = "all";
@@ -998,11 +1111,11 @@
     const tourLabel = el("span", "cn-tour-label");
     const tourBack = button("Back", () => stepTour(-1));
     const tourNext = button("Next", () => stepTour(1));
-    const tourDone = button("Done", () => endTour());
+    const tourEnd = button("End tour", () => endTour());
     tourBar.appendChild(tourLabel);
     tourBar.appendChild(tourBack);
     tourBar.appendChild(tourNext);
-    tourBar.appendChild(tourDone);
+    tourBar.appendChild(tourEnd);
 
     for (const child of [styleEl, surface, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
@@ -1152,13 +1265,6 @@
       return picked && nonEmptyString(picked.value) ? picked.value : null;
     }
 
-    function postAnswer(view) {
-      rev += 1;
-      view.rev = rev;
-      post({ type: "answer", id: view.id, choice: chosenOf(view), text: view.area.value, rev });
-      updateSaveState();
-    }
-
     // Sets the recommended choice (the fieldset's data-recommended) on every answer with no choice
     // yet; an answer that has a choice is left as it is. Returns how many it set.
     function goWithRecommended() {
@@ -1169,8 +1275,8 @@
         const want = view.set.getAttribute("data-recommended");
         const radio = nonEmptyString(want) ? view.radios.find((r) => r.value === want) : null;
         if (!radio) continue;
-        radio.checked = true;
-        postAnswer(view);
+        view.widget.restore({ ...view.widget.save(), choice: radio.value });
+        saveWidget(view.widget.save(), view);
         set += 1;
       }
       hintEl.textContent = set === 0
@@ -1180,28 +1286,60 @@
       return set;
     }
 
-    function startAnswers() {
+    function savedWidget(type, id) {
+      const held = Array.isArray(saved.widgets) ? saved.widgets : [];
+      return held.find((r) => isObject(r) && r.type === type && r.id === id) || null;
+    }
+
+    // The record a mount point starts from: the widget record the review file holds, the options the
+    // page lists for it, and the answer the file holds for its id (read through the fields the
+    // widget's type declares).
+    function startRecord(type, id, set) {
+      const record = { ...(savedWidget(type, id) || {}), type, id };
+      const declared = widgets.fields(type) || [];
+      let listed = null;
+      try {
+        listed = JSON.parse(set.getAttribute("data-options") || "null");
+      } catch (e) {
+        listed = null;
+      }
+      if (Array.isArray(listed) && declared.includes("options")) record.options = listed;
       const held = isObject(saved.answers) ? saved.answers : {};
-      const sets = root.querySelectorAll("[data-answer-id]");
+      const have = isObject(held[id]) ? held[id] : null;
+      if (have) {
+        if (declared.includes("choice")) record.choice = typeof have.choice === "string" ? have.choice : "-";
+        if (declared.includes("picked")) record.picked = typeof have.choice === "string" ? have.choice : null;
+        if (declared.includes("text") && typeof have.text === "string") record.text = have.text;
+      }
+      // A pick the card no longer offers is no pick.
+      if (declared.includes("picked") && Array.isArray(record.options) && record.picked !== null && record.picked !== undefined &&
+          !record.options.some((o) => isObject(o) && o.id === record.picked)) record.picked = null;
+      return { record, stored: !!have || !!savedWidget(type, id) };
+    }
+
+    // Every element the page marks as a widget or an answer is made into its widget, through the
+    // factory registered for its type: `data-widget` names the type, an answer fieldset
+    // (data-answer-id) is an answer.
+    function startAnswers() {
+      const sets = root.querySelectorAll("[data-answer-id], [data-widget]");
       for (let i = 0; i < sets.length; i++) {
         const set = sets[i];
-        const id = set.getAttribute("data-answer-id");
+        const id = set.getAttribute("data-answer-id") || set.getAttribute("data-widget-id");
+        const type = set.getAttribute("data-widget") || "answer";
         const area = set.querySelector("textarea");
-        if (!nonEmptyString(id) || !area || answerViews.has(id)) continue;
+        if (!nonEmptyString(id) || answerViews.has(id)) continue;
         const radios = Array.from(set.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio");
         const state = el("p", "answer-state");
         state.setAttribute("aria-live", "polite");
+        const view = { id, set, area, radios, state, rev: 0, stored: false, widget: null };
+        const start = startRecord(type, id, set);
+        view.stored = start.stored;
+        view.widget = widgets.create(start.record, hostFor(set, view));
+        view.widget.draw(set);
+        view.area = set.querySelector("textarea");
+        view.radios = Array.from(set.querySelectorAll("input")).filter((r) => r.getAttribute("type") === "radio");
         set.appendChild(state);
-        const view = { id, set, area, radios, state, rev: 0, stored: false };
-        const have = isObject(held[id]) ? held[id] : null;
-        if (have) {
-          view.stored = true;
-          if (typeof have.text === "string") area.value = have.text;
-          for (const r of radios) r.checked = typeof have.choice === "string" && r.value === have.choice;
-        }
         answerViews.set(id, view);
-        area.addEventListener("input", () => postAnswer(view));
-        for (const r of radios) r.addEventListener("change", () => postAnswer(view));
       }
       if (Array.from(answerViews.values()).some((v) => nonEmptyString(v.set.getAttribute("data-recommended")))) {
         bar.insertBefore(recommendedBtn, sendBtn);
@@ -1647,10 +1785,6 @@
         kinds.appendChild(option);
       }
       kinds.value = n.kind;
-      kinds.addEventListener("change", () => {
-        setKind(n, kinds.value);
-        kinds.value = n.kind;
-      });
       const minimize = iconButton("minimize", "Minimize", "Minimize this note", () => {
         closeNote(n);
         badge.focus();
@@ -1674,11 +1808,17 @@
       ta.setAttribute("placeholder", "Write a message");
       ta.setAttribute("rows", "2");
       ta.style.setProperty("field-sizing", "content");
-      ta.addEventListener("input", () => {
+      const kindPicked = (kind) => {
+        kinds.value = kind;
+        setKind(n, kind);
+        kinds.value = n.kind;
+      };
+      const draftTyped = (text) => {
+        if (ta.value !== text) ta.value = text;
         sizeField(ta);
-        post({ type: "draft", note: n.id, text: ta.value });
+        post({ type: "draft", note: n.id, text });
         startTourIfReady();
-      });
+      };
       ta.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
           ev.preventDefault();
@@ -1694,6 +1834,19 @@
       composer.appendChild(ta);
       composer.appendChild(actions);
       for (const child of [head, callout, proposal, list, composer]) thread.appendChild(child);
+      // The kind select and the message field are the `note` widget bound to the thread's markup:
+      // a change saves a record, which the layer reads as a new kind or as new draft words.
+      // Without a registered `note` type the two elements take their events themselves.
+      if (widgets.fields("note")) {
+        widgets.create({ type: "note", id: n.id, kind: n.kind, text: "" }, {
+          doc,
+          element: thread,
+          save: (record) => (record.kind !== n.kind ? kindPicked(record.kind) : draftTyped(record.text)),
+        }).draw(thread);
+      } else {
+        kinds.addEventListener("change", () => kindPicked(kinds.value));
+        ta.addEventListener("input", () => draftTyped(ta.value));
+      }
       thread.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
           ev.stopPropagation();
@@ -2191,7 +2344,7 @@
         for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
       }
       for (const view of answerViews.values()) {
-        view.area.disabled = true;
+        if (view.area) view.area.disabled = true;
         for (const r of view.radios) r.disabled = true;
       }
       hintEl.hidden = true;
@@ -2259,7 +2412,7 @@
     startTourIfReady();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, widgets, addWidget };
   }
 
   const bootedLayers = new WeakMap();
@@ -2364,6 +2517,7 @@
       sends: state.sends || 0,
       seenRound: state.seen_round || 0,
       finished: state.finished === true,
+      widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
     });
     host.listen((message) => layer.receive(message));
     document.addEventListener("deck:slide", (event) => {
@@ -2387,6 +2541,6 @@
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry };
   return api;
 });
