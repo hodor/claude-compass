@@ -262,7 +262,7 @@ class Streams(ServeProject):
     def test_stop_returns_while_streams_are_open(self):
         """Adversarial where: stop() waits for the handler threads of open
         streams, so ending the service hangs for as long as a page is open."""
-        service = self.serve()
+        service = self.serve(own=True)
         stream = EventStream(service.port, self.path(tail="/events"))
         self.addCleanup(stream.close)
         started = time.monotonic()

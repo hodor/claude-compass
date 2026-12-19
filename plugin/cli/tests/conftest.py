@@ -10,6 +10,14 @@ installs its own lookup. A test that reaches the real `webbrowser.open` (or
 window. `COMPASS_NO_LAUNCH` turns every launch off in this process and in
 every process a test starts, so no test opens Obsidian, an editor or a page.
 
+One review service answers every test that only needs a running service:
+`shared_review_service` starts a `reviewserve.Service` on one port the first
+time a test asks and stops it when the run ends. A test attaches its project's
+`.compass` folder to it with `attach`, which gives that project its own
+secret and `serve.json` and empties the page sessions, and detaches at the
+end of the test. A test of starting, stopping, port search or detaching starts
+a service of its own.
+
 No test writes into the repository's own vault: the station log, the subagent
 capture files and the capture state are write-guarded, and a test that reaches
 one fails at teardown. A project directory with no `.compass` makes the vault
@@ -18,6 +26,7 @@ the real vault.
 """
 
 import os
+import secrets
 import shutil
 import sys
 import tempfile
@@ -119,3 +128,56 @@ def real_vault_guard(monkeypatch):
     yield blocked
     if blocked:
         pytest.fail("test wrote into the repository's real vault: " + "; ".join(blocked))
+
+
+class SharedReviewService:
+    """The run's one `reviewserve.Service`. It binds on the first `attach` and
+    never idles out; `close` ends it."""
+
+    def __init__(self, home):
+        self.home = Path(home)
+        self.service = None
+
+    def is_running(self):
+        service = self.service
+        return service is not None and not service.stopped and service.thread.is_alive()
+
+    def attach(self, compass_vault):
+        """Serve the project whose `.compass` folder is `compass_vault`: the
+        service answers for that vault with the secret its `serve.json` holds,
+        or a new one, and keeps no page session of an earlier test."""
+        import reviewserve
+
+        if not self.is_running():
+            self.service = reviewserve.Service(self.home, port=0, idle_seconds=None)
+            self.service.start()
+        service = self.service
+        held = reviewserve.read_info(compass_vault)
+        secret = held["secret"] if held else secrets.token_urlsafe(32)
+        with service.lock:
+            service.vault = Path(compass_vault)
+            service.secret = secret
+            service.pages = {}
+        reviewserve.write_info(compass_vault, {"port": service.port, "pid": os.getpid(), "secret": secret})
+        return service
+
+    def release(self):
+        """Point the service back at its own folder, so no later request reaches
+        the project of a finished test."""
+        service = self.service
+        if service is None:
+            return
+        with service.lock:
+            service.vault = self.home
+            service.pages = {}
+
+    def close(self):
+        if self.service is not None:
+            self.service.stop()
+
+
+@pytest.fixture(scope="session")
+def shared_review_service(tmp_path_factory):
+    shared = SharedReviewService(tmp_path_factory.mktemp("review-service"))
+    yield shared
+    shared.close()

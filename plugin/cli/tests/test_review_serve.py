@@ -123,6 +123,8 @@ import time
 import unittest
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
@@ -370,8 +372,20 @@ class ServeProject(NotesProject):
     def module(self):
         return importlib.import_module("reviewserve")
 
-    def serve(self, vault=None, **options):
-        """A service in this process on a port nothing holds."""
+    shared_review_service = None
+
+    @pytest.fixture(autouse=True)
+    def _use_shared_review_service(self, shared_review_service):
+        self.shared_review_service = shared_review_service
+
+    def serve(self, vault=None, own=False, **options):
+        """A service in this process: the run's shared one answering for this
+        project, or, for a test of the service itself (`own`, another vault or
+        service options), a new one on a port nothing holds."""
+        if self.shared_review_service is not None and not own and vault is None and not options:
+            service = self.shared_review_service.attach(self.vault)
+            self.addCleanup(self.shared_review_service.release)
+            return service
         service = self.module().Service(vault or self.vault, port=free_start_port(1), **options)
         service.start()
         self.addCleanup(service.stop)
