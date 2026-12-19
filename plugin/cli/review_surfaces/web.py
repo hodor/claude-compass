@@ -424,6 +424,7 @@ BAR_SCRIPT = r"""
   }
   var banner = document.querySelector(".review-state");
   var band = document.querySelector(".review-band");
+  var bandOn = !!band;
   var pollDelay = 3000;
   var lastBar = null;
   var movable = false;
@@ -460,10 +461,24 @@ BAR_SCRIPT = r"""
       banner.appendChild(link);
     }
   }
-  function showBand(seen) {
-    if (band && seen.state !== "working" && seen.state !== "preparing") {
+  function syncBand(seen) {
+    var works = seen.state === "working" || seen.state === "preparing";
+    if (works && !bandOn) {
+      if (!band && document.createElement) {
+        band = document.createElement("div");
+        band.setAttribute("class", "review-band");
+        band.setAttribute("role", "status");
+        var words = document.createElement("span");
+        words.textContent = "Compass is working";
+        band.appendChild(words);
+      }
+      if (band && document.body.insertBefore) {
+        document.body.insertBefore(band, document.body.firstChild);
+        bandOn = true;
+      }
+    } else if (!works && bandOn) {
       if (band.remove) band.remove(); else band.hidden = true;
-      band = null;
+      bandOn = false;
     }
   }
   function moveTo(next) {
@@ -484,7 +499,7 @@ BAR_SCRIPT = r"""
         doneNote.textContent = "";
       }
       showBanner(seen);
-      showBand(seen);
+      syncBand(seen);
       if (seen.state === "ready" && seen.next && movable) { moveTo(seen.next); return; }
       if (seen.state === "working" || seen.state === "preparing") {
         movable = true;
