@@ -47,7 +47,7 @@ PLAN_ICON_WORDS = {
     "review", "view", "waiting on you", "approved", "needs changes", "note",
     "needs research", "just an idea", "done", "current", "ready",
     "waiting on another task", "intent only", "good", "bad", "resolved",
-    "passed", "warning", "failed", "info", "minimize",
+    "passed", "warning", "failed", "info", "minimize", "select",
     "open in your Markdown editor", "previous slide", "next slide", "what changed",
 }
 PLAN_WORD_ONLY_WORDS = {

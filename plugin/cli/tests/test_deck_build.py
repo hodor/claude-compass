@@ -62,7 +62,8 @@ from .test_deck_check import (
 CLI_DIR = LAUNCHER.parent
 CARDS_PATH = ".compass/tmp/cards.json"
 SINCE_TITLE = "Since your last review"
-ICON_MEANINGS = ("note", "good", "bad", "needs research", "resolved", "minimize")
+ICON_MEANINGS = ("note", "good", "bad", "needs research", "resolved",
+                 "minimize", "select")
 TAGS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
         "iota", "kappa")
 GROUP_PARTS = ("question", "finding", "constraint")
