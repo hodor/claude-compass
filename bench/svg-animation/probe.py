@@ -452,10 +452,12 @@ def column(key, label, instance, x=0, smil=False):
         'stroke="%s" stroke-dasharray="6 5"/>' % BORDER,
         moving("card", 'data-role="card"', card_inner),
     ]
+    clip = "clip-%s-%s" % (key, instance)
     return ('<svg x="%d" y="0" width="%d" height="%d" viewBox="0 0 %d %d" '
-            'data-cand="%s" data-inst="%s">%s</svg>' % (
+            'data-cand="%s" data-inst="%s"><clipPath id="%s"><rect width="%d" '
+            'height="%d"/></clipPath><g clip-path="url(#%s)">%s</g></svg>' % (
                 x, COLUMN_W, COLUMN_H, COLUMN_W, COLUMN_H, key, instance,
-                "".join(parts)))
+                clip, COLUMN_W, COLUMN_H, clip, "".join(parts)))
 
 
 def labels_for(records):
