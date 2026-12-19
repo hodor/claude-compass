@@ -43,7 +43,6 @@ a review starts the service when none answers and opens the review's address.
 """
 
 import html
-import os
 import json
 import posixpath
 import re
@@ -845,8 +844,6 @@ def _is_console_browser(browser):
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
     such as a server or a container, or with only a text-mode browser."""
-    if os.environ.get("COMPASS_NO_LAUNCH"):
-        return None
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
