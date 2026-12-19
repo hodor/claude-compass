@@ -1,8 +1,9 @@
-"""Pixel-art Compass character: four design variants on a 16x16 grid.
+"""Pixel-art Compass character: design variants on a 16x16 grid.
 
 Each variant is a round compass case with a face and a needle, drawn pixel by
-pixel into a 16x16 grid of palette letters ('.' is clear). A variant has three
-looks:
+pixel into a 16x16 grid of palette letters ('.' is clear). The four designs
+are Pocket, Hiker, Hub and Walker; the Hiker also comes with four other faces
+and as a simple Hiker with five faces. A variant has three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -17,7 +18,8 @@ Commands (run from the repository root):
 
   python bench/compass-character/draw.py record    write the Markdown record
   python bench/compass-character/draw.py cards     write the card list
-  python bench/compass-character/draw.py build     card list, then the page
+  python bench/compass-character/draw.py build [--since <commit>]
+                                                   card list, then the page
   python bench/compass-character/draw.py preview <out.html>
                                                    every look at 1x, 4x, 8x
 """
@@ -48,6 +50,7 @@ SPIN_SECONDS = 1.2
 WOBBLE_HEADINGS = [0, 30, -30, 15, -15, 0, 0, 0]
 WOBBLE_SECONDS = 1.6
 HUB = 8.0
+SIMPLE_FWD, SIMPLE_BACK = 2.8, 1.6
 
 PALETTE = {
     "o": "#0b1118",   # outline and face ink
@@ -308,6 +311,105 @@ def _hiker_face(face):
     return draw_look
 
 
+
+# ----- the simple Hiker: a plain case, a short needle and faces kept clear of it
+
+def _simple_dial():
+    """The simple Hiker's dial: a one-colour blue ring around a plain dark
+    dial, with one red north mark on the ring."""
+    under = Canvas()
+    under.disk(8, 8, 7.2, "b")
+    under.disk(8, 8, 6.0, "d")
+    under.put([(7, 1), (8, 1)], "r")
+    return under
+
+
+def _simple_layers(face):
+    """A simple Hiker look builder. The eyes and brows sit on rows 3 to 5 and
+    the mouth on rows 11 and 12; the short needle turns around the hub between
+    them without touching either. The hub is drawn apart from the face."""
+    def draw_look(look):
+        face_canvas, over = Canvas(), Canvas()
+        face(look, face_canvas)
+        over.put([(x, y) for y in range(GRID) for x in range(GRID)
+                  if face_canvas.get(x, y) != "."], "w")
+        for y in range(GRID):
+            for x in range(GRID):
+                if face_canvas.get(x, y) != ".":
+                    over.rows[y][x] = face_canvas.get(x, y)
+        over.fill(7, 7, 8, 8, "w")
+        return {"under": _simple_dial(), "over": over, "face": face_canvas,
+                "fwd": SIMPLE_FWD, "back": SIMPLE_BACK, "tail": "b"}
+    return draw_look
+
+
+def _simple_face_hiker(look, over):
+    """Square eyes and a short mouth."""
+    if look == "done":
+        over.put(eyes_arc(4, 11, 4), "w")
+        over.put([(5, 11), (6, 12), (7, 12), (8, 12), (9, 12), (10, 11)], "w")
+        return
+    over.fill(4, 4, 5, 5, "w")
+    over.fill(10, 4, 11, 5, "w")
+    if look == "working":
+        over.put([(7, 11), (8, 11)], "w")
+    else:
+        over.put([(4, 3), (5, 3), (10, 3), (11, 3)], "w")
+        over.put([(7, 11), (8, 11), (7, 12), (8, 12)], "w")
+
+
+def _simple_face_dots(look, over):
+    """Tall dot eyes and a round mouth."""
+    over.put([(5, 4), (5, 5), (10, 4), (10, 5)], "w")
+    if look == "done":
+        over.put([(5, 11), (6, 12), (7, 12), (8, 12), (9, 12), (10, 11)], "w")
+        return
+    over.put([(7, 11), (8, 11), (7, 12), (8, 12)], "w")
+    if look == "waiting":
+        over.put([(4, 3), (5, 3), (6, 3), (9, 3), (10, 3), (11, 3)], "w")
+
+
+def _simple_face_cat(look, over):
+    """Wide eyes and a cat mouth."""
+    mouth = [(5, 11), (6, 12), (7, 11), (8, 11), (9, 12), (10, 11)]
+    if look == "done":
+        over.put(both([(3, 5), (4, 4), (5, 4)]), "w")
+        over.put(mouth, "w")
+        return
+    over.fill(3, 4, 5, 5, "w")
+    over.fill(10, 4, 12, 5, "w")
+    over.put(mouth, "w")
+    if look == "waiting":
+        over.put([(3, 3), (4, 3), (5, 3)], "w")
+
+
+def _simple_face_sleepy(look, over):
+    """Arc eyes and a flat mouth."""
+    over.put(both([(4, 4), (5, 5), (6, 4)]), "w")
+    if look == "done":
+        over.put([(6, 11), (7, 12), (8, 12), (9, 11)], "w")
+        return
+    over.put([(x, 11) for x in range(6, 10)], "w")
+    if look == "waiting":
+        over.put([(x, 3) for x in (4, 5, 6, 9, 10, 11)], "w")
+
+
+def _simple_face_shine(look, over):
+    """Big square eyes with a dark glint and a grin."""
+    over.fill(3, 4, 5, 5, "w")
+    over.fill(10, 4, 12, 5, "w")
+    over.put([(5, 4), (10, 4)], "d")
+    if look == "working":
+        over.put([(x, 11) for x in range(6, 10)], "w")
+        over.put([(7, 12), (8, 12)], "w")
+    elif look == "done":
+        over.put([(x, 11) for x in range(5, 11)], "w")
+        over.put([(x, 12) for x in range(6, 10)], "w")
+    else:
+        over.put([(x, 11) for x in range(6, 10)], "w")
+        over.put([(x, 3) for x in (3, 4, 5, 10, 11, 12)], "w")
+
+
 def _hub(look):
     """Green compass whose hub is the face: a cream head sits on top of a
     long needle, so only the point and the tail show around it."""
@@ -376,11 +478,24 @@ VARIANTS = {
               "draw": _hiker_face(_face_shine)},
     "hub": {"name": "Hub", "short": "Hub", "draw": _hub},
     "walker": {"name": "Walker", "short": "Walker", "draw": _walker},
+    "simple": {"name": "Simple Hiker", "short": "Simple Hiker",
+               "draw": _simple_layers(_simple_face_hiker)},
+    "simple_dots": {"name": "Simple Dots", "short": "Simple Dots",
+                    "draw": _simple_layers(_simple_face_dots)},
+    "simple_cat": {"name": "Simple Cat", "short": "Simple Cat",
+                   "draw": _simple_layers(_simple_face_cat)},
+    "simple_sleepy": {"name": "Simple Sleepy", "short": "Simple Sleepy",
+                      "draw": _simple_layers(_simple_face_sleepy)},
+    "simple_shine": {"name": "Simple Shine", "short": "Simple Shine",
+                     "draw": _simple_layers(_simple_face_shine)},
 }
 # The four designs, then the Hiker with its four other faces.
 VARIANT_ORDER = ("pocket", "hiker", "hub", "walker")
 FACE_ORDER = ("dots", "cat", "sleepy", "shine")
 ALL_ORDER = ("pocket", "hiker") + FACE_ORDER + ("hub", "walker")
+# The simple Hiker with its four other faces, in the same order as the Hiker.
+SIMPLE_ORDER = ("simple", "simple_dots", "simple_cat", "simple_sleepy",
+                "simple_shine")
 
 
 def parts(variant, look):
@@ -581,11 +696,44 @@ def choice_picture():
             'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
 
 
+def simple_picture():
+    """The original Hiker beside the five simple faces: a column for each, the
+    three looks at 8x one under another, and the three looks at 1x below."""
+    order = ("hiker",) + SIMPLE_ORDER
+    cell, label_w, big, strip = 136, 112, 128, 40
+    top = 8
+    width = label_w + cell * len(order)
+    height = top + 3 * (big + 8) + strip + 38
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
+    for r, look in enumerate(LOOKS):
+        parts_.append(_text(label_w - 12, top + r * (big + 8) + big // 2 + 5,
+                            LOOK_NAMES[look], anchor="end"))
+    parts_.append(_text(label_w - 12, top + 3 * (big + 8) + 26, "1x",
+                        anchor="end"))
+    for c, variant in enumerate(order):
+        left = label_w + c * cell + (cell - big) // 2
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, left,
+                                       top + r * (big + 8), 8))
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, left + 8 + r * 40,
+                                       top + 3 * (big + 8) + 12, 1))
+        parts_.append(_text(label_w + c * cell + cell / 2, height - 14,
+                            VARIANTS[variant]["name"] if variant != "hiker"
+                            else "Hiker", size=14))
+    return ('<svg id="pic-simple" role="img" aria-label="The original Hiker and '
+            'the five simple Hiker faces, three looks each, at 8x and 1x" '
+            'viewBox="0 0 %d %d"><title>The original Hiker beside the five '
+            'simple faces</title>%s</svg>' % (width, height, "".join(parts_)))
+
+
 def preview_page():
     """A page that draws every look of every variant at true pixel sizes:
     1x (16 px), 4x and 8x, on the page's dark colours."""
     rows = []
-    for variant in ALL_ORDER:
+    for variant in ALL_ORDER + SIMPLE_ORDER:
         cells = []
         for look in LOOKS:
             sizes = "".join(
@@ -664,6 +812,27 @@ SECTIONS = {
     ],
 }
 
+SIMPLE_LINES = [
+    "The Hiker's blue case and dark dial with far less drawn on them: one "
+    "blue ring with no outline and no shade, a plain dial with no tick marks, "
+    "one red north mark and a short needle. It uses five colours where the "
+    "Hiker uses seven.",
+    "The eyes and brows sit above the needle and the mouth sits below it, so "
+    "the needle turns around the hub and never touches either at any heading.",
+    "Five faces: the Hiker's own, Dots, Cat, Sleepy and Shine, each redrawn "
+    "to match. Working: the needle spins. Done: the needle points north and "
+    "the face smiles. Waiting: the needle wobbles and the brows lift.",
+]
+
+SIMPLE_ASK = "A simpler Hiker body keeps the face readable at 16 px."
+
+SIMPLE_RECOMMENDED = "Simple Shine"
+
+SIMPLE_CHOICE_NOTE = ("Simple Shine is the simple face to pick: at the "
+                      "smallest size its wide eyes and wide grin are the "
+                      "two shapes that still read, and the needle stays "
+                      "clear of both.")
+
 NOTE_N1 = ("The Hiker keeps its colour scheme and gains alternative "
            "eyes and mouths.")
 
@@ -693,9 +862,9 @@ def record_text(commit="", branch=""):
         "created: %s" % TODAY,
         "updated: %s" % TODAY,
         'summary: "Four original pixel-art compass characters and four other '
-        'faces for the Hiker on a 16 by 16 grid, each with a working, a done '
-        'and a waiting look drawn in plain SVG animation; you pick the one '
-        'the review pages use"',
+        'faces for the Hiker on a 16 by 16 grid, plus a simple Hiker with five '
+        'faces, each with a working, a done and a waiting look drawn in plain '
+        'SVG animation; you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
         'git_commit: "%s"' % commit,
         'author: "builder agent"',
@@ -719,27 +888,37 @@ def record_text(commit="", branch=""):
         lines += ["- %s" % line for line in SECTIONS[key]]
         cites[key] = "%d-%d" % (first, len(lines))
         lines.append("")
+    lines.append("## Simple Hiker")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in SIMPLE_LINES]
+    cites["simple"] = "%d-%d" % (first, len(lines))
+    lines.append("")
     lines += [
         "## Question",
-        "- Which of the eight characters should Compass use on the review "
-        "pages?",
+        "- Which character should Compass use on the review pages?",
         "- Hub keeps its face clear at the smallest size, because the needle "
         "sits behind the face and a bare point shows around it.",
         "- Walker is the closest to a mascot with arms and feet; its face is "
         "the smallest of the four designs.",
         "- %s" % FACE_NOTE,
+        "- %s" % SIMPLE_CHOICE_NOTE,
         "",
     ]
-    cites["choice"] = "%d-%d" % (len(lines) - 4, len(lines) - 1)
+    cites["choice"] = "%d-%d" % (len(lines) - 5, len(lines) - 1)
     lines += [
         "## Decisions from the review",
         "- Hiker faces: %s" % NOTE_N1,
         "- The Hiker keeps its blue case, dark dial, red north mark and "
         "needle. Four faces were added that change only the eyes and mouth: "
         "Dots, Cat, Sleepy and Shine.",
+        "- Simple Hiker: %s" % SIMPLE_ASK,
+        "- The simple Hiker keeps the Hiker's colours and draws far "
+        "less: one blue ring, a plain dial, one red north mark and a short "
+        "needle that never crosses the face. All five faces were redrawn in "
+        "it.",
         "",
     ]
-    cites["decisions"] = "%d-%d" % (len(lines) - 2, len(lines) - 1)
+    cites["decisions"] = "%d-%d" % (len(lines) - 4, len(lines) - 1)
     return "\n".join(lines), cites
 
 
@@ -747,6 +926,9 @@ def read_cites():
     """The cited lines of the record as it is written now."""
     return record_text()[1]
 
+
+SIMPLE_HEADLINE = ("The simple Hiker keeps the colours and draws far less, so "
+                   "the face stays clear.")
 
 HEADLINES = {
     "pocket": "Pocket is a gold pocket compass with a crown and cheeks.",
@@ -806,18 +988,36 @@ def cards(cites):
             "lines": cites[key],
         })
     out.append({
+        "id": "c-simple-hiker", "part": "finding",
+        "headline": SIMPLE_HEADLINE,
+        "picture": simple_picture(),
+        "text": [
+            {"label": "What was done",
+             "text": "Drew a simpler Hiker with five faces and set it beside "
+                     "the original Hiker, each in three looks at 8x and 1x."},
+            {"label": "What was found",
+             "text": " ".join(SIMPLE_LINES)},
+            {"label": "Why it matters to this project",
+             "text": "At 16 pixels the Hiker's needle crossed the eyes and "
+                     "mouth and the case spent pixels on rim and shade. The "
+                     "simple Hiker leaves those pixels to the face."},
+        ],
+        "lines": cites["simple"],
+    })
+    out.append({
         "id": "q-choice", "part": "question",
-        "headline": "Which of the eight characters should Compass use on the "
-                    "review pages?",
+        "headline": "Which character should Compass use on the review pages?",
         "picture": choice_picture(),
-        "choices": [VARIANTS[key]["short"] for key in ALL_ORDER] + ["None"],
-        "recommended": "Shine",
+        "choices": [VARIANTS[key]["short"]
+                    for key in ALL_ORDER + SIMPLE_ORDER] + ["None"],
+        "recommended": SIMPLE_RECOMMENDED,
         "text": ["Hub keeps its face clear at the smallest size, because the "
                  "needle sits behind the face and a bare point shows around "
                  "it.",
                  "Walker is the closest to a mascot with arms and feet; its "
                  "face is the smallest of the four designs.",
                  FACE_NOTE,
+                 SIMPLE_CHOICE_NOTE,
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
     })
@@ -856,9 +1056,13 @@ def _compass(*args):
                           timeout=300)
 
 
-def build_page():
-    """Build the review page from the committed record, then check it."""
-    built = _compass("deck", "build", str(write_cards()))
+def build_page(since=None):
+    """Build the review page from the committed record, then check it. With
+    `since`, the page lists what changed since that commit."""
+    args = ["deck", "build", str(write_cards())]
+    if since:
+        args += ["--since", since]
+    built = _compass(*args)
     out = built.stdout.decode("utf-8", errors="replace")
     if built.returncode != 0:
         raise RuntimeError("deck build failed:\n%s%s" % (
@@ -876,8 +1080,9 @@ def main(argv=None):
         print(RECORD)
     elif command == "cards":
         print(write_cards())
-    elif command == "build":
-        out, code = build_page()
+    elif command == "build" and (len(argv) == 1 or (
+            len(argv) == 3 and argv[1] == "--since")):
+        out, code = build_page(argv[2] if len(argv) == 3 else None)
         print(out)
         return code
     elif command == "preview" and len(argv) == 2:

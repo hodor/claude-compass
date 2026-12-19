@@ -60,7 +60,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
     assert len(draw.VARIANT_ORDER) == 4 and len(draw.FACE_ORDER) == 4
     assert len(draw.ALL_ORDER) == 8
     assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
-        draw.FACE_ORDER) == set(draw.VARIANTS)
+        draw.FACE_ORDER)
+    assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -280,13 +281,17 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
-    assert ids[1:-1] == ["c-%s" % v for v in draw.ALL_ORDER]
+    assert ids[1:-1] == ["c-%s" % v for v in draw.ALL_ORDER] + [
+        "c-simple-hiker"]
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert listing[-1]["recommended"] in choices
-    assert all(len(c.split()) == 1 for c in choices)
-    assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in draw.ALL_ORDER]
+    assert all(len(c.split()) <= 2 for c in choices)
+    assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in
+                            draw.ALL_ORDER + draw.SIMPLE_ORDER]
+    assert listing[-1]["recommended"] in {
+        draw.VARIANTS[v]["short"] for v in draw.SIMPLE_ORDER}
 
 
 def test_the_page_keeps_every_card_id_it_was_first_sent_with():
@@ -308,7 +313,9 @@ def test_record_cites_lines_that_hold_the_words_it_describes():
     for variant in draw.ALL_ORDER:
         assert any(s in cited(variant) for s in draw.SECTIONS[variant])
     assert "Done" in cited("looks")
-    assert cited("choice").startswith("- Which of the eight characters")
+    assert cited("choice").startswith("- Which character should Compass")
+    assert any(s in cited("simple") for s in draw.SIMPLE_LINES)
+    assert draw.SIMPLE_ASK in cited("decisions")
     assert "Shine is the Hiker face to pick" in cited("choice")
     assert draw.NOTE_N1 in cited("decisions")
     assert "Decisions from the review" in lines[
@@ -322,7 +329,7 @@ def test_record_cites_lines_that_hold_the_words_it_describes():
 def test_source_and_record_carry_no_em_or_en_dash():
     source = (DRAW_DIR / "draw.py").read_text(encoding="utf-8")
     record = draw.record_text()[0]
-    page = draw.preview_page() + draw.grid_picture()
+    page = draw.preview_page() + draw.grid_picture() + draw.simple_picture()
     for text in (source, record, page):
         assert "\u2014" not in text and "\u2013" not in text
 
@@ -419,3 +426,124 @@ def test_a_hiker_face_done_look_smiles_and_keeps_the_needle_north(face):
     smile = [(x, y) for x, y in face_pixels(face, "done") if y >= 10]
     assert len({x for x, _ in smile}) >= 4, "the smile spans four columns"
     assert any(y >= 11 for _, y in smile)
+
+
+# ----- the simple Hiker: a plain case, a short needle, faces clear of it
+
+SIMPLE_COMBOS = [(v, look) for v in draw.SIMPLE_ORDER for look in draw.LOOKS]
+SIMPLE_FRAMES = sorted(set(draw.SPIN_HEADINGS) | set(draw.WOBBLE_HEADINGS)
+                       | set(draw.LOOK_HEADING.values()))
+
+
+def pixel_set(canvas):
+    return {(x, y) for y in range(16) for x in range(16)
+            if canvas.get(x, y) != "."}
+
+
+def coloured(rows):
+    return sum(char != "." for row in rows for char in row)
+
+
+@pytest.mark.parametrize("variant,look", SIMPLE_COMBOS)
+def test_a_simple_sprite_is_16_by_16_and_uses_only_the_palette(variant, look):
+    for heading in HEADINGS:
+        rows = draw.sprite(variant, look, heading)
+        assert len(rows) == 16 and all(len(row) == 16 for row in rows)
+        assert set("".join(rows)) <= set(draw.PALETTE) | {"."}
+
+
+def test_the_simple_hiker_has_five_distinct_faces_in_every_look():
+    assert len(draw.SIMPLE_ORDER) == 5
+    assert set(draw.SIMPLE_ORDER) <= set(draw.VARIANTS)
+    assert not set(draw.SIMPLE_ORDER) & set(draw.ALL_ORDER)
+    for look in draw.LOOKS:
+        sprites = {tuple(draw.sprite(v, look, 0)) for v in draw.SIMPLE_ORDER}
+        assert len(sprites) == 5, look
+
+
+@pytest.mark.parametrize("variant", draw.SIMPLE_ORDER)
+def test_the_simple_looks_differ_pairwise(variant):
+    for look_a in draw.LOOKS:
+        for look_b in draw.LOOKS:
+            if look_a < look_b:
+                assert (draw.sprite(variant, look_a, 0)
+                        != draw.sprite(variant, look_b, 0)), (look_a, look_b)
+
+
+@pytest.mark.parametrize("variant", draw.SIMPLE_ORDER)
+def test_the_simple_done_look_points_the_needle_north(variant):
+    tip = letters(draw.sprite(variant, "done"), "n")
+    assert tip and {x for x, _ in tip} <= {7, 8}
+    assert max(y for _, y in tip) <= 8
+
+
+@pytest.mark.parametrize("variant,look", SIMPLE_COMBOS)
+def test_the_simple_needle_never_overlaps_an_eye_brow_or_mouth_pixel(
+        variant, look):
+    layers = draw.parts(variant, look)
+    face = pixel_set(layers["face"])
+    assert face, "the face draws something"
+    headings = set(SIMPLE_FRAMES) | set(range(0, 360, 5))
+    for heading in headings:
+        tip, tail = draw.needle_pixels(heading, layers["fwd"], layers["back"])
+        assert not (tip | tail) & face, (variant, look, heading)
+
+
+@pytest.mark.parametrize("variant,look", SIMPLE_COMBOS)
+def test_the_simple_face_sits_above_and_below_the_hub(variant, look):
+    face = pixel_set(draw.parts(variant, look)["face"])
+    assert all(y <= 5 or y >= 11 for _, y in face)
+    assert any(y <= 5 for _, y in face) and any(y >= 11 for _, y in face)
+
+
+@pytest.mark.parametrize("variant,look", SIMPLE_COMBOS)
+def test_the_simple_body_keeps_one_ring_colour_a_plain_dial_and_one_north_mark(
+        variant, look):
+    under = draw.parts(variant, look)["under"]
+    assert set("".join(under.lines())) == {".", "b", "d", "r"}
+    assert len(letters(under.lines(), "r")) == 2
+    assert {x for x, _ in letters(under.lines(), "r")} == {7, 8}
+
+
+@pytest.mark.parametrize("variant", draw.SIMPLE_ORDER)
+def test_the_simple_waiting_look_lifts_brows_above_the_eyes(variant):
+    brows = pixel_set(draw.parts(variant, "waiting")["face"])
+    working = pixel_set(draw.parts(variant, "working")["face"])
+    assert {p for p in brows - working if p[1] <= 3}
+
+
+@pytest.mark.parametrize("look", draw.LOOKS)
+def test_the_simple_body_uses_fewer_pixels_and_colours_than_the_hiker(look):
+    hiker = draw.sprite("hiker", look, 0)
+    simple = draw.sprite("simple", look, 0)
+    assert coloured(simple) < coloured(hiker)
+    assert len(set("".join(simple)) - {"."}) < len(set("".join(hiker)) - {"."})
+    simple_body = draw.parts("simple", look)["under"].lines()
+    hiker_body = draw.parts("hiker", look)["under"].lines()
+    assert coloured(simple_body) < coloured(hiker_body)
+
+
+@pytest.mark.parametrize("variant", draw.SIMPLE_ORDER)
+def test_the_simple_working_look_spins_and_waiting_wobbles_in_smil(variant):
+    working = draw.sprite_group(variant, "working")
+    assert working.count('attributeName="opacity"') >= 24
+    assert "<script" not in working
+    waiting = draw.sprite_group(variant, "waiting")
+    assert waiting.count("data-heading=") == len(set(
+        h % 360 for h in draw.WOBBLE_HEADINGS))
+
+
+def test_the_simple_picture_shows_the_hiker_and_five_faces_at_8x_and_1x():
+    picture = draw.simple_picture()
+    assert picture.count("scale(8)") == 18 and picture.count("scale(1)") >= 18
+    for variant in ("hiker",) + draw.SIMPLE_ORDER:
+        assert 'data-variant="%s"' % variant in picture
+    assert all(len(w.split()) <= 3 for w in text_runs(picture))
+    assert "shape-rendering" in picture
+
+
+def test_the_original_hiker_and_its_faces_are_unchanged_by_the_simple_body():
+    assert draw.VARIANT_ORDER == ("pocket", "hiker", "hub", "walker")
+    assert draw.FACE_ORDER == ("dots", "cat", "sleepy", "shine")
+    assert "".join(draw.sprite("hiker", "done")).count("B") > 0
+    assert len(draw.ALL_ORDER) == 8
