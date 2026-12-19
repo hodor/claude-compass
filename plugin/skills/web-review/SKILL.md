@@ -35,7 +35,7 @@ Card rules, each with its reason:
 
 - The first card is the overview. It says what the page shows and what the human decides, and it names every guess in the record.
 - Make each card stand alone. State what it is about and what it answers first: an answer shown without its question cannot be judged.
-- Write a guess as `[guess: the words]` in the card text. The page draws it as a marked Guess, so the human sees what you did not check.
+- Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
 - A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess. Each marked guess gets Right, Wrong and Not sure and its own text field, so the human answers where the question stands.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
