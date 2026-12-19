@@ -2317,6 +2317,15 @@ describe("layer: the tour", () => {
     assert.equal(stepShown(working), null);
   });
 
+  it("names the tour's closing button End tour, so no button but the bar's reads Done", () => {
+    /** Adversarial where: the tour's button reads Done, a word reserved for finishing the review, so a
+     *  person (or a test of the bar) takes ending the tour for finishing the review. */
+    const ctx = startLayer({ options: tourSaved(null, []) });
+    finishRound(ctx);
+    assert.ok(hasButton(ctx, /^End tour$/), "no End tour button");
+    assert.ok(!hasButton(ctx, /^Done$/), "a button reads Done");
+  });
+
   it("moves between steps with Back and Next and ends with Done", () => {
     /** Adversarial where: Next skips a step or stays on the slide of the last one, Back is missing, the
      *  step text stays in the previous note, or Done leaves the tour on the page. */
@@ -2330,7 +2339,7 @@ describe("layer: the tour", () => {
     assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"]);
     assert.equal(ctx.currentSlide, "s2");
     buttonNamed(ctx, /^Next$/).click();
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(stepShown(ctx), null);
   });
 
@@ -2356,7 +2365,7 @@ describe("layer: the tour", () => {
     const ctx = startLayer({ options: tourSaved(null, []) });
     finishRound(ctx);
     buttonNamed(ctx, /^Next$/).click();
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     ctx.layer.receive({ type: "status", status: DONE });
     ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
     ctx.layer.receive({ type: "status", status: DONE });
@@ -3448,7 +3457,7 @@ describe("layer adversarial: the tour", () => {
     const nextEl = kit.descendants(ctx.doc.body).find((e) => e.localName === "button" && e.textContent === "Next");
     nextEl.dispatchEvent({ type: "click", bubbles: true });
     assert.equal(label(ctx), "2/2");
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(label(ctx), null);
   });
 
@@ -3459,7 +3468,7 @@ describe("layer adversarial: the tour", () => {
     assert.ok(!hasButton(ctx, /^Next$/));
     assert.ok(isOff(buttonNamed(ctx, /^Back$/)));
     assert.equal(ctx.currentSlide, "s2");
-    buttonNamed(ctx, /^Done$/).click();
+    buttonNamed(ctx, /^End tour$/).click();
     assert.equal(label(ctx), null);
   });
 

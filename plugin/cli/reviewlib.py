@@ -165,8 +165,8 @@ handed on after it closes, by the next waiter.
   null, `text` a string, `about` the words of the question or guess answered and
   `at` an ISO time. The page's surface writes an answer whole each time, through
   `save_answer`; a write of notes, a draft or a send leaves `answers` as it is.
-- Widgets: the notes file of a page also holds `widgets`, `{"<type>:<id>":
-  {"record", "at"}}`, the whole record each widget of the page last saved, written
+- Widgets: the notes file of a page also holds `widgets`, `{"[<type>, <id>]":
+  {"record", "at"}}` (the key a JSON list of the type and the id), the whole record each widget of the page last saved, written
   through `save_widget` and read with `held_widgets`. A widget record whose id is
   an answer of the page is also written as that answer, so `answers` stays the
   source of the sends.
@@ -2068,7 +2068,7 @@ def save_answer(request_path, index, answer_id, choice, text, about=""):
 
 def save_widget(request_path, index, record):
     """Store a widget's record whole in the notes file of the document at
-    `index`, under `widgets` keyed `<type>:<id>`: `{"record", "at"}`. `record`
+    `index`, under `widgets` keyed by the JSON list `[type, id]`: `{"record", "at"}`. `record`
     is the data the widget's `save()` gave: a `type` and an `id`, each a
     non-blank string, and its other fields as JSON. A later record of the same
     type and id replaces the earlier one; the notes, answers and draft stay as
@@ -2080,12 +2080,16 @@ def save_widget(request_path, index, record):
         json.dumps(record)
     except (TypeError, ValueError):
         raise NotesError("a widget record is JSON data")
-    key = f"{record['type']}:{record['id']}"
+    key = json.dumps([record["type"], record["id"]], ensure_ascii=False, separators=(",", ":"))
     stamp = datetime.now(timezone.utc).isoformat()
 
     def change(body):
         held = body.get("widgets")
         widgets = held if isinstance(held, dict) else {}
+        old = widgets.get(f"{record['type']}:{record['id']}")
+        if isinstance(old, dict) and isinstance(old.get("record"), dict) and (
+                old["record"].get("type"), old["record"].get("id")) == (record["type"], record["id"]):
+            del widgets[f"{record['type']}:{record['id']}"]
         widgets[key] = {"record": record, "at": stamp}
         body["widgets"] = widgets
 

@@ -21,7 +21,7 @@
 //   choice   { id, options, picked, text }   a pick between pictures, texts or videos, and a text field
 //   waiting  { id, choice, text }            a point waiting on you with its status choices
 //   verdict  { id, choice, text }            the bar's verdict: approve or changes, and a note
-//   done     { id, done }                    the Done control
+//   done     { id, done }                    the finish control
 
 (function (root, factory) {
   const builtIns = factory();
@@ -346,7 +346,7 @@
       element.addEventListener("click", () => change({ done: true }));
       return { root: element, adopted: true, sync() {} };
     }
-    const b = make(doc, "button", "cw-done", "Done");
+    const b = make(doc, "button", "cw-done", "Finish review");
     b.setAttribute("type", "button");
     b.setAttribute("data-widget", DONE.name);
     b.addEventListener("click", () => {

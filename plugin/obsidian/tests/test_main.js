@@ -11045,3 +11045,38 @@ test("page: the frame holds the widgets file after the layer, and a missing widg
     assert.equal(doc.includes(WIDGETS_MARK), false);
   });
 });
+
+// Adversarial where: the add-on drops a widget message (an answer or choice pick is never written),
+// writes it where the page does not read it on reload, keys two records whose type and id join to
+// the same text under one key, or never answers the layer's rev so the field says Saving for good.
+test("page: a widget message is written to the notes file, read back at boot and answered with its rev", async (t) => {
+  const record = { type: "choice", id: "c-q", options: [{ id: "opt-a", kind: "text", text: "A" }], picked: "opt-a", text: "because" };
+  const keyOf = (r) => JSON.stringify([r.type, r.id]);
+  await t.test("a widget record is stored whole and the layer is told saved", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record, rev: 7 });
+    await pgUntil(() => pgSavedRevs(frame).length, "saved");
+    assert.deepEqual(pgSavedRevs(frame), [7]);
+    assert.deepEqual(pgRead(app).widgets[keyOf(record)].record, record);
+  });
+  await t.test("the frame of a notes file that holds a record boots with it", async () => {
+    const seeded = pgSeed(pgBody([], { widgets: { [keyOf(record)]: { record, at: "2026-01-01T00:00:00Z" }, bad: "x", worse: { at: "y" } } }));
+    const { frame } = await pgOpen(seeded);
+    const state = JSON.parse(/<script type="application\/json" id="compass-notes-state">([\s\S]*?)<\/script>/.exec(pgDoc(frame))[1]);
+    assert.deepEqual(state.saved.widgets, [record]);
+  });
+  await t.test("two records whose type and id join to the same text are both kept", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record: { type: "a:b", id: "c", n: 1 }, rev: 1 });
+    await pgFromFrame(frame, { type: "widget", record: { type: "a", id: "b:c", n: 2 }, rev: 2 });
+    await pgUntil(() => pgSavedRevs(frame).length >= 2, "both saved");
+    assert.deepEqual(Object.values(pgRead(app).widgets).map((e) => e.record.n).sort(), [1, 2]);
+  });
+  await t.test("a record with no id writes no widget", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, { type: "widget", record: { type: "choice" }, rev: 1 });
+    await pgQuiet();
+    assert.equal(app.store.has(PG_NOTES), false);
+    assert.deepEqual(pgSavedRevs(frame), []);
+  });
+});

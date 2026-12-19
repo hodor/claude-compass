@@ -104,8 +104,10 @@ def _picture(value, where):
     return value
 
 
-def _option_line(option, where):
-    """The `option:` line of one option: a JSON object on one line."""
+def _check_option(option, where):
+    """Raises ValueError unless `option` is one the card file can hold: an object
+    with an id, a kind of picture, text or video, its src or text, and an optional
+    label, all strings."""
     if not isinstance(option, dict) or option.get("kind") not in OPTION_KINDS:
         raise ValueError("%s: an option is not an object of kind picture, "
                          "text or video" % where)
@@ -117,6 +119,11 @@ def _option_line(option, where):
     if not set(option) <= {"id", "kind", "src", "text", "label"} or not all(
             isinstance(v, str) for v in option.values()):
         raise ValueError("%s: an option holds a field that is not text" % where)
+
+
+def _option_line(option, where):
+    """The `option:` line of one option: a JSON object on one line."""
+    _check_option(option, where)
     return "option: " + json.dumps(option, ensure_ascii=False,
                                    separators=(",", ":"))
 
@@ -273,7 +280,12 @@ class _CardReader:
             if name == "choice":
                 card.setdefault("choices", []).append(value)
             elif name == "option":
-                card.setdefault("options", []).append(json.loads(value))
+                try:
+                    option = json.loads(value)
+                except ValueError:
+                    raise ValueError("an option line is not JSON: %s" % value)
+                _check_option(option, "an option line")
+                card.setdefault("options", []).append(option)
             elif name == "source":
                 address, _, label = value.partition(" ")
                 card["sources"].append({"label": label, "href": address})

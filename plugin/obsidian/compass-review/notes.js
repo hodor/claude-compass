@@ -1111,11 +1111,11 @@
     const tourLabel = el("span", "cn-tour-label");
     const tourBack = button("Back", () => stepTour(-1));
     const tourNext = button("Next", () => stepTour(1));
-    const tourDone = button("Done", () => endTour());
+    const tourEnd = button("End tour", () => endTour());
     tourBar.appendChild(tourLabel);
     tourBar.appendChild(tourBack);
     tourBar.appendChild(tourNext);
-    tourBar.appendChild(tourDone);
+    tourBar.appendChild(tourEnd);
 
     for (const child of [styleEl, surface, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
@@ -1311,6 +1311,9 @@
         if (declared.includes("picked")) record.picked = typeof have.choice === "string" ? have.choice : null;
         if (declared.includes("text") && typeof have.text === "string") record.text = have.text;
       }
+      // A pick the card no longer offers is no pick.
+      if (declared.includes("picked") && Array.isArray(record.options) && record.picked !== null && record.picked !== undefined &&
+          !record.options.some((o) => isObject(o) && o.id === record.picked)) record.picked = null;
       return { record, stored: !!have || !!savedWidget(type, id) };
     }
 

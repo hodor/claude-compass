@@ -1126,6 +1126,30 @@ def _guess_answer_id(card_id, number):
     return "%s.g%d" % (card_id, number)
 
 
+def _answer_ids(card):
+    """The ids of the answers a card's page draws: the card's own id when it is
+    a question or lists options, and one for each marked guess."""
+    ids = [card["id"]] if card["part"] == "question" or card.get("options") else []
+    number = 0
+    for item in card.get("text", []):
+        for _ in _guesses_of(item):
+            number += 1
+            ids.append(_guess_answer_id(card["id"], number))
+    return ids
+
+
+def _check_answer_ids(cards):
+    """Refuses a document in which two answers on the page share an id, since the
+    review layer makes one widget for each id and would leave the second out."""
+    seen = {}
+    for card in cards:
+        for answer_id in _answer_ids(card):
+            if answer_id in seen:
+                raise DeckError("card %s: the answer id %s is also used by "
+                                "card %s" % (card["id"], answer_id, seen[answer_id]))
+            seen[answer_id] = card["id"]
+
+
 def _check_answers(parser, problems):
     """Every question card and every marked guess has an answer: a `fieldset`
     with `data-answer-id` holding a textarea with an accessible name."""
@@ -1597,8 +1621,16 @@ def _check_card_shape(card, position):
     options = card.get("options")
     if options is not None:
         _check_options(options, where)
+        if choices is not None:
+            raise DeckError("%s: a card lists choices or options, not both"
+                            % where)
     recommended = card.get("recommended")
-    if recommended is not None and recommended not in (
+    if options is not None:
+        offered = [o["id"] for o in options]
+        if recommended is not None and recommended not in offered:
+            raise DeckError("%s: recommended is not one of the card's "
+                            "options" % where)
+    elif recommended is not None and recommended not in (
             choices or QUESTION_CHOICES):
         raise DeckError("%s: recommended is not one of the card's choices"
                         % where)
@@ -1838,7 +1870,7 @@ def _render_options(card):
     options = card["options"]
     return _render_answer(
         card["id"], card["headline"], "Pick one", [o["id"] for o in options],
-        (), None, options=options)
+        (), card.get("recommended"), options=options)
 
 
 def _render_answer(answer_id, about, legend, choices, defaults,
@@ -2176,6 +2208,7 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
     live = None if previous is None else {
         c["id"] for c in previous.get("cards", []) if "id" in c}
     used = _assign_ids(cards, known, live)
+    _check_answer_ids(cards)
 
     difference = None
     if since is not None:

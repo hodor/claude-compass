@@ -185,7 +185,7 @@ HOST_SCRIPT = r"""
           showNotice(lost(response.status));
           return response.ok ? response.json() : null;
         }).then(function (answer) {
-          if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer")) deliver(answer);
+          if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer" || message.type === "widget")) deliver(answer);
         });
       }).catch(function () {
         showNotice(true);

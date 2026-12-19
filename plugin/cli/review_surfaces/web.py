@@ -103,6 +103,7 @@ def script_text(source):
 
 
 _TYPES_SEEN = {}
+_TYPES_TIMEOUT_S = 5
 _TYPES_PROBE = """
 const dir = process.argv[1];
 const layer = require(dir + "/notes.js");
@@ -115,7 +116,8 @@ process.stdout.write(JSON.stringify(registry.types()));
 def registry_types():
     """The widget types the layer's registry holds once the built-in widgets are
     registered, asked of the registry itself by running the layer under Node.
-    `None` when Node is missing or the run fails."""
+    `None` when Node is missing or the run fails; a failed run is remembered for
+    the same files, so a slow or broken Node is not started again."""
     try:
         stamp = tuple(p.stat().st_mtime_ns for p in (LAYER_DIR / "notes.js", LAYER_DIR / "widgets" / "index.js"))
     except OSError:
@@ -127,12 +129,12 @@ def registry_types():
         return None
     try:
         done = subprocess.run([node, "-e", _TYPES_PROBE, str(LAYER_DIR)], capture_output=True,
-                              text=True, encoding="utf-8", timeout=20)
+                              text=True, encoding="utf-8", timeout=_TYPES_TIMEOUT_S)
         names = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        names = None
     if not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
-        return None
+        names = None
     _TYPES_SEEN[stamp] = names
     return names
 
