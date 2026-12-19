@@ -387,7 +387,10 @@ def spawn_browser(executable, profile):
                                     | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         options["start_new_session"] = True
-    return subprocess.Popen(command, **options).pid
+    try:
+        return subprocess.Popen(command, **options).pid
+    except OSError as error:
+        raise ShotError(f"could not start {executable}: {error}") from error
 
 
 def read_version(port):

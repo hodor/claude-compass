@@ -1052,6 +1052,43 @@ def test_starting_the_browser_clears_the_port_file_of_a_former_one(
     assert not (profile / shotlib.PORT_FILE).exists()
 
 
+def test_a_browser_that_cannot_be_started_is_a_shot_error(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+
+    def refuse_popen(*args, **kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
+    with pytest.raises(shotlib.ShotError) as caught:
+        shotlib.spawn_browser(Path("chrome.exe"), tmp_path / "profile")
+    assert "chrome.exe" in str(caught.value)
+    assert "Access is denied" in str(caught.value)
+
+
+def test_a_browser_that_cannot_be_started_exits_the_script_with_one_line(
+        tmp_path, monkeypatch, capsys):
+    from commands import code
+
+    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    monkeypatch.setenv("COMPASS_HOME", str(tmp_path / "home"))
+    fake = tmp_path / "chrome.exe"
+    fake.write_bytes(b"")
+    monkeypatch.setenv("COMPASS_SHOT_BROWSER", str(fake))
+
+    def refuse_popen(*args, **kwargs):
+        raise FileNotFoundError(2, "not found")
+
+    monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
+    out_png = tmp_path / "a.png"
+    exit_code = code.run(["-c", "from compassapi import shot\n"
+                          f"shot.take('http://x/', {str(out_png)!r})"])
+    err = capsys.readouterr().err
+    assert exit_code == 1
+    assert err.count("\n") == 1 and "could not start" in err
+    assert not err.startswith("compass code: OSError")
+
+
 def test_the_launch_guard_stops_the_browser_and_records_the_start(
         tmp_path, monkeypatch):
     record = tmp_path / "launches.txt"

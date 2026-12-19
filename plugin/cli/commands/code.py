@@ -116,7 +116,7 @@ def run(args):
         if stop.code is None or stop.code == 0:
             return 0
         if isinstance(stop.code, int):
-            return stop.code
+            return 1  # exit 2 would block a vault write, so any failure is 1
         return _fail(str(stop.code))
     except SyntaxError as error:
         return _fail(f"SyntaxError: {error.msg} ({error.filename}, line "

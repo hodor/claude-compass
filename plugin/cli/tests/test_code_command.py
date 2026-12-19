@@ -131,11 +131,23 @@ def test_a_syntax_error_is_one_line(capsys):
 
 
 def test_sys_exit_in_a_script_sets_the_exit_code(capsys):
-    assert run_code(["-c", "import sys; sys.exit(3)"], capsys)[0] == 3
+    assert run_code(["-c", "import sys; sys.exit(1)"], capsys)[0] == 1
     assert run_code(["-c", "import sys; sys.exit(0)"], capsys)[0] == 0
     exit_code, _, err = run_code(["-c", "import sys; sys.exit('stop now')"],
                                  capsys)
     assert exit_code == 1 and err == "compass code: stop now\n"
+
+
+@pytest.mark.parametrize("status", [2, 3, 7, 127, 255, 256, -1])
+def test_a_script_never_exits_with_a_status_other_than_0_or_1(
+        status, capsys):
+    """Exit 2 blocks a vault write in a hook, so a failing script is 1."""
+    assert run_code(["-c", f"import sys; sys.exit({status})"], capsys)[0] == 1
+
+
+def test_a_launched_script_that_exits_2_ends_the_process_with_1(tmp_path):
+    done = run_launcher(["code", "-c", "import sys; sys.exit(2)"], tmp_path)
+    assert done.returncode == 1
 
 
 def test_a_missing_script_file_is_one_line_with_the_usage(capsys, tmp_path):
@@ -274,6 +286,13 @@ def test_code_is_the_one_added_command_and_shot_is_not_registered():
     assert "shot" not in names and "stop-shot" not in names
     assert len(names) == len(set(names))
     assert len(names) <= COMMANDS_BEFORE_CODE + 1
+
+
+def test_the_registered_help_describes_imports_not_an_api_object():
+    text = dict(maincli.COMMAND_SPECS)["code"]
+    assert "compassapi" in text
+    assert "--list" in text and "--where" in text
+    assert "`api`" not in text and "ready object" not in text
 
 
 def test_the_shot_command_is_refused_as_unknown(capsys):
