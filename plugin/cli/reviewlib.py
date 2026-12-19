@@ -11,7 +11,8 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `session`, the id of the session that asked (empty when unknown); and
   `project`, the name of the folder holding the vault. `return` asks the
   surface to step aside after the verdict, set when it did not have focus
-  as the request was made. `commit` is the full sha of the git HEAD the
+  as the request was made. `revision` is `true` when an earlier review listed
+  a document of the request, and absent otherwise. `commit` is the full sha of the git HEAD the
   request was sent at; the changes made during the review are everything that
   differs from it. A document git ignores has no commit of its own, so its
   request still records HEAD and its report simply differs from it in nothing.
@@ -126,7 +127,9 @@ handed on after it closes, by the next waiter.
   "of", "after_send"}`, `step` and `of` being integers or null and
   `after_send` the number of the newest send taken when the status was
   written. `tour` is a list of `{"note", "text"}` steps, each naming a note
-  and holding one or two sentences, and `tour_seen` the highest tour round
+  and holding one or two sentences, `tour_stored` true once
+  `compass review --tour` stored the tour of this review (a tour seeded from an
+  earlier review leaves it absent), and `tour_seen` the highest tour round
   the human has seen. A note is open when it is
   neither resolved nor deleted and its last message is the human's.
   Every write is whole: a temporary file, then a rename. A file that is not
@@ -576,17 +579,15 @@ def _listed_paths(request, compass_vault):
     return found
 
 
-def carried_notes(compass_vault, paths, before=None):
-    """`[(review id, notes)]`, one per path of `paths`, from the newest earlier
-    review that lists that document: its notes that are not deleted, each with
-    all its messages, kind, resolved flag and anchor, plus `carried_from`
-    naming that review. A document no earlier review lists, or whose earlier
-    review holds no notes, gets `(None, [])`. `before` is a request id: only
-    requests stamped before it count; with None every request in the folder
-    counts. The files read are left as they are."""
+def _earlier_bodies(compass_vault, paths, before=None):
+    """`[(review id, notes body or None)]`, one per path of `paths`, from the
+    newest earlier review that lists that document; `(None, None)` when no
+    earlier review lists it. `before` is a request id: only requests stamped
+    before it count; with None every request in the folder counts. The files
+    read are left as they are."""
     directory = review_dir(compass_vault)
     wanted = [Path(p).resolve() for p in paths]
-    found = [(None, [])] * len(wanted)
+    found = [(None, None)] * len(wanted)
     if not directory.is_dir():
         return found
     limit = before[:STAMP] if before else None
@@ -605,10 +606,41 @@ def carried_notes(compass_vault, paths, before=None):
                 continue
             unplaced.discard(slot)
             body = _read_whole(notes_path(path, position)) if notes_path(path, position).exists() else None
-            kept = [n for n in (body["notes"] if body else [])
-                    if isinstance(n, dict) and isinstance(n.get("id"), str) and n.get("deleted") is not True]
-            found[slot] = (earlier["id"], [{**copy.deepcopy(n), "carried_from": earlier["id"]} for n in kept])
+            found[slot] = (earlier["id"], body)
     return found
+
+
+def _kept_notes(body):
+    """The notes of a notes body that are not deleted."""
+    return [n for n in (body["notes"] if body else [])
+            if isinstance(n, dict) and isinstance(n.get("id"), str) and n.get("deleted") is not True]
+
+
+def carried_notes(compass_vault, paths, before=None):
+    """`[(review id, notes, tour)]`, one per path of `paths`, from the newest
+    earlier review that lists that document: its notes that are not deleted,
+    each with all its messages, kind, resolved flag and anchor, plus
+    `carried_from` naming that review, and its tour steps that name a kept
+    note. A document no earlier review lists gets `(None, [], [])`; one an
+    earlier review lists with no notes gets that review's id and no notes.
+    `before` is a request id: only requests stamped before it count; with None
+    every request in the folder counts. The files read are left as they are."""
+    found = []
+    for rid, body in _earlier_bodies(compass_vault, paths, before):
+        kept = _kept_notes(body)
+        ids = {n["id"] for n in kept}
+        tour = body.get("tour") if body else None
+        steps = [{"note": t["note"], "text": t["text"]} for t in (tour if isinstance(tour, list) else [])
+                 if isinstance(t, dict) and t.get("note") in ids and isinstance(t.get("text"), str)]
+        found.append((rid, [{**copy.deepcopy(n), "carried_from": rid} for n in kept], steps))
+    return found
+
+
+def is_revision(request_path):
+    """Whether the request at `request_path` was written for a document an
+    earlier review listed (its `"revision": true`)."""
+    request = read_json(request_path)
+    return request is not None and request.get("revision") is True
 
 
 def _unique_note_ids(notes):
@@ -632,12 +664,14 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     relative to `root`, recording the git `commit` it was sent at; return
     `(request, request_path)`. `documents`, a list of `(path, why)` starting
     with `document`, makes it a request for several files that also carries
-    `files`, `session` and `project`. Non-empty `changes` (bytes, see
+    `files`, `session` and `project`. A request for a document an earlier
+    review listed also carries `"revision": true`. Non-empty `changes` (bytes, see
     `changes_record`) is saved beside the request, ahead of it. `revisable`
     writes `"revisable": true`, keeping the review open after every document
     is answered. Each document an earlier review listed starts with that
-    review's notes for it (`carried_notes`); the notes files are written whole
-    before the request file, so no page sees the review without them.
+    review's notes and tour for it (`carried_notes`); the notes files are
+    written whole before the request file, so no page sees the review without
+    them.
     `carried`, a `carried_notes` result taken before an older review was
     withdrawn, is used in place of a fresh lookup."""
     rid = new_id()
@@ -657,13 +691,16 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     listed = request_files(request)
     if carried is None:
         carried = carried_notes(compass_vault, [p for p, _ in documents] if documents else [document], before=rid)
+    if any(earlier is not None for earlier, _, _ in carried[:len(listed)]):
+        request["revision"] = True
     seeded = []
     try:
-        for position, (_, notes) in enumerate(carried[:len(listed)]):
+        for position, (_, notes, tour) in enumerate(carried[:len(listed)]):
             if notes:
                 target = notes_path(path, position)
                 _write_new(target, {"id": rid, "index": position, "file": listed[position],
-                                    "notes": _unique_note_ids(notes), "draft": "", "status": None, "tour": []})
+                                    "notes": _unique_note_ids(notes), "draft": "", "status": None,
+                                    "tour": copy.deepcopy(tour)})
                 seeded.append(target)
         if changes:
             _write_atomic(record, changes)
@@ -1571,6 +1608,12 @@ def working_text(request_path):
     return text.strip() if isinstance(text, str) else ""
 
 
+def _has_notes(files):
+    """Whether any notes file of `files`, `[(index, path)]`, holds a note that
+    is not deleted, the anchor a tour step needs."""
+    return any(_kept_notes(read_notes(path)) for _, path in files)
+
+
 def set_progress(request_path, state, text, step=None, of=None):
     """Store Compass's status in every notes file of the review; a review with
     no notes file yet takes it, in `<id>.progress.json`, only once a document
@@ -1584,6 +1627,12 @@ def set_progress(request_path, state, text, step=None, of=None):
         request = read_json(request_path)
         if request is None or not changed_positions(request_path, request):
             raise NotesError("this review has no notes file yet")
+    elif state == "done" and is_revision(request_path) and _has_notes(files) and not any(
+            (read_notes(path) or {}).get("tour_stored") is True for _, path in files):
+        raise NotesError(
+            "this review revises a document an earlier review listed, and no tour is stored for it: write one tour "
+            "step for each change, naming what changed and why, add a step saying what stayed the same, "
+            "then store it with `compass review --tour <id> <steps.json>` before reporting done")
     status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path)}
     if files:
         _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
@@ -1621,7 +1670,8 @@ def set_tour(request_path, steps):
         if len(_sentences(step["text"])) > TOUR_STEP_SENTENCES:
             raise NotesError(f"tour step {number} has more than {TOUR_STEP_SENTENCES} sentences")
         clean.append({"note": step["note"], "text": step["text"].strip()})
-    _change_all([(path, lambda body, mine=[step for step in clean if owner[step["note"]] == path]: body.update(tour=mine))
+    _change_all([(path, lambda body, mine=[step for step in clean if owner[step["note"]] == path]:
+                  body.update(tour=mine, tour_stored=True))
                  for _, path in files])
 
 

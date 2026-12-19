@@ -113,10 +113,13 @@ in `<id>.progress.json` for a review with no notes file whose human asked for
 changes, whose closed page then says Compass is preparing the next version;
 `--tour <id> <steps.json>` stores the steps, a JSON list of `{"note", "text"}`,
 refusing the whole tour when a step runs past two sentences or names no note;
+a new review of a document an earlier review listed starts with that review's
+tour, which a stored tour replaces, and `--progress <id> done` on such a review
+is refused until a tour is stored for it;
 `--propose-move <id> <note> <card-id>` asks in the note whether it should move,
 leaving its anchor. Each exits 0 when written and 1, with a message on stderr
 and nothing changed, for an unknown review or note, a state other than
-working or done, or a refused tour.
+working or done, a refused tour, or done on a revision with no tour stored.
 
 A new review of a document still unanswered in a several-document review
 moves only that document: `<id>.moved.<i>` marks it settled there, and the
