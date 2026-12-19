@@ -39,6 +39,8 @@
 //                      new note, message, answer or send
 //   options.widgets    a list of { type, factory }: widgets registered with their declared types
 //                      (boot passes the page's CompassWidgets)
+//   host.ackFinished  true when the host keeps the page drawn after the review finished: the layer then posts
+//                      { type: "finished-seen" } once the finished words are closed
 //   options.character  the character module (character.js; boot passes the page's CompassCharacter): the
 //                      layer draws the character in the look of the review's state and gives it its words
 //
@@ -951,6 +953,7 @@
     let finished = options.finished === true;
     let character = null;
     let spoken = null;
+    let finishedSaid = false;
     const dismissed = new Set();
 
     function post(message) {
@@ -2004,6 +2007,20 @@
       figure.setAttribute("data-side", spot.x + spot.w / 2 < win.innerWidth / 2 ? "left" : "right");
     }
 
+    function characterChanged() {
+      placeCharacter();
+      acknowledgeFinished();
+    }
+
+    // A host that keeps the page drawn until the finished words are read hears when they are closed.
+    function acknowledgeFinished() {
+      if (!finishedSaid || !character || !host || host.ackFinished !== true || typeof host.post !== "function") return;
+      const words = character.el.querySelector(".cn-character-message");
+      if (words && !words.hidden) return;
+      finishedSaid = false;
+      host.post({ type: "finished-seen" });
+    }
+
     function speak(words) {
       if (character) character.say(words);
     }
@@ -2719,6 +2736,7 @@
         finish();
         if (words) {
           spoken = null;
+          finishedSaid = true;
           speak(words);
         }
       } else if (message.type === "saved") {
@@ -2773,7 +2791,7 @@
     }
     if (options.character && typeof options.character.create === "function") {
       try {
-        character = options.character.create({ doc, root: layerEl, look: characterLook(), onChange: placeCharacter });
+        character = options.character.create({ doc, root: layerEl, look: characterLook(), onChange: characterChanged });
       } catch (e) {
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] the character was not drawn", e);
       }

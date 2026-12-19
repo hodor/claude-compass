@@ -367,6 +367,9 @@ const RELOAD_RETRY_MS = 2000;
 // so the instance the reload loaded knows it too.
 const RELOAD_MARK = "compassReviewReloadedFor";
 const RECHECK_MS = 5000;
+// How long a closed review's card and page stay in the panel so the page can say what it took,
+// unless the page reports that its message was closed first.
+const FINISHED_HOLD_MS = 6000;
 // A revisable review closes this long after its newest answer or revision.
 const REVISE_MS = 24 * 3600 * 1000;
 // The characters of a request file name that hold its timestamp.
@@ -2231,6 +2234,7 @@ function scriptSafe(source) {
 function bootInFrame() {
   if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
   CompassNotes.boot({
+    ackFinished: true,
     post: function (message) {
       try {
         parent.postMessage(message, "*");
@@ -2274,6 +2278,7 @@ function pageDocument(pageText, layerSource, state) {
 class CompassReview extends Plugin {
   async onload() {
     this.startupReady = false;
+    this.finishedHoldMs = FINISHED_HOLD_MS;
     this.reviewWrites = new Set();
     this.reviewWriteErrors = new Map();
     // Review state a previous instance of this plugin saved before reloading itself,
@@ -3362,16 +3367,27 @@ class CompassReview extends Plugin {
   }
 
   // Removes a review from the pending reviews. Its pages that are still drawn are
-  // told once that the review is finished, so each says what it took.
+  // told once that the review is finished, and the review stays pending until a
+  // page reports its message closed or `finishedHoldMs` pass, so each page can say
+  // what it took. A review with no drawn page leaves at once.
   dropReview(id) {
     const entry = this.pending.get(id);
-    if (entry) {
-      for (const rec of this.pages) {
-        if (rec.entry !== entry || !rec.frame || !rec.loaded || rec.finishedPosted) continue;
-        rec.finishedPosted = true;
-        this.post(rec, { type: "finished" });
+    if (!entry) return false;
+    if (!this.unloaded && entry.holdUntil === undefined) {
+      const drawn = [...this.pages].filter((rec) => rec.entry === entry && rec.frame && rec.loaded);
+      if (drawn.length > 0) {
+        entry.holdUntil = Date.now() + this.finishedHoldMs;
+        for (const rec of drawn) this.post(rec, { type: "finished" });
+        const timer = setTimeout(() => {
+          if (this.unloaded) return;
+          this.dropReview(id);
+          this.refresh();
+        }, this.finishedHoldMs);
+        if (timer && typeof timer.unref === "function") timer.unref();
+        return true;
       }
     }
+    if (entry.holdUntil !== undefined && !entry.finishedSeen && Date.now() < entry.holdUntil) return true;
     return this.pending.delete(id);
   }
 
@@ -3469,6 +3485,14 @@ class CompassReview extends Plugin {
       if (!source || !isPlain(data) || typeof data.type !== "string") return;
       const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
       if (!rec || !rec.entry) return;
+      if (data.type === "finished-seen") {
+        if (rec.entry.holdUntil !== undefined) {
+          rec.entry.finishedSeen = true;
+          this.dropReview(rec.entry.request.id);
+          this.refresh();
+        }
+        return;
+      }
       if (data.type === "notes") {
         if (!Array.isArray(data.notes)) return;
         const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");

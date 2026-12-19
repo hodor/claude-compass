@@ -9544,6 +9544,43 @@ describe("page adversarial: the page's own writes and Compass's side arrive in o
     }
   });
 
+  // Adversarial where: a closed review's card and page leave the panel in the same
+  // step the page is told, so the page never shows what it took; or the page stays
+  // for ever when its message is never closed; or closing the message does not let
+  // the review go.
+  test("page adversarial: a closed review stays in the panel until its message is closed or the hold ends", async (t) => {
+    await t.test("the page closes its message", async () => {
+      const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      await pgQuiet();
+      assert.ok(plugin.pending.has("1"), "the review stays while its page says what it took");
+      assert.ok(pgFrameIn(panelEl(app)), "the page is still drawn");
+      await plugin.recheck();
+      assert.ok(plugin.pending.has("1"), "a later recheck does not end the hold early");
+      await pgFromFrame(frame, { type: "finished-seen" });
+      await pgQuiet();
+      assert.equal(plugin.pending.has("1"), false, "the review leaves once its message was closed");
+      assert.equal(pgFrameIn(panelEl(app)), null, "and its page is dropped");
+    });
+    await t.test("the hold ends by itself", async () => {
+      const { app, plugin } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+      plugin.finishedHoldMs = 40;
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      assert.ok(plugin.pending.has("1"));
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(plugin.pending.has("1"), false, "the review leaves when the hold has passed");
+    });
+    await t.test("a page that is not drawn does not hold the review", async () => {
+      const { app, plugin } = await loaded({ ...reviewFiles("1", "docs/a.md"), "docs/a.md": "# A\n" });
+      await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      assert.equal(plugin.pending.has("1"), false);
+    });
+  });
+
   // Adversarial where: the add-on's own write is read back by the vault's modify
   // event or by the next poll and posted to the page as if Compass had written
   // it, so every save is followed by replies, a status or a tour the page has.
