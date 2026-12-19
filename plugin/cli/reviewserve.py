@@ -413,8 +413,14 @@ _RECORD_LOCKS_GUARD = threading.Lock()
 
 def get_record_lock(path):
     """The lock that serializes saves of the file `path` across every review
-    this service holds, keyed by the file's resolved path."""
-    key = os.path.normcase(str(path.resolve()))
+    this service holds. The key is the file's device and inode, so every hard
+    link name of one file shares a lock; a path that is not a file yet is keyed
+    by its resolved path."""
+    try:
+        stat = path.stat()
+        key = (stat.st_dev, stat.st_ino) if stat.st_ino else os.path.normcase(str(path.resolve()))
+    except OSError:
+        key = os.path.normcase(str(path.resolve()))
     with _RECORD_LOCKS_GUARD:
         return _RECORD_LOCKS.setdefault(key, threading.Lock())
 

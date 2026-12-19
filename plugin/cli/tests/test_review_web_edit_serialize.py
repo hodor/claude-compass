@@ -42,6 +42,20 @@ class RecordLocks(unittest.TestCase):
             self.assertNotEqual(id(reviewserve.get_record_lock(other)), locks.pop())
 
 
+    def test_two_hard_link_names_of_one_file_take_the_same_lock(self):
+        """Adversarial where: two names of one inode resolve to different paths
+        and get two locks, so saves through them are not serialized."""
+        with tempfile.TemporaryDirectory() as base:
+            record = Path(base) / "a.md"
+            twin = Path(base) / "twin.md"
+            record.write_bytes(b"x")
+            try:
+                os.link(record, twin)
+            except OSError:
+                self.skipTest("hard links are not available here")
+            self.assertIs(reviewserve.get_record_lock(record), reviewserve.get_record_lock(twin))
+
+
 class StagedSiblings(unittest.TestCase):
     def test_each_write_stages_a_sibling_of_its_own_name_and_a_refused_one_leaves_none(self):
         """Adversarial where: two saves stage one fixed name and overwrite each
