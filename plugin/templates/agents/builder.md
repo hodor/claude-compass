@@ -151,4 +151,4 @@ TASK-NNN ([[PLAN-NNN-name]] Phase N)
 - Improvising when the plan doesn't match. STOP and escalate.
 - Claiming the code works because you read it. Never claim anything about runtime behavior.
 - "Just one more small fix" outside the task scope.
-- Starting a browser for a screenshot. Take screenshots only with `compass shot <url-or-file> <out.png>`, which shares one headless browser; never launch Chrome or Edge yourself and never open a visible window.
+- Starting a browser for a screenshot. Take screenshots only with `compass shot <url-or-file> <out.png>`. Never launch Chrome or Edge yourself. Never open a visible window.

@@ -14,6 +14,7 @@ a recorded line when `COMPASS_NO_LAUNCH` is set.
 """
 
 import base64
+import errno
 import json
 import math
 import os
@@ -40,7 +41,7 @@ DEFAULT_WIDTH = 1400
 DEFAULT_HEIGHT = 900
 DEFAULT_WAIT_MS = 300
 
-BROWSER_NAMES = ("chrome", "msedge", "chromium")
+BROWSER_NAMES = ("chrome", "msedge", "microsoft-edge", "chromium")
 WINDOWS_BROWSERS = (
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
     "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
@@ -74,6 +75,8 @@ def get_lock_path(root):
 
 
 # ----- lock
+
+LOCK_BUSY = (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
 
 class FileLock:
     """An exclusive lock on one file, held until the block ends. Waits up to
@@ -110,7 +113,11 @@ class FileLock:
             try:
                 self._try()
                 return self
-            except OSError:
+            except OSError as error:
+                if error.errno not in LOCK_BUSY:
+                    self.handle.close()
+                    raise ShotError(f"cannot lock {self.path}: {error}") \
+                        from error
                 if time.time() >= deadline:
                     self.handle.close()
                     raise ShotError(
@@ -123,7 +130,6 @@ class FileLock:
             self._release()
         finally:
             self.handle.close()
-        return False
 
 
 # ----- state record
@@ -237,11 +243,17 @@ def find_free_port(start=DEFAULT_PORT, tries=PORT_TRIES):
     raise ShotError(f"no free port from {start} to {start + tries - 1}")
 
 
-def spawn_browser(executable, port, profile):
-    """Start the browser with no window and return its process id."""
-    if launchguard.blocked(f"shot headless browser {executable} port {port}"):
+def refuse_blocked_launch(what="shot headless browser"):
+    """Record the launch and raise `LaunchBlocked` when launches are turned
+    off by `COMPASS_NO_LAUNCH`."""
+    if launchguard.blocked(what):
         raise LaunchBlocked("launches are turned off (COMPASS_NO_LAUNCH); "
                             "no browser started")
+
+
+def spawn_browser(executable, port, profile):
+    """Start the browser with no window and return its process id."""
+    refuse_blocked_launch(f"shot headless browser {executable} port {port}")
     Path(profile).mkdir(parents=True, exist_ok=True)
     command = [str(executable), "--headless=new", "--disable-gpu",
                "--no-first-run", "--no-default-browser-check",
@@ -289,7 +301,9 @@ def ensure_browser(root, launch=None, executable=None):
         return state, False
     if state:
         discard(root, state)
-    launch = launch or spawn_browser
+    if launch is None:
+        refuse_blocked_launch()
+        launch = spawn_browser
     executable = executable or find_executable()
     port = find_free_port()
     pid = launch(executable, port, get_profile_path(root))

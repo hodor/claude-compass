@@ -7,6 +7,7 @@ liveness, termination and replacement are decided by the test.
 """
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import shotlib  # noqa: E402
 from commands import shot  # noqa: E402
 
 PNG = b"\x89PNG\r\n\x1a\nfake-image"
+LAUNCHER = Path(shotlib.__file__).resolve().parent / "compass"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -81,7 +83,8 @@ class FakeBrowser:
                         "webSocketDebuggerUrl":
                             f"ws://127.0.0.1:{outer.port}/devtools/browser/b"})
                 elif self.path == "/json/list":
-                    self._send_json([outer.describe(page) for page in outer.pages])
+                    self._send_json(
+                        [outer.describe(page) for page in outer.pages])
                 else:
                     self.send_error(404)
 
@@ -226,7 +229,7 @@ class World:
     def _handle_close(self, browser):
         self.procs.pop(browser.pid, None)
 
-    def shot(self, target="http://localhost/page", out=None, **options):
+    def take_shot(self, target="http://localhost/page", out=None, **options):
         out = out or self.root / "out.png"
         return shotlib.take_shot(target, out, root=self.root,
                                  launch=self.launch,
@@ -253,7 +256,7 @@ def world(tmp_path, monkeypatch):
 
 
 def test_first_call_starts_one_browser_and_writes_the_png(world):
-    result = world.shot(width=800, height=600, wait_ms=0)
+    result = world.take_shot(width=800, height=600, wait_ms=0)
     assert result["started"] is True
     assert Path(result["out"]).read_bytes() == PNG
     assert len(world.launches) == 1
@@ -268,12 +271,13 @@ def test_first_call_starts_one_browser_and_writes_the_png(world):
         "Runtime.evaluate", "Page.captureScreenshot"]
     assert browser.list_params("Emulation.setDeviceMetricsOverride")[0] == {
         "width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": False}
-    assert browser.list_params("Page.navigate")[0] == {"url": "http://localhost/page"}
+    assert browser.list_params("Page.navigate")[0] == {
+        "url": "http://localhost/page"}
 
 
 def test_second_call_reuses_the_same_browser_and_tab(world):
-    first = world.shot()
-    second = world.shot(target="http://localhost/other")
+    first = world.take_shot()
+    second = world.take_shot(target="http://localhost/other")
     assert second["started"] is False
     assert second["pid"] == first["pid"] and second["port"] == first["port"]
     assert len(world.launches) == 1
@@ -283,9 +287,9 @@ def test_second_call_reuses_the_same_browser_and_tab(world):
 
 
 def test_a_dead_process_is_replaced_by_a_new_browser(world):
-    first = world.shot()
+    first = world.take_shot()
     world.procs.pop(first["pid"])
-    second = world.shot()
+    second = world.take_shot()
     assert second["started"] is True
     assert second["pid"] != first["pid"]
     assert len(world.launches) == 2
@@ -293,27 +297,28 @@ def test_a_dead_process_is_replaced_by_a_new_browser(world):
 
 
 def test_a_silent_port_ends_the_old_browser_and_starts_a_new_one(world):
-    first = world.shot()
+    first = world.take_shot()
     world.browsers[0].shutdown()
-    second = world.shot()
+    second = world.take_shot()
     assert second["started"] is True
     assert world.terminated == [first["pid"]]
     assert world.read_state()["port"] == second["port"]
 
 
 def test_a_silent_port_leaves_a_process_that_is_not_a_browser_alone(world):
-    first = world.shot()
+    first = world.take_shot()
     world.procs[first["pid"]] = "notepad.exe"
     world.browsers[0].shutdown()
-    second = world.shot()
+    second = world.take_shot()
     assert second["started"] is True
     assert world.terminated == []
 
 
 def test_a_damaged_state_file_is_replaced(world):
     world.root.mkdir(parents=True)
-    shotlib.get_state_path(world.root).write_text("{not json", encoding="utf-8")
-    assert world.shot()["started"] is True
+    shotlib.get_state_path(world.root).write_text(
+        "{not json", encoding="utf-8")
+    assert world.take_shot()["started"] is True
 
 
 def test_a_state_file_missing_the_pid_counts_as_no_record(world):
@@ -321,33 +326,33 @@ def test_a_state_file_missing_the_pid_counts_as_no_record(world):
     shotlib.get_state_path(world.root).write_text(
         json.dumps({"port": 9999}), encoding="utf-8")
     assert shotlib.read_state(world.root) is None
-    assert world.shot()["started"] is True
+    assert world.take_shot()["started"] is True
 
 
 def test_a_browser_that_dies_during_the_capture_is_replaced_once(world):
-    world.shot()
+    world.take_shot()
     world.browsers[0].drop_next_socket = True
-    result = world.shot()
+    result = world.take_shot()
     assert result["started"] is True
     assert len(world.launches) == 2
     assert Path(result["out"]).read_bytes() == PNG
 
 
 def test_a_failure_after_a_fresh_start_is_reported_not_retried(world):
-    def broken_launch(executable, port, profile):
+    def launch_and_break(executable, port, profile):
         pid = world.launch(executable, port, profile)
         world.browsers[-1].drop_next_socket = True
         return pid
 
     with pytest.raises(cdplib.CdpError):
         shotlib.take_shot("http://localhost/", world.root / "o.png",
-                          root=world.root, launch=broken_launch,
+                          root=world.root, launch=launch_and_break,
                           executable=Path("fake-chrome"))
     assert len(world.launches) == 1
 
 
 def test_full_page_clips_to_the_content_height(world):
-    world.shot(full_page=True, height=900)
+    world.take_shot(full_page=True, height=900)
     params = world.browsers[0].list_params("Page.captureScreenshot")[0]
     assert params["captureBeyondViewport"] is True
     assert params["clip"] == {"x": 0, "y": 0, "width": 1400, "scale": 1,
@@ -355,86 +360,86 @@ def test_full_page_clips_to_the_content_height(world):
 
 
 def test_full_page_height_is_capped(world):
-    first = world.shot()
+    world.take_shot()
     world.browsers[0].page_height = 90000
-    world.shot(full_page=True)
-    clip = world.browsers[0].list_params("Page.captureScreenshot")[-1]["clip"]
-    assert clip["height"] == shotlib.MAX_PAGE_HEIGHT
-    assert first["started"] is True
+    world.take_shot(full_page=True)
+    captures = world.browsers[0].list_params("Page.captureScreenshot")
+    assert captures[-1]["clip"]["height"] == shotlib.MAX_PAGE_HEIGHT
 
 
 def test_full_page_never_clips_below_the_viewport(world):
-    world.shot()
+    world.take_shot()
     world.browsers[0].page_height = 100
-    world.shot(full_page=True, height=900)
+    world.take_shot(full_page=True, height=900)
     clip = world.browsers[0].list_params("Page.captureScreenshot")[-1]["clip"]
     assert clip["height"] == 900
 
 
 def test_a_plain_shot_sends_no_clip(world):
-    world.shot()
-    assert "clip" not in world.browsers[0].list_params("Page.captureScreenshot")[0]
+    world.take_shot()
+    params = world.browsers[0].list_params("Page.captureScreenshot")[0]
+    assert "clip" not in params
 
 
 def test_the_shot_waits_until_the_page_is_complete(world):
-    world.shot()
+    world.take_shot()
     world.browsers[0].loading_polls = 3
-    world.shot()
+    world.take_shot()
     evaluations = world.browsers[0].list_methods().count("Runtime.evaluate")
     assert evaluations == 1 + 4
 
 
 def test_wait_ms_pauses_before_the_capture(world):
-    world.shot(wait_ms=0)
+    world.take_shot(wait_ms=0)
     started = time.time()
-    world.shot(wait_ms=400)
+    world.take_shot(wait_ms=400)
     assert time.time() - started >= 0.4
 
 
 def test_a_navigation_error_names_the_url_and_writes_nothing(world):
     out = world.root / "bad.png"
     with pytest.raises(shotlib.ShotError) as caught:
-        world.shot(target="http://bad.invalid/", out=out)
+        world.take_shot(target="http://bad.invalid/", out=out)
     assert "bad.invalid" in str(caught.value)
     assert "ERR_NAME_NOT_RESOLVED" in str(caught.value)
     assert not out.exists()
 
 
 def test_a_browser_with_no_page_gets_one_blank_tab(world):
-    world.shot()
+    world.take_shot()
     world.browsers[0].pages.clear()
-    world.shot()
+    world.take_shot()
     assert world.browsers[0].opened == ["/json/new?about:blank"]
     assert world.read_state()["tab"] == "new0"
 
 
 def test_the_recorded_tab_is_preferred_over_the_first_page(world):
-    world.shot()
+    world.take_shot()
     browser = world.browsers[0]
     browser.pages.append({"id": "other", "type": "page"})
     browser.pages.insert(0, {"id": "first", "type": "page"})
     shotlib.write_state(world.root, {**world.read_state(), "tab": "other"})
-    world.shot()
+    world.take_shot()
     assert world.read_state()["tab"] == "other"
 
 
 def test_non_page_targets_are_never_picked(world):
-    world.shot()
+    world.take_shot()
     browser = world.browsers[0]
     browser.pages[:] = [{"id": "worker", "type": "service_worker"}]
-    world.shot()
+    world.take_shot()
     assert world.read_state()["tab"] == "new1"
 
 
 def test_two_calls_at_once_take_turns(world):
-    world.shot()
+    world.take_shot()
     browser = world.browsers[0]
     browser.navigate_seconds = 0.3
     errors = []
 
     def call(name):
         try:
-            world.shot(out=world.root / name)
+            world.take_shot(out=world.root / name)
         except Exception as error:  # pragma: no cover - reported below
             errors.append(error)
 
@@ -463,7 +468,7 @@ def test_the_lock_gives_up_after_its_timeout(tmp_path):
 
 
 def test_stop_closes_the_browser_and_clears_the_record(world):
-    result = world.shot()
+    result = world.take_shot()
     assert shotlib.stop(world.root) == result["pid"]
     assert "Browser.close" in world.browsers[0].list_methods()
     assert world.read_state() is None
@@ -474,8 +479,9 @@ def test_stop_without_a_browser_reports_none(world):
     assert shotlib.stop(world.root) is None
 
 
-def test_stop_ends_a_browser_that_ignores_the_close_command(world, monkeypatch):
-    result = world.shot()
+def test_stop_ends_a_browser_that_ignores_the_close_command(
+        world, monkeypatch):
+    result = world.take_shot()
     world.browsers[0].on_close = lambda browser: None
     monkeypatch.setattr(shotlib, "STOP_TIMEOUT", 0.3)
     assert shotlib.stop(world.root) == result["pid"]
@@ -483,8 +489,8 @@ def test_stop_ends_a_browser_that_ignores_the_close_command(world, monkeypatch):
     assert world.read_state() is None
 
 
-def test_stop_forgets_a_browser_whose_port_is_silent(world, monkeypatch):
-    result = world.shot()
+def test_stop_forgets_a_browser_whose_port_is_silent(world):
+    result = world.take_shot()
     world.browsers[0].shutdown()
     world.procs.pop(result["pid"])
     assert shotlib.stop(world.root) == result["pid"]
@@ -492,16 +498,16 @@ def test_stop_forgets_a_browser_whose_port_is_silent(world, monkeypatch):
 
 
 def test_a_call_after_stop_starts_a_new_browser(world):
-    world.shot()
+    world.take_shot()
     shotlib.stop(world.root)
-    assert world.shot()["started"] is True
+    assert world.take_shot()["started"] is True
     assert len(world.launches) == 2
 
 
 # ----- CDP client
 
 def test_socket_skips_events_and_returns_the_result(world):
-    world.shot()
+    world.take_shot()
     link = cdplib.Socket(world.browsers[0].describe(
         world.browsers[0].pages[0])["webSocketDebuggerUrl"])
     try:
@@ -512,7 +518,7 @@ def test_socket_skips_events_and_returns_the_result(world):
 
 
 def test_socket_raises_when_the_browser_answers_with_an_error(world):
-    world.shot()
+    world.take_shot()
     link = cdplib.Socket(world.browsers[0].describe(
         world.browsers[0].pages[0])["webSocketDebuggerUrl"])
     try:
@@ -524,9 +530,72 @@ def test_socket_raises_when_the_browser_answers_with_an_error(world):
 
 
 def test_http_json_raises_on_a_missing_path(world):
-    world.shot()
+    world.take_shot()
     with pytest.raises(cdplib.CdpError):
         cdplib.fetch_json(world.browsers[0].port, "/json/absent")
+
+
+def test_an_unreadable_answer_is_a_cdp_error(world):
+    world.take_shot()
+    browser = world.browsers[0]
+    original = browser.server.RequestHandlerClass.get_request
+
+    def answer_garbage(handler):
+        if handler.path == "/json/list":
+            handler.send_response(200)
+            handler.send_header("Content-Length", "5")
+            handler.end_headers()
+            handler.wfile.write(b"<html")
+        else:
+            original(handler)
+
+    browser.server.RequestHandlerClass.do_GET = answer_garbage
+    with pytest.raises(cdplib.CdpError) as caught:
+        cdplib.fetch_json(browser.port, "/json/list")
+    assert "unreadable" in str(caught.value)
+
+
+def test_a_refused_handshake_is_a_cdp_error():
+    class Refuse(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def get_request(self):
+            self.send_error(404)
+
+    Refuse.do_GET = Refuse.get_request
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Refuse)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(cdplib.CdpError):
+            cdplib.Socket(
+                f"ws://127.0.0.1:{server.server_address[1]}/devtools/x")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_unreachable_target_is_a_cdp_error():
+    holder = FakeBrowser()
+    port = holder.port
+    holder.shutdown()
+    with pytest.raises(cdplib.CdpError):
+        cdplib.Socket(f"ws://127.0.0.1:{port}/devtools/page/x")
+
+
+def test_a_lock_error_that_is_not_contention_fails_at_once(
+        tmp_path, monkeypatch):
+    def refuse(self):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(shotlib.FileLock, "_try", refuse)
+    started = time.time()
+    with pytest.raises(shotlib.ShotError) as caught:
+        with shotlib.FileLock(tmp_path / "shot.lock", timeout=30):
+            pass
+    assert time.time() - started < 5
+    assert "disk full" in str(caught.value)
 
 
 # ----- processes, browsers, ports
@@ -585,18 +654,19 @@ def test_no_browser_anywhere_is_an_error_naming_the_variable(monkeypatch):
     assert "COMPASS_SHOT_BROWSER" in str(caught.value)
 
 
-def test_the_browser_starts_headless_with_its_own_profile(tmp_path, monkeypatch):
+def test_the_browser_starts_headless_with_its_own_profile(
+        tmp_path, monkeypatch):
     monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
     started = []
 
     class FakeProcess:
         pid = 777
 
-    def popen(command, **options):
+    def record_popen(command, **options):
         started.append((command, options))
         return FakeProcess()
 
-    monkeypatch.setattr(shotlib.subprocess, "Popen", popen)
+    monkeypatch.setattr(shotlib.subprocess, "Popen", record_popen)
     pid = shotlib.spawn_browser(Path("chrome.exe"), 9444, tmp_path / "profile")
     assert pid == 777
     command, options = started[0]
@@ -614,10 +684,10 @@ def test_the_launch_guard_stops_the_browser_and_records_the_start(
     record = tmp_path / "launches.txt"
     monkeypatch.setenv("COMPASS_NO_LAUNCH", str(record))
 
-    def popen(*args, **kwargs):
+    def refuse_popen(*args, **kwargs):
         raise AssertionError("a browser was started")
 
-    monkeypatch.setattr(shotlib.subprocess, "Popen", popen)
+    monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
     with pytest.raises(shotlib.LaunchBlocked):
         shotlib.spawn_browser(Path("chrome.exe"), 9444, tmp_path / "profile")
     assert "shot headless browser" in record.read_text(encoding="utf-8")
@@ -637,17 +707,18 @@ def run_shot(args, capsys):
 def recorded(monkeypatch):
     calls = []
 
-    def fake_take_shot(target, out, **options):
+    def record_shot(target, out, **options):
         calls.append((target, out, options))
         return {"out": out, "bytes": 5, "pid": 42, "port": 9333,
                 "started": len(calls) == 1}
 
-    monkeypatch.setattr(shotlib, "take_shot", fake_take_shot)
+    monkeypatch.setattr(shotlib, "take_shot", record_shot)
     return calls
 
 
 def test_a_url_passes_through_with_the_default_size(recorded, capsys):
-    code, out, err = run_shot(["http://localhost:8770/r/1", "shot.png"], capsys)
+    code, out, err = run_shot(
+        ["http://localhost:8770/r/1", "shot.png"], capsys)
     assert code == 0, err
     target, written, options = recorded[0]
     assert target == "http://localhost:8770/r/1"
@@ -681,7 +752,8 @@ def test_a_file_path_becomes_a_file_url(recorded, capsys, tmp_path):
     assert recorded[0][0].startswith("file:///")
 
 
-def test_a_missing_file_is_an_error_and_takes_no_shot(recorded, capsys, tmp_path):
+def test_a_missing_file_is_an_error_and_takes_no_shot(
+        recorded, capsys, tmp_path):
     code, _, err = run_shot([str(tmp_path / "absent.html"), "a.png"], capsys)
     assert code == 1
     assert "absent.html" in err
@@ -724,16 +796,17 @@ def test_stop_reports_the_pid_or_that_none_runs(monkeypatch, capsys):
 
 
 def test_a_shot_error_exits_1_and_names_the_cause(monkeypatch, capsys):
-    def failing(*args, **kwargs):
+    def raise_shot_error(*args, **kwargs):
         raise shotlib.ShotError("no Chrome or Edge found")
 
-    monkeypatch.setattr(shotlib, "take_shot", failing)
+    monkeypatch.setattr(shotlib, "take_shot", raise_shot_error)
     code, out, err = run_shot(["http://x/", "a.png"], capsys)
     assert code == 1 and out == ""
     assert "no Chrome or Edge found" in err
 
 
-def test_with_launches_off_the_command_starts_nothing(tmp_path, monkeypatch, capsys):
+def test_with_launches_off_the_command_starts_nothing(
+        tmp_path, monkeypatch, capsys):
     record = tmp_path / "launches.txt"
     monkeypatch.setenv("COMPASS_NO_LAUNCH", str(record))
     monkeypatch.setenv("COMPASS_HOME", str(tmp_path / "home"))
@@ -741,10 +814,10 @@ def test_with_launches_off_the_command_starts_nothing(tmp_path, monkeypatch, cap
     fake.write_bytes(b"")
     monkeypatch.setenv("COMPASS_SHOT_BROWSER", str(fake))
 
-    def popen(*args, **kwargs):
+    def refuse_popen(*args, **kwargs):
         raise AssertionError("a browser was started")
 
-    monkeypatch.setattr(shotlib.subprocess, "Popen", popen)
+    monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
     out_png = tmp_path / "a.png"
     code, _, err = run_shot(["http://x/", str(out_png)], capsys)
     assert code == 1
@@ -754,8 +827,34 @@ def test_with_launches_off_the_command_starts_nothing(tmp_path, monkeypatch, cap
     assert shotlib.read_state(tmp_path / "home") is None
 
 
-def test_the_command_is_registered_with_the_cli():
+def test_the_launcher_reaches_the_shot_command(tmp_path):
     names = [name for name, _ in maincli.COMMAND_SPECS]
     assert "shot" in names
-    assert callable(shot.run)
-    assert "--stop" in shot.USAGE and "--full-page" in shot.USAGE
+    done = subprocess.run(
+        [sys.executable, str(LAUNCHER), "shot", "--help"], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+        env={**os.environ, "COMPASS_NO_LAUNCH": str(tmp_path / "l.txt")})
+    assert done.returncode == 0, done.stderr
+    assert "usage: compass shot" in done.stdout
+    assert "--stop" in done.stdout and "--full-page" in done.stdout
+
+
+def test_a_non_ascii_digit_is_not_a_whole_number(recorded, capsys):
+    code, _, err = run_shot(["http://x/", "a.png", "--width", "\u00b2"],
+                            capsys)
+    assert code == 1
+    assert "whole number" in err
+    assert recorded == []
+
+
+def test_a_missing_browser_does_not_hide_a_blocked_launch(
+        tmp_path, monkeypatch):
+    record = tmp_path / "launches.txt"
+    monkeypatch.setenv("COMPASS_NO_LAUNCH", str(record))
+    monkeypatch.delenv("COMPASS_SHOT_BROWSER", raising=False)
+    monkeypatch.setattr(shotlib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shotlib, "WINDOWS_BROWSERS", ())
+    with pytest.raises(shotlib.LaunchBlocked):
+        shotlib.take_shot("http://x/", tmp_path / "a.png",
+                          root=tmp_path / "home")
+    assert "shot headless browser" in record.read_text(encoding="utf-8")

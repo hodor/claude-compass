@@ -33,6 +33,9 @@ def fetch_json(port, path, method="GET", host="127.0.0.1"):
         if response.status != 200:
             raise CdpError(f"{method} {path} answered {response.status}")
         return json.loads(body.decode("utf-8"))
+    except (http.client.HTTPException, ValueError) as error:
+        raise CdpError(f"{method} {path} gave an unreadable answer: "
+                       f"{error}") from error
     finally:
         connection.close()
 
@@ -42,24 +45,38 @@ class Socket:
 
     def __init__(self, url):
         parts = urllib.parse.urlsplit(url)
-        self.sock = socket.create_connection((parts.hostname, parts.port),
-                                             timeout=CALL_TIMEOUT)
+        try:
+            self.sock = socket.create_connection(
+                (parts.hostname, parts.port), timeout=CALL_TIMEOUT)
+        except OSError as error:
+            raise CdpError(f"cannot reach DevTools at {url}: {error}") \
+                from error
+        try:
+            self._handshake(parts)
+        except BaseException:
+            self.sock.close()
+            raise
+        self.next_id = 0
+
+    def _handshake(self, parts):
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         request = (f"GET {path} HTTP/1.1\r\nHost: {parts.hostname}:"
                    f"{parts.port}\r\nUpgrade: websocket\r\n"
                    f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                    f"Sec-WebSocket-Version: 13\r\n\r\n")
-        self.sock.sendall(request.encode("ascii"))
+        self._send_raw(request.encode("ascii"))
         reply = b""
         while b"\r\n\r\n" not in reply:
-            chunk = self.sock.recv(1)
-            if not chunk:
-                raise CdpError("DevTools closed the connection")
-            reply += chunk
+            reply += self._read(1)
         if b" 101 " not in reply.split(b"\r\n")[0]:
             raise CdpError("DevTools refused the WebSocket connection")
-        self.next_id = 0
+
+    def _send_raw(self, data):
+        try:
+            self.sock.sendall(data)
+        except OSError as error:
+            raise CdpError(f"DevTools connection failed: {error}") from error
 
     def _read(self, count):
         data = b""
@@ -67,7 +84,8 @@ class Socket:
             try:
                 chunk = self.sock.recv(count - len(data))
             except OSError as error:
-                raise CdpError(f"DevTools connection failed: {error}")
+                raise CdpError(f"DevTools connection failed: "
+                               f"{error}") from error
             if not chunk:
                 raise CdpError("DevTools closed the connection")
             data += chunk
@@ -83,10 +101,7 @@ class Socket:
             header += bytes([0x80 | 127]) + struct.pack(">Q", len(body))
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
-        try:
-            self.sock.sendall(bytes(header) + mask + masked)
-        except OSError as error:
-            raise CdpError(f"DevTools connection failed: {error}")
+        self._send_raw(bytes(header) + mask + masked)
 
     def _read_message(self):
         """The next complete text message; pings are answered, a close
