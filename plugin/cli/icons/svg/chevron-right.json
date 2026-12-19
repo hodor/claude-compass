@@ -1,0 +1,20 @@
+{
+  "tags": [
+    "$group:direction-right",
+    "$group:navigation-next",
+    "next",
+    "more than",
+    "greater",
+    "menu",
+    "code",
+    "coding",
+    "command line",
+    "terminal",
+    "prompt",
+    "shell",
+    ">"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/chevron-right.svg"
+}

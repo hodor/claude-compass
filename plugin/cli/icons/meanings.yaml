@@ -94,6 +94,21 @@ meanings:
     icon: "file-pen-line.svg"
     shows: ["plugin/cli/review_surfaces/web.py: icon_svg(\"file-pen-line.svg\")"]
     terminal: null
+  - id: "previous-slide"
+    word: "previous slide"
+    icon: "chevron-left.svg"
+    shows: ["plugin/cli/decklib.py: _icon(icon_name, \"previous slide\")", "plugin/cli/review_surfaces/web.py: icon_svg(\"chevron-left.svg\")"]
+    terminal: null
+  - id: "next-slide"
+    word: "next slide"
+    icon: "chevron-right.svg"
+    shows: ["plugin/cli/decklib.py: _icon(icon_name, \"next slide\")", "plugin/cli/review_surfaces/web.py: icon_svg(\"chevron-right.svg\")"]
+    terminal: null
+  - id: "changed"
+    word: "what changed"
+    icon: "git-compare.svg"
+    shows: ["plugin/cli/decklib.py: _icon(icon_name, \"changed\")", "plugin/cli/review_surfaces/web.py: icon_svg(\"git-compare.svg\")"]
+    terminal: null
   - id: "passed"
     word: "passed"
     icon: "check.svg"

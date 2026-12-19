@@ -58,6 +58,7 @@ a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outlin
 }
 .deck-bar button:hover { border-color: var(--accent); }
 .deck-count { font-size: var(--fs-small); color: var(--muted); }
+html.hosted .deck-bar { display: none; }
 nav.slides {
   display: flex; flex-wrap: wrap; gap: 0.4rem;
   padding: 0.6rem var(--gap);
@@ -243,6 +244,7 @@ html.js.since-open #deck-prev, html.js.since-open #deck-next, html.js.since-open
     window.scrollTo(0, 0);
     var start = document.getElementById("since-start");
     if (start && start.focus) start.focus({ preventScroll: true });
+    report();
   }
 
   function sinceOpen() {
@@ -268,7 +270,36 @@ html.js.since-open #deck-prev, html.js.since-open #deck-next, html.js.since-open
     }
     window.scrollTo(0, 0);
     document.dispatchEvent(new CustomEvent("deck:slide", { detail: { id: idOf(current) } }));
+    report();
   }
+
+  /* Inside the review bar, the bar carries Previous, Next, the slide count
+   * and What changed: the page reports its slide state to the parent frame,
+   * hides its own bar once the parent answers `compass-deck-host`, and
+   * follows the commands the parent sends. */
+  var host = window.parent && window.parent !== window ? window.parent : null;
+
+  function report() {
+    if (!host) return;
+    host.postMessage({
+      type: "compass-deck", hosted: root.classList.contains("hosted"),
+      count: count ? count.textContent : "", since: !!sincePage, sinceOpen: sinceOpen(),
+      first: current === 0, last: current === slides.length - 1
+    }, "*");
+  }
+
+  if (host && window.addEventListener) window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!host || event.source !== host || !data) return;
+    if (data.type === "compass-deck-host") {
+      root.classList.add("hosted");
+      report();
+    } else if (data.type === "compass-deck-command") {
+      if (data.command === "previous") show(current - 1);
+      else if (data.command === "next") show(sinceOpen() ? 0 : current + 1);
+      else if (data.command === "since") openSince();
+    }
+  });
 
   function goTo(id) {
     var index = indexOf(id);

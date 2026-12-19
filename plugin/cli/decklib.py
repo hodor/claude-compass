@@ -2071,8 +2071,8 @@ def build_page(cards_path, since=None):
     values = {
         "TITLE": html.escape(title), "ICONS_ATTR": icons_attr,
         "SPRITE": sprite,
-        "PREV": _icon(icon_name, "previous") + "Previous",
-        "NEXT": _icon(icon_name, "next") + "Next",
+        "PREV": _icon(icon_name, "previous slide") + "Previous",
+        "NEXT": _icon(icon_name, "next slide") + "Next",
         "NAV": "\n".join(nav_html), "SLIDES": "\n".join(slides),
         "SINCE": since_page, "SINCE_BUTTON": since_button,
         "CARDS_JSON": _json_block(stored),

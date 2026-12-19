@@ -1,0 +1,14 @@
+{
+  "tags": [
+    "$group:direction-left",
+    "$group:navigation-previous",
+    "previous",
+    "less than",
+    "fewer",
+    "menu",
+    "<"
+  ],
+  "aliases": [],
+  "changes": [],
+  "source": "lucide@4efd784:icons/chevron-left.svg"
+}

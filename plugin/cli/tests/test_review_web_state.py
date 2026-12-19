@@ -3,8 +3,9 @@
 What they pin (builds on `test_review_web.py` and
 `test_review_web_feedback.py`).
 
-    The bar's first element in `<body>` is `<p class="review-state"
-    role="status">` with `data-state`:
+    The bar's first element in `<body>` is its one-row `<header class="top">`,
+    whose first element is `<p class="review-state" role="status">` with
+    `data-state` (shown as a dot while open, its words in `title`):
       - `open`: "Ready for you"
       - `working`: "Compass is working on your send."
       - `closed`: "Review finished: closed, read-only"
@@ -37,7 +38,7 @@ DOCS = [{"title": "Plan", "page": None, "verdict": None}]
 
 
 def state_line(page):
-    found = re.search(r'<body[^>]*>\s*(<p class="review-state"[^>]*>(.*?)</p>)', page, re.DOTALL)
+    found = re.search(r'<body[^>]*>\s*<header class="top">\s*(<p class="review-state"[^>]*>(.*?)</p>)', page, re.DOTALL)
     return found
 
 

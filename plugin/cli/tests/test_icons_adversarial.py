@@ -48,7 +48,7 @@ PLAN_ICON_WORDS = {
     "needs research", "just an idea", "done", "current", "ready",
     "waiting on another task", "intent only", "good", "bad", "resolved",
     "passed", "warning", "failed", "info", "minimize",
-    "open in your Markdown editor",
+    "open in your Markdown editor", "previous slide", "next slide", "what changed",
 }
 PLAN_WORD_ONLY_WORDS = {
     "confidence high", "confidence medium", "confidence low", "read",

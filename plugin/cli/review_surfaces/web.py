@@ -4,8 +4,13 @@ A review opens as one address in the human's default browser,
 `<service address>/r/<id>/<token>`: the review bar, which the service
 (`reviewserve`) builds here with `bar_html`. The bar has one tab per listed
 document, except that a Markdown record and the `.html` page of the same folder
-and name share one tab: the page, with the review's question above it, titled
-as the record. A document that is an `.html` page shows its page, served with
+and name share one tab: the page, titled as the record. Everything above the
+document sits on one row: the state line, the tabs, the review's question (when
+a record and its page share a tab), the slide controls of a deck page and
+Finish review. A deck page in the bar reports its slide state by
+`postMessage`; the bar answers `compass-deck-host`, the page hides its own
+navigation row, and the bar's Previous, Next and What changed icons send
+`compass-deck-command` messages to it. A document that is an `.html` page shows its page, served with
 the note layer; every tab has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`. An answer is written to the same review files the
@@ -20,8 +25,8 @@ approves every document still open in this review and closes it
 over; its hint says that nothing can be changed after, and it is off while
 Compass works on a send. A closed review says "Review finished: closed,
 read-only" in the bar and in the state line, and has Finish review, Approve
-this document and Needs changes off. The state line at the top of the bar says
-"Ready for you" while Compass is idle and "Compass is working" with a spinner
+this document and Needs changes off. The state line at the start of the row is
+a green dot titled "Ready for you" while Compass is idle and "Compass is working" with a spinner
 while it works. A closed review whose human asked for changes says
 "Compass is preparing the next version" with a spinner until a later request
 lists the same documents, then "Next version is ready" with a link to that
@@ -84,16 +89,32 @@ FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
+DECK_NAV = (
+    '<div class="deck-nav" hidden>'
+    f'<button type="button" class="icon-only" data-deck="previous" aria-label="Previous slide" title="Previous slide">{icon_svg("chevron-left.svg")}</button>'
+    '<span class="deck-count" aria-live="polite"></span>'
+    f'<button type="button" class="icon-only" data-deck="next" aria-label="Next slide" title="Next slide">{icon_svg("chevron-right.svg")}</button>'
+    f'<button type="button" class="icon-only" data-deck="since" aria-pressed="false" aria-label="What changed since your last review" title="What changed since your last review" hidden>{icon_svg("git-compare.svg")}</button>'
+    '</div>')
+
 BAR_STYLE = """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9ef;
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.top { display: flex; align-items: flex-end; gap: 12px; background: #151a22;
+.top { display: flex; align-items: center; gap: 10px; padding-left: 12px; background: #151a22;
   border-bottom: 1px solid #262e3a; }
-[role=tablist] { flex: 1; min-width: 0; display: flex; gap: 4px; padding: 8px 12px 0;
-  overflow-x: auto; }
+[role=tablist] { flex: 0 1 auto; align-self: flex-end; min-width: 0; display: flex; gap: 4px;
+  padding: 8px 0 0; overflow-x: auto; }
+.top .ask { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; background: none; border: 0;
+  color: #e6e9ef; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top .spacer { flex: 1 1 0; }
+.deck-nav { display: flex; align-items: center; gap: 4px; }
+.deck-nav[hidden] { display: none; }
+.deck-nav .deck-count { color: #aab3c2; font-size: 12px; white-space: nowrap; }
+.deck-nav .deck-count:empty { display: none; }
+.deck-nav [aria-pressed=true] { background: #1d2a44; border-color: #3a66c4; color: #9dc0ff; }
 .finish { display: flex; align-items: center; gap: 8px; padding: 6px 12px;
   border-left: 1px solid #323c4b; }
 .finish .done-note, .finish .finish-hint { margin: 0; color: #aab3c2; font-size: 12px; text-align: right; }
@@ -142,9 +163,11 @@ button:disabled { opacity: .55; cursor: default; }
 .aside { flex-basis: 100%; margin: 0; color: #aab3c2; font-size: 13px; }
 .aside:empty { display: none; }
 button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #ffffff55; }
-.review-state { margin: 0; padding: 8px 16px; font-size: 15px; font-weight: 600;
-  border-bottom: 1px solid #262e3a; }
-.review-state[data-state=open] { color: #6fd39b; background: #12301f; }
+.review-state { flex: 0 1 auto; min-width: 0; max-width: 40%; margin: 0; padding: 4px 10px;
+  border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.review-state[data-state=open] { flex: none; width: 12px; height: 12px; padding: 0; border-radius: 50%;
+  color: #3ccf7f; background: #3ccf7f; box-shadow: 0 0 0 3px #12301f; text-indent: 100%; }
 .review-state[data-state=working] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=preparing] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=ready] { color: #6fd39b; background: #12301f; }
@@ -155,8 +178,6 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
   border-radius: 50%; animation: review-spin .9s linear infinite; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
-.ask { margin: 0; padding: 8px 16px; background: #151a22; color: #e6e9ef; font-size: 15px;
-  border-bottom: 1px solid #262e3a; }
 """ + f"""
 :root {{ --host-inset-bottom: 0px; }}
 html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
@@ -210,6 +231,44 @@ BAR_SCRIPT = r"""
       tab.setAttribute("aria-selected", on ? "true" : "false");
       tab.tabIndex = on ? 0 : -1;
       panel(tab.getAttribute("data-document")).hidden = !on;
+    });
+    renderDeck();
+  }
+  var deckNav = document.querySelector(".deck-nav");
+  function shownFrame() {
+    return document.querySelector("[role=tabpanel]:not([hidden]) .stage iframe");
+  }
+  function renderDeck() {
+    if (!deckNav) return;
+    var frame = shownFrame();
+    var seen = frame && frame.deckState;
+    deckNav.hidden = !seen;
+    if (!seen) return;
+    deckNav.querySelector(".deck-count").textContent = seen.sinceOpen ? "" : (seen.count || "");
+    deckNav.querySelector("[data-deck=previous]").disabled = !!(seen.sinceOpen || seen.first);
+    deckNav.querySelector("[data-deck=next]").disabled = !!(!seen.sinceOpen && seen.last);
+    var since = deckNav.querySelector("[data-deck=since]");
+    since.hidden = !seen.since;
+    since.setAttribute("aria-pressed", seen.sinceOpen ? "true" : "false");
+  }
+  if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "compass-deck") return;
+    Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
+      if (frame.contentWindow !== event.source) return;
+      frame.deckState = data;
+      if (!data.hosted) event.source.postMessage({ type: "compass-deck-host" }, "*");
+    });
+    renderDeck();
+  });
+  if (deckNav) {
+    Array.prototype.forEach.call(deckNav.querySelectorAll("[data-deck]"), function (button) {
+      button.addEventListener("click", function () {
+        var frame = shownFrame();
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage({ type: "compass-deck-command", command: button.getAttribute("data-deck") }, "*");
+        }
+      });
     });
   }
   tabs.forEach(function (tab, at) {
@@ -279,6 +338,7 @@ BAR_SCRIPT = r"""
     banner.setAttribute("data-state", seen.state);
     if (seen.next) banner.setAttribute("data-next", seen.next); else banner.removeAttribute("data-next");
     banner.textContent = seen.text;
+    banner.setAttribute("title", seen.text);
     if (seen.next && document.createElement) {
       var link = document.createElement("a");
       link.setAttribute("href", seen.next);
@@ -553,8 +613,7 @@ def _panel(document, question, selected, finished):
     position = document["position"]
     title = html.escape(document["title"])
     if document["page"]:
-        heading = f'<p class="ask">{html.escape(question)}</p>' if document["paired"] else ""
-        stage = (f'{heading}<div class="stage"><iframe src="{html.escape(document["page"])}" '
+        stage = (f'<div class="stage"><iframe src="{html.escape(document["page"])}" '
                  f'title="{title}"></iframe></div>')
     else:
         stage = (f'<div class="stage"><div class="decision"><span class="callout">You decide</span>'
@@ -643,12 +702,17 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     state, words, url = _state_line(finished, working, activity, following)
     if url:
         target = html.escape(url)
-        banner = (f'<p class="review-state" role="status" data-state="{state}" data-next="{target}">'
+        banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}" '
+                  f'data-next="{target}">'
                   f'{html.escape(words)} <a href="{target}">{html.escape(NEXT_LINK_WORDS)}</a></p>')
     else:
-        banner = f'<p class="review-state" role="status" data-state="{state}">{html.escape(words)}</p>'
+        banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}">'
+                  f'{html.escape(words)}</p>')
+    heading = (f'<p class="ask" title="{html.escape(ask)}">{html.escape(ask)}</p>'
+               if any(d["paired"] for d in entries) else '<span class="spacer"></span>')
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>{banner}'
-            f'<header class="top"><div role="tablist" aria-label="Documents of this review">{tabs}</div>{done}</header>'
+            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>'
+            f'<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
+            f'{heading}{DECK_NAV}{done}</header>'
             f'{panels}<script>{BAR_SCRIPT}</script></body></html>')

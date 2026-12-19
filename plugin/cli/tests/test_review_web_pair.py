@@ -17,7 +17,8 @@ What they pin (builds on `test_review_web.py`).
 
     GET /r/<id>/<token>     a record and its page are one tab (`role="tab"`)
         whose `data-document` is the record's position; its panel shows the
-        page and the review's question above it in `<p class="ask">`. The
+        page, and the review's question sits on the tab row, after the tabs,
+        in `<p class="ask">`. The
         controls answer for both documents: Approve and Needs changes write
         the same verdict and note for both, Open opens the `.md`. A lone record
         keeps its "You decide" card; a lone page has no question line.
@@ -170,7 +171,7 @@ class OneTab(WebProject):
         self.assertEqual(re.findall(r'role="tab"[^>]*>([^<]*)</button>', text), [RECORD_TITLE])
         panels = re.findall(r'<section role="tabpanel"', text)
         self.assertEqual(len(panels), 1)
-        ask = re.search(r'<p class="ask">([^<]*)</p>', text)
+        ask = re.search(r'<header class="top">.*?<p class="ask"[^>]*>([^<]*)</p>.*?</header>', text, re.DOTALL)
         self.assertIsNotNone(ask)
         self.assertEqual(ask.group(1), TITLE)
         self.assertLess(text.index('class="ask"'), text.index("<iframe"))
@@ -181,7 +182,8 @@ class OneTab(WebProject):
         """Adversarial where: a title with markup reaches the page line raw."""
         self.start(self.doc, self.page, title="Ship <b>it</b> & \"go\"?")
         text = self.bar()[2]
-        self.assertIn('<p class="ask">Ship &lt;b&gt;it&lt;/b&gt; &amp; &quot;go&quot;?</p>', text)
+        self.assertIn('<p class="ask" title="Ship &lt;b&gt;it&lt;/b&gt; &amp; &quot;go&quot;?">'
+                      'Ship &lt;b&gt;it&lt;/b&gt; &amp; &quot;go&quot;?</p>', text)
         self.assertNotIn("<b>it</b>", text)
 
     def test_a_lone_record_and_a_lone_page_keep_their_own_tabs(self):
