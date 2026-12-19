@@ -114,6 +114,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
@@ -182,12 +184,24 @@ class WebProject(NotesProject):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def serve(self):
-        """A service in this process on a free port; the stand-ins are in place."""
+    shared_review_service = None
+
+    @pytest.fixture(autouse=True)
+    def _use_shared_review_service(self, shared_review_service):
+        self.shared_review_service = shared_review_service
+
+    def serve(self, own=False):
+        """A service in this process, the stand-ins in place: the run's shared
+        one answering for this project, or, for a test of starting or stopping
+        the service (`own`), a new one on a free port."""
         self.stand_ins()
-        service = serve_module().Service(self.vault, port=free_start_port(1))
-        service.start()
-        self.addCleanup(service.stop)
+        if self.shared_review_service is not None and not own:
+            service = self.shared_review_service.attach(self.vault)
+            self.addCleanup(self.shared_review_service.release)
+        else:
+            service = serve_module().Service(self.vault, port=free_start_port(1))
+            service.start()
+            self.addCleanup(service.stop)
         self.service = service
         return service
 

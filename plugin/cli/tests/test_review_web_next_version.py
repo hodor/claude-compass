@@ -223,18 +223,19 @@ class Successor(NextVersion):
     def test_the_state_is_read_from_the_files_after_the_service_restarts(self):
         """Adversarial where: the preparing or ready state lives in the
         service's memory and a restarted service says Closed."""
+        self.serve(own=True)
         self.asked_for_changes(self.doc)
         self.review("--progress", self.rid, "working", "Rewriting")
         self.service.stop()
         self.service = None
-        self.serve()
+        self.serve(own=True)
         attributes, text = self.line()
         self.assertEqual(attribute(attributes, "data-state"), "preparing")
         self.assertEqual(text, PREPARING + ": Rewriting")
         newer = self.successor(self.doc)
         self.service.stop()
         self.service = None
-        self.serve()
+        self.serve(own=True)
         attributes, _ = self.line()
         self.assertEqual(attribute(attributes, "data-state"), "ready")
         self.assertIn(newer["id"], attribute(attributes, "data-next"))
