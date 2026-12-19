@@ -9,14 +9,20 @@ as the record. A document that is an `.html` page shows its page, served with
 the note layer; every tab has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`. An answer is written to the same review files the
-Obsidian add-on writes (`reviewlib.answer_document`). The bar carries one Done
-button that approves every document still open in this review and closes
-it (`reviewlib.finish`), leaving as it is a document a newer review lists or
-took over; it is off while Compass works on a send. The bar of a
-closed review says "Review finished" and has Done, Approve and Needs changes
-off. The state line at the top of the bar says "Ready for you" while Compass
-is idle, "Compass is working" with a spinner while it works, and "Closed" once
-the review is finished. A closed review whose human asked for changes says
+Obsidian add-on writes (`reviewlib.answer_document`). Two groups of buttons
+answer at two levels. Inside a document's panel, "Approve this document" and
+"Needs changes" answer that document alone; the review stays open, so notes,
+sends and a changed answer remain possible, and a hint under the buttons says
+so. A document that holds an answer says "You approved this document" or "You
+asked for changes". At the end of the bar, apart from the tabs, "Finish review"
+approves every document still open in this review and closes it
+(`reviewlib.finish`), leaving as it is a document a newer review lists or took
+over; its hint says that nothing can be changed after, and it is off while
+Compass works on a send. A closed review says "Review finished: closed,
+read-only" in the bar and in the state line, and has Finish review, Approve
+this document and Needs changes off. The state line at the top of the bar says
+"Ready for you" while Compass is idle and "Compass is working" with a spinner
+while it works. A closed review whose human asked for changes says
 "Compass is preparing the next version" with a spinner until a later request
 lists the same documents, then "Next version is ready" with a link to that
 review; the page polls its own address and moves there when it sees the change.
@@ -46,13 +52,18 @@ UNTITLED_QUESTION = "Approve this, or ask for changes?"
 STATE_WORDS = {
     "open": "Ready for you",
     "working": "Compass is working on your send.",
-    "closed": "Closed: this review is finished. Answers and notes are read only.",
+    "closed": "Review finished: closed, read-only",
     "preparing": "Compass is preparing the next version",
     "ready": "Next version is ready",
 }
 NEXT_LINK_WORDS = "Open the next version"
 ACTIVITY_CHARS = 300
-VERDICT_WORDS = {"approved": "Approved", "changes": "Needs changes"}
+VERDICT_WORDS = {"approved": "You approved this document", "changes": "You asked for changes"}
+APPROVE_LABEL = "Approve this document"
+CHANGES_LABEL = "Needs changes"
+ANSWER_HINT = "The review stays open: you can keep adding notes or change your answer."
+FINISH_LABEL = "Finish review"
+FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
@@ -66,10 +77,13 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9e
   border-bottom: 1px solid #262e3a; }
 [role=tablist] { flex: 1; min-width: 0; display: flex; gap: 4px; padding: 8px 12px 0;
   overflow-x: auto; }
-.finish { display: flex; align-items: center; gap: 12px; padding: 0 12px 6px; }
-.finish .done-note { margin: 0; color: #aab3c2; font-size: 13px; }
+.finish { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 22rem;
+  padding: 8px 14px; border-left: 1px solid #323c4b; }
+.finish .done-note, .finish .finish-hint { margin: 0; color: #aab3c2; font-size: 12px; text-align: right; }
+.finish .done-note:empty { display: none; }
 .finish .finished { margin: 0; color: #6fd39b; font-weight: 600; }
-button[data-action=done] { background: #2b4f9e; border-color: #3a66c4; color: #ffffff; }
+button[data-action=done] { background: #5b3aa8; border-color: #7d5bd0; color: #ffffff; font-weight: 700;
+  padding: 10px 20px; }
 [role=tab] { background: transparent; color: #aab3c2; border: 1px solid transparent;
   border-bottom: none; border-radius: 8px 8px 0 0; padding: 8px 14px; font: inherit;
   cursor: pointer; white-space: nowrap; }
@@ -93,6 +107,10 @@ button[data-action=done] { background: #2b4f9e; border-color: #3a66c4; color: #f
   border: 1px solid #323c4b; border-radius: 8px; padding: 8px 10px; font: inherit; }
 button { font: inherit; border-radius: 8px; padding: 9px 16px; cursor: pointer;
   border: 1px solid #323c4b; background: #1b212b; color: #e6e9ef; }
+.answer { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid #323c4b;
+  border-radius: 10px; }
+.answer .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.answer .hint { margin: 0; color: #8d97a8; font-size: 12px; }
 button[data-action=approve] { background: #1f6f43; border-color: #2a8f58; color: #ffffff; }
 button[data-action=changes] { background: #8a5a14; border-color: #b0771d; color: #ffffff; }
 button:disabled { opacity: .55; cursor: default; }
@@ -132,7 +150,7 @@ BAR_SCRIPT = r"""
   if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
   var base = location.pathname.replace(/\/+$/, "");
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=tab]'));
-  var words = { approved: "Approved", changes: "Needs changes" };
+  var words = { approved: "__VERDICT_APPROVED__", changes: "__VERDICT_CHANGES__" };
   function panel(i) { return document.getElementById("panel-" + i); }
   var closed = document.body.hasAttribute("data-finished");
   var sent = {};
@@ -208,7 +226,7 @@ BAR_SCRIPT = r"""
       if (result.status === 200 || result.status === 410) { location.reload(); return; }
       doneButton.disabled = false;
       doneNote.textContent = result.status === 409
-        ? "Compass is still working on your send. Done is ready when it is done."
+        ? "Compass is still working on your send. __FINISH_LABEL__ is ready when Compass is done."
         : "Not finished. Run compass review --serve.";
     }).catch(function () {
       doneButton.disabled = false;
@@ -281,14 +299,14 @@ BAR_SCRIPT = r"""
     var why = result && result.answer && result.answer.error ? String(result.answer.error).replace(/[.\s]+$/, "") : "";
     if (status === 409 && /already holds/.test(why)) {
       markSent(i, verdict);
-      say(i, "Already sent to Compass: " + words[verdict] + ".", "sent", verdict);
+      say(i, words[verdict] + ". Already sent to Compass.", "sent", verdict);
     } else if (status === 409) say(i, "Not sent: " + (why || "Compass already has this answer") + ".", "failed");
     else if (status === 410) {
       closed = true;
       var banner = document.querySelector(".review-state");
       if (banner) {
         banner.setAttribute("data-state", "closed");
-        banner.textContent = "Closed: this review is finished. Answers and notes are read only.";
+        banner.textContent = "__CLOSED_WORDS__";
       }
       ["approved", "changes"].forEach(function (word) { answerButton(i, word).disabled = true; });
       say(i, "Not sent: this review is closed.", "failed");
@@ -299,7 +317,7 @@ BAR_SCRIPT = r"""
   }
   function answer(i, verdict) {
     if (sent[i] === verdict) {
-      say(i, "Already sent to Compass: " + words[verdict] + ".", "sent", verdict);
+      say(i, words[verdict] + ". Already sent to Compass.", "sent", verdict);
       return;
     }
     var box = panel(i).querySelector("textarea");
@@ -317,11 +335,11 @@ BAR_SCRIPT = r"""
       [Number(i)].concat(result.answer.documents || []).forEach(function (at) {
         if (!panel(at)) return;
         markSent(at, verdict);
-        say(at, "Sent to Compass: " + words[verdict], "sent", verdict);
+        say(at, words[verdict] + ". Sent to Compass.", "sent", verdict);
       });
     }, function () { busy(i, false); failure(i, verdict, null); }).catch(function () {
       busy(i, false);
-      say(i, "Sent to Compass: " + words[verdict] + ". Reload the page to see every document's state.", "sent", verdict);
+      say(i, words[verdict] + ". Sent to Compass. Reload the page to see every document's state.", "sent", verdict);
     });
   }
   function open(i) {
@@ -346,7 +364,10 @@ BAR_SCRIPT = r"""
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
-""".replace("__NEXT_LINK__", NEXT_LINK_WORDS)
+""".replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
+    "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
+    "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
+    "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
 
 
 def configuration(document):
@@ -526,7 +547,7 @@ def _panel(document, question, selected, finished):
     if verdict and not document.get("settled", True):
         marked += ' data-settled="false"'
     held_mark = ' data-sent="true" aria-disabled="true"' if document.get("settled", True) else ""
-    sent = f"Sent to Compass: {VERDICT_WORDS[verdict]}" if verdict else ""
+    sent = VERDICT_WORDS[verdict] if verdict else ""
     held = {word: held_mark if verdict == word else "" for word in VERDICT_WORDS}
     off = " disabled" if finished else ""
     return (
@@ -534,8 +555,10 @@ def _panel(document, question, selected, finished):
         f'data-document="{position}"{"" if selected else " hidden"}>{stage}'
         f'<div class="controls"><label>What should change?'
         f'<textarea rows="2" data-document="{position}"{off}></textarea></label>'
-        f'<button type="button" data-action="approve" data-document="{position}"{off}{held["approved"]}>Approve</button>'
-        f'<button type="button" data-action="changes" data-document="{position}"{off}{held["changes"]}>Needs changes</button>'
+        f'<div class="answer"><div class="buttons">'
+        f'<button type="button" data-action="approve" data-document="{position}"{off}{held["approved"]}>{APPROVE_LABEL}</button>'
+        f'<button type="button" data-action="changes" data-document="{position}"{off}{held["changes"]}>{CHANGES_LABEL}</button>'
+        f'</div><p class="hint">{ANSWER_HINT}</p></div>'
         f'<button type="button" data-action="open" data-document="{position}">Open in your Markdown editor</button>'
         f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
         f'<p class="aside" role="status"></p>'
@@ -575,8 +598,9 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     the document's name, the route of its page or None, its current verdict
     word or None, and (optional) its name as the review lists it, by which a
     record and its page become one tab (`pair_documents`). `finished` marks a
-    closed review: the top line says "Closed", the bar says "Review finished" and Done, Approve and Needs
-    changes are off. `working` switches Done off while Compass answers a send.
+    closed review: the top line and the bar say "Review finished: closed,
+    read-only", and Finish review, Approve this document and Needs changes are
+    off. `working` switches Finish review off while Compass answers a send.
     `activity` is the text of Compass's `working` status, "" when it has none
     and None when it reports no work. `following` is, for a closed review whose
     human asked for changes, `{"url": None}` while the next version is being
@@ -587,10 +611,12 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
     panels = "".join(_panel(d, ask, i == 0, finished) for i, d in enumerate(entries))
     off = " disabled" if finished or working else ""
-    note = ('<p class="finished" role="status">Review finished</p>' if finished else
+    note = (f'<p class="finished" role="status">{html.escape(STATE_WORDS["closed"])}</p>' if finished else
             '<p class="done-note" role="status">Compass is working on your send.</p>' if working else
             '<p class="done-note" role="status"></p>')
-    done = f'<div class="finish"><button type="button" data-action="done"{off}>Done</button>{note}</div>'
+    hint = "" if finished else f'<p class="finish-hint">{FINISH_HINT}</p>'
+    done = (f'<div class="finish"><button type="button" data-action="done"{off}>{FINISH_LABEL}</button>'
+            f'{hint}{note}</div>')
     marked = " data-finished" if finished else ""
     state, words, url = _state_line(finished, working, activity, following)
     if url:
