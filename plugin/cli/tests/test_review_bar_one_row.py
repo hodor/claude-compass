@@ -53,7 +53,7 @@ def paired_bar(**kw):
 class OneRow(unittest.TestCase):
 
     def header(self, text):
-        found = re.search(r'<body[^>]*>\s*<header class="top">(.*?)</header>', text, re.DOTALL)
+        found = re.search(r'<body[^>]*>\s*(?:<div class="review-band".*?</div>\s*)?<header class="top">(.*?)</header>', text, re.DOTALL)
         self.assertIsNotNone(found, "the header is not the first element of the body")
         return found.group(1)
 

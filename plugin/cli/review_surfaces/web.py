@@ -170,6 +170,21 @@ DECK_NAV = (
     f'<button type="button" class="icon-only" data-deck="since" aria-pressed="false" aria-label="What changed since your last review" title="What changed since your last review" hidden>{icon_svg("git-compare.svg")}</button>'
     '</div>')
 
+BAND_STYLE = """
+.review-band { position: fixed; top: 0; left: 0; right: 0; height: 5px; overflow: hidden; z-index: 10;
+  pointer-events: none; background-color: #3a66c4; background-color: color-mix(in srgb, #3a66c4 30%, transparent);
+  background-image: linear-gradient(90deg, transparent 0, #3a66c4 35%, #9dc0ff 50%, #3a66c4 65%, transparent 100%);
+  background-size: 40% 100%; background-repeat: no-repeat; background-position: 50% 0;
+  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out infinite; }
+.review-band span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; }
+@keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .review-band, .review-state[data-state=working]::before, .review-state[data-state=preparing]::before {
+    animation: none; }
+}
+"""
+
 BAR_STYLE = """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -272,19 +287,7 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
   border-radius: 50%; animation: review-spin .9s linear infinite; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
-.review-band { position: fixed; top: 0; left: 0; right: 0; height: 5px; overflow: hidden; z-index: 10;
-  pointer-events: none; background-color: #3a66c4; background-color: color-mix(in srgb, #3a66c4 30%, transparent);
-  background-image: linear-gradient(90deg, transparent 0, #3a66c4 35%, #9dc0ff 50%, #3a66c4 65%, transparent 100%);
-  background-size: 40% 100%; background-repeat: no-repeat; background-position: 50% 0;
-  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out infinite; }
-.review-band span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
-  white-space: nowrap; }
-@keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
-@media (prefers-reduced-motion: reduce) {
-  .review-band, .review-state[data-state=working]::before, .review-state[data-state=preparing]::before {
-    animation: none; }
-}
-""" + f"""
+""" + BAND_STYLE + f"""
 :root {{ --host-inset-bottom: 0px; }}
 html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
 body {{ padding-bottom: var(--host-inset-bottom); }}
@@ -425,6 +428,7 @@ BAR_SCRIPT = r"""
   var banner = document.querySelector(".review-state");
   var band = document.querySelector(".review-band");
   var bandOn = !!band;
+  var bandStyled = !!band;
   var pollDelay = 3000;
   var lastBar = null;
   var movable = false;
@@ -464,6 +468,12 @@ BAR_SCRIPT = r"""
   function syncBand(seen) {
     var works = seen.state === "working" || seen.state === "preparing";
     if (works && !bandOn) {
+      if (!bandStyled && document.createElement && document.head && document.head.appendChild) {
+        var sheet = document.createElement("style");
+        sheet.textContent = __BAND_STYLE__;
+        document.head.appendChild(sheet);
+        bandStyled = true;
+      }
       if (!band && document.createElement) {
         band = document.createElement("div");
         band.setAttribute("class", "review-band");
@@ -803,6 +813,7 @@ BAR_SCRIPT = r"""
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
+    "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
@@ -1135,7 +1146,7 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     types = html.escape(" ".join(widget_names), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE}</style></head><body{marked}>'
+            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, '')}</style></head><body{marked}>'
             f'{band}<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
             f'{panels}<div hidden data-widget-types="{types}"></div>'

@@ -38,7 +38,7 @@ DOCS = [{"title": "Plan", "page": None, "verdict": None}]
 
 
 def state_line(page):
-    found = re.search(r'<body[^>]*>\s*<header class="top">\s*(<p class="review-state"[^>]*>(.*?)</p>)', page, re.DOTALL)
+    found = re.search(r'<body[^>]*>\s*(?:<div class="review-band".*?</div>\s*)?<header class="top">\s*(<p class="review-state"[^>]*>(.*?)</p>)', page, re.DOTALL)
     return found
 
 
