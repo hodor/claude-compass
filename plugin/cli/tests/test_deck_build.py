@@ -511,8 +511,8 @@ GUESS_WORDS = re.compile(r"\s*\[guess(?::([^\]]*))?\]\s*")
 
 def assert_paragraph_shown(paragraph, scope, scope_text):
     """A paragraph is on the page word for word; a `[guess: words]` of it is a
-    marked element holding the label "Guess" and the words, never bracket
-    text."""
+    marked element holding the label "Waiting on you" and the words, never
+    bracket text."""
     found = GUESS_WORDS.search(paragraph)
     if not found:
         assert paragraph in scope_text, paragraph
@@ -523,7 +523,7 @@ def assert_paragraph_shown(paragraph, scope, scope_text):
     words = squeeze(found.group(1) or "")
     marks = [n for n in scope.walk()
              if "guess" in n.attrs.get("class", "").split()]
-    assert any(re.search(r"\bGuess\b", squeeze(m.text()))
+    assert any(re.search(r"\bWaiting on you\b", squeeze(m.text()))
                and words in squeeze(m.text()) for m in marks), (paragraph, [
                    squeeze(m.text()) for m in marks])
 

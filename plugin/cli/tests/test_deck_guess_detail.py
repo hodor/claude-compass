@@ -51,10 +51,10 @@ def test_a_built_guess_carries_its_full_record_line(project):
                if "guess" in n.attrs.get("class", "").split()]
     by_words = {" ".join(n.text().split()): n.attrs.get("data-more")
                 for n in guesses}
-    assert by_words["Guess the disk was idle"] == (
+    assert by_words["Waiting on you the disk was idle"] == (
         "The flat layout read 400 files in 12 seconds. "
-        "[guess: the disk was idle]")
-    assert by_words["Guess"] is None
+        "(Waiting on you: the disk was idle)")
+    assert by_words["Waiting on you"] is None
 
 
 def test_a_label_differing_from_its_line_finds_the_line_by_shared_words():
