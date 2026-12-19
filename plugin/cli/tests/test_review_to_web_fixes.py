@@ -47,7 +47,7 @@ class UpdateKeepsTheMove(su.SelfUpdateFixture):
         """Give the source tree the review add-on files an apply installs from."""
         plugin_dir = src / "obsidian" / "compass-review"
         plugin_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js"):
+        for name in ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js", "character.js"):
             (plugin_dir / name).parent.mkdir(parents=True, exist_ok=True)
             (plugin_dir / name).write_text(f"// {name}", encoding="utf-8")
         fountain = Path(__file__).resolve().parents[2] / "obsidian" / "fountain"

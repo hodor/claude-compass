@@ -240,7 +240,7 @@ class AutomaticUpdate(su.SelfUpdateFixture):
         self.local_src = su.make_plugin_tree(self.project / "plugin", version="0.9.0")
         plugin_dir = self.local_src / "obsidian" / "compass-review"
         plugin_dir.mkdir(parents=True)
-        for name in ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js"):
+        for name in ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js", "character.js"):
             (plugin_dir / name).parent.mkdir(parents=True, exist_ok=True)
             (plugin_dir / name).write_text(f"// {name}", encoding="utf-8")
         fountain = Path(__file__).resolve().parents[2] / "obsidian" / "fountain"

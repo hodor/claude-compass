@@ -367,6 +367,9 @@ const RELOAD_RETRY_MS = 2000;
 // so the instance the reload loaded knows it too.
 const RELOAD_MARK = "compassReviewReloadedFor";
 const RECHECK_MS = 5000;
+// How long a closed review's card and page stay in the panel so the page can say what it took,
+// unless the page reports that its message was closed first.
+const FINISHED_HOLD_MS = 6000;
 // A revisable review closes this long after its newest answer or revision.
 const REVISE_MS = 24 * 3600 * 1000;
 // The characters of a request file name that hold its timestamp.
@@ -1948,8 +1951,9 @@ function pipelineFor(specPath, docs) {
 //
 // A listed `.html` page (a deck built from the record beside it) is drawn in a
 // `srcdoc` frame that runs scripts without same-origin access. The frame holds
-// the page, the note layer (`notes.js` in the plugin folder), the state of the
-// page's notes file and a small script that measures the page for the layer.
+// the page, the note layer (`notes.js` in the plugin folder) with its widgets
+// and character, the state of the page's notes file and a small script that
+// measures the page for the layer.
 // The layer and the add-on talk through `postMessage`; the add-on writes each
 // note into `<id>.notes.<i>.json` beside the request, where `compass review`
 // reads it, and each send into `<id>.send.<n>.json`.
@@ -1958,6 +1962,9 @@ const NOTES_LAYER_FILE = "notes.js";
 // The built-in widgets, a script that adds its widget list to the page's
 // `CompassWidgets`, which the layer reads when it mounts.
 const WIDGETS_FILE = "widgets/index.js";
+// The Compass character, a script that sets the page's `CompassCharacter`, which
+// the layer reads when it mounts.
+const CHARACTER_FILE = "character.js";
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
@@ -2227,6 +2234,7 @@ function scriptSafe(source) {
 function bootInFrame() {
   if (!window.CompassNotes || typeof window.CompassNotes.boot !== "function") return;
   CompassNotes.boot({
+    ackFinished: true,
     post: function (message) {
       try {
         parent.postMessage(message, "*");
@@ -2270,6 +2278,7 @@ function pageDocument(pageText, layerSource, state) {
 class CompassReview extends Plugin {
   async onload() {
     this.startupReady = false;
+    this.finishedHoldMs = FINISHED_HOLD_MS;
     this.reviewWrites = new Set();
     this.reviewWriteErrors = new Map();
     // Review state a previous instance of this plugin saved before reloading itself,
@@ -2422,9 +2431,9 @@ class CompassReview extends Plugin {
       const shared = files.some((f) => held.has(f.file));
       if (shared) {
         replaced.push(entry);
-        this.pending.delete(id);
+        this.dropReview(id);
       } else if (this.settled(entry) && files.some((f) => entry.states.has(f.file))) {
-        this.pending.delete(id);
+        this.dropReview(id);
       }
     }
     const known = this.pending.get(request.id);
@@ -3072,8 +3081,12 @@ class CompassReview extends Plugin {
     const dead = [];
     for (const [id, entry] of this.pending) {
       if (await isClosed(adapter, entry.path, entry.request)) dead.push(id);
+      else if (entry.holdUntil !== undefined) {
+        this.clearHold(entry);
+        for (const rec of [...this.pages]) if (rec.entry === entry) this.dropPage(rec);
+      }
     }
-    for (const id of dead) this.pending.delete(id);
+    for (const id of dead) this.dropReview(id);
     if (this.pending.size === 0) this.asideOwed = false;
     this.sweepPages();
     await this.pollPages();
@@ -3249,6 +3262,11 @@ class CompassReview extends Plugin {
     } catch (e) {
       console.warn(`[compass-review] the widgets ${WIDGETS_FILE} could not be read`, e);
     }
+    try {
+      layer += "\n" + (await this.app.vault.adapter.read(`${this.manifest.dir}/${CHARACTER_FILE}`));
+    } catch (e) {
+      console.warn(`[compass-review] the character ${CHARACTER_FILE} could not be read`, e);
+    }
     let saved = { notes: [], draft: "", status: null, tour: [], answers: {}, widgets: [] };
     let seenRound = 0;
     let sends = 0;
@@ -3352,6 +3370,63 @@ class CompassReview extends Plugin {
     }
   }
 
+  // Removes a review from the pending reviews. Its pages that are still drawn are
+  // told once that the review is finished, and the review stays pending until a
+  // page reports its message closed or `finishedHoldMs` pass, so each page can say
+  // what it took. A review with no drawn page leaves at once.
+  dropReview(id) {
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    if (!this.unloaded && entry.holdUntil === undefined) {
+      const drawn = [...this.pages].filter((rec) => rec.entry === entry && rec.frame && rec.loaded);
+      if (drawn.length > 0) {
+        entry.holdUntil = Date.now() + this.finishedHoldMs;
+        for (const rec of drawn) {
+          rec.finishedTold = true;
+          rec.finishedSeen = false;
+          this.post(rec, { type: "finished" });
+        }
+        const timer = setTimeout(() => {
+          this.releaseHold(entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
+        }, this.finishedHoldMs);
+        if (timer && typeof timer.unref === "function") timer.unref();
+        entry.holdTimer = timer;
+        return true;
+      }
+    }
+    if (entry.holdUntil !== undefined && Date.now() < entry.holdUntil) return true;
+    return this.pending.delete(id);
+  }
+
+  // Ends the hold of a closed review whose page said what it took, or whose hold time
+  // passed: the review leaves when it is still closed. A review that is open again
+  // stays, with its hold cleared and its finished pages drawn anew.
+  async releaseHold(entry) {
+    if (this.unloaded || entry.holdUntil === undefined || this.pending.get(entry.request.id) !== entry) return;
+    let closed = true;
+    try {
+      closed = await isClosed(this.app.vault.adapter, entry.path, entry.request);
+    } catch (e) {
+      console.warn("[compass-review] a held review could not be checked", e);
+    }
+    if (this.unloaded || this.pending.get(entry.request.id) !== entry) return;
+    if (closed) {
+      this.clearHold(entry);
+      this.pending.delete(entry.request.id);
+    } else {
+      this.clearHold(entry);
+      for (const rec of [...this.pages]) if (rec.entry === entry) this.dropPage(rec);
+    }
+    this.refresh();
+  }
+
+  clearHold(entry) {
+    for (const rec of this.pages) if (rec.entry === entry) { rec.finishedTold = false; rec.finishedSeen = false; }
+    if (entry.holdTimer) clearTimeout(entry.holdTimer);
+    delete entry.holdTimer;
+    delete entry.holdUntil;
+  }
+
   post(rec, message) {
     try {
       if (rec.frame && rec.frame.contentWindow) rec.frame.contentWindow.postMessage(message, "*");
@@ -3408,7 +3483,7 @@ class CompassReview extends Plugin {
     }
   }
 
-  // Posts the replies, status and tour of the notes file to the page. A file
+  // Posts the replies, tour and status of the notes file to the page. A file
   // that is not whole, or is the one the page already has, posts nothing, and a
   // read that began before a newer read was posted is dropped.
   async pushNotes(rec, force) {
@@ -3426,13 +3501,15 @@ class CompassReview extends Plugin {
     }
     rec.deliveredTurn = turn;
     this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
-    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
-      rec.lastStatus = JSON.stringify(body.status);
-      this.post(rec, { type: "status", status: body.status });
-    }
+    // The tour goes before the status, so a page that hears done already holds the steps
+    // its done words count.
     if (Array.isArray(body.tour) && body.tour.length > 0 && JSON.stringify(body.tour) !== rec.lastTour) {
       rec.lastTour = JSON.stringify(body.tour);
       this.post(rec, { type: "tour", steps: body.tour });
+    }
+    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
+      rec.lastStatus = JSON.stringify(body.status);
+      this.post(rec, { type: "status", status: body.status });
     }
   }
 
@@ -3446,6 +3523,15 @@ class CompassReview extends Plugin {
       if (!source || !isPlain(data) || typeof data.type !== "string") return;
       const rec = [...this.pages].find((r) => r.frame && r.frame.contentWindow === source);
       if (!rec || !rec.entry) return;
+      if (data.type === "finished-seen") {
+        if (rec.entry.holdUntil !== undefined) {
+          rec.finishedSeen = true;
+          const waiting = [...this.pages].some((r) => r.entry === rec.entry && r.frame && r.loaded && r.finishedTold && !r.finishedSeen);
+          if (waiting) return;
+          this.releaseHold(rec.entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
+        }
+        return;
+      }
       if (data.type === "notes") {
         if (!Array.isArray(data.notes)) return;
         const notes = data.notes.filter((n) => isPlain(n) && typeof n.id === "string" && n.id !== "");
@@ -4334,7 +4420,7 @@ class CompassReview extends Plugin {
   async closeReview(entry) {
     await this.reviewWrite(`close:${entry.path}`, async () => {
       await this.app.vault.adapter.write(closedPathFor(entry.path), "");
-      this.pending.delete(entry.request.id);
+      this.dropReview(entry.request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
     });
@@ -5155,7 +5241,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5163,7 +5249,7 @@ class CompassReview extends Plugin {
     }
     if (this.pending.get(request.id) !== entry) return;
     if (await isClosed(adapter, path, request)) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       this.refresh();
       new Notice(request.revisable === true ? "This review is closed - nothing was sent" : "This review was already answered - nothing was sent");
       this.settleAside(entry);
@@ -5320,7 +5406,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5329,7 +5415,7 @@ class CompassReview extends Plugin {
     if (this.pending.get(request.id) !== entry) return;
     const taken = await answeredPositions(adapter, path, entry.files.length);
     if ((await adapter.exists(verdictPathFor(path))) || open.some((i) => taken.has(i))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       this.refresh();
       new Notice("This review was already answered - nothing was sent");
       this.settleAside(entry);
@@ -5346,7 +5432,7 @@ class CompassReview extends Plugin {
       state.verdict = verdict;
     }
     for (const [file, note] of entry.comments) entry.carriedComments.set(file, note);
-    if (this.settled(entry) && request.revisable !== true) this.pending.delete(request.id);
+    if (this.settled(entry) && request.revisable !== true) this.dropReview(request.id);
     this.refresh();
     new Notice(verdict === "approved" ? "Approved - sent to Claude" : "Changes requested - sent to Claude");
     if (!this.pending.has(request.id) || this.settled(entry)) this.settleAside(entry);
@@ -5359,7 +5445,7 @@ class CompassReview extends Plugin {
     const choiceLines = await this.choiceLinesFor(entry);
     for (const [file, lines] of await this.decisionLinesFor(entry)) choiceLines.set(file, [...(choiceLines.get(file) || []), ...lines]);
     if (!(await this.app.vault.adapter.exists(path))) {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
       if (this.pending.size === 0) this.asideOwed = false;
       this.refresh();
       new Notice("This review was withdrawn - nothing was sent");
@@ -5376,7 +5462,7 @@ class CompassReview extends Plugin {
       }
       for (const [file, note] of entry.comments) entry.carriedComments.set(file, note);
     } else {
-      this.pending.delete(request.id);
+      this.dropReview(request.id);
     }
     this.refresh();
     new Notice(verdict === "approved" ? "Approved - sent to Claude" : "Changes requested - sent to Claude");

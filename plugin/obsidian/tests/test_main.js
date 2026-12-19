@@ -9521,6 +9521,66 @@ describe("page adversarial: the page's own writes and Compass's side arrive in o
     assert.equal(states[states.length - 1], "done", `the page's last status is the newest one, got ${states.join(", ")}`);
   });
 
+  // Adversarial where: a review is closed (its marker written, or its request
+  // removed) while its page is drawn, and the page is never told, so the human who
+  // finished it is shown no word that Compass took the verdict; or the page is
+  // told again on every later recheck.
+  test("page adversarial: a page is told once that its review finished, whichever way the review closes", async (t) => {
+    const ways = [
+      { name: "a closed marker is written", close: (app) => app.store.set(`${PG_DIR}/1.closed`, "") },
+      { name: "the request file is removed", close: (app) => app.store.delete(`${PG_DIR}/1.request.json`) },
+    ];
+    for (const way of ways) {
+      await t.test(way.name, async () => {
+        const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+        const told = () => pxFresh(frame, 0).filter((m) => m && m.type === "finished");
+        assert.equal(told().length, 0, "an open review's page is not told it finished");
+        way.close(app);
+        await plugin.recheck();
+        await plugin.recheck();
+        await pgQuiet();
+        assert.equal(told().length, 1, "the page is told once that the review finished");
+      });
+    }
+  });
+
+  // Adversarial where: a closed review's card and page leave the panel in the same
+  // step the page is told, so the page never shows what it took; or the page stays
+  // for ever when its message is never closed; or closing the message does not let
+  // the review go.
+  test("page adversarial: a closed review stays in the panel until its message is closed or the hold ends", async (t) => {
+    await t.test("the page closes its message", async () => {
+      const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      await pgQuiet();
+      assert.ok(plugin.pending.has("1"), "the review stays while its page says what it took");
+      assert.ok(pgFrameIn(panelEl(app)), "the page is still drawn");
+      await plugin.recheck();
+      assert.ok(plugin.pending.has("1"), "a later recheck does not end the hold early");
+      await pgFromFrame(frame, { type: "finished-seen" });
+      await pgQuiet();
+      assert.equal(plugin.pending.has("1"), false, "the review leaves once its message was closed");
+      assert.equal(pgFrameIn(panelEl(app)), null, "and its page is dropped");
+    });
+    await t.test("the hold ends by itself", async () => {
+      const { app, plugin } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+      plugin.finishedHoldMs = 40;
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      assert.ok(plugin.pending.has("1"));
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(plugin.pending.has("1"), false, "the review leaves when the hold has passed");
+    });
+    await t.test("a page that is not drawn does not hold the review", async () => {
+      const { app, plugin } = await loaded({ ...reviewFiles("1", "docs/a.md"), "docs/a.md": "# A\n" });
+      await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+      app.store.set(`${PG_DIR}/1.closed`, "");
+      await plugin.recheck();
+      assert.equal(plugin.pending.has("1"), false);
+    });
+  });
+
   // Adversarial where: the add-on's own write is read back by the vault's modify
   // event or by the next poll and posted to the page as if Compass had written
   // it, so every save is followed by replies, a status or a tour the page has.
@@ -11078,5 +11138,74 @@ test("page: a widget message is written to the notes file, read back at boot and
     await pgQuiet();
     assert.equal(app.store.has(PG_NOTES), false);
     assert.deepEqual(pgSavedRevs(frame), []);
+  });
+});
+
+// Adversarial where: a review that closed and is held in the panel so its page can say what
+// it took is then reopened, replaced by a newer review of the same file, or told by a page
+// that its message closed while the review is still open. The hold's timer or the page's
+// message then drops a live review, or the replacement is dropped with the old one.
+test("page adversarial: the finished hold never drops a review that is open again or its replacement", async (t) => {
+  const reopen = (app) => app.store.delete(`${PG_DIR}/1.closed`);
+  await t.test("a review reopened during the hold stays when the hold ends", async () => {
+    const { app, plugin } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    plugin.finishedHoldMs = 40;
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    assert.ok(plugin.pending.has("1"), "held while its page says what it took");
+    reopen(app);
+    await plugin.recheck();
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(plugin.pending.has("1"), "the reopened review is still pending when the hold has passed");
+  });
+  await t.test("a review reopened during the hold stays when its page reports the message closed", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    reopen(app);
+    await plugin.recheck();
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "the reopened review is still pending");
+  });
+  await t.test("with two frames of one review drawn, the hold ends when both have closed their message", async () => {
+    const opened = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    const { app, plugin, frame: reviewFrame } = opened;
+    await openDoc(app, PG_REC);
+    await plugin.openViewPanel();
+    await settle();
+    const viewFrame = await pgUntil(() => pgFrameIn(viewEl(app)), "the page in the view panel");
+    await pgLoad(viewFrame);
+    await pgQuiet();
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    await pgQuiet();
+    const told = (f) => pxFresh(f, 0).filter((m) => m && m.type === "finished").length;
+    assert.equal(told(reviewFrame), 1, "the panel's frame is told");
+    assert.equal(told(viewFrame), 1, "the view panel's frame is told");
+    await pgFromFrame(reviewFrame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "one frame closing its message does not end the hold");
+    await pgFromFrame(viewFrame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.equal(plugin.pending.has("1"), false, "the review leaves once every frame closed its message");
+  });
+  await t.test("a page that reports its message closed on an open review does not drop it", async () => {
+    const { plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.ok(plugin.pending.has("1"), "only a review in its hold is dropped by the page's message");
+  });
+  await t.test("a newer review of the same file survives the old review's page closing its message", async () => {
+    const { app, plugin, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")])));
+    app.store.set(`${PG_DIR}/1.closed`, "");
+    await plugin.recheck();
+    for (const [file, text] of Object.entries(reviewFiles("2", PG_REC, { files: [{ file: PG_REC, why: "" }, { file: PG_PAGE, why: "" }] }))) app.store.set(file, text);
+    await plugin.handler({ request: `${PG_DIR}/2.request.json` });
+    assert.ok(plugin.pending.has("2"), "the newer review is pending");
+    await pgFromFrame(frame, { type: "finished-seen" });
+    await pgQuiet();
+    assert.equal(plugin.pending.has("1"), false, "the old review leaves once its page said what it took");
+    assert.ok(plugin.pending.has("2"), "the newer review stays");
   });
 });

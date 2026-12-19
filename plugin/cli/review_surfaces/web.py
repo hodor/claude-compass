@@ -555,14 +555,14 @@ BAR_SCRIPT = r"""
     post("verdict", { document: Number(i), verdict: verdict, note: note }).then(function (result) {
       busy(i, false);
       if (result.status !== 200) return failure(i, verdict, result);
-      [Number(i)].concat(result.answer.documents || []).forEach(function (at) {
+      [Number(i)].concat((result.answer && result.answer.documents) || []).forEach(function (at) {
         if (!panel(at)) return;
         markSent(at, verdict);
         say(at, words[verdict] + ". Sent to Compass.", "sent", verdict);
       });
     }, function () { busy(i, false); failure(i, verdict, null); }).catch(function () {
       busy(i, false);
-      say(i, words[verdict] + ". Sent to Compass. Reload the page to see every document's state.", "sent", verdict);
+      say(i, words[verdict] + ". Sent to Compass.", "sent", verdict);
     });
   }
   function open(i) {
@@ -732,7 +732,7 @@ BAR_SCRIPT = r"""
     var why = recordWhy(result);
     if (status === 409 && /changed/.test(why)) {
       recordSay(i, "Not saved: the record changed since you opened it. Your text is kept here. " +
-        "Choose Discard my text and reload to see the record as it is now.", "failed");
+        "Choose Discard my text and reload to take the record as it is now.", "failed");
     } else if (status === 409) {
       recordSay(i, "Not saved: Compass is working on your send. Your text is kept here. Try again when it is done.", "failed");
     } else if (status === 410) {

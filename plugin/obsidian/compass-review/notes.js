@@ -39,6 +39,10 @@
 //                      new note, message, answer or send
 //   options.widgets    a list of { type, factory }: widgets registered with their declared types
 //                      (boot passes the page's CompassWidgets)
+//   host.ackFinished  true when the host keeps the page drawn after the review finished: the layer then posts
+//                      { type: "finished-seen" } once the finished words are closed
+//   options.character  the character module (character.js; boot passes the page's CompassCharacter): the
+//                      layer draws the character in the look of the review's state and gives it its words
 //
 // Select mode: the toolbar's Select button turns it on. The smallest element under the pointer (a card,
 // a text block of card.blocks, or a picture, diagram node or edge of card.elements, all on the slide in
@@ -88,6 +92,13 @@
 // { type: "finished" } sent to an open page, draws "Review finished", switches Send, the
 // Note / Good / Bad modes, the thread controls and the answer fields off, and posts nothing
 // more. The notes stay drawn and readable.
+//
+// The character: working while Compass works, done once Compass reports done, waiting at every
+// other moment the review is open, since then the review waits on the reader. A done status makes
+// it say "All done, thank you! N changes: the tour starts now." (N the steps of the tour) or "All
+// done, thank you! Nothing changed on this page."; a finished review makes it say what it took,
+// "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
+// the tour bar and the elements `options.avoid()` lists.
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
 // { note, text }, widget { record, rev }, tour { seen, round },
@@ -522,6 +533,16 @@
   // The least height a panel is cut to when no free spot holds it whole; its thread scrolls
   // above a composer that stays in view.
   const PANEL_MIN_HEIGHT = 180;
+  // What the character is taken to cover before it is measured, and the space it keeps from the edges of the viewport.
+  const CHARACTER_SIZE = { w: 64, h: 64 };
+  const CHARACTER_MARGIN = 12;
+  // The mark kinds and the words each is counted in when a finished review says what it took.
+  const MARK_WORDS = {
+    good: (count) => `${count} marked Good`,
+    bad: (count) => `${count} marked Bad`,
+    research: (count) => `${count} ${count === 1 ? "needs" : "need"} research`,
+    note: (count) => `${count} ${count === 1 ? "note" : "notes"}`,
+  };
   // Elements of a slide deck that carry its navigation.
   const DECK_NAV_SELECTOR = ".deck-bar, nav.slides";
   // The Claude desktop app draws an annotation toolbar over this many pixels at the
@@ -930,6 +951,9 @@
     let page = { slides: [] };
     let disposed = false;
     let finished = options.finished === true;
+    let character = null;
+    let spoken = null;
+    let finishedSaid = false;
     const dismissed = new Set();
 
     function post(message) {
@@ -1162,6 +1186,7 @@
     if (earlier) earlier();
     mounted.set(root, () => {
       disposed = true;
+      if (character) character.dispose();
       layerEl.remove();
     });
     root.appendChild(layerEl);
@@ -1656,16 +1681,18 @@
       hold(bar);
       if (!notesPanel.hidden) hold(notesPanel);
       if (!tourBar.hidden) hold(tourBar);
-      if (typeof options.avoid === "function") {
-        let kept = [];
-        try {
-          kept = Array.from(options.avoid() || []);
-        } catch {
-          kept = [];
-        }
-        for (const element of kept) hold(element);
-      }
+      for (const element of pageAvoided()) hold(element);
       return { origin, view, reserved };
+    }
+
+    // The page's elements that overlays stay off: what `options.avoid()` lists, or none when it fails.
+    function pageAvoided() {
+      if (typeof options.avoid !== "function") return [];
+      try {
+        return Array.from(options.avoid() || []);
+      } catch {
+        return [];
+      }
     }
 
     // Where a note's panel sits: beside its marker, inside the viewport, off the toolbar and
@@ -1786,6 +1813,7 @@
       if (notesToggle.textContent !== notesLabel) notesToggle.textContent = notesLabel;
       if (listOpen) renderNotesList();
       renderStatus();
+      placeCharacter();
     }
 
     function setListOpen(open) {
@@ -1793,6 +1821,7 @@
       notesPanel.hidden = !open;
       notesToggle.setAttribute("aria-expanded", open ? "true" : "false");
       if (open) renderNotesList();
+      placeCharacter();
     }
 
     function noteState(n) {
@@ -1935,8 +1964,108 @@
       openNote(n, true);
     }
 
+    // ---- the character ----
+    function characterLook() {
+      if (finished) return "done";
+      if (sendPending) return "working";
+      if (!status) return "waiting";
+      return status.state === "working" ? "working" : "done";
+    }
+
+    function clientRect(element) {
+      if (!element || typeof element.getBoundingClientRect !== "function") return null;
+      const r = element.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return null;
+      return { x: r.left === undefined ? r.x : r.left, y: r.top === undefined ? r.y : r.top, w: r.width, h: r.height };
+    }
+
+    // Puts the character in the corner of the viewport that covers the fewest controls and open notes.
+    function placeCharacter() {
+      if (!character || typeof options.character.place !== "function") return;
+      const win = doc.defaultView;
+      if (!win || !(win.innerWidth > 0) || !(win.innerHeight > 0)) return;
+      const figure = character.el;
+      const own = clientRect(figure);
+      const avoid = [];
+      const hold = (element) => {
+        const rect = clientRect(element);
+        if (rect) avoid.push(rect);
+      };
+      for (const element of [bar, notesPanel, tourBar, tray]) hold(element);
+      for (const n of live()) if (n.view && !n.view.thread.hidden) hold(n.view.thread);
+      for (const element of pageAvoided()) hold(element);
+      if (bottomInset > 0) avoid.push({ x: 0, y: win.innerHeight - bottomInset, w: win.innerWidth, h: bottomInset });
+      const spot = options.character.place({
+        view: { x: CHARACTER_MARGIN, y: CHARACTER_MARGIN, w: win.innerWidth - 2 * CHARACTER_MARGIN, h: win.innerHeight - 2 * CHARACTER_MARGIN },
+        size: own ? { w: own.w, h: own.h } : CHARACTER_SIZE,
+        avoid,
+      });
+      figure.style.left = pixels(spot.x);
+      figure.style.top = pixels(spot.y);
+      figure.style.right = "auto";
+      figure.style.bottom = "auto";
+      figure.setAttribute("data-side", spot.x + spot.w / 2 < win.innerWidth / 2 ? "left" : "right");
+    }
+
+    function characterChanged() {
+      placeCharacter();
+      acknowledgeFinished();
+    }
+
+    // A host that keeps the page drawn until the finished words are read hears when they are closed.
+    function acknowledgeFinished() {
+      if (!finishedSaid || !character || !host || host.ackFinished !== true || typeof host.post !== "function") return;
+      const words = character.el.querySelector(".cn-character-message");
+      if (words && !words.hidden) return;
+      finishedSaid = false;
+      host.post({ type: "finished-seen" });
+    }
+
+    function speak(words) {
+      if (character) character.say(words);
+    }
+
+    function doneWords() {
+      // The steps the tour plays: those whose note is on the page.
+      const count = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
+      if (count === 0) return "All done, thank you! Nothing changed on this page.";
+      return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
+    }
+
+    // Says the done words when their wording differs from the words last said.
+    function speakRoundEnd() {
+      const words = doneWords();
+      if (words === spoken) return;
+      spoken = words;
+      speak(words);
+    }
+
+    // What a finished review hands to Compass, in words: the marks counted by kind and each picked choice.
+    function finishedWords() {
+      const counts = { good: 0, bad: 0, research: 0, note: 0 };
+      for (const n of live()) counts[KINDS.includes(n.kind) ? n.kind : "note"] += 1;
+      const parts = ["good", "bad", "research", "note"].filter((kind) => counts[kind] > 0).map((kind) => MARK_WORDS[kind](counts[kind]));
+      const chosen = [];
+      for (const view of answerViews.values()) {
+        let record = null;
+        try {
+          record = view.widget && typeof view.widget.save === "function" ? view.widget.save() : null;
+        } catch {
+          record = null;
+        }
+        if (!isObject(record) || !Array.isArray(record.options) || !nonEmptyString(record.picked)) continue;
+        const option = record.options.find((o) => isObject(o) && o.id === record.picked);
+        const label = option && nonEmptyString(option.label) ? option.label : option && nonEmptyString(option.text) ? option.text : record.picked;
+        const words = label.replace(/[.\s]+$/, "");
+        if (words !== "") chosen.push(`Chosen: ${words}.`);
+      }
+      if (parts.length === 0 && chosen.length === 0) return "Got it: your review is in.";
+      return ["Got it:" + (parts.length ? ` ${parts.join(", ")}.` : ""), ...chosen].join(" ");
+    }
+
     function renderStatus() {
       sendBtn.disabled = finished || busy();
+      if (character) character.setLook(characterLook());
       if (status && status.state === "working" && !finished) {
         if (!bandEl.parentNode) layerEl.appendChild(bandEl);
       } else bandEl.remove();
@@ -2469,6 +2598,8 @@
       tourSteps = [];
       if (tourActive) endTour();
       post({ type: "send", n: sends, at, notes: ids });
+      spoken = null;
+      if (character) character.dismiss();
       renderStatus();
     }
 
@@ -2523,6 +2654,7 @@
       tourBack.disabled = tourIdx === 0;
       tourNext.hidden = tourIdx >= tourList.length - 1;
       tourBar.hidden = false;
+      placeCharacter();
     }
 
     // Drops the steps whose note was deleted; the step in view moves on to the
@@ -2555,6 +2687,7 @@
       tourActive = false;
       tourBar.hidden = true;
       clearCallouts();
+      placeCharacter();
     }
 
     // ---- messages from the host ----
@@ -2601,7 +2734,13 @@
     function receive(message) {
       if (!isObject(message)) return;
       if (message.type === "finished") {
+        const words = finished ? null : finishedWords();
         finish();
+        if (words) {
+          spoken = null;
+          finishedSaid = true;
+          speak(words);
+        }
       } else if (message.type === "saved") {
         if (Number.isInteger(message.rev) && message.rev >= 0 && message.rev <= rev) {
           savedRev = Math.max(savedRev, message.rev);
@@ -2623,10 +2762,18 @@
         }
         renderStatus();
         startTourIfReady();
+        if (!finished) {
+          if (status && status.state === "done") speakRoundEnd();
+          else if (character) {
+            spoken = null;
+            character.dismiss();
+          }
+        }
       } else if (message.type === "tour") {
         if (!Array.isArray(message.steps) || tourActive) return;
         tourSteps = validSteps(message.steps);
         startTourIfReady();
+        if (status && status.state === "done" && !finished) speakRoundEnd();
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
         if (n) setProposal(n, message.card_id, null);
@@ -2644,6 +2791,13 @@
         renderMessages(n);
       }
     }
+    if (options.character && typeof options.character.create === "function") {
+      try {
+        character = options.character.create({ doc, root: layerEl, look: characterLook(), onChange: characterChanged });
+      } catch (e) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] the character was not drawn", e);
+      }
+    }
     relayout();
     const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
     if (draftNote && !draftNote.deleted && typeof saved.draft === "string" && saved.draft !== "") {
@@ -2654,7 +2808,9 @@
     startAnswers();
     updateSaveState();
     renderStatus();
+    const tourUnseen = Math.max(sends, 1) > seenRound;
     startTourIfReady();
+    if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakRoundEnd();
     if (finished) finish();
 
     return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, widgets, addWidget };
@@ -2782,6 +2938,7 @@
       seenRound: state.seen_round || 0,
       finished: state.finished === true,
       widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
+      character: window.CompassCharacter || null,
     });
     host.listen((message) => layer.receive(message));
     document.addEventListener("deck:slide", (event) => {
