@@ -69,6 +69,7 @@ SHORTHAND = re.compile(r"(?<![\w-])(?:[A-Z]{1,3}\d{1,3}|[A-Z]{2,6})(?![\w-])")
 SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
 GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
 INLINE_CODE = re.compile(r"`[^`]*`")
+FENCE_LINE = re.compile(r"^[ \t>]*(`{3,}|~{3,})")
 WAITING_LABEL = "Waiting on you"
 WAITING_MEANING = "waiting on you"
 QUESTION_CHOICES = ("Yes", "No", "Not sure")
@@ -1324,7 +1325,18 @@ def _check_overview(parser, records, problems):
     if lines is None:
         return
     marked = list(first["guesses"])
+    fence = None
     for number, line in enumerate(lines, start=1):
+        opened = FENCE_LINE.match(line)
+        if opened:
+            if fence is None:
+                fence = opened.group(1)
+            elif opened.group(1)[0] == fence[0] and len(
+                    opened.group(1)) >= len(fence):
+                fence = None
+            continue
+        if fence is not None:
+            continue
         if not GUESS_IN_TEXT.search(INLINE_CODE.sub("", line)):
             continue
         shown = " ".join(line.split())
