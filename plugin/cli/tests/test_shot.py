@@ -214,13 +214,19 @@ class World:
         self.terminated = []
         self.browsers = []
         self.launches = []
+        self.port_files_seen = []
         self.next_pid = 4100
 
-    def launch(self, executable, port, profile):
+    def launch(self, executable, profile):
         pid = self.next_pid
         self.next_pid += 4
-        self.launches.append((str(executable), port, str(profile)))
-        browser = FakeBrowser(port, on_close=self._handle_close)
+        self.port_files_seen.append(
+            (Path(profile) / shotlib.PORT_FILE).exists())
+        browser = FakeBrowser(0, on_close=self._handle_close)
+        self.launches.append((str(executable), browser.port, str(profile)))
+        Path(profile).mkdir(parents=True, exist_ok=True)
+        (Path(profile) / shotlib.PORT_FILE).write_text(
+            f"{browser.port}\n/devtools/browser/b\n", encoding="utf-8")
         browser.pid = pid
         self.browsers.append(browser)
         self.procs[pid] = "chrome.exe"
@@ -339,8 +345,8 @@ def test_a_browser_that_dies_during_the_capture_is_replaced_once(world):
 
 
 def test_a_failure_after_a_fresh_start_is_reported_not_retried(world):
-    def launch_and_break(executable, port, profile):
-        pid = world.launch(executable, port, profile)
+    def launch_and_break(executable, profile):
+        pid = world.launch(executable, profile)
         world.browsers[-1].drop_next_socket = True
         return pid
 
@@ -614,21 +620,65 @@ def test_browser_names_are_recognised():
     assert not shotlib.is_browser_name(None)
 
 
-def test_free_port_skips_a_port_in_use():
-    holder = FakeBrowser()
-    try:
-        assert shotlib.find_free_port(holder.port, 5) != holder.port
-    finally:
-        holder.shutdown()
+def test_the_port_comes_from_the_file_the_browser_writes(tmp_path):
+    (tmp_path / shotlib.PORT_FILE).write_text(
+        "40123\n/devtools/browser/abc\n", encoding="utf-8")
+    assert shotlib.read_port_file(tmp_path) == 40123
 
 
-def test_free_port_reports_when_the_range_is_taken():
-    holder = FakeBrowser()
-    try:
-        with pytest.raises(shotlib.ShotError):
-            shotlib.find_free_port(holder.port, 1)
-    finally:
-        holder.shutdown()
+@pytest.mark.parametrize("text", ["", "\n", "not a port\n", "0\n", "-5\n"])
+def test_a_port_file_without_a_usable_port_reads_as_none(tmp_path, text):
+    (tmp_path / shotlib.PORT_FILE).write_text(text, encoding="utf-8")
+    assert shotlib.read_port_file(tmp_path) is None
+
+
+def test_a_missing_port_file_reads_as_none(tmp_path):
+    assert shotlib.read_port_file(tmp_path) is None
+
+
+def test_a_port_file_left_by_a_former_browser_is_not_used(world):
+    profile = world.root / "shot-profile"
+    profile.mkdir(parents=True)
+    (profile / shotlib.PORT_FILE).write_text(
+        "1\n/devtools/browser/old\n", encoding="utf-8")
+    result = world.take_shot()
+    assert world.port_files_seen == [False]
+    assert result["port"] == world.browsers[0].port != 1
+
+
+def test_the_recorded_port_is_the_one_the_browser_chose(world):
+    result = world.take_shot()
+    assert result["port"] == world.browsers[0].port
+    assert world.read_state()["port"] == result["port"]
+
+
+def test_a_browser_that_exits_before_listening_is_reported(world):
+    def launch_and_die(executable, profile):
+        return world.next_pid
+
+    with pytest.raises(shotlib.ShotError) as caught:
+        shotlib.take_shot("http://localhost/", world.root / "o.png",
+                          root=world.root, launch=launch_and_die,
+                          executable=Path("fake-chrome"))
+    assert "exited before it listened" in str(caught.value)
+    assert world.read_state() is None
+
+
+def test_a_browser_that_never_listens_is_ended_after_the_timeout(
+        world, monkeypatch):
+    monkeypatch.setattr(shotlib, "START_TIMEOUT", 0.5)
+
+    def launch_and_stay_silent(executable, profile):
+        world.procs[world.next_pid] = "chrome.exe"
+        return world.next_pid
+
+    with pytest.raises(shotlib.ShotError) as caught:
+        shotlib.take_shot("http://localhost/", world.root / "o.png",
+                          root=world.root, launch=launch_and_stay_silent,
+                          executable=Path("fake-chrome"))
+    assert "did not start listening" in str(caught.value)
+    assert world.terminated == [world.next_pid]
+    assert world.read_state() is None
 
 
 def test_the_browser_named_by_the_environment_wins(tmp_path, monkeypatch):
@@ -667,16 +717,32 @@ def test_the_browser_starts_headless_with_its_own_profile(
         return FakeProcess()
 
     monkeypatch.setattr(shotlib.subprocess, "Popen", record_popen)
-    pid = shotlib.spawn_browser(Path("chrome.exe"), 9444, tmp_path / "profile")
+    pid = shotlib.spawn_browser(Path("chrome.exe"), tmp_path / "profile")
     assert pid == 777
     command, options = started[0]
     assert "--headless=new" in command
-    assert "--remote-debugging-port=9444" in command
+    assert "--remote-debugging-port=0" in command
     assert f"--user-data-dir={tmp_path / 'profile'}" in command
     assert not any(arg.startswith("--headless") and arg != "--headless=new"
                    for arg in command)
     assert options["stdout"] is subprocess.DEVNULL
     assert (tmp_path / "profile").is_dir()
+
+
+def test_starting_the_browser_clears_the_port_file_of_a_former_one(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / shotlib.PORT_FILE).write_text("1\n", encoding="utf-8")
+
+    class FakeProcess:
+        pid = 5
+
+    monkeypatch.setattr(shotlib.subprocess, "Popen",
+                        lambda command, **options: FakeProcess())
+    shotlib.spawn_browser(Path("chrome.exe"), profile)
+    assert not (profile / shotlib.PORT_FILE).exists()
 
 
 def test_the_launch_guard_stops_the_browser_and_records_the_start(
@@ -689,7 +755,7 @@ def test_the_launch_guard_stops_the_browser_and_records_the_start(
 
     monkeypatch.setattr(shotlib.subprocess, "Popen", refuse_popen)
     with pytest.raises(shotlib.LaunchBlocked):
-        shotlib.spawn_browser(Path("chrome.exe"), 9444, tmp_path / "profile")
+        shotlib.spawn_browser(Path("chrome.exe"), tmp_path / "profile")
     assert "shot headless browser" in record.read_text(encoding="utf-8")
     assert not (tmp_path / "profile").exists()
     assert launchguard.blocked("probe") is True

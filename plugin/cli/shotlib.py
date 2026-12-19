@@ -20,7 +20,6 @@ import math
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -30,8 +29,7 @@ import cdplib
 import launchguard
 import sessionslib
 
-DEFAULT_PORT = 9333
-PORT_TRIES = 50
+PORT_FILE = "DevToolsActivePort"
 START_TIMEOUT = 20
 NAV_TIMEOUT = 30
 LOCK_TIMEOUT = 180
@@ -232,15 +230,24 @@ def find_executable():
                     "the browser's executable")
 
 
-def find_free_port(start=DEFAULT_PORT, tries=PORT_TRIES):
-    for port in range(start, start + tries):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    raise ShotError(f"no free port from {start} to {start + tries - 1}")
+def clear_port_file(profile):
+    """Remove the port file a former browser left in `profile`."""
+    try:
+        (Path(profile) / PORT_FILE).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def read_port_file(profile):
+    """The port the browser chose, read from the file it writes in its
+    profile folder once it listens; None until then."""
+    try:
+        first = (Path(profile) / PORT_FILE).read_text(
+            encoding="utf-8").splitlines()[0]
+        port = int(first.strip())
+    except (OSError, IndexError, ValueError):
+        return None
+    return port if port > 0 else None
 
 
 def refuse_blocked_launch(what="shot headless browser"):
@@ -251,14 +258,17 @@ def refuse_blocked_launch(what="shot headless browser"):
                             "no browser started")
 
 
-def spawn_browser(executable, port, profile):
-    """Start the browser with no window and return its process id."""
-    refuse_blocked_launch(f"shot headless browser {executable} port {port}")
+def spawn_browser(executable, profile):
+    """Start the browser with no window and return its process id. The
+    browser picks its own debugging port (`--remote-debugging-port=0`) and
+    writes it to `DevToolsActivePort` in `profile`."""
+    refuse_blocked_launch(f"shot headless browser {executable}")
     Path(profile).mkdir(parents=True, exist_ok=True)
+    clear_port_file(profile)
     command = [str(executable), "--headless=new", "--disable-gpu",
                "--no-first-run", "--no-default-browser-check",
                f"--window-size={DEFAULT_WIDTH},{DEFAULT_HEIGHT}",
-               f"--remote-debugging-port={port}",
+               "--remote-debugging-port=0",
                f"--user-data-dir={profile}", "about:blank"]
     options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                "stderr": subprocess.DEVNULL}
@@ -305,17 +315,23 @@ def ensure_browser(root, launch=None, executable=None):
         refuse_blocked_launch()
         launch = spawn_browser
     executable = executable or find_executable()
-    port = find_free_port()
-    pid = launch(executable, port, get_profile_path(root))
+    profile = get_profile_path(root)
+    clear_port_file(profile)
+    pid = launch(executable, profile)
     deadline = time.time() + START_TIMEOUT
-    while read_version(port) is None:
+    port = None
+    while port is None or read_version(port) is None:
+        if read_process_name(pid) is None:
+            raise ShotError("the browser exited before it listened; check "
+                            f"that no other browser holds {profile}")
         if time.time() >= deadline:
             terminate(pid)
-            raise ShotError(f"the browser did not answer on port {port} "
-                            f"within {START_TIMEOUT} seconds")
+            raise ShotError("the browser did not start listening within "
+                            f"{START_TIMEOUT} seconds")
         time.sleep(0.2)
+        port = read_port_file(profile)
     state = {"port": port, "pid": pid, "browser": str(executable),
-             "profile": str(get_profile_path(root)), "tab": None}
+             "profile": str(profile), "tab": None}
     write_state(root, state)
     return state, True
 
