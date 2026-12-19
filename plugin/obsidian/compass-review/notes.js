@@ -1236,7 +1236,7 @@
       const add = (cardId, key, box) => {
         if (isRect(box) && box.w > 0 && box.h > 0) out.push({ cardId, key, box: { x: box.x, y: box.y, w: box.w, h: box.h } });
       };
-      for (const s of inView.length ? inView : fresh.slides) {
+      for (const s of inView) {
         for (const card of s.cards) {
           add(card.id, `card:${card.id}`, card.box);
           for (const e of card.elements || []) add(card.id, `element:${card.id}:${e.id}`, e.box);
@@ -1271,6 +1271,20 @@
       return best < 0 ? null : list[best];
     }
 
+    // The largest selectable inside the one at `at`, or null at a leaf. A selectable of the same size
+    // is inside it when it is listed later.
+    function childAt(list, at) {
+      const current = list[at];
+      let best = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (i === at || !contains(current.box, list[i].box)) continue;
+        const smaller = areaOf(list[i].box) < areaOf(current.box) || (areaOf(list[i].box) === areaOf(current.box) && i > at);
+        if (!smaller) continue;
+        if (best < 0 || areaOf(list[i].box) > areaOf(list[best].box)) best = i;
+      }
+      return best < 0 ? null : list[best];
+    }
+
     // Draws the outline over the outlined selectable, or hides it; returns the selectable.
     function showOutline() {
       const target = outlinedKey === null ? null : selectables().find((c) => c.key === outlinedKey) || null;
@@ -1282,11 +1296,17 @@
       return target;
     }
 
+    // The pointer event's place in the layer's coordinates, or null when it carries none.
+    function pointOf(ev) {
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
+      const origin = layerOrigin();
+      return { x: ev.clientX - origin.x, y: ev.clientY - origin.y };
+    }
+
     // A pointer at a new place outlines the smallest selectable there and drops the Up path.
     function pointAt(ev) {
-      if (!selecting || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
-      const origin = layerOrigin();
-      const point = { x: ev.clientX - origin.x, y: ev.clientY - origin.y };
+      const point = selecting ? pointOf(ev) : null;
+      if (!point) return;
       if (lastPoint && lastPoint.x === point.x && lastPoint.y === point.y) return;
       lastPoint = point;
       outlinePath = [];
@@ -1295,16 +1315,36 @@
       showOutline();
     }
 
+    // Takes the outline off: nothing is outlined and the Up path is dropped.
+    function clearOutline() {
+      outlinedKey = null;
+      outlinePath = [];
+      lastPoint = null;
+      selectOutline.hidden = true;
+    }
+
+    // Up goes to the smallest selectable holding the outlined one whole, Down back the way Up came or,
+    // with no path, to the largest selectable inside it. With nothing outlined either key outlines the
+    // first card of the slide in view, so a keyboard alone reaches an element.
     function moveOutline(up) {
-      if (up) {
-        const list = selectables();
-        const at = list.findIndex((c) => c.key === outlinedKey);
-        const parent = at < 0 ? null : parentAt(list, at);
+      const list = selectables();
+      const at = list.findIndex((c) => c.key === outlinedKey);
+      if (at < 0) {
+        const first = list.find((c) => c.key.startsWith("card:"));
+        if (!first) return;
+        outlinedKey = first.key;
+        outlinePath = [];
+      } else if (up) {
+        const parent = parentAt(list, at);
         if (!parent) return;
         outlinePath.push(outlinedKey);
         outlinedKey = parent.key;
       } else if (outlinePath.length) {
         outlinedKey = outlinePath.pop();
+      } else {
+        const child = childAt(list, at);
+        if (!child) return;
+        outlinedKey = child.key;
       }
       showOutline();
     }
@@ -1312,10 +1352,7 @@
     function setSelecting(on) {
       if (on && finished) return;
       selecting = on;
-      outlinedKey = null;
-      outlinePath = [];
-      lastPoint = null;
-      selectOutline.hidden = true;
+      clearOutline();
       selectBtn.setAttribute("aria-pressed", on ? "true" : "false");
       if (on) {
         layerEl.setAttribute("data-select", "true");
@@ -1341,25 +1378,33 @@
       draw({ cardId: target.cardId, area: target.box, kind });
     }
 
-    bar.addEventListener("keydown", (ev) => {
+    // Escape anywhere in the layer leaves select mode before a thread or the notes list sees the key.
+    layerEl.addEventListener("keydown", (ev) => {
       if (ev.key !== "Escape" || !selecting) return;
+      ev.stopPropagation();
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const fromSurface = ev.target === surface;
       setSelecting(false);
-      selectBtn.focus();
-    });
+      if (fromSurface || ev.target === bar) selectBtn.focus();
+    }, true);
     surface.addEventListener("pointermove", pointAt);
+    surface.addEventListener("pointerleave", () => {
+      if (selecting) clearOutline();
+    });
+    // A click inside the outlined element's box notes that element, so Up then a click keeps the
+    // parent; a click elsewhere outlines what lies under it as a pointer move does.
     surface.addEventListener("click", (ev) => {
       if (!selecting) return;
-      pointAt(ev);
+      const point = pointOf(ev);
+      const held = outlinedKey === null || !point ? null : selectables().find((c) => c.key === outlinedKey);
+      if (!held || point.x < held.box.x || point.x > held.box.x + held.box.w || point.y < held.box.y || point.y > held.box.y + held.box.h) pointAt(ev);
       selectOutlined();
     });
     surface.addEventListener("keydown", (ev) => {
       if (!selecting) return;
-      if (!SELECT_KEYS.includes(ev.key)) return;
+      if (!SELECT_KEYS.includes(ev.key) || ev.key === "Escape") return;
       if (typeof ev.preventDefault === "function") ev.preventDefault();
-      if (ev.key === "Escape") {
-        setSelecting(false);
-        selectBtn.focus();
-      } else if (ev.key === "Enter") selectOutlined();
+      if (ev.key === "Enter") selectOutlined();
       else moveOutline(ev.key === "ArrowUp");
     });
 
@@ -1720,6 +1765,7 @@
         if (target) v.proposalText.textContent = `Compass proposes moving this note to the card "${target.card.title}".`;
       }
       syncVerdicts();
+      if (selecting) showOutline();
       marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
       marksToggle.setAttribute("aria-pressed", marksHidden ? "true" : "false");
       const notesLabel = `Notes (${list.length})`;
@@ -2376,6 +2422,7 @@
     function viewSlide(slideId) {
       if (!nonEmptyString(slideId)) return;
       slide = slideId;
+      if (selecting) clearOutline();
       relayout();
     }
 
