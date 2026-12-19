@@ -34,7 +34,7 @@ Card rules, each with its reason:
 - A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
-- `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw every card where the answer is no.
+- `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
 - Never ask the human to download, save or move a file. The page saves each answer itself.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
