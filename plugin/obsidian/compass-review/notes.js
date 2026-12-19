@@ -590,6 +590,7 @@
     ".cn-layer[data-mode] .cn-surface{pointer-events:auto;cursor:crosshair}",
     ".cn-layer[data-select] .cn-surface{pointer-events:auto;cursor:pointer}",
     ".cn-surface:focus{outline:none}",
+    ".cn-layer[data-select] .cn-surface:focus-visible{outline:2px solid var(--cn-accent);outline-offset:-2px}",
     ".cn-rubber{position:absolute;border:2px dashed var(--cn-kind);background:transparent;pointer-events:none}",
     ".cn-mark{position:absolute;pointer-events:none}",
     ".cn-verdict{position:absolute;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px;padding:4px;pointer-events:none}",
@@ -1239,7 +1240,7 @@
       for (const s of inView) {
         for (const card of s.cards) {
           add(card.id, `card:${card.id}`, card.box);
-          for (const e of card.elements || []) add(card.id, `element:${card.id}:${e.id}`, e.box);
+          for (const e of card.elements || []) if (isObject(e)) add(card.id, `element:${card.id}:${e.id}`, e.box);
           (card.blocks || []).forEach((b, i) => { if (isBlock(card, b)) add(card.id, `block:${card.id}:${i}`, b.box); });
         }
       }

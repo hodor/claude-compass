@@ -125,4 +125,27 @@ describe("select mode: click targets, keyboard start, slide changes, Escape, unk
     at(ctx, "pointermove", IN_NODE_A);
     closeBox(outBox(outline(ctx)), { x: 40, y: 540, w: 100, h: 50 }, "outlined again at the same point");
   });
+
+  it("skips a null or non-object entry among the card's elements and still outlines the good ones", () => {
+    /** Adversarial where: one null entry in card.elements throws out of the pointer handler, so select mode
+     *  dies for the whole slide; asymmetric: a good element sits after the bad entries. */
+    const ctx = start();
+    const c2 = ctx.page.slides[0].cards[1];
+    c2.elements = [null, 7, "pic", ...c2.elements];
+    selBtn(ctx).click();
+    at(ctx, "pointermove", IN_NODE_A);
+    closeBox(outBox(outline(ctx)), { x: 40, y: 540, w: 100, h: 50 }, "the good node after bad entries");
+  });
+
+  it("shows a focus ring on the surface for keyboard focus while select mode is on, in the page palette", () => {
+    /** Adversarial where: the surface hides its focus outline, so a keyboard user in select mode sees no
+     *  sign that the keys reach it; the ring must be a :focus-visible rule on the select-mode surface and
+     *  use the layer's accent colour, and the plain :focus rule must not out-rank it. */
+    const ctx = start();
+    const css = kit.descendants(ctx.root).filter((e) => e.localName === "style").map((e) => e.textContent).join("\n");
+    const rule = /\.cn-layer\[data-select\] \.cn-surface:focus-visible\{([^}]*)\}/.exec(css);
+    assert.ok(rule, "no :focus-visible rule for the select-mode surface");
+    assert.match(rule[1], /outline:\s*2px solid var\(--cn-accent\)/);
+    assert.doesNotMatch(rule[1], /outline:\s*none/);
+  });
 });
