@@ -719,6 +719,7 @@ def _perform(vault_root, project_root, force, apply_models):
             new_version = _plugin_version(src_dir) or "?"
             additions = _apply(src_dir, project_root, apply_models)
             _normalize_flat_specs(vault_root)
+            raw = _read_plugin_yaml(vault_root)[1] or raw
             notice = None
             if new_version == installed and (additions.get("kept") or additions.get("review_install")):
                 clause = _additions_clause(additions)
@@ -764,6 +765,7 @@ def _perform(vault_root, project_root, force, apply_models):
             return {"status": "bad-source", "notice": None}
         additions = _apply(src, project_root, apply_models)
         _normalize_flat_specs(vault_root)
+        raw = _read_plugin_yaml(vault_root)[1] or raw
         _write_plugin_yaml(
             vault_root,
             raw,

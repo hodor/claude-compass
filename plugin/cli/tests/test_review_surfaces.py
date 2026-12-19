@@ -397,9 +397,9 @@ class InstallWordingForPerUserEditors(SurfaceProject):
         self.register(*surfaces)
         settings = {
             "no setting": (PLUGIN_YAML, ["obsidian"]),
-            "picks vscode": ("review_editor: vscode\n" + PLUGIN_YAML, ["obsidian", "vscode"]),
-            "picks cursor": ("review_editor: cursor\n" + PLUGIN_YAML, ["obsidian", "cursor"]),
-            "picks obsidian": ("review_editor: obsidian\n" + PLUGIN_YAML, ["obsidian"]),
+            "picks vscode": ("review_editor: vscode\nreview_prefers: markdown\n" + PLUGIN_YAML, ["obsidian", "vscode"]),
+            "picks cursor": ("review_editor: cursor\nreview_prefers: markdown\n" + PLUGIN_YAML, ["obsidian", "cursor"]),
+            "picks obsidian": ("review_editor: obsidian\nreview_prefers: markdown\n" + PLUGIN_YAML, ["obsidian"]),
         }
         path = self.vault / "meta" / "plugin.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)

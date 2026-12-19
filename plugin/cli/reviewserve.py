@@ -135,7 +135,7 @@ LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
 WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
 COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
-MARKDOWN_EDITORS = ("obsidian", "vscode", "system")
+MARKDOWN_EDITORS = ("obsidian", "vscode", "cursor", "system")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
@@ -1293,6 +1293,11 @@ def editor_launch(compass_vault, record):
         command = shutil.which("code")
         if command is None:
             raise Refusal(422, "markdown_editor names vscode, and `code` is not on the PATH")
+        return "command", [command, "--reuse-window", str(record)]
+    if name == "cursor":
+        command = shutil.which("cursor")
+        if command is None:
+            raise Refusal(422, "markdown_editor names cursor, and `cursor` is not on the PATH")
         return "command", [command, "--reuse-window", str(record)]
     if name == "system":
         return "system", str(record)

@@ -83,10 +83,10 @@ class AutomaticInstall(wf.WebFirst):
             for label, setting, browser, commands, installed_in in rows:
                 with self.subTest(label):
                     self.has_browser = browser
-                    self.arrange(setting, commands, extension=False)
+                    self.arrange(setting, commands, extension=False, prefers=setting not in (None, "web"))
                     reviewlib.install(self.vault, automatic=True)
                     by_update = self.installers()
-                    self.arrange(setting, commands, extension=False)
+                    self.arrange(setting, commands, extension=False, prefers=setting not in (None, "web"))
                     surface, _, reason = reviewlib.choose(self.spec)
                     by_review = self.installers()
                     self.assertEqual(by_update, by_review, f"update: {by_update}; review: {by_review}; {reason}")

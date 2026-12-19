@@ -69,7 +69,9 @@ python "$SRC/cli/compass" self-update --install-tree "$SRC/cli" .claude/cli
 
 # The Compass Review Obsidian plugin, and its copy into the project's
 # Obsidian vault when Obsidian has opened one (never creates .obsidian/); the
-# VS Code and Cursor extensions are installed only for the project's review editor
+# VS Code and Cursor extensions are installed only for the project's review editor.
+# A project whose review_editor names a Markdown editor without a review_prefers: markdown
+# line is moved to the browser first, and the command prints one line saying so.
 python "$SRC/cli/compass" self-update --install-tree "$SRC/obsidian" .claude/obsidian
 if command -v python3 >/dev/null 2>&1; then
   python3 .claude/cli/compass review --install --selected
@@ -195,7 +197,7 @@ fi
 rm -rf "$TMP"
 ```
 
-Report: version delta (old -> new), counts of files refreshed, whether the python check passed, step 4b's lines in the notice's words (`local additions re-applied: <names>`, `no shipped file: <names>`, and `local additions not applied (run compass doctor)` when any failed; nothing when the project has no additions), any `hand edits saved to meta/local/kept: <names>` with the pointer that `compass overlay --extract <name>` turns lines added after the shipped text into a local addition and names each change it cannot express, and doctor's table. A WARN or FAIL row means the update landed only partway - name the failing check and the fix command doctor prints, rather than reporting the update as clean. The `obsidian review` row is the exception: a WARN there means the human has not yet turned the plugin on, which Obsidian lets only him do; relay its steps to him as they are.
+When step 4 printed a line starting `reviews now open in your browser`, relay that line as it is, so the human learns where reviews open and how to keep his editor. A line starting `reviews could not be moved to your browser` is relayed with it. Report: version delta (old -> new), counts of files refreshed, whether the python check passed, step 4b's lines in the notice's words (`local additions re-applied: <names>`, `no shipped file: <names>`, and `local additions not applied (run compass doctor)` when any failed; nothing when the project has no additions), any `hand edits saved to meta/local/kept: <names>` with the pointer that `compass overlay --extract <name>` turns lines added after the shipped text into a local addition and names each change it cannot express, and doctor's table. A WARN or FAIL row means the update landed only partway - name the failing check and the fix command doctor prints, rather than reporting the update as clean. The `obsidian review` row is the exception: a WARN there means the human has not yet turned the plugin on, which Obsidian lets only him do; relay its steps to him as they are.
 
 ### 8. Nothing to restart
 
