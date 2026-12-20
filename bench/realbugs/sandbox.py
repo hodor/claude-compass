@@ -50,9 +50,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+# The overhead folder holds its own `sandbox.py` and `grade.py`. It goes last
+# on the path, so it supplies `launch` and never shadows a real-bug module.
 _OVERHEAD_DIR = Path(__file__).resolve().parent.parent / "overhead"
 if str(_OVERHEAD_DIR) not in sys.path:
-    sys.path.insert(0, str(_OVERHEAD_DIR))
+    sys.path.append(str(_OVERHEAD_DIR))
 
 import launch  # noqa: E402
 
