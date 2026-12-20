@@ -266,7 +266,7 @@ git add -- .compass ':!.compass/tmp'
 git commit -m "Scaffold the Compass vault"
 ```
 
-A repository that already has commits is left as it is. When the commit fails because git has no `user.name` or `user.email`, tell the human and go on: reviews then fall back to questions in the terminal until a commit exists.
+A vault that is a repository of its own (its folder holds a `.git`) is committed in that repository with `git -C .compass`. A repository that already has commits is left as it is. When the commit fails because git has no `user.name` or `user.email`, tell the human and go on: reviews then fall back to questions in the terminal until a commit exists.
 
 ### 3B. Existing project - migrate
 
@@ -302,7 +302,7 @@ Draft a short Compass section - rules, not essays:
 - Specs start as `draft`. Nothing happens until the human approves.
 - Compass agents are available for research, planning, building, testing, validation.
 - All code changes require tests.
-- `git add <file>` - never `-A` or `.`
+- `git add <file>` - never `-A` or `.`; commit a vault file in the repository that holds it (`git -C .compass ...` when the vault is its own repository)
 
 **Start here:** `.compass/index.md` (map) and `.compass/active.md` (tasks).
 **Help:** `/compass:guide` (workflow) or `/compass:checkup` (health).

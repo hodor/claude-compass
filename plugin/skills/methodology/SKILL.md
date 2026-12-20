@@ -167,7 +167,7 @@ Use for: implementing a paper's technique, adopting an algorithm, technologies w
 
 When an agent is instructed to commit:
 
-- `git add <specific-file>` - never `-A` or `.`.
+- `git add <specific-file>` - never `-A` or `.`. Run git in the repository that holds the file: `git -C .compass ...` for a vault that is its own repository.
 - Never commit `.compass/tmp/` or draft handoffs not ready for source control.
 - Imperative mood. Explain *why* (from conversation), not just *what* (from diff).
 - After committing: `git log --oneline -3` to confirm.

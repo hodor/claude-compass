@@ -63,7 +63,7 @@ Delegates entirely to `compass doctor`'s automatic step registration check, repo
 
 ### 9. Git state
 
-Uncommitted vault files (handoffs, specs, plans) are invisible to other sessions. Flag them.
+Uncommitted vault files (handoffs, specs, plans) are invisible to other sessions. Flag them, asking git in the repository that holds the vault (`git -C .compass status` when it is its own repository).
 
 ## Output format
 

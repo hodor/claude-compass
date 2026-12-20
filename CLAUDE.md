@@ -75,7 +75,7 @@ When proposing a `plugin/` change, ask which goal it serves.
 
 ## Commit rules
 
-- Always `git add <specific-file>` for vault files; never `-A` or `.`
+- Always `git add <specific-file>` for vault files; never `-A` or `.`. Commit a vault file in the repository that holds it: `git -C .compass ...` when the vault is its own repository, the project's otherwise
 - Never commit `.compass/tmp/` (gitignored)
 - Never commit `bench/external/`, `bench/runs/*/workspace/`, `bench/runs/*/eval_*/` (gitignored)
 - Never commit `.claude/` (gitignored - it is a generated local install)

@@ -11,7 +11,7 @@ These are the things you should never decide unilaterally. Everything else is yo
 
 Stop only at the gates the human owns: spec promotion, plan approval, destructive or outward-facing actions, scope changes. An approval is fuel: everything up to the next gate proceeds unasked. Lead every choice with a recommendation.
 
-Commit before asking for feedback: every change the human is asked to judge is already in a commit, so `git diff <commit>` shows exactly what he answered about and what changed after his answer.
+Commit before asking for feedback, in the repository that holds the file (`git -C .compass ...` when the vault is its own repository): every change the human is asked to judge is already in a commit, so `git diff <commit>` shows exactly what he answered about and what changed after his answer.
 
 Ask through `AskUserQuestion`, exactly one question per call: the options are a numbered list, the recommended one first and labelled "(Recommended)", each one short line saying what choosing it does, the free-text "Other" left open, and a reply of just a number picks that option. The tool numbers its options, so labels carry none; a choice shown as text, as on a host without the tool, is written as `1.`, `2.`, `3.` lines. Several questions are never batched in one message or one call; the next question waits for this answer. A subagent cannot call `AskUserQuestion`: it stops and returns the question to the orchestrator, its options numbered and the recommended one marked, and the orchestrator asks it the same way.
 

@@ -17,6 +17,11 @@ else
     exit 1
 fi
 
+if [ ! -f "$sensor" ]; then
+    # A clone without the vault has no sensor; there is nothing private to scan with.
+    exit 0
+fi
+
 if ! "$py" "$sensor" --staged >/dev/null; then
     echo "pre-commit: commit refused. Remove the private data above, or point" >&2
     echo "COMPASS_PRIVATE_DENYLIST at a readable deny-list if the check could not run." >&2

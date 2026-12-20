@@ -113,7 +113,7 @@ Index updates are automatic. The PostToolUse hook fires `index-sync` on every va
 
 ### 11. Commit (only if instructed)
 
-- `git add <specific files>`. Never `-A` or `.`.
+- `git add <specific files>`. Never `-A` or `.`. A vault file is committed in the repository that holds it (`git -C .compass ...` when the vault is its own repository).
 - Never stage `.compass/tmp/` or draft handoffs.
 - Commit message in imperative mood. Explain why, not what.
 - `git log --oneline -3` to confirm.
