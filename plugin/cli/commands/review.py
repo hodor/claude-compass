@@ -14,11 +14,14 @@ front of the human in a visual md interface and wait for the verdict.
 order given, delivers it to the review surface selected for the vault (see
 `reviewlib.selected_surface` and `review_surfaces`), and waits. Every file must be committed or ignored by git, sit in the same
 `.compass` vault and the same git repository, and be shown by the same
-surface; the first file that fails names the refusal. A repeated path counts
-once. With several files the request also carries `session` (the
-`CLAUDE_CODE_SESSION_ID` value, empty when unset), `project` (the name of the
-folder holding the vault) and, per file, an optional one-line reason given by
-`--why <path>=<line>`, repeatable. A one-file request carries none of these,
+surface; the first file that fails names the refusal. On the browser surface
+every `.md` record must be given with the `.html` page of the same folder and
+name (the page `compass deck build` writes); a record without one is refused
+before any request is written. A repeated path counts once. With several
+files the request also carries `session` (the `CLAUDE_CODE_SESSION_ID` value,
+empty when unset), `project` (the name of the folder holding the vault) and,
+per file, an optional one-line reason given by `--why <path>=<line>`,
+repeatable. A one-file request carries none of these,
 and `--why` needs several files.
 
 When the surface writes the verdict, it prints the verdict JSON, then
@@ -903,6 +906,10 @@ def _prepare(given):
         return _check_documents(given)
 
 
+class NeedsPage(reviewlib.GitUnavailable):
+    """A Compass record sent to the browser without its page."""
+
+
 def _check_documents(given):
     documents, first = [], None
     for name in given:
@@ -924,7 +931,22 @@ def _check_documents(given):
               or not _same(vault, first[2]) or not _same(root, first[3])):
             raise reviewlib.GitUnavailable(f"{name} is not in the same vault and repository as {given[0]}")
         documents.append(document)
+    if reviewlib.shows_in_browser(first[0]):
+        _require_pages(documents, given)
     return (documents, *first)
+
+
+def _require_pages(documents, given):
+    """Raise `NeedsPage` naming the first Markdown record of `documents` that
+    has no `.html` page of the same folder and name among them. The browser
+    shows a record alone as a title and the "You decide" box; with its page it
+    shows the document."""
+    pages = {_key(d) for d in documents if d.suffix.lower() == ".html"}
+    for document, name in zip(documents, given):
+        if document.suffix.lower() == ".md" and _key(document.with_suffix(".html")) not in pages:
+            page = Path(name).with_suffix(".html")
+            raise NeedsPage(f"{name} has no page for the browser: build {page} with `compass deck build <cards.json>`"
+                            f" and send both files, `compass review {name} {page}`.")
 
 
 def run(args):
@@ -977,6 +999,9 @@ def run(args):
 
     try:
         documents, surface, context, compass_vault, root, commit = _prepare(given)
+    except NeedsPage as exc:
+        print(exc)
+        return 1
     except reviewlib.GitUnavailable as exc:
         print(f"not configured: {exc}")
         return 1

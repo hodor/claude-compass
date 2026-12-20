@@ -61,6 +61,7 @@ import review_surfaces  # noqa: E402
 import reviewlib  # noqa: E402
 import test_review_editor_selection as sel  # noqa: E402
 import test_review_vscode as vs  # noqa: E402
+from test_review_needs_page import allow_records_alone  # noqa: E402
 from review_surfaces import obsidian as obsidian_surface  # noqa: E402
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -84,6 +85,7 @@ class WebFirst(sel.Selection):
 
     def setUp(self):
         super().setUp()
+        allow_records_alone(self)
         self.has_browser = False
         self.delivered = []
         self.browser_opened = []
