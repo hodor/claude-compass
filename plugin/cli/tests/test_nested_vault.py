@@ -167,3 +167,40 @@ def test_conventions_list_vault_files_of_a_nested_repository(project):
     paths, error = conventions._changed_files(root, base)
     assert error is None
     assert ".compass/specs/s.md" in paths
+
+
+def test_guard_hook_in_a_nested_vault_runs_the_enclosing_projects_script(project):
+    from compassapi import privacy
+
+    root, vault = project
+    script = root / "plugin" / "cli" / "compassapi" / "privacy.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import sys, pathlib\n"
+        "open(pathlib.Path(sys.argv[0]).with_name('ran.txt'), 'a').write(sys.argv[1] + '\\n')\n",
+        encoding="utf-8")
+    assert privacy.install_hooks(str(vault))["pre-commit"] == "installed"
+    (vault / "note.md").write_text("# N\n", encoding="utf-8")
+    _commit(vault, "note")
+    ran = (script.parent / "ran.txt").read_text(encoding="utf-8").split()
+    assert ran == ["pre-commit", "commit-msg"]
+
+
+def test_tracked_hooks_of_the_code_repository_carry_the_guard_block():
+    from compassapi import privacy
+
+    hooks = Path(__file__).resolve().parents[3] / ".githooks"
+    for name in ("pre-commit", "commit-msg", "pre-push"):
+        text = (hooks / name).read_text(encoding="utf-8")
+        assert privacy._has_block(text), name
+
+
+def test_pre_commit_hook_skips_when_the_vault_sensor_is_absent(tmp_path):
+    hook = Path(__file__).resolve().parents[3] / ".githooks" / "pre-commit"
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "f.txt").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    done = subprocess.run(["sh", str(hook)], cwd=str(repo), capture_output=True)
+    assert done.returncode == 0, done.stderr.decode()

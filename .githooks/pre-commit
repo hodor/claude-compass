@@ -1,4 +1,26 @@
 #!/bin/sh
+# >>> compass privacy guard >>>
+privacy_root=$(git rev-parse --show-toplevel 2>/dev/null)
+privacy_script=
+privacy_dir=$privacy_root
+while [ -n "$privacy_dir" ] && [ -z "$privacy_script" ]; do
+    for privacy_cand in "$privacy_dir/.claude/cli/compassapi/privacy.py" "$privacy_dir/plugin/cli/compassapi/privacy.py"; do
+        if [ -f "$privacy_cand" ]; then privacy_script=$privacy_cand; break; fi
+    done
+    privacy_up=$(dirname "$privacy_dir")
+    if [ "$privacy_up" = "$privacy_dir" ]; then break; fi
+    privacy_dir=$privacy_up
+done
+privacy_py=
+for privacy_cand in python3 python; do
+    if "$privacy_cand" -c "import sys" >/dev/null 2>&1; then privacy_py=$privacy_cand; break; fi
+done
+if [ -n "$privacy_script" ] && [ -n "$privacy_py" ]; then
+    "$privacy_py" "$privacy_script" pre-commit || { rm -f "$privacy_in"; exit 1; }
+else
+    echo "pre-commit: privacy guard script or python not found; check skipped." >&2
+fi
+# <<< compass privacy guard <<<
 # Refuses a commit whose staged changes add private data: deny-listed terms,
 # the current user's home-directory paths, Claude Code session UUIDs in paths,
 # or credential tokens. The check is the vault's privacy sensor in

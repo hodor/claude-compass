@@ -1,0 +1,27 @@
+#!/bin/sh
+# >>> compass privacy guard >>>
+privacy_root=$(git rev-parse --show-toplevel 2>/dev/null)
+privacy_script=
+privacy_dir=$privacy_root
+while [ -n "$privacy_dir" ] && [ -z "$privacy_script" ]; do
+    for privacy_cand in "$privacy_dir/.claude/cli/compassapi/privacy.py" "$privacy_dir/plugin/cli/compassapi/privacy.py"; do
+        if [ -f "$privacy_cand" ]; then privacy_script=$privacy_cand; break; fi
+    done
+    privacy_up=$(dirname "$privacy_dir")
+    if [ "$privacy_up" = "$privacy_dir" ]; then break; fi
+    privacy_dir=$privacy_up
+done
+privacy_py=
+for privacy_cand in python3 python; do
+    if "$privacy_cand" -c "import sys" >/dev/null 2>&1; then privacy_py=$privacy_cand; break; fi
+done
+if [ -n "$privacy_script" ] && [ -n "$privacy_py" ]; then
+    privacy_in=$(mktemp) || exit 1
+    cat > "$privacy_in"
+    "$privacy_py" "$privacy_script" pre-push "$1" "$2" < "$privacy_in" || { rm -f "$privacy_in"; exit 1; }
+    exec < "$privacy_in"
+    rm -f "$privacy_in"
+else
+    echo "pre-push: privacy guard script or python not found; check skipped." >&2
+fi
+# <<< compass privacy guard <<<
