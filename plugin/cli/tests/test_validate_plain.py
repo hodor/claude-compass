@@ -375,7 +375,7 @@ class HookStatusTests(unittest.TestCase):
             ("PostToolUse", None, "Checking context usage"),
             (
                 "SubagentStop",
-                "builder|compass:builder|tester|compass:tester|debug|compass:debug|validator|compass:validator|planner|compass:planner|researcher|compass:researcher|reviewer|compass:reviewer|spec-writer|compass:spec-writer|pr-describe|compass:pr-describe",
+                "builder|compass:builder|tester|compass:tester|debug|compass:debug|validator|compass:validator|planner|compass:planner|researcher|compass:researcher|reviewer|compass:reviewer|spec-writer|compass:spec-writer|pr-describe|compass:pr-describe|teacher|compass:teacher",
                 "Capturing subagent report",
             ),
         ]
