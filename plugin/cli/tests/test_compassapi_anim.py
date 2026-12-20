@@ -804,3 +804,59 @@ def test_the_launcher_lists_anim_with_its_summary_line():
     assert done.returncode == 0, done.stderr
     row = next(l for l in done.stdout.splitlines() if l.startswith("anim"))
     assert "Ready-to-embed CSS and SMIL animations" in row
+
+
+# ----- fixes found in review
+
+def test_a_label_is_stored_without_its_surrounding_spaces():
+    root = ET.fromstring(anim.flow_steps(["  Write ", "Check\t"]))
+    assert [t.text for t in root.iter(SVG + "text")] == ["Write", "Check"]
+    assert anim.flow_steps([" A", "B "]) == anim.flow_steps(["A", "B"])
+
+
+def test_a_picture_with_an_xml_prolog_or_comment_is_nested():
+    prolog = '<?xml version="1.0"?>\n<!-- c -->\n' + SMALL_SVG
+    nested = nested_svgs(anim.before_after(prolog, SMALL_SVG))
+    assert nested[0].get("viewBox") == "0 0 40 20"
+
+
+@pytest.mark.parametrize("bad", [
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 4 4"><use xlink:href="#a"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><a href="javascript:x()"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><image href="https://example.test/a.png"/></svg>'])
+def test_a_nested_picture_may_not_link_outside_itself(bad):
+    with pytest.raises(ValueError):
+        anim.before_after(bad, SMALL_SVG)
+
+
+def test_a_nested_picture_may_link_inside_itself_and_embed_an_image():
+    inside = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4">'
+              '<a href="#x"><rect id="x" width="1" height="1"/></a>'
+              '<image href="data:image/png;base64,AAAA" width="2" height="2"/></svg>')
+    anim.before_after(inside, SMALL_SVG)
+
+
+def test_a_picture_made_by_this_module_can_be_nested_in_another():
+    anim.before_after(anim.flow_steps(["A", "B"]), anim.bars_grow([1, 2], ["A", "B"]))
+    anim.step_through([("One", anim.flow_steps(["A", "B"])), "Two"])
+
+
+def test_step_through_stops_the_fade_for_the_first_piece_under_reduced_motion():
+    css = style_of(anim.step_through(["One", "Two"]))
+    block = REDUCED_BLOCK.search(css).group(1)
+    assert ".cn-step:last-child:target" in block
+
+
+def font_sizes(svg_text):
+    return [int(t.get("font-size")) for t in ET.fromstring(svg_text).iter(SVG + "text")]
+
+
+def test_a_three_word_label_shrinks_to_fit_and_a_short_one_keeps_its_size():
+    long_sizes = font_sizes(anim.flow_steps(["one two three", "A"]))
+    assert long_sizes[0] < 13 and long_sizes[1] == 13
+    assert min(font_sizes(anim.bars_grow([1, 2], ["abcdefgh abcdefgh abcdefgh", "B"]))) < 13
+
+
+def test_the_font_never_shrinks_below_eight():
+    from compassapi.anim import _draw_text
+    assert 'font-size="8"' in _draw_text(0, 0, "x" * 80, 13, fit=10)

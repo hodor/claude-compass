@@ -13,6 +13,7 @@ import functools
 import hashlib
 import html
 import json
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -292,11 +293,13 @@ INK = "#e2e8f0"
 LINE = "#94a3b8"
 DIM = "#475569"
 PANEL = "#1e293b"
-FRAME = "#82c4ff"
+FRAME = DEFAULT_ACCENT
 LIT = "#22c55e"
 FLOW_STEP_SECONDS = 0.8
 FLOW_FADE_SECONDS = 0.5
 BARS_SECONDS = 0.9
+BARS_STAGGER_SECONDS = 0.15
+BARS_VALUE_SECONDS = 0.4
 AFTER_DELAY_SECONDS = 1.2
 AFTER_SECONDS = 0.8
 STEP_FADE_SECONDS = 0.3
@@ -304,6 +307,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _ROOT_TAG = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
 _VIEWBOX = re.compile(r"""\bviewBox\s*=\s*["']([^"']*)["']""")
 _FORBIDDEN_ELEMENTS = {"script", "foreignobject", "iframe", "object", "embed"}
+GLYPH_WIDTH = 0.55
 
 Part = Union[str, Tuple[str, str]]
 
@@ -326,9 +330,7 @@ def _check_labels(value: Any, name: str, least: int, most: int) -> List[str]:
     if not least <= len(items) <= most:
         raise ValueError(f"{name} must hold {least} to {most} labels, "
                          f"not {len(items)}")
-    for item in items:
-        _check_label(item, name)
-    return items
+    return [_check_label(item, name) for item in items]
 
 
 def _check_label(label: Any, name: str) -> str:
@@ -353,8 +355,8 @@ def _make_picture_id(kind: str, *inputs: Any) -> str:
     return "cn-%s-%s" % (kind, digest.hexdigest()[:8])
 
 
-def _wrap_picture(kind: str, ident: str, width: int, height: int, label: str,
-             css: str, body: str) -> str:
+def _wrap_picture(kind: str, ident: str, width: int, height: int,
+                  label: str, css: str, body: str) -> str:
     """One standalone `<svg>`: its own `<style>`, an id, `role="img"` and the
     accessible name `label`, so it pastes into a card or saves as a file."""
     return ('<svg xmlns="%s" id="%s" class="cn-art cn-%s-art" '
@@ -364,8 +366,8 @@ def _wrap_picture(kind: str, ident: str, width: int, height: int, label: str,
                 body))
 
 
-def _draw_box(x: float, y: float, width: float, height: float, extra: str = "",
-         stroke: str = FRAME, fill: str = PANEL) -> str:
+def _draw_box(x: float, y: float, width: float, height: float,
+              extra: str = "", stroke: str = FRAME, fill: str = PANEL) -> str:
     """A rounded rectangle."""
     return ('<rect x="%s" y="%s" width="%s" height="%s" rx="6" fill="%s" '
             'stroke="%s"%s/>' % (_number(x), _number(y), _number(width),
@@ -373,8 +375,12 @@ def _draw_box(x: float, y: float, width: float, height: float, extra: str = "",
 
 
 def _draw_text(x: float, y: float, label: str, size: int = 13,
-          anchor: str = "middle", extra: str = "") -> str:
-    """A label as an SVG `<text>`, escaped."""
+               anchor: str = "middle", extra: str = "",
+               fit: Optional[float] = None) -> str:
+    """A label as an SVG `<text>`, escaped. With `fit`, the font shrinks
+    (never below 8) until the label is no wider than `fit` units."""
+    if fit is not None:
+        size = max(8, min(size, int(fit / (GLYPH_WIDTH * len(label)))))
     return ('<text x="%s" y="%s" font-size="%d" text-anchor="%s" '
             'fill="%s"%s>%s</text>' % (_number(x), _number(y), size, anchor,
                                        INK, extra, _escape(label)))
@@ -407,23 +413,25 @@ def flow_steps(labels: Sequence[str]) -> str:
         body.append(
             '<g class="cn-flow-step" style="%s">%s%s</g>' % (
                 delay, _draw_box(left, 20, box_w, box_h, stroke=LIT),
-                _draw_text(left + box_w / 2, 45, step)))
+                _draw_text(left + box_w / 2, 45, step, fit=box_w - 8)))
     fade = FLOW_FADE_SECONDS
     css = (
         "@keyframes cn-flow-lit{from{opacity:.25}to{opacity:1}}"
         ".cn-flow-step,.cn-flow-arrow{animation:cn-flow-lit %gs ease backwards}"
         % fade + REDUCED_RULE % ".cn-flow-step,.cn-flow-arrow{animation:none}")
-    return _wrap_picture("flow", _make_picture_id("flow", steps), width, height,
-                    "Steps in order: " + ", ".join(steps), css, "".join(body))
+    return _wrap_picture(
+        "flow", _make_picture_id("flow", steps), width, height,
+        "Steps in order: " + ", ".join(steps), css, "".join(body))
 
 
 def _nest_svg(svg_text: Any, name: str, x: float, y: float, width: float,
-            height: float) -> str:
+              height: float) -> str:
     """Another SVG's content placed in a box of this one, as a nested `<svg>`.
 
     The input must be one well-formed `<svg>` with a `viewBox` or a numeric
-    `width` and `height`, and hold no script, `foreignObject` or event
-    attribute. Raises ValueError otherwise.
+    `width` and `height`, and hold no script, `foreignObject`, event
+    attribute, namespaced attribute or link outside itself. Raises ValueError
+    otherwise.
     """
     if not isinstance(svg_text, str) or not svg_text.strip():
         raise ValueError(f"{name} must be an SVG string, not {svg_text!r}")
@@ -437,10 +445,16 @@ def _nest_svg(svg_text: Any, name: str, x: float, y: float, width: float,
     for element in root.iter():
         tag = element.tag.rsplit("}", 1)[-1].lower()
         if tag in _FORBIDDEN_ELEMENTS or any(
-                key.lower().startswith("on") for key in element.attrib):
-            raise ValueError(f"{name} holds <{tag}> or an event attribute; "
-                             f"a picture is drawn with shapes only")
-    opening = _ROOT_TAG.match(text)
+                key.lower().startswith("on") or key.startswith("{")
+                for key in element.attrib):
+            raise ValueError(f"{name} holds <{tag}>, an event attribute or a "
+                             f"namespaced attribute; a picture is drawn with "
+                             f"shapes only")
+        link = element.get("href", "").strip().lower()
+        if link and not link.startswith(("#", "data:image/")):
+            raise ValueError(f"{name} links to {link!r}; a picture holds "
+                             f"only links inside itself and embedded images")
+    opening = _ROOT_TAG.search(text)
     view = _VIEWBOX.search(opening.group(0)) if opening else None
     if view is None:
         try:
@@ -486,12 +500,12 @@ def before_after(before_svg: str, after_svg: str,
         '<g class="cn-ba-after">'
         '<line x1="%d" y1="%s" x2="%d" y2="%s" stroke="%s" stroke-width="2"/>'
         '<polygon points="%d,%s %d,%s %d,%s" fill="%s"/>%s%s%s</g>' % (
-            _draw_text(left_x + panel_w / 2, 18, names[0], 14),
+            _draw_text(left_x + panel_w / 2, 18, names[0], 14, fit=panel_w),
             _draw_box(left_x, top, panel_w, panel_h, fill="none", stroke=DIM),
             before, left_x + panel_w + 6, _number(mid),
             right_x - 12, _number(mid), LINE, right_x - 14, _number(mid - 6),
             right_x - 6, _number(mid), right_x - 14, _number(mid + 6), LINE,
-            _draw_text(right_x + panel_w / 2, 18, names[1], 14),
+            _draw_text(right_x + panel_w / 2, 18, names[1], 14, fit=panel_w),
             _draw_box(right_x, top, panel_w, panel_h, fill="none", stroke=LIT),
             after))
     css = (
@@ -523,8 +537,7 @@ def bars_grow(values: Sequence[float], labels: Sequence[str]) -> str:
                          f"holds {len(names)}")
     for value in numbers:
         if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                or value != value or value in (float("inf"), float("-inf")) \
-                or value < 0:
+                or not math.isfinite(value) or value < 0:
             raise ValueError(f"every value must be a number of 0 or more, "
                              f"not {value!r}")
     top = max(numbers)
@@ -538,22 +551,25 @@ def bars_grow(values: Sequence[float], labels: Sequence[str]) -> str:
                                     LINE)]
     for index, (value, name) in enumerate(zip(numbers, names)):
         y = pad + index * row
-        delay = "animation-delay:%gs" % (index * 0.15)
+        delay = "animation-delay:%gs" % (index * BARS_STAGGER_SECONDS)
+        name_text = _draw_text(pad, y + 21, name, anchor="start",
+                               fit=label_w - 8)
+        value_text = _draw_text(
+            left + bar_w + 8, y + 21, _number(value), anchor="start",
+            extra=' class="cn-bar-value" style="animation-delay:%gs"' % (
+                BARS_SECONDS + index * BARS_STAGGER_SECONDS))
         body.append(
             '%s<rect class="cn-bar" x="%d" y="%d" width="%s" height="%d" '
             'fill="%s" style="%s"/>%s' % (
-                _draw_text(pad, y + 21, name, anchor="start"), left, y + 5,
-                _number(bar_w * value / top), row - 10, LIT, delay,
-                _draw_text(left + bar_w + 8, y + 21, _number(value),
-                      anchor="start", extra=' class="cn-bar-value" '
-                      'style="animation-delay:%gs"' % (
-                          BARS_SECONDS + index * 0.15))))
+                name_text, left, y + 5, _number(bar_w * value / top),
+                row - 10, LIT, delay, value_text))
     css = (
         "@keyframes cn-bar-grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}"
         "@keyframes cn-bar-show{from{opacity:0}to{opacity:1}}"
         ".cn-bar{transform-box:fill-box;transform-origin:0 50%%;"
         "animation:cn-bar-grow %gs cubic-bezier(.2,.8,.2,1) backwards}"
-        ".cn-bar-value{animation:cn-bar-show .4s ease backwards}" % BARS_SECONDS
+        ".cn-bar-value{animation:cn-bar-show %gs ease backwards}" % (
+            BARS_SECONDS, BARS_VALUE_SECONDS)
         + REDUCED_RULE % ".cn-bar,.cn-bar-value{animation:none}")
     return _wrap_picture(
         "bars", _make_picture_id("bars", numbers, names), width,
@@ -595,9 +611,9 @@ def step_through(parts: Sequence[Part]) -> str:
     for index, (label, drawing) in enumerate(items):
         number = index + 1
         if drawing is None:
-            inside = _draw_text(width / 2, 58, label, 18)
+            inside = _draw_text(width / 2, 58, label, 18, fit=width - 40)
         else:
-            inside = _draw_text(width / 2, 26, label, 14) + _nest_svg(
+            inside = _draw_text(width / 2, 26, label, 14, fit=width - 40) + _nest_svg(
                 drawing, "parts", 20, 34, width - 40, 54)
         nav = [_draw_text(width / 2, 116, "%d of %d" % (number, total), 12)]
         if number > 1:
@@ -611,14 +627,14 @@ def step_through(parts: Sequence[Part]) -> str:
                 % (ident, number + 1,
                    _draw_box(width - 72, 100, 64, 22, stroke=FRAME),
                    _draw_text(width - 40, 116, "Next", 12)))
-        steps.append((number, '<g class="cn-step" id="%s-%d" role="group" '
-                      'aria-label="Step %d of %d">%s%s</g>' % (
-                          ident, number, number, total,
-                          _draw_box(8, 6, width - 16, 88) + inside,
-                          "".join(nav))))
+        steps.append(
+            '<g class="cn-step" id="%s-%d" role="group" '
+            'aria-label="Step %d of %d">%s%s</g>' % (
+                ident, number, number, total,
+                _draw_box(8, 6, width - 16, 88) + inside, "".join(nav)))
     # The first piece is the last child: it shows unless an earlier sibling
-    # is the `:target`, which the general sibling rule hides it for.
-    ordered = [markup for number, markup in steps[1:]] + [steps[0][1]]
+    # is the `:target`, and the general sibling rule then hides it.
+    ordered = steps[1:] + steps[:1]
     css = (
         "@keyframes cn-step-in{from{opacity:0}to{opacity:1}}"
         ".cn-step{visibility:hidden}"
@@ -627,7 +643,8 @@ def step_through(parts: Sequence[Part]) -> str:
         ".cn-step:target,.cn-step:last-child:target{visibility:visible;"
         "animation:cn-step-in %gs ease backwards}"
         ".cn-step-go{cursor:pointer}" % STEP_FADE_SECONDS
-        + REDUCED_RULE % ".cn-step:target{animation:none}")
+        + REDUCED_RULE % ".cn-step:target,.cn-step:last-child:target"
+        "{animation:none}")
     return _wrap_picture(
         "steps", ident, width, height,
         "%d pieces to move through: %s" % (total, ", ".join(
