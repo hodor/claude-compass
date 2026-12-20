@@ -304,20 +304,20 @@ def _check_git_hooks(project_root):
     """Row for the privacy guard's git hooks (pre-commit, commit-msg,
     pre-push). OK when each holds the guard block or the folder is not a git
     repository; WARN naming the hooks that lack it. Read-only."""
-    name = "privacy git hooks"
+    name = "privacy check on commit"
     try:
         if not privacy.is_in_git_repo(str(project_root)):
-            return Check(name, OK, "not a git repository, no git hooks to guard")
+            return Check(name, OK, "not a git repository, nothing to check")
         status = privacy.read_hooks_status(str(project_root))
         missing = [hook for hook, installed in status.items() if not installed]
         if missing:
             return Check(
-                name, WARN, f"the privacy guard is missing from: {', '.join(missing)}",
+                name, WARN, f"the privacy check does not run in: {', '.join(missing)}",
                 PRIVACY_HOOK_FIX,
             )
-        return Check(name, OK, "pre-commit, commit-msg and pre-push carry the privacy guard")
+        return Check(name, OK, "commits, messages and pushes are checked for private details")
     except Exception as exc:
-        return Check(name, WARN, f"git hook scan failed: {_flatten(exc)}")
+        return Check(name, WARN, f"privacy check scan failed: {_flatten(exc)}")
 
 
 CONVENTION_TOOLS = ("Read", "Edit", "Write", "MultiEdit")

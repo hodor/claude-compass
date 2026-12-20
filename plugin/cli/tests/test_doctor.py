@@ -669,13 +669,13 @@ KNOWN_BASELINE_CHECKS = {
 
 def non_baseline_rows(payload):
     """The rows beyond the baseline set, the two conventions rows, the
-    `drift scan` row and the `privacy git hooks` row. Every install carries
+    `drift scan` row and the `privacy check on commit` row. Every install carries
     the conventions rows, the drift scan row and the git hooks row; the drift
     scan status depends on a log the fixtures do not write, and the git hooks
     status on hooks the fixtures do not install."""
     return [row for row in payload["checks"]
             if row["check"] not in KNOWN_BASELINE_CHECKS | CONVENTIONS_ROWS
-            and row["check"] not in ("drift scan", "privacy git hooks")]
+            and row["check"] not in ("drift scan", "privacy check on commit")]
 
 
 def git_in(project, *args):
@@ -799,7 +799,7 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
         self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
@@ -831,7 +831,7 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
         self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
@@ -892,7 +892,7 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
         self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
@@ -1035,11 +1035,11 @@ for _family_row in ("family deepseek", "family kimi", "family gemini",
 
 def ledger_rows(payload):
     """The worker-ledger rows: every row outside the baseline set, the
-    `drift scan` row and the `privacy git hooks` row, which every run carries;
+    `drift scan` row and the `privacy check on commit` row, which every run carries;
     `DriftScanRowTests` covers the first."""
     return [row for row in payload["checks"]
             if row["check"] not in PRE_TASK_093_CHECKS | CONVENTIONS_ROWS
-            and row["check"] not in ("drift scan", "privacy git hooks")]
+            and row["check"] not in ("drift scan", "privacy check on commit")]
 
 
 def capture_root(project_root):
