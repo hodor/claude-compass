@@ -14,8 +14,8 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 ## Making a page
 
 1. Write the record first and commit it. The page cites the record's lines at that commit, so a later edit would move them.
-2. Write the card list as JSON under `.compass/tmp/`: one card per point, each opening with its plain sentence.
-3. Build the page: `compass deck build <cards.json>`. It writes the page and its card file `<record>.cards.md` beside the record, and checks the page.
+2. Spawn the `teacher` agent to write the card list and build the page; the agent that built the work never writes card text. The brief names by path the full record and every result document the page covers, never a summary, notes or excerpts; quotes exactly the human's own words that started the work, from his message or the plan's Goal and "Decisions from the review"; names the question he decides; and names `glossary.md` beside this skill and the project's `.compass/glossary.md` when it exists. The teacher writes the card list as JSON under `.compass/tmp/` and runs `compass deck build <cards.json>`, which writes the page and its card file `<record>.cards.md` beside the record and checks the page.
+3. Run `compass deck meaning <page>`. Send every loss it names back to the teacher with the record line.
 4. Read the page against its record. The page shows only what its record holds; a claim the record lacks goes into the record first.
 5. Check it: `compass deck check <page>`. Fix every problem line. Explain each code name or shorthand the warnings list, because the human reads the page cold.
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.
@@ -28,14 +28,15 @@ The card list is JSON with `record` and `cards`, one object per card with `id`, 
 Card rules, each with its reason:
 
 - Make the first card the overview: it says what the page shows and what the human decides, and names every guess in the record.
+- Make one card per point, each opening with its plain sentence.
 - Make each card stand alone. State what it is about and answers first: an answer without its question cannot be judged.
 - Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
 - A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended".
 - A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
-- Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
+- Convert the content into the picture: sentences placed inside boxes are still text. Numbers are drawn as bars.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
-- Never ask the human to download, save or move a file: the page saves each answer.
+- Never ask the human to download, save or move a file; the page saves each answer.
 - Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
@@ -63,7 +64,7 @@ Work in this order. Each step needs the one before it.
 3. Propose ideas that follow from the notes inside the note that sparked them. Never apply an idea unasked.
 4. Revise the record first and commit it. A decision the human marked on a card goes into the record's "Decisions from the review" section.
 5. Read the card list back with `compass deck cards <page>`, which reads `<record>.cards.md` and prints it as JSON, and keep every id in it. The ids are what keep notes on their cards, so a fresh list would strand every note. Save the JSON under `.compass/tmp/` and edit it for the new round.
-6. Rebuild against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The build takes the next round and the record's new commit and rewrites the card file. To correct words within the same round, edit `<record>.cards.md` and run `compass deck build <record>.cards.md`: it keeps the round, the commit and the `--since` commit from the front block. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
+6. The `teacher` writes the revised page too, from the notes, the revised record and the saved card list, with the brief of "Making a page". It rebuilds against the human's last review: `compass deck build <cards.json> --since <commit>`, the commit that `compass review` printed with the last answer. The build takes the next round and the record's new commit and rewrites the card file. To correct words within the same round, edit `<record>.cards.md` and run `compass deck build <record>.cards.md`: it keeps the round, the commit and the `--since` commit from the front block. The page opens with "Since your last review". The build names every card whose picture changed: check the notes on each, because a replaced picture keeps its marks silently.
 7. Place every note the page cannot place. A model reads the note's stored record and the revised page, and proposes a card: `compass review --propose-move <id> <note> <card-id>`. The proposal is asked in the note, and nothing moves until the human accepts it, because a model also places notes whose content was deleted.
 8. Write the tour and store it: `compass review --tour <id> <steps.json>`.
 9. Commit the record, the page and the card file in one commit, then finish with `compass review --progress <id> done "<ready for your review>"`. The done status turns Send and the Finish review button on and starts the tour.
