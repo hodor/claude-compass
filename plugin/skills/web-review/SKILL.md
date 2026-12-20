@@ -17,7 +17,7 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 2. Write the card list as JSON under `.compass/tmp/`: one card per point, each opening with its plain sentence.
 3. Build the page: `compass deck build <cards.json>`. It writes the page and its card file `<record>.cards.md` beside the record, and checks the page.
 4. Read the page against its record. The page shows only what its record holds; a claim the record lacks goes into the record first.
-5. Check it: `compass deck check <page>`. Fix every problem line. Explain each shorthand the warnings list, because the human reads the page cold.
+5. Check it: `compass deck check <page>`. Fix every problem line. Explain each code name or shorthand the warnings list, because the human reads the page cold.
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.
 7. Send both in one review: `compass review <record> <page> --title "<the question>"`. One review holds both files, and one verdict covers them.
 
@@ -30,13 +30,13 @@ Card rules, each with its reason:
 - Make the first card the overview: it says what the page shows and what the human decides, and names every guess in the record.
 - Make each card stand alone. State what it is about and answers first: an answer without its question cannot be judged.
 - Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
-- A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended"; see `card-format.md`.
+- A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended".
 - A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.
 - Convert the content into the picture. Draw numbers as bars, steps as their real flow, options side by side. Sentences placed inside boxes are still text, not a picture.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
 - Never ask the human to download, save or move a file: the page saves each answer.
-- For motion (working band, card entry, the Compass character), read `animations.md`.
+- Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
 - A picture on a claim sits with its source, because pictures raise belief more than understanding.
