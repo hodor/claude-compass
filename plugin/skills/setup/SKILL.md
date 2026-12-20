@@ -198,7 +198,7 @@ if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
 "$PYBIN" .claude/cli/compass code -c "from compassapi import privacy; print(privacy.install_hooks('.'))"
 ```
 
-Expect each hook to report `installed`, `updated` or `unchanged`. A hook of the project's own that starts with a shell shebang keeps its lines and gains the guard block. A hook in another language reports `skipped`. A folder outside git reports `skipped: not a git repository`. `compass doctor` row `privacy git hooks` warns until all three hooks carry the guard.
+Expect each hook to report `installed`, `updated` or `unchanged`. A hook of the project's own that starts with a shell shebang keeps its lines and gains the guard block. A hook in another language reports `skipped`. A folder outside git reports `skipped: not a git repository`. `compass doctor` row `privacy check on commit` warns until all three hooks carry the guard.
 
 ### 3A. New project - scaffold the vault
 
