@@ -368,3 +368,499 @@ def test_a_character_file_without_the_data_is_a_value_error(monkeypatch, tmp_pat
 def test_the_module_summary_line_is_what_code_list_prints():
     first = anim.__doc__.strip().splitlines()[0]
     assert first == "Ready-to-embed CSS and SMIL animations for review pages, no library."
+
+
+# ----- the moving pictures for a card
+
+import subprocess  # noqa: E402
+import typing  # noqa: E402
+
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
+
+from test_deck_check import (  # noqa: E402
+    build_repo, load_page, run_check,
+)
+
+assert build_repo  # fixture re-exported for pytest
+
+SMALL_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">'
+             '<rect x="1" y="1" width="10" height="10" fill="#22c55e"/>'
+             '<circle cx="30" cy="10" r="6" fill="#f59e0b"/></svg>')
+REDUCED_BLOCK = re.compile(
+    r"@media \(prefers-reduced-motion:reduce\)\{([^@]*)\}")
+DRAWN = {"rect", "circle", "line", "polygon", "path", "ellipse", "polyline"}
+
+
+def make_all():
+    """One example of each new picture, by name."""
+    return {
+        "flow_steps": anim.flow_steps(["Write", "Check", "Send"]),
+        "before_after": anim.before_after(SMALL_SVG, SMALL_SVG),
+        "bars_grow": anim.bars_grow([12, 3], ["Before", "After"]),
+        "step_through": anim.step_through(["One", ("Two", SMALL_SVG), "Three"]),
+    }
+
+
+def style_of(svg_text):
+    root = ET.fromstring(svg_text)
+    return "".join(s.text or "" for s in root.iter(SVG + "style"))
+
+
+NEW_NAMES = sorted(make_all())
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_each_new_picture_is_one_well_formed_svg_with_a_name_and_an_id(name):
+    root = ET.fromstring(make_all()[name])
+    assert root.tag == SVG + "svg"
+    assert root.get("role") == "img"
+    assert root.get("aria-label").strip()
+    assert re.fullmatch(r"cn-[a-z]+-[0-9a-f]{8}", root.get("id"))
+    assert len(root.get("viewBox").split()) == 4
+    assert len(list(root.iter(SVG + "style"))) == 1
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_each_new_picture_has_a_reduced_motion_rule_that_stops_its_animation(name):
+    css = style_of(make_all()[name])
+    block = REDUCED_BLOCK.search(css)
+    assert block, css
+    assert ("animation:none" in block.group(1)
+            or ".cn-steps-live{display:none}" in block.group(1))
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_each_new_picture_holds_no_script_no_object_and_fetches_nothing(name):
+    text = make_all()[name]
+    root = ET.fromstring(text)
+    tags = {e.tag.rsplit("}", 1)[-1].lower() for e in root.iter()}
+    assert not tags & {"script", "foreignobject", "iframe", "object", "embed"}
+    assert "<script" not in text.lower()
+    assert not re.search(r"\bon\w+=", text)
+    bare = re.sub(r'href="#[^"]*"', "", text).replace(anim.SVG_NS, "")
+    assert not NETWORK.search(bare)
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_each_new_picture_draws_three_shapes_and_labels_of_at_most_three_words(name):
+    root = ET.fromstring(make_all()[name])
+    drawn = [e for e in root.iter() if e.tag.rsplit("}", 1)[-1] in DRAWN]
+    assert len(drawn) >= 3
+    for text in root.iter(SVG + "text"):
+        assert 1 <= len((text.text or "").split()) <= 3
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_the_resting_state_is_the_final_state(name):
+    """The base style shows everything and the animation fills backwards, so
+    switching it off (reduced motion) leaves the finished picture."""
+    css = style_of(make_all()[name])
+    outside = re.sub(r"@keyframes [\w-]+\{.*?\}\}", "", css)
+    assert "opacity:0" not in outside
+    assert "forwards" not in css
+
+
+def test_the_same_inputs_give_the_same_picture_and_other_inputs_another_id():
+    assert anim.flow_steps(["A", "B"]) == anim.flow_steps(["A", "B"])
+    first = ET.fromstring(anim.flow_steps(["A", "B"])).get("id")
+    other = ET.fromstring(anim.flow_steps(["A", "C"])).get("id")
+    assert first != other
+
+
+# flow_steps
+
+def test_flow_steps_makes_one_box_per_step_and_an_arrow_between():
+    root = ET.fromstring(anim.flow_steps(["Write", "Check", "Send", "Done"]))
+    boxes = [g for g in root.iter(SVG + "g") if g.get("class") == "cn-flow-step"]
+    arrows = [g for g in root.iter(SVG + "g") if g.get("class") == "cn-flow-arrow"]
+    assert len(boxes) == 4 and len(arrows) == 3
+    assert [b.find(SVG + "text").text for b in boxes] == [
+        "Write", "Check", "Send", "Done"]
+
+
+def test_flow_steps_light_in_order_0_8_seconds_apart():
+    root = ET.fromstring(anim.flow_steps(["A", "B", "C"]))
+    delays = [re.search(r"animation-delay:([\d.]+)s", g.get("style")).group(1)
+              for g in root.iter(SVG + "g") if g.get("class") == "cn-flow-step"]
+    assert delays == ["0", "0.8", "1.6"]
+
+
+@pytest.mark.parametrize("bad", [
+    [], ["Only"], ["A"] * 7, "Write Check", None, [1, 2], ["A", ""],
+    ["A", "one two three four"], ["A", "bad\x01"], ["A", None]])
+def test_flow_steps_refuses_a_bad_list(bad):
+    with pytest.raises(ValueError):
+        anim.flow_steps(bad)
+
+
+def test_flow_steps_accepts_exactly_three_words_and_exactly_six_steps():
+    anim.flow_steps(["one two three", "A"])
+    anim.flow_steps(list("ABCDEF"))
+
+
+def test_a_label_is_escaped_in_every_picture():
+    hostile = '<b>&"x'
+    for svg_text in (
+            anim.flow_steps([hostile, "Fine"]),
+            anim.bars_grow([1, 2], [hostile, "Fine"]),
+            anim.before_after(SMALL_SVG, SMALL_SVG, [hostile, "Fine"]),
+            anim.step_through([hostile, "Fine"])):
+        root = ET.fromstring(svg_text)
+        assert hostile in [t.text for t in root.iter(SVG + "text")]
+        assert "<b>" not in svg_text
+
+
+# bars_grow
+
+def bar_widths(svg_text):
+    return [float(r.get("width")) for r in ET.fromstring(svg_text).iter(SVG + "rect")
+            if r.get("class") == "cn-bar"]
+
+
+def test_bars_keep_their_share_and_the_longest_fills_the_chart():
+    widths = bar_widths(anim.bars_grow([12, 3, 6], ["A", "B", "C"]))
+    assert widths[0] == 140
+    assert widths[1] == pytest.approx(widths[0] / 4)
+    assert widths[2] == pytest.approx(widths[0] / 2)
+
+
+def test_bars_grow_from_the_left_edge_and_show_each_value():
+    text = anim.bars_grow([12, 3], ["Before", "After"])
+    assert "transform-origin:0 50%" in style_of(text)
+    assert "scaleX(0)" in style_of(text)
+    values = [t.text for t in ET.fromstring(text).iter(SVG + "text")
+              if t.get("class") == "cn-bar-value"]
+    assert values == ["12", "3"]
+
+
+def test_a_bar_of_zero_has_no_width():
+    assert bar_widths(anim.bars_grow([0, 5], ["None", "Five"]))[0] == 0
+
+
+@pytest.mark.parametrize("values,labels", [
+    ([1], ["A"]), ([1, 2], ["A"]), ([1, 2, 3], ["A", "B"]), ([0, 0], ["A", "B"]),
+    ([-1, 2], ["A", "B"]), ([True, 2], ["A", "B"]), ([float("nan"), 2], ["A", "B"]),
+    ([float("inf"), 2], ["A", "B"]), (["1", 2], ["A", "B"]), ("12", ["A", "B"]),
+    ([1] * 9, list("ABCDEFGHI")), ([1, 2], ["A", "b c d e"]), (None, ["A", "B"])])
+def test_bars_grow_refuses_bad_values_and_labels(values, labels):
+    with pytest.raises(ValueError):
+        anim.bars_grow(values, labels)
+
+
+def test_bars_accept_decimals_and_a_single_nonzero_value():
+    assert bar_widths(anim.bars_grow([0.5, 0.25], ["A", "B"]))[1] == 70
+    assert bar_widths(anim.bars_grow([0, 1], ["A", "B"])) == [0, 140]
+
+
+# before_after
+
+def nested_svgs(svg_text):
+    root = ET.fromstring(svg_text)
+    return [e for e in root.iter(SVG + "svg") if e is not root]
+
+
+def test_before_after_labels_both_sides_and_nests_both_pictures():
+    text = anim.before_after(SMALL_SVG, SMALL_SVG, ["Old", "New"])
+    texts = [t.text for t in ET.fromstring(text).iter(SVG + "text")]
+    assert texts == ["Old", "New"]
+    nested = nested_svgs(text)
+    assert len(nested) == 2
+    assert all(e.get("viewBox") == "0 0 40 20" for e in nested)
+
+
+def test_before_after_default_labels_are_before_and_after():
+    texts = [t.text for t in ET.fromstring(
+        anim.before_after(SMALL_SVG, SMALL_SVG)).iter(SVG + "text")]
+    assert texts == ["Before", "After"]
+
+
+def test_the_after_side_fades_in_after_the_before_side():
+    css = style_of(anim.before_after(SMALL_SVG, SMALL_SVG))
+    assert ".cn-ba-after{animation:cn-ba-in 0.8s ease 1.2s backwards}" in css
+    assert "cn-ba-before{" not in css
+
+
+def test_before_after_takes_a_picture_sized_by_width_and_height():
+    sized = ('<svg xmlns="http://www.w3.org/2000/svg" width="50px" height="30">'
+             '<rect width="5" height="5"/></svg>')
+    assert nested_svgs(anim.before_after(sized, SMALL_SVG))[0].get("viewBox") == "0 0 50 30"
+
+
+def test_before_after_takes_an_empty_self_closing_picture():
+    anim.before_after('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"/>',
+                      SMALL_SVG)
+
+
+@pytest.mark.parametrize("bad", [
+    [], ["Only"], ["A"] * 7, "AB", None, ["A", 5], ["A", ("B",)],
+    ["A", ("B", SMALL_SVG, "x")], ["A", ("one two three four", SMALL_SVG)],
+    ["A", ("B", "<svg><script/></svg>")], ["A", ("B", None)], ["A", {"B": 1}]])
+def test_step_through_refuses_bad_parts(bad):
+    with pytest.raises(ValueError):
+        anim.step_through(bad)
+
+
+def test_step_through_accepts_lists_for_pairs_and_the_exact_bounds():
+    anim.step_through([["A", SMALL_SVG], "B"])
+    anim.step_through(list("ABCDEF"))
+
+
+def test_two_step_pictures_on_one_page_never_share_an_id():
+    one = ET.fromstring(anim.step_through(["A", "B"]))
+    two = ET.fromstring(anim.step_through(["A", "C"]))
+
+    def ids(root):
+        return {e.get("id") for e in root.iter() if e.get("id")}
+
+    assert not ids(one) & ids(two)
+
+
+# a page that uses each picture passes `compass deck check`
+
+def page_with(picture):
+    html = load_page()
+    old = re.search(r'<svg id="pic-finding".*?</svg>', html, re.S).group(0)
+    return html.replace(old, picture)
+
+
+@pytest.mark.parametrize("name", NEW_NAMES)
+def test_a_page_with_each_picture_passes_deck_check(build_repo, name):
+    run = run_check(build_repo, page_with(make_all()[name]))
+    assert run.code == 0, run.out
+
+
+def test_deck_check_still_refuses_a_label_over_three_words(build_repo):
+    long_label = make_all()["flow_steps"].replace(">Write<", ">a b c d e<")
+    run = run_check(build_repo, page_with(long_label))
+    assert run.code != 0
+    assert "words" in run.out
+
+
+# the entry point the plan names, and the signatures
+
+def test_the_task_entry_point_runs_through_compass_code():
+    launcher = REPO / "plugin" / "cli" / "compass"
+    done = subprocess.run(
+        [sys.executable, str(launcher), "code", "-c",
+         "from compassapi import anim; print(anim.flow_steps(['Write', "
+         "'Check', 'Send']))"],
+        capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    ET.fromstring(done.stdout.strip())
+
+
+@pytest.mark.parametrize("name", ["flow_steps", "before_after", "bars_grow",
+                                  "step_through"])
+def test_each_new_function_has_a_docstring_and_type_hints(name):
+    function = getattr(anim, name)
+    assert function.__doc__.strip()
+    hints = typing.get_type_hints(function)
+    assert hints.get("return") is str
+    assert len(hints) >= 2
+
+
+# ----- tools.md and animations.md describe what the module returns
+
+import shlex  # noqa: E402
+
+SKILL_DIR = REPO / "plugin" / "skills" / "web-review"
+TOOLS_MD = (SKILL_DIR / "tools.md").read_text(encoding="utf-8")
+ANIMATIONS_MD = (SKILL_DIR / "animations.md").read_text(encoding="utf-8")
+NEW_FUNCTIONS = ("flow_steps", "before_after", "bars_grow", "step_through")
+
+
+def test_tools_md_opens_with_pictures_and_motion_before_widgets_and_words():
+    headings = re.findall(r"^## (.+)$", TOOLS_MD, re.MULTILINE)
+    assert headings.index("Picture kinds") < headings.index("Motion") \
+        < headings.index("Widgets")
+    opening = TOOLS_MD.split("## ")[0].lower()
+    assert opening.index("picture") < opening.index("words")
+
+
+@pytest.mark.parametrize("name", NEW_FUNCTIONS)
+def test_each_new_function_is_in_tools_md_and_animations_md(name):
+    assert "anim.%s(" % name in TOOLS_MD
+    assert "anim.%s(" % name in ANIMATIONS_MD
+
+
+@pytest.mark.parametrize("kind", ["Before and after side by side",
+                                  "What you should see", "Time line", "Fork"])
+def test_each_new_picture_kind_has_its_example_in_tools_md(kind):
+    assert kind in TOOLS_MD
+
+
+def test_every_svg_example_in_tools_md_is_well_formed_and_passes_the_picture_rules():
+    import decklib
+
+    blocks = re.findall(r"```svg\n(.*?)\n```", TOOLS_MD, re.S)
+    assert len(blocks) >= 9
+    for block in blocks:
+        ET.fromstring(block)
+        card = ('<article data-card-id="c-t" data-part="idea"><h2>zzz</h2>'
+                "%s</article>" % block)
+        parser = decklib._PageParser()
+        parser.feed(card)
+        parser.close()
+        parser.finish()
+        problems = []
+        decklib._check_cards(parser, problems)
+        assert not [p for p in problems if "picture" in p], (block[:60], problems)
+
+
+def test_every_anim_call_in_a_tools_md_table_runs():
+    calls = re.findall(r"`(anim\.\w+\([^`]*\))`", TOOLS_MD)
+    assert len(calls) >= 8
+    scope = {"anim": anim, "before_svg": SMALL_SVG, "after_svg": SMALL_SVG}
+    for call in calls:
+        assert isinstance(eval(call, scope), (str, tuple)), call  # noqa: S307
+
+
+def test_every_anim_command_line_in_tools_md_runs_through_compass_code():
+    launcher = REPO / "plugin" / "cli" / "compass"
+    lines = [line for line in re.findall(r"^compass code -c .*$", TOOLS_MD,
+                                         re.MULTILINE) if "anim." in line]
+    assert len(lines) >= 2
+    for line in lines:
+        words = shlex.split(line)
+        done = subprocess.run([sys.executable, str(launcher)] + words[1:],
+                              capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, (line, done.stderr)
+        assert "<svg" in done.stdout or "<div" in done.stdout
+
+
+def test_the_launcher_lists_anim_with_its_summary_line():
+    launcher = REPO / "plugin" / "cli" / "compass"
+    done = subprocess.run([sys.executable, str(launcher), "code", "--list"],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    row = next(l for l in done.stdout.splitlines() if l.startswith("anim"))
+    assert "Ready-to-embed CSS and SMIL animations" in row
+
+
+# ----- fixes found in review
+
+def test_a_label_is_stored_without_its_surrounding_spaces():
+    root = ET.fromstring(anim.flow_steps(["  Write ", "Check\t"]))
+    assert [t.text for t in root.iter(SVG + "text")] == ["Write", "Check"]
+    assert anim.flow_steps([" A", "B "]) == anim.flow_steps(["A", "B"])
+
+
+def test_a_picture_with_an_xml_prolog_or_comment_is_nested():
+    prolog = '<?xml version="1.0"?>\n<!-- c -->\n' + SMALL_SVG
+    nested = nested_svgs(anim.before_after(prolog, SMALL_SVG))
+    assert nested[0].get("viewBox") == "0 0 40 20"
+
+
+@pytest.mark.parametrize("bad", [
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 4 4"><use xlink:href="#a"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><a href="javascript:x()"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><image href="https://example.test/a.png"/></svg>'])
+def test_a_nested_picture_may_not_link_outside_itself(bad):
+    with pytest.raises(ValueError):
+        anim.before_after(bad, SMALL_SVG)
+
+
+def test_a_nested_picture_may_link_inside_itself_and_embed_an_image():
+    inside = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4">'
+              '<a href="#x"><rect id="x" width="1" height="1"/></a>'
+              '<image href="data:image/png;base64,AAAA" width="2" height="2"/></svg>')
+    anim.before_after(inside, SMALL_SVG)
+
+
+def font_sizes(svg_text):
+    return [int(t.get("font-size")) for t in ET.fromstring(svg_text).iter(SVG + "text")]
+
+
+def test_a_three_word_label_shrinks_to_fit_and_a_short_one_keeps_its_size():
+    long_sizes = font_sizes(anim.flow_steps(["one two three", "A"]))
+    assert long_sizes[0] < 13 and long_sizes[1] == 13
+    assert min(font_sizes(anim.bars_grow([1, 2], ["abcdefgh abcdefgh abcdefgh", "B"]))) < 13
+
+
+def test_the_font_never_shrinks_below_eight():
+    from compassapi.anim import _draw_text
+    assert 'font-size="8"' in _draw_text(0, 0, "x" * 80, 13, fit=10)
+
+
+# ----- step_through moves by clicks inside the picture
+
+def step_markup(parts=("One", "Two", "Three")):
+    text = anim.step_through(list(parts))
+    return text, ET.fromstring(text)
+
+
+def live_steps(root):
+    return [g for g in root.iter(SVG + "g") if g.get("class") == "cn-step"]
+
+
+def test_step_through_output_holds_no_href_no_script_and_no_target_rule():
+    text, _ = step_markup()
+    assert 'href="#' not in text and "href=" not in text
+    assert "<script" not in text.lower()
+    assert ":target" not in text
+
+
+def test_step_through_pieces_appear_in_order_with_the_first_one_first():
+    _, root = step_markup()
+    assert [g.get("id").rsplit("-", 1)[1] for g in live_steps(root)] == ["1", "2", "3"]
+    assert [g.get("display") for g in live_steps(root)] == [None, "none", "none"]
+
+
+def test_button_ids_hold_only_letters_and_digits_so_smil_reads_them():
+    _, root = step_markup()
+    buttons = [g.get("id") for g in root.iter(SVG + "g")
+               if g.get("class") == "cn-step-go"]
+    assert len(buttons) == 4
+    assert all(re.fullmatch(r"[A-Za-z0-9]+", b) for b in buttons)
+    assert len(set(buttons)) == 4
+
+
+def smil_begins(group):
+    return {s.get("to"): s.get("begin") for s in group.findall(SVG + "set")}
+
+
+def test_clicks_swap_the_pieces_with_set_elements_and_the_ends_have_one_button():
+    _, root = step_markup()
+    ids = {g.get("id") for g in root.iter(SVG + "g") if g.get("class") == "cn-step-go"}
+    first, second, third = live_steps(root)
+    key = root.get("id").replace("-", "")
+    next1, back2, next2, back3 = (key + n for n in ("n1", "b2", "n2", "b3"))
+    assert ids == {next1, back2, next2, back3}
+    assert smil_begins(first) == {"inline": back2 + ".click", "none": next1 + ".click"}
+    assert smil_begins(second) == {
+        "inline": next1 + ".click; " + back3 + ".click",
+        "none": next2 + ".click; " + back2 + ".click"}
+    assert smil_begins(third) == {"inline": next2 + ".click", "none": back3 + ".click"}
+    for group in live_steps(root):
+        for animation in group.findall(SVG + "set"):
+            assert animation.get("attributeName") == "display"
+            for ref in re.findall(r"(\w+)\.click", animation.get("begin")):
+                assert ref in ids
+
+
+def test_reduced_motion_shows_every_piece_stacked_with_no_buttons():
+    text, root = step_markup()
+    block = REDUCED_BLOCK.search(style_of(text)).group(1)
+    assert ".cn-steps-live{display:none}" in block
+    assert ".cn-steps-still{display:inline}" in block
+    assert "aspect-ratio:260/384" in block
+    still = [g for g in root.iter(SVG + "g") if g.get("class") == "cn-step-still"]
+    assert [g.get("transform") for g in still] == [
+        "translate(0 0)", "translate(0 128)", "translate(0 256)"]
+    shown = {t.text for g in still for t in g.iter(SVG + "text")}
+    assert {"One", "Two", "Three", "1 of 3", "2 of 3", "3 of 3"} <= shown
+    assert not {"Next", "Back"} & shown
+    assert not [g for g in still for e in g.iter() if e.get("id")]
+
+
+def test_the_still_pieces_are_hidden_until_reduced_motion_asks_for_them():
+    text, root = step_markup()
+    holder = next(g for g in root.iter(SVG + "g") if g.get("class") == "cn-steps-still")
+    assert holder.get("display") == "none"
+    assert ".cn-steps-still{display:none}" in style_of(text)
+    assert root.get("preserveAspectRatio") == "xMidYMin meet"
+
+
+def test_step_through_nests_the_small_picture_in_the_live_and_the_still_copy():
+    assert len(nested_svgs(anim.step_through(["One", ("Two", SMALL_SVG)]))) == 2
