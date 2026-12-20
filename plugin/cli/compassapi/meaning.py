@@ -55,8 +55,12 @@ does not cite, given as context. For each card, list every loss of these four \
 kinds:
 - dropped_condition: the record limits a rule with a condition (only when, \
 unless, until, except, at least, at most) or states an exception, and the \
-card states the rule without it. Example: the record says "every file, \
-except hidden files" and the card says "every file".
+card states the rule without it. Also a result the record ties to the \
+conditions it was found under (only a run with no tools, from an empty \
+folder, saw nothing) that the card states without one of those conditions. \
+Example: the record says "every file, except hidden files" and the card \
+says "every file"; the record says "only a bare run, started from an empty \
+folder, saw nothing" and the card says "a bare run saw nothing".
 - inverted_negation: the card says the opposite of the record (a never that \
 became always, a not that was dropped or added).
 - changed_number: a number in the card that the record never gives, or gives \
