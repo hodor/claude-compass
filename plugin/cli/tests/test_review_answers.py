@@ -136,7 +136,15 @@ def built_page():
     if not _PAGE:
         base = tempfile.mkdtemp()
         project = create_project(base)
-        run = build(project, make_cards())
+        held = os.environ.get("COMPASS_DECK_CARD_LIMIT")
+        os.environ["COMPASS_DECK_CARD_LIMIT"] = "100"
+        try:
+            run = build(project, make_cards())
+        finally:
+            if held is None:
+                os.environ.pop("COMPASS_DECK_CARD_LIMIT", None)
+            else:
+                os.environ["COMPASS_DECK_CARD_LIMIT"] = held
         if run.code != 0:
             shutil.rmtree(base, ignore_errors=True)
             raise AssertionError("the page of 26 question cards did not build: " + run.out)
