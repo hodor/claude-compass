@@ -1,6 +1,6 @@
 """`compass deck` - the review page that sits beside a record.
 
-  check <page> [--json] [--units sections|plan]
+  check <page> [--json] [--units sections|plan] [--meaning]
   build <cards.json | page.cards.md> [--since <commit>]
   cards <page>
 
@@ -10,7 +10,11 @@ print and never change the exit code. With `--json` an unreadable page prints
 a document with `ok` false. The
 page size in bytes prints on every run. `--units sections` also requires that
 every `##` section of the record is named by a card; `--units plan` requires
-a card for each part of a plan page. A page built from a card file is also
+a card for each part of a plan page. `--meaning` also compares each card
+with the record lines it cites (`compassapi.meaning`) and runs only when the
+page has no other problem: a dropped condition, an inverted negation, a
+changed number or an unsupported claim is a problem, and a card with no cited
+lines is a problem because it was not compared. A page built from a card file is also
 compared with the page that file builds: a missing, malformed or different
 card file is a problem.
 
@@ -28,9 +32,10 @@ import json
 import sys
 
 import decklib
+from compassapi import meaning
 
 USAGE = """\
-usage: compass deck check <page> [--json] [--units sections|plan]
+usage: compass deck check <page> [--json] [--units sections|plan] [--meaning]
        compass deck build <cards.json | page.cards.md> [--since <commit>]
        compass deck cards <page>
 
@@ -39,6 +44,12 @@ usage: compass deck check <page> [--json] [--units sections|plan]
     --json            print one JSON document instead of lines
     --units sections  every `##` section of the record is named by a card
     --units plan      every part of a plan page has a card
+    --meaning         compare each card with the record lines it cites, one
+                      blind model call for the page; a lost condition, an
+                      inverted negation, a changed number or a claim the lines
+                      do not state is a problem; a card with no cited lines
+                      is not compared and fails. Results are kept beside the
+                      card file as <name>.meaning.json
   build   Build the page for a card list beside its record, then check it.
           Writes the card list beside the page as <name>.cards.md; that file
           is also accepted as the input.
@@ -54,11 +65,14 @@ def _parse(args):
     page = None
     units = None
     as_json = False
+    check_meaning = False
     rest = list(args)
     while rest:
         arg = rest.pop(0)
         if arg == "--json":
             as_json = True
+        elif arg == "--meaning":
+            check_meaning = True
         elif arg == "--units":
             if not rest or rest[0] not in UNITS:
                 raise ValueError("--units takes one of: " + ", ".join(UNITS))
@@ -71,12 +85,31 @@ def _parse(args):
             raise ValueError("one page at a time")
     if page is None:
         raise ValueError("no page given")
-    return page, units, as_json
+    return page, units, as_json, check_meaning
 
 
 def _fail(command, message):
     sys.stderr.write("compass deck %s: %s\n" % (command, message))
     return 1
+
+
+def _add_meaning(page, report):
+    """Add the meaning check's problems to the page report. It runs only when
+    the page has no other problem, so no model call is spent on a page that
+    must change anyway."""
+    if report["problems"]:
+        report["warnings"].append(
+            "meaning check skipped: fix the problems above first")
+        return
+    try:
+        found = meaning.check(page)
+    except OSError as exc:
+        report["problems"].append("meaning check: cannot read %s: %s" % (
+            page, exc.strerror or exc))
+    except decklib.DeckError as exc:
+        report["problems"].append("meaning check: %s" % exc)
+    else:
+        report["problems"].extend(found["problems"])
 
 
 def _run_build(args):
@@ -144,7 +177,7 @@ def run(args):
         sys.stderr.write(USAGE)
         return 1
     try:
-        page, units, as_json = _parse(args[1:])
+        page, units, as_json, check_meaning = _parse(args[1:])
     except ValueError as exc:
         sys.stderr.write("compass deck check: %s\n" % exc)
         return 1
@@ -163,6 +196,8 @@ def run(args):
     except OSError as exc:
         report["problems"].append("cannot read %s: %s" % (
             page, exc.strerror or exc))
+    if check_meaning:
+        _add_meaning(page, report)
     failed = bool(report["problems"])
     if as_json:
         sys.stdout.write(decklib.render_json(page, report) + "\n")

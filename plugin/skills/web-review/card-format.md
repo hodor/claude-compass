@@ -37,3 +37,9 @@ Card list as JSON:
 Question choices:
 
 - A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess. Each marked guess gets Right, Wrong and Not sure and its own text field, so the human answers where the question stands.
+
+
+The meaning file:
+
+- `<record>.meaning.json` sits beside the card file. It holds, for each card id, a hash of the card's words and its cited record lines, the model that compared them and the losses found, each with the card's words and the record's words. A card whose hash still matches is not compared again.
+- `compass deck check <page> --meaning` writes it and fails on every loss: a dropped condition, an inverted negation, a changed number or a claim the cited lines do not state. A card with no `lines`, or with lines past the end of the record, fails as not compared. The model is `MEANING_MODEL` in `compassapi/meaning.py`; it runs without tools, settings or project files.
