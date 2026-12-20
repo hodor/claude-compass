@@ -302,7 +302,6 @@ BARS_STAGGER_SECONDS = 0.15
 BARS_VALUE_SECONDS = 0.4
 AFTER_DELAY_SECONDS = 1.2
 AFTER_SECONDS = 0.8
-STEP_FADE_SECONDS = 0.3
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _ROOT_TAG = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
 _VIEWBOX = re.compile(r"""\bviewBox\s*=\s*["']([^"']*)["']""")
@@ -356,14 +355,15 @@ def _make_picture_id(kind: str, *inputs: Any) -> str:
 
 
 def _wrap_picture(kind: str, ident: str, width: int, height: int,
-                  label: str, css: str, body: str) -> str:
+                  label: str, css: str, body: str, attrs: str = "") -> str:
     """One standalone `<svg>`: its own `<style>`, an id, `role="img"` and the
-    accessible name `label`, so it pastes into a card or saves as a file."""
+    accessible name `label`, so it pastes into a card or saves as a file.
+    `attrs` adds attributes to the root."""
     return ('<svg xmlns="%s" id="%s" class="cn-art cn-%s-art" '
             'viewBox="0 0 %d %d" role="img" aria-label="%s" '
-            'focusable="false"><style>%s</style>%s</svg>' % (
-                SVG_NS, ident, kind, width, height, _escape(label), css,
-                body))
+            'focusable="false"%s><style>%s</style>%s</svg>' % (
+                SVG_NS, ident, kind, width, height, _escape(label),
+                " " + attrs if attrs else "", css, body))
 
 
 def _draw_box(x: float, y: float, width: float, height: float,
@@ -580,15 +580,16 @@ def bars_grow(values: Sequence[float], labels: Sequence[str]) -> str:
 
 def step_through(parts: Sequence[Part]) -> str:
     """Small pieces shown one at a time, moved by the reader with Back and
-    Next, as one `<svg>`.
+    Next buttons, as one `<svg>`.
 
     Each of 2 to 6 `parts` is a label of at most 3 words, or a pair
     `(label, svg)` that puts a small `<svg>` string (see `before_after` for
     what it may hold) under the label. The first piece shows at the start;
-    Next and Back are links inside the picture to the other pieces, which the
-    CSS `:target` rule shows. It holds no script. Under
-    `prefers-reduced-motion` a piece appears with no fade. Raises ValueError
-    for a bad part.
+    clicking Next or Back runs SMIL `<set>` elements that swap the pieces
+    inside the picture, so the address and the scroll position stay as they
+    are, and no script runs. Under `prefers-reduced-motion` the buttons give
+    way to every piece shown in a column, each with its counter. Raises
+    ValueError for a bad part.
     """
     if isinstance(parts, (str, bytes)) or not isinstance(parts, Sequence):
         raise ValueError(f"parts must be a list, not {parts!r}")
@@ -607,46 +608,77 @@ def step_through(parts: Sequence[Part]) -> str:
     ident = _make_picture_id("steps", items)
     total = len(items)
     width, height = 260, 128
-    steps = []
-    for index, (label, drawing) in enumerate(items):
+    # SMIL reads a hyphen in an id before ".click" as an offset sign, so the
+    # buttons carry ids of letters and digits only.
+    key = ident.replace("-", "")
+
+    def piece(index: int, interactive: bool) -> str:
+        """One piece: its frame, label, picture and counter, and, in the
+        interactive copy, its Back and Next buttons."""
         number = index + 1
+        label, drawing = items[index]
         if drawing is None:
             inside = _draw_text(width / 2, 58, label, 18, fit=width - 40)
         else:
-            inside = _draw_text(width / 2, 26, label, 14, fit=width - 40) + _nest_svg(
-                drawing, "parts", 20, 34, width - 40, 54)
-        nav = [_draw_text(width / 2, 116, "%d of %d" % (number, total), 12)]
-        if number > 1:
-            nav.append(
-                '<a class="cn-step-go" href="#%s-%d" aria-label="Back">%s%s</a>'
-                % (ident, number - 1, _draw_box(8, 100, 64, 22, stroke=LINE),
-                   _draw_text(40, 116, "Back", 12)))
-        if number < total:
-            nav.append(
-                '<a class="cn-step-go" href="#%s-%d" aria-label="Next">%s%s</a>'
-                % (ident, number + 1,
-                   _draw_box(width - 72, 100, 64, 22, stroke=FRAME),
-                   _draw_text(width - 40, 116, "Next", 12)))
-        steps.append(
+            inside = _draw_text(width / 2, 26, label, 14, fit=width - 40) \
+                + _nest_svg(drawing, "parts", 20, 34, width - 40, 54)
+        counter = _draw_text(width / 2, 116, "%d of %d" % (number, total), 12)
+        buttons = ""
+        if interactive:
+            if number > 1:
+                buttons += _button("%sb%d" % (key, number), "Back",
+                                   8, LINE)
+            if number < total:
+                buttons += _button("%sn%d" % (key, number), "Next",
+                                   width - 72, FRAME)
+        return ('%s%s%s%s' % (_draw_box(8, 6, width - 16, 88), inside,
+                              counter, buttons))
+
+    live = []
+    for index in range(total):
+        number = index + 1
+        shows = ["%sn%d.click" % (key, number - 1)] if number > 1 else []
+        shows += ["%sb%d.click" % (key, number + 1)] if number < total \
+            else []
+        hides = (["%sn%d.click" % (key, number)] if number < total
+                 else []) + (["%sb%d.click" % (key, number)]
+                             if number > 1 else [])
+        switches = ""
+        if shows:
+            switches += ('<set attributeName="display" to="inline" '
+                         'begin="%s"/>' % "; ".join(shows))
+        if hides:
+            switches += ('<set attributeName="display" to="none" '
+                         'begin="%s"/>' % "; ".join(hides))
+        live.append(
             '<g class="cn-step" id="%s-%d" role="group" '
-            'aria-label="Step %d of %d">%s%s</g>' % (
+            'aria-label="Step %d of %d"%s>%s%s</g>' % (
                 ident, number, number, total,
-                _draw_box(8, 6, width - 16, 88) + inside, "".join(nav)))
-    # The first piece is the last child: it shows unless an earlier sibling
-    # is the `:target`, and the general sibling rule then hides it.
-    ordered = steps[1:] + steps[:1]
+                "" if number == 1 else ' display="none"',
+                piece(index, True), switches))
+    still = ['<g class="cn-step-still" transform="translate(0 %d)" '
+             'role="group" aria-label="Step %d of %d">%s</g>' % (
+                 index * height, index + 1, total, piece(index, False))
+             for index in range(total)]
     css = (
-        "@keyframes cn-step-in{from{opacity:0}to{opacity:1}}"
-        ".cn-step{visibility:hidden}"
-        ".cn-step:last-child{visibility:visible}"
-        ".cn-step:target ~ .cn-step:last-child{visibility:hidden}"
-        ".cn-step:target,.cn-step:last-child:target{visibility:visible;"
-        "animation:cn-step-in %gs ease backwards}"
-        ".cn-step-go{cursor:pointer}" % STEP_FADE_SECONDS
-        + REDUCED_RULE % ".cn-step:target,.cn-step:last-child:target"
-        "{animation:none}")
+        ".cn-step-go{cursor:pointer}"
+        ".cn-steps-still{display:none}" + REDUCED_RULE % (
+            "#%s{aspect-ratio:%d/%d}.cn-steps-live{display:none}"
+            ".cn-steps-still{display:inline}" % (ident, width,
+                                                 height * total)))
     return _wrap_picture(
         "steps", ident, width, height,
         "%d pieces to move through: %s" % (total, ", ".join(
             label for label, _ in items)),
-        css, '<g class="cn-steps">%s</g>' % "".join(ordered))
+        css, '<g class="cn-steps-live">%s</g><g class="cn-steps-still" '
+        'display="none">%s</g>' % ("".join(live), "".join(still)),
+        'preserveAspectRatio="xMidYMin meet"')
+
+
+def _button(ident: str, label: str, x: float, stroke: str) -> str:
+    """A Back or Next button of `step_through`: a group the reader clicks,
+    named `ident` so the `<set>` elements of the pieces listen to it."""
+    return ('<g class="cn-step-go" id="%s" role="button" tabindex="0" '
+            'aria-label="%s">%s%s</g>' % (
+                ident, label, _draw_box(x, 100, 64, 22, stroke=stroke),
+                _draw_text(x + 32, 116, label, 12)))

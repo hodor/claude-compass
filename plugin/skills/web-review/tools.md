@@ -92,7 +92,7 @@ Fork, one question with a yes path and a no path:
 | Steps lighting up | Boxes joined by arrows that light one after another and stay lit | A process of 2 to 6 steps in order | `anim.flow_steps(['Write', 'Check', 'Send'])` returns `svg` |
 | Before and after | The before picture, then the after picture fading in beside it, each labelled | A change the reader should see, from two small pictures | `anim.before_after(before_svg, after_svg)` returns `svg` |
 | Bars growing | Bars that grow to their values, each value shown at the end | 2 to 8 numbers to compare | `anim.bars_grow([12, 3], ['Before', 'After'])` returns `svg` |
-| Step through | Small pieces shown one at a time, with Next and Back links the reader presses | An idea of 2 to 6 small parts, taken at the reader's pace | `anim.step_through(['Ask', 'Build', 'Check'])` returns `svg` |
+| Step through | Small pieces shown one at a time, with Next and Back buttons the reader clicks | An idea of 2 to 6 small parts, taken at the reader's pace | `anim.step_through(['Ask', 'Build', 'Check'])` returns `svg` |
 
 Example, which prints the band, one figure and the CSS for the band and the card entry:
 
@@ -106,7 +106,7 @@ Example, which prints the steps lighting up, and a before and after made from tw
 compass code -c "from compassapi import anim; print(anim.flow_steps(['Write', 'Check', 'Send'])); print(anim.before_after(anim.flow_steps(['Ask', 'Wait']), anim.flow_steps(['Ask', 'Build', 'Check'])))"
 ```
 
-Paste a printed `<svg>` as the card's `picture`. `step_through` shows its first piece at the start and moves by links to `#` addresses inside the picture, so give it one place on a page.
+Paste a printed `<svg>` as the card's `picture`. `step_through` shows its first piece at the start; clicking Next or Back swaps the pieces inside the picture, with no change of address and no scroll.
 
 ## Icons
 

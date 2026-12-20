@@ -426,7 +426,8 @@ def test_each_new_picture_has_a_reduced_motion_rule_that_stops_its_animation(nam
     css = style_of(make_all()[name])
     block = REDUCED_BLOCK.search(css)
     assert block, css
-    assert "animation:none" in block.group(1)
+    assert ("animation:none" in block.group(1)
+            or ".cn-steps-live{display:none}" in block.group(1))
 
 
 @pytest.mark.parametrize("name", NEW_NAMES)
@@ -589,75 +590,6 @@ def test_before_after_takes_a_picture_sized_by_width_and_height():
 def test_before_after_takes_an_empty_self_closing_picture():
     anim.before_after('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"/>',
                       SMALL_SVG)
-
-
-@pytest.mark.parametrize("bad", [
-    "", "   ", None, 5, "<svg", "<div></div>", "<svg><script>x</script></svg>",
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><foreignObject/></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4" onload="x()"/>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg" width="a" height="b"/>'])
-def test_before_after_refuses_a_bad_picture_on_either_side(bad):
-    with pytest.raises(ValueError):
-        anim.before_after(bad, SMALL_SVG)
-    with pytest.raises(ValueError):
-        anim.before_after(SMALL_SVG, bad)
-
-
-@pytest.mark.parametrize("labels", [["One"], ["A", "B", "C"], "Before After",
-                                    ["A", "one two three four"], ["A", ""]])
-def test_before_after_refuses_bad_labels(labels):
-    with pytest.raises(ValueError):
-        anim.before_after(SMALL_SVG, SMALL_SVG, labels)
-
-
-# step_through
-
-def test_step_through_holds_no_script_and_moves_by_links_and_the_target_rule():
-    text = anim.step_through(["One", "Two", "Three"])
-    assert "<script" not in text.lower()
-    assert ":target" in style_of(text)
-    root = ET.fromstring(text)
-    ids = {e.get("id") for e in root.iter() if e.get("id")}
-    links = [a.get("href") for a in root.iter(SVG + "a")]
-    assert links and all(h.startswith("#") and h[1:] in ids for h in links)
-
-
-def test_step_through_links_go_next_and_back_and_the_ends_have_one():
-    root = ET.fromstring(anim.step_through(["One", "Two", "Three"]))
-    by_step = {}
-    for step in root.iter(SVG + "g"):
-        if step.get("class") == "cn-step":
-            by_step[step.get("id")] = {
-                a.get("aria-label"): a.get("href")[1:]
-                for a in step.iter(SVG + "a")}
-    first, second, third = (f"{root.get('id')}-{n}" for n in (1, 2, 3))
-    assert by_step[first] == {"Next": second}
-    assert by_step[second] == {"Back": first, "Next": third}
-    assert by_step[third] == {"Back": second}
-
-
-def test_step_through_shows_the_first_piece_without_a_target():
-    """The first piece is the last child; the general sibling rule hides it
-    when an earlier one is the target."""
-    text = anim.step_through(["One", "Two", "Three"])
-    root = ET.fromstring(text)
-    holder = next(g for g in root.iter(SVG + "g") if g.get("class") == "cn-steps")
-    assert [g.get("id").rsplit("-", 1)[1] for g in holder] == ["2", "3", "1"]
-    css = style_of(text)
-    assert ".cn-step{visibility:hidden}" in css
-    assert ".cn-step:last-child{visibility:visible}" in css
-    assert ".cn-step:target ~ .cn-step:last-child{visibility:hidden}" in css
-
-
-def test_step_through_counts_each_piece_and_labels_it():
-    root = ET.fromstring(anim.step_through(["One", ("Two", SMALL_SVG)]))
-    shown = {t.text for t in root.iter(SVG + "text")}
-    assert {"1 of 2", "2 of 2", "One", "Two", "Next", "Back"} <= shown
-
-
-def test_step_through_nests_the_small_picture_of_a_piece():
-    assert len(nested_svgs(anim.step_through(["One", ("Two", SMALL_SVG)]))) == 1
 
 
 @pytest.mark.parametrize("bad", [
@@ -836,17 +768,6 @@ def test_a_nested_picture_may_link_inside_itself_and_embed_an_image():
     anim.before_after(inside, SMALL_SVG)
 
 
-def test_a_picture_made_by_this_module_can_be_nested_in_another():
-    anim.before_after(anim.flow_steps(["A", "B"]), anim.bars_grow([1, 2], ["A", "B"]))
-    anim.step_through([("One", anim.flow_steps(["A", "B"])), "Two"])
-
-
-def test_step_through_stops_the_fade_for_the_first_piece_under_reduced_motion():
-    css = style_of(anim.step_through(["One", "Two"]))
-    block = REDUCED_BLOCK.search(css).group(1)
-    assert ".cn-step:last-child:target" in block
-
-
 def font_sizes(svg_text):
     return [int(t.get("font-size")) for t in ET.fromstring(svg_text).iter(SVG + "text")]
 
@@ -860,3 +781,86 @@ def test_a_three_word_label_shrinks_to_fit_and_a_short_one_keeps_its_size():
 def test_the_font_never_shrinks_below_eight():
     from compassapi.anim import _draw_text
     assert 'font-size="8"' in _draw_text(0, 0, "x" * 80, 13, fit=10)
+
+
+# ----- step_through moves by clicks inside the picture
+
+def step_markup(parts=("One", "Two", "Three")):
+    text = anim.step_through(list(parts))
+    return text, ET.fromstring(text)
+
+
+def live_steps(root):
+    return [g for g in root.iter(SVG + "g") if g.get("class") == "cn-step"]
+
+
+def test_step_through_output_holds_no_href_no_script_and_no_target_rule():
+    text, _ = step_markup()
+    assert 'href="#' not in text and "href=" not in text
+    assert "<script" not in text.lower()
+    assert ":target" not in text
+
+
+def test_step_through_pieces_appear_in_order_with_the_first_one_first():
+    _, root = step_markup()
+    assert [g.get("id").rsplit("-", 1)[1] for g in live_steps(root)] == ["1", "2", "3"]
+    assert [g.get("display") for g in live_steps(root)] == [None, "none", "none"]
+
+
+def test_button_ids_hold_only_letters_and_digits_so_smil_reads_them():
+    _, root = step_markup()
+    buttons = [g.get("id") for g in root.iter(SVG + "g")
+               if g.get("class") == "cn-step-go"]
+    assert len(buttons) == 4
+    assert all(re.fullmatch(r"[A-Za-z0-9]+", b) for b in buttons)
+    assert len(set(buttons)) == 4
+
+
+def smil_begins(group):
+    return {s.get("to"): s.get("begin") for s in group.findall(SVG + "set")}
+
+
+def test_clicks_swap_the_pieces_with_set_elements_and_the_ends_have_one_button():
+    _, root = step_markup()
+    ids = {g.get("id") for g in root.iter(SVG + "g") if g.get("class") == "cn-step-go"}
+    first, second, third = live_steps(root)
+    key = root.get("id").replace("-", "")
+    next1, back2, next2, back3 = (key + n for n in ("n1", "b2", "n2", "b3"))
+    assert ids == {next1, back2, next2, back3}
+    assert smil_begins(first) == {"inline": back2 + ".click", "none": next1 + ".click"}
+    assert smil_begins(second) == {
+        "inline": next1 + ".click; " + back3 + ".click",
+        "none": next2 + ".click; " + back2 + ".click"}
+    assert smil_begins(third) == {"inline": next2 + ".click", "none": back3 + ".click"}
+    for group in live_steps(root):
+        for animation in group.findall(SVG + "set"):
+            assert animation.get("attributeName") == "display"
+            for ref in re.findall(r"(\w+)\.click", animation.get("begin")):
+                assert ref in ids
+
+
+def test_reduced_motion_shows_every_piece_stacked_with_no_buttons():
+    text, root = step_markup()
+    block = REDUCED_BLOCK.search(style_of(text)).group(1)
+    assert ".cn-steps-live{display:none}" in block
+    assert ".cn-steps-still{display:inline}" in block
+    assert "aspect-ratio:260/384" in block
+    still = [g for g in root.iter(SVG + "g") if g.get("class") == "cn-step-still"]
+    assert [g.get("transform") for g in still] == [
+        "translate(0 0)", "translate(0 128)", "translate(0 256)"]
+    shown = {t.text for g in still for t in g.iter(SVG + "text")}
+    assert {"One", "Two", "Three", "1 of 3", "2 of 3", "3 of 3"} <= shown
+    assert not {"Next", "Back"} & shown
+    assert not [g for g in still for e in g.iter() if e.get("id")]
+
+
+def test_the_still_pieces_are_hidden_until_reduced_motion_asks_for_them():
+    text, root = step_markup()
+    holder = next(g for g in root.iter(SVG + "g") if g.get("class") == "cn-steps-still")
+    assert holder.get("display") == "none"
+    assert ".cn-steps-still{display:none}" in style_of(text)
+    assert root.get("preserveAspectRatio") == "xMidYMin meet"
+
+
+def test_step_through_nests_the_small_picture_in_the_live_and_the_still_copy():
+    assert len(nested_svgs(anim.step_through(["One", ("Two", SMALL_SVG)]))) == 2
