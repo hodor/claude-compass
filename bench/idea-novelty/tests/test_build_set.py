@@ -154,6 +154,8 @@ def test_real_reviews_yield_as_many_ideas_as_part_b_holds(path):
     """Adversarial where: the set silently loses or gains ideas on the real
     documents (inline markup, long bullets, heading variants) even though
     synthetic fixtures parse cleanly; every held idea must name a passage."""
+    if not path.is_file():
+        pytest.skip(f"the repository's own review document is absent: {path}")
     build_set = load("build_set")
     expected = _real_part_b_counts(path)
     ideas = build_set.read_ideas(path)

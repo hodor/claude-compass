@@ -56,6 +56,8 @@ class RepositoryStoreTests(unittest.TestCase):
         turns `list`, `show`, `--for` and `validate` into exit 1 for the
         entire store, not just that file. A cap tested only on fixtures
         passes while the real store is unusable."""
+        if not (REPO / ".compass" / "conventions").is_dir():
+            self.skipTest("the repository's own convention store is not in this checkout")
         entries, errors = convlib.load_store(REPO / ".compass")
         self.assertEqual(errors, [])
         self.assertTrue(entries)

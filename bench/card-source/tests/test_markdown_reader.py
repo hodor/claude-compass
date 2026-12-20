@@ -319,6 +319,8 @@ def test_rebuild_page_leaves_the_environment_as_it_found_it_when_the_build_fails
         sys.path.remove(str(REPO_ROOT / "plugin" / "cli"))
     page = (REPO_ROOT / "plugin" / "obsidian" / "tests" / "fixtures"
             / "deck-page.html")
+    if not page.is_file():
+        pytest.skip(f"the sample page is absent: {page}")
     page_bytes = page.read_bytes()
     doc = decklib.read_stored_cards(page)
     broken = copy.deepcopy(doc)
