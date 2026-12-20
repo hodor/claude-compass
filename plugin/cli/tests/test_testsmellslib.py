@@ -535,7 +535,7 @@ class RegressionPinTests(unittest.TestCase):
         literal_only_tests = {f["test"] for f in findings if f["check"] == "literal-only"}
         for name in (
             "RosterTests.test_roster_matches_d03_assignments",
-            "RosterTests.test_agent_files_are_the_13_known_agents",
+            "RosterTests.test_agent_files_are_the_14_known_agents",
             "RosterTests.test_tier_effort_defaults",
         ):
             self.assertIn(name, literal_only_tests)
