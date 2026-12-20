@@ -203,3 +203,26 @@ def test_the_sample_pages_show_why_the_limits_exist():
         encoding="utf-8"))
     counts = [entry["cards"] for entry in sources["pages"]]
     assert max(counts) > CARD_LIMIT and min(counts) <= CARD_LIMIT
+
+
+def test_the_drawn_waiting_on_you_label_of_a_guess_is_not_a_card_word(project):  # noqa: F811
+    """Adversarial where: each marked guess adds the three words of its
+    drawn label, so a card of exactly 60 words with two guesses is refused."""
+    doc = question_text(load_cards(), [
+        "First [guess: a] and second [guess: b] marks. " + words(50)])
+    # 7 words of its own sentence with the markers' words, plus 50: 57 + 3.
+    own = len("First a and second b marks.".split()) + 50
+    pick_card(doc, "c-question")["text"] = [
+        "First [guess: a] and second [guess: b] marks. "
+        + words(CARD_WORD_LIMIT - own)]
+    run = build(project, doc)
+    assert run.code == 0, run.out
+
+
+def test_the_card_limit_can_be_raised_for_a_stress_build(project, monkeypatch):  # noqa: F811
+    """Adversarial where: the environment override is ignored, or applies when
+    it is not a whole number."""
+    monkeypatch.setenv("COMPASS_DECK_CARD_LIMIT", "13")
+    assert build(project, doc_with_cards(13)).code == 0
+    monkeypatch.setenv("COMPASS_DECK_CARD_LIMIT", "many")
+    assert build(project, doc_with_cards(13)).code == 1

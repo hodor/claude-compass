@@ -33,6 +33,7 @@ import cardsourcelib
 
 HEADLINE_WORD_LIMIT = 25
 CARD_LIMIT = 12
+CARD_LIMIT_ENV = "COMPASS_DECK_CARD_LIMIT"
 CARD_WORD_LIMIT = 60
 MAX_RANGE = 100000
 MAX_LINE_DIGITS = 9
@@ -1099,14 +1100,27 @@ def _card_words(card):
     parts. Words inside a picture and inside an answer widget are not
     counted."""
     shown = len("".join(card.prose).split())
+    waiting = sum(1 for label in card.labels if label == WAITING_LABEL.lower())
+    shown -= waiting * len(WAITING_LABEL.split())
     return max(shown - len((card.headline or "").split()), 0)
 
 
+def _card_limit():
+    """The most cards a page may hold: `CARD_LIMIT`, or the whole number in
+    the environment variable `COMPASS_DECK_CARD_LIMIT` when one is set (used
+    by the id and speed stress tests that build pages of many cards)."""
+    try:
+        return max(int(os.environ.get(CARD_LIMIT_ENV, "")), 1)
+    except ValueError:
+        return CARD_LIMIT
+
+
 def _check_card_size(parser, problems):
-    if len(parser.cards) > CARD_LIMIT:
+    limit = _card_limit()
+    if len(parser.cards) > limit:
         problems.append("the page holds %d cards; the limit is %d. Make the "
                         "idea simpler, or split it into another review"
-                        % (len(parser.cards), CARD_LIMIT))
+                        % (len(parser.cards), limit))
     for card in parser.cards:
         words = _card_words(card)
         if words > CARD_WORD_LIMIT:

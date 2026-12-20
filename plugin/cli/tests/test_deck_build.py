@@ -94,6 +94,13 @@ def project(tmp_path):
     return create_project(tmp_path)
 
 
+@pytest.fixture
+def raised_card_limit(monkeypatch):
+    """Lifts the page card limit for a test that builds many cards to check
+    id tracking or speed; the launcher inherits the environment."""
+    monkeypatch.setenv("COMPASS_DECK_CARD_LIMIT", "1000")
+
+
 def load_cards():
     return json.loads(read_fixture("cards.json"))
 
@@ -625,6 +632,7 @@ def test_the_page_orders_the_overview_then_questions_and_findings_then_ideas_the
     assert last_group < first_idea, sequence
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_ten_cards_inserted_before_a_card_keep_its_card_and_slide_id(project):
     """Adversarial where: slide or card ids follow list position, so ten new
     cards shift every later id and every note anchored to a later card lands
@@ -1317,6 +1325,7 @@ def test_answers_belong_to_question_cards_and_guesses_alone_with_default_choices
     assert ordered == ["c-overview.g1", "c-overview.g2"]
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_ten_cards_inserted_before_a_card_with_two_guesses_keep_its_guess_ids(
         project):
     """Adversarial where: a guess id counts from the page's slide or card
