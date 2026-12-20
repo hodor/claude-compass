@@ -1111,6 +1111,9 @@ def build(out, source, seed):
     env = _outside_env()
     env["CLAUDE_PROJECT_DIR"] = str(out)
     env["PYTHONIOENCODING"] = "utf-8"
+    # The judging page shows every studied card beside the overview, one more
+    # than the card limit of a review page.
+    env["COMPASS_DECK_CARD_LIMIT"] = str(len(shown) + 1)
     built = _run([sys.executable, str(COMPASS), "deck", "build",
                   str(listing)], out, env)
     page = out / (Path(source["record"]).stem + ".html")

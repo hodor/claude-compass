@@ -69,12 +69,16 @@ def run_build(out, source=SOURCE, seed=7):
 
 
 def run_deck(*args):
+    """Runs `compass deck` with the card limit raised to the judging page's
+    size: every studied card beside the overview."""
+    env = clean_env()
+    env["COMPASS_DECK_CARD_LIMIT"] = "13"
     return subprocess.run(
         [sys.executable, str(COMPASS), "deck", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env=clean_env(),
+        env=env,
         timeout=120,
     )
 
