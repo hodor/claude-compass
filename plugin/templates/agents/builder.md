@@ -42,6 +42,8 @@ A checkpointed failing test suite may already exist when you start. You may not 
 
 Implement the task. Follow existing patterns.
 
+A task that adds or changes something the human sees (a control, a motion, a widget, a name on a page) adds or updates its line in `plugin/skills/web-review/glossary.md`, or in `.compass/glossary.md` for a project's own feature, in the same commit. The line gives its name, what it looks like on his screen and a plain name. You write your record complete, for agents. The builder never writes cards or questions for the human: the `teacher` agent writes them from your record.
+
 If the codebase doesn't match the plan, STOP and report:
 > Issue in Phase [N] / Task [TASK-NNN]:
 > Expected: [what the plan or spec says]
