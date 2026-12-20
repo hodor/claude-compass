@@ -752,10 +752,11 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
             return 0
         if _hand_send(request, request_path, documents):
             return 0
+        closed = reviewlib.is_closed(request_path, request)
         if not Path(request_path).exists():
             print(f"withdrawn {request['id']}")
             return 1
-        if reviewlib.is_closed(request_path, request):
+        if closed:
             print(f"closed {request['id']}", flush=True)
             return 0
         claimed = claimed or claim.exists()
@@ -795,6 +796,9 @@ def _rewait(request_id, timeout):
     several = len(documents) > 1
     if (_next_answer(request, request_path, several) is None and not _revision_groups(request_path, request)
             and reviewlib.is_closed(request_path, request)):
+        if not Path(request_path).exists():
+            print(f"withdrawn {request_id}")
+            return 1
         if reviewlib.is_revisable(request) or reviewlib.closed_path(request_path).exists():
             print(f"closed {request_id}")
             return 0

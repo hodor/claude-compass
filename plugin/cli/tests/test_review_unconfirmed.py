@@ -666,6 +666,27 @@ class AckWait(ReviewProject):
         self.assertNotIn("not configured", out)
         self.assertNotIn("waiting:", out)
 
+    def test_a_withdrawal_between_the_waiters_two_reads_still_ends_as_withdrawn(self):
+        """Adversarial where: the waiter reads the request as present, a
+        cancel removes it, and the closed check then reports the removed
+        request as a closed review with exit 0."""
+        reviewlib = self.module.reviewlib
+        original = reviewlib.is_closed
+        cancelled = []
+
+        def cancel_then_check(request_path, request, *args, **kwargs):
+            if not cancelled:
+                cancelled.append(reviewlib.cancel(self.vault, request["id"]))
+            return original(request_path, request, *args, **kwargs)
+
+        with mock.patch.object(reviewlib, "is_closed", cancel_then_check):
+            with self.per_thread_output() as printed:
+                code = self.run_review(str(self.doc), "--timeout", str(ANSWER_WAIT_SECONDS))
+                out = printed()
+        self.assertTrue(cancelled and cancelled[0], out)
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out.splitlines()[-1], r"^withdrawn ")
+
     def test_no_wait_neither_waits_for_a_claim_nor_withdraws(self):
         """Adversarial where: `--no-wait` blocks for the window or withdraws
         the request it just delivered."""
