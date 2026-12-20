@@ -599,8 +599,7 @@ FINDING_PARTS = [
      "400 files.</p>\n"),
     ("what_was_found",
      "<p><strong>What was found.</strong> The flat layout took 12 seconds and "
-     "the nested layout took 31 seconds, so the flat layout is about 2.6 "
-     "times faster.</p>\n"),
+     "the nested layout took 31 seconds.</p>\n"),
     ("why_it_matters",
      "<p><strong>Why it matters to this project.</strong> The nightly import "
      "must finish inside its time window.</p>\n"),

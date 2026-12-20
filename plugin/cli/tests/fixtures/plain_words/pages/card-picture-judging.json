@@ -1,0 +1,191 @@
+{
+  "record": "seed-packet-cards.md",
+  "title": "Judge the cards",
+  "round": 10,
+  "commit": "49808655ba291135cf663c797d75e77190ae98fe",
+  "used_ids": [
+    "c-overview",
+    "c01",
+    "c02",
+    "c03",
+    "c04",
+    "c05",
+    "c06",
+    "c07",
+    "c08",
+    "c09",
+    "c10",
+    "c11",
+    "c12"
+  ],
+  "cards": [
+    {
+      "id": "c-overview",
+      "part": "overview",
+      "headline": "The map plans squash at dusk by height.",
+      "text": [
+        "The frost alert labels the north bed on the map.",
+        "The app spaces the shady corner in spring."
+      ],
+      "lines": "3-5",
+      "sources": [],
+      "picture": "<svg id=\"pic-c-overview\" role=\"img\" aria-label=\"Rain covers the soil before the soil gets cold in the greenhouse, and each bed saves each pot along the path on the map in pots.\" viewBox=\"0 0 480 128\" width=\"480\" height=\"128\"><title>Rain covers the soil before the soil gets cold in the greenhouse, and each bed saves each pot along the path on the map in pots.</title><rect x=\"20.0\" y=\"14.0\" width=\"64.0\" height=\"84.0\" rx=\"6\" fill=\"#ffffff\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" fill-opacity=\"0.06\"/><path d=\"M30 32h40\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M30 44h26\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M30 56h40\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M30 68h26\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"78.0\" cy=\"18.0\" r=\"13.0\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><path d=\"M72.0 18.0l4 4l8 -9\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"52.0\" y=\"118.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">North</text><rect x=\"110.0\" y=\"14.0\" width=\"64.0\" height=\"84.0\" rx=\"6\" fill=\"#ffffff\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" fill-opacity=\"0.06\"/><path d=\"M120 32h40\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M120 44h26\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M120 56h40\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M120 68h26\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"168.0\" cy=\"18.0\" r=\"13.0\" fill=\"#e5534b\" stroke=\"#e5534b\" stroke-width=\"1.5\"/><path d=\"M164.0 14.0l8 8M172.0 14.0l-8 8\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"142.0\" y=\"118.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">Labels</text><rect x=\"240.0\" y=\"28.0\" width=\"40.0\" height=\"70.0\" rx=\"4\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" fill-opacity=\"1.0\"/><text x=\"260.0\" y=\"118.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">sure</text><rect x=\"314.0\" y=\"50.0\" width=\"40.0\" height=\"48.0\" rx=\"4\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" fill-opacity=\"0.7\"/><text x=\"334.0\" y=\"118.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">spaces</text><rect x=\"388.0\" y=\"72.0\" width=\"40.0\" height=\"26.0\" rx=\"4\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" fill-opacity=\"0.4\"/><text x=\"408.0\" y=\"118.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">height</text></svg>"
+    },
+    {
+      "id": "c01",
+      "part": "constraint",
+      "headline": "The bed sketch marks the berry patch early.",
+      "text": [
+        "Sunlight checks each bed.",
+        "The list feeds peppers.",
+        "The watering list moves the compost."
+      ],
+      "lines": "7-10",
+      "sources": [],
+      "picture": "<svg id=\"pic-c01\" role=\"img\" aria-label=\"Seed trays\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Seed trays</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c02",
+      "part": "constraint",
+      "headline": "The planting calendar feeds beans along the path.",
+      "text": [
+        "The frost alert lists onions first.",
+        "The frost alert places the north bed after rain after rain."
+      ],
+      "lines": "12-14",
+      "sources": [],
+      "picture": "<svg id=\"pic-c02\" role=\"img\" aria-label=\"Watering days\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Watering days</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c03",
+      "part": "constraint",
+      "headline": "The calendar sorts weeds in rows of equal width.",
+      "text": [
+        "Frost dates.",
+        "Frost.",
+        "Compost.",
+        "Compost."
+      ],
+      "lines": "16-20",
+      "sources": [],
+      "picture": "<svg id=\"pic-c03\" role=\"img\" aria-label=\"The harvest log moves the north bed before the soil gets cold at noon.\" viewBox=\"0 0 480 134\" width=\"480\" height=\"134\"><title>The harvest log moves the north bed before the soil gets cold at noon.</title><rect x=\"14.0\" y=\"10.0\" width=\"452.0\" height=\"114.0\" rx=\"8\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\" fill-opacity=\"0.1\"/><path d=\"M14 34h452\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M26 18h120M26 26h80\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"30.0\" y=\"44.0\" width=\"200.0\" height=\"30.0\" rx=\"15\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"2\" fill-opacity=\"0.18\"/><circle cx=\"128.0\" cy=\"57.0\" r=\"6.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"2\"/><path d=\"M132.0 61.0l6 6\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"248.0\" y=\"44.0\" width=\"200.0\" height=\"30.0\" rx=\"15\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"2\" fill-opacity=\"0.18\"/><circle cx=\"348.0\" cy=\"57.0\" r=\"6.0\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\"/><path d=\"M345.0 66.0h6\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"30.0\" y=\"84.0\" width=\"200.0\" height=\"30.0\" rx=\"15\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"2\" fill-opacity=\"0.18\"/><path d=\"M123.0 99.0L137.0 99.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M129.8 102.5L137.0 99.0L129.8 95.5Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"248.0\" y=\"84.0\" width=\"200.0\" height=\"30.0\" rx=\"15\" fill=\"#a78bfa\" stroke=\"#a78bfa\" stroke-width=\"2\" fill-opacity=\"0.18\"/><path d=\"M342.0 105.0l10 -10l3 3l-10 10h-3z\" fill=\"#a78bfa\" stroke=\"#a78bfa\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    },
+    {
+      "id": "c04",
+      "part": "constraint",
+      "headline": "The chart waters new seedlings for the shady corner.",
+      "text": [
+        "The app counts mint by size.",
+        "Garlic saves the herb spiral near fences by height in pots.",
+        "Each raised bed spaces the berry patch on the printed planting plan."
+      ],
+      "lines": "22-25",
+      "sources": [],
+      "picture": "<svg id=\"pic-c04\" role=\"img\" aria-label=\"Leaf mulch\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Leaf mulch</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c05",
+      "part": "constraint",
+      "headline": "The garden map prints the pepper row each morning at noon.",
+      "text": [
+        "Bean rows.",
+        "Compost covers carrots.",
+        "Leaf mulch.",
+        "Frost marks weeds today.",
+        "Frost moves peppers."
+      ],
+      "lines": "27-32",
+      "sources": [],
+      "picture": "<svg id=\"pic-c05\" role=\"img\" aria-label=\"Rain sorts radishes before the first frost by size beside the shed, and frost counts every row along the path in the greenhouse by height.\" viewBox=\"0 0 480 226\" width=\"480\" height=\"226\"><title>Rain sorts radishes before the first frost by size beside the shed, and frost counts every row along the path in the greenhouse by height.</title><path d=\"M14.0 72.0h45.0l7.0 7.0v57.0h-52.0z\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M59.0 72.0v7.0h7.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"40.0\" y=\"154.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">marks prints</text><rect x=\"376.0\" y=\"10.0\" width=\"92.0\" height=\"210.0\" rx=\"6\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" fill-opacity=\"0.12\"/><path d=\"M376 24.0h92\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"422.0\" y=\"20.0\" font-size=\"11\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">row</text><rect x=\"408.0\" y=\"126.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M408.0 126.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"408.0\" y=\"120.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M408.0 120.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"408.0\" y=\"114.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M408.0 114.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"408.0\" y=\"108.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M408.0 108.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"408.0\" y=\"102.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M408.0 102.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M392 126.0v22h60v-22\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 31.0H100\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"100.0\" y=\"22.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M100.0 22.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M132.0 31.0L386.0 122.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M378.0 122.8L386.0 122.0L380.4 116.3Z\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 61.0H100\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"100.0\" y=\"52.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M100.0 52.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M132.0 61.0L386.0 122.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M378.2 123.7L386.0 122.0L379.8 116.9Z\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 91.0H100\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"100.0\" y=\"82.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M100.0 82.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M132.0 91.0L386.0 122.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M378.4 124.6L386.0 122.0L379.3 117.7Z\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 121.0H100\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"100.0\" y=\"112.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M100.0 112.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M132.0 121.0L386.0 122.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M378.8 125.5L386.0 122.0L378.8 118.5Z\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 151.0H100\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"100.0\" y=\"142.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M100.0 142.0l13 10l13 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M132.0 151.0L386.0 122.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M379.2 126.3L386.0 122.0L378.4 119.4Z\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M72 181.0H360\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"3 4\"/><rect x=\"100.0\" y=\"172.0\" width=\"26.0\" height=\"18.0\" rx=\"2\" fill=\"#1e2227\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-dasharray=\"3 3\"/><path d=\"M100.0 172.0l13 10l13 -10\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"3 3\"/></svg>"
+    },
+    {
+      "id": "c06",
+      "part": "constraint",
+      "headline": "Each raised bed groups onions by color by sun hours near fences.",
+      "text": [
+        "Compost moves every seed packet at the garden gate near fences.",
+        "Frost shows carrots in the greenhouse."
+      ],
+      "lines": "34-37",
+      "sources": [],
+      "picture": "<svg id=\"pic-c06\" role=\"img\" aria-label=\"Herb pots\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Herb pots</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c07",
+      "part": "constraint",
+      "headline": "The garden map feeds the soil next to the pond.",
+      "text": [
+        "The planting calendar waters the north bed each morning.",
+        "The app sorts the hedge by sun hours at dusk.",
+        "Basil prints herbs along the path."
+      ],
+      "lines": "39-42",
+      "sources": [],
+      "picture": "<svg id=\"pic-c07\" role=\"img\" aria-label=\"The harvest log moves seedlings in the north bed in the greenhouse, and lettuce tracks each bed during a dry week in rows of equal width, and the watering list spaces the herb spiral together.\" viewBox=\"0 0 480 210\" width=\"480\" height=\"210\"><title>The harvest log moves seedlings in the north bed in the greenhouse, and lettuce tracks each bed during a dry week in rows of equal width, and the watering list spaces the herb spiral together.</title><rect x=\"10.0\" y=\"30.0\" width=\"180.0\" height=\"174.0\" rx=\"8\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" fill-opacity=\"0.08\"/><rect x=\"260.0\" y=\"30.0\" width=\"210.0\" height=\"174.0\" rx=\"8\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\" fill-opacity=\"0.1\"/><text x=\"100.0\" y=\"20.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">pond</text><text x=\"365.0\" y=\"20.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">next prints</text><path d=\"M80.0 48.0h19.0l7.0 7.0v25.0h-26.0z\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M99.0 48.0v7.0h7.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M125.0 59.0l10 10M135.0 59.0l-10 10\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M290.0 48.0h19.0l7.0 7.0v25.0h-26.0z\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M309.0 48.0v7.0h7.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"286.0\" y=\"58.0\" width=\"34.0\" height=\"10.0\" rx=\"2\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\" fill-opacity=\"0.6\"/><rect x=\"80.0\" y=\"104.0\" width=\"34.0\" height=\"24.0\" rx=\"3\" fill=\"#1b1f24\" stroke=\"#9aa4b2\" stroke-width=\"1.5\"/><path d=\"M86.0 111.0l4 4l-4 4M94.0 121.0h8\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M131.0 111.0l10 10M141.0 111.0l-10 10\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M282.0 106.0h9.0l7.0 7.0v15.0h-16.0z\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M291.0 106.0v7.0h7.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M288.0 102.0h9.0l7.0 7.0v15.0h-16.0z\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M297.0 102.0v7.0h7.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M310.0 116.0L336.0 116.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M328.8 119.5L336.0 116.0L328.8 112.5Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"340.0\" y=\"104.0\" width=\"34.0\" height=\"24.0\" rx=\"3\" fill=\"#1b1f24\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><path d=\"M346.0 111.0l4 4l-4 4M354.0 121.0h8\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"266.0\" y=\"144.0\" width=\"198.0\" height=\"48.0\" rx=\"8\" fill=\"none\" stroke=\"#e5534b\" stroke-width=\"2\"/><path d=\"M60.0 154.0h11.0l7.0 7.0v17.0h-18.0z\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M71.0 154.0v7.0h7.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M110.0 154.0h11.0l7.0 7.0v17.0h-18.0z\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M121.0 154.0v7.0h7.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M82.0 166.0L104.0 166.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M96.8 169.5L104.0 166.0L96.8 162.5Z\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"290.0\" y=\"162.0\" width=\"16.0\" height=\"14.0\" rx=\"2\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><path d=\"M292 162v-5a6 6 0 0 1 12 0v5\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M320.0 154.0h11.0l7.0 7.0v17.0h-18.0z\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M331.0 154.0v7.0h7.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M346.0 166.0l4 4l8 -9\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    },
+    {
+      "id": "c08",
+      "part": "constraint",
+      "headline": "The reminder lists every row under the trees.",
+      "text": [
+        "The seed tray moves potatoes by size after rain in the greenhouse.",
+        "The bed sketch lists the bean trellis in rows of equal width in the greenhouse."
+      ],
+      "lines": "44-47",
+      "sources": [],
+      "picture": "<svg id=\"pic-c08\" role=\"img\" aria-label=\"Seed trays\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Seed trays</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c09",
+      "part": "constraint",
+      "headline": "Lettuce plans the soil during a dry week at dusk.",
+      "text": [
+        "The garden map saves the compost now.",
+        "The map labels onions.",
+        "The watering list moves the herbs together."
+      ],
+      "lines": "49-52",
+      "sources": [],
+      "picture": "<svg id=\"pic-c09\" role=\"img\" aria-label=\"Basil labels the pepper row along the path, and the watering list counts every seed packet in autumn in spring, and the watering list shows the hedge today.\" viewBox=\"0 0 480 150\" width=\"480\" height=\"150\"><title>Basil labels the pepper row along the path, and the watering list counts every seed packet in autumn in spring, and the watering list shows the hedge today.</title><rect x=\"10.0\" y=\"14.0\" width=\"64.0\" height=\"30.0\" rx=\"15\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><text x=\"42.0\" y=\"34.0\" font-size=\"13\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">Saves</text><path d=\"M74.0 29.0L116.0 36.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M108.3 38.2L116.0 36.0L109.5 31.4Z\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"126.0\" cy=\"8.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><rect x=\"120.0\" y=\"14.0\" width=\"44.0\" height=\"44.0\" rx=\"10\" fill=\"#a78bfa\" stroke=\"#a78bfa\" stroke-width=\"1.5\" fill-opacity=\"0.85\"/><rect x=\"130.0\" y=\"26.0\" width=\"24.0\" height=\"20.0\" rx=\"2\" fill=\"#ffffff\" stroke=\"#ffffff\" stroke-width=\"1.5\" fill-opacity=\"0.8\"/><text x=\"172.0\" y=\"34.0\" font-size=\"12\" text-anchor=\"start\" font-weight=\"normal\" fill=\"currentColor\">Dry</text><path d=\"M142.0 58.0L244.0 74.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M236.3 76.3L244.0 74.0L237.4 69.4Z\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"254.0\" cy=\"46.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><circle cx=\"263.0\" cy=\"46.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><rect x=\"248.0\" y=\"52.0\" width=\"44.0\" height=\"44.0\" rx=\"10\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" fill-opacity=\"0.85\"/><rect x=\"258.0\" y=\"64.0\" width=\"24.0\" height=\"20.0\" rx=\"2\" fill=\"#ffffff\" stroke=\"#ffffff\" stroke-width=\"1.5\" fill-opacity=\"0.8\"/><text x=\"300.0\" y=\"72.0\" font-size=\"12\" text-anchor=\"start\" font-weight=\"normal\" fill=\"currentColor\">Herbs Week</text><path d=\"M270.0 96.0L372.0 112.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M364.3 114.3L372.0 112.0L365.4 107.4Z\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"382.0\" cy=\"84.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><circle cx=\"391.0\" cy=\"84.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><circle cx=\"400.0\" cy=\"84.0\" r=\"3.0\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1\"/><rect x=\"376.0\" y=\"90.0\" width=\"44.0\" height=\"44.0\" rx=\"10\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" fill-opacity=\"0.85\"/><rect x=\"386.0\" y=\"102.0\" width=\"24.0\" height=\"20.0\" rx=\"2\" fill=\"#ffffff\" stroke=\"#ffffff\" stroke-width=\"1.5\" fill-opacity=\"0.8\"/><text x=\"428.0\" y=\"110.0\" font-size=\"12\" text-anchor=\"start\" font-weight=\"normal\" fill=\"currentColor\">garden</text></svg>"
+    },
+    {
+      "id": "c10",
+      "part": "constraint",
+      "headline": "Frost checks potatoes for each plant after each harvest.",
+      "text": [
+        "Compost covers mint with the right spacing.",
+        "Rain marks every row."
+      ],
+      "lines": "54-57",
+      "sources": [],
+      "picture": "<svg id=\"pic-c10\" role=\"img\" aria-label=\"Bean rows\" viewBox=\"0 0 320 40\" width=\"320\" height=\"40\"><title>Bean rows</title><rect x=\"1\" y=\"1\" width=\"318\" height=\"38\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.4\" stroke-dasharray=\"4 3\"/><path d=\"M20 15h120M20 25h80\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\" stroke-width=\"3\" fill=\"none\"/><circle cx=\"290\" cy=\"20\" r=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-opacity=\"0.3\"/></svg>"
+    },
+    {
+      "id": "c11",
+      "part": "constraint",
+      "headline": "Rain places each bed near fences for each plant after each harvest.",
+      "text": [
+        "The watering list feeds the north bed in the greenhouse.",
+        "The planting calendar groups the herb spiral in pots beside the shed in spring.",
+        "The watering list places the shady corner in rows of equal width in pots.",
+        "The sketch labels peppers in spring."
+      ],
+      "lines": "59-63",
+      "sources": [],
+      "picture": "<svg id=\"pic-c11\" role=\"img\" aria-label=\"Lettuce labels new seedlings before the frost, and basil waters each pot along the path in the greenhouse before the frost, and the bed sketch places seedlings for each plant beside the shed near fences, and basil checks seedlings before the soil gets cold, and the reminder groups every row with the right spacing at dusk.\" viewBox=\"0 0 480 152\" width=\"480\" height=\"152\"><title>Lettuce labels new seedlings before the frost, and basil waters each pot along the path in the greenhouse before the frost, and the bed sketch places seedlings for each plant beside the shed near fences, and basil checks seedlings before the soil gets cold, and the reminder groups every row with the right spacing at dusk.</title><circle cx=\"46.0\" cy=\"20.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"51.0\" cy=\"20.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"56.0\" cy=\"20.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"61.0\" cy=\"20.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"66.0\" cy=\"20.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"46.0\" cy=\"26.0\" r=\"2.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"51.0\" cy=\"26.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"56.0\" cy=\"26.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"61.0\" cy=\"26.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"66.0\" cy=\"26.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"46.0\" cy=\"32.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"51.0\" cy=\"32.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"56.0\" cy=\"32.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"61.0\" cy=\"32.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><circle cx=\"66.0\" cy=\"32.0\" r=\"2.0\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1\"/><path d=\"M56.0 104.0L56.0 52.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M59.5 59.2L56.0 52.0L52.5 59.2Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"56.0\" y=\"126.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">List spring</text><text x=\"56.0\" y=\"142.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">width</text><circle cx=\"148.0\" cy=\"24.0\" r=\"9.0\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M148.0 30.0l-4 12l4 -3l4 3l-4 -12\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M142.0 24.0l4 4l8 -9\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M148.0 104.0L148.0 52.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M151.5 59.2L148.0 52.0L144.5 59.2Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"148.0\" y=\"126.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">harvest</text><text x=\"148.0\" y=\"142.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">plant</text><path d=\"M228.0 14.0v20h24\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M230.0 30.0l6 -6l6 3l8 -10\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M240.0 104.0L240.0 52.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"5 4\"/><path d=\"M243.5 59.2L240.0 52.0L236.5 59.2Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"240.0\" y=\"126.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">north</text><text x=\"240.0\" y=\"142.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">sketch</text><rect x=\"324.0\" y=\"16.0\" width=\"16.0\" height=\"20.0\" rx=\"2\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><rect x=\"328.0\" y=\"14.0\" width=\"8.0\" height=\"4.0\" rx=\"1\" fill=\"#6ea8fe\" stroke=\"#6ea8fe\" stroke-width=\"1.5\"/><path d=\"M328.0 24.0h8M328.0 29.0h8\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M312.0 80h40\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"332.0\" y=\"126.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">beside</text><text x=\"332.0\" y=\"142.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"normal\" fill=\"currentColor\">no summer</text><rect x=\"394.0\" y=\"10.0\" width=\"60.0\" height=\"100.0\" rx=\"6\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/></svg>"
+    },
+    {
+      "id": "c12",
+      "part": "constraint",
+      "headline": "The garden map marks the hedge by height by size.",
+      "text": [
+        "Frost plans the hedge with the right spacing.",
+        "Each bed marks weeds by size with the right spacing.",
+        "Every row tracks radishes along the path by size."
+      ],
+      "lines": "65-68",
+      "sources": [],
+      "picture": "<svg id=\"pic-c12\" role=\"img\" aria-label=\"The seed tray covers spring bulbs for every bed in turn at dusk, and the reminder sorts every row before the soil gets cold each morning, and each plot sorts the bean trellis by height by size.\" viewBox=\"0 0 480 152\" width=\"480\" height=\"152\"><title>The seed tray covers spring bulbs for every bed in turn at dusk, and the reminder sorts every row before the soil gets cold each morning, and each plot sorts the bean trellis by height by size.</title><rect x=\"69.7\" y=\"24.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><rect x=\"69.7\" y=\"39.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><circle cx=\"75.7\" cy=\"30.0\" r=\"1.8\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><circle cx=\"75.7\" cy=\"45.0\" r=\"1.8\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><rect x=\"46.7\" y=\"82.0\" width=\"80.0\" height=\"16.0\" rx=\"8\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"1.5\"/><path d=\"M66.7 90h40\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"2 3\"/><text x=\"86.7\" y=\"122.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">OK</text><rect x=\"223.0\" y=\"24.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\"/><rect x=\"223.0\" y=\"39.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"1.5\"/><circle cx=\"229.0\" cy=\"30.0\" r=\"1.8\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1.5\"/><circle cx=\"229.0\" cy=\"45.0\" r=\"1.8\" fill=\"#9aa4b2\" stroke=\"#9aa4b2\" stroke-width=\"1.5\"/><circle cx=\"240.0\" cy=\"90.0\" r=\"12.0\" fill=\"none\" stroke=\"#9aa4b2\" stroke-width=\"3\"/><text x=\"240.0\" y=\"122.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">OK</text><rect x=\"376.3\" y=\"24.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"1.5\"/><rect x=\"376.3\" y=\"39.0\" width=\"34.0\" height=\"12.0\" rx=\"2\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"1.5\"/><circle cx=\"382.3\" cy=\"30.0\" r=\"1.8\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\"/><circle cx=\"382.3\" cy=\"45.0\" r=\"1.8\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\"/><path d=\"M417.3 34.0l8 8M425.3 34.0l-8 8\" fill=\"none\" stroke=\"#e0a84a\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M393.3 78l14 24h-28z\" fill=\"#e0a84a\" stroke=\"#e0a84a\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M393.3 88v6\" fill=\"none\" stroke=\"#1b1f24\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><text x=\"393.3\" y=\"122.0\" font-size=\"12\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"currentColor\">along</text><path d=\"M240.0 20Q163.3 -6 98.7 20\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"5 3\"/><path d=\"M106.7 12.0L98.7 22.0\" fill=\"none\" stroke=\"#57b36a\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M100.4 14.2L98.7 22.0L105.9 18.5Z\" fill=\"#57b36a\" stroke=\"#57b36a\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    }
+  ]
+}

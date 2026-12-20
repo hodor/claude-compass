@@ -39,7 +39,7 @@
         },
         {
           "label": "What was found.",
-          "text": "The flat layout took 12 seconds and the nested layout took 31 seconds, so the flat layout is about 2.6 times faster."
+          "text": "The flat layout took 12 seconds and the nested layout took 31 seconds."
         },
         {
           "label": "Why it matters to this project.",

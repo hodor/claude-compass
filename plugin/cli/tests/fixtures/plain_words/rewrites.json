@@ -1,0 +1,129 @@
+[
+ {
+  "id": "q-open",
+  "part": "question",
+  "headline": "Does each bed plan open in your browser, and can you still choose the sketch view instead?",
+  "text": [
+   {
+    "label": "What this is",
+    "text": "The planner opens each bed plan in your browser unless the garden setting names the sketch view. An update of the planner moves an older garden that names the sketch view to the browser as well."
+   },
+   {
+    "label": "Why it matters",
+    "text": "A plan that opens in the wrong place costs a search for it before any planting starts."
+   },
+   {
+    "label": "Do this",
+    "text": "Type in the planner chat: start the plan check. The planner then makes two sample gardens and prints four sample plans, one at a time. For each one, look where it opens. Between the second and the third, type in the chat: plans in the browser again."
+   },
+   {
+    "label": "You should see",
+    "text": "1. A new garden: the plan opens in your browser. 2. After you tell the planner to use the sketch view: it opens in the sketch view. 3. After you tell the planner to use the browser: it opens in your browser. 4. An older garden, after the update: it opens in your browser, and the Open button on the plan opens the same beds in the sketch view. Also, the setup question \"Where should bed plans open?\" lists your browser first, marked Recommended."
+   }
+  ]
+ },
+ {
+  "id": "q-rule",
+  "part": "question",
+  "headline": "Should the planner keep warning you before every frost night with a picture of the beds?",
+  "text": [
+   {
+    "label": "What this is",
+    "text": "The planner follows one short set of garden care rules. One paragraph in them says: when a bed needs cover before a frost night, send a reminder with a picture of that bed."
+   },
+   {
+    "label": "Why it matters",
+    "text": "This paragraph makes each tender bed reach you as a picture to look at and act on, never as a line in a long list you might miss."
+   },
+   {
+    "label": "Do this",
+    "text": "Read the paragraph. It is printed in full on the next slide."
+   },
+   {
+    "label": "You should see",
+    "text": "Works: the paragraph makes sense, and the next bed that needs cover arrives as a reminder with its picture. Broken: say in the text field what to change."
+   }
+  ]
+ },
+ {
+  "id": "q-band",
+  "part": "question",
+  "headline": "While the sprinkler runs, does a moving line show at the top of every bed view?",
+  "text": [
+   {
+    "label": "What this is",
+    "text": "After a press of Water now, a thin glowing line moves across the very top edge of the page. It has no words. It shows that the sprinkler got the order and is watering."
+   },
+   {
+    "label": "Why it matters",
+    "text": "Any bed view shows that watering is under way, so nobody waits without knowing."
+   },
+   {
+    "label": "Do this",
+    "text": "On this page, press Water now. Then move to three or four other bed views while the sprinkler runs."
+   },
+   {
+    "label": "You should see",
+    "text": "The moving line at the top of every view you visit. When the sprinkler finishes, the page shows Watered and the line goes away."
+   }
+  ]
+ },
+ {
+  "id": "q-mark",
+  "part": "question",
+  "headline": "When a bed has no soil test, does the plan mark it Waiting on you?",
+  "text": [
+   {
+    "label": "What this is",
+    "text": "Some beds on a plan have soil the planner has not tested. The plan marks each one with a small icon and the words Waiting on you, and offers three answers: Rich, Poor and Not sure."
+   },
+   {
+    "label": "Why it matters",
+    "text": "One icon and one set of words make each bed that only the gardener can judge easy to find at a glance."
+   },
+   {
+    "label": "Do this",
+    "text": "The planner names the next plan and the bed that has no soil test. Open that bed."
+   },
+   {
+    "label": "You should see",
+    "text": "The icon and the words Waiting on you beside the bed, with Rich, Poor and Not sure under it. No other word marks an untested bed."
+   }
+  ]
+ },
+ {
+  "id": "q-research",
+  "part": "question",
+  "headline": "Do three answers that the planner found and already built make sense?",
+  "text": [
+   {
+    "label": "What this is",
+    "text": "Three short studies answered open questions about bed plans. The planner built each answer."
+   },
+   {
+    "label": "1. How each plan stores its seed list",
+    "text": "Three kinds of file were tried on a sample plan of many beds. With Markdown, a change to one bed changes the fewest lines of the file, and a search finds every bed's name. So the seed list of each plan sits in a Markdown file beside the plan."
+   },
+   {
+    "label": "2. How the growth chart draws",
+    "text": "The smallest option that passed the test won: the line chart the browser already has, with no extra add-on. It adds nothing to the plan's size."
+   },
+   {
+    "label": "3. How the planner finds what an old plan said",
+    "text": "It searches that Markdown file and its saved history. So the planner can say what last season's plan held, bed by bed."
+   },
+   {
+    "label": "Why it matters",
+    "text": "These choices are now built in. A wrong one costs least to change now."
+   },
+   {
+    "label": "Do this",
+    "text": "Read the three answers on this card."
+   },
+   {
+    "label": "You should see",
+    "text": "Works: all three make sense. Broken: name the one that does not, in the text field."
+   }
+  ]
+ }
+]

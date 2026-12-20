@@ -32,6 +32,8 @@ from urllib.parse import unquote
 import cardsourcelib
 
 HEADLINE_WORD_LIMIT = 25
+CARD_LIMIT = 12
+CARD_WORD_LIMIT = 60
 MAX_RANGE = 100000
 MAX_LINE_DIGITS = 9
 MAX_LISTED_RANGES = 8
@@ -1092,7 +1094,31 @@ def _check_picture_draws(card, label, picture, problems):
                 round(100 * PICTURE_ECHO_LIMIT)))
 
 
+def _card_words(card):
+    """The words of a card below its headline: its text and its labelled
+    parts. Words inside a picture and inside an answer widget are not
+    counted."""
+    shown = len("".join(card.prose).split())
+    return max(shown - len((card.headline or "").split()), 0)
+
+
+def _check_card_size(parser, problems):
+    if len(parser.cards) > CARD_LIMIT:
+        problems.append("the page holds %d cards; the limit is %d. Make the "
+                        "idea simpler, or split it into another review"
+                        % (len(parser.cards), CARD_LIMIT))
+    for card in parser.cards:
+        words = _card_words(card)
+        if words > CARD_WORD_LIMIT:
+            label = card.id or "at line %d" % card.line
+            problems.append("card %s holds %d words below its headline; the "
+                            "limit is %d. Make the idea simpler, or split it "
+                            "into another card" % (label, words,
+                                                   CARD_WORD_LIMIT))
+
+
 def _check_cards(parser, problems):
+    _check_card_size(parser, problems)
     for card in parser.cards:
         label = card.id or "at line %d" % card.line
         good = [p for p in card.pictures if p.countable]
