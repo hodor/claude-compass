@@ -63,8 +63,8 @@ card of the message; a card with no loss has "losses": [].
 """
 
 NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
-SVG_LABEL = re.compile(r"<(?:text|title)\b[^>]*>(.*?)</(?:text|title)>",
-                       re.S | re.I)
+SVG_LABEL = re.compile(r"<(text|title|desc)\b[^>]*>(.*?)</\1>", re.S | re.I)
+ARIA_LABEL = re.compile(r'aria-label="([^"]*)"')
 TAG = re.compile(r"<[^>]+>")
 
 
@@ -102,7 +102,8 @@ def read_card_words(card: Dict[str, Any]) -> str:
         parts.extend(str(option.get(key, "")) for key in ("label", "text")
                      if option.get(key))
     picture = card.get("picture") or ""
-    for found in SVG_LABEL.findall(picture):
+    parts.extend(html.unescape(label) for label in ARIA_LABEL.findall(picture))
+    for _, found in SVG_LABEL.findall(picture):
         parts.append(html.unescape(TAG.sub("", found)))
     return "\n".join(part.strip() for part in parts if part and part.strip())
 
@@ -124,7 +125,10 @@ def _cited_lines(card, lines, label):
     spec = card.get("lines") or ""
     if not spec.strip():
         return None, "card %s: not compared: it cites no record lines" % label
-    numbers = decklib.parse_lines(spec)
+    try:
+        numbers = decklib.parse_lines(spec)
+    except ValueError:
+        numbers = None
     if not numbers:
         return None, ("card %s: not compared: its cited lines %r are "
                       "malformed" % (label, spec))
@@ -226,6 +230,13 @@ def _parse_answer(text, ids):
     return {i: found[i] for i in ids}
 
 
+def _valid_losses(losses):
+    return isinstance(losses, list) and all(
+        isinstance(item, dict) and item.get("kind") in KIND_LABELS
+        and isinstance(item.get("card_words"), str)
+        and isinstance(item.get("record_words"), str) for item in losses)
+
+
 def _read_results(path):
     try:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -251,6 +262,28 @@ def _loss_sentence(label, loss):
     return sentence
 
 
+def _project_root_of(page: Path, record: str) -> Path:
+    """The project root the page sits in, found the way `deck check` finds
+    it, or the working project when the page does not say."""
+    name = page.name
+    if name.endswith(decklib.CARD_FILE_SUFFIX):
+        page = page.with_name(name[:-len(decklib.CARD_FILE_SUFFIX)] + ".html")
+    try:
+        return decklib._root_of_page(page, record, page.name)
+    except (decklib.DeckError, OSError):
+        return decklib._project_root()
+
+
+def _already_counted(loss: Dict[str, str], label: str,
+                     problems: List[str]) -> bool:
+    """True when the counted layer already reported the number a model loss
+    quotes on the same card."""
+    quoted = find_numbers(loss["card_words"])
+    prefix = "card %s: changed number: the card says " % label
+    return any(find_numbers(p[len(prefix):].split(";", 1)[0]) & quoted
+               for p in problems if p.startswith(prefix))
+
+
 def check(page: Union[str, Path],
           runner: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
     """Compare the cards of a page with the record lines they cite.
@@ -260,11 +293,21 @@ def check(page: Union[str, Path],
     unreadable one. `runner(message)` returns the model's answer text; it
     defaults to the blind `claude -p` call."""
     stored = decklib.read_stored_cards(page)
-    root = decklib._project_root()
     record, commit = stored.get("record", ""), stored.get("commit", "")
+    root = _project_root_of(Path(page), record)
     text = decklib._run_git(root, ["show", "%s:%s" % (commit, record)]) \
         if commit and record else None
     problems = []
+    cards = stored.get("cards", [])
+    if not cards:
+        return {"problems": ["the page holds no cards to compare"],
+                "compared": 0, "reused": 0}
+    ids = [c.get("id") for c in cards if c.get("id")]
+    for repeated in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append("card id %s is used by more than one card, so the "
+                        "results cannot be kept apart" % repeated)
+    if problems:
+        return {"problems": problems, "compared": 0, "reused": 0}
     if text is None:
         return {"problems": ["the record %s cannot be read at commit %s"
                              % (record, commit[:7] or "(none)")],
@@ -272,7 +315,7 @@ def check(page: Union[str, Path],
     lines = text.splitlines()
     saved = _read_results(find_meaning_file(page))
     results = dict(saved)
-    due, reused, losses_by_id = [], 0, {}
+    due, reused, losses_by_id, answer_ids = [], 0, {}, []
     for position, card in enumerate(stored.get("cards", []), start=1):
         label = card.get("id") or "#%d" % position
         cited, problem = _cited_lines(card, lines, label)
@@ -293,7 +336,7 @@ def check(page: Union[str, Path],
         digest = _entry_hash(words, cited)
         entry = saved.get(label)
         if isinstance(entry, dict) and entry.get("hash") == digest \
-                and isinstance(entry.get("losses"), list):
+                and _valid_losses(entry.get("losses")):
             reused += 1
             losses_by_id[label] = entry["losses"]
         else:
@@ -312,6 +355,7 @@ def check(page: Union[str, Path],
             answer = {}
         for item in due:
             if item["id"] in answer:
+                answer_ids.append(item["id"])
                 losses_by_id[item["id"]] = answer[item["id"]]
                 results[item["id"]] = {
                     "hash": item["hash"], "model": MEANING_MODEL,
@@ -320,10 +364,9 @@ def check(page: Union[str, Path],
     for position, card in enumerate(stored.get("cards", []), start=1):
         label = card.get("id") or "#%d" % position
         for loss in losses_by_id.get(label, []):
-            if loss["kind"] == "changed_number" and any(
-                    p.startswith("card %s: changed number" % label)
-                    for p in problems):
+            if loss["kind"] == "changed_number" and _already_counted(
+                    loss, label, problems):
                 continue
             problems.append(_loss_sentence(label, loss))
-    return {"problems": problems, "compared": len(due) + reused,
+    return {"problems": problems, "compared": len(answer_ids) + reused,
             "reused": reused}

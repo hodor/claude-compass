@@ -199,6 +199,67 @@ def test_a_number_repeated_on_one_card_is_reported_once(repo):
     assert len(report["problems"]) == 1
 
 
+@pytest.mark.parametrize("spec", ["abc", "5-", "5,,6", "-3"])
+def test_malformed_cited_lines_fail_as_not_compared(repo, spec):
+    cards = [make_card("c-bad", "Retries wait 10 seconds.", spec)]
+    report = run(repo, cards, Model())
+    assert len(report["problems"]) == 1
+    assert "not compared" in report["problems"][0]
+
+
+def test_a_page_with_no_cards_fails(repo):
+    report = run(repo, [], Model())
+    assert report["problems"] == ["the page holds no cards to compare"]
+
+
+def test_two_cards_with_one_id_fail_before_any_comparison(repo):
+    cards = [make_card("c-x", "Retries wait 10 seconds.", "5"),
+             make_card("c-x", "The nightly job starts at 02:00.", "4")]
+    model = Model()
+    report = run(repo, cards, model)
+    assert len(report["problems"]) == 1 and "c-x" in report["problems"][0]
+    assert model.messages == []
+
+
+def test_a_model_answer_that_leaves_one_card_out_fails_every_card(repo):
+    cards = [make_card("c-a", "Retries wait 10 seconds.", "5"),
+             make_card("c-b", "The nightly job starts at 02:00.", "4")]
+    partial = '{"cards": [{"id": "c-a", "losses": []}]}'
+    report = run(repo, cards, lambda message: partial)
+    assert len(report["problems"]) == 1 and "c-b" in report["problems"][0]
+    assert report["compared"] == 0
+
+
+def test_a_second_changed_number_found_by_the_model_is_still_reported(repo):
+    cards = [make_card("c-two", "Retries wait 12 seconds, 10 times.", "5")]
+    model = Model({"c-two": [make_loss("changed_number", "10 times",
+                                       "10 seconds")]})
+    report = run(repo, cards, model)
+    assert any("12" in p for p in report["problems"])
+    assert any("10 times" in p for p in report["problems"])
+
+
+def test_a_hand_edited_saved_entry_is_compared_again_not_trusted(repo):
+    cards = [make_card("c-a", "Retries wait 10 seconds between tries.", "5")]
+    run(repo, cards, Model())
+    path = meaning.find_meaning_file(repo.page)
+    saved = json.loads(path.read_text("utf-8"))
+    saved["cards"]["c-a"]["losses"] = [{}]
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    again = Model()
+    report = run(repo, cards, again)
+    assert again.ids_asked() == [["c-a"]] and report["problems"] == []
+
+
+def test_a_number_in_a_pictures_aria_label_is_counted(repo):
+    picture = ('<svg id="pic-a" role="img" aria-label="9 retries" '
+               'viewBox="0 0 9 9"><title>Retries</title></svg>')
+    cards = [make_card("c-aria", "The importer retries a failed upload.",
+                       "2", picture)]
+    report = run(repo, cards, Model())
+    assert any("changed number" in p and "9" in p for p in report["problems"])
+
+
 def test_the_model_and_the_count_do_not_report_one_number_twice(repo):
     cards = [make_card("c-twice", "Retries wait 12 seconds.", "5")]
     model = Model({"c-twice": [make_loss("changed_number", "12 seconds",
