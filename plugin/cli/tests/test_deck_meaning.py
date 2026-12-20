@@ -89,26 +89,39 @@ def make_card(card_id, text, lines, picture=None):
 
 class Model:
     """A stand-in for the model: reports the losses it is told about, per
-    card id, and records every message it receives."""
+    card id, says each unmatched number of a card is supported when it is in
+    `supported` (or `"all"`), and records every message it receives."""
 
-    def __init__(self, losses=None):
+    def __init__(self, losses=None, supported=()):
         self.losses = losses or {}
+        self.supported = supported
         self.messages = []
 
     def __call__(self, message):
         self.messages.append(message)
         cards = json.loads(message)["cards"]
         return json.dumps({"cards": [
-            {"id": c["id"], "losses": self.losses.get(c["id"], [])}
+            {"id": c["id"], "losses": self.losses.get(c["id"], []),
+             "numbers": [{"number": u["number"],
+                          "supported": self.supported == "all"
+                          or u["number"] in self.supported}
+                         for u in c["unmatched_numbers"]]}
             for c in cards]})
 
     def ids_asked(self):
         return [[c["id"] for c in json.loads(m)["cards"]]
                 for m in self.messages]
 
+    def read_sent_card(self, index=0, card=0):
+        return json.loads(self.messages[index])["cards"][card]
 
-def make_loss(kind, said="the card words", record="the record words"):
-    return {"kind": kind, "card_words": said, "record_words": record}
+
+def make_loss(kind, said="the card words", record="the record words",
+              record_line=None):
+    loss = {"kind": kind, "card_words": said, "record_words": record}
+    if record_line is not None:
+        loss["record_line"] = record_line
+    return loss
 
 
 def run(repo, cards, runner):
@@ -504,3 +517,267 @@ def test_the_meaning_module_is_listed_by_compass_code():
                           capture_output=True, text=True, encoding="utf-8",
                           timeout=60)
     assert any(line.startswith("meaning") for line in done.stdout.splitlines())
+
+
+# ----- number words, small unmatched numbers, range and quantity losses,
+# ----- uncited-line warnings
+
+WORDS_RECORD = (
+    "# Run study\n"
+    "The team did a second run of the check after the first one failed.\n"
+    "Run 3 passed.\n"
+    "The middle page had 13 or 14 words in the headline.\n"
+    "The headline takes 20 to 30 as the least, and 50 as a guide.\n"
+    "Half of the pages passed on the first try.\n"
+    "The check opens every file, except hidden files.\n"
+    "The archive is kept for 2.5 years.\n"
+    "Twelve pages were read in the last pass.\n"
+    "An unrelated line about the archive.\n")
+
+
+def use_record(repo, text):
+    (repo.root / RECORD).write_text(text, encoding="utf-8", newline="\n")
+    run_git(repo.root, "add", RECORD)
+    run_git(repo.root, "commit", "-q", "-m", "words")
+    repo.commit = run_git(repo.root, "rev-parse", "HEAD")
+
+
+def test_number_words_and_digits_match_on_both_sides(repo):
+    use_record(repo, WORDS_RECORD)
+    model = Model()
+    cards = [make_card("c-digit", "Run 2 came after run 1.", "2"),
+             make_card("c-word", "The third run passed.", "3")]
+    report = run(repo, cards, model)
+    assert report["problems"] == []
+    assert [u["unmatched_numbers"] for u in
+            json.loads(model.messages[0])["cards"]] == [[], []]
+
+
+def test_a_number_word_above_ten_is_a_hard_count_even_if_the_model_agrees(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-twelve", "The pass read twelve pages.", "9"),
+             make_card("c-eleven", "The pass read eleven pages.", "9")]
+    report = run(repo, cards, Model(supported="all"))
+    assert len(report["problems"]) == 1
+    assert "c-eleven" in report["problems"][0]
+    assert "changed number" in report["problems"][0]
+
+
+def test_a_decimal_is_a_hard_count_even_if_the_model_agrees(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-dec", "The archive is kept for 2.6 years.", "8")]
+    report = run(repo, cards, Model(supported="all"))
+    assert len(report["problems"]) == 1 and "2.6" in report["problems"][0]
+
+
+def test_an_unmatched_small_number_reaches_the_model_message(repo):
+    use_record(repo, WORDS_RECORD)
+    model = Model(supported="all")
+    cards = [make_card("c-small", "Run 4 passed after eight tries.", "3")]
+    run(repo, cards, model)
+    sent = model.read_sent_card()["unmatched_numbers"]
+    assert {u["number"] for u in sent} == {"4", "8"}
+    assert {u["written"] for u in sent} == {"4", "eight"}
+
+
+def test_a_small_number_the_model_calls_supported_is_not_a_problem(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-implied", "This was run 1 of the check.", "3")]
+    report = run(repo, cards, Model(supported={"1"}))
+    assert report["problems"] == []
+
+
+def test_a_small_number_the_model_calls_unsupported_stays_a_problem(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-bad", "This was run 7 of the check.", "2")]
+    report = run(repo, cards, Model())
+    assert len(report["problems"]) == 1
+    assert "c-bad" in report["problems"][0]
+    assert "changed number" in report["problems"][0]
+    assert "7" in report["problems"][0]
+
+
+def test_an_unsupported_small_number_is_kept_with_the_saved_results(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-bad", "This was run 7 of the check.", "2")]
+    run(repo, cards, Model())
+    again = Model()
+    report = run(repo, cards, again)
+    assert again.messages == [] and report["reused"] == 1
+    assert len(report["problems"]) == 1 and "7" in report["problems"][0]
+
+
+def test_a_real_swap_of_14_for_3_is_found_when_the_model_reports_it(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-swap", "The middle page had 3 words.", "4")]
+    model = Model({"c-swap": [make_loss("changed_number", "3 words",
+                                        "13 or 14 words")]})
+    report = run(repo, cards, model)
+    assert len(report["problems"]) == 1
+    assert "c-swap" in report["problems"][0]
+    assert "13 or 14" in report["problems"][0]
+
+
+def test_a_swap_reported_only_in_the_number_answers_is_found(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-swap", "The middle page had 3 words.", "4")]
+    report = run(repo, cards, Model())
+    assert len(report["problems"]) == 1 and "3" in report["problems"][0]
+
+
+def test_one_of_two_alternatives_is_not_counted_as_a_change(repo):
+    use_record(repo, WORDS_RECORD)
+    model = Model()
+    cards = [make_card("c-alt", "The middle page had 14 words.", "4")]
+    report = run(repo, cards, model)
+    assert report["problems"] == []
+    assert model.read_sent_card()["unmatched_numbers"] == []
+
+
+def test_the_prompt_states_the_range_and_alternatives_rule():
+    prompt = meaning.SYSTEM_PROMPT
+    assert "A number the record states alone, as an end of a range, or as " \
+        "one of alternatives" in prompt
+    assert "is not a change" in prompt
+
+
+def test_the_prompt_names_range_quantity_and_exception_losses():
+    prompt = meaning.SYSTEM_PROMPT.lower()
+    assert "narrowed" in prompt and "widened" in prompt
+    assert "quantity word" in prompt and "half" in prompt and "many" in prompt
+    assert "exception" in prompt
+
+
+@pytest.mark.parametrize("kind, said, record", [
+    ("changed_number", "about 20 to 50", "20 to 30 as the least, and 50 as "
+                                         "a guide"),
+    ("changed_number", "Many of the pages passed", "Half of the pages passed"),
+    ("dropped_condition", "opens every file", "except hidden files"),
+])
+def test_range_quantity_and_exception_losses_are_reported_as_found(
+        repo, kind, said, record):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-loss", "The check opens every file.", "5,6,7")]
+    report = run(repo, cards, Model({"c-loss": [make_loss(kind, said,
+                                                          record)]}))
+    assert len(report["problems"]) == 1
+    assert said in report["problems"][0]
+
+
+def test_the_numbers_of_the_cited_lines_are_sent_with_each_card(repo):
+    use_record(repo, WORDS_RECORD)
+    model = Model()
+    run(repo, [make_card("c-nums", "The middle page had 14 words.", "4")],
+        model)
+    assert model.read_sent_card()["record_numbers"] == ["13", "14"]
+
+
+def test_the_record_lines_the_card_does_not_cite_are_sent_as_context(repo):
+    use_record(repo, WORDS_RECORD)
+    model = Model()
+    run(repo, [make_card("c-ctx", "The middle page had 14 words.", "4")],
+        model)
+    sent = model.read_sent_card()
+    context = {item["line"] for item in sent["other_record_lines"]}
+    assert 4 not in context and {1, 2, 3, 5, 6}.issubset(context)
+    assert [item["line"] for item in sent["record_lines"]] == [4]
+
+
+def test_blank_record_lines_are_not_sent_as_context(repo):
+    use_record(repo, "# T\n\nThe check runs 5 times.\n\n   \nA last line.\n")
+    model = Model()
+    run(repo, [make_card("c-b", "The check runs 5 times.", "3")], model)
+    context = [i["line"] for i in model.read_sent_card()["other_record_lines"]]
+    assert context == [1, 6]
+
+
+def test_a_claim_held_by_an_uncited_line_is_a_warning_not_a_problem(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-moved", "Half of the pages passed.", "2")]
+    model = Model({"c-moved": [make_loss("unsupported_claim",
+                                         "Half of the pages passed", "",
+                                         record_line=6)]})
+    report = run(repo, cards, model)
+    assert report["problems"] == []
+    assert len(report["warnings"]) == 1
+    assert "c-moved" in report["warnings"][0]
+    assert "the record holds it at line 6; cite it" in report["warnings"][0]
+
+
+@pytest.mark.parametrize("line", [2, 99, 0, "6", True])
+def test_a_record_line_that_is_cited_or_not_a_line_stays_a_problem(repo, line):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-claim", "Half of the pages passed.", "2")]
+    model = Model({"c-claim": [make_loss("unsupported_claim",
+                                         "Half of the pages passed", "",
+                                         record_line=line)]})
+    report = run(repo, cards, model)
+    assert len(report["problems"]) == 1 and report["warnings"] == []
+
+
+def test_a_cite_warning_survives_the_saved_results(repo):
+    use_record(repo, WORDS_RECORD)
+    cards = [make_card("c-moved", "Half of the pages passed.", "2")]
+    model = Model({"c-moved": [make_loss("unsupported_claim",
+                                         "Half of the pages passed", "",
+                                         record_line=6)]})
+    run(repo, cards, model)
+    again = Model()
+    report = run(repo, cards, again)
+    assert again.messages == [] and report["problems"] == []
+    assert len(report["warnings"]) == 1
+
+
+def test_deck_check_prints_a_cite_warning_and_still_exits_0(
+        repo, clean_page_check, monkeypatch, capsys):
+    use_record(repo, WORDS_RECORD)
+    repo.write_cards([make_card("c-moved", "Half of the pages passed.", "2")])
+    monkeypatch.setattr(meaning, "run_claude", Model({
+        "c-moved": [make_loss("unsupported_claim", "Half of the pages "
+                              "passed", "", record_line=6)]}))
+    code = deck.run(["check", str(repo.page), "--meaning"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "warning:" in out and "cite it" in out
+
+
+@pytest.mark.parametrize("numbers", ["x", [3], [{"number": "4"}],
+                                     [{"supported": True}]])
+def test_a_numbers_answer_in_the_wrong_form_fails_the_page(repo, numbers):
+    use_record(repo, WORDS_RECORD)
+    answer = json.dumps({"cards": [{"id": "c-a", "losses": [],
+                                    "numbers": numbers}]})
+    cards = [make_card("c-a", "Run 4 passed.", "3")]
+    report = run(repo, cards, lambda message: answer)
+    assert len(report["problems"]) == 1
+    assert "meaning check could not run" in report["problems"][0]
+
+
+def test_a_card_part_shown_twice_is_read_once():
+    picture = ('<svg id="pic-a" role="img" aria-label="Four habits" '
+               'viewBox="0 0 9 9"><title>Four habits</title>'
+               '<text x="1" y="1">Four habits</text>'
+               '<text x="1" y="2">No page</text></svg>')
+    words = meaning.read_card_words(
+        {"headline": "A plain headline.", "text": ["Text."],
+         "picture": picture}).splitlines()
+    assert words == ["A plain headline.", "Text.", "Four habits", "No page"]
+
+
+@pytest.mark.parametrize("said", [4, "4th", "run 4"])
+def test_a_number_answer_in_another_form_still_matches_its_number(repo, said):
+    use_record(repo, WORDS_RECORD)
+    answer = json.dumps({"cards": [{"id": "c-a", "losses": [], "numbers": [
+        {"number": said, "supported": True}]}]})
+    cards = [make_card("c-a", "Run 4 passed.", "3")]
+    report = run(repo, cards, lambda message: answer)
+    assert report["problems"] == []
+
+
+def test_a_record_line_that_is_blank_stays_a_problem(repo):
+    use_record(repo, "# T\n\nThe check runs 5 times.\n")
+    cards = [make_card("c-b", "The check runs 5 times.", "3")]
+    model = Model({"c-b": [make_loss("unsupported_claim", "runs 5 times", "",
+                                     record_line=2)]})
+    report = run(repo, cards, model)
+    assert len(report["problems"]) == 1 and report["warnings"] == []
