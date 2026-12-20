@@ -47,7 +47,7 @@ Plan ready for: [task description]
 
 The `grading:` line repeats the research gate's answer so the human approving the plan sees whether graded evidence shaped it; the checkpoint never asks about grading again.
 
-When a review surface is configured, the plan file goes through the review rule in the pipeline rules (`compass review <plan file> --title "Proceed with implementation?"`) and nothing is asked here. Otherwise ask "Proceed with implementation?" through `AskUserQuestion`, exactly one question per call. The recommended option comes first, labelled "(Recommended)"; each option is one short line saying what choosing it does; "Other" stays open for free text:
+When a review surface is configured, the plan file goes through the review rule in the pipeline rules (`compass review <plan file> <plan page> --title "Proceed with implementation?"`, the page made first through the `web-review` skill) and nothing is asked here. Otherwise ask "Proceed with implementation?" through `AskUserQuestion`, exactly one question per call. The recommended option comes first, labelled "(Recommended)"; each option is one short line saying what choosing it does; "Other" stays open for free text:
 
 - **Approve (Recommended):** the plan is approved; build starts.
 - **Redirect:** you say what to change; the plan is revised and shown again.
