@@ -88,7 +88,7 @@ COMMAND_SPECS = [
     ("terms", "Grow, count and check candidate field words for a research search."),
     ("icons", "list | check [file...] | build [--check] | sheet | guesses <file> | probe - print the icon meaning list with each word, hold SVG icon files to the 24 px template and name each failing file, build every format from the icon folder, show the whole set on one page (--guess hides the words), store a guess page's download, or print the terminal mark candidates; exit 1 on any failure."),
     ("code", "-c \"<python>\" | <file.py> | stdin | --list | --where - run a short Python script that imports modules from the compassapi folder (`from compassapi import shot`); --list prints each module with its one-line summary, --where prints the folder to read. Errors print one line and exit 1."),
-    ("deck", "check <page> [--json] [--units sections|plan] - check a review page beside its record: one file that opens from disk, ids on every slide and card, a picture and a source note on every card, no plain table, ideas last, every guess on the overview."),
+    ("deck", "check <page> [--json] [--units sections|plan] [--meaning] - check a review page beside its record: one file that opens from disk, ids on every slide and card, a picture and a source note on every card, no plain table, ideas last, every guess on the overview; --meaning also compares each card with the record lines it cites (a dropped condition, an inverted negation, a changed number or an unsupported claim fails)."),
 ]
 
 
