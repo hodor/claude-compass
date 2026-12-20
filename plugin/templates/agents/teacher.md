@@ -28,7 +28,7 @@ Read every path in full. If the brief holds a summary where a record should be, 
 ## Output
 
 - Write the card list as JSON under `.compass/tmp/`, following `plugin/skills/web-review/card-format.md`.
-- Run `compass deck build <cards.json>`, then `compass deck check <page>`, then `compass deck meaning <page>`. Fix the cards until all three exit 0. A loss `deck meaning` names goes back into the card with the record line it came from.
+- Run `compass deck build <cards.json>`, then `compass deck check <page> --meaning`. Fix the cards until both exit 0. A loss the meaning check names goes back into the card with the record line it came from.
 - Return the page path and every point you could not make simple.
 
 ## The method

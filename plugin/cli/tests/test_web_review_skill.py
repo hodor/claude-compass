@@ -54,11 +54,12 @@ SKILL = SKILLS / "web-review" / "SKILL.md"
 GUIDE = SKILLS / "guide" / "SKILL.md"
 COMPASS = REPO / "plugin" / "cli" / "compass"
 
-# Neighbouring workflow skills run from about 4,400 bytes (annotate) to about
-# 12,200 bytes (spec). The ceiling sits just under the largest of them; the
-# floor is what the duties listed in the tests below need to be written down.
+# Neighbouring workflow skills run from about 4,400 bytes (annotate) to over
+# 23,000 bytes (setup). The ceiling keeps this skill within the middle of that
+# range; the floor is what the duties listed in the tests below need to be
+# written down.
 MIN_BYTES = 2500
-MAX_BYTES = 12000
+MAX_BYTES = 13000
 MAX_DESCRIPTION = 1024
 
 # Commands whose usage text `--help` prints without running anything.

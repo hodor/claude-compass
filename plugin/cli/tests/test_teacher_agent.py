@@ -68,7 +68,7 @@ class TeacherBodyTests(unittest.TestCase):
 
     def test_body_names_the_tools_the_teacher_uses(self):
         for needle in ("tools.md", "glossary.md", "deck build", "deck check",
-                       "deck meaning"):
+                       "--meaning"):
             self.assertIn(needle, self.body, needle)
 
     def test_body_names_the_limits(self):
