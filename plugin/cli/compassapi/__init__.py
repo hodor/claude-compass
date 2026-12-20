@@ -11,6 +11,7 @@ module a task needs and import it:
 Modules:
 
 - anim: Ready-to-embed CSS and SMIL animations for review pages, no library.
+- coldread: Blind reader: judge each card of a review page from the human's own words and the card alone.
 - meaning: Meaning check: compare each card of a review page with the record lines it cites.
 - shot: Page screenshots from one shared headless browser.
 """

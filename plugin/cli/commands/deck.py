@@ -1,6 +1,7 @@
 """`compass deck` - the review page that sits beside a record.
 
   check <page> [--json] [--units sections|plan] [--meaning]
+        [--cold-read [--words <file>]]
   build <cards.json | page.cards.md> [--since <commit>]
   cards <page>
 
@@ -14,7 +15,11 @@ a card for each part of a plan page. `--meaning` also compares each card
 with the record lines it cites (`compassapi.meaning`) and runs only when the
 page has no other problem: a dropped condition, an inverted negation, a
 changed number or an unsupported claim is a problem, and a card with no cited
-lines is a problem because it was not compared. A page built from a card file is also
+lines is a problem because it was not compared. `--cold-read` also has a blind
+reader judge each card, from the human's own words and that card alone
+(`compassapi.coldread`), and runs only when the page has no other problem,
+after `--meaning`; `--words` names the file holding his words, else the file
+kept for the record under `~/.compass/private/words/`. A page built from a card file is also
 compared with the page that file builds: a missing, malformed or different
 card file is a problem.
 
@@ -32,10 +37,11 @@ import json
 import sys
 
 import decklib
-from compassapi import meaning
+from compassapi import coldread, meaning
 
 USAGE = """\
 usage: compass deck check <page> [--json] [--units sections|plan] [--meaning]
+                          [--cold-read [--words <file>]]
        compass deck build <cards.json | page.cards.md> [--since <commit>]
        compass deck cards <page>
 
@@ -50,6 +56,13 @@ usage: compass deck check <page> [--json] [--units sections|plan] [--meaning]
                       do not state is a problem; a card with no cited lines
                       is not compared and fails. Results are kept beside the
                       card file as <name>.meaning.json
+    --cold-read       a blind reader scores each card 0 to 4 from his words
+                      and that card alone (does he understand it, could he
+                      act on it); a score prints as a warning until a pass
+                      mark is set, then a card under it fails. Results are
+                      kept beside the card file as <name>.coldread.json
+    --words <file>    his own words that started the work, quoted exactly;
+                      default ~/.compass/private/words/<record name>.md
   build   Build the page for a card list beside its record, then check it.
           Writes the card list beside the page as <name>.cards.md; that file
           is also accepted as the input.
@@ -66,6 +79,8 @@ def _parse(args):
     units = None
     as_json = False
     check_meaning = False
+    cold_read = False
+    words = None
     rest = list(args)
     while rest:
         arg = rest.pop(0)
@@ -73,6 +88,12 @@ def _parse(args):
             as_json = True
         elif arg == "--meaning":
             check_meaning = True
+        elif arg == "--cold-read":
+            cold_read = True
+        elif arg == "--words":
+            if not rest:
+                raise ValueError("--words takes a file")
+            words = rest.pop(0)
         elif arg == "--units":
             if not rest or rest[0] not in UNITS:
                 raise ValueError("--units takes one of: " + ", ".join(UNITS))
@@ -85,7 +106,9 @@ def _parse(args):
             raise ValueError("one page at a time")
     if page is None:
         raise ValueError("no page given")
-    return page, units, as_json, check_meaning
+    if words is not None and not cold_read:
+        raise ValueError("--words goes with --cold-read")
+    return page, units, as_json, check_meaning, cold_read, words
 
 
 def _fail(command, message):
@@ -111,6 +134,26 @@ def _add_meaning(page, report):
     else:
         report["problems"].extend(found["problems"])
         report["warnings"].extend(found.get("warnings", []))
+
+
+def _add_cold_read(page, report, words):
+    """Add the blind reader's problems and warnings to the page report. It
+    runs only when the page has no other problem, so no model call is spent
+    on a page that must change anyway."""
+    if report["problems"]:
+        report["warnings"].append(
+            "cold read skipped: fix the problems above first")
+        return
+    try:
+        found = coldread.check(page, words)
+    except OSError as exc:
+        report["problems"].append("cold read: cannot read %s: %s" % (
+            page, exc.strerror or exc))
+    except decklib.DeckError as exc:
+        report["problems"].append("cold read: %s" % exc)
+    else:
+        report["problems"].extend(found["problems"])
+        report["warnings"].extend(found["warnings"])
 
 
 def _run_build(args):
@@ -178,7 +221,8 @@ def run(args):
         sys.stderr.write(USAGE)
         return 1
     try:
-        page, units, as_json, check_meaning = _parse(args[1:])
+        page, units, as_json, check_meaning, cold_read, words = _parse(
+            args[1:])
     except ValueError as exc:
         sys.stderr.write("compass deck check: %s\n" % exc)
         return 1
@@ -199,6 +243,8 @@ def run(args):
             page, exc.strerror or exc))
     if check_meaning:
         _add_meaning(page, report)
+    if cold_read:
+        _add_cold_read(page, report, words)
     failed = bool(report["problems"])
     if as_json:
         sys.stdout.write(decklib.render_json(page, report) + "\n")

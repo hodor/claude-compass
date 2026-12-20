@@ -199,26 +199,28 @@ def _entry_hash(words, cited, context):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def build_claude_command() -> List[str]:
+def build_claude_command(model: str = MEANING_MODEL,
+                         system_prompt: str = SYSTEM_PROMPT) -> List[str]:
     """The argv of the blind model call: no tools, no settings, no slash
     commands, only the MCP servers named on the command line (none), no saved
-    session, and its own system prompt."""
+    session, the given model and its own system prompt."""
     launch = routinglib.launch_command("claude")
     if not launch:
         raise MeaningError("the claude command is not on this machine, so "
                            "the meaning check cannot run")
     head = routinglib.cli_path("claude") or launch[0]
     return [head] + list(launch[1:]) + [
-        "-p", "--model", MEANING_MODEL, "--tools", "",
+        "-p", "--model", model, "--tools", "",
         "--setting-sources", "", "--disable-slash-commands",
         "--strict-mcp-config", "--no-session-persistence",
-        "--system-prompt", SYSTEM_PROMPT]
+        "--system-prompt", system_prompt]
 
 
-def run_claude(user_text: str) -> str:
+def run_claude(user_text: str, model: str = MEANING_MODEL,
+               system_prompt: str = SYSTEM_PROMPT) -> str:
     """Run the blind model on the message and return its answer text. The
     process starts in a new empty folder outside the project, removed after."""
-    argv = build_claude_command()
+    argv = build_claude_command(model, system_prompt)
     folder = tempfile.mkdtemp(prefix="compass-meaning-")
     try:
         env = {k: v for k, v in os.environ.items()
