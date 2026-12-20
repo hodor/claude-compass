@@ -13,7 +13,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 SKILL_DIR = REPO / "plugin" / "skills" / "obsidian"
 PIPELINE = REPO / "plugin" / "templates" / "rules" / "compass-pipeline.md"
-WORDS = REPO / ".compass" / "research" / "human-surface" / "mockups" / "RESEARCH-plain-words-mockup.md"
+WORDS = Path(__file__).resolve().parent / "fixtures" / "plain_words_terms.md"
 
 GITHUB_CALLOUTS = {"note", "tip", "important", "warning", "caution"}
 # The pipeline rules' line budget: the writing forms live in the obsidian
@@ -56,7 +56,7 @@ def line_count(path):
 
 
 def say_instead_phrases():
-    """Plain phrases from the third column of the mockup's Terms table,
+    """Plain phrases from the third column of the agreed Terms table,
     skipping rows settled as `keep`."""
     text = WORDS.read_text(encoding="utf-8")
     section = text.split("## Terms", 1)[1].split("\n## ", 1)[0]
