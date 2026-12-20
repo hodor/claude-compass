@@ -25,7 +25,7 @@ The test binds everything an agent writes, not only vault documents (code commen
 
 The remaining writing principles and the fresh-eyes check every document passes before it is presented (a cheap sub-agent reads it holding only the document and these rules; brevity and the human's captured words, research length, ornamental test, summaries, what a document carries, describing what IS, own authority, positive statements, consolidating decisions by topic): the `obsidian` skill, file `writing-principles.md`. The forms (opening picture, callouts, embeds) and plain words a human reads: the `obsidian` skill, file `documents.md`, section "Documents the human reads".
 
-Write "another project" for any other project, and keep the human's setup, accounts, usage and personal facts out of documents and commit messages.
+Keep the human's other work out of documents and commit messages, even unnamed: state a need or a finding without the story of where it came from. Keep out his setup, accounts, usage and personal facts too.
 
 Rules default to judgment - an agent's value is deciding what is better in context. MUST is reserved for true invariants: the Data rule, the human's gates.
 
