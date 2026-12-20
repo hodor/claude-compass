@@ -46,6 +46,7 @@ import hostlib
 import iconlib
 import routinglib
 import vaultlib
+from compassapi import privacy
 from commands import drift, retention, unit_check
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
@@ -291,6 +292,32 @@ def _hooks_checks(project_root):
             "so this is informational, not a defect",
         ))
     return checks
+
+
+PRIVACY_HOOK_FIX = (
+    "run `compass code -c \"from compassapi import privacy; "
+    "print(privacy.install_hooks('.'))\"` to install the git hooks"
+)
+
+
+def _check_git_hooks(project_root):
+    """Row for the privacy guard's git hooks (pre-commit, commit-msg,
+    pre-push). OK when each holds the guard block or the folder is not a git
+    repository; WARN naming the hooks that lack it. Read-only."""
+    name = "privacy git hooks"
+    try:
+        if not privacy.is_in_git_repo(str(project_root)):
+            return Check(name, OK, "not a git repository, no git hooks to guard")
+        status = privacy.read_hooks_status(str(project_root))
+        missing = [hook for hook, installed in status.items() if not installed]
+        if missing:
+            return Check(
+                name, WARN, f"the privacy guard is missing from: {', '.join(missing)}",
+                PRIVACY_HOOK_FIX,
+            )
+        return Check(name, OK, "pre-commit, commit-msg and pre-push carry the privacy guard")
+    except Exception as exc:
+        return Check(name, WARN, f"git hook scan failed: {_flatten(exc)}")
 
 
 CONVENTION_TOOLS = ("Read", "Edit", "Write", "MultiEdit")
@@ -862,6 +889,7 @@ def _run_checks():
     checks.append(_overlay_check(vault_root))
     checks.append(_worker_ledger_check(vault_root))
     checks.append(_retention_check())
+    checks.append(_check_git_hooks(project_root))
     checks.append(_drift_check(vault_root))
     checks.extend(_review_surface_checks(vault_root))
     checks.append(_review_editor_check(vault_root))

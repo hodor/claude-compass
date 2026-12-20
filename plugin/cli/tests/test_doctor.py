@@ -668,13 +668,14 @@ KNOWN_BASELINE_CHECKS = {
 
 
 def non_baseline_rows(payload):
-    """The rows beyond the baseline set, the two conventions rows and the
-    `drift scan` row. Every install carries the conventions rows and the
-    drift scan row; the drift scan status depends on a log the fixtures do
-    not write."""
+    """The rows beyond the baseline set, the two conventions rows, the
+    `drift scan` row and the `privacy git hooks` row. Every install carries
+    the conventions rows, the drift scan row and the git hooks row; the drift
+    scan status depends on a log the fixtures do not write, and the git hooks
+    status on hooks the fixtures do not install."""
     return [row for row in payload["checks"]
             if row["check"] not in KNOWN_BASELINE_CHECKS | CONVENTIONS_ROWS
-            and row["check"] != "drift scan"]
+            and row["check"] not in ("drift scan", "privacy git hooks")]
 
 
 def git_in(project, *args):
@@ -796,10 +797,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 26 rows: the baseline checks (session retention, the review-surface rows,
+        # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows and the drift scan row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 26)
+        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -828,10 +829,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 26 rows: the baseline checks (session retention, the review-surface rows,
+        # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows and the drift scan row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 26)
+        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -889,10 +890,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 26 rows: the baseline checks (session retention, the review-surface rows,
+        # 27 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows and the drift scan row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 26)
+        # conventions rows, the drift scan row and the privacy git hooks row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 27)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1033,11 +1034,12 @@ for _family_row in ("family deepseek", "family kimi", "family gemini",
 
 
 def ledger_rows(payload):
-    """The worker-ledger rows: every row outside the baseline set and the
-    `drift scan` row, which every run carries and `DriftScanRowTests` covers."""
+    """The worker-ledger rows: every row outside the baseline set, the
+    `drift scan` row and the `privacy git hooks` row, which every run carries;
+    `DriftScanRowTests` covers the first."""
     return [row for row in payload["checks"]
             if row["check"] not in PRE_TASK_093_CHECKS | CONVENTIONS_ROWS
-            and row["check"] != "drift scan"]
+            and row["check"] not in ("drift scan", "privacy git hooks")]
 
 
 def capture_root(project_root):
@@ -1682,7 +1684,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 26)
+                self.assertEqual(len(payload["checks"]), 27)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1753,7 +1755,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 26)
+                self.assertEqual(len(payload["checks"]), 27)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1774,7 +1776,7 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 26)
+        self.assertEqual(len(checks), 27)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
