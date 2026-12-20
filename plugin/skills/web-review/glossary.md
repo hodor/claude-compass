@@ -1,0 +1,45 @@
+# Glossary of what the human sees
+
+One line for each thing the human meets on a page, in a review or in a card he was asked about. The teacher reads this list before it writes a card: a name in the first column is a code name or a docs name he was never told; the card says the plain name instead, and the picture shows the look.
+
+Line format:
+
+`- **<name in code or docs>** - looks: <what he sees, one line>; say: <plain name>`
+
+The plain name holds no underscore, no `--` and no `/compass:`. A project's own visible features go in `.compass/glossary.md` in the same format; the teacher reads both files.
+
+## Widgets on a page
+
+- **note** - looks: a small text box beside a point where he types what he thinks, with a label that says what kind of note it is; say: your note
+- **mark** - looks: a Good or Bad button he presses on a point to say whether it is right; say: the Good or Bad button
+- **answer** - looks: a question with one word to pick and a text box under it for his reason; say: your answer
+- **choice** - looks: two or more pictures, texts or videos side by side, where he presses the one he prefers and may add words; say: the pick between options
+- **waiting** - looks: a point with Right, Wrong and Not sure buttons and a text box, shown where Compass needs his answer; say: a point that waits for you
+- **verdict** - looks: two buttons at the bottom of a page, Approve and Needs changes, with a note box; say: your decision on the page
+- **done** - looks: the button at the end of a review that closes it; say: the finish button
+
+## Moving pictures
+
+- **working band (working_band)** - looks: a light that runs along the top of the page while Compass works, and stops when Compass is done; say: the light along the top of the page
+- **card_enter** - looks: each card slides in and fades up when he moves to it; say: the card sliding in
+- **character** - looks: the small Compass drawing, a compass needle in a round face, shown in three looks, working, done and waiting; say: the Compass drawing
+
+## Compass figure looks
+
+- **character working** - looks: the needle turns a full circle; say: Compass is working
+- **character done** - looks: the needle points up, the face smiles and a small spark twinkles; say: Compass is done
+- **character waiting** - looks: the needle swings, the brows lift and an exclamation mark blinks; say: Compass is waiting for you
+
+## Review bar controls
+
+- **Send to Compass** - looks: a button in the review bar that sends all his notes to Compass at once; say: the send button
+- **Approve this document** - looks: a button in the review bar that says this document is right as it stands; say: the approve button
+- **Needs changes** - looks: a button in the review bar that says the document must change, and sends his notes with it; say: the changes button
+- **Finish review** - looks: a button in the review bar that closes the whole review once he has answered every document; say: the finish button for the review
+
+## Names that cards show
+
+- **review_editor** - looks: a line in the project's settings file that picks where reviews open, his browser or his notes app; say: the setting for where reviews open
+- **--editor** - looks: a word typed after the review command to open one review in a chosen place; say: the choice of where this review opens
+- **/compass:update** - looks: a command he types in Claude to bring a project's Compass files up to date; say: the Compass update command
+- **Waiting on you** - looks: a small warning icon with the words Waiting on you, drawn next to a point Compass did not check; say: the Waiting on you mark
