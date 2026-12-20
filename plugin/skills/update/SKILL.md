@@ -178,6 +178,15 @@ print(f'conventions: {count} active')"
 Verify `conventions --hook` covers Read, Edit, Write and MultiEdit in each effective host's PostToolUse entries.
 Check `.claude/settings.json` for Claude Code and `.dsh/hooks.json` for dsh.
 
+### 5c. Refresh the privacy git hooks
+
+Run the setup step 2c command to rewrite the guard in the project's git hooks from the refreshed CLI. It changes nothing when the hooks are current.
+
+```bash
+if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
+"$PYBIN" .claude/cli/compass code -c "from compassapi import privacy; print(privacy.install_hooks('.'))"
+```
+
 ### 6. Record the new version
 
 Update `.compass/meta/plugin.yaml`: set `version` to the clone's version, `commit: $(git -C "$TMP/clone" rev-parse HEAD)`, `installed_at: <today>`, `installed_mode: update`. Preserve `repository:` and `source:` (the latter documents the original install, not the update channel). If `plugin.yaml` does not exist, create it with the fields from [[setup]] step 2's template.
