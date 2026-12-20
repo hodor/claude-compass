@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import cardsourcelib
+import plainlib
 
 HEADLINE_WORD_LIMIT = 25
 CARD_LIMIT = 12
@@ -46,10 +47,6 @@ FINDING_PARTS = (
 )
 PLAN_PARTS = ("problem", "model", "roles", "data-flow", "stages", "research",
               "you-decide")
-SHORTHAND_ALLOWED = {
-    "HTML", "CSS", "SVG", "PNG", "JSON", "URL", "ID", "OK", "API", "CLI",
-    "PDF", "GIT", "JS",
-}
 ABBREVIATIONS = {"dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs",
                  "e.g", "i.e", "cf", "fig", "approx"}
 
@@ -69,9 +66,8 @@ LOCAL_PATH = re.compile(
     + r"|(?<![\w/.~\-])~/" + PATH_TAIL
     + r"|%(?:USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP)%"
     r"[^\s\"'<>)]*")
-SHORTHAND = re.compile(r"(?<![\w-])(?:[A-Z]{1,3}\d{1,3}|[A-Z]{2,6})(?![\w-])")
 SENTENCE_BREAK = re.compile(r"(?<!\S)(\S*)[.!?]\s+(?=[A-Z])")
-GUESS_IN_TEXT = re.compile(r"\[guess(?::([^\]]*))?\]", re.I)
+GUESS_IN_TEXT = plainlib.GUESS
 INLINE_CODE = re.compile(r"`[^`]*`")
 FENCE_LINE = re.compile(r"^[ \t>]*(`{3,}|~{3,})")
 WAITING_LABEL = "Waiting on you"
@@ -1434,22 +1430,19 @@ def _check_plan_parts(parser, problems):
                             % part)
 
 
-def _shorthand_warnings(parser):
-    text = " ".join(parser.texts)
+def _collect_plain_warnings(parser):
+    """Warnings about words the page shows without explaining them: each
+    card's code names (a local path is a problem of its own and is left out),
+    then capital-letter abbreviations anywhere on the page. A warning never
+    fails a page."""
     warnings = []
-    seen = set()
-    for match in SHORTHAND.finditer(text):
-        token = match.group(0)
-        if token in seen or token in SHORTHAND_ALLOWED or token in parser.abbr:
-            continue
-        seen.add(token)
-        escaped = re.escape(token)
-        explained = re.search(
-            r"%s\s*\(|\(\s*%s\s*\)|%s\s+(?:means|stands for|is short for"
-            r"|is the)\b|%s\s*[:=]\s*\w" % ((escaped,) * 4), text)
-        if not explained:
-            warnings.append("shorthand \"%s\" has no explanation on the page"
-                            % token)
+    for card in parser.cards:
+        label = card.id or "at line %d" % card.line
+        shown = LOCAL_PATH.sub(" ", unquote(" ".join(card.prose)))
+        warnings.extend(plainlib.list_code_name_warnings(
+            label, " ".join(shown.split())))
+    warnings.extend(plainlib.list_shorthand_warnings(
+        " ".join(parser.texts), parser.abbr))
     return warnings
 
 
@@ -1481,7 +1474,8 @@ def check_page(page, units=None):
         "slides": len(parser.slides),
         "cards": len(parser.cards),
         "problems": problems,
-        "warnings": _unresolved_warnings(parser) + _shorthand_warnings(parser),
+        "warnings": (_unresolved_warnings(parser)
+                     + _collect_plain_warnings(parser)),
     }
 
 
