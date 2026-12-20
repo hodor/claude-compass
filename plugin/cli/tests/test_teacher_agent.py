@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import decklib  # noqa: E402
 import modelslib  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[2]
@@ -48,6 +49,11 @@ class TeacherFrontmatterTests(unittest.TestCase):
     def test_skills_are_obsidian_and_web_review(self):
         skills = {s.strip() for s in self.front["skills"].split(",")}
         self.assertEqual(skills, {"obsidian", "web-review"})
+
+    def test_turn_limit_gives_eight_turns_to_each_card_of_a_full_page(self):
+        self.assertGreaterEqual(
+            int(self.front["maxTurns"]), 8 * decklib.CARD_LIMIT
+        )
 
     def test_runs_in_the_background(self):
         self.assertEqual(self.front["background"], "true")

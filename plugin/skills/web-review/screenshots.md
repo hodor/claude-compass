@@ -8,3 +8,4 @@ Details the web-review skill points to.
 - Never start Chrome, Edge or any other browser yourself. Never open a visible window.
 - `shot.stop()` ends the shared browser.
 - List the API modules with `compass code --list`. Print the API folder with `compass code --where`, then read the module file you need.
+- To screenshot one card of a built page, add `#<card id>` to the address, for example `<page>.html#slide-c-overview`. Each call after the first reuses the one tab, and the page follows an address that changes after load, so two calls with different card names write two different pictures.

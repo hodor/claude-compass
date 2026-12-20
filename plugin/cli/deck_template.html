@@ -372,6 +372,13 @@ html.js.since-open #deck-prev, html.js.since-open #deck-next, html.js.since-open
   var start = indexOf(hashId());
   show(start >= 0 ? start : 0);
   openSince();
+
+  /* An address that changes after the page has loaded (a link, or a second
+   * address that differs only after the `#`) shows the card it names; a name
+   * that matches no card leaves the card in view. */
+  if (window.addEventListener) window.addEventListener("hashchange", function () {
+    goTo(hashId());
+  });
 })();
 </script>
 </body>

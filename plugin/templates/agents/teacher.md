@@ -5,7 +5,7 @@ tools: Read, Grep, Glob, Write, Bash
 skills: obsidian, web-review
 model: opus
 effort: high
-maxTurns: 40
+maxTurns: 100
 color: yellow
 memory: project
 background: true
