@@ -23,6 +23,10 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **working band (working_band)** - looks: a light that runs along the top of the page while Compass works, and stops when Compass is done; say: the light along the top of the page
 - **card_enter** - looks: each card slides in and fades up when he moves to it; say: the card sliding in
 - **character** - looks: the small Compass drawing, a compass needle in a round face, shown in three looks, working, done and waiting; say: the Compass drawing
+- **flow_steps** - looks: boxes joined by arrows that light up one after another and stay lit; say: the steps lighting up
+- **before_after** - looks: two small pictures side by side with the words Before and After, the second one fading in after the first; say: the before and after pictures
+- **bars_grow** - looks: bars that grow from the left to their length, each with its number at the end; say: the growing bars
+- **step_through** - looks: one small piece at a time in a box, with a Back link and a Next link under it that he presses to move; say: the pieces you step through
 
 ## Compass figure looks
 

@@ -1,23 +1,29 @@
 """Ready-to-embed CSS and SMIL animations for review pages, no library.
 
 Each function returns text to put in a page: the working band, a card moving
-in, and the Compass character in its three looks. The band and the character
-are read from the files the review layer ships, so a page and the layer
-animate the same way. Every animation stops under the reader's
-`prefers-reduced-motion` setting.
+in, the Compass character in its three looks, and four moving pictures for a
+card (steps that light up, a before and an after, bars that grow, small
+pieces moved by the reader). The band and the character are read from the
+files the review layer ships, so a page and the layer animate the same way.
+Every animation stops under the reader's `prefers-reduced-motion` setting and
+shows its final state.
 """
 
 import functools
+import hashlib
+import html
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 LAYER_DIR = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review"
 CHARACTER_FILE = LAYER_DIR / "character.js"
 NOTES_FILE = LAYER_DIR / "notes.js"
 
 SVG_NS = "http://www.w3.org/2000/svg"
+SVG_NS_BRACED = "{%s}" % SVG_NS
 DEFAULT_ACCENT = "#82c4ff"
 BAND_WORDS = "Compass is working"
 CARD_FROM_PX = -240
@@ -276,3 +282,354 @@ def card_enter(css_selector: str) -> str:
         "%s{animation:cn-card-enter %gs %s backwards}\n"
         "@media (prefers-reduced-motion:reduce){%s{animation:none}}" % (
             CARD_FROM_PX, selector, CARD_SECONDS, CARD_EASE, selector))
+
+
+# ----- moving pictures for a card
+
+REDUCED_RULE = "@media (prefers-reduced-motion:reduce){%s}"
+LABEL_WORD_LIMIT = 3
+INK = "#e2e8f0"
+LINE = "#94a3b8"
+DIM = "#475569"
+PANEL = "#1e293b"
+FRAME = "#82c4ff"
+LIT = "#22c55e"
+FLOW_STEP_SECONDS = 0.8
+FLOW_FADE_SECONDS = 0.5
+BARS_SECONDS = 0.9
+AFTER_DELAY_SECONDS = 1.2
+AFTER_SECONDS = 0.8
+STEP_FADE_SECONDS = 0.3
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_ROOT_TAG = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
+_VIEWBOX = re.compile(r"""\bviewBox\s*=\s*["']([^"']*)["']""")
+_FORBIDDEN_ELEMENTS = {"script", "foreignobject", "iframe", "object", "embed"}
+
+Part = Union[str, Tuple[str, str]]
+
+
+def _escape(text: str) -> str:
+    """Text safe inside an SVG element or a double-quoted attribute."""
+    return html.escape(text, quote=True)
+
+
+def _check_labels(value: Any, name: str, least: int, most: int) -> List[str]:
+    """A list of `least` to `most` labels of 1 to 3 words, as a new list.
+
+    Raises ValueError naming `name` for anything else: a string in place of a
+    list, a label that is empty, longer than 3 words (the limit `compass deck
+    check` sets for a picture) or holds a control character.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError(f"{name} must be a list of labels, not {value!r}")
+    items = list(value)
+    if not least <= len(items) <= most:
+        raise ValueError(f"{name} must hold {least} to {most} labels, "
+                         f"not {len(items)}")
+    for item in items:
+        _check_label(item, name)
+    return items
+
+
+def _check_label(label: Any, name: str) -> str:
+    """The label itself when it is 1 to 3 words of plain text."""
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError(f"every label in {name} must be a non-empty string, "
+                         f"not {label!r}")
+    if _CONTROL.search(label):
+        raise ValueError(f"a label in {name} holds a control character: "
+                         f"{label!r}")
+    if len(label.split()) > LABEL_WORD_LIMIT:
+        raise ValueError(f"a label in {name} is longer than "
+                         f"{LABEL_WORD_LIMIT} words: {label!r}")
+    return label.strip()
+
+
+def _make_picture_id(kind: str, *inputs: Any) -> str:
+    """A stable id for one picture: the same inputs give the same id and
+    different inputs give another, so two pictures on a page never share ids."""
+    digest = hashlib.sha1(json.dumps(
+        [kind, inputs], sort_keys=True, default=str).encode("utf-8"))
+    return "cn-%s-%s" % (kind, digest.hexdigest()[:8])
+
+
+def _wrap_picture(kind: str, ident: str, width: int, height: int, label: str,
+             css: str, body: str) -> str:
+    """One standalone `<svg>`: its own `<style>`, an id, `role="img"` and the
+    accessible name `label`, so it pastes into a card or saves as a file."""
+    return ('<svg xmlns="%s" id="%s" class="cn-art cn-%s-art" '
+            'viewBox="0 0 %d %d" role="img" aria-label="%s" '
+            'focusable="false"><style>%s</style>%s</svg>' % (
+                SVG_NS, ident, kind, width, height, _escape(label), css,
+                body))
+
+
+def _draw_box(x: float, y: float, width: float, height: float, extra: str = "",
+         stroke: str = FRAME, fill: str = PANEL) -> str:
+    """A rounded rectangle."""
+    return ('<rect x="%s" y="%s" width="%s" height="%s" rx="6" fill="%s" '
+            'stroke="%s"%s/>' % (_number(x), _number(y), _number(width),
+                                 _number(height), fill, stroke, extra))
+
+
+def _draw_text(x: float, y: float, label: str, size: int = 13,
+          anchor: str = "middle", extra: str = "") -> str:
+    """A label as an SVG `<text>`, escaped."""
+    return ('<text x="%s" y="%s" font-size="%d" text-anchor="%s" '
+            'fill="%s"%s>%s</text>' % (_number(x), _number(y), size, anchor,
+                                       INK, extra, _escape(label)))
+
+
+def flow_steps(labels: Sequence[str]) -> str:
+    """Steps that light up one after another and stay lit, as one `<svg>`.
+
+    `labels` holds 2 to 6 step names of at most 3 words each. The boxes and
+    the arrows between them start dim and light in order, 0.8 seconds apart,
+    left to right; the last one stays lit. Under `prefers-reduced-motion`
+    every step is lit from the start. Raises ValueError for a bad `labels`.
+    """
+    steps = _check_labels(labels, "labels", 2, 6)
+    box_w, box_h, gap, pad = 76, 40, 28, 8
+    width = pad * 2 + box_w * len(steps) + gap * (len(steps) - 1)
+    height = 80
+    body = []
+    for index, step in enumerate(steps):
+        left = pad + index * (box_w + gap)
+        delay = "animation-delay:%gs" % (index * FLOW_STEP_SECONDS)
+        if index:
+            arrow_from = left - gap
+            body.append(
+                '<g class="cn-flow-arrow" style="%s"><line x1="%d" y1="40" '
+                'x2="%d" y2="40" stroke="%s" stroke-width="2"/>'
+                '<polygon points="%d,34 %d,40 %d,46" fill="%s"/></g>' % (
+                    delay, arrow_from, left - 6, LIT, left - 8, left, left - 8,
+                    LIT))
+        body.append(
+            '<g class="cn-flow-step" style="%s">%s%s</g>' % (
+                delay, _draw_box(left, 20, box_w, box_h, stroke=LIT),
+                _draw_text(left + box_w / 2, 45, step)))
+    fade = FLOW_FADE_SECONDS
+    css = (
+        "@keyframes cn-flow-lit{from{opacity:.25}to{opacity:1}}"
+        ".cn-flow-step,.cn-flow-arrow{animation:cn-flow-lit %gs ease backwards}"
+        % fade + REDUCED_RULE % ".cn-flow-step,.cn-flow-arrow{animation:none}")
+    return _wrap_picture("flow", _make_picture_id("flow", steps), width, height,
+                    "Steps in order: " + ", ".join(steps), css, "".join(body))
+
+
+def _nest_svg(svg_text: Any, name: str, x: float, y: float, width: float,
+            height: float) -> str:
+    """Another SVG's content placed in a box of this one, as a nested `<svg>`.
+
+    The input must be one well-formed `<svg>` with a `viewBox` or a numeric
+    `width` and `height`, and hold no script, `foreignObject` or event
+    attribute. Raises ValueError otherwise.
+    """
+    if not isinstance(svg_text, str) or not svg_text.strip():
+        raise ValueError(f"{name} must be an SVG string, not {svg_text!r}")
+    text = svg_text.strip()
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as error:
+        raise ValueError(f"{name} is not well-formed SVG: {error}") from error
+    if root.tag != SVG_NS_BRACED + "svg":
+        raise ValueError(f"{name} must be one <svg> element")
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1].lower()
+        if tag in _FORBIDDEN_ELEMENTS or any(
+                key.lower().startswith("on") for key in element.attrib):
+            raise ValueError(f"{name} holds <{tag}> or an event attribute; "
+                             f"a picture is drawn with shapes only")
+    opening = _ROOT_TAG.match(text)
+    view = _VIEWBOX.search(opening.group(0)) if opening else None
+    if view is None:
+        try:
+            view_box = "0 0 %s %s" % tuple(
+                _number(float(re.sub(r"[a-z%]+$", "", root.get(side, ""))))
+                for side in ("width", "height"))
+        except ValueError:
+            raise ValueError(f"{name} needs a viewBox or a numeric width and "
+                             f"height") from None
+    else:
+        view_box = view.group(1)
+    inner = "" if opening.group(0).endswith("/>") \
+        else text[opening.end():text.rindex("</")]
+    return ('<svg x="%s" y="%s" width="%s" height="%s" viewBox="%s">%s</svg>'
+            % (_number(x), _number(y), _number(width), _number(height),
+               _escape(view_box), inner))
+
+
+def before_after(before_svg: str, after_svg: str,
+                 labels: Sequence[str] = ("Before", "After")) -> str:
+    """A before picture and an after picture side by side, each labelled, as
+    one `<svg>`.
+
+    `before_svg` and `after_svg` are standalone `<svg>` strings (a `viewBox`,
+    or numeric `width` and `height`; no script or `foreignObject`). `labels`
+    names the two sides, at most 3 words each. The before side shows first;
+    the arrow and the after side fade in 1.2 seconds later. Under
+    `prefers-reduced-motion` both sides show from the start. Raises
+    ValueError for a bad picture or label.
+    """
+    names = _check_labels(labels, "labels", 2, 2)
+    panel_w, panel_h, top, pad, gap = 140, 100, 28, 8, 42
+    left_x = pad
+    right_x = pad + panel_w + gap
+    width = right_x + panel_w + pad
+    before = _nest_svg(before_svg, "before_svg", left_x + 4, top + 4,
+                     panel_w - 8, panel_h - 8)
+    after = _nest_svg(after_svg, "after_svg", right_x + 4, top + 4,
+                    panel_w - 8, panel_h - 8)
+    mid = top + panel_h / 2
+    body = (
+        '<g class="cn-ba-before">%s%s%s</g>'
+        '<g class="cn-ba-after">'
+        '<line x1="%d" y1="%s" x2="%d" y2="%s" stroke="%s" stroke-width="2"/>'
+        '<polygon points="%d,%s %d,%s %d,%s" fill="%s"/>%s%s%s</g>' % (
+            _draw_text(left_x + panel_w / 2, 18, names[0], 14),
+            _draw_box(left_x, top, panel_w, panel_h, fill="none", stroke=DIM),
+            before, left_x + panel_w + 6, _number(mid),
+            right_x - 12, _number(mid), LINE, right_x - 14, _number(mid - 6),
+            right_x - 6, _number(mid), right_x - 14, _number(mid + 6), LINE,
+            _draw_text(right_x + panel_w / 2, 18, names[1], 14),
+            _draw_box(right_x, top, panel_w, panel_h, fill="none", stroke=LIT),
+            after))
+    css = (
+        "@keyframes cn-ba-in{from{opacity:0}to{opacity:1}}"
+        ".cn-ba-after{animation:cn-ba-in %gs ease %gs backwards}" % (
+            AFTER_SECONDS, AFTER_DELAY_SECONDS)
+        + REDUCED_RULE % ".cn-ba-after{animation:none}")
+    return _wrap_picture(
+        "ba", _make_picture_id("ba", before_svg, after_svg, names), width,
+        top + panel_h + pad, "%s, then %s" % (names[0], names[1]), css, body)
+
+
+def bars_grow(values: Sequence[float], labels: Sequence[str]) -> str:
+    """Bars that grow from nothing to their values, as one `<svg>`.
+
+    `values` holds 2 to 8 numbers that are 0 or more, at least one above 0,
+    and `labels` one name of at most 3 words for each. The longest bar fills
+    the chart; the others keep their share of it, and each value shows at the
+    right when its bar is full. Under `prefers-reduced-motion` the bars show
+    at full length from the start. Raises ValueError for a bad `values` or
+    `labels`, or when their counts differ.
+    """
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"values must be a list of numbers, not {values!r}")
+    numbers = list(values)
+    names = _check_labels(labels, "labels", 2, 8)
+    if len(numbers) != len(names):
+        raise ValueError(f"values holds {len(numbers)} numbers but labels "
+                         f"holds {len(names)}")
+    for value in numbers:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or value != value or value in (float("inf"), float("-inf")) \
+                or value < 0:
+            raise ValueError(f"every value must be a number of 0 or more, "
+                             f"not {value!r}")
+    top = max(numbers)
+    if top <= 0:
+        raise ValueError("at least one value must be above 0")
+    label_w, bar_w, value_w, row, pad = 104, 140, 48, 32, 8
+    left = pad + label_w
+    width = left + bar_w + value_w + pad
+    body = ['<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" '
+            'stroke-width="2"/>' % (left, pad, left, pad + row * len(names),
+                                    LINE)]
+    for index, (value, name) in enumerate(zip(numbers, names)):
+        y = pad + index * row
+        delay = "animation-delay:%gs" % (index * 0.15)
+        body.append(
+            '%s<rect class="cn-bar" x="%d" y="%d" width="%s" height="%d" '
+            'fill="%s" style="%s"/>%s' % (
+                _draw_text(pad, y + 21, name, anchor="start"), left, y + 5,
+                _number(bar_w * value / top), row - 10, LIT, delay,
+                _draw_text(left + bar_w + 8, y + 21, _number(value),
+                      anchor="start", extra=' class="cn-bar-value" '
+                      'style="animation-delay:%gs"' % (
+                          BARS_SECONDS + index * 0.15))))
+    css = (
+        "@keyframes cn-bar-grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}"
+        "@keyframes cn-bar-show{from{opacity:0}to{opacity:1}}"
+        ".cn-bar{transform-box:fill-box;transform-origin:0 50%%;"
+        "animation:cn-bar-grow %gs cubic-bezier(.2,.8,.2,1) backwards}"
+        ".cn-bar-value{animation:cn-bar-show .4s ease backwards}" % BARS_SECONDS
+        + REDUCED_RULE % ".cn-bar,.cn-bar-value{animation:none}")
+    return _wrap_picture(
+        "bars", _make_picture_id("bars", numbers, names), width,
+        pad * 2 + row * len(names), "Bars: " + ", ".join(
+            "%s %s" % (n, _number(v)) for n, v in zip(names, numbers)),
+        css, "".join(body))
+
+
+def step_through(parts: Sequence[Part]) -> str:
+    """Small pieces shown one at a time, moved by the reader with Back and
+    Next, as one `<svg>`.
+
+    Each of 2 to 6 `parts` is a label of at most 3 words, or a pair
+    `(label, svg)` that puts a small `<svg>` string (see `before_after` for
+    what it may hold) under the label. The first piece shows at the start;
+    Next and Back are links inside the picture to the other pieces, which the
+    CSS `:target` rule shows. It holds no script. Under
+    `prefers-reduced-motion` a piece appears with no fade. Raises ValueError
+    for a bad part.
+    """
+    if isinstance(parts, (str, bytes)) or not isinstance(parts, Sequence):
+        raise ValueError(f"parts must be a list, not {parts!r}")
+    items: List[Tuple[str, Optional[str]]] = []
+    for part in parts:
+        if isinstance(part, str):
+            items.append((_check_label(part, "parts"), None))
+        elif isinstance(part, (tuple, list)) and len(part) == 2:
+            _nest_svg(part[1], "parts", 0, 0, 1, 1)
+            items.append((_check_label(part[0], "parts"), part[1]))
+        else:
+            raise ValueError(f"each part must be a label or a (label, svg) "
+                             f"pair, not {part!r}")
+    if not 2 <= len(items) <= 6:
+        raise ValueError(f"parts must hold 2 to 6 pieces, not {len(items)}")
+    ident = _make_picture_id("steps", items)
+    total = len(items)
+    width, height = 260, 128
+    steps = []
+    for index, (label, drawing) in enumerate(items):
+        number = index + 1
+        if drawing is None:
+            inside = _draw_text(width / 2, 58, label, 18)
+        else:
+            inside = _draw_text(width / 2, 26, label, 14) + _nest_svg(
+                drawing, "parts", 20, 34, width - 40, 54)
+        nav = [_draw_text(width / 2, 116, "%d of %d" % (number, total), 12)]
+        if number > 1:
+            nav.append(
+                '<a class="cn-step-go" href="#%s-%d" aria-label="Back">%s%s</a>'
+                % (ident, number - 1, _draw_box(8, 100, 64, 22, stroke=LINE),
+                   _draw_text(40, 116, "Back", 12)))
+        if number < total:
+            nav.append(
+                '<a class="cn-step-go" href="#%s-%d" aria-label="Next">%s%s</a>'
+                % (ident, number + 1,
+                   _draw_box(width - 72, 100, 64, 22, stroke=FRAME),
+                   _draw_text(width - 40, 116, "Next", 12)))
+        steps.append((number, '<g class="cn-step" id="%s-%d" role="group" '
+                      'aria-label="Step %d of %d">%s%s</g>' % (
+                          ident, number, number, total,
+                          _draw_box(8, 6, width - 16, 88) + inside,
+                          "".join(nav))))
+    # The first piece is the last child: it shows unless an earlier sibling
+    # is the `:target`, which the general sibling rule hides it for.
+    ordered = [markup for number, markup in steps[1:]] + [steps[0][1]]
+    css = (
+        "@keyframes cn-step-in{from{opacity:0}to{opacity:1}}"
+        ".cn-step{visibility:hidden}"
+        ".cn-step:last-child{visibility:visible}"
+        ".cn-step:target ~ .cn-step:last-child{visibility:hidden}"
+        ".cn-step:target,.cn-step:last-child:target{visibility:visible;"
+        "animation:cn-step-in %gs ease backwards}"
+        ".cn-step-go{cursor:pointer}" % STEP_FADE_SECONDS
+        + REDUCED_RULE % ".cn-step:target{animation:none}")
+    return _wrap_picture(
+        "steps", ident, width, height,
+        "%d pieces to move through: %s" % (total, ", ".join(
+            label for label, _ in items)),
+        css, '<g class="cn-steps">%s</g>' % "".join(ordered))
