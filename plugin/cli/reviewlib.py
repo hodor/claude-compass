@@ -406,6 +406,11 @@ def selected_surface(compass_vault, probe=None):
     return installable
 
 
+def shows_in_browser(surface):
+    """True when `surface` is the browser surface."""
+    return surface.NAME == review_surfaces.web.NAME
+
+
 def known_editors():
     """The registered surface names, comma separated."""
     return ", ".join(s.NAME for s in review_surfaces.SURFACES) or "none"

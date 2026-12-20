@@ -120,6 +120,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
 import review_surfaces  # noqa: E402
+from tests.test_review_needs_page import allow_records_alone  # noqa: E402
 from tests.test_review_notes import COMPASS, NotesProject  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
     DECK_PAGE,
@@ -152,6 +153,7 @@ class WebProject(NotesProject):
 
     def setUp(self):
         super().setUp()
+        allow_records_alone(self)
         self.doc.write_text(f"---\ntitle: {RECORD_TITLE}\n---\n\n# X\nspec-one-body\n", encoding="utf-8")
         self.page = self.vault / "specs" / "SPEC-001-x.html"
         self.page.write_bytes(DECK_PAGE.read_bytes())
