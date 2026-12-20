@@ -35,6 +35,7 @@ HEADLINE_WORD_LIMIT = 25
 CARD_LIMIT = 12
 CARD_LIMIT_ENV = "COMPASS_DECK_CARD_LIMIT"
 CARD_WORD_LIMIT = 60
+REVISION_BADGES = ("New since your last review", "Changed since your last review")
 MAX_RANGE = 100000
 MAX_LINE_DIGITS = 9
 MAX_LISTED_RANGES = 8
@@ -1097,9 +1098,13 @@ def _check_picture_draws(card, label, picture, problems):
 
 def _card_words(card):
     """The words of a card below its headline: its text and its labelled
-    parts. Words inside a picture and inside an answer widget are not
+    parts. Words inside a picture, inside an answer widget and in the
+    "New/Changed since your last review" badge the build adds are not
     counted."""
-    shown = len("".join(card.prose).split())
+    text = "".join(card.prose)
+    for badge in REVISION_BADGES:
+        text = text.replace(badge, " ", 1)
+    shown = len(text.split())
     waiting = sum(1 for label in card.labels if label == WAITING_LABEL.lower())
     shown -= waiting * len(WAITING_LABEL.split())
     return max(shown - len((card.headline or "").split()), 0)
@@ -1999,8 +2004,7 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
         parts.append('<div class="picture">%s</div>' % card["picture"].strip())
     parts.append('<div class="body">')
     if mark:
-        words = "New since your last review" if mark == "new" \
-            else "Changed since your last review"
+        words = REVISION_BADGES[0] if mark == "new" else REVISION_BADGES[1]
         parts.append('<p class="mark">%s</p>' % words)
     try:
         numbers = parse_lines(card["lines"]) if card.get("lines") else None

@@ -226,3 +226,19 @@ def test_the_card_limit_can_be_raised_for_a_stress_build(project, monkeypatch): 
     assert build(project, doc_with_cards(13)).code == 0
     monkeypatch.setenv("COMPASS_DECK_CARD_LIMIT", "many")
     assert build(project, doc_with_cards(13)).code == 1
+
+
+def test_the_revision_badge_the_build_adds_is_not_counted():
+    """A card at exactly 60 words of its own stays within the limit when a
+    rebuild adds the "Changed since your last review" or "New since your last
+    review" badge above its text."""
+    from types import SimpleNamespace
+
+    import decklib
+
+    own = " ".join(["layout"] * 60)
+    for badge in decklib.REVISION_BADGES:
+        card = SimpleNamespace(prose=[badge, " " + own], labels=[], headline="")
+        assert decklib._card_words(card) == 60, badge
+    plain = SimpleNamespace(prose=[own + " extra"], labels=[], headline="")
+    assert decklib._card_words(plain) == 61
