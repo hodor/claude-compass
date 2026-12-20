@@ -94,9 +94,9 @@ def _fail(command, message):
 
 
 def _add_meaning(page, report):
-    """Add the meaning check's problems to the page report. It runs only when
-    the page has no other problem, so no model call is spent on a page that
-    must change anyway."""
+    """Add the meaning check's problems and warnings to the page report. It
+    runs only when the page has no other problem, so no model call is spent
+    on a page that must change anyway."""
     if report["problems"]:
         report["warnings"].append(
             "meaning check skipped: fix the problems above first")
@@ -110,6 +110,7 @@ def _add_meaning(page, report):
         report["problems"].append("meaning check: %s" % exc)
     else:
         report["problems"].extend(found["problems"])
+        report["warnings"].extend(found.get("warnings", []))
 
 
 def _run_build(args):

@@ -3,13 +3,16 @@
 `check(page)` reads the card file beside a page, reads each card's cited lines
 from the record at the commit the card file names, and returns one problem per
 lost meaning: a dropped condition, an inverted negation, a changed number or a
-claim the cited lines do not state. A counted layer finds every number the
-cited lines lack; one model call per page finds the other three kinds. The
-model runs blind: no tools, no settings, no slash commands, no MCP servers,
-no saved session, started from a new empty folder outside the project, so it
-judges a card only by the lines handed to it. Results are kept beside the card
-file in `<name>.meaning.json` and reused while a card and its lines stay the
-same. `compass deck check <page> --meaning` runs it.
+claim the cited lines do not state. A counted layer finds every number above
+ten, and every decimal, that the cited lines lack, reading number words and
+ordinals as digits. One model call per page finds the other three kinds and
+says whether the cited lines support each whole number from 0 to 10 they do
+not give in digits or words. The model runs blind: no tools, no settings, no
+slash commands, no MCP servers, no saved session, started from a new empty
+folder outside the project, so it judges a card only by the lines handed to
+it. Results are kept beside the card file in `<name>.meaning.json` and reused
+while a card and its lines stay the same. `compass deck check <page>
+--meaning` runs it.
 """
 
 import hashlib
@@ -39,30 +42,62 @@ KIND_LABELS = {
 
 SYSTEM_PROMPT = """\
 You compare simplified cards with the record lines they cite. You see only \
-what the message holds. Judge a card only against its own cited lines; never \
-fill a gap from anything you know.
+what the message holds. Judge a card only against the lines the message \
+gives; never fill a gap from anything you know.
 
 The message is JSON: {"cards": [{"id", "card_words", "record_lines": \
-[{"line", "text"}]}]}. For each card, list every loss of these four kinds:
+[{"line", "text"}], "record_numbers": [...], "unmatched_numbers": \
+[{"number", "written"}], "other_record_lines": [{"line", "text"}]}]}. \
+"record_lines" are the lines the card cites. "record_numbers" are the numbers \
+found in those lines: check what each one refers to before you decide that a \
+number of the card matches it. "other_record_lines" are record lines the card \
+does not cite, given as context. For each card, list every loss of these four \
+kinds:
 - dropped_condition: the record limits a rule with a condition (only when, \
-unless, until, except, at least, at most) and the card states the rule \
-without it.
+unless, until, except, at least, at most) or states an exception, and the \
+card states the rule without it. Example: the record says "every file, \
+except hidden files" and the card says "every file".
 - inverted_negation: the card says the opposite of the record (a never that \
 became always, a not that was dropped or added).
-- changed_number: a number, amount, date or count in the card differs from \
-the record.
-- unsupported_claim: the card states something the cited lines do not say.
+- changed_number: a number in the card that the record never gives, or gives \
+for a different thing. A number the record states alone, as an end of a \
+range, or as one of alternatives ("13 or 14") is not a change. Also a \
+changed date or amount; a quantity word swapped for another (the record says \
+"Half of the pages", the card says "Many of the pages"); and a range \
+narrowed or widened (the record gives "20 to 30 as the least, 50 as a \
+guide", the card says "about 20 to 50").
+- unsupported_claim: the card states something the cited lines do not say. \
+When a line of other_record_lines holds that claim, give its number in \
+"record_line"; otherwise leave "record_line" null.
+
+"unmatched_numbers" lists whole numbers from 0 to 10 in the card that the \
+cited lines give neither in digits nor in number words. For each, say in \
+"numbers" whether the cited lines support it: true when the text implies it \
+(a "run 2" beside "a second run"), false when it does not.
 
 Plainer wording that keeps the same meaning is not a loss. Quote the card's \
 words and the record's words exactly as they appear.
 
 Answer with one JSON object and nothing else: {"cards": [{"id": "<card id>", \
 "losses": [{"kind": "<one of the four>", "card_words": "<quote>", \
-"record_words": "<quote, empty for an unsupported_claim>"}]}]}. Include every \
-card of the message; a card with no loss has "losses": [].
+"record_words": "<quote, empty for an unsupported_claim>", "record_line": \
+<line number or null>}], "numbers": [{"number": "<as given>", "supported": \
+true or false}]}]}. Include every card of the message; a card with no loss \
+has "losses": []; a card with no unmatched numbers has "numbers": [].
 """
 
-NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+NUMBER_WORD_PAIRS = (
+    ("one", "first"), ("two", "second"), ("three", "third"),
+    ("four", "fourth"), ("five", "fifth"), ("six", "sixth"),
+    ("seven", "seventh"), ("eight", "eighth"), ("nine", "ninth"),
+    ("ten", "tenth"), ("eleven", "eleventh"), ("twelve", "twelfth"))
+NUMBER_WORDS = {word: str(value)
+                for value, pair in enumerate(NUMBER_WORD_PAIRS, start=1)
+                for word in pair}
+SMALL_NUMBER_LIMIT = 10
+
+NUMBER = re.compile(
+    r"\d+(?:[.,]\d+)*|\b(?:%s)\b" % "|".join(NUMBER_WORDS), re.I)
 SVG_LABEL = re.compile(r"<(text|title|desc)\b[^>]*>(.*?)</\1>", re.S | re.I)
 ARIA_LABEL = re.compile(r'aria-label="([^"]*)"')
 TAG = re.compile(r"<[^>]+>")
@@ -105,10 +140,17 @@ def read_card_words(card: Dict[str, Any]) -> str:
     parts.extend(html.unescape(label) for label in ARIA_LABEL.findall(picture))
     for _, found in SVG_LABEL.findall(picture):
         parts.append(html.unescape(TAG.sub("", found)))
-    return "\n".join(part.strip() for part in parts if part and part.strip())
+    words = []
+    for part in parts:
+        part = part.strip() if part else ""
+        if part and part not in words:
+            words.append(part)
+    return "\n".join(words)
 
 
 def _number_key(token):
+    if token.lower() in NUMBER_WORDS:
+        return NUMBER_WORDS[token.lower()]
     token = token.rstrip(".,").replace(",", "")
     if "." not in token:
         token = token.lstrip("0") or "0"
@@ -116,7 +158,8 @@ def _number_key(token):
 
 
 def find_numbers(text: str) -> Set[str]:
-    """The numbers of a text as whole tokens, so 5 never matches 50."""
+    """The numbers of a text as whole tokens, so 5 never matches 50. Number
+    words and ordinals from one to twelve count as their digits."""
     return {_number_key(token) for token in NUMBER.findall(text)}
 
 
@@ -141,8 +184,12 @@ def _cited_lines(card, lines, label):
     return [(n, lines[n - 1]) for n in numbers], None
 
 
-def _entry_hash(words, cited):
-    payload = json.dumps({"words": words, "lines": cited,
+def _is_small_integer(key):
+    return key.isdigit() and int(key) <= SMALL_NUMBER_LIMIT
+
+
+def _entry_hash(words, cited, context):
+    payload = json.dumps({"words": words, "lines": cited, "context": context,
                           "model": MEANING_MODEL, "prompt": hash_prompt()},
                          sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -191,9 +238,35 @@ def run_claude(user_text: str) -> str:
     return done.stdout
 
 
+def _is_line_number(value):
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 1
+
+
+def _parse_numbers(item):
+    """`{number: supported}` from a card's `numbers` answer."""
+    numbers = item.get("numbers", [])
+    if not isinstance(numbers, list):
+        raise MeaningError("the model's answer is not the expected form "
+                           "(numbers must be a list)")
+    found = {}
+    for entry in numbers:
+        said = entry.get("number") if isinstance(entry, dict) else None
+        if isinstance(said, int) and not isinstance(said, bool):
+            said = str(said)
+        if not isinstance(said, str) \
+                or not isinstance(entry.get("supported"), bool):
+            raise MeaningError("the model's answer is not the expected form "
+                               "(a number needs its text and true or false)")
+        for key in find_numbers(said):
+            found[key] = entry["supported"]
+    return found
+
+
 def _parse_answer(text, ids):
-    """`{id: [loss]}` from the model's answer. Raises MeaningError when the
-    text is not the expected form or leaves a card out."""
+    """`{id: {"losses": [loss], "numbers": {number: supported}}}` from the
+    model's answer. Raises MeaningError when the text is not the expected form
+    or leaves a card out."""
     start, end = text.find("{"), text.rfind("}")
     try:
         doc = json.loads(text[start:end + 1]) if 0 <= start < end else None
@@ -220,14 +293,40 @@ def _parse_answer(text, ids):
                 raise MeaningError(
                     "the model's answer is not the expected form (a loss "
                     "needs one of the four kinds and the quoted words)")
-            losses.append({"kind": kind, "card_words": " ".join(said.split()),
-                           "record_words": " ".join(record.split())})
-        found[item["id"]] = losses
+            kept = {"kind": kind, "card_words": " ".join(said.split()),
+                    "record_words": " ".join(record.split())}
+            line = loss.get("record_line")
+            if _is_line_number(line):
+                kept["record_line"] = line
+            losses.append(kept)
+        found[item["id"]] = {"losses": losses,
+                             "numbers": _parse_numbers(item)}
     left_out = [i for i in ids if i not in found]
     if left_out:
         raise MeaningError("the model's answer leaves out card%s %s" % (
             "s" if len(left_out) > 1 else "", ", ".join(left_out)))
     return {i: found[i] for i in ids}
+
+
+def _finish_losses(parsed, item):
+    """The losses to keep for a card: the model's own, with a `record_line`
+    kept only on an unsupported claim whose line is one of the card's
+    context lines, and
+    one changed-number loss for each unmatched number the model did not call
+    supported."""
+    context = {entry["line"] for entry in item["other_record_lines"]}
+    losses = []
+    for loss in parsed["losses"]:
+        loss = dict(loss)
+        line = loss.pop("record_line", None)
+        if loss["kind"] == "unsupported_claim" and line in context:
+            loss["record_line"] = line
+        losses.append(loss)
+    for unmatched in item["unmatched_numbers"]:
+        if not parsed["numbers"].get(unmatched["number"]):
+            losses.append({"kind": "changed_number", "record_words": "",
+                           "card_words": unmatched["written"]})
+    return losses
 
 
 def _valid_losses(losses):
@@ -252,7 +351,17 @@ def _write_results(path, cards):
                    sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _holds_line(loss):
+    """True for an unsupported claim that a record line outside the card's
+    cited lines does state."""
+    return loss["kind"] == "unsupported_claim" \
+        and _is_line_number(loss.get("record_line"))
+
+
 def _loss_sentence(label, loss):
+    if _holds_line(loss):
+        return "card %s: the card says \"%s\"; the record holds it at line " \
+            "%d; cite it" % (label, loss["card_words"], loss["record_line"])
     sentence = "card %s: %s: the card says \"%s\"" % (
         label, KIND_LABELS[loss["kind"]], loss["card_words"])
     if loss["record_words"]:
@@ -288,7 +397,9 @@ def check(page: Union[str, Path],
           runner: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
     """Compare the cards of a page with the record lines they cite.
 
-    Returns `{"problems": [...], "compared": n, "reused": n}`. Raises
+    Returns `{"problems": [...], "warnings": [...], "compared": n,
+    "reused": n}`; a warning is a card whose claim the record states on a
+    line the card does not cite. Raises
     `decklib.DeckError` for a page with no card file and OSError for an
     unreadable one. `runner(message)` returns the model's answer text; it
     defaults to the blind `claude -p` call."""
@@ -297,21 +408,22 @@ def check(page: Union[str, Path],
     root = _project_root_of(Path(page), record)
     text = decklib._run_git(root, ["show", "%s:%s" % (commit, record)]) \
         if commit and record else None
-    problems = []
+    problems, warnings = [], []
     cards = stored.get("cards", [])
     if not cards:
         return {"problems": ["the page holds no cards to compare"],
-                "compared": 0, "reused": 0}
+                "warnings": [], "compared": 0, "reused": 0}
     ids = [c.get("id") for c in cards if c.get("id")]
     for repeated in sorted({i for i in ids if ids.count(i) > 1}):
         problems.append("card id %s is used by more than one card, so the "
                         "results cannot be kept apart" % repeated)
     if problems:
-        return {"problems": problems, "compared": 0, "reused": 0}
+        return {"problems": problems, "warnings": [], "compared": 0,
+                "reused": 0}
     if text is None:
         return {"problems": ["the record %s cannot be read at commit %s"
                              % (record, commit[:7] or "(none)")],
-                "compared": 0, "reused": 0}
+                "warnings": [], "compared": 0, "reused": 0}
     lines = text.splitlines()
     saved = _read_results(find_meaning_file(page))
     results = dict(saved)
@@ -327,13 +439,20 @@ def check(page: Union[str, Path],
         seen = {}
         for token in NUMBER.findall(words):
             seen.setdefault(_number_key(token), token)
+        unmatched = []
         for key, token in seen.items():
-            if key not in known:
-                problems.append(
-                    "card %s: changed number: the card says %s; its cited "
-                    "lines (%s) do not hold it" % (
-                        label, token, card["lines"]))
-        digest = _entry_hash(words, cited)
+            if key in known:
+                continue
+            if _is_small_integer(key):
+                unmatched.append({"number": key, "written": token})
+                continue
+            problems.append(
+                "card %s: changed number: the card says %s; its cited "
+                "lines (%s) do not hold it" % (label, token, card["lines"]))
+        cited_numbers = {n for n, _ in cited}
+        context = [{"line": n, "text": t} for n, t in enumerate(lines, 1)
+                   if n not in cited_numbers and t.strip()]
+        digest = _entry_hash(words, cited, context)
         entry = saved.get(label)
         if isinstance(entry, dict) and entry.get("hash") == digest \
                 and _valid_losses(entry.get("losses")):
@@ -342,11 +461,16 @@ def check(page: Union[str, Path],
         else:
             due.append({"id": label, "hash": digest, "card_words": words,
                         "record_lines": [{"line": n, "text": t}
-                                         for n, t in cited]})
+                                         for n, t in cited],
+                        "record_numbers": sorted(known),
+                        "unmatched_numbers": unmatched,
+                        "other_record_lines": context})
     if due:
         message = json.dumps(
-            {"cards": [{k: d[k] for k in ("id", "card_words", "record_lines")}
-                       for d in due]}, indent=1, ensure_ascii=False)
+            {"cards": [{k: d[k] for k in (
+                "id", "card_words", "record_lines", "record_numbers",
+                "unmatched_numbers", "other_record_lines")} for d in due]},
+            indent=1, ensure_ascii=False)
         try:
             answer = _parse_answer((runner or run_claude)(message),
                                    [d["id"] for d in due])
@@ -356,10 +480,11 @@ def check(page: Union[str, Path],
         for item in due:
             if item["id"] in answer:
                 answer_ids.append(item["id"])
-                losses_by_id[item["id"]] = answer[item["id"]]
+                kept = _finish_losses(answer[item["id"]], item)
+                losses_by_id[item["id"]] = kept
                 results[item["id"]] = {
                     "hash": item["hash"], "model": MEANING_MODEL,
-                    "losses": answer[item["id"]]}
+                    "losses": kept}
         _write_results(find_meaning_file(page), results)
     for position, card in enumerate(stored.get("cards", []), start=1):
         label = card.get("id") or "#%d" % position
@@ -367,6 +492,7 @@ def check(page: Union[str, Path],
             if loss["kind"] == "changed_number" and _already_counted(
                     loss, label, problems):
                 continue
-            problems.append(_loss_sentence(label, loss))
-    return {"problems": problems, "compared": len(answer_ids) + reused,
-            "reused": reused}
+            (warnings if _holds_line(loss) else problems).append(
+                _loss_sentence(label, loss))
+    return {"problems": problems, "warnings": warnings,
+            "compared": len(answer_ids) + reused, "reused": reused}
