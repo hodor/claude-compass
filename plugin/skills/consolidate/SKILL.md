@@ -53,7 +53,7 @@ For each pair of non-escalated lessons, judge overlap:
 - Same `category` AND `area` AND >=2 shared tags AND summaries semantically equivalent
 - OR: bodies say the same rule with different phrasing
 
-A lesson body changes only through a reviewed proposal. This holds for every body change in steps 3 and 4 and for any body change a drift report (`.compass/archive/drift/DRIFT-*.md`) prompts. Write the proposal as one file under `.compass/tmp/proposals/`, one entry per lesson with the old text, the new text, the evidence (the overlapping lines, or the drift finding) and a checkbox. Send it through `compass review <proposal file> --title "Apply these lesson edits?"`. On `not configured`, ask through `AskUserQuestion`, one entry per call. A ticked box applies that entry; an unticked box leaves the lesson as it is; a note beside an entry revises it.
+A lesson body changes only through a reviewed proposal. This holds for every body change in steps 3 and 4 and for any body change a drift report (`.compass/archive/drift/DRIFT-*.md`) prompts. Write the proposal as one file under `.compass/tmp/proposals/`, one entry per lesson with the old text, the new text, the evidence (the overlapping lines, or the drift finding) and a checkbox. Make its page through the `web-review` skill and send both through `compass review <proposal file> <proposal page> --title "Apply these lesson edits?"`. On `not configured`, ask through `AskUserQuestion`, one entry per call. A ticked box applies that entry; an unticked box leaves the lesson as it is; a note beside an entry revises it.
 
 Draft one entry per matching pair, then send the proposal and, for each ticked merge:
 
@@ -174,7 +174,7 @@ While proposing, also flag tag-vocabulary repairs (synonyms to one canonical for
 
 One section per proposed domain: the folder to create, the files that move into it (exact `compass move` invocations), the one index line that replaces their N lines, and the reason. Domains are the human's knowledge's shape - only his approval moves files. Without approval this pass is read-only.
 
-With a review surface configured, write the proposal as a draft document under `.compass/tmp/proposals/`, opening with a Mermaid picture of the folders before and after and a "You decide" callout, with one checkbox per proposed folder. Send it through the review rule in the pipeline rules (`compass review <proposal file> --title "Approve these domains?"`); nothing is asked here. A ticked box approves that folder, an unticked box leaves its files flat, and a note beside a folder revises that folder's section.
+With a review surface configured, write the proposal as a draft document under `.compass/tmp/proposals/`, opening with a Mermaid picture of the folders before and after and a "You decide" callout, with one checkbox per proposed folder. Send it through the review rule in the pipeline rules (`compass review <proposal file> <proposal page> --title "Approve these domains?"`, the page made first through the `web-review` skill); nothing is asked here. A ticked box approves that folder, an unticked box leaves its files flat, and a note beside a folder revises that folder's section.
 
 Without a review surface, ask for approval through `AskUserQuestion`, exactly one question per call, one domain block per question, in order: "Create the `<domain>` domain and move these files?". The recommended option comes first, labelled "(Recommended)"; each option is one short line saying what choosing it does; "Other" stays open for free text:
 

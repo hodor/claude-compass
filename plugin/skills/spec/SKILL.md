@@ -98,7 +98,7 @@ Before presenting, spawn a reviewer sub-agent on the cheap model tier with exact
 
 ### 7. Present for approval
 
-With a review surface configured, the spec file goes through the review rule in the pipeline rules (`compass review <spec file> --title "Approve this spec?"`) and nothing is shown or asked here: the file opens with its picture and "You decide" callout, any guess marked inline where it sits.
+With a review surface configured, the spec file goes through the review rule in the pipeline rules (`compass review <spec file> <spec page> --title "Approve this spec?"`, the page made first through the `web-review` skill) and nothing is shown or asked here: the file opens with its picture and "You decide" callout, any guess marked inline where it sits.
 
 Without a review surface, show the Problem and Desired Outcome as they will be saved, his sentences with any guess bracketed inline where it sits; no summary, no counts, no section list; after "needs changes", only the lines that changed. Then ask through `AskUserQuestion`, exactly one question per call: "Approve this spec?". The recommended option comes first, labelled "(Recommended)"; each option is one short line saying what choosing it does; "Other" stays open for free text:
 
