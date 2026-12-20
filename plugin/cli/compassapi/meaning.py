@@ -412,7 +412,8 @@ def check(page: Union[str, Path],
     stored = decklib.read_stored_cards(page)
     record, commit = stored.get("record", ""), stored.get("commit", "")
     root = _project_root_of(Path(page), record)
-    text = decklib._run_git(root, ["show", "%s:%s" % (commit, record)]) \
+    folder, name = decklib._file_repo(root, record) if record else (root, "")
+    text = decklib._run_git(folder, ["show", "%s:%s" % (commit, name)]) \
         if commit and record else None
     problems, warnings = [], []
     cards = stored.get("cards", [])

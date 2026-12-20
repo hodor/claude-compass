@@ -55,6 +55,7 @@ the pack or a draft entry cannot be written. Never exits 2.
 
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +63,7 @@ from pathlib import Path
 
 import convlib
 import convmine
+import repolib
 import vaultlib
 
 USAGE = (
@@ -373,6 +375,31 @@ def _parse_gate_args(args):
     return options, None
 
 
+def _own_vault(repo):
+    """The vault folder when it is a git repository of its own, nested in the
+    project's work tree, else None: the project's git commands then miss its
+    files."""
+    vault = Path(repo) / ".compass"
+    if not vault.is_dir():
+        return None
+    top, outer = repolib.top_of(vault), repolib.top_of(repo)
+    if top is None or (outer is not None and os.path.normcase(os.path.realpath(top))
+                       == os.path.normcase(os.path.realpath(outer))):
+        return None
+    return vault
+
+
+def _listed(command, folder):
+    """`(lines, error)` of a git command run in `folder`: stdout lines
+    stripped, or one line naming why git failed. Raises OSError when git
+    cannot be started."""
+    done = subprocess.run(command, cwd=str(folder), capture_output=True, text=True)
+    if done.returncode != 0:
+        detail = (done.stderr or "").strip().splitlines()
+        return None, detail[0] if detail else f"git exited {done.returncode}"
+    return [line.strip() for line in done.stdout.splitlines() if line.strip()], None
+
+
 def _changed_files(repo, ref):
     """`(paths, error)` for the files changed since REF inside `repo`, each
     once: what `git diff --name-only --relative REF` reports, then the
@@ -380,26 +407,33 @@ def _changed_files(repo, ref):
     checked too. Paths are relative to `repo`, the folder holding the vault,
     the spelling the store's globs use. A ref git cannot resolve is an error
     naming the ref in one line. A range `A..B` names committed changes
-    only, so it reads no untracked file."""
+    only, so it reads no untracked file.
+
+    A vault that is a repository of its own is read in that repository, its
+    paths prefixed `.compass/`. REF names a commit of the project, so the
+    vault's changes are those since REF when the vault knows it, else those
+    not yet committed."""
     paths = []
     commands = [["git", "diff", "--name-only", "--relative", ref]]
     if ".." not in ref:
         commands.append(["git", "ls-files", "--others", "--exclude-standard"])
-    for command in commands:
-        try:
-            done = subprocess.run(
-                command, cwd=str(repo), capture_output=True, text=True,
-            )
-        except OSError as exc:
-            return None, f"cannot run git in {repo}: {exc}"
-        if done.returncode != 0:
-            detail = (done.stderr or "").strip().splitlines()
-            reason = detail[0] if detail else f"git exited {done.returncode}"
-            return None, f"cannot read changed files for {ref}: {reason}"
-        for line in done.stdout.splitlines():
-            path = line.strip()
-            if path and path not in paths:
-                paths.append(path)
+    try:
+        for command in commands:
+            lines, error = _listed(command, repo)
+            if lines is None:
+                return None, f"cannot read changed files for {ref}: {error}"
+            paths.extend(path for path in lines if path not in paths)
+        vault = _own_vault(repo)
+        for command in commands if vault is not None else ():
+            lines, error = _listed(command, vault)
+            if lines is None and command[1] == "diff":
+                lines, error = _listed(command[:-1] + ["HEAD"], vault)
+            for line in lines or []:
+                path = f".compass/{line}"
+                if path not in paths:
+                    paths.append(path)
+    except OSError as exc:
+        return None, f"cannot run git in {repo}: {exc}"
     return paths, None
 
 
@@ -524,13 +558,18 @@ def _run_enforce(args):
     if args:
         paths = [convlib.normalize_path(path, repo) for path in args[1:]]
     else:
-        listed = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-            cwd=str(repo), capture_output=True, text=True,
-        )
-        if listed.returncode != 0:
+        command = ["git", "ls-files", "--cached", "--others", "--exclude-standard"]
+        try:
+            lines, _reason = _listed(command, repo)
+            vault = _own_vault(repo)
+            vault_lines, _reason2 = _listed(command, vault) if vault else ([], None)
+        except OSError:
+            lines = None
+        if lines is None:
             return _error("cannot list the project's files with git ls-files")
-        paths = sorted(line for line in listed.stdout.splitlines() if line)
+        found = set(lines)
+        found.update(f".compass/{line}" for line in vault_lines or [])
+        paths = sorted(found)
     failed = False
     for entry in entries:
         if entry["status"] != "active" or entry["tier"] != "mechanical":

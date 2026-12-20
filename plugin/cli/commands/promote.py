@@ -20,6 +20,7 @@ correction row carrying the same id (see `commands/sizing.py`).
 import datetime
 import subprocess
 import sys
+from pathlib import Path
 
 import vaultlib
 from commands import sizing
@@ -52,20 +53,24 @@ def _resolve(vault_root, target):
 
 
 def git_mv(repo, src, dest):
-    """Move `src` to `dest` with `git mv` inside `repo`, preserving history.
+    """Move `src` to `dest` with `git mv` in the repository that holds `src`,
+    preserving history. Relative paths are taken from `repo`; git runs in
+    `src`'s own folder, so a vault repository nested in the project moves its
+    own files.
 
     Returns True on success, False when git is unavailable or refuses the
-    move (e.g. the path is untracked or `repo` is not a repository); callers
+    move (e.g. the path is untracked or `src` is in no repository); callers
     fall back to a plain filesystem rename. Shared by `promote` and
     `make-unit`.
     """
+    source = Path(repo) / src
     try:
         result = subprocess.run(
-            ["git", "mv", str(src), str(dest)],
-            cwd=str(repo), capture_output=True, text=True,
+            ["git", "mv", str(source), str(Path(repo) / dest)],
+            cwd=str(source.parent), capture_output=True, text=True,
         )
         return result.returncode == 0
-    except FileNotFoundError:
+    except OSError:
         return False
 
 

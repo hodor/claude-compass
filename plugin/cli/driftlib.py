@@ -12,6 +12,11 @@ the commit that added the citing document), diffs the cited path from that
 base to HEAD, and reports how the range fared: unchanged, changed-elsewhere,
 shifted, changed, moved, missing, unclassifiable or malformed.
 
+A citing document is asked about in the repository that holds it, which is
+the project's or a vault repository nested in the project. A base commit found
+in a nested vault repository is carried over to the project's last commit at
+or before its time, since the cited paths are the project's own.
+
 Git calls are batched: one `git blame` per citing document, one `git diff`
 per base commit covering every cited path, one `git log` per base commit that
 has deleted paths, and one long-lived `git cat-file --batch` for blob reads.
@@ -39,6 +44,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import repolib
 import vaultlib
 
 CLASSES = (
@@ -120,6 +126,48 @@ def _rev_parse(repo, rev):
     code, out = _git(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}")
     out = out.strip()
     return out if code == 0 and _SHA.match(out) else None
+
+
+def _own(repo, rel):
+    """`(top, name)` for the document `rel` of the project at `repo`: the
+    repository holding the document and the path git knows it by. A document
+    in no repository keeps the project and its own path."""
+    found = repolib.locate(os.path.join(repo, rel))
+    return found if found else (repo, rel)
+
+
+def _by_repository(repo, rels):
+    """Group the documents `rels` by the repository holding each: a list of
+    `(top, {name: rel})`."""
+    groups = {}
+    for rel in rels:
+        top, name = _own(repo, rel)
+        groups.setdefault(top, {})[name] = rel
+    return list(groups.items())
+
+
+def _same_directory(first, second):
+    return (os.path.normcase(os.path.realpath(first))
+            == os.path.normcase(os.path.realpath(second)))
+
+
+def _code_commit(repo, code_top, top, sha, carried):
+    """The commit of the project at `repo` (whose repository is at `code_top`)
+    that stands for `sha` of the repository at `top`: `sha` itself when they
+    are one repository, else the project's last commit at or before the time
+    of `sha`; None when there is none."""
+    if _same_directory(top, code_top):
+        return sha
+    key = (top, sha)
+    if key not in carried:
+        found = None
+        code, out = _git(top, "show", "-s", "--format=%ct", sha)
+        if code == 0 and out.strip().isdigit():
+            code, out = _git(repo, "rev-list", "-1", f"--before={out.strip()}", "HEAD")
+            out = out.strip()
+            found = out if code == 0 and _SHA.match(out) else None
+        carried[key] = found
+    return carried[key]
 
 
 def _top_level_entries(repo):
@@ -267,12 +315,15 @@ def _merge_ranges(numbers):
 
 
 def _blame_document(repo, rel, numbers):
+    """Map line number -> the commit that last changed it, in the repository
+    holding the document, for the committed lines among `numbers`."""
     spans = _merge_ranges(numbers)
     args = ["blame", "--porcelain"]
     if len(spans) <= _MAX_BLAME_RANGES:
         for first, last in spans:
             args += ["-L", f"{first},{last}"]
-    code, out = _git(repo, *args, "--", rel)
+    top, name = _own(repo, rel)
+    code, out = _git(top, *args, "--", name)
     if code != 0:
         return {}
     found = {}
@@ -284,8 +335,9 @@ def _blame_document(repo, rel, numbers):
 
 
 def _document_add_commit(repo, rel):
-    code, out = _git(repo, "log", "--follow", "--diff-filter=A",
-                     "--format=%H", "--", rel)
+    top, name = _own(repo, rel)
+    code, out = _git(top, "log", "--follow", "--diff-filter=A",
+                     "--format=%H", "--", name)
     if code != 0:
         return None
     for line in out.split("\n"):
@@ -297,16 +349,19 @@ def _document_add_commit(repo, rel):
 def _uncommitted_lines(repo, rels):
     """Map document -> set of line numbers that differ from HEAD."""
     changed = {}
-    for chunk in _chunks(rels):
-        code, out = _git(repo, "diff", "-U0", "--no-renames", "--no-color",
-                         "--no-ext-diff", "--no-textconv",
-                         "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", *chunk)
-        if code != 0:
-            continue
-        for rel, entry in _parse_diff(out).items():
-            lines = changed.setdefault(rel, set())
-            for _a, _b, start, count in entry["hunks"]:
-                lines.update(range(start, start + count))
+    for top, names in _by_repository(repo, rels):
+        for chunk in _chunks(sorted(names)):
+            code, out = _git(top, "diff", "-U0", "--no-renames", "--no-color",
+                             "--no-ext-diff", "--no-textconv",
+                             "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", *chunk)
+            if code != 0:
+                continue
+            for name, entry in _parse_diff(out).items():
+                if name not in names:
+                    continue
+                lines = changed.setdefault(names[name], set())
+                for _a, _b, start, count in entry["hunks"]:
+                    lines.update(range(start, start + count))
     return changed
 
 
@@ -320,20 +375,30 @@ def _resolve_bases(repo, refs, base_from, head, pool):
         return {}
     docs = sorted(wanted)
     bases = {}
+    code_top = repolib.top_of(repo) or repo
+    tops = {rel: _own(repo, rel)[0] for rel in docs}
+    carried = {}
+
+    def code_commit(rel, sha):
+        return _code_commit(repo, code_top, tops[rel], sha, carried)
+
     if base_from == "blame":
         for rel, found in zip(
             docs, pool.map(lambda r: _blame_document(repo, r, wanted[r]), docs)
         ):
             for number, sha in found.items():
-                bases[(rel, number)] = sha
+                base = code_commit(rel, sha)
+                if base is not None:
+                    bases[(rel, number)] = base
         return bases
     uncommitted = _uncommitted_lines(repo, docs)
     for rel, sha in zip(docs, pool.map(lambda r: _document_add_commit(repo, r), docs)):
-        if sha is None:
+        base = code_commit(rel, sha) if sha is not None else None
+        if base is None:
             continue
         for number in wanted[rel]:
             if number not in uncommitted.get(rel, ()):
-                bases[(rel, number)] = sha
+                bases[(rel, number)] = base
     return bases
 
 
@@ -655,7 +720,8 @@ def _blame_times(repo, rel, numbers):
     if len(spans) <= _MAX_BLAME_RANGES:
         for first, last in spans:
             args += ["-L", f"{first},{last}"]
-    code, out = _git(repo, *args, "--", rel)
+    top, name = _own(repo, rel)
+    code, out = _git(top, *args, "--", name)
     if code != 0:
         return {}
     shas, times, current = {}, {}, None
@@ -995,15 +1061,22 @@ def _rewrite_ref_line(line, fixes):
 
 
 def _dirty_documents(repo, rels):
-    """The documents among `rels` that differ from HEAD, staged or not, or
-    None when git cannot say."""
+    """The documents among `rels` that differ from HEAD, staged or not, in the
+    repository holding each, or None when git cannot say."""
     dirty = set()
-    for chunk in _chunks(rels):
-        code, out = _git(repo, "diff", "--name-only", "-z", "--no-renames",
-                         "--no-ext-diff", "--no-textconv", "HEAD", "--", *chunk)
-        if code != 0:
+    groups = {}
+    for rel in rels:
+        found = repolib.locate(os.path.join(repo, rel))
+        if found is None:
             return None
-        dirty.update(name for name in out.split("\0") if name)
+        groups.setdefault(found[0], {})[found[1]] = rel
+    for top, names in groups.items():
+        for chunk in _chunks(sorted(names)):
+            code, out = _git(top, "diff", "--name-only", "-z", "--no-renames",
+                             "--no-ext-diff", "--no-textconv", "HEAD", "--", *chunk)
+            if code != 0:
+                return None
+            dirty.update(names[name] for name in out.split("\0") if name in names)
     return dirty
 
 

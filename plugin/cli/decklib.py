@@ -1548,7 +1548,20 @@ def _project_root():
     if chosen:
         return Path(chosen)
     top = _run_git(Path.cwd(), ["rev-parse", "--show-toplevel"])
-    return Path(top.strip()) if top and top.strip() else Path.cwd()
+    if not (top and top.strip()):
+        return Path.cwd()
+    root = Path(top.strip())
+    if root.name == ".compass":
+        return root.parent
+    return root
+
+
+def _file_repo(root, relative):
+    """The folder and name to give git for a file of the project: the file's
+    own folder, so git answers from the repository holding the file, which is
+    the project's or a vault repository nested in it."""
+    path = Path(root) / relative
+    return path.parent, "./" + path.name
 
 
 def _record_path(root, record):
@@ -1568,13 +1581,14 @@ def _record_path(root, record):
 
 
 def _record_commit(root, relative):
-    dirty = _run_git(root, ["status", "--porcelain", "--", relative])
+    folder, name = _file_repo(root, relative)
+    dirty = _run_git(folder, ["status", "--porcelain", "--", name])
     if dirty is None:
         raise DeckError("record %s is not in a git repository" % relative)
     if dirty.strip():
         raise DeckError("record %s has changes that are not committed; "
                         "commit the record first" % relative)
-    commit = (_run_git(root, ["log", "-1", "--format=%H", "--", relative])
+    commit = (_run_git(folder, ["log", "-1", "--format=%H", "--", name])
               or "").strip()
     if not commit:
         raise DeckError("record %s is not committed" % relative)
@@ -2169,12 +2183,13 @@ def _read_since_cards(root, page_relative, since):
         raise DeckError("--since needs a commit, and it was empty")
     if since.startswith("-"):
         raise DeckError("--since takes a commit, not %s" % since)
-    resolved = (_run_git(root, ["rev-parse", "--verify", "--quiet",
-                                since + "^{commit}"]) or "").strip()
+    folder, name = _file_repo(root, page_relative)
+    resolved = (_run_git(folder, ["rev-parse", "--verify", "--quiet",
+                                  since + "^{commit}"]) or "").strip()
     if not resolved:
         raise DeckError("--since %s names no commit in this repository"
                         % since)
-    text = _run_git(root, ["show", "%s:%s" % (resolved, page_relative)])
+    text = _run_git(folder, ["show", "%s:%s" % (resolved, name)])
     if text is None:
         raise DeckError("no page %s at commit %s" % (page_relative, resolved))
     return resolved, _stored_in(
@@ -2371,12 +2386,13 @@ def _render_card_file(stored, name):
         raise DeckError("the cards cannot be written to %s: %s" % (name, exc))
 
 
-def _verified_commit(root, commit, name):
+def _verified_commit(root, record, commit, name):
     if not FULL_COMMIT.fullmatch(commit):
         raise DeckError("%s: commit %r is not a full commit hash"
                         % (name, commit))
-    found = (_run_git(root, ["rev-parse", "--verify", "--quiet",
-                             commit + "^{commit}"]) or "").strip()
+    folder, _ = _file_repo(root, record)
+    found = (_run_git(folder, ["rev-parse", "--verify", "--quiet",
+                               commit + "^{commit}"]) or "").strip()
     if found != commit:
         raise DeckError("%s: commit %s is not in this repository"
                         % (name, commit))
@@ -2384,7 +2400,8 @@ def _verified_commit(root, commit, name):
 
 
 def _record_lines_at(root, commit, record):
-    text = _run_git(root, ["show", "%s:%s" % (commit, record)])
+    folder, name = _file_repo(root, record)
+    text = _run_git(folder, ["show", "%s:%s" % (commit, name)])
     if text is None:
         raise DeckError("record %s does not exist at commit %s"
                         % (record, commit[:7]))
@@ -2426,11 +2443,12 @@ def build_page(cards_path, since=None):
             if not from_file:
                 raise
     if from_file:
-        commit = _verified_commit(root, doc["commit"], Path(cards_path).name)
+        commit = _verified_commit(root, record, doc["commit"],
+                                  Path(cards_path).name)
         record_lines = _record_lines_at(root, commit, record)
         rounds = doc["round"] - 1
         if since is None and "since" in doc:
-            since = _verified_commit(root, doc["since"],
+            since = _verified_commit(root, record, doc["since"],
                                      Path(cards_path).name)
     else:
         commit = _record_commit(root, record)
@@ -2528,8 +2546,8 @@ def card_file_problems(page):
     try:
         root = _root_of_page(page, doc["record"], name)
         record = _record_path(root, doc["record"])
-        commit = _verified_commit(root, doc["commit"], name)
-        since = (_verified_commit(root, doc["since"], name)
+        commit = _verified_commit(root, record, doc["commit"], name)
+        since = (_verified_commit(root, record, doc["since"], name)
                  if "since" in doc else None)
         composed = _compose(doc, root, record, commit,
                             _record_lines_at(root, commit, record), None,

@@ -330,9 +330,15 @@ def _in_progress_lines(identifier, tasks):
     return (own or named or [f"- {identifier}"])[:1]
 
 
+def _vault_git(root, *args):
+    """Stdout of a git command run in the vault folder, so git answers from the
+    repository holding the vault: the project's, or one nested in the vault."""
+    return _git(Path(root) / ".compass", *args)
+
+
 def _open_tasks(root, at=None):
     if at:
-        text = _git(root, "show", f"{at}:./.compass/active.md") or ""
+        text = _vault_git(root, "show", f"{at}:./active.md") or ""
     else:
         try:
             text = (root / ".compass" / "active.md").read_text(encoding="utf-8", errors="replace")
@@ -363,7 +369,7 @@ def _document_decisions(touched, root, at=None):
             if path.suffix.lower() != ".md":
                 continue
             if at:
-                text = _git(root, "show", f"{at}:./.compass/{inside.as_posix()}")
+                text = _vault_git(root, "show", f"{at}:./{inside.as_posix()}")
                 if text is None:
                     continue
             else:
@@ -415,7 +421,7 @@ def gather(root, transcript, at=None):
     touched = _safe([], _touched, transcript, root) if has_transcript else []
     answers = _safe([], sessionslib.question_answers, transcript) if has_transcript else []
     if at:
-        short = (_git(root, "rev-parse", "--short", at) or "").strip()
+        short = (_vault_git(root, "rev-parse", "--short", at) or "").strip()
         dirty, branch = [], [f"at {short or at}"]
     else:
         dirty, branch = _git_sections(root)
@@ -559,8 +565,10 @@ def render_handoff(state):
 
 
 def _resolve_commit(root, ref):
-    """The full hash of commit `ref`, or a UsageError naming it."""
-    full = None if ref.startswith("-") else _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    """The full hash of commit `ref` in the repository holding the vault, or a
+    UsageError naming it."""
+    full = None if ref.startswith("-") else _vault_git(
+        root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     if not full or not full.strip():
         raise UsageError(f"unknown commit: {ref}")
     return full.strip()
