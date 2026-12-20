@@ -60,6 +60,7 @@ DEFAULT_ROSTER = {
     "validator": "strong",
     "reviewer": "strong",
     "debug": "strong",
+    "teacher": "strong",
     "builder": "balanced",
     "researcher": "balanced",
     "tester": "balanced",

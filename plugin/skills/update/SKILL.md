@@ -92,7 +92,7 @@ if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; 
 fi
 
 # Write the resolved model policy into the refreshed agents. Rewrites only the
-# model:/effort: frontmatter of the 13 Compass agent files, honoring the
+# model:/effort: frontmatter of the 14 Compass agent files, honoring the
 # project override in .compass/meta/models.yaml; any other file in
 # .claude/agents/ is user-authored and never touched.
 if command -v python3 >/dev/null 2>&1; then
