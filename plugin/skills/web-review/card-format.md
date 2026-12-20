@@ -11,6 +11,14 @@ The card file:
 - A page with no card file reads its list from the page; the next build writes the file.
 
 
+Card limits:
+
+- A headline has at most 25 words and one sentence.
+- A card holds at most 60 words below its headline: its paragraphs and its labelled parts. The words of a picture and of an answer widget do not count.
+- A page holds at most 12 cards. A document that needs more goes to the human as more than one review.
+- `deck check` and `deck build` refuse a page over a limit, name the card and the count, and the build leaves the earlier page in place. Make the idea simpler or split it into another card.
+
+
 Card options:
 
 - A card may list `options` for a pick between pictures, texts or videos: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. `id` is one word used once, `kind` is `picture`, `text` or `video`, `label` is optional. A card lists `choices` or `options`, not both; `recommended` may name an option id. The page draws the choice widget; the pick and a text field save like an answer. The card file holds one `option: {json}` line each.

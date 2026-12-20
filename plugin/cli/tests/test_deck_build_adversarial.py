@@ -56,6 +56,7 @@ from .test_deck_build import (  # noqa: F401  (project is a fixture)
     parse_page,
     pick_card,
     project,
+    raised_card_limit,
     read_cards,
     read_html,
     resolve_value,
@@ -119,6 +120,7 @@ def starting_page(tmp_path_factory):
 # ------------------------------------ slide list, guesses, the first slide
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_the_slide_list_needs_no_scrollbar_to_reach_slide_thirty(
         tmp_path_factory):
     """Adversarial where: the slide list is one `overflow-x: auto` strip of
@@ -197,6 +199,7 @@ def test_the_first_slide_holds_its_own_you_decide_block_apart_from_the_descripti
 # ------------------------------------------------------ id stability, rules
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_ids_hold_through_twenty_seeded_rounds_of_inserts_removals_reorders_and_edits(
         project):
     """Adversarial where: over many revisions a kept card changes its card id
@@ -426,6 +429,7 @@ def test_two_cards_with_identical_text_and_no_ids_get_two_ids_and_two_slides(
     assert check_page(project).code == 0
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_an_id_given_back_in_a_carried_used_ids_list_is_honoured_without_a_page(
         project):
     """Adversarial where: the retired ids travel only inside the page, so a
@@ -1074,6 +1078,7 @@ def test_every_colour_variable_the_note_layer_reads_is_defined_and_readable(
         starting_page["tree"]).replace("  ", " ")
 
 
+@pytest.mark.usefixtures("raised_card_limit")
 def test_two_hundred_cards_build_in_seconds_into_a_page_of_sane_size(
         project):
     """Adversarial where: the builder or the check is quadratic in the card

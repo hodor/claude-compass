@@ -1,0 +1,50 @@
+[
+ {
+  "id": "q-open",
+  "headline": "Does each bed plan open where expected?",
+  "text": [
+   "In a sample garden with no review_editor line, print the spring bed plan. It should open in your browser, with every bed shown.",
+   "Set the planner to --editor sketch and print a plan: it should open in the sketch view. Set it to --editor web and print one more: it should open in your browser again.",
+   "In a sample garden whose settings hold review_editor: sketch, run /compass:update and print a plan. It should open in your browser, and the Open button in the plan header should open the same bed list in the sketch view.",
+   "Read the setup step once. The question Where should bed plans open? should list your browser first, marked Recommended."
+  ],
+  "part": "question"
+ },
+ {
+  "id": "q-rule",
+  "headline": "Should the frost paragraph stay in place?",
+  "text": [
+   "Read the paragraph Warn before a frost night in the garden care rules. It tells the planner to send each bed that needs cover as a reminder and a picture.",
+   "Works means keep it active. Then the next bed that needs cover should reach you as its reminder and its picture."
+  ],
+  "part": "question"
+ },
+ {
+  "id": "q-band",
+  "headline": "Does the working band stay visible on every bed view and stop when done?",
+  "text": [
+   "After a press of Water now, move between bed views. The working band should show on every view.",
+   "When the sprinkler reports done, the band should stop."
+  ],
+  "part": "question"
+ },
+ {
+  "id": "q-mark",
+  "headline": "Is each untested bed marked Waiting on you, never guess?",
+  "text": [
+   "Open a plan that holds a bed with no soil test. Beside it you should see the Waiting on you icon and those three words.",
+   "The word guess should appear nowhere on that plan at all."
+  ],
+  "part": "question"
+ },
+ {
+  "id": "q-research",
+  "headline": "Do the three research answers hold up on a careful read?",
+  "text": [
+   "Seed list format: Markdown wins the fixed pass rule over a spreadsheet, with fewer lines per edit. Read the answer and its numbers.",
+   "Growth chart: the pick rule takes the smallest candidate that passes, a plain SVG line chart with no library. Read the answer and the six candidates.",
+   "Past plans: to learn what last season's plan said, the planner runs git log and grep on the plan's .cards.md file, never on its HTML. Read the result below."
+  ],
+  "part": "question"
+ }
+]

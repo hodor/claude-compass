@@ -1,0 +1,60 @@
+{
+  "note": "Sample card lists used to measure how plain review-page cards read. Each page file is the card list of one sample review page.",
+  "pages": [
+    {
+      "file": "pages/PLAN-012-a-bed-plan-prints-as-one-sheet.json",
+      "record": ".compass/plans/beds/PLAN-012-a-bed-plan-prints-as-one-sheet.md",
+      "page": ".compass/plans/beds/PLAN-012-a-bed-plan-prints-as-one-sheet.html",
+      "commit": "b07eb20b847bc8c6a4efabd42c6d207804792939",
+      "cards": 14
+    },
+    {
+      "file": "pages/PLAN-013-reminders-on-the-phone.json",
+      "record": ".compass/plans/beds/PLAN-013-watering-reminders-on-the-phone.md",
+      "page": ".compass/plans/beds/PLAN-013-watering-reminders-on-the-phone.html",
+      "commit": "4d70459fc78a512e8dc29e401bcb7fe5e03fa1ed",
+      "cards": 49
+    },
+    {
+      "file": "pages/PLAN-013-rev-2.json",
+      "record": ".compass/plans/beds/PLAN-013-watering-reminders-on-the-phone.md",
+      "page": ".compass/plans/beds/PLAN-013-watering-reminders-on-the-phone.html",
+      "commit": "110a8f9b00ee18c09d5931038dca2de11ba8cb12",
+      "cards": 27,
+      "page_commit": "768c8cc6"
+    },
+    {
+      "file": "pages/PLAN-013-stage-2-checks.json",
+      "record": ".compass/plans/beds/PLAN-013-stage-2-checks.md",
+      "page": ".compass/plans/beds/PLAN-013-stage-2-checks.html",
+      "commit": "d66d3e35b570126cf12d0cd80bf4b29b335c6fc1",
+      "cards": 10
+    },
+    {
+      "file": "pages/SPEC-021-the-planner-reads-one-shared-seed-list.json",
+      "record": ".compass/specs/planner/SPEC-021-the-planner-reads-one-shared-seed-list.md",
+      "page": ".compass/specs/planner/SPEC-021-the-planner-reads-one-shared-seed-list.html",
+      "commit": "0b42aa14834936cca02d42aff6a5e80a6fbc9b05",
+      "cards": 7
+    },
+    {
+      "file": "pages/card-picture-judging.json",
+      "record": "seed-packet-cards.md",
+      "page": "seed-packet-cards.html",
+      "commit": "49808655ba291135cf663c797d75e77190ae98fe",
+      "cards": 13
+    }
+  ],
+  "sets": {
+    "originals.json": {
+      "page": ".compass/plans/beds/PLAN-013-stage-2-checks.html",
+      "commit": "d66d3e35b570126cf12d0cd80bf4b29b335c6fc1",
+      "what": "five question cards as first written"
+    },
+    "rewrites.json": {
+      "page": ".compass/plans/beds/PLAN-013-stage-2-checks.html",
+      "commit": "d66d3e35b570126cf12d0cd80bf4b29b335c6fc1",
+      "what": "the same five questions rewritten in plain words"
+    }
+  }
+}
