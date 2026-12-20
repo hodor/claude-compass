@@ -400,6 +400,22 @@ def _listed(command, folder):
     return [line.strip() for line in done.stdout.splitlines() if line.strip()], None
 
 
+def _vault_range_command(repo, vault, ref):
+    """The git command listing the files of the vault repository changed in the
+    project range REF (`A..B` or `A...B`, either end empty for HEAD): each end
+    is the vault's last commit at or before the time of that end. None when
+    the vault has no commit at the end B; an end A with no commit at or before
+    it lists every file of B, as the vault then held nothing."""
+    start, dots, end = re.match(r"^(.*?)(\.\.\.?)(.*)$", ref).groups()
+    last = repolib.commit_beside(repo, vault, end or "HEAD")
+    if last is None:
+        return None
+    first = repolib.commit_beside(repo, vault, start or "HEAD")
+    if first is None:
+        return ["git", "ls-tree", "-r", "--name-only", last]
+    return ["git", "diff", "--name-only", "--relative", f"{first}{dots}{last}"]
+
+
 def _changed_files(repo, ref):
     """`(paths, error)` for the files changed since REF inside `repo`, each
     once: what `git diff --name-only --relative REF` reports, then the
@@ -410,9 +426,10 @@ def _changed_files(repo, ref):
     only, so it reads no untracked file.
 
     A vault that is a repository of its own is read in that repository, its
-    paths prefixed `.compass/`. REF names a commit of the project, so the
-    vault's changes are those since REF when the vault knows it, else those
-    not yet committed."""
+    paths prefixed `.compass/`. For a single REF, a commit of the project, the
+    vault's changes are those since REF when the vault knows it, else those not
+    yet committed. For a range, both ends map by time to the vault's commits
+    and the vault's changes are the committed ones between them."""
     paths = []
     commands = [["git", "diff", "--name-only", "--relative", ref]]
     if ".." not in ref:
@@ -424,9 +441,12 @@ def _changed_files(repo, ref):
                 return None, f"cannot read changed files for {ref}: {error}"
             paths.extend(path for path in lines if path not in paths)
         vault = _own_vault(repo)
+        if vault is not None and ".." in ref:
+            mapped = _vault_range_command(repo, vault, ref)
+            commands = [mapped] if mapped else []
         for command in commands if vault is not None else ():
             lines, error = _listed(command, vault)
-            if lines is None and command[1] == "diff":
+            if lines is None and command[1] == "diff" and ".." not in ref:
                 lines, error = _listed(command[:-1] + ["HEAD"], vault)
             for line in lines or []:
                 path = f".compass/{line}"

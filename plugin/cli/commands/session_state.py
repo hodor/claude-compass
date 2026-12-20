@@ -48,6 +48,7 @@ from pathlib import Path
 
 import convlib
 import decisionslib
+import repolib
 import sessionslib
 import vaultlib
 
@@ -566,9 +567,15 @@ def render_handoff(state):
 
 def _resolve_commit(root, ref):
     """The full hash of commit `ref` in the repository holding the vault, or a
-    UsageError naming it."""
+    UsageError naming it. A vault that is a repository of its own takes a
+    commit of the vault, or a commit of the project, which stands for the
+    vault's last commit at or before the time of that commit."""
+    vault = Path(root) / ".compass"
     full = None if ref.startswith("-") else _vault_git(
         root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if (not full or not full.strip()) and not ref.startswith("-") and vault.is_dir():
+        if not repolib.same_repository(root, vault):
+            full = repolib.commit_beside(root, vault, ref)
     if not full or not full.strip():
         raise UsageError(f"unknown commit: {ref}")
     return full.strip()
