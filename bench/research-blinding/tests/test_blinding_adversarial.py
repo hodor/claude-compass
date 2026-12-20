@@ -416,6 +416,8 @@ def test_the_hidden_brief_built_from_the_real_vault_names_no_spec_plan_or_task(a
     vault carries a wikilink to a spec, a task id or a plan name, so the hidden arm is
     told what the plan is built on."""
     run_arms = load("run_arms")
+    if not (os.environ.get(run_arms.AXES_CONFIG_ENV) or (REPO_ROOT / run_arms.AXES_CONFIG_DEFAULT).is_file()):
+        pytest.skip("no axis configuration for the repository's own research plans")
     axis = next(a for a in run_arms.load_axes([axis_id], REPO_ROOT))
     hidden = run_arms.build_brief(axis, "hidden")
     for marker in ("[[", "SPEC-", "TASK-", "PLAN-", "ADR-", "D-0"):
