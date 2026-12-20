@@ -9,7 +9,7 @@ This is the install's acceptance check: `plugin.yaml`, automatic step registrati
 - [ ] `.compass/meta/plugin.yaml` exists with `name`, `version`, `source`, `installed_at`.
 - [ ] Hooks registered in `.claude/settings.json` (a bare `.claude/hooks/hooks.json` is not enough).
 - [ ] `.claude/cli/` has a module for every command `maincli.py` declares.
-- [ ] `.claude/agents/` has 13 Compass agents.
+- [ ] `.claude/agents/` has 14 Compass agents.
 - [ ] `.claude/skills/` populated.
 - [ ] `.compass/meta/lessons-catalog.yaml` exists.
 

@@ -97,7 +97,7 @@ if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; 
 fi
 
 # Write the resolved model policy into the copied agents. Rewrites only the
-# model:/effort: frontmatter of the 13 Compass agent files; any other file in
+# model:/effort: frontmatter of the 14 Compass agent files; any other file in
 # .claude/agents/ is user-authored and never touched. --dir is explicit because
 # the default target resolves through the .compass vault, which step 3 has not
 # created yet.
@@ -108,7 +108,7 @@ elif command -v python >/dev/null 2>&1; then
 fi
 ```
 
-Run as one Bash call. Verify 13 agents, 4 rules files, and that `.claude/cli/compass` exists. If the plugin can't be found, ask the human for the path.
+Run as one Bash call. Verify 14 agents, 4 rules files, and that `.claude/cli/compass` exists. If the plugin can't be found, ask the human for the path.
 
 After this, the project is self-contained - anyone who clones gets agents, skills, and rules without installing the plugin.
 
@@ -385,7 +385,7 @@ List the conventions hook registration and the generated conventions index among
 New project / Existing project with N existing documents
 
 ### Installed
-- [x] 13 agents copied to .claude/agents/
+- [x] 14 agents copied to .claude/agents/
 - [x] 4 rules files copied to .claude/rules/
 - [x] .compass/ vault scaffolded
 - [x] git repository with a first commit

@@ -28,7 +28,7 @@ class RosterTests(unittest.TestCase):
         by_tier = {}
         for agent, tier in modelslib.DEFAULT_ROSTER.items():
             by_tier.setdefault(tier, set()).add(agent)
-        self.assertEqual(by_tier["strong"], {"planner", "validator", "reviewer", "debug"})
+        self.assertEqual(by_tier["strong"], {"planner", "validator", "reviewer", "debug", "teacher"})
         self.assertEqual(by_tier["balanced"], {
             "builder", "researcher", "tester",
             "vault-analyzer", "codebase-analyzer", "pattern-finder",
@@ -38,10 +38,11 @@ class RosterTests(unittest.TestCase):
             "vault-locator", "codebase-locator", "pr-describe", "index-summary",
         })
 
-    def test_agent_files_are_the_13_known_agents(self):
-        self.assertEqual(len(modelslib.AGENT_FILES), 13)
+    def test_agent_files_are_the_14_known_agents(self):
+        self.assertEqual(len(modelslib.AGENT_FILES), 14)
         self.assertNotIn("index-summary.md", modelslib.AGENT_FILES)
         self.assertIn("planner.md", modelslib.AGENT_FILES)
+        self.assertIn("teacher.md", modelslib.AGENT_FILES)
         self.assertIn("vault-locator.md", modelslib.AGENT_FILES)
 
     def test_tier_effort_defaults(self):
