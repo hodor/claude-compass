@@ -34,7 +34,7 @@ Read: .compass/index.md  - what exists?
 Each response that ends in a question asks it through `AskUserQuestion`, one question per call, never batched.
 
 **A - No Compass:**
-> Compass isn't set up. Run `/compass:setup` (installs 13 agents, scaffolds `.compass/`, sets up hooks, proposes CLAUDE.md additions), then `/compass:vision` to capture the project goal and spec roadmap. Want me to run setup?
+> Compass isn't set up. Run `/compass:setup` (installs 14 agents with the teacher, scaffolds `.compass/`, hooks, CLAUDE.md additions), then `/compass:vision` to capture the project goal and spec roadmap. Want me to run setup?
 
 **B - Empty vault, no vision:**
 > Compass is set up. Run `/compass:vision` to capture the project goal and a spec roadmap before writing individual specs. Want to start?

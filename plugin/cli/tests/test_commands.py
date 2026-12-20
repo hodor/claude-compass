@@ -477,8 +477,8 @@ class ModelsTests(ModelCommandBase):
         code, out, _ = self.run_command(models, [])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        # Header plus the 13 agents plus the two detached job rows (index-summary, capture-worker).
-        self.assertEqual(len(lines), 16)
+        # Header plus the 14 agents plus the two detached job rows (index-summary, capture-worker).
+        self.assertEqual(len(lines), 17)
         self.assertIn("source", lines[0])
         for agent in modelslib.DEFAULT_ROSTER:
             self.assertTrue(any(line.startswith(agent) for line in lines[1:]), agent)

@@ -140,7 +140,7 @@
     ],
     "SubagentStop": [
       {
-        "matcher": "builder|compass:builder|tester|compass:tester|debug|compass:debug|validator|compass:validator|planner|compass:planner|researcher|compass:researcher|reviewer|compass:reviewer|spec-writer|compass:spec-writer|pr-describe|compass:pr-describe",
+        "matcher": "builder|compass:builder|tester|compass:tester|debug|compass:debug|validator|compass:validator|planner|compass:planner|researcher|compass:researcher|reviewer|compass:reviewer|spec-writer|compass:spec-writer|pr-describe|compass:pr-describe|teacher|compass:teacher",
         "hooks": [
           {
             "type": "command",

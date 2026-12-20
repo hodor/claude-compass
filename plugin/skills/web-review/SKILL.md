@@ -15,7 +15,7 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 
 1. Write the record first and commit it. The page cites the record's lines at that commit, so a later edit would move them.
 2. Spawn the `teacher` agent to write the card list and build the page; the agent that built the work never writes card text. The brief names by path the full record and every result document the page covers, never a summary, notes or excerpts; quotes exactly the human's own words that started the work, from his message or the plan's Goal and "Decisions from the review"; names the question he decides; and names `glossary.md` beside this skill and the project's `.compass/glossary.md` when it exists. The teacher writes the card list as JSON under `.compass/tmp/` and runs `compass deck build <cards.json>`, which writes the page and its card file `<record>.cards.md` beside the record and checks the page.
-3. Run `compass deck meaning <page>`. Send every loss it names back to the teacher with the record line.
+3. Run `compass deck check <page> --meaning`. Send every loss it names back to the teacher with the record line.
 4. Read the page against its record. The page shows only what its record holds; a claim the record lacks goes into the record first.
 5. Check it: `compass deck check <page>`. Fix every problem line. Explain each code name or shorthand the warnings list, because the human reads the page cold.
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.

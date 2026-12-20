@@ -1,6 +1,6 @@
 """`compass models` - the full resolved model/effort roster.
 
-Prints one row per roster entry (the 13 agents plus the detached
+Prints one row per roster entry (the 14 agents plus the detached
 `index-summary` job) and any extra agent named in the project override, with
 a source column showing which precedence rung won: built-in, project, or env.
 Warnings go to stderr; exit 0 always.

@@ -73,14 +73,14 @@ class PageTeacherBriefTest(unittest.TestCase):
         self.assertIn("`.compass/glossary.md`", two)
 
     def test_the_meaning_check_runs_after_the_page_is_built_and_sends_each_loss_back(self):
-        """Adversarial where: `deck meaning` is named before the page exists,
+        """Adversarial where: `--meaning` is named before the page exists,
         or a loss it names is reported instead of going back to the teacher."""
         body = making_a_page()
         three = step(body, 3)
-        self.assertIn("compass deck meaning <page>", three)
+        self.assertIn("compass deck check <page> --meaning", three)
         self.assertRegex(three, r"back to the teacher with the record line")
-        self.assertLess(body.index("compass deck build"), body.index("compass deck meaning"))
-        self.assertLess(body.index("compass deck meaning"), body.index("compass review <record>"))
+        self.assertLess(body.index("compass deck build"), body.index("--meaning"))
+        self.assertLess(body.index("--meaning"), body.index("compass review <record>"))
 
     def test_a_revised_page_after_a_send_is_written_by_the_teacher_from_the_notes_and_the_record(self):
         """Adversarial where: the round steps rebuild the page with no teacher,

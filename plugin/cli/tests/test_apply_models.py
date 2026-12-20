@@ -230,8 +230,8 @@ class ApplyModelsRunTests(unittest.TestCase):
         _, agents = self._project()
         code, out, _ = self._run(["--dir", str(agents)])
         self.assertEqual(code, 0)
-        # 13 known files, 4 present in the fixture.
-        self.assertIn("9 absent", out)
+        # 14 known files, 4 present in the fixture.
+        self.assertIn("10 absent", out)
         self.assertFalse((agents / "builder.md").exists())
 
     def test_malformed_agent_file_skipped_with_warning(self):

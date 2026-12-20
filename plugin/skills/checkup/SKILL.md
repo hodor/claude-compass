@@ -18,7 +18,7 @@ Run `compass doctor` first. Its six checks are install-drift checks - whether th
 
 ### 2. Agents
 
-Doctor's `agents` and `CLI completeness` rows (Install, above) already confirm `.claude/agents/` is present, non-empty, and that every command the CLI declares has a module. This section goes further: it names all 13 Compass agents - `builder`, `codebase-analyzer`, `codebase-locator`, `debug`, `pattern-finder`, `planner`, `pr-describe`, `researcher`, `reviewer`, `tester`, `validator`, `vault-analyzer`, `vault-locator` - and validates each individually.
+Doctor's `agents` and `CLI completeness` rows (Install, above) already confirm `.claude/agents/` is present, non-empty, and that every command the CLI declares has a module. This section goes further: it names all 14 Compass agents - `builder`, `codebase-analyzer`, `codebase-locator`, `debug`, `pattern-finder`, `planner`, `pr-describe`, `researcher`, `reviewer`, `teacher`, `tester`, `validator`, `vault-analyzer`, `vault-locator` - and validates each individually.
 
 For each agent: valid YAML frontmatter, `name` and `description` present, `maxTurns` present (warn if missing). Validate `model:`/`effort:` against the resolved policy: run `compass models` and compare each agent's frontmatter to its roster row (an agent resolving to `inherit` carries no `model:` line at all). A mismatch means the install predates the policy or `.compass/meta/models.yaml` changed since the last apply; the fix is `compass apply-models`. Report missing agents, agents with invalid frontmatter, agents that may be outdated.
 
@@ -75,12 +75,12 @@ Uncommitted vault files (handoffs, specs, plans) are invisible to other sessions
 - [x] automatic step registration: PostToolUse, Stop, SubagentStop all registered
 - [ ] automatic step registration (TeammateIdle): not registered (WARN)
 - [x] CLI completeness: 24 commands, all modules present
-- [x] agents: 13 present
+- [x] agents: 14 present
 - [x] skills: 19 present
 - [x] lessons-catalog.yaml: present
 
 ### Agents
-- [x] 13/13 agents installed
+- [x] 14/14 agents installed
 - [ ] builder.md missing `maxTurns` (WARN)
 - [ ] vault-locator.md has `model: sonnet`, table resolves haiku - run `compass apply-models` (WARN)
 

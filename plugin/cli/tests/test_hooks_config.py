@@ -27,7 +27,7 @@ HOOKS_JSON = (
 )
 
 SUBAGENTSTOP_AGENT_NAMES = (
-    "builder|tester|debug|validator|planner|researcher|reviewer|spec-writer|pr-describe"
+    "builder|tester|debug|validator|planner|researcher|reviewer|spec-writer|pr-describe|teacher"
 )
 
 
