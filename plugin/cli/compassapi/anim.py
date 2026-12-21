@@ -3,8 +3,9 @@
 Each function returns text to put in a page: the working band, a card moving
 in, the Compass character in its three looks, and four moving pictures for a
 card (steps that light up, a before and an after, bars that grow, small
-pieces moved by the reader). The band and the character are read from the
-files the review layer ships, so a page and the layer animate the same way.
+pieces moved by the reader). The band is read from the review layer's
+notes.js and the character's three looks from character_looks.json, so a
+page and the layer animate the same way.
 Every animation stops under the reader's `prefers-reduced-motion` setting and
 shows its final state.
 """
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 LAYER_DIR = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review"
-CHARACTER_FILE = LAYER_DIR / "character.js"
+CHARACTER_FILE = Path(__file__).resolve().with_name("character_looks.json")
 NOTES_FILE = LAYER_DIR / "notes.js"
 
 SVG_NS = "http://www.w3.org/2000/svg"
@@ -40,10 +41,6 @@ CHARACTER_CSS = (
     ".cn-character-art .cn-still{display:inline}}"
 )
 
-_STRING = re.compile(r'("(?:[^"\\]|\\.)*")')
-_BARE_KEY = re.compile(r"([{,]\s*)([A-Za-z_]\w*)\s*:")
-_TRAILING_COMMA = re.compile(r",(\s*[\]}])")
-_FREEZE = re.compile(r"^Object\.freeze\((.*)\)$", re.DOTALL)
 _SAFE_COLOR = re.compile(
     r"#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[A-Za-z]+")
 _CSS_WIDE = ("inherit", "initial", "unset", "revert", "revert-layer")
@@ -51,50 +48,18 @@ _BAND_RULE = re.compile(r'^\s*"((?:\.cn-band|@keyframes cn-sweep)[^"]*)",?\s*$',
                         re.MULTILINE)
 
 
-def _statement(source: str, name: str) -> str:
-    """The text between `const <name> =` and the `;` that ends it, skipping
-    any `;` inside a string."""
-    match = re.search(r"\bconst\s+%s\s*=\s*" % re.escape(name), source)
-    if not match:
-        raise ValueError(f"{CHARACTER_FILE.name} defines no {name}")
-    start = match.end()
-    quote = None
-    skip = False
-    for index in range(start, len(source)):
-        char = source[index]
-        if skip:
-            skip = False
-        elif quote:
-            if char == "\\":
-                skip = True
-            elif char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == ";":
-            return source[start:index].strip()
-    raise ValueError(f"{CHARACTER_FILE.name}: {name} has no closing semicolon")
-
-
-def _literal(text: str) -> Any:
-    """A JavaScript data literal (bare keys, trailing commas) as Python."""
-    freeze = _FREEZE.match(text)
-    if freeze:
-        text = freeze.group(1)
-    parts = _STRING.split(text)
-    for index in range(0, len(parts), 2):
-        part = _BARE_KEY.sub(r'\1"\2":', parts[index])
-        parts[index] = _TRAILING_COMMA.sub(r"\1", part)
-    return json.loads("".join(parts))
-
-
 @functools.lru_cache(maxsize=1)
 def _character_data() -> Dict[str, Any]:
     """The figure's pixels, palette, motion and names, read from
-    `character.js`."""
-    source = CHARACTER_FILE.read_text(encoding="utf-8")
-    return {name: _literal(_statement(source, name))
-            for name in ("LOOKS", "NAMES", "ART")}
+    `character_looks.json`. Raises ValueError when the file lacks one."""
+    data = json.loads(CHARACTER_FILE.read_text(encoding="utf-8"))
+    missing = [name for name in ("looks", "names", "art")
+               if not isinstance(data, dict) or name not in data]
+    if missing:
+        raise ValueError(f"{CHARACTER_FILE.name} defines no "
+                         f"{', '.join(missing)}")
+    return {"LOOKS": data["looks"], "NAMES": data["names"],
+            "ART": data["art"]}
 
 
 def _number(value: float) -> str:
@@ -190,7 +155,7 @@ def character(look: str, size: int = 64) -> str:
     a sparkle twinkles) or "waiting" (an arm waves, the arrow wobbles, the
     brows lift, an exclamation mark blinks). `size` is the width and height
     in pixels. The figure is a 32 by 32 grid of rects read from
-    `character.js`; it carries its own `<style>`, so the SVG pastes into
+    `character_looks.json`; it carries its own `<style>`, so the SVG pastes into
     a page or saves as a file, and it holds still under
     `prefers-reduced-motion`. Raises ValueError for an unknown look or a
     `size` that is not a positive whole number.

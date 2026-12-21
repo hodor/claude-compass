@@ -44,9 +44,17 @@ describe("machine.js: the table in the file", () => {
     }
   });
 
-  it("marks every look and message as a placeholder in the data", () => {
-    assert.equal(M.placeholder_messages, true);
-    for (const look of Object.values(M.looks)) assert.equal(look.placeholder, true);
+  it("holds no placeholder flag and records every pair of looks as decided separate", () => {
+    const text = JSON.stringify(M);
+    assert.ok(!/placeholder/.test(text), "no placeholder flag is left in the table");
+    assert.equal(M.proposed_pairs, undefined);
+    assert.equal(M.decided_pairs.length, 5);
+    for (const pair of M.decided_pairs) {
+      assert.equal(pair.decision, "separate");
+      assert.equal(pair.looks.length, 2);
+      assert.notEqual(pair.looks[0], pair.looks[1]);
+      for (const id of pair.looks) assert.ok(M.looks[id], `${id} is a look of the table`);
+    }
   });
 
   it("says for each action whether a refused button is greyed or hidden", () => {
@@ -145,8 +153,6 @@ describe("machine.js: every event and state is sound", () => {
     assert.equal(new Set(items.map(([, i]) => i.message)).size, items.length, "messages are distinct");
     for (const [name, item] of items) {
       assert.ok(M.looks[item.look], `${name} look exists`);
-      assert.equal(M.looks[item.look].placeholder, true, `${name} look is marked a placeholder in the data`);
-      assert.ok(["working", "done", "waiting"].includes(M.looks[item.look].base), `${name} look base`);
       assert.ok(item.message.length > 0 && item.message.length <= 80, `${name} message length`);
     }
     assert.equal(Object.keys(M.looks).length, items.length, "no look is left over");

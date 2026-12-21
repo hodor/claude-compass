@@ -1,10 +1,13 @@
-"""Tests for `export_character.py`: the pixel data in the review pages'
-character.js is Pixel Buddy exactly as draw.py draws and animates it.
+"""Tests for `export_character.py`: the review pages' character.js holds the
+art of every state and event look exactly as draw.py draws it, and the deck
+pictures' three looks (plugin/cli/compassapi/character_looks.json) are Pixel
+Buddy exactly as draw.py draws and animates it.
 
-Adversarial themes: character.js edited by hand or left behind after draw.py
-changes; a frame of the arrow cut at the wrong cell or missing a heading; a
-heading order, a duration or a blink that differs from draw.py; a palette
-letter whose colour drifts; a rewrite that touches the code around the data.
+Adversarial themes: character.js or the deck file edited by hand or left behind
+after draw.py changes; a frame of the arrow cut at the wrong cell or missing a
+heading; a heading order, a duration or a blink that differs from draw.py; a
+palette letter whose colour drifts; a rewrite that touches the code around the
+data; a check that passes while one of the two files is stale.
 """
 
 import json
@@ -24,17 +27,8 @@ import export_character  # noqa: E402
 
 VARIANT = "pixel_buddy"
 SOURCE = export_character.CHARACTER_JS.read_text(encoding="utf-8")
-
-
-def shipped_art():
-    """The ART object of character.js, read as JSON without the exporter."""
-    match = re.search(r"const ART = (\{.*?\});\n\s*// ART end", SOURCE,
-                      re.DOTALL)
-    assert match, "character.js holds no ART statement"
-    return json.loads(match.group(1))
-
-
-ART = shipped_art()
+DECK = json.loads(export_character.DECK_JSON.read_text(encoding="utf-8"))
+ART = DECK["art"]
 
 
 def compose(look, heading):
@@ -59,6 +53,52 @@ def compose(look, heading):
 def test_character_js_holds_what_the_exporter_writes_today():
     assert export_character.written(SOURCE) == SOURCE, (
         "run python bench/compass-character/export_character.py")
+    assert SOURCE == export_character.preview_text()
+    assert export_character.main(["--check"]) == 0
+
+
+def test_the_deck_file_holds_what_the_exporter_writes_today():
+    text = export_character.DECK_JSON.read_text(encoding="utf-8")
+    assert text == export_character.deck_text()
+    assert DECK["looks"] == list(draw.LOOKS)
+    assert set(DECK["names"]) == set(draw.LOOKS)
+
+
+def test_character_js_draws_every_state_and_event_look_and_no_other():
+    art = export_character.looks_art()
+    assert set(art["looks"]) == set(draw.STATE_LOOKS)
+    assert len(art["looks"]) == 116
+    assert re.search(r"const ART = ", SOURCE)
+    assert "title: id" in SOURCE and "playEvent" in SOURCE
+
+
+def test_the_check_names_a_stale_character_js(monkeypatch, tmp_path, capsys):
+    stale = tmp_path / "character.js"
+    stale.write_text(SOURCE.replace('"grid": 32', '"grid": 16', 1),
+                     encoding="utf-8")
+    monkeypatch.setattr(export_character, "CHARACTER_JS", stale)
+    assert export_character.main(["--check"]) == 1
+    assert "character.js" in capsys.readouterr().out
+
+
+def test_the_check_names_a_stale_deck_file(monkeypatch, tmp_path, capsys):
+    stale = tmp_path / "character_looks.json"
+    stale.write_text(json.dumps(DECK), encoding="utf-8")
+    monkeypatch.setattr(export_character, "DECK_JSON", stale)
+    assert export_character.main(["--check"]) == 1
+    assert "character_looks.json" in capsys.readouterr().out
+
+
+def test_writing_brings_both_files_up_to_date(monkeypatch, tmp_path):
+    js, deck = tmp_path / "character.js", tmp_path / "character_looks.json"
+    js.write_text(SOURCE.replace('"grid": 32', '"grid": 16', 1),
+                  encoding="utf-8")
+    deck.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(export_character, "CHARACTER_JS", js)
+    monkeypatch.setattr(export_character, "DECK_JSON", deck)
+    assert export_character.main([]) == 0
+    assert js.read_text(encoding="utf-8") == SOURCE
+    assert deck.read_text(encoding="utf-8") == export_character.deck_text()
     assert export_character.main(["--check"]) == 0
 
 
@@ -135,7 +175,7 @@ def test_a_stale_art_block_is_rewritten_and_nothing_around_it_changes():
     before, block, after = export_character._split(SOURCE)
     assert block.startswith("  // ART begin\n  const ART = {")
     assert block.endswith("};\n  // ART end\n")
-    assert "function create" in after and "const LOOKS" in before
+    assert "function create" in after and "const LOOKS" in after
 
 
 def test_an_arrow_pixel_outside_its_disc_is_refused(monkeypatch):
