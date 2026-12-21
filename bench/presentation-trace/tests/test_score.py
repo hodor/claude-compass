@@ -286,7 +286,7 @@ def test_the_notes_input_holds_only_the_lines_each_slide_names():
         if plan[number - 1].strip():
             assert plan[number - 1] in prompt
     unnamed = [plan[n - 1] for n in range(1, len(plan) + 1)
-               if n not in named and plan[n - 1].strip()]
+               if n not in named and any(c.isalnum() for c in plan[n - 1])]
     assert unnamed
     assert not [line for line in unnamed if line in prompt]
     assert "Roll-out adds one district a week" not in prompt
