@@ -99,7 +99,7 @@ def test_the_review_bar_shows_the_built_page_with_its_note_layer(session):
     holds a page other than the one `compass deck build` wrote, or the note
     layer never boots in it."""
     session.open_bar()
-    assert session.browser.eval("document.title") == rb.TITLE
+    assert session.browser.eval("document.title").endswith(f" - {rb.TITLE}")
     text = session.frame_eval("D.body.innerText")
     assert "You decide where the garden planner places tall plants." in text
     assert rb.FINDING_V1 in session.frame_eval("D.body.innerHTML")
