@@ -213,6 +213,8 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9e
 .top .ask { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; background: none; border: 0;
   color: #e6e9ef; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top .spacer { flex: 1 1 0; }
+.top .project { flex: 0 0 auto; margin: 0; padding: 2px 8px; border: 1px solid #3a4558; border-radius: 4px;
+  color: #cfd6e2; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .deck-nav { display: flex; align-items: center; gap: 4px; }
 .deck-nav[hidden] { display: none; }
 .deck-nav .deck-count { color: #aab3c2; font-size: 12px; white-space: nowrap; }
@@ -1546,7 +1548,7 @@ def _state_line(finished, working, activity, following):
     return "open", STATE_WORDS["open"], None
 
 
-def bar_html(question, documents, finished=False, working=False, activity=None, following=None):
+def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1559,6 +1561,9 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     and None when it reports no work. `following` is, for a closed review whose
     human asked for changes, `{"url": None}` while the next version is being
     prepared and `{"url": <route of its bar>}` once it exists; None otherwise.
+    `project` is the name of the project folder the review came from, or None:
+    it shows at the start of the top line and of the tab title, and never as a
+    path.
     Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
@@ -1588,10 +1593,14 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
             if state in ("working", "preparing") else "")
     layer_script, widget_names = widget_layer()
     types = html.escape(" ".join(widget_names), quote=True)
+    name = project.strip() if isinstance(project, str) else ""
+    origin = (f'<p class="project" title="Project folder: {html.escape(name)}">{html.escape(name)}</p>'
+              if name else "")
+    tab_title = f"{name} - {ask}" if name else ask
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
-            f'{band}<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
+            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
+            f'{band}<header class="top">{origin}{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
             f'{panels}<div hidden data-widget-types="{types}"></div>'
             f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
