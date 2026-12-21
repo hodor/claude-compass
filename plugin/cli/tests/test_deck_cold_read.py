@@ -571,7 +571,8 @@ def make_picture_card(card_id, headline, text, label=PICTURE_LABEL,
 
 PAGE_CARDS = [
     make_card("c-one", "First body sentence of one.", "First headline"),
-    make_picture_card("c-two", "Second headline", "Second body sentence."),
+    make_picture_card("c-two", "Second headline", "Second body sentence.",
+                      quote='"'),
     make_card("c-three", "Third body sentence of three.", "Third headline"),
 ]
 
@@ -592,15 +593,16 @@ def test_the_variants_are_named_and_each_one_turns_four_parts_on_or_off():
 
 
 def test_view_words_with_labels_and_text_are_the_words_the_reader_always_got():
-    card = PAGE_CARDS[1]
+    card = make_picture_card("c-q", "Quoted", "Body.", quote='"')
     assert coldread.view_card_words(card, text=True, labels=True) \
         == meaning.read_card_words(card)
     assert PICTURE_LABEL in meaning.read_card_words(card)
 
 
 def test_view_words_without_labels_leave_out_the_picture_labels_only():
-    words = coldread.view_card_words(PAGE_CARDS[1], text=True, labels=False)
-    assert "Second headline" in words and "Second body sentence." in words
+    card = make_picture_card("c-q", "Quoted", "Body.", quote='"')
+    words = coldread.view_card_words(card, text=True, labels=False)
+    assert "Quoted" in words and "Body." in words
     assert PICTURE_LABEL not in words
 
 

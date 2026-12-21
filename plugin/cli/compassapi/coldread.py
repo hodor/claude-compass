@@ -11,16 +11,30 @@ the rating of "could act", yes 2, partly 1, no 0. Results are kept beside the
 card file in `<name>.coldread.json` and reused while a card and the words file
 stay the same. `compass deck check <page> --cold-read [--words <file>]` runs
 it.
+
+A reader can also be given more of what the human sees. A view (see
+`VARIANTS`) switches four parts on or off: the card's text, the labels of its
+picture as words, the picture itself as an image rendered by a headless
+browser, and the page context (the page title, the card's place and the
+headlines of the page's cards). `read_card` takes the view as `variant`; the
+default view is the card's words alone.
 """
 
+import base64
 import hashlib
 import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import decklib
 import sessionslib
-from compassapi import meaning
+from compassapi import meaning, shot
 
 COLD_READ_MODEL = "haiku"
 PASS_MARK: Optional[int] = None
@@ -52,6 +66,37 @@ Answer with one JSON object and nothing else: {"meaning": "<your words>", \
 is [].
 """
 
+PAGE_NOTE = """\
+The message can also hold "The page:" between "His words:" and "The card:". \
+It names the page the card is on, the card's place on it and the headline of \
+every card of the page. He saw the page; read the card as he reads it there.
+"""
+
+PICTURE_NOTE = """\
+An image comes with the message: the card's picture, as he sees it. Take \
+what it shows as part of the card, and take the words inside it as words of \
+the card.
+"""
+
+# Each view switches four parts of the card on or off.
+VARIANTS: Dict[str, Dict[str, bool]] = {
+    "card": {"text": True, "labels": True, "picture": False, "page": False},
+    "context": {"text": True, "labels": True, "picture": False, "page": True},
+    "picture": {"text": True, "labels": False, "picture": True, "page": False},
+    "headline-picture": {"text": False, "labels": False, "picture": True,
+                         "page": False},
+    "full": {"text": True, "labels": False, "picture": True, "page": True},
+}
+
+DEFAULT_PICTURE_SIZE: Tuple[int, int] = (700, 400)
+PICTURE_BACKGROUND = "#12161c"
+VIEW_BOX = re.compile(
+    r"""viewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+"""
+    r"""([\d.]+)\s*["']""")
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
+               ".jpeg": "image/jpeg", ".gif": "image/gif",
+               ".webp": "image/webp"}
+
 
 class ColdReadError(Exception):
     """The reader could not be run or its answer is not the expected form;
@@ -79,9 +124,157 @@ def find_default_words_file(record: str) -> Path:
         Path(record).stem + ".md")
 
 
-def run_claude(user_text: str) -> str:
-    """Run the blind reader on the message and return its answer text."""
-    return meaning.run_claude(user_text, COLD_READ_MODEL, SYSTEM_PROMPT)
+def system_prompt_for(variant: str) -> str:
+    """The system prompt of a view: the base prompt, then a note for each of
+    the page context and the picture image the view carries. Raises
+    ValueError for a name that is not in `VARIANTS`."""
+    if variant not in VARIANTS:
+        raise ValueError("unknown view %r; the views are %s" % (
+            variant, ", ".join(VARIANTS)))
+    prompt = SYSTEM_PROMPT
+    if VARIANTS[variant]["page"]:
+        prompt += "\n" + PAGE_NOTE
+    if VARIANTS[variant]["picture"]:
+        prompt += "\n" + PICTURE_NOTE
+    return prompt
+
+
+def _stream_command(model: str, system_prompt: str) -> List[str]:
+    return meaning.build_claude_command(model, system_prompt) + [
+        "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose"]
+
+
+def _image_block(image: Path) -> Dict[str, Any]:
+    kind = IMAGE_TYPES.get(Path(image).suffix.lower(), "image/png")
+    try:
+        data = Path(image).read_bytes()
+    except OSError as exc:
+        raise meaning.MeaningError("the picture image could not be read: %s"
+                                   % exc)
+    return {"type": "image", "source": {
+        "type": "base64", "media_type": kind,
+        "data": base64.b64encode(data).decode("ascii")}}
+
+
+def _result_text(stdout: str) -> str:
+    """The answer of a streamed run: the text of its last `result` line."""
+    found = None
+    for line in stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("type") == "result":
+            found = item
+    if found is None:
+        raise meaning.MeaningError("the model gave no result")
+    text = found.get("result")
+    if found.get("is_error") or not isinstance(text, str):
+        raise meaning.MeaningError("the model failed: %s" % (text or "no text"))
+    return text
+
+
+def _run_with_image(user_text: str, image: Path, model: str,
+                    system_prompt: str) -> str:
+    """Run the blind model on the message and the image, started from a new
+    empty folder outside the project, and return its answer text."""
+    block = _image_block(image)
+    argv = _stream_command(model, system_prompt)
+    sent = {"type": "user", "message": {"role": "user", "content": [
+        block, {"type": "text", "text": user_text}]}}
+    folder = tempfile.mkdtemp(prefix="compass-coldread-")
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("CLAUDE_PROJECT_DIR", "GIT_"))}
+        try:
+            done = subprocess.run(
+                argv, input=json.dumps(sent) + "\n", cwd=folder, env=env,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=meaning.TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise meaning.MeaningError(
+                "the model did not answer within %d seconds"
+                % meaning.TIMEOUT_SECONDS)
+        except OSError as exc:
+            raise meaning.MeaningError("the model could not start: %s" % exc)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip().splitlines()
+        raise meaning.MeaningError("the model failed (exit %d)%s" % (
+            done.returncode, ": " + detail[-1] if detail else ""))
+    return _result_text(done.stdout)
+
+
+def run_claude(user_text: str, image: Union[str, Path, None] = None,
+               model: Optional[str] = None,
+               system_prompt: Optional[str] = None) -> str:
+    """Run the blind reader on the message and return its answer text. With
+    an image the message and the image go in as one streamed user message.
+    `model` and `system_prompt` default to `COLD_READ_MODEL` and
+    `SYSTEM_PROMPT`."""
+    model = model or COLD_READ_MODEL
+    system_prompt = system_prompt or SYSTEM_PROMPT
+    if image is None:
+        return meaning.run_claude(user_text, model, system_prompt)
+    return _run_with_image(user_text, Path(image), model, system_prompt)
+
+
+def view_card_words(card: Dict[str, Any], text: bool = True,
+                    labels: bool = True) -> str:
+    """The words of a card a view shows: its headline always, its text and
+    options when `text`, the labels of its picture when `labels`."""
+    shown = dict(card)
+    if not labels:
+        shown["picture"] = ""
+    if not text:
+        shown["text"] = []
+        shown["options"] = []
+    return meaning.read_card_words(shown)
+
+
+def describe_page(title: str, cards: Sequence[Dict[str, Any]],
+                  index: int) -> str:
+    """The page context of the card at `index`: the page title, the card's
+    place and part, and the headline of every card in order."""
+    card = cards[index]
+    place = "This is card %d of %d on the page" % (index + 1, len(cards))
+    if card.get("part"):
+        place += ', part "%s"' % card["part"]
+    lines = ["Page: %s" % title, place + ".",
+             "Headlines of the page's cards, in order:"]
+    for number, other in enumerate(cards, start=1):
+        mark = "  <- this card" if number == index + 1 else ""
+        lines.append("%d. %s%s" % (number, other.get("headline", ""), mark))
+    return "\n".join(lines)
+
+
+def render_picture(card: Dict[str, Any],
+                   out: Union[str, Path]) -> Optional[Path]:
+    """Render a card's picture to the PNG `out` with the shared headless
+    browser, on the page's own background and at the size of its view box.
+    Returns `out`, or None when the card has no picture (no browser starts)."""
+    picture = card.get("picture") or ""
+    if "<svg" not in picture:
+        return None
+    found = VIEW_BOX.search(picture)
+    width, height = (math.ceil(float(found.group(1))),
+                     math.ceil(float(found.group(2)))) if found \
+        else DEFAULT_PICTURE_SIZE
+    page = ('<!doctype html><meta charset="utf-8"><style>html,body{margin:0;'
+            'background:%s}svg{display:block;width:%dpx;height:%dpx}</style>'
+            '%s' % (PICTURE_BACKGROUND, width, height, picture))
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix="compass-picture-")
+    try:
+        source = Path(folder) / "picture.html"
+        source.write_text(page, encoding="utf-8")
+        shot.take(str(source), out, width=width, height=height, wait_ms=100)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return out
 
 
 def _hash_text(*parts: str) -> str:
@@ -93,10 +286,15 @@ def _squash_spaces(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def build_message(words: str, card_words: str) -> str:
-    """The one message the reader gets: his words and the card's words."""
-    return "His words:\n%s\n\nThe card:\n%s\n" % (words.strip(),
-                                                  card_words.strip())
+def build_message(words: str, card_words: str,
+                  page: Optional[str] = None) -> str:
+    """The one message the reader gets: his words, the page context when a
+    view carries it, and the card's words."""
+    parts = ["His words:\n%s" % words.strip()]
+    if page:
+        parts.append("The page:\n%s" % page.strip())
+    parts.append("The card:\n%s" % card_words.strip())
+    return "\n\n".join(parts) + "\n"
 
 
 def _parse_answer(text: str, card_words: str) -> Dict[str, Any]:
@@ -137,17 +335,43 @@ def _parse_answer(text: str, card_words: str) -> Dict[str, Any]:
 
 
 def read_card(card: Dict[str, Any], words: str,
-              runner: Optional[Callable[[str], str]] = None
-              ) -> Dict[str, Any]:
-    """Read one card as the human would, from his words and the card alone.
-    Returns `{understand, could_act, score, unclear}`; raises ColdReadError
-    when the reader fails or answers in the wrong form."""
-    card_words = meaning.read_card_words(card)
+              runner: Optional[Callable[..., str]] = None,
+              variant: str = "card", page_title: str = "",
+              page_cards: Optional[Sequence[Dict[str, Any]]] = None,
+              index: int = 0,
+              image: Union[str, Path, None] = None) -> Dict[str, Any]:
+    """Read one card as the human would, from his words and the view the
+    `variant` names (the card's words alone by default). A view with page
+    context needs `page_title`, `page_cards` and the card's `index` among
+    them; a view with the picture needs `image`. Returns `{understand,
+    could_act, score, unclear}`; raises ColdReadError when the reader fails,
+    answers in the wrong form, or lacks a part its view needs.
+
+    `runner(message, **extra)` returns the answer text. `extra` is empty for
+    the default view, and otherwise holds `system_prompt` (the view's prompt)
+    and, with a picture, `image`."""
+    prompt = system_prompt_for(variant)
+    spec = VARIANTS[variant]
+    if spec["picture"] and image is None:
+        raise ColdReadError("the %s view needs the card's picture as an "
+                            "image, and none was given" % variant)
+    if spec["page"] and not page_cards:
+        raise ColdReadError("the %s view needs the page's cards, and none "
+                            "were given" % variant)
+    shown = view_card_words(card, text=spec["text"], labels=spec["labels"])
+    page = describe_page(page_title, page_cards, index) if spec["page"] \
+        else None
+    extra: Dict[str, Any] = {}
+    if prompt != SYSTEM_PROMPT:
+        extra["system_prompt"] = prompt
+    if spec["picture"]:
+        extra["image"] = image
     try:
-        answer = (runner or run_claude)(build_message(words, card_words))
+        answer = (runner or run_claude)(build_message(words, shown, page),
+                                        **extra)
     except meaning.MeaningError as exc:
         raise ColdReadError(str(exc))
-    return _parse_answer(answer, card_words)
+    return _parse_answer(answer, meaning.read_card_words(card))
 
 
 def _read_results(path: Path) -> Dict[str, Any]:
