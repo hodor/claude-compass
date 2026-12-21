@@ -15,4 +15,5 @@ Modules:
 - meaning: Meaning check: compare each card of a review page with the record lines it cites.
 - privacy: Privacy guard: find private information in text, a staged diff, or commits about to be pushed.
 - shot: Page screenshots from one shared headless browser.
+- tokens: Token reading: every request of a project's Claude Code sessions, counted once, with exact tokens and list-price cost.
 """

@@ -82,7 +82,6 @@ from pathlib import Path
 import cachelib
 import sensorlib
 import sessionslib
-import vaultlib
 
 USAGE = """\
 usage: compass cache [--all-compass] [--days N] [--json] [--save [FILE]] [--compare FILE]
@@ -305,15 +304,6 @@ def _cost(request):
             + WEIGHT_CREATE * (creation - hour) + WEIGHT_CREATE_1H * hour)
 
 
-def _transcripts(folder):
-    """The top-level `*.jsonl` files of a transcript folder; none when the
-    folder is missing or not a folder."""
-    try:
-        return sorted(p for p in folder.glob("*.jsonl") if p.is_file())
-    except OSError:
-        return []
-
-
 def _started(path):
     return _when(cachelib.session_summary(path).started_at)
 
@@ -426,7 +416,7 @@ def _read_project(tally, folders, vault, cutoff):
     """Fold one project's transcript folders and loop ledgers into `tally`."""
     sessions = []
     in_window = []
-    for path in [p for folder in folders for p in _transcripts(folder)]:
+    for path in [p for folder in folders for p in sessionslib.top_level_transcripts(folder)]:
         started = _started(path)
         if started is None or started < cutoff:
             continue
@@ -442,72 +432,13 @@ def _read_project(tally, folders, vault, cutoff):
     _read_loops(tally, vault)
 
 
-def _first_cwd(folder):
-    """The first `cwd` recorded in a transcript folder's top-level files."""
-    for path in _transcripts(folder):
-        try:
-            for record in sessionslib.records(path):
-                cwd = record.get("cwd")
-                if isinstance(cwd, str) and cwd:
-                    return cwd
-        except (OSError, ValueError):
-            continue
-    return None
-
-
-def _project_of(start, honor_env=False):
-    """(transcript folder, vault) of the project whose vault is the nearest
-    `.compass/` at or above `start`, read from its main checkout; raises
-    FileNotFoundError when there is none."""
-    found = vaultlib.find_vault_root(start, honor_env=honor_env)
-    main = sessionslib.main_checkout(found.parent)
-    vault = main / ".compass"
-    return sessionslib.transcripts_dir(main), vault if vault.is_dir() else found
-
-
-def _vault_projects():
-    """([transcript folders], vault) of every project whose vault lies at or
-    above the first recorded cwd of a transcript folder, that cwd being an
-    existing directory. A project's folders are those of its root and of the
-    subfolders sessions started in; folders recording one cwd count once."""
-    root = sessionslib.config_dir() / "projects"
-    try:
-        folders = sorted(p for p in root.iterdir() if p.is_dir())
-    except OSError:
-        return []
-    projects = {}
-    seen = set()
-    for folder in folders:
-        cwd = _first_cwd(folder)
-        if cwd is None:
-            continue
-        try:
-            if not Path(cwd).is_dir():
-                continue
-            _, vault = _project_of(cwd)
-            vault_key, cwd_key = vault.resolve(), Path(cwd).resolve()
-        except (OSError, ValueError, FileNotFoundError):
-            continue
-        if cwd_key in seen:
-            continue
-        seen.add(cwd_key)
-        projects.setdefault(vault_key, (vault, []))[1].append(folder)
-    return [(group, vault) for vault, group in projects.values()]
-
-
-def _this_project():
-    """([transcript folder], vault) of the project holding the working directory."""
-    folder, vault = _project_of(None, honor_env=True)
-    return [folder], vault
-
-
 def collect(options, cutoff):
     """The report object for the options and window start."""
     tally = _Tally()
     if options["all"]:
-        projects = _vault_projects()
+        projects = sessionslib.vault_projects()
     else:
-        projects = [_this_project()]
+        projects = [sessionslib.this_project()]
     for folders, vault in projects:
         _read_project(tally, folders, vault, cutoff)
     reads = sorted(tally.first_reads)
