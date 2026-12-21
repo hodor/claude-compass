@@ -261,7 +261,13 @@ def http_request(port, method, path, body=None, headers=None, host="auto", origi
         if method == "POST":
             conn.putheader("Content-Type", "application/json")
             conn.putheader("Content-Length", str(len(data)))
-        conn.endheaders(data)
+        conn.endheaders()
+        try:
+            conn.send(data)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # A service that refuses a body by its Content-Length answers and
+            # closes before reading it; its answer is already on the socket.
+            pass
         response = conn.getresponse()
         return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
     finally:
