@@ -153,7 +153,7 @@ self_update.merge_settings('.', '.claude/hooks/hooks.json')
 print('Hooks registered in .claude/settings.json')"
 ```
 
-Re-running this is idempotent: it replaces only the hook groups Compass registers (commands the manifest ships or that run `.claude/cli/compass`) and leaves everything else in `settings.json` untouched, apart from the one key below.
+Re-running this is idempotent: it replaces only the hooks Compass registers (commands the manifest ships, or a `.claude/cli/compass <subcommand> --hook` command an earlier version registered) and leaves every other hook, matcher group and key in `settings.json` as written and in place, apart from the one key below. A project hook inside a group that also holds Compass hooks stays in that group. When nothing changes, the file keeps its exact bytes.
 
 The same merge sets `includeGitInstructions: false` when `settings.json` lacks the key. Claude Code then leaves its git snapshot (the branch, `git status` and recent commits) and its built-in commit and pull-request instructions out of each session and subagent start; the snapshot changes between sessions, so leaving it out lets the next session reuse the cached start. Compass's own commit rules live in the `methodology` skill and the builder agent, and the agents that need git state run git themselves. A project that wants the snapshot sets the key to `true`; the merge never changes a value already there. The first session after the key appears rewrites the cache once.
 
