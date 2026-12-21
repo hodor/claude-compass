@@ -215,6 +215,7 @@ LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
 WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
 CHARACTER_FILE = LAYER_FILE.with_name("character.js")
+MACHINE_FILE = reviewlib.MACHINE_FILE
 COMPASS_SCRIPT = Path(__file__).resolve().parent / "compass"
 MARKDOWN_EDITORS = ("obsidian", "vscode", "cursor", "system")
 LAUNCHES_OFF = "launches are off in this service; stop it with compass review --serve --stop, then open the review again"
@@ -942,9 +943,14 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the review's documents cannot be placed")
         document = located[1][index][1]
         try:
+            reviewlib.load_machine(MACHINE_FILE)
+        except reviewlib.MachineError as error:
+            raise Refusal(500, f"the review state list cannot be used: {error}") from error
+        try:
             page_bytes = Path(document).read_bytes()
             page_text = page_bytes.decode("utf-8", errors="replace")
-            layer = "\n".join(path.read_text(encoding="utf-8") for path in (LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
+            layer = "\n".join(path.read_text(encoding="utf-8")
+                              for path in (MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)
@@ -1691,11 +1697,11 @@ class Service:
 def list_code_files():
     """The files a running service is stale without: this module, the review
     library, the launch guard, the process helper, the review surfaces it
-    imports and the three layer files."""
+    imports and the four layer files."""
     here = Path(__file__).resolve()
     surfaces = [Path(module.__file__).resolve() for module in (web, obsidian, vscode)]
     return [here, here.with_name("reviewlib.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
-            *surfaces, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
+            *surfaces, MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
 
 
 def read_code_signature(paths):

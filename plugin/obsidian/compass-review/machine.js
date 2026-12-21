@@ -1,0 +1,424 @@
+// The review state list: every part of a review, its states, the events that move it, the
+// actions each state allows, the reason for each action it refuses, and the look and message of
+// each state and event. The pages and the command line read this one table.
+//
+// The table is one strict JSON object between the MACHINE begin and MACHINE end lines;
+// plugin/cli/reviewlib.py `load_machine()` and the Obsidian host read the same text.
+//
+//   parts      id -> { label, read, picker, initial, states }. `read` is "files" for a part held in
+//              the review's files, "live" for a part held in service memory, page memory or the
+//              agent's turn, "mixed" when its states differ (each state carries its own `read`).
+//              `picker` is false for a part that the character does not speak for.
+//   states     { id, part, label, read, live_in, quiet, final, look, message, allows, refusal,
+//              refusals, only_with, found_in }. `allows` lists the actions the state allows;
+//              every other action its part governs has a reason in `refusals[action]` or
+//              `refusal`. `quiet` marks a normal condition the character has nothing to add to.
+//              `only_with` names the states of another part this state can sit beside.
+//   events     { id, part, from, to, by, when, kind, look, message, found_in }. `to` is "=" for
+//              an event that leaves the state as it is; `kind` is "change", "refusal" or "keeps".
+//   actions    id -> { label, parts, when_refused }: the parts whose state decides whether it is
+//              allowed; `when_refused` is "greyed" (shown off, with the reason beside it) or
+//              "hidden" (an action that does not apply in this review).
+//   looks      id -> { base, placeholder }: the look of a state or event; `base` is the shipped
+//              look of character.js that is drawn for it.
+//   placeholder_messages  true while the words of states and events are proposals.
+//   priority   the states the character can show, loudest first; the first one present in a
+//              combination of part states is the one shown. `rest` is the last of them.
+//
+//   problems(machine) -> [text]  the broken references, missing reasons and repeated names
+//   shown(combo)      -> "part.state" | null   the state shown for { part: state }
+//   can(action, combo) -> { ok, reason, by }   whether the action is allowed beside these states
+//   error             -> text | null   the problems of the table in this file
+
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.CompassMachine = api;
+})(typeof self !== "undefined" ? self : this, function () {
+  // MACHINE begin
+  const MACHINE = {
+   "version": 1,
+   "placeholder_messages": true,
+   "placeholders": "Every look id and every message in this table is a placeholder for the looks and words the human chooses.",
+   "parts": {
+    "lifecycle": {"label": "The review", "read": "files", "picker": true, "initial": "requested", "states": ["requested", "open", "part_answered", "all_answered", "closed", "withdrawn", "replaced"]},
+    "send": {"label": "One send round", "read": "mixed", "picker": true, "initial": "idle", "states": ["idle", "sending", "refused", "saved_waiting", "saved_unheard", "taken", "working", "stopped", "done", "touring", "stranded"]},
+    "agent": {"label": "The agent's side", "read": "live", "picker": true, "initial": "listening", "states": ["listening", "not_listening", "busy", "session_gone", "ended"]},
+    "connection": {"label": "Page, service and address", "read": "live", "picker": true, "initial": "connected", "states": ["connected", "reconnecting", "service_down", "restarted", "other_port", "wrong_project"]},
+    "page": {"label": "The page layer", "read": "live", "picker": true, "initial": "idle", "states": ["idle", "writing", "stale", "reloading", "rebuilt", "offer_newer"]},
+    "tab": {"label": "Browser tabs of one review", "read": "live", "picker": true, "initial": "owner", "states": ["owner", "other_tab"]},
+    "verdict": {"label": "One document's answer", "read": "files", "picker": false, "initial": "unanswered", "states": ["unanswered", "approved", "changes"]},
+    "next": {"label": "The next version", "read": "files", "picker": false, "initial": "no_next", "states": ["no_next", "preparing", "next_ready"]}
+   },
+   "actions": {
+    "send": {"label": "Send to Compass", "parts": ["lifecycle", "send", "tab", "connection"], "when_refused": "greyed"},
+    "note": {"label": "Add or change a note", "parts": ["lifecycle", "tab"], "when_refused": "greyed"},
+    "approve": {"label": "Approve this document", "parts": ["lifecycle", "send", "tab", "verdict"], "when_refused": "greyed"},
+    "changes": {"label": "Needs changes", "parts": ["lifecycle", "send", "tab", "verdict"], "when_refused": "greyed"},
+    "finish": {"label": "Finish review", "parts": ["lifecycle", "send", "tab"], "when_refused": "greyed"},
+    "use_tab": {"label": "Use this tab", "parts": ["tab"], "when_refused": "hidden"}
+   },
+   "states": [
+    {"id": "requested", "part": "lifecycle", "label": "Asked for, no page open", "read": "files", "quiet": true, "final": false, "look": "ph_state_lifecycle_requested", "message": "Your review is ready to open.", "allows": ["send", "note", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "open", "part": "lifecycle", "label": "Open", "read": "files", "quiet": true, "final": false, "look": "ph_state_lifecycle_open", "message": "Waiting on you.", "allows": ["send", "note", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "part_answered", "part": "lifecycle", "label": "Some documents answered", "read": "files", "quiet": true, "final": false, "look": "ph_state_lifecycle_part_answered", "message": "Some documents are answered, others wait for you.", "allows": ["send", "note", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "all_answered", "part": "lifecycle", "label": "Every document answered", "read": "files", "quiet": true, "final": false, "look": "ph_state_lifecycle_all_answered", "message": "Every document is answered. You can still change an answer.", "allows": ["send", "note", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "closed", "part": "lifecycle", "label": "Finished", "read": "files", "quiet": false, "final": true, "look": "ph_state_lifecycle_closed", "message": "Review finished. Nothing more to do here.", "allows": [], "found_in": ["research-8", "run-4"], "refusal": "This review is finished."},
+    {"id": "withdrawn", "part": "lifecycle", "label": "Withdrawn", "read": "files", "quiet": false, "final": true, "look": "ph_state_lifecycle_withdrawn", "message": "Compass withdrew this review.", "allows": [], "found_in": ["research-8", "run-2"], "refusal": "This review was withdrawn."},
+    {"id": "replaced", "part": "lifecycle", "label": "Replaced by a newer review", "read": "files", "quiet": false, "final": true, "look": "ph_state_lifecycle_replaced", "message": "A newer review replaced this one.", "allows": [], "found_in": ["research-8", "run-2", "run-4"], "refusal": "A newer review replaced this one."},
+    {"id": "idle", "part": "send", "label": "No send", "read": "files", "quiet": true, "final": false, "look": "ph_state_send_idle", "message": "Nothing sent yet.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "sending", "part": "send", "label": "Sending", "read": "live", "quiet": false, "final": false, "look": "ph_state_send_sending", "message": "Sending your notes to Compass.", "allows": [], "found_in": ["research-8"], "live_in": "page memory", "refusal": "Your notes are on their way to Compass.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "refused", "part": "send", "label": "Send did not go", "read": "live", "quiet": false, "final": false, "look": "ph_state_send_refused", "message": "Not sent. Press Send to Compass again.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8", "run-1"], "live_in": "page memory", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "saved_waiting", "part": "send", "label": "Saved, a waiting command is there", "read": "files", "quiet": false, "final": false, "look": "ph_state_send_saved_waiting", "message": "Saved. Compass will pick it up soon.", "allows": [], "found_in": ["research-8", "run-1"], "refusal": "Compass has not picked up your send yet.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "saved_unheard", "part": "send", "label": "Saved, nobody listens", "read": "files", "quiet": false, "final": false, "look": "ph_state_send_saved_unheard", "message": "Saved. Compass is not listening.", "allows": ["finish"], "found_in": ["run-1", "decision-3"], "refusal": "Compass has not read your notes yet.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "taken", "part": "send", "label": "Picked up", "read": "files", "quiet": false, "final": false, "look": "ph_state_send_taken", "message": "Compass has your notes.", "allows": [], "found_in": ["research-8", "run-1", "run-2"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "working", "part": "send", "label": "Compass working", "read": "files", "quiet": false, "final": false, "look": "ph_state_send_working", "message": "Compass is working on your notes.", "allows": [], "found_in": ["research-8", "decision-4"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "stopped", "part": "send", "label": "Stopped without finishing", "read": "live", "quiet": false, "final": false, "look": "ph_state_send_stopped", "message": "Compass stopped before it finished.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["run-1"], "live_in": "agent turn", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "done", "part": "send", "label": "Done", "read": "files", "quiet": false, "final": false, "look": "ph_state_send_done", "message": "All done. Ready for your review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"]},
+    {"id": "touring", "part": "send", "label": "Touring the changes", "read": "live", "quiet": false, "final": false, "look": "ph_state_send_touring", "message": "Here is what changed.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"], "live_in": "page memory"},
+    {"id": "stranded", "part": "send", "label": "Send left without an answer", "read": "files", "quiet": false, "final": true, "look": "ph_state_send_stranded", "message": "This send got no answer because the review ended.", "allows": [], "found_in": ["run-1", "run-2"], "refusal": "The review ended before this send was answered.", "only_with": {"lifecycle": ["closed", "withdrawn", "replaced"]}},
+    {"id": "listening", "part": "agent", "label": "Listening", "read": "live", "quiet": false, "final": false, "look": "ph_state_agent_listening", "message": "Compass is listening.", "allows": [], "found_in": ["research-8", "decision-2"], "live_in": "agent turn", "only_with": {"lifecycle": ["requested", "open", "part_answered", "all_answered"]}},
+    {"id": "not_listening", "part": "agent", "label": "Not listening", "read": "live", "quiet": false, "final": false, "look": "ph_state_agent_not_listening", "message": "Compass is not listening.", "allows": [], "found_in": ["run-1", "decision-2"], "live_in": "agent turn", "only_with": {"lifecycle": ["requested", "open", "part_answered", "all_answered"]}},
+    {"id": "busy", "part": "agent", "label": "Busy with a send", "read": "live", "quiet": true, "final": false, "look": "ph_state_agent_busy", "message": "Claude Code is open and busy with your send.", "allows": [], "found_in": ["research-8", "decision-2"], "live_in": "agent turn"},
+    {"id": "session_gone", "part": "agent", "label": "Claude Code closed", "read": "live", "quiet": false, "final": false, "look": "ph_state_agent_session_gone", "message": "Claude Code is no longer open.", "allows": [], "found_in": ["run-1", "decision-2"], "live_in": "agent turn"},
+    {"id": "ended", "part": "agent", "label": "Waiting command ended with the review", "read": "live", "quiet": true, "final": true, "look": "ph_state_agent_ended", "message": "The waiting command ended with the review.", "allows": [], "found_in": ["research-8"], "live_in": "agent turn", "only_with": {"lifecycle": ["closed", "withdrawn", "replaced"]}},
+    {"id": "connected", "part": "connection", "label": "Connected", "read": "live", "quiet": true, "final": false, "look": "ph_state_connection_connected", "message": "Connected to the review service.", "allows": ["send"], "found_in": ["research-8"], "live_in": "service memory"},
+    {"id": "reconnecting", "part": "connection", "label": "Connection lost", "read": "live", "quiet": false, "final": false, "look": "ph_state_connection_reconnecting", "message": "Lost the review service. Trying again.", "allows": [], "found_in": ["research-8"], "live_in": "page memory", "refusal": "The page is not connected to the review service."},
+    {"id": "service_down", "part": "connection", "label": "Service stopped", "read": "live", "quiet": false, "final": false, "look": "ph_state_connection_service_down", "message": "The review service is not running.", "allows": [], "found_in": ["research-8", "run-2"], "live_in": "service memory", "refusal": "The review service is not running."},
+    {"id": "restarted", "part": "connection", "label": "Service restarted", "read": "live", "quiet": false, "final": false, "look": "ph_state_connection_restarted", "message": "The review service restarted. Your page is catching up.", "allows": [], "found_in": ["research-8", "run-1", "run-2"], "live_in": "service memory", "refusal": "The page is catching up with the restarted service."},
+    {"id": "other_port", "part": "connection", "label": "Service at another address", "read": "live", "quiet": false, "final": false, "look": "ph_state_connection_other_port", "message": "The review service moved to another address.", "allows": [], "found_in": ["research-8", "run-2"], "live_in": "service memory", "refusal": "The review service runs at another address."},
+    {"id": "wrong_project", "part": "connection", "label": "Address held by another project", "read": "live", "quiet": false, "final": false, "look": "ph_state_connection_wrong_project", "message": "Another project now holds this review address.", "allows": [], "found_in": ["research-8"], "live_in": "service memory", "refusal": "Another project holds the address of this review."},
+    {"id": "idle", "part": "page", "label": "Idle", "read": "live", "quiet": true, "final": false, "look": "ph_state_page_idle", "message": "Ready for your notes.", "allows": [], "found_in": ["research-8"], "live_in": "page memory"},
+    {"id": "writing", "part": "page", "label": "Writing a note", "read": "live", "quiet": true, "final": false, "look": "ph_state_page_writing", "message": "Saving your note.", "allows": [], "found_in": ["research-8"], "live_in": "page memory"},
+    {"id": "stale", "part": "page", "label": "Out of date", "read": "live", "quiet": false, "final": false, "look": "ph_state_page_stale", "message": "This page is out of date and will reload.", "allows": [], "found_in": ["research-8", "run-2"], "live_in": "service memory"},
+    {"id": "reloading", "part": "page", "label": "Reloading", "read": "live", "quiet": false, "final": false, "look": "ph_state_page_reloading", "message": "Reloading the page.", "allows": [], "found_in": ["research-8"], "live_in": "page memory"},
+    {"id": "rebuilt", "part": "page", "label": "Rebuilt page", "read": "live", "quiet": false, "final": false, "look": "ph_state_page_rebuilt", "message": "The page was rebuilt. Your drafts are kept.", "allows": [], "found_in": ["research-8"], "live_in": "page memory"},
+    {"id": "offer_newer", "part": "page", "label": "Newer review waits", "read": "live", "quiet": false, "final": true, "look": "ph_state_page_offer_newer", "message": "A newer review is waiting. Open it.", "allows": [], "found_in": ["research-8"], "live_in": "page memory", "only_with": {"lifecycle": ["replaced"]}},
+    {"id": "owner", "part": "tab", "label": "This tab takes notes", "read": "live", "quiet": true, "final": false, "look": "ph_state_tab_owner", "message": "This tab takes your notes.", "allows": ["send", "note", "approve", "changes", "finish"], "found_in": ["run-2", "decision-5"], "live_in": "service memory", "refusal": "This tab already holds the review."},
+    {"id": "other_tab", "part": "tab", "label": "Open in another tab", "read": "live", "quiet": false, "final": false, "look": "ph_state_tab_other_tab", "message": "This review is open in another tab.", "allows": ["use_tab"], "found_in": ["run-2", "decision-5"], "live_in": "service memory", "refusal": "This review is open in another tab."},
+    {"id": "unanswered", "part": "verdict", "label": "Not answered", "read": "files", "quiet": true, "final": false, "look": "ph_state_verdict_unanswered", "message": "Not answered yet.", "allows": ["approve", "changes"], "found_in": ["research-8"]},
+    {"id": "approved", "part": "verdict", "label": "Approved", "read": "files", "quiet": true, "final": false, "look": "ph_state_verdict_approved", "message": "You approved this document.", "allows": ["changes"], "found_in": ["research-8", "run-4"], "refusal": "Already approved."},
+    {"id": "changes", "part": "verdict", "label": "Changes asked", "read": "files", "quiet": true, "final": false, "look": "ph_state_verdict_changes", "message": "You asked for changes.", "allows": ["approve"], "found_in": ["research-8", "run-4"], "refusal": "Already asked for changes."},
+    {"id": "no_next", "part": "next", "label": "No next version", "read": "files", "quiet": true, "final": false, "look": "ph_state_next_no_next", "message": "No next version yet.", "allows": [], "found_in": ["research-8"]},
+    {"id": "preparing", "part": "next", "label": "Preparing the next version", "read": "files", "quiet": false, "final": false, "look": "ph_state_next_preparing", "message": "Compass is preparing the next version.", "allows": [], "found_in": ["research-8"]},
+    {"id": "next_ready", "part": "next", "label": "Next version ready", "read": "files", "quiet": false, "final": false, "look": "ph_state_next_next_ready", "message": "The next version is ready.", "allows": [], "found_in": ["research-8"]}
+   ],
+   "events": [
+    {"id": "page_claims", "part": "lifecycle", "from": ["requested"], "to": "open", "by": "page", "when": "a page, bar or editor window opens the review and writes the seen mark", "kind": "change", "look": "ph_event_page_claims", "message": "A page or window claimed the review.", "found_in": ["research-8", "run-4"]},
+    {"id": "first_answer", "part": "lifecycle", "from": ["open"], "to": "part_answered", "by": "human", "when": "one document of several is answered", "kind": "change", "look": "ph_event_first_answer", "message": "Answer saved for one document.", "found_in": ["research-8"]},
+    {"id": "only_answer", "part": "lifecycle", "from": ["open"], "to": "all_answered", "by": "human", "when": "the only document, or every document at once, is answered", "kind": "change", "look": "ph_event_only_answer", "message": "Your answer is saved.", "found_in": ["research-8"]},
+    {"id": "last_answer", "part": "lifecycle", "from": ["part_answered"], "to": "all_answered", "by": "human", "when": "the last open document is answered", "kind": "change", "look": "ph_event_last_answer", "message": "Last document answered.", "found_in": ["research-8"]},
+    {"id": "answer_revised", "part": "lifecycle", "from": ["all_answered"], "to": "=", "by": "human", "when": "a document is answered again with another verdict", "kind": "keeps", "look": "ph_event_answer_revised", "message": "Answer changed. Compass keeps the old one on record.", "found_in": ["research-8"]},
+    {"id": "finish_pressed", "part": "lifecycle", "from": ["open", "part_answered", "all_answered"], "to": "closed", "by": "human", "when": "Finish review or Done is pressed and Compass is not working", "kind": "change", "look": "ph_event_finish_pressed", "message": "Review finished. Compass has your answers.", "found_in": ["research-8"]},
+    {"id": "finish_refused_working", "part": "lifecycle", "from": ["open", "part_answered", "all_answered"], "to": "=", "by": "human", "when": "Finish review is pressed while Compass works on a send", "kind": "refusal", "look": "ph_event_finish_refused_working", "message": "Finish refused: Compass is still working on your send.", "found_in": ["research-8"]},
+    {"id": "close_command", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "closed", "by": "agent", "when": "the agent runs the close command", "kind": "change", "look": "ph_event_close_command", "message": "Compass closed the review.", "found_in": ["research-8"]},
+    {"id": "time_closes", "part": "lifecycle", "from": ["all_answered"], "to": "closed", "by": "time", "when": "a day passes after the last answer", "kind": "change", "look": "ph_event_time_closes", "message": "Closed after a day with no change.", "found_in": ["research-8"]},
+    {"id": "cancelled", "part": "lifecycle", "from": ["requested", "open", "part_answered"], "to": "withdrawn", "by": "agent", "when": "the agent cancels the review and removes the request", "kind": "change", "look": "ph_event_cancelled", "message": "Compass withdrew the review.", "found_in": ["research-8", "run-2"]},
+    {"id": "newer_review", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "replaced", "by": "agent", "when": "a newer review lists the same documents; the older review gets a moved mark and a closed mark from the service and from the editor window alike (the editor window writes neither today)", "kind": "change", "look": "ph_event_newer_review", "message": "A newer review took over these documents.", "found_in": ["research-8", "run-2", "run-4"]},
+    {"id": "answer_refused_ended", "part": "lifecycle", "from": ["closed", "withdrawn", "replaced"], "to": "=", "by": "human", "when": "a verdict arrives after the review ended, from the page or from an editor window", "kind": "refusal", "look": "ph_event_answer_refused_ended", "message": "Answer refused: the review has ended.", "found_in": ["run-4"]},
+    {"id": "send_pressed", "part": "send", "from": ["idle", "done", "touring", "refused", "stopped"], "to": "sending", "by": "human", "when": "the page holds notes to send, no round is open and this tab holds the review", "kind": "change", "look": "ph_event_send_pressed", "message": "You pressed Send to Compass.", "found_in": ["research-8"]},
+    {"id": "save_with_listener", "part": "send", "from": ["sending"], "to": "saved_waiting", "by": "service", "when": "the send file is written and a waiting command runs", "kind": "change", "look": "ph_event_save_with_listener", "message": "Your send is saved for Compass to pick up.", "found_in": ["research-8", "run-1"]},
+    {"id": "save_without_listener", "part": "send", "from": ["sending"], "to": "saved_unheard", "by": "service", "when": "the send file is written and no waiting command runs", "kind": "change", "look": "ph_event_save_without_listener", "message": "Your send is saved. Nobody is listening yet.", "found_in": ["run-1", "decision-3"]},
+    {"id": "send_failed", "part": "send", "from": ["sending"], "to": "refused", "by": "service", "when": "the service refuses, does not answer, or the editor host cannot write the send file", "kind": "change", "look": "ph_event_send_failed", "message": "The send did not go through.", "found_in": ["research-8", "run-1", "run-2"]},
+    {"id": "reload_during_send", "part": "send", "from": ["sending"], "to": "refused", "by": "page", "when": "the page reloads while the send is in flight", "kind": "change", "look": "ph_event_reload_during_send", "message": "The page reloaded while sending.", "found_in": ["run-1"]},
+    {"id": "repeat_send_kept_once", "part": "send", "from": ["refused"], "to": "=", "by": "service", "when": "a send was saved but its answer was lost, and the same notes are sent again", "kind": "keeps", "look": "ph_event_repeat_send_kept_once", "message": "The same send arrived twice and was kept once.", "found_in": ["run-2"]},
+    {"id": "send_back_on", "part": "send", "from": ["refused"], "to": "idle", "by": "page", "when": "the page turns Send on again after a failed send", "kind": "change", "look": "ph_event_send_back_on", "message": "Send is on again.", "found_in": ["research-8"]},
+    {"id": "listener_lost", "part": "send", "from": ["saved_waiting"], "to": "saved_unheard", "by": "agent", "when": "the waiting command stops before it takes the send", "kind": "change", "look": "ph_event_listener_lost", "message": "The waiting command stopped before taking the send.", "found_in": ["run-1"]},
+    {"id": "waiter_takes_send", "part": "send", "from": ["saved_waiting", "saved_unheard"], "to": "taken", "by": "agent", "when": "a waiting command claims the send before printing it and writes its marker", "kind": "change", "look": "ph_event_waiter_takes_send", "message": "Compass picked up your notes.", "found_in": ["research-8", "run-1", "decision-3"]},
+    {"id": "second_waiter_refused", "part": "send", "from": ["taken"], "to": "=", "by": "agent", "when": "a second waiting command asks for a send that is already claimed", "kind": "refusal", "look": "ph_event_second_waiter_refused", "message": "A second waiting command was refused the same send.", "found_in": ["run-2"]},
+    {"id": "delivery_repeated", "part": "send", "from": ["saved_waiting"], "to": "=", "by": "agent", "when": "a waiting command stopped after printing and before its marker, so the next one prints the send again", "kind": "keeps", "look": "ph_event_delivery_repeated", "message": "The same send was printed again.", "found_in": ["run-1", "run-2"]},
+    {"id": "agent_working", "part": "send", "from": ["taken"], "to": "working", "by": "agent", "when": "the agent sets the working status", "kind": "change", "look": "ph_event_agent_working", "message": "Compass started on your notes.", "found_in": ["research-8"]},
+    {"id": "agent_done", "part": "send", "from": ["taken", "working", "stopped"], "to": "done", "by": "agent", "when": "the agent sets the done status for this round", "kind": "change", "look": "ph_event_agent_done", "message": "Compass finished your round.", "found_in": ["research-8"]},
+    {"id": "stale_done_ignored", "part": "send", "from": ["saved_waiting", "saved_unheard"], "to": "=", "by": "files", "when": "a done status of an earlier round is held while the new send is untaken", "kind": "keeps", "look": "ph_event_stale_done_ignored", "message": "An old done was ignored for the new send.", "found_in": ["run-1"]},
+    {"id": "agent_stopped", "part": "send", "from": ["taken", "working"], "to": "stopped", "by": "agent", "when": "the agent's session ends or no progress arrives while the status says working", "kind": "change", "look": "ph_event_agent_stopped", "message": "Compass stopped without finishing.", "found_in": ["run-1"]},
+    {"id": "agent_returns", "part": "send", "from": ["stopped"], "to": "working", "by": "agent", "when": "the agent returns and reads the saved notes first", "kind": "change", "look": "ph_event_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
+    {"id": "tour_starts", "part": "send", "from": ["done"], "to": "touring", "by": "page", "when": "a tour of the changes is stored and not yet seen", "kind": "change", "look": "ph_event_tour_starts", "message": "The tour of changes starts.", "found_in": ["research-8"]},
+    {"id": "tour_ends", "part": "send", "from": ["touring"], "to": "done", "by": "page", "when": "the tour is ended or finished", "kind": "change", "look": "ph_event_tour_ends", "message": "The tour of changes ended.", "found_in": ["research-8"]},
+    {"id": "send_stranded", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped"], "to": "stranded", "by": "files", "when": "the review is withdrawn or replaced while the send is outstanding", "kind": "change", "look": "ph_event_send_stranded", "message": "The review ended with your send unanswered.", "found_in": ["run-1", "run-2"]},
+    {"id": "send_refused_nothing", "part": "send", "from": ["idle", "done"], "to": "=", "by": "page", "when": "Send is pressed with no open notes and no changed answers", "kind": "refusal", "look": "ph_event_send_refused_nothing", "message": "Nothing to send: no open notes and no changed answers.", "found_in": ["research-8"]},
+    {"id": "reload_keeps_send", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped"], "to": "=", "by": "page", "when": "the page reloads and reads the send state from the files", "kind": "keeps", "look": "ph_event_reload_keeps_send", "message": "The reloaded page shows the saved send.", "found_in": ["run-1"]},
+    {"id": "wait_started", "part": "agent", "from": ["not_listening", "busy"], "to": "listening", "by": "agent", "when": "the agent starts a waiting command", "kind": "change", "look": "ph_event_wait_started", "message": "A waiting command started.", "found_in": ["research-8"]},
+    {"id": "wait_stopped", "part": "agent", "from": ["listening"], "to": "not_listening", "by": "agent", "when": "the waiting command stops without handing on a send", "kind": "change", "look": "ph_event_wait_stopped", "message": "The waiting command stopped.", "found_in": ["run-1", "decision-2"]},
+    {"id": "wait_hands_on", "part": "agent", "from": ["listening"], "to": "busy", "by": "agent", "when": "the waiting command hands on a send or an answer", "kind": "change", "look": "ph_event_wait_hands_on", "message": "The waiting command handed on a send.", "found_in": ["research-8"]},
+    {"id": "turn_ends", "part": "agent", "from": ["busy"], "to": "not_listening", "by": "agent", "when": "the agent ends its turn without a new waiting command", "kind": "change", "look": "ph_event_turn_ends", "message": "Compass ended its turn without waiting again.", "found_in": ["run-1"]},
+    {"id": "session_ends", "part": "agent", "from": ["listening", "busy", "not_listening"], "to": "session_gone", "by": "agent", "when": "Claude Code is closed or crashes", "kind": "change", "look": "ph_event_session_ends", "message": "Claude Code was closed.", "found_in": ["run-1", "decision-2"]},
+    {"id": "session_returns", "part": "agent", "from": ["session_gone"], "to": "not_listening", "by": "agent", "when": "Claude Code is opened again on the project", "kind": "change", "look": "ph_event_session_returns", "message": "Claude Code was opened again.", "found_in": ["decision-3"]},
+    {"id": "wait_sees_end", "part": "agent", "from": ["listening"], "to": "ended", "by": "files", "when": "the waiting command finds the review closed, withdrawn or replaced", "kind": "change", "look": "ph_event_wait_sees_end", "message": "The waiting command saw the review end.", "found_in": ["research-8"]},
+    {"id": "stream_lost", "part": "connection", "from": ["connected"], "to": "reconnecting", "by": "page", "when": "the page loses its event stream", "kind": "change", "look": "ph_event_stream_lost", "message": "The connection to the service dropped.", "found_in": ["research-8"]},
+    {"id": "stream_back", "part": "connection", "from": ["reconnecting"], "to": "connected", "by": "page", "when": "the browser reconnects and the service knows the page", "kind": "change", "look": "ph_event_stream_back", "message": "The connection is back.", "found_in": ["research-8"]},
+    {"id": "service_stops", "part": "connection", "from": ["reconnecting"], "to": "service_down", "by": "service", "when": "the service stops after idle time, crashes or is stopped", "kind": "change", "look": "ph_event_service_stops", "message": "The review service stopped.", "found_in": ["research-8", "run-2"]},
+    {"id": "service_respawns", "part": "connection", "from": ["reconnecting"], "to": "restarted", "by": "service", "when": "the service restarts on the same address with empty page memory", "kind": "change", "look": "ph_event_service_respawns", "message": "The review service restarted on the same address.", "found_in": ["research-8", "run-2"]},
+    {"id": "restart_catches_up", "part": "connection", "from": ["restarted"], "to": "connected", "by": "page", "when": "the page reconnects and the service rebuilds its page memory from the files and merges the page's notes with the saved ones, keeping resolved marks", "kind": "change", "look": "ph_event_restart_catches_up", "message": "The page caught up with the restarted service.", "found_in": ["run-2"]},
+    {"id": "service_moves", "part": "connection", "from": ["service_down"], "to": "other_port", "by": "service", "when": "a new service starts on another address", "kind": "change", "look": "ph_event_service_moves", "message": "A review service started at another address.", "found_in": ["research-8", "run-2"]},
+    {"id": "port_taken", "part": "connection", "from": ["service_down"], "to": "wrong_project", "by": "service", "when": "another project's service now holds the address", "kind": "change", "look": "ph_event_port_taken", "message": "Another project took the address.", "found_in": ["research-8"]},
+    {"id": "page_follows", "part": "connection", "from": ["other_port"], "to": "connected", "by": "page", "when": "the page reads the new address from the service file", "kind": "change", "look": "ph_event_page_follows", "message": "The page found the new address.", "found_in": ["run-2"]},
+    {"id": "port_freed", "part": "connection", "from": ["wrong_project"], "to": "reconnecting", "by": "service", "when": "the other project's service stops", "kind": "change", "look": "ph_event_port_freed", "message": "The address is free again.", "found_in": ["research-8"]},
+    {"id": "service_back", "part": "connection", "from": ["service_down"], "to": "connected", "by": "service", "when": "the service runs again on the same address", "kind": "change", "look": "ph_event_service_back", "message": "The review service is running again.", "found_in": ["research-8"]},
+    {"id": "note_typed", "part": "page", "from": ["idle"], "to": "writing", "by": "human", "when": "the human types or changes a note", "kind": "change", "look": "ph_event_note_typed", "message": "You are typing a note.", "found_in": ["research-8"]},
+    {"id": "note_saved", "part": "page", "from": ["writing"], "to": "idle", "by": "page", "when": "the note is saved through the service or the editor host", "kind": "change", "look": "ph_event_note_saved", "message": "Your note is saved.", "found_in": ["research-8"]},
+    {"id": "page_file_changed", "part": "page", "from": ["idle", "writing"], "to": "stale", "by": "service", "when": "the page file differs from the one the page was served", "kind": "change", "look": "ph_event_page_file_changed", "message": "The page file changed under the open page.", "found_in": ["research-8", "run-2"]},
+    {"id": "reload_when_quiet", "part": "page", "from": ["stale"], "to": "reloading", "by": "page", "when": "Compass is not working on a send and the posts are saved", "kind": "change", "look": "ph_event_reload_when_quiet", "message": "Compass is not working, so the page reloads.", "found_in": ["research-8"]},
+    {"id": "reload_finished", "part": "page", "from": ["reloading"], "to": "idle", "by": "page", "when": "the page boots from the saved state", "kind": "change", "look": "ph_event_reload_finished", "message": "The page reloaded with your saved state.", "found_in": ["research-8"]},
+    {"id": "rebuilt_replays", "part": "page", "from": ["reloading"], "to": "rebuilt", "by": "page", "when": "the rebuilt page boots with kept drafts and an unseen tour", "kind": "change", "look": "ph_event_rebuilt_replays", "message": "The rebuilt page opened with your drafts and the tour.", "found_in": ["research-8"]},
+    {"id": "replay_done", "part": "page", "from": ["rebuilt"], "to": "idle", "by": "page", "when": "the drafts are back in place and the tour has played or been skipped", "kind": "change", "look": "ph_event_replay_done", "message": "Drafts and tour are back on the page.", "found_in": ["research-8"]},
+    {"id": "newer_with_unsaved", "part": "page", "from": ["idle", "writing"], "to": "offer_newer", "by": "page", "when": "a newer review exists and the page holds unsaved text", "kind": "change", "look": "ph_event_newer_with_unsaved", "message": "A newer review waits while you have unsaved text.", "found_in": ["research-8"]},
+    {"id": "second_tab_opens", "part": "tab", "from": ["owner"], "to": "=", "by": "page", "when": "another tab opens this review", "kind": "keeps", "look": "ph_event_second_tab_opens", "message": "A second tab opened this review.", "found_in": ["run-2", "decision-5"]},
+    {"id": "tab_loses_review", "part": "tab", "from": ["owner"], "to": "other_tab", "by": "service", "when": "another tab takes the review", "kind": "change", "look": "ph_event_tab_loses_review", "message": "Another tab took over this review.", "found_in": ["run-2", "decision-5"]},
+    {"id": "use_this_tab", "part": "tab", "from": ["other_tab"], "to": "owner", "by": "human", "when": "the human presses Use this tab", "kind": "change", "look": "ph_event_use_this_tab", "message": "You took the review into this tab.", "found_in": ["decision-5"]},
+    {"id": "rival_answer_refused", "part": "verdict", "from": ["unanswered", "approved", "changes"], "to": "=", "by": "service", "when": "another surface already wrote an answer for this document and the later answer would replace it", "kind": "refusal", "look": "ph_event_rival_answer_refused", "message": "A rival answer from another surface was refused.", "found_in": ["run-4"]},
+    {"id": "approve_pressed", "part": "verdict", "from": ["unanswered", "changes"], "to": "approved", "by": "human", "when": "Approve this document is pressed and Compass is not working", "kind": "change", "look": "ph_event_approve_pressed", "message": "Approval saved.", "found_in": ["research-8", "run-4"]},
+    {"id": "changes_pressed", "part": "verdict", "from": ["unanswered", "approved"], "to": "changes", "by": "human", "when": "Needs changes is pressed with a note and Compass is not working", "kind": "change", "look": "ph_event_changes_pressed", "message": "Request for changes saved.", "found_in": ["research-8", "run-4"]},
+    {"id": "same_answer_again", "part": "verdict", "from": ["approved"], "to": "=", "by": "human", "when": "the same verdict is sent twice", "kind": "refusal", "look": "ph_event_same_answer_again", "message": "The same answer was already sent to Compass.", "found_in": ["research-8", "run-4"]},
+    {"id": "finish_approves", "part": "verdict", "from": ["unanswered", "changes"], "to": "approved", "by": "human", "when": "Finish review approves what is still open", "kind": "change", "look": "ph_event_finish_approves", "message": "Finish review approved what was left.", "found_in": ["research-8"]},
+    {"id": "answer_refused_working", "part": "verdict", "from": ["unanswered", "approved", "changes"], "to": "=", "by": "human", "when": "a verdict is pressed while Compass works on a send", "kind": "refusal", "look": "ph_event_answer_refused_working", "message": "Answer refused: Compass is working on your send.", "found_in": ["decision-4", "research-8"]},
+    {"id": "changes_pending", "part": "next", "from": ["no_next"], "to": "preparing", "by": "agent", "when": "a document holds changes and no next review exists yet", "kind": "change", "look": "ph_event_changes_pending", "message": "A document holds changes, so Compass starts the next version.", "found_in": ["research-8"]},
+    {"id": "next_exists", "part": "next", "from": ["preparing"], "to": "next_ready", "by": "agent", "when": "the next review is written", "kind": "change", "look": "ph_event_next_exists", "message": "The next version exists.", "found_in": ["research-8"]},
+    {"id": "next_opened", "part": "next", "from": ["next_ready"], "to": "no_next", "by": "human", "when": "the human moves to the next version", "kind": "change", "look": "ph_event_next_opened", "message": "You moved to the next version.", "found_in": ["research-8"]}
+   ],
+   "looks": {
+    "ph_state_lifecycle_requested": {"base": "waiting", "placeholder": true},
+    "ph_state_lifecycle_open": {"base": "waiting", "placeholder": true},
+    "ph_state_lifecycle_part_answered": {"base": "waiting", "placeholder": true},
+    "ph_state_lifecycle_all_answered": {"base": "done", "placeholder": true},
+    "ph_state_lifecycle_closed": {"base": "done", "placeholder": true},
+    "ph_state_lifecycle_withdrawn": {"base": "waiting", "placeholder": true},
+    "ph_state_lifecycle_replaced": {"base": "waiting", "placeholder": true},
+    "ph_state_send_idle": {"base": "waiting", "placeholder": true},
+    "ph_state_send_sending": {"base": "working", "placeholder": true},
+    "ph_state_send_refused": {"base": "waiting", "placeholder": true},
+    "ph_state_send_saved_waiting": {"base": "working", "placeholder": true},
+    "ph_state_send_saved_unheard": {"base": "waiting", "placeholder": true},
+    "ph_state_send_taken": {"base": "working", "placeholder": true},
+    "ph_state_send_working": {"base": "working", "placeholder": true},
+    "ph_state_send_stopped": {"base": "waiting", "placeholder": true},
+    "ph_state_send_done": {"base": "done", "placeholder": true},
+    "ph_state_send_touring": {"base": "done", "placeholder": true},
+    "ph_state_send_stranded": {"base": "waiting", "placeholder": true},
+    "ph_state_agent_listening": {"base": "waiting", "placeholder": true},
+    "ph_state_agent_not_listening": {"base": "waiting", "placeholder": true},
+    "ph_state_agent_busy": {"base": "working", "placeholder": true},
+    "ph_state_agent_session_gone": {"base": "waiting", "placeholder": true},
+    "ph_state_agent_ended": {"base": "done", "placeholder": true},
+    "ph_state_connection_connected": {"base": "waiting", "placeholder": true},
+    "ph_state_connection_reconnecting": {"base": "waiting", "placeholder": true},
+    "ph_state_connection_service_down": {"base": "waiting", "placeholder": true},
+    "ph_state_connection_restarted": {"base": "waiting", "placeholder": true},
+    "ph_state_connection_other_port": {"base": "waiting", "placeholder": true},
+    "ph_state_connection_wrong_project": {"base": "waiting", "placeholder": true},
+    "ph_state_page_idle": {"base": "waiting", "placeholder": true},
+    "ph_state_page_writing": {"base": "waiting", "placeholder": true},
+    "ph_state_page_stale": {"base": "waiting", "placeholder": true},
+    "ph_state_page_reloading": {"base": "working", "placeholder": true},
+    "ph_state_page_rebuilt": {"base": "done", "placeholder": true},
+    "ph_state_page_offer_newer": {"base": "waiting", "placeholder": true},
+    "ph_state_tab_owner": {"base": "waiting", "placeholder": true},
+    "ph_state_tab_other_tab": {"base": "waiting", "placeholder": true},
+    "ph_state_verdict_unanswered": {"base": "waiting", "placeholder": true},
+    "ph_state_verdict_approved": {"base": "done", "placeholder": true},
+    "ph_state_verdict_changes": {"base": "waiting", "placeholder": true},
+    "ph_state_next_no_next": {"base": "waiting", "placeholder": true},
+    "ph_state_next_preparing": {"base": "working", "placeholder": true},
+    "ph_state_next_next_ready": {"base": "done", "placeholder": true},
+    "ph_event_page_claims": {"base": "waiting", "placeholder": true},
+    "ph_event_first_answer": {"base": "waiting", "placeholder": true},
+    "ph_event_only_answer": {"base": "done", "placeholder": true},
+    "ph_event_last_answer": {"base": "done", "placeholder": true},
+    "ph_event_answer_revised": {"base": "done", "placeholder": true},
+    "ph_event_finish_pressed": {"base": "done", "placeholder": true},
+    "ph_event_finish_refused_working": {"base": "waiting", "placeholder": true},
+    "ph_event_close_command": {"base": "done", "placeholder": true},
+    "ph_event_time_closes": {"base": "done", "placeholder": true},
+    "ph_event_cancelled": {"base": "waiting", "placeholder": true},
+    "ph_event_newer_review": {"base": "waiting", "placeholder": true},
+    "ph_event_answer_refused_ended": {"base": "done", "placeholder": true},
+    "ph_event_send_pressed": {"base": "working", "placeholder": true},
+    "ph_event_save_with_listener": {"base": "working", "placeholder": true},
+    "ph_event_save_without_listener": {"base": "waiting", "placeholder": true},
+    "ph_event_send_failed": {"base": "waiting", "placeholder": true},
+    "ph_event_reload_during_send": {"base": "waiting", "placeholder": true},
+    "ph_event_repeat_send_kept_once": {"base": "waiting", "placeholder": true},
+    "ph_event_send_back_on": {"base": "waiting", "placeholder": true},
+    "ph_event_listener_lost": {"base": "waiting", "placeholder": true},
+    "ph_event_waiter_takes_send": {"base": "working", "placeholder": true},
+    "ph_event_second_waiter_refused": {"base": "working", "placeholder": true},
+    "ph_event_delivery_repeated": {"base": "working", "placeholder": true},
+    "ph_event_agent_working": {"base": "working", "placeholder": true},
+    "ph_event_agent_done": {"base": "done", "placeholder": true},
+    "ph_event_stale_done_ignored": {"base": "working", "placeholder": true},
+    "ph_event_agent_stopped": {"base": "waiting", "placeholder": true},
+    "ph_event_agent_returns": {"base": "working", "placeholder": true},
+    "ph_event_tour_starts": {"base": "done", "placeholder": true},
+    "ph_event_tour_ends": {"base": "done", "placeholder": true},
+    "ph_event_send_stranded": {"base": "waiting", "placeholder": true},
+    "ph_event_send_refused_nothing": {"base": "waiting", "placeholder": true},
+    "ph_event_reload_keeps_send": {"base": "working", "placeholder": true},
+    "ph_event_wait_started": {"base": "waiting", "placeholder": true},
+    "ph_event_wait_stopped": {"base": "waiting", "placeholder": true},
+    "ph_event_wait_hands_on": {"base": "working", "placeholder": true},
+    "ph_event_turn_ends": {"base": "waiting", "placeholder": true},
+    "ph_event_session_ends": {"base": "waiting", "placeholder": true},
+    "ph_event_session_returns": {"base": "waiting", "placeholder": true},
+    "ph_event_wait_sees_end": {"base": "done", "placeholder": true},
+    "ph_event_stream_lost": {"base": "waiting", "placeholder": true},
+    "ph_event_stream_back": {"base": "waiting", "placeholder": true},
+    "ph_event_service_stops": {"base": "waiting", "placeholder": true},
+    "ph_event_service_respawns": {"base": "waiting", "placeholder": true},
+    "ph_event_restart_catches_up": {"base": "waiting", "placeholder": true},
+    "ph_event_service_moves": {"base": "waiting", "placeholder": true},
+    "ph_event_port_taken": {"base": "waiting", "placeholder": true},
+    "ph_event_page_follows": {"base": "waiting", "placeholder": true},
+    "ph_event_port_freed": {"base": "waiting", "placeholder": true},
+    "ph_event_service_back": {"base": "waiting", "placeholder": true},
+    "ph_event_note_typed": {"base": "waiting", "placeholder": true},
+    "ph_event_note_saved": {"base": "waiting", "placeholder": true},
+    "ph_event_page_file_changed": {"base": "waiting", "placeholder": true},
+    "ph_event_reload_when_quiet": {"base": "working", "placeholder": true},
+    "ph_event_reload_finished": {"base": "waiting", "placeholder": true},
+    "ph_event_rebuilt_replays": {"base": "done", "placeholder": true},
+    "ph_event_replay_done": {"base": "waiting", "placeholder": true},
+    "ph_event_newer_with_unsaved": {"base": "waiting", "placeholder": true},
+    "ph_event_second_tab_opens": {"base": "waiting", "placeholder": true},
+    "ph_event_tab_loses_review": {"base": "waiting", "placeholder": true},
+    "ph_event_use_this_tab": {"base": "waiting", "placeholder": true},
+    "ph_event_rival_answer_refused": {"base": "waiting", "placeholder": true},
+    "ph_event_approve_pressed": {"base": "done", "placeholder": true},
+    "ph_event_changes_pressed": {"base": "waiting", "placeholder": true},
+    "ph_event_same_answer_again": {"base": "done", "placeholder": true},
+    "ph_event_finish_approves": {"base": "done", "placeholder": true},
+    "ph_event_answer_refused_working": {"base": "waiting", "placeholder": true},
+    "ph_event_changes_pending": {"base": "working", "placeholder": true},
+    "ph_event_next_exists": {"base": "done", "placeholder": true},
+    "ph_event_next_opened": {"base": "waiting", "placeholder": true}
+   },
+   "priority": [
+    "tab.other_tab",
+    "page.offer_newer",
+    "send.stranded",
+    "lifecycle.replaced",
+    "lifecycle.withdrawn",
+    "lifecycle.closed",
+    "connection.wrong_project",
+    "connection.service_down",
+    "connection.other_port",
+    "connection.restarted",
+    "connection.reconnecting",
+    "page.stale",
+    "page.reloading",
+    "page.rebuilt",
+    "send.refused",
+    "send.stopped",
+    "agent.session_gone",
+    "send.sending",
+    "send.saved_unheard",
+    "send.saved_waiting",
+    "send.taken",
+    "send.working",
+    "send.touring",
+    "send.done",
+    "agent.not_listening",
+    "agent.listening"
+   ],
+   "rest": "agent.listening"
+  };
+  // MACHINE end
+
+  const keyOf = (s) => `${s.part}.${s.id}`;
+
+  function problems(m) {
+    const out = [];
+    if (!m || typeof m !== "object" || Array.isArray(m)) return ["the state list is not an object"];
+    const parts = m.parts || {};
+    const states = Array.isArray(m.states) ? m.states : [];
+    const events = Array.isArray(m.events) ? m.events : [];
+    const looks = m.looks || {};
+    const actions = m.actions || {};
+    const byKey = new Map();
+    for (const s of states) {
+      if (!parts[s.part]) out.push(`state ${s.id} names unknown part ${s.part}`);
+      if (byKey.has(keyOf(s))) out.push(`state ${keyOf(s)} is listed twice`);
+      byKey.set(keyOf(s), s);
+    }
+    for (const [pid, p] of Object.entries(parts)) {
+      if (!byKey.has(`${pid}.${p.initial}`)) out.push(`part ${pid} starts in unknown state ${p.initial}`);
+      for (const sid of p.states || []) if (!byKey.has(`${pid}.${sid}`)) out.push(`part ${pid} lists unknown state ${sid}`);
+    }
+    const hasState = (pid, sid) => byKey.has(`${pid}.${sid}`);
+    for (const e of events) {
+      if (!parts[e.part]) out.push(`event ${e.id} names unknown part ${e.part}`);
+      for (const f of e.from || []) if (!hasState(e.part, f)) out.push(`event ${e.id} starts from unknown state ${f}`);
+      if (e.to !== "=" && !hasState(e.part, e.to)) out.push(`event ${e.id} ends in unknown state ${e.to}`);
+      if (!looks[e.look]) out.push(`event ${e.id} names unknown look ${e.look}`);
+      if (typeof e.message !== "string" || !e.message) out.push(`event ${e.id} has no message`);
+    }
+    for (const s of states) {
+      if (!looks[s.look]) out.push(`state ${keyOf(s)} names unknown look ${s.look}`);
+      if (typeof s.message !== "string" || !s.message) out.push(`state ${keyOf(s)} has no message`);
+      for (const [pid, list] of Object.entries(s.only_with || {})) {
+        if (!parts[pid]) out.push(`state ${keyOf(s)} names unknown part ${pid}`);
+        for (const sid of list) if (!hasState(pid, sid)) out.push(`state ${keyOf(s)} names unknown state ${sid}`);
+      }
+      for (const a of s.allows || []) if (!actions[a]) out.push(`state ${keyOf(s)} allows unknown action ${a}`);
+    }
+    for (const [aid, a] of Object.entries(actions)) {
+      for (const pid of a.parts || []) {
+        if (!parts[pid]) { out.push(`action ${aid} names unknown part ${pid}`); continue; }
+        for (const s of states.filter((x) => x.part === pid)) {
+          if ((s.allows || []).includes(aid)) continue;
+          const reason = (s.refusals && s.refusals[aid]) || s.refusal;
+          if (typeof reason !== "string" || !reason) out.push(`state ${keyOf(s)} refuses ${aid} with no reason`);
+        }
+      }
+    }
+    const seen = new Set();
+    for (const key of m.priority || []) {
+      if (!byKey.has(key)) out.push(`priority names unknown state ${key}`);
+      if (seen.has(key)) out.push(`priority lists ${key} twice`);
+      seen.add(key);
+    }
+    const loud = states.filter((s) => parts[s.part] && parts[s.part].picker && !s.quiet).map(keyOf);
+    for (const key of loud) if (!seen.has(key)) out.push(`priority leaves out state ${key}`);
+    for (const key of seen) if (byKey.has(key) && !loud.includes(key)) out.push(`priority lists quiet state ${key}`);
+    if (!byKey.has(m.rest)) out.push(`rest names unknown state ${m.rest}`);
+    else if ((m.priority || [])[(m.priority || []).length - 1] !== m.rest) out.push(`rest ${m.rest} is not the last of the priority`);
+    const lookUsers = new Map();
+    for (const item of [...states.map((s) => [s.look, keyOf(s)]), ...events.map((e) => [e.look, `event ${e.id}`])]) {
+      if (lookUsers.has(item[0])) out.push(`look ${item[0]} is used by ${lookUsers.get(item[0])} and ${item[1]}`);
+      lookUsers.set(item[0], item[1]);
+    }
+    const words = new Map();
+    for (const item of [...states.map((s) => [s.message, keyOf(s)]), ...events.map((e) => [e.message, `event ${e.id}`])]) {
+      if (words.has(item[0])) out.push(`message "${item[0]}" is used by ${words.get(item[0])} and ${item[1]}`);
+      words.set(item[0], item[1]);
+    }
+    return out;
+  }
+
+  function shown(combo, m = MACHINE) {
+    for (const key of m.priority) {
+      const [part, id] = key.split(".");
+      if (combo[part] === id) return key;
+    }
+    return null;
+  }
+
+  function can(action, combo, m = MACHINE) {
+    const a = m.actions[action];
+    if (!a) return { ok: false, reason: `unknown action ${action}`, by: null };
+    let worst = null;
+    for (const pid of a.parts) {
+      const id = combo[pid];
+      if (id === undefined) continue;
+      const s = m.states.find((x) => x.part === pid && x.id === id);
+      if (!s || (s.allows || []).includes(action)) continue;
+      const key = keyOf(s);
+      const rank = m.priority.includes(key) ? m.priority.indexOf(key) : m.priority.length;
+      if (!worst || rank < worst.rank) {
+        worst = { rank, ok: false, reason: (s.refusals && s.refusals[action]) || s.refusal, by: key };
+      }
+    }
+    return worst ? { ok: false, reason: worst.reason, by: worst.by } : { ok: true, reason: null, by: null };
+  }
+
+  const found = problems(MACHINE);
+  return { MACHINE, problems, shown, can, error: found.length ? found.join("; ") : null };
+});

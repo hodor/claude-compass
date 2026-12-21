@@ -2443,6 +2443,139 @@ def while_open(request_path):
         yield
 
 
+# The state list ships in the review plugin folder of whichever host carries it; the one
+# `machine.js` under `plugin/*/compass-review/` is the table every part reads.
+MACHINE_FILE = next(iter(sorted(Path(__file__).resolve().parents[1].glob("*/compass-review/machine.js"))),
+                    Path(__file__).resolve().parent / "machine.js")
+_MACHINE_JSON = re.compile(r"// MACHINE begin\s*const MACHINE = (.*?);\s*// MACHINE end", re.DOTALL)
+
+
+class MachineError(ValueError):
+    """The review state list cannot be used: its file is missing or unreadable,
+    holds no marked table, or the table names something it does not define."""
+
+
+def find_machine_problems(machine):
+    """The broken references, missing refusal reasons and repeated looks or
+    messages of a state table, as a list of sentences; empty when it is sound.
+    The same checks run in `machine.js`, so a table is judged alike by the
+    service and by the pages."""
+    if not isinstance(machine, dict):
+        return ["the state list is not an object"]
+    found = []
+    parts = machine.get("parts") or {}
+    states = machine.get("states") or []
+    events = machine.get("events") or []
+    looks = machine.get("looks") or {}
+    actions = machine.get("actions") or {}
+    by_key = {}
+    for state in states:
+        key = f"{state.get('part')}.{state.get('id')}"
+        if state.get("part") not in parts:
+            found.append(f"state {state.get('id')} names unknown part {state.get('part')}")
+        if key in by_key:
+            found.append(f"state {key} is listed twice")
+        by_key[key] = state
+    for part_id, part in parts.items():
+        if f"{part_id}.{part.get('initial')}" not in by_key:
+            found.append(f"part {part_id} starts in unknown state {part.get('initial')}")
+        for state_id in part.get("states") or []:
+            if f"{part_id}.{state_id}" not in by_key:
+                found.append(f"part {part_id} lists unknown state {state_id}")
+    for event in events:
+        part_id = event.get("part")
+        if part_id not in parts:
+            found.append(f"event {event.get('id')} names unknown part {part_id}")
+        for origin in event.get("from") or []:
+            if f"{part_id}.{origin}" not in by_key:
+                found.append(f"event {event.get('id')} starts from unknown state {origin}")
+        target = event.get("to")
+        if target != "=" and f"{part_id}.{target}" not in by_key:
+            found.append(f"event {event.get('id')} ends in unknown state {target}")
+        if event.get("look") not in looks:
+            found.append(f"event {event.get('id')} names unknown look {event.get('look')}")
+        if not isinstance(event.get("message"), str) or not event.get("message"):
+            found.append(f"event {event.get('id')} has no message")
+    for state in states:
+        key = f"{state.get('part')}.{state.get('id')}"
+        if state.get("look") not in looks:
+            found.append(f"state {key} names unknown look {state.get('look')}")
+        if not isinstance(state.get("message"), str) or not state.get("message"):
+            found.append(f"state {key} has no message")
+        for part_id, names in (state.get("only_with") or {}).items():
+            if part_id not in parts:
+                found.append(f"state {key} names unknown part {part_id}")
+            for name in names:
+                if f"{part_id}.{name}" not in by_key:
+                    found.append(f"state {key} names unknown state {name}")
+        for action in state.get("allows") or []:
+            if action not in actions:
+                found.append(f"state {key} allows unknown action {action}")
+    for action_id, action in actions.items():
+        for part_id in action.get("parts") or []:
+            if part_id not in parts:
+                found.append(f"action {action_id} names unknown part {part_id}")
+                continue
+            for state in (s for s in states if s.get("part") == part_id):
+                if action_id in (state.get("allows") or []):
+                    continue
+                reason = (state.get("refusals") or {}).get(action_id) or state.get("refusal")
+                if not isinstance(reason, str) or not reason:
+                    found.append(f"state {part_id}.{state.get('id')} refuses {action_id} with no reason")
+    priority = machine.get("priority") or []
+    seen = set()
+    for key in priority:
+        if key not in by_key:
+            found.append(f"priority names unknown state {key}")
+        if key in seen:
+            found.append(f"priority lists {key} twice")
+        seen.add(key)
+    loud = [f"{s.get('part')}.{s.get('id')}" for s in states
+            if (parts.get(s.get("part")) or {}).get("picker") and not s.get("quiet")]
+    found += [f"priority leaves out state {key}" for key in loud if key not in seen]
+    found += [f"priority lists quiet state {key}" for key in priority if key in by_key and key not in loud]
+    rest = machine.get("rest")
+    if rest not in by_key:
+        found.append(f"rest names unknown state {rest}")
+    elif not priority or priority[-1] != rest:
+        found.append(f"rest {rest} is not the last of the priority")
+    owners = [(f"{s.get('part')}.{s.get('id')}", s) for s in states] + [(f"event {e.get('id')}", e) for e in events]
+    for field, quote in (("look", ""), ("message", '"')):
+        users = {}
+        for owner, item in owners:
+            value = item.get(field)
+            if value in users:
+                found.append(f"{field} {quote}{value}{quote} is used by {users[value]} and {owner}")
+            users[value] = owner
+    return found
+
+
+def load_machine(path=None):
+    """The review state list held in `machine.js` (or the file at `path`): the
+    JSON between its MACHINE markers, as one dict. Raises `MachineError` naming
+    what is wrong when the file is missing, holds no table or holds a table that
+    refers to a state, look or action it does not define."""
+    source = Path(path) if path is not None else MACHINE_FILE
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as error:
+        raise MachineError(f"the review state list {source.name} cannot be read: {error}") from error
+    marked = _MACHINE_JSON.search(text)
+    if marked is None:
+        raise MachineError(f"{source.name} holds no table between its MACHINE markers")
+    try:
+        machine = json.loads(marked.group(1))
+    except ValueError as error:
+        raise MachineError(f"the table in {source.name} is not valid JSON: {error}") from error
+    try:
+        found = find_machine_problems(machine)
+    except (AttributeError, TypeError) as error:
+        raise MachineError(f"the table in {source.name} has the wrong shape: {error}") from error
+    if found:
+        raise MachineError(f"the table in {source.name} is not sound: " + "; ".join(found))
+    return machine
+
+
 def compass_works(request_path):
     """Whether Compass has a send to answer: a send exists, handed on by a
     waiter or not, and no notes file of the review reports `done` with an
