@@ -6,6 +6,13 @@ searches existing issues for the fingerprint and skips any already open - that
 is the no-duplicates guarantee across sessions and repos. Filing is
 outward-facing, so it is dry-run by default; `--apply` actually creates issues.
 Requires `gh` authenticated.
+
+An issue is public, so its text is built from scrubbed fields (no absolute
+path, see `bugs.scrub`) and then scanned with the privacy guard
+(`compassapi.privacy.scan_text`). A bug whose text still holds a home path, an
+address, a credential or a denylist term is refused: it is not posted, stays
+in the queue, and the output names each finding's line and class, never the
+matched text. The dry run prints the exact title and body `--apply` posts.
 """
 
 import json
@@ -15,6 +22,7 @@ import sys
 
 import bugs
 import vaultlib
+from compassapi import privacy
 
 
 def _repo_slug(vault_root):
@@ -55,25 +63,36 @@ def _existing_issue(slug, fp):
 
 
 def _issue_title(bug):
-    return f"[compass-bug {bug['fingerprint']}] {bug['command']}: {bug['signature'][:80]}"
+    signature = bugs.scrub(bug.get("signature"))[:80]
+    return f"[compass-bug {bug['fingerprint']}] {bugs.scrub(bug.get('command'))}: {signature}"
 
 
 def _issue_body(bug):
-    detail = (bug.get("detail") or "").strip()[:4000]
+    detail = bugs.scrub(bug.get("detail")).strip()[:4000]
     return (
         "Auto-reported by `compass file-bugs`.\n\n"
         f"- fingerprint: `{bug['fingerprint']}`\n"
-        f"- command: `{bug['command']}`\n"
+        f"- command: `{bugs.scrub(bug.get('command'))}`\n"
         f"- occurrences: {bug.get('count', 1)} (first {bug.get('first_seen')}, last {bug.get('last_seen')})\n"
-        f"- compass version: {bug.get('version')}\n\n"
+        f"- compass version: {bugs.scrub(str(bug.get('version')))}\n\n"
         f"```\n{detail}\n```\n"
     )
 
 
-def _create_issue(slug, bug):
+def _findings(title, body):
+    """Privacy findings for the text that would be posted. No address of the
+    author is allowed through: the issue is public."""
+    return privacy.scan_text(f"{title}\n{body}", own=())
+
+
+def _describe(findings):
+    return ", ".join(sorted({f"line {f.line} {f.kind}" for f in findings}))
+
+
+def _create_issue(slug, title, body):
     code, out, err = _gh([
         "issue", "create", "-R", slug,
-        "--title", _issue_title(bug), "--body", _issue_body(bug),
+        "--title", title, "--body", body,
     ])
     if code != 0:
         return None, (err.strip() or "gh issue create failed")
@@ -93,7 +112,7 @@ def run(args):
         sys.stdout.write("compass file-bugs: no unfiled bugs\n")
         return 0
 
-    new, dup, filed = 0, 0, 0
+    new, dup, filed, refused = 0, 0, 0, 0
     for bug in pending:
         existing = _existing_issue(slug, bug["fingerprint"])
         if existing:
@@ -101,8 +120,19 @@ def run(args):
             sys.stdout.write(f"  already open {bug['fingerprint']}: {existing}\n")
             dup += 1
             continue
+        title, body = _issue_title(bug), _issue_body(bug)
+        findings = _findings(title, body)
+        if findings:
+            refused += 1
+            if apply:
+                sys.stderr.write(
+                    f"  REFUSED {bug['fingerprint']}: private text found ({_describe(findings)})\n")
+            else:
+                sys.stdout.write(
+                    f"  would refuse {bug['fingerprint']}: private text found ({_describe(findings)})\n")
+            continue
         if apply:
-            url, err = _create_issue(slug, bug)
+            url, err = _create_issue(slug, title, body)
             if url:
                 bugs.mark_filed(vault_root, bug["fingerprint"], url)
                 sys.stdout.write(f"  filed {bug['fingerprint']}: {url}\n")
@@ -110,13 +140,15 @@ def run(args):
             else:
                 sys.stderr.write(f"  FAILED {bug['fingerprint']}: {err}\n")
         else:
-            sys.stdout.write(f"  would file {bug['fingerprint']}: {_issue_title(bug)}\n")
+            sys.stdout.write(f"  would file {bug['fingerprint']}: {title}\n")
+            sys.stdout.write(f"----- issue body -----\n{body}----- end of issue body -----\n")
             new += 1
 
     if apply:
-        sys.stdout.write(f"compass file-bugs: filed {filed}, already-open {dup}\n")
-    else:
-        sys.stdout.write(
-            f"compass file-bugs: {new} new to file (dry-run; pass --apply), {dup} already open\n"
-        )
+        sys.stdout.write(f"compass file-bugs: filed {filed}, already-open {dup}, refused {refused}\n")
+        return 1 if refused else 0
+    sys.stdout.write(
+        f"compass file-bugs: {new} new to file (dry-run; pass --apply), {dup} already open, "
+        f"{refused} would be refused\n"
+    )
     return 0

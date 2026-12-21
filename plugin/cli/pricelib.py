@@ -157,6 +157,18 @@ MODEL_ALIASES = {
     "claude-sonnet-5.5": "claude-sonnet-5-5",
 }
 
+# A bare Claude family name, as the model policy writes it. It names whichever
+# model of that family the rate table prices. A family with no row (`haiku`)
+# is absent here and prices as unpriced, with a reason naming the family.
+CLAUDE_FAMILY_ALIASES = {
+    "sonnet": "claude-sonnet-5-5",
+    "claude-sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
+    "claude-opus": "claude-opus-5-5",
+}
+CLAUDE_FAMILY_NAMES = frozenset(
+    ("sonnet", "opus", "haiku", "claude-sonnet", "claude-opus", "claude-haiku"))
+
 # The context switch in OpenAI's table: a request above this many input
 # tokens pays the long context column.
 OPENAI_LONG_CONTEXT = 272_000
@@ -747,6 +759,8 @@ def price(family, model, usage, ts=None):
             model_name = parsed.strip()
     display = model_name or "unknown"
     key = canonical_model(model_name)
+    if family_name == "claude" and key in CLAUDE_FAMILY_ALIASES:
+        key = CLAUDE_FAMILY_ALIASES[key]
     tokens = total_tokens(usage)
 
     if family_name == "gemini":
@@ -773,6 +787,14 @@ def price(family, model, usage, ts=None):
                 f"{PRICES_READ})"),
         }
     if key is None or key not in PRICES:
+        if family_name == "claude" and key in CLAUDE_FAMILY_NAMES:
+            reason = (
+                f"the model id '{display}' is a Claude family name with no "
+                f"priced model in the rate table read {PRICES_READ}")
+        else:
+            reason = (
+                f"the model id '{display}' is not in the rate table read "
+                f"{PRICES_READ}")
         return {
             "family": family_name,
             "model": display,
@@ -780,9 +802,7 @@ def price(family, model, usage, ts=None):
             "tokens": tokens,
             "usd": None,
             "state": STATE_UNPRICED,
-            "reason": (
-                f"the model id '{display}' is not in the rate table read "
-                f"{PRICES_READ}"),
+            "reason": reason,
         }
 
     reported = _number(usage.get("cost_usd")) if isinstance(usage, dict) else None

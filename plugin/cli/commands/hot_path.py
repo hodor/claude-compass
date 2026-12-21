@@ -1,19 +1,23 @@
-"""`compass hot-path` - report both hot-path surfaces against the cap.
+"""`compass hot-path` - estimate the token size of two sets of start-here files.
 
-Two distinct surfaces load at fixed points, and each is measured on its
-own (conflating them would hide which one grew):
+The estimate is the character count of each file on disk divided by four
+(`vaultlib.count_tokens`). It is a static size of the files, not a measurement
+of any session: it observes no transcript and does not show that a session or
+a spawned agent read the files.
 
-- The agent surface, what every spawned agent's `initialPrompt` loads:
+Two sets are sized separately, so a growing one is never hidden in the other:
+
+- The agent set, the files the agent templates name in their `initialPrompt`:
   `index.md`, `active.md`, `lessons/index.md` - the high-level index whose
   domain indexes agents grep and descend into - and `conventions/index.md`,
   the generated identity index with one line per active convention rule.
   The full lessons catalog stays the machine index behind `compass
-  lessons`, off the hot path. This is the surface the 5,000-token cap
-  binds; `validate` fails on a breach.
-- The session-start surface, what the session-start rule tells the main
+  lessons`, off the hot path. The 5,000-token cap binds this set;
+  `validate` fails on a breach.
+- The session-start set, the files the session-start rule tells the main
   session to read: `index.md`, `active.md`, `vision.md`,
-  `conventions/index.md`, and the most recent handoff. Measured and
-  reported so its cost is never invisible; no cap binds it yet.
+  `conventions/index.md`, and the most recent handoff. It is sized and
+  reported with no cap.
 
 Read-only; `validate` is what fails on a breach.
 """

@@ -10,7 +10,8 @@ reported one, and `24731+unknown` when some attempts reported and some did
 not. The dollar field is `unpriced` for a family or model the rate table does
 not price, `unknown` when there was no usage to price, and never a zero
 standing in for either. The totals line follows, naming every unpriced model
-in its `unpriced=` list.
+in its `unpriced=` list. After the totals, one `routing: unpriced model=<id>
+reason=<why>` line per unpriced model states the reason in plain words.
 
 `--json` prints the same groups and totals as objects. An empty or missing
 route log prints one line saying it holds no rows and exits 0. A malformed
@@ -102,6 +103,23 @@ def render(summary):
         f"tokens={totals_tokens} "
         f"usd={totals_usd} "
         f"unpriced={unpriced_text or 'none'}")
+    lines.extend(_reason_lines(rows))
+    return lines
+
+
+def _reason_lines(rows):
+    """One line per unpriced model naming why it has no price."""
+    seen = set()
+    lines = []
+    for row in rows:
+        if row.get("state") != pricelib.STATE_UNPRICED:
+            continue
+        model = _one_word(row.get("model"))
+        if model in seen:
+            continue
+        seen.add(model)
+        reason = " ".join(str(row.get("reason") or "no reason recorded").split())
+        lines.append(f"routing: unpriced model={model} reason={reason}")
     return lines
 
 
