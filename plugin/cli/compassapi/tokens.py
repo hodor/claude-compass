@@ -26,16 +26,42 @@ subscription plan this is what the tokens would cost through the API, not a
 charge. A model with no rate keeps its tokens, adds nothing to the cost and is
 named in `unpriced_models`; a cost is never 0 for want of a price.
 
-Reconciliation. For each top-level session that wrote a `cost-state` record,
-`reconciliation` holds the tokens of the last one (`reported`), the tokens
-counted for that session and its subagent files (`counted`) and their
-difference.
+Reconciliation. A `cost-state` record is Claude Code's own total for one
+process run that exited normally: from the run's `startTime` for its
+`totalDuration`, its subagents included. A session file can hold several runs
+(a resume starts a new process), and a run that was killed wrote no
+`cost-state`. `reconciliation` holds one row per distinct `startTime` of each
+top-level session (the last record of that run), comparing `reported`, the
+tokens in the record, with `counted`, the tokens of the responses in the run's
+window: the session's own file and its subagent files, each response once
+within that family and not across families, timestamped from `startTime` to
+`startTime + totalDuration`, each end widened by `WINDOW_SLACK`. A record with
+no `startTime` or `totalDuration` has no window and counts the whole family.
+
+A row has `reported`, `counted`, `difference` (reported minus counted),
+`by_model` (the same three numbers for each model, in `reported` or
+`counted`), `windowed` (whether the window applied), `restored` and
+`restored_base`. The totals of `Reading` are not read from a row.
+
+A small shortfall on the main-loop model is expected: `counted` falls 1 to 3%
+below `reported`, because the process makes internal calls that the transcript
+does not record. A model that serves only such internal calls, and a run that
+restored the total of an earlier run that wrote no `cost-state`, show a larger
+gap. A run that wrote no `cost-state` has nothing to reconcile and gets no row.
+
+A resumed run can start from the total of an earlier run and report that total
+plus its own. When `reported` is at least `counted` plus the total of an
+earlier run of the same session, or of the session this one forked from (the
+earlier session sharing the most responses with it), the earlier total is the
+restored base: `restored` is true, `restored_base` holds it, and `reported`
+and `by_model` have it subtracted.
 
 A line that does not parse is counted in `skipped_lines`, a record of a type
 the reader does not know in `unknown_records`; neither stops the reading.
 """
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,6 +76,10 @@ SUBAGENT = "subagent"
 CAPTURE_WORKER = "capture-worker"
 UNKNOWN_AGENT = "unknown"
 UNKNOWN_MODEL = "unknown"
+
+# A response counts toward a run when its timestamp lies within the run's
+# window widened by this much on each side.
+WINDOW_SLACK = timedelta(seconds=5)
 
 # A file last written longer before the period than this is not opened: its
 # newest record cannot lie in the period.
@@ -127,7 +157,7 @@ class Reading:
     unknown_records: int = 0
     undated_requests: int = 0
     unpriced_models: List[str] = field(default_factory=list)
-    reconciliation: List[Dict[str, int]] = field(default_factory=list)
+    reconciliation: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def totals(self) -> Dict[str, int]:
@@ -196,6 +226,15 @@ def _count(value: Any) -> Optional[int]:
     return None
 
 
+def _millis(value: Any) -> Optional[int]:
+    """A millisecond count: a number of at least 0 as an integer, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value) if value >= 0 else None
+
+
 def _usage_of(message: Dict[str, Any]) -> Optional[Tuple[int, int, int, int, int]]:
     """(input, output, cache read, 5-minute cache write, 1-hour cache write)
     of a message, or None when it has no usage, a usage with a value that is
@@ -233,15 +272,25 @@ class _Response:
     usage: Tuple[int, int, int, int, int]
 
 
+@dataclass
+class _CostRun:
+    """The last `cost-state` record of one process run: its start and length
+    in milliseconds (None when absent or not a count) and its model usage."""
+
+    start_ms: Optional[int]
+    duration_ms: Optional[int]
+    model_usage: Dict[str, Any]
+
+
 class _Scan:
-    """One pass over a session file: its responses by id in file order, the
-    last `cost-state` model usage, the time of its first record and whether
+    """One pass over a session file: its responses by id in file order, its
+    `cost-state` runs (the last record of each distinct `startTime`), the time of its first record and whether
     its first message is the lesson-capture prompt."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.responses: Dict[str, _Response] = {}
-        self.cost_state: Optional[Dict[str, Any]] = None
+        self.cost_runs: Dict[Optional[int], _CostRun] = {}
         self.first_when: Optional[datetime] = None
         self.is_capture = False
         self.skipped = 0
@@ -275,7 +324,9 @@ class _Scan:
             self._seen_user = True
             self.is_capture = _first_text(record).lstrip().startswith(CAPTURE_PROMPT_HEAD)
         elif kind == "cost-state" and isinstance(record.get("modelUsage"), dict):
-            self.cost_state = record["modelUsage"]
+            start = _millis(record.get("startTime"))
+            self.cost_runs[start] = _CostRun(
+                start, _millis(record.get("totalDuration")), record["modelUsage"])
         elif kind == "assistant":
             self._assistant(record, number)
 
@@ -317,12 +368,103 @@ def _price(model: str, usage: Tuple[int, int, int, int, int]) -> Optional[float]
     return float(usd) if priced.get("state") == pricelib.STATE_PRICED and usd is not None else None
 
 
-def _reported_tokens(model_usage: Dict[str, Any]) -> int:
-    total = 0
-    for entry in model_usage.values():
+def _reported_by_model(model_usage: Dict[str, Any]) -> Dict[str, int]:
+    """The tokens a `cost-state` reports for each model; an entry that is not
+    a mapping adds nothing."""
+    found: Dict[str, int] = {}
+    for model, entry in model_usage.items():
         if isinstance(entry, dict):
-            total += sum(_count(entry.get(key)) or 0 for key in _COST_STATE_KEYS)
-    return total
+            found[str(model)] = sum(_count(entry.get(key)) or 0
+                                    for key in _COST_STATE_KEYS)
+    return found
+
+
+def _family_responses(top: _Scan, subagents: List[_Scan]) -> Dict[str, _Response]:
+    """Every response of a session family, each once: a response in several
+    files of the family belongs to the first of them, the session's own file
+    before its subagent files."""
+    found: Dict[str, _Response] = {}
+    for scan in [top, *subagents]:
+        for key, response in scan.responses.items():
+            found.setdefault(key, response)
+    return found
+
+
+def _window(run: _CostRun) -> Optional[Tuple[datetime, datetime]]:
+    """The span of a run widened by `WINDOW_SLACK`, or None when the record
+    gives no usable start and length."""
+    if run.start_ms is None or run.duration_ms is None:
+        return None
+    try:
+        start = datetime.fromtimestamp(run.start_ms / 1000, tz=timezone.utc)
+        end = start + timedelta(milliseconds=run.duration_ms)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return start - WINDOW_SLACK, end + WINDOW_SLACK
+
+
+def _counted_by_model(responses: Dict[str, _Response],
+                      window: Optional[Tuple[datetime, datetime]]) -> Dict[str, int]:
+    """The tokens of the responses in `window` (every response when there is
+    none) for each model; a response with no timestamp is outside any window."""
+    found: Dict[str, int] = {}
+    for response in responses.values():
+        if window is not None:
+            if response.when is None or not window[0] <= response.when <= window[1]:
+                continue
+        found[response.model] = found.get(response.model, 0) + sum(response.usage)
+    return found
+
+
+@dataclass
+class _Earlier:
+    """A cost-state run of an earlier session, a possible restored base."""
+
+    start_ms: Optional[int]
+    by_model: Dict[str, int]
+
+    @property
+    def total(self) -> int:
+        return sum(self.by_model.values())
+
+
+def _restored_base(reported: int, counted: int, run: _CostRun,
+                   candidates: List[_Earlier]) -> Optional[_Earlier]:
+    """The latest earlier run whose total fits under `reported` beside
+    `counted`: the run restored its cost from it. Only runs that started
+    before this one qualify."""
+    fits = [c for c in candidates
+            if c.total > 0 and reported >= counted + c.total
+            and (run.start_ms is None or c.start_ms is None
+                 or c.start_ms < run.start_ms)]
+    if not fits:
+        return None
+    return max(fits, key=lambda c: (c.start_ms if c.start_ms is not None else -1,
+                                    c.total))
+
+
+def _reconcile(run: _CostRun, responses: Dict[str, _Response],
+               candidates: List[_Earlier]) -> Dict[str, Any]:
+    """The reconciliation row of one run against the responses of its family;
+    `candidates` are the earlier runs it may have restored its cost from."""
+    window = _window(run)
+    reported_by = _reported_by_model(run.model_usage)
+    counted_by = _counted_by_model(responses, window)
+    reported = sum(reported_by.values())
+    counted = sum(counted_by.values())
+    base = _restored_base(reported, counted, run, candidates)
+    if base is not None:
+        reported_by = {m: max(0, n - base.by_model.get(m, 0))
+                       for m, n in reported_by.items()}
+        reported = sum(reported_by.values())
+    by_model = {}
+    for model in sorted(set(reported_by) | set(counted_by)):
+        rep, cnt = reported_by.get(model, 0), counted_by.get(model, 0)
+        by_model[model] = {"reported": rep, "counted": cnt, "difference": rep - cnt}
+    return {"reported": reported, "counted": counted,
+            "difference": reported - counted, "by_model": by_model,
+            "windowed": window is not None, "restored": base is not None,
+            "restored_base": base.total if base else 0}
 
 
 def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[_Scan, List[_Scan]]]:
@@ -377,24 +519,40 @@ def read_project(project: Union[str, Path], days: int = 7,
     claimed = set()
     unpriced = set()
     for folders in groups:
+        earlier_families: List[Tuple[set, List[_Earlier]]] = []
         for top, subagents in _families(folders, cutoff):
-            counted = _claim(reading, top, subagents, cutoff, claimed, unpriced)
-            if top.cost_state is not None:
-                reported = _reported_tokens(top.cost_state)
-                reading.reconciliation.append({
-                    "reported": reported, "counted": counted,
-                    "difference": reported - counted})
+            _claim(reading, top, subagents, cutoff, claimed, unpriced)
+            responses = _family_responses(top, subagents)
+            runs = sorted(top.cost_runs.values(),
+                          key=lambda r: -1 if r.start_ms is None else r.start_ms)
+            parent = _fork_parent(responses, earlier_families)
+            own: List[_Earlier] = []
+            for run in runs:
+                reading.reconciliation.append(
+                    _reconcile(run, responses, own + parent))
+                own.append(_Earlier(run.start_ms, _reported_by_model(run.model_usage)))
+            earlier_families.append((set(responses), own))
     reading.requests.sort(key=lambda r: r.timestamp)
     reading.unpriced_models = sorted(unpriced)
     return reading
 
 
+def _fork_parent(responses: Dict[str, _Response],
+                 earlier: List[Tuple[set, List[_Earlier]]]) -> List[_Earlier]:
+    """The cost-state runs of the earlier session that shares the most
+    responses with this one, none when it shares none."""
+    best, best_shared = [], 0
+    for keys, runs in earlier:
+        shared = len(keys.intersection(responses))
+        if shared > best_shared:
+            best, best_shared = runs, shared
+    return best
+
+
 def _claim(reading: Reading, top: _Scan, subagents: List[_Scan],
-           cutoff: datetime, claimed: set, unpriced: set) -> int:
+           cutoff: datetime, claimed: set, unpriced: set) -> None:
     """Add the requests of a session and its subagents that no earlier file
-    claimed and that fall in the period; return the tokens of every response
-    the session claimed, in the period or not."""
-    counted = 0
+    claimed and that fall in the period."""
     for scan in [top, *subagents]:
         is_top = scan is top
         kind = (CAPTURE_WORKER if scan.is_capture else MAIN) if is_top else SUBAGENT
@@ -407,7 +565,6 @@ def _claim(reading: Reading, top: _Scan, subagents: List[_Scan],
                 continue
             claimed.add(key)
             inp, out, read, write, hour = response.usage
-            counted += inp + out + read + write + hour
             if response.when is None:
                 reading.undated_requests += 1
                 continue
@@ -422,4 +579,3 @@ def _claim(reading: Reading, top: _Scan, subagents: List[_Scan],
                 cache_read_tokens=read, cache_write_tokens=write,
                 cache_write_1h_tokens=hour, cost_usd=cost, response_id=key,
                 file=scan.path))
-    return counted
