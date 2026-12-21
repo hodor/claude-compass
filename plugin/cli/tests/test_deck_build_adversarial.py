@@ -965,6 +965,17 @@ Object.keys(typing).forEach((name) => {
     (key) => press(key, typing[name]).defaultPrevented);
   out.typing[name] = { before, after: state(), prevented };
 });
+const radio = { tagName: "INPUT", getAttribute(name) { return name === "type" ? "radio" : null; } };
+const textInput = { tagName: "INPUT", getAttribute(name) { return name === "type" ? "text" : null; } };
+out.radio = { before: state() };
+out.radio.right_prevented = press("ArrowRight", radio).defaultPrevented;
+out.radio.after_right = state();
+out.radio.left_prevented = press("ArrowLeft", radio).defaultPrevented;
+out.radio.after_left = state();
+out.radio.down_prevented = press("ArrowDown", radio).defaultPrevented;
+out.radio.up_prevented = press("ArrowUp", radio).defaultPrevented;
+out.radio.after_up_down = state();
+out.text_input = { before: state(), prevented: press("ArrowRight", textInput).defaultPrevented, after: state() };
 const beforeAlt = state();
 press("ArrowLeft", plain, { altKey: true });
 out.alt = { before: beforeAlt, after: state() };
@@ -1096,3 +1107,23 @@ def test_two_hundred_cards_build_in_seconds_into_a_page_of_sane_size(
     tree = parse_page(read_html(project))
     assert len(list_articles(tree)) == 200
     assert len(tree.find_all("nav")[0].find_all("a")) == 200
+
+
+def test_arrow_keys_on_a_choice_move_slides_and_never_change_the_choice(
+        starting_page, tmp_path):
+    """Adversarial where: Left or Right pressed on a Yes / No radio changes the
+    picked answer (the browser's own radio arrows) instead of moving the
+    slide; Up or Down changes the answer; or a text input loses its caret
+    keys to the slide."""
+    ids, out = run_keyboard(tmp_path, starting_page["tree"], "")
+    radio = out["radio"]
+    start = ids.index(radio["before"]["current"])
+    assert radio["right_prevented"] is True
+    assert radio["after_right"]["current"] == ids[start + 1]
+    assert radio["left_prevented"] is True
+    assert radio["after_left"]["current"] == ids[start]
+    assert radio["down_prevented"] is True and radio["up_prevented"] is True
+    assert radio["after_up_down"]["current"] == ids[start]
+    text_input = out["text_input"]
+    assert text_input["prevented"] is False
+    assert text_input["after"]["current"] == text_input["before"]["current"]

@@ -306,14 +306,24 @@ html.js.since-open #deck-prev, html.js.since-open #deck-next, html.js.since-open
     if (index >= 0) show(index);
   }
 
+  function choosing(target) {
+    var tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+    var type = tag === "input" ? String(target.type || (target.getAttribute && target.getAttribute("type")) || "").toLowerCase() : "";
+    return type === "radio" || type === "checkbox";
+  }
+
   function typing(target) {
     var tag = target && target.tagName ? target.tagName.toLowerCase() : "";
-    return tag === "textarea" || tag === "input" || tag === "select" ||
-      (target && target.isContentEditable);
+    return !choosing(target) && (tag === "textarea" || tag === "input" || tag === "select" ||
+      (target && target.isContentEditable));
   }
 
   document.addEventListener("keydown", function (event) {
     if (event.altKey || event.ctrlKey || event.metaKey || typing(event.target)) return;
+    if (choosing(event.target) && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      return;
+    }
     if (sinceOpen()) {
       var tag = event.target && event.target.tagName ? event.target.tagName.toLowerCase() : "";
       if (event.key === "Enter" && tag === "a") return;
