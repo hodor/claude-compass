@@ -32,7 +32,7 @@ The kinds of `Item`, each with the fields `name` and `chars`:
 `Item.agent` is the agent type of the session the item came from ("" for a main
 session). An unlabelled item in a session of a shipped agent type, or of the
 lesson-capture worker (`CAPTURE_WORKER`), is `GROUP_AGENTS` work, unless its
-`how` is `host`.
+`how` is `host` or it is the `rest` of an agent prompt.
 
 The shipped names live in `parts.json` beside this file: every skill folder,
 every agent with the skills it preloads and the character count of its body,
@@ -70,11 +70,15 @@ _WORD = re.compile(
     r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&"'])+|&&|\|\||[;|&\n]""")
 _OPERATORS = {"&&", "||", ";", "|", "&", "\n"}
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_PYTHON_WORDS = {"python", "python3", "python.exe", "python3.exe", "py",
-                 "py.exe"}
+_PYTHON_WORD = re.compile(r"^(?:python[0-9.]*|py)(?:\.exe)?$")
+_FLAGS_WITH_VALUE = {"-X", "-W", "-Q"}
+_SHELL_WORDS = {"if", "then", "else", "elif", "do", "while", "until"}
+_WRAPPER_WORDS = {"nohup", "time", "exec", "sudo", "command", "env", "timeout"}
+_DURATION = re.compile(r"^[0-9.]+[smhd]?$")
+_HEREDOC = re.compile(r"^<<-?(\w*)$")
 _CLI_WORD = re.compile(r"^(?:(?:.*/)?cli/)?compass(?:\.cmd)?$")
 
-_cache = {}  # type: Dict[str, Tuple[int, Manifest]]
+_cache = {}  # type: Dict[str, Tuple[Tuple[int, int], Manifest]]
 
 
 @dataclass(frozen=True)
@@ -102,7 +106,8 @@ def load_manifest(path: Optional[Union[str, Path]] = None) -> Manifest:
     """The list of Compass's own names read from `parts.json` (or `path`).
     The result is shared between calls and must not be changed."""
     target = Path(path) if path is not None else MANIFEST_PATH
-    stamp = target.stat().st_mtime_ns
+    info = target.stat()
+    stamp = (info.st_mtime_ns, info.st_size)
     cached = _cache.get(str(target))
     if cached is not None and cached[0] == stamp:
         return cached[1]
@@ -118,7 +123,7 @@ def write_manifest(manifest: Manifest,
     target = Path(path) if path is not None else MANIFEST_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    target.write_text(text, encoding="utf-8", newline="\n")
+    target.write_bytes(text.encode("utf-8"))
     return target
 
 
@@ -329,6 +334,8 @@ def _command(item: Item, manifest: Manifest) -> Optional[Label]:
     name = compass_command(item.name)
     if name and name in manifest.get("commands", ()):
         return Label(GROUP_COMPASS, "command " + name)
+    if name:
+        return Label(GROUP_OTHER, OWN)
     return _unnamed(item, manifest)
 
 
@@ -337,34 +344,66 @@ def compass_command(command_line: str) -> str:
     .claude/cli/compass review x`), or an empty string when no part of the line
     runs the Compass CLI. A line runs it when a command of the line starts with
     `compass` or with a path ending in `cli/compass`, after any `NAME=value`
-    words and a leading `python`, `python3` or `py` with its flags."""
+    words, shell keywords such as `then`, a wrapper such as `nohup` or
+    `timeout 60`, and a leading `python`, `python3` or `py` with its flags.
+    The lines of a here-document are text, never commands."""
     segment = []  # type: List[str]
-    for word in _WORD.findall(command_line) + ["\n"]:
+    heredoc = ""
+    after_newline = False
+    words = _WORD.findall(command_line) + ["\n"]
+    for index, word in enumerate(words):
+        if heredoc:
+            if word == heredoc and after_newline:
+                heredoc = ""
+            after_newline = word == "\n"
+            continue
         if word in _OPERATORS:
             found = _segment_command(segment)
             if found:
                 return found
             segment = []
-        else:
-            segment.append(word.replace('"', "").replace("'", ""))
+            after_newline = word == "\n"
+            continue
+        word = word.replace('"', "").replace("'", "")
+        marker = _HEREDOC.match(word)
+        if marker:
+            heredoc = marker.group(1) or (words[index + 1]
+                                          if index + 1 < len(words) else "")
+            after_newline = False
+        segment.append(word)
     return ""
 
 
 def _segment_command(words: List[str]) -> str:
     index = 0
-    while index < len(words) and _ENV_ASSIGNMENT.match(words[index]):
-        index += 1
-    if index < len(words) and \
-            words[index].replace("\\", "/").rsplit("/", 1)[-1].lower() \
-            in _PYTHON_WORDS:
+    while index < len(words):
+        word = words[index].lstrip("({$`!")
+        if not word or _ENV_ASSIGNMENT.match(word) or word in _SHELL_WORDS:
+            index += 1
+        elif word in _WRAPPER_WORDS:
+            index += 1
+            if word == "timeout" and index < len(words) \
+                    and _DURATION.match(words[index]):
+                index += 1
+        else:
+            break
+    if index >= len(words):
+        return ""
+    if _PYTHON_WORD.match(
+            words[index].replace("\\", "/").rsplit("/", 1)[-1].lower()):
         index += 1
         while index < len(words) and words[index].startswith("-"):
+            flag = words[index]
             index += 1
+            if flag in ("-c", "-m"):
+                return ""
+            if flag in _FLAGS_WITH_VALUE:
+                index += 1
     if index + 1 >= len(words):
         return ""
-    if not _CLI_WORD.match(words[index].replace("\\", "/")):
+    if not _CLI_WORD.match(words[index].replace("\\", "/").lstrip("({$`")):
         return ""
-    return words[index + 1]
+    return words[index + 1].strip("`)};")
 
 
 _HANDLERS = {

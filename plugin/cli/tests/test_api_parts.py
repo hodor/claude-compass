@@ -352,6 +352,17 @@ def test_hook_success_text_is_never_labelled(first_line):
     'python "C:\\work\\proj\\.claude\\cli\\compass" review',
     "git status; python .claude/cli/compass review",
     "python .claude/cli/compass review | head -5",
+    "python3.12 .claude/cli/compass review x",
+    "python -X utf8 .claude/cli/compass sync",
+    "python -W ignore .claude/cli/compass sync",
+    "if true; then compass sync; fi",
+    "(compass sync)",
+    "$(compass review)",
+    "timeout 60 compass review",
+    "nohup python .claude/cli/compass sync",
+    "{ compass sync; }",
+    "cat > notes.md <<EOF\nhello\nEOF\ncompass review",
+    "cat <<'EOF' | head\ntext\nEOF\ncompass sync",
 ])
 def test_a_command_that_runs_a_listed_compass_command_is_compass_text(command):
     group, part = label("command_output", command)
@@ -365,8 +376,12 @@ def test_a_command_that_runs_a_listed_compass_command_is_compass_text(command):
     "echo compass review",
     'git commit -m "x; compass review"',
     "grep compass review notes.txt",
-    "python .claude/cli/compass nonsense",
     'python3 "$CLAUDE_PLUGIN_ROOT/cli/compass"',
+    "python -c 'import x' .claude/cli/compass review",
+    "python -m compass review",
+    "cat > notes.md <<EOF\ncompass review\nEOF",
+    "cat > notes.md << 'EOF'\ncompass review\nEOF",
+    "cat <<-EOF\n  python .claude/cli/compass sync\nEOF",
     "cat .claude/cli/compass review",
     "python tools/compass review",
     "ls",
@@ -375,6 +390,19 @@ def test_a_command_that_runs_a_listed_compass_command_is_compass_text(command):
 def test_any_other_command_is_not_compass_text(command):
     assert label("command_output", command) == (
         parts.GROUP_OTHER, parts.OTHER)
+
+
+def test_a_subcommand_outside_the_list_is_your_own():
+    assert label("command_output", "python .claude/cli/compass nonsense") == (
+        parts.GROUP_OTHER, parts.OWN)
+    assert label("command_output", "compass nonsense", agent="worker") == (
+        parts.GROUP_OTHER, parts.OWN)
+
+
+def test_a_command_line_names_the_compass_command_it_runs():
+    assert parts.compass_command("cd x && python .claude/cli/compass sync") \
+        == "sync"
+    assert parts.compass_command("echo compass review") == ""
 
 
 def test_the_real_list_names_review_as_a_compass_command():
@@ -419,6 +447,19 @@ def test_the_item_keeps_its_fields_in_order():
 
 # ----- the shipped file
 
+def test_a_file_changed_at_the_same_time_stamp_is_read_again(tmp_path):
+    path = tmp_path / "parts.json"
+    stamp = 10 ** 18
+    path.write_text(json.dumps(dict(INVENTED, rules=["aaaa.md"])),
+                    encoding="utf-8")
+    os.utime(path, ns=(stamp, stamp))
+    assert parts.load_manifest(path)["rules"] == ["aaaa.md"]
+    path.write_text(json.dumps(dict(INVENTED, rules=["bbbbbbbb.md"])),
+                    encoding="utf-8")
+    os.utime(path, ns=(stamp, stamp))
+    assert parts.load_manifest(path)["rules"] == ["bbbbbbbb.md"]
+
+
 def test_the_shipped_file_is_valid_json_with_the_four_lists():
     path = Path(parts.__file__).with_name("parts.json")
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -426,7 +467,7 @@ def test_the_shipped_file_is_valid_json_with_the_four_lists():
     assert data["skills"] == sorted(data["skills"])
 
 
-def test_loading_reads_the_file_next_to_the_module_when_given_no_path(tmp_path):
+def test_loading_reads_the_file_at_the_path_it_is_given(tmp_path):
     other = tmp_path / "parts.json"
     other.write_text(json.dumps(INVENTED), encoding="utf-8")
     assert parts.load_manifest(other) == INVENTED
