@@ -2348,8 +2348,11 @@ describe("layer: the tour", () => {
      *  never starts after the typing ends. */
     const ctx = startLayer({ options: tourSaved(null, []) });
     ensureOpen(ctx, "n1");
+    sendButton(ctx).click();
     kit.type(textareaOf(ctx, "n1"), "half a sentence");
-    finishRound(ctx);
+    ctx.layer.receive({ type: "status", status: WORKING });
+    ctx.layer.receive({ type: "tour", steps: TOUR_STEPS });
+    ctx.layer.receive({ type: "status", status: DONE });
     assert.equal(stepShown(ctx), null, "typing in progress");
     assert.equal(seen(ctx).length, 0);
     assert.equal(textareaOf(ctx, "n1").value, "half a sentence");
@@ -6885,5 +6888,38 @@ describe("layer: Compass working band when the review closes", () => {
     assert.equal(wkAll(ctx, "cn-band").length, 1);
     ctx.layer.receive({ type: "finished" });
     assert.equal(wkAll(ctx, "cn-band").length, 0, "the band stays on a finished review");
+  });
+});
+
+describe("layer: Send carries unsaved note text and changed answers", () => {
+  it("sends a note whose text was typed but not yet saved", () => {
+    /** Adversarial where: words typed in a note's field without saving it are left out, so Send says
+     *  there is nothing to send while the reader sees their note on the page. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const n = ctx.doc.querySelectorAll("textarea").filter((t) => !kit.isHidden(t)).pop();
+    kit.type(n, "typed, never saved");
+    sendButton(ctx).click();
+    const sends = ctx.host.of("send");
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0].notes, [id]);
+    assert.equal(savedNote(ctx, id).messages.pop().text, "typed, never saved");
+  });
+
+  it("sends when only an answer changed, and not again until an answer changes", () => {
+    /** Adversarial where: a page whose only input is a written answer refuses Send with "no open
+     *  notes", or the same unchanged answers are sent again and use up a round. */
+    const ctx = startAnswerLayer();
+    typeInto(ctx, "q1", "different faces for each");
+    buttonNamed(ctx, /^Send to Compass/).click();
+    assert.equal(ctx.host.of("send").length, 1);
+    assert.deepEqual(ctx.host.of("send")[0].notes, []);
+    const ready = { type: "status", status: { state: "done", text: "Ready", step: null, of: null } };
+    ctx.layer.receive(ready);
+    buttonNamed(ctx, /^Send to Compass/).click();
+    assert.equal(ctx.host.of("send").length, 1, "unchanged answers were sent again");
+    chooseRadio(ctx, "q1.g1", "wrong");
+    buttonNamed(ctx, /^Send to Compass/).click();
+    assert.equal(ctx.host.of("send").length, 2);
   });
 });

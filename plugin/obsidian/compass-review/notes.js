@@ -2567,14 +2567,42 @@
       return live().filter((n) => !n.resolved && n.messages.length > 0 && n.messages[n.messages.length - 1].author === "human");
     }
 
+    // The answers as last sent: { id: [choice, text] } as JSON, null before the first send of this page.
+    let sentAnswers = null;
+
+    function answerValues() {
+      const values = {};
+      for (const [id, view] of answerViews) {
+        const record = view.widget ? view.widget.save() : {};
+        const choice = typeof record.choice === "string" && record.choice !== "-" ? record.choice
+          : typeof record.picked === "string" ? record.picked : null;
+        const text = typeof record.text === "string" ? record.text.trim() : "";
+        if (choice !== null || text !== "") values[id] = [choice, text];
+      }
+      return JSON.stringify(values);
+    }
+
+    function answersToSend() {
+      const now = answerValues();
+      return now !== (sentAnswers === null ? "{}" : sentAnswers);
+    }
+
+    function sayDrafts() {
+      for (const n of live()) {
+        if (!n.resolved && n.view && n.view.ta && n.view.ta.value.trim() !== "") say(n.id, n.view.ta.value);
+      }
+    }
+
     function send() {
       if (finished || busy()) return;
+      sayDrafts();
       const ids = openNotes().map((n) => n.id);
-      if (ids.length === 0) {
-        hintEl.textContent = "Nothing to send: no open notes";
+      if (ids.length === 0 && !answersToSend()) {
+        hintEl.textContent = "Nothing to send: no open notes and no changed answers";
         hintEl.hidden = false;
         return;
       }
+      sentAnswers = answerValues();
       hintEl.hidden = true;
       sends += 1;
       const at = stampFor(null);
