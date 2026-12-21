@@ -48,6 +48,7 @@ import os
 import subprocess
 import sys
 from functools import lru_cache
+from typing import NamedTuple
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -4439,6 +4440,694 @@ def cards(cites):
         "lines": cites["choice"],
     })
     return out
+
+
+# ----- state looks: Pixel Buddy for every state and event of the review
+# state list (plugin/obsidian/compass-review/machine.js). A pose is one still
+# picture of the buddy built from named parts: eyes, mouth, arms, the colour
+# of the disc rim, a corner mark, a body tone and a lift or lean. A look is a
+# list of steps (a pose, a heading of the arrow and a time). A state's look
+# plays in a loop; an event's look plays once and settles into the look of the
+# state it leads to. A new state or event is one entry of STATE_LOOKS.
+
+TONES = {
+    "blue": ("b", "B"), "grey": ("x", "z"), "green": ("g", "G"),
+    "violet": ("v", "V"), "teal": ("s", "S"), "ghost": ("b", "B"),
+}
+RIMS = {"white": "w", "blue": "b", "amber": "y", "red": "n", "grey": "x",
+        "green": "g", "violet": "v", "dark": "d"}
+FIGURE_TOP = 7        # the top row of the standing body
+FACE_ROW = 8          # the row the eyes' tops sit on
+DISC_AT = (8, 13)     # the top left of the 16 by 16 disc grid
+EYE_LEFT, EYE_RIGHT = 9, 18   # the left columns of the eye blocks
+
+
+def _blocks(left, top, right=None):
+    """The rows of a left eye and, when it differs, of the right eye; `top`
+    is the first row, relative to the row the eyes sit on."""
+    return {"left": left, "right": right, "top": top}
+
+
+def _ball(px, py):
+    """A white eyeball with an ink pupil, the pupil `px` columns and `py`
+    rows from the top left of the ball's inside."""
+    rows = [list(row) for row in (".ooo.", "owwwo", "owwwo", "owwwo",
+                                  ".ooo.")]
+    for dy in (0, 1):
+        rows[2 + py + dy - 1][1 + px] = "o"
+    return ["".join(row) for row in rows]
+
+
+EYES = {
+    "dot": _blocks(["..wo.", "..oo.", "..oo."], 0),
+    "focus": _blocks([".o...", "..o..", ".ooo."], 0),
+    "happy": _blocks(["..o..", ".o.o."], 1),
+    "shut": _blocks([".ooo."], 2),
+    "wide": _blocks([".ooo.", "owwwo", "owowo", "owowo", ".ooo."], -1),
+    "lookl": _blocks(_ball(0, 0), -1),
+    "lookr": _blocks(_ball(2, 0), -1),
+    "looku": _blocks(_ball(1, 0), -1),
+    "lookd": _blocks(_ball(1, 1), -1),
+    "cross": _blocks(["o...o", ".o.o.", "..o..", ".o.o.", "o...o"], -1),
+    "dizzy": _blocks([".ooo.", "o...o", "o.o.o", "o....", ".ooo."], -1),
+    "wink": _blocks(["..wo.", "..oo.", "..oo."], 0,
+                    ["..o..", ".o.o."]),
+    "tear": _blocks(["..wo.", "..oo.", "..oo.", "w....", "w...."], 0),
+    "lid": _blocks([".ooo.", ".owo."], 2),
+    "star": _blocks(["..y..", ".yyy.", "..y.."], 0),
+    "angry": _blocks(["oo...", ".ooo.", ".....", "..oo.", "..oo."], -2),
+    "worried": _blocks(["...oo", ".oo..", ".....", "..oo.", "..oo."], -2),
+    "squint": _blocks(["o....", ".oo..", "..o..", ".oo..", "o...."], -1),
+}
+
+MOUTHS = {
+    "flat": [".oooo.", "......"],
+    "slant": [".o....", "..ooo."],
+    "smile": ["o....o", ".oooo."],
+    "grin": [".oooo.", "..nn.."],
+    "o": ["..oo..", ".o..o.", "..oo.."],
+    "bigo": [".oooo.", ".onno.", ".oooo."],
+    "frown": ["..oo..", ".o..o."],
+    "wavy": ["o.o.o.", ".o.o.o"],
+    "dot": ["......", "..oo.."],
+    "tongue": ["oooooo", "..pp..", "..pp.."],
+    "teeth": ["oooooo", "owwwwo", ".oooo."],
+    "smirk": ["....o.", ".ooo.."],
+    "yawn": [".oooo.", "o....o", ".oooo."],
+}
+
+# Each arm is a hand position (x, y) for the left and the right arm; None
+# keeps the arm out of the picture.
+ARMS = {
+    "down": ((1, 25), (30, 25)),
+    "wl": ((2, 7), (30, 25)),
+    "wr": ((1, 25), (29, 7)),
+    "ll": ((0, 14), (30, 25)),
+    "lr": ((1, 25), (31, 14)),
+    "cheer": ((2, 5), (29, 5)),
+    "out": ((0, 18), (31, 18)),
+    "front": ((6, 24), (25, 24)),
+    "cheeks": ((6, 12), (25, 12)),
+    "shrug": ((0, 15), (31, 15)),
+}
+SHOULDERS = ((4, 20), (27, 20))
+
+# The corner marks: pixel rows of palette letters and the slots they take.
+MARKS = {
+    "excl": ["yy", "yy", "yy", "yy", "..", "yy", "yy"],
+    "ques": [".yyy.", "y...y", "....y", "..yy.", "..y..", ".....", "..y.."],
+    "zzz": ["...www", "....w.", "..w.w.", "...w..", "www...", ".w....",
+            "www..."],
+    "cross": ["n...n", ".n.n.", "..n..", ".n.n.", "n...n"],
+    "check": ["....gg", "...gg.", "g.gg..", ".gg...", "..g..."],
+    "dots": ["ww.ww.ww", "ww.ww.ww"],
+    "bolt": ["..yyy", "..yy.", ".yyy.", ".yy..", "yy...", "y...."],
+    "drop": ["..b..", "..b..", ".bbb.", "bbbbb", "bbbbb", ".bbb."],
+    "mail": ["wwwwwww", "wxwwwxw", "wwxwxww", "wwwxwww", "wwwwwww"],
+    "disk": ["wwwwww", "wxxxxw", "wxxxxw", "wwwwww", "w.oo.w", "wwwwww"],
+    "clock": [".www.", "w.w.w", "w.ww.", "w...w", ".www."],
+    "reload": [".wwww", "w...w", "w..ww", "w...w", ".www."],
+    "link": ["www.www", "w.w.w.w", "www.www"],
+    "signal": ["..gggg", ".g....", "g..gg.", "..g..g", "..g..."],
+    "page": ["wwww.", "wxxww", "wxxxw", "wwwww", "wxxxw", "wwwww"],
+    "tabs": [".wwwww", ".w...w", "wwwww.w", "w...w.w", "w...www", "wwwww.."],
+    "play": ["w....", "ww...", "www..", "ww...", "w...."],
+    "pause": ["ww.ww", "ww.ww", "ww.ww", "ww.ww", "ww.ww"],
+    "stop": [".nnn.", "nnnnn", "nnnnn", "nnnnn", ".nnn."],
+    "spark": ["..y..", "..y..", "yyyyy", "..y..", "..y.."],
+    "gear": ["w.w.w", ".www.", "ww.ww", ".www.", "w.w.w"],
+    "hourglass": ["wwwww", ".www.", "..w..", ".www.", "wwwww"],
+    "up": ["..w..", ".www.", "w.w.w", "..w..", "..w.."],
+    "plus": ["..g..", "..g..", "ggggg", "..g..", "..g.."],
+    "swap": [".w.....", "wwwwwww", ".w....w", "w....w.", "wwwwwww",
+             ".....w."],
+    "lock": [".www.", "w...w", "wwwww", "wwowx", "wwwww"],
+    "bell": ["..y..", ".yyy.", ".yyy.", "yyyyy", "..y.."],
+    "eye": ["..www..", ".w...w.", "w..x..w", ".w...w.", "..www.."],
+    "heart": [".n.n.", "nnnnn", "nnnnn", ".nnn.", "..n.."],
+    "wave": ["w.w.w", ".w.w.", "w.w.w"],
+    "none": [],
+}
+SLOTS = ("tl", "tc", "tr")
+
+
+class Pose(NamedTuple):
+    """One still of the buddy; see the section comment."""
+    eyes: str = "dot"
+    mouth: str = "flat"
+    arms: str = "down"
+    rim: str = "white"
+    mark: str = "none"
+    slot: str = "tr"
+    tone: str = "blue"
+    lift: int = 0
+    lean: int = 0
+    dx: int = 0
+
+
+def _blit(canvas, rows, x, y):
+    for j, row in enumerate(rows):
+        for i, char in enumerate(row):
+            if char != ".":
+                canvas.put([(x + i, y + j)], char)
+
+
+def _mirrored(rows):
+    return [row[::-1] for row in rows]
+
+
+def _lean(canvas, cut, lean):
+    """The rows of `canvas` above row `cut` slid sideways, most at the top
+    and none at `cut`, so the head leans over the belly."""
+    if not lean:
+        return canvas
+    out = Canvas(canvas.size)
+    top = FIGURE_TOP - 2
+    for y in range(canvas.size):
+        shift = 0
+        if y < cut:
+            shift = round(lean * (cut - y) / max(cut - top, 1))
+        for x in range(canvas.size):
+            char = canvas.get(x, y)
+            if char != ".":
+                out.put([(x + shift, y)], char)
+    return out
+
+
+def _shift(canvas, dx, dy=0):
+    if not dx and not dy:
+        return canvas
+    out = Canvas(canvas.size)
+    for x, y in canvas.painted():
+        out.put([(x + dx, y + dy)], canvas.get(x, y))
+    return out
+
+
+def _body_of(pose):
+    fill, shade = TONES[pose.tone]
+    cy = 19 - pose.lift
+    body = Canvas(BIG)
+    body.ellipse(16, cy, 14.5, 12.5, fill)
+    body.shade(16, cy, 9.5, 15, shade, 6)
+    if pose.tone == "ghost":
+        body.put([(x, y) for x, y in body.painted() if (x + y) % 2 == 0],
+                 ".")
+    return body
+
+
+def _eyes_of(pose):
+    spec = EYES[pose.eyes]
+    top = FACE_ROW - pose.lift + spec["top"]
+    eyes = Canvas(BIG)
+    _blit(eyes, spec["left"], EYE_LEFT, top)
+    right = spec["right"] or _mirrored(spec["left"])
+    _blit(eyes, right, EYE_RIGHT, top)
+    return eyes
+
+
+def _mouth_of(pose):
+    mouth = Canvas(BIG)
+    _blit(mouth, MOUTHS[pose.mouth], 13, FACE_ROW + 3 - pose.lift)
+    return mouth
+
+
+def _arms_of(pose):
+    arms = Canvas(BIG)
+    hands = ARMS[pose.arms]
+    for shoulder, hand in zip(SHOULDERS, hands):
+        if hand is None:
+            continue
+        a = (shoulder[0], shoulder[1] - pose.lift)
+        b = (hand[0], hand[1] - pose.lift)
+        _thick_line(arms, a, b, "B")
+        arms.put([(b[0] + i, b[1] + j) for i in (0, 1) for j in (0, 1)],
+                 "w")
+    return arms
+
+
+def _mark_of(pose):
+    mark = Canvas(BIG)
+    rows = MARKS[pose.mark]
+    if not rows:
+        return mark
+    width = max(len(row) for row in rows)
+    x = {"tl": 0, "tc": (BIG - width) // 2, "tr": BIG - width}[pose.slot]
+    _blit(mark, rows, x, 0)
+    return mark
+
+
+def pose_layers(pose):
+    """A pose as (under, over, disc): `under` holds the body, the disc and
+    the shadow; the arrow is drawn over it; `over` holds the arms, the eyes,
+    the mouth and the mark; `disc` is where the arrow grid's top left sits."""
+    cut = DISC_AT[1] - pose.lift
+    under = _lean(_body_of(pose), cut, pose.lean)
+    ox, oy = DISC_AT[0], DISC_AT[1] - pose.lift
+    disc = Canvas(GRID)
+    disc.disk(8, 8, 7.2, RIMS[pose.rim])
+    disc.disk(8, 8, 6.3, "w")
+    placed = _embed(disc, ox, oy)
+    for x, y in placed.painted():
+        under.rows[y][x] = placed.get(x, y)
+    over = Canvas(BIG)
+    for part in (_arms_of(pose),
+                 _lean(_eyes_of(pose), cut, pose.lean),
+                 _lean(_mouth_of(pose), cut, pose.lean)):
+        for x, y in part.painted():
+            over.rows[y][x] = part.get(x, y)
+    if pose.lift:
+        under.fill(10, BIG - 1, 21, BIG - 1, "d")
+    under = _shift(under, pose.dx)
+    over = _shift(over, pose.dx)
+    mark = _mark_of(pose)
+    for x, y in mark.painted():
+        over.rows[y][x] = mark.get(x, y)
+    return under, over, (ox + pose.dx, oy)
+
+class Step(NamedTuple):
+    """One step of a look: the pose, the heading of the arrow in degrees and
+    the milliseconds the step lasts."""
+    pose: Pose
+    heading: int
+    ms: int
+
+
+class Look(NamedTuple):
+    """A look of the buddy. A state's look (`kind` "state") loops. An event's
+    look (`kind` "event") plays once; the page holding it then shows the look
+    of the state the event leads to."""
+    id: str
+    kind: str
+    name: str
+    steps: tuple
+    loop: bool
+    still: int
+    recipe: str
+
+
+STATE_MOVES = ("still", "bob", "blink", "sway", "spin", "slow", "ccw",
+               "wobble", "swing", "jitter", "pulse")
+EVENT_MOVES = ("hop", "shake", "blink", "nod", "spin", "swing", "lean",
+               "jitter", "pulse")
+HOLD_MS = 700
+STATE_LOOKS = {}
+
+
+def _pose_of(recipe):
+    """The pose, the heading and the other options of a recipe string:
+    `eyes mouth arms rim mark[@slot]` then `key=value` options (`tone`,
+    `lift`, `lean`, `h` for the heading in degrees)."""
+    words = recipe.split()
+    eyes, mouth, arms, rim, mark = words[:5]
+    slot = "tr"
+    if "@" in mark:
+        mark, slot = mark.split("@")
+    options = dict(word.split("=") for word in words[5:])
+    pose = Pose(eyes=eyes, mouth=mouth, arms=arms, rim=rim, mark=mark,
+                slot=slot, tone=options.get("tone", "blue"),
+                lift=int(options.get("lift", 0)),
+                lean=int(options.get("lean", 0)))
+    return pose, int(options.get("h", 0))
+
+
+def _check_pose(pose, where):
+    """Refuses a pose naming a part the buddy does not have or a mark that
+    covers the arms."""
+    for field, table in (("eyes", EYES), ("mouth", MOUTHS), ("arms", ARMS),
+                         ("rim", RIMS), ("mark", MARKS), ("tone", TONES)):
+        if getattr(pose, field) not in table:
+            raise ValueError("%s: unknown %s %r" % (
+                where, field, getattr(pose, field)))
+    if pose.slot not in SLOTS:
+        raise ValueError("%s: unknown slot %r" % (where, pose.slot))
+    covered = _mark_of(pose).painted() & _arms_of(pose).painted()
+    if covered:
+        raise ValueError("%s: the mark covers the arms at %r" % (
+            where, sorted(covered)[:3]))
+
+
+def _state_steps(pose, heading, move):
+    if move == "still":
+        return [Step(pose, heading, 1000)], False
+    if move == "bob":
+        return [Step(pose, heading, 700),
+                Step(pose._replace(lift=pose.lift + 1), heading, 700)], True
+    if move == "blink":
+        return [Step(pose, heading, 2200),
+                Step(pose._replace(eyes="shut"), heading, 140)], True
+    if move == "sway":
+        return [Step(pose._replace(lean=pose.lean - 1), heading, 600),
+                Step(pose._replace(lean=pose.lean + 1), heading, 600)], True
+    if move == "pulse":
+        return [Step(pose, heading, 700),
+                Step(pose._replace(mark="none"), heading, 350)], True
+    paths = {"spin": (list(SPIN_HEADINGS), 50),
+             "slow": (list(SPIN_HEADINGS), 130),
+             "ccw": (list(reversed(SPIN_HEADINGS)), 50),
+             "wobble": (list(WOBBLE_HEADINGS), 200),
+             "swing": ([0, 45, 0, -45], 450),
+             "jitter": ([0, 15, -15, 15, -15, 0], 80)}
+    sequence, ms = paths[move]
+    return [Step(pose, h % 360, ms) for h in sequence], True
+
+
+def _event_steps(pose, heading, move):
+    """The reaction of an event: a few quick steps that end on the held
+    reaction pose."""
+    held = Step(pose, heading, HOLD_MS)
+    if move == "hop":
+        return [Step(pose._replace(lift=pose.lift + 2), heading, 160),
+                Step(pose, heading, 200), held]
+    if move == "shake":
+        return [Step(pose._replace(dx=dx), heading, 80)
+                for dx in (-1, 1, -1, 1)] + [held]
+    if move == "blink":
+        return [Step(pose, heading, 200),
+                Step(pose._replace(eyes="shut", mark="none"), heading, 120),
+                Step(pose, heading, 200), held]
+    if move == "nod":
+        return [Step(pose._replace(lift=pose.lift + 1), heading, 180), held]
+    if move == "lean":
+        return [Step(pose._replace(lean=pose.lean + 2), heading, 200),
+                Step(pose._replace(lean=pose.lean - 1), heading, 200), held]
+    if move == "pulse":
+        return [Step(pose._replace(rim="white"), heading, 150),
+                Step(pose, heading, 150),
+                Step(pose._replace(rim="white"), heading, 150), held]
+    if move == "spin":
+        return [Step(pose, h, 40) for h in SPIN_HEADINGS[::2]] + [held]
+    if move == "swing":
+        return [Step(pose, h % 360, 150) for h in (0, 45, -45, 30)] + [held]
+    return [Step(pose, h % 360, 70) for h in (0, 15, -15, 15)] + [held]
+
+
+def _register(look_id, kind, name, recipe, move, steps, loop):
+    if look_id in STATE_LOOKS:
+        raise ValueError("look %s is defined twice" % look_id)
+    for step in steps:
+        _check_pose(step.pose, look_id)
+    still = len(steps) - 1 if kind == "event" else 0
+    STATE_LOOKS[look_id] = Look(look_id, kind, name, tuple(steps), loop,
+                                still, "%s | %s" % (recipe, move))
+
+
+def state_look(key, name, recipe, move="still"):
+    """Define the look of the state `key` ("part.state"): its short plain
+    name, the recipe of its pose and how it moves (one of STATE_MOVES)."""
+    if move not in STATE_MOVES:
+        raise ValueError("%s: unknown move %r" % (key, move))
+    pose, heading = _pose_of(recipe)
+    steps, loop = _state_steps(pose, heading, move)
+    _register("state_" + key.replace(".", "_"), "state", name, recipe, move,
+              steps, loop)
+
+
+def event_look(key, name, recipe, move="hop"):
+    """Define the look of the event `key` ("part.event"): its short plain
+    name, the recipe of its reaction and how it moves (one of
+    EVENT_MOVES)."""
+    if move not in EVENT_MOVES:
+        raise ValueError("%s: unknown move %r" % (key, move))
+    pose, heading = _pose_of(recipe)
+    _register("event_" + key.replace(".", "_"), "event", name, recipe, move,
+              _event_steps(pose, heading, move), False)
+
+
+def look_id(kind, part, name):
+    """The id of the look of a state or an event of the state list."""
+    return "%s_%s_%s" % (kind, part, name)
+
+
+def look_rows(look, step=None):
+    """The rows of a look at one step (its still step when `step` is None)
+    as strings of palette letters: body, arrow, then arms, face and mark."""
+    item = STATE_LOOKS[look] if isinstance(look, str) else look
+    chosen = item.steps[item.still if step is None else step]
+    under, over, disc = pose_layers(chosen.pose)
+    out = Canvas(BIG)
+    for x, y in under.painted():
+        out.rows[y][x] = under.get(x, y)
+    for y, row in enumerate(_app_arrow(chosen.heading % 360)):
+        for x, char in enumerate(row):
+            if char != ".":
+                out.put([(x + disc[0], y + disc[1])], char)
+    for x, y in over.painted():
+        out.rows[y][x] = over.get(x, y)
+    return out.lines()
+
+# ----- the states. Quiet states (the buddy has nothing to add) are calm;
+# a state that needs the reader's eye has an amber, red or grey rim.
+
+state_look("lifecycle.requested", "Asked for",
+           "wide smile wl amber bell@tr", "wobble")
+state_look("lifecycle.open", "Open",
+           "dot smile down white none", "blink")
+state_look("lifecycle.part_answered", "Some answered",
+           "dot smile wr blue check@tl")
+state_look("lifecycle.all_answered", "All answered",
+           "happy smile down blue check@tc", "bob")
+state_look("lifecycle.closed", "Finished",
+           "lid smile front blue lock@tl")
+state_look("lifecycle.withdrawn", "Withdrawn",
+           "lookd frown shrug grey cross@tl tone=grey")
+state_look("lifecycle.replaced", "Replaced",
+           "lookr smirk shrug violet swap@tr")
+
+state_look("send.idle", "No send",
+           "dot flat front white none h=90")
+state_look("send.sending", "Sending",
+           "focus slant wr white mail@tr", "spin")
+state_look("send.refused", "Not sent",
+           "squint frown shrug red cross@tr", "jitter")
+state_look("send.saved_waiting", "Saved, heard",
+           "happy smile wl green disk@tl", "wobble")
+state_look("send.saved_unheard", "Saved, unheard",
+           "dot o down amber zzz@tr", "sway")
+state_look("send.taken", "Picked up",
+           "happy teeth front blue check@tr")
+state_look("send.working", "Working",
+           "focus flat front white gear@tr", "spin")
+state_look("send.stopped", "Stopped",
+           "cross flat down grey pause@tr h=270")
+state_look("send.done", "Done",
+           "happy grin out blue spark@tr", "bob")
+state_look("send.touring", "Touring",
+           "lookr smile wr white eye@tl", "swing")
+state_look("send.stranded", "Left unanswered",
+           "lookl o shrug amber ques@tr h=180")
+
+state_look("agent.listening", "Listening",
+           "dot smile wl green signal@tr", "wobble")
+state_look("agent.not_listening", "Not listening",
+           "lid flat down grey zzz@tr h=90")
+state_look("agent.busy", "Busy",
+           "focus slant front amber dots@tr", "slow")
+state_look("agent.session_gone", "Session closed",
+           "cross frown shrug grey cross@tl tone=ghost")
+state_look("agent.ended", "Wait ended",
+           "shut yawn down blue hourglass@tl h=180")
+
+state_look("connection.connected", "Connected",
+           "dot smile down green link@tr h=45")
+state_look("connection.reconnecting", "Reconnecting",
+           "worried o shrug amber signal@tr", "jitter")
+state_look("connection.service_down", "Service down",
+           "cross bigo down red link@tr tone=ghost")
+state_look("connection.restarted", "Restarted",
+           "star grin out white reload@tr", "spin")
+state_look("connection.other_port", "Moved",
+           "lookr smirk lr violet link@tl", "sway")
+state_look("connection.wrong_project", "Wrong project",
+           "lookl wavy shrug violet lock@tr")
+
+state_look("page.idle", "Ready",
+           "dot smirk lr white none h=30")
+state_look("page.writing", "Typing",
+           "lookd smile front white dots@tr", "bob")
+state_look("page.stale", "Out of date",
+           "lid wavy down amber clock@tr")
+state_look("page.reloading", "Reloading",
+           "dizzy slant down white reload@tr", "ccw")
+state_look("page.rebuilt", "Rebuilt",
+           "wink tongue ll green page@tl")
+state_look("page.offer_newer", "Newer waits",
+           "looku smile lr violet up@tr", "wobble")
+
+state_look("tab.owner", "This tab",
+           "dot teeth down white tabs@tr h=315")
+state_look("tab.other_tab", "Other tab",
+           "lookl flat cheeks violet tabs@tr")
+
+state_look("verdict.unanswered", "Not answered",
+           "dot dot down white ques@tl h=225")
+state_look("verdict.approved", "Approved",
+           "wink grin lr green check@tr")
+state_look("verdict.changes", "Changes asked",
+           "angry flat wr amber excl@tr")
+
+state_look("next.no_next", "No next",
+           "dot yawn out white none h=180")
+state_look("next.preparing", "Preparing",
+           "focus smile front violet hourglass@tr", "slow")
+state_look("next.next_ready", "Next ready",
+           "star smile wr green plus@tl", "wobble")
+
+# ----- the events: each reaction plays once, then the state the event leads
+# to takes over.
+
+event_look("lifecycle.page_claims", "Claimed",
+           "lookr grin cheeks amber eye@tl")
+event_look("lifecycle.first_answer", "One answered",
+           "happy smirk ll white check@tl")
+event_look("lifecycle.only_answer", "Answered",
+           "happy grin cheer green check@tc")
+event_look("lifecycle.last_answer", "Last answered",
+           "happy teeth out green check@tr", "blink")
+event_look("lifecycle.answer_revised", "Answer changed",
+           "wink smirk wl white swap@tr", "nod")
+event_look("lifecycle.finish_pressed", "Finish pressed",
+           "star grin cheer blue spark@tc")
+event_look("lifecycle.finish_refused_working", "Finish refused",
+           "squint flat out red lock@tr", "shake")
+event_look("lifecycle.close_command", "Closed by Compass",
+           "focus smile out blue lock@tr", "nod")
+event_look("lifecycle.time_closes", "Closed by time",
+           "lid yawn front blue clock@tr", "nod")
+event_look("lifecycle.cancelled", "Cancelled",
+           "lookr frown wl grey cross@tr", "nod")
+event_look("lifecycle.newer_review", "Newer review",
+           "lookr o wr violet up@tr")
+event_look("lifecycle.answer_refused_ended", "Answer too late",
+           "dizzy bigo shrug red cross@tl", "shake")
+
+event_look("send.send_pressed", "Send pressed",
+           "lookr smile lr white mail@tl", "lean")
+event_look("send.save_with_listener", "Saved with listener",
+           "star smile front green disk@tr")
+event_look("send.save_without_listener", "Saved, no listener",
+           "lookl smile down amber disk@tr", "nod")
+event_look("send.send_failed", "Send failed",
+           "worried frown shrug red mail@tr", "shake")
+event_look("send.reload_during_send", "Reload mid-send",
+           "dizzy o down amber mail@tl", "shake")
+event_look("send.repeat_send_kept_once", "Kept once",
+           "wide smirk lr white mail@tr", "blink")
+event_look("send.send_back_on", "Send on again",
+           "happy tongue wl green mail@tr")
+event_look("send.listener_lost", "Listener lost",
+           "tear smirk down amber signal@tr", "nod")
+event_look("send.waiter_takes_send", "Taken",
+           "star grin lr blue check@tl", "hop")
+event_look("send.second_waiter_refused", "Second refused",
+           "angry slant out red check@tr", "shake")
+event_look("send.delivery_repeated", "Printed twice",
+           "wide wavy cheeks white page@tr", "blink")
+event_look("send.agent_working", "Started",
+           "focus grin wr white play@tr", "spin")
+event_look("send.agent_done", "Finished round",
+           "wide grin lr green spark@tr", "hop")
+event_look("send.stale_done_ignored", "Old done ignored",
+           "lid smirk down grey check@tr", "nod")
+event_look("send.agent_stopped", "Compass stopped",
+           "cross frown down red pause@tr", "shake")
+event_look("send.agent_returns", "Back",
+           "wide smile wl green play@tl", "hop")
+event_look("send.tour_starts", "Tour starts",
+           "looku grin ll white eye@tl", "swing")
+event_look("send.tour_ends", "Tour ends",
+           "shut grin lr white eye@tl", "nod")
+event_look("send.send_stranded", "Send stranded",
+           "lookd bigo shrug amber ques@tl", "shake")
+event_look("send.send_refused_nothing", "Nothing to send",
+           "dot flat shrug white excl@tr", "nod")
+event_look("send.reload_keeps_send", "Reload kept it",
+           "wink o cheeks green disk@tl", "blink")
+
+event_look("agent.wait_started", "Wait started",
+           "star grin ll green signal@tl", "hop")
+event_look("agent.wait_stopped", "Wait stopped",
+           "shut slant front grey signal@tr", "nod")
+event_look("agent.wait_hands_on", "Handed on",
+           "focus teeth front amber mail@tr", "lean")
+event_look("agent.turn_ends", "Turn ended",
+           "shut o front grey zzz@tl", "nod")
+event_look("agent.session_ends", "Session ends",
+           "cross o shrug grey stop@tr tone=grey", "shake")
+event_look("agent.session_returns", "Session back",
+           "happy smirk wl green play@tr", "hop")
+event_look("agent.wait_sees_end", "Saw the end",
+           "lookr yawn lr blue hourglass@tr", "nod")
+
+event_look("connection.stream_lost", "Link dropped",
+           "worried wavy down red signal@tl", "jitter")
+event_look("connection.stream_back", "Link back",
+           "happy smile lr green signal@tr", "hop")
+event_look("connection.service_stops", "Service stops",
+           "cross flat down red link@tl", "nod")
+event_look("connection.service_respawns", "Respawned",
+           "wide grin cheeks amber bolt@tr", "hop")
+event_look("connection.restart_catches_up", "Caught up",
+           "lookd smile out green reload@tr", "spin")
+event_look("connection.service_moves", "Service moves",
+           "lookl grin wr violet link@tr", "swing")
+event_look("connection.port_taken", "Address taken",
+           "angry o shrug violet lock@tl", "shake")
+event_look("connection.page_follows", "Page follows",
+           "lookr grin cheeks green link@tl", "lean")
+event_look("connection.port_freed", "Address free",
+           "lookd frown ll white link@tr", "nod")
+event_look("connection.service_back", "Service back",
+           "star tongue out green link@tr", "hop")
+
+event_look("page.note_typed", "Note typed",
+           "lookd smirk cheeks white dots@tl", "nod")
+event_look("page.note_saved", "Note saved",
+           "happy smirk lr green disk@tr", "hop")
+event_look("page.page_file_changed", "File changed",
+           "wide frown ll amber page@tr", "jitter")
+event_look("page.reload_when_quiet", "Reload starts",
+           "dizzy grin down amber reload@tr", "spin")
+event_look("page.reload_finished", "Reload done",
+           "happy yawn down white reload@tl", "nod")
+event_look("page.rebuilt_replays", "Drafts back",
+           "wink grin wl green page@tr", "blink")
+event_look("page.replay_done", "Replay done",
+           "shut smile down green page@tl", "nod")
+event_look("page.newer_with_unsaved", "Newer, unsaved",
+           "tear frown wl violet up@tl", "lean")
+
+event_look("tab.second_tab_opens", "Second tab",
+           "looku dot down white tabs@tl", "blink")
+event_look("tab.tab_loses_review", "Tab loses it",
+           "tear flat shrug violet tabs@tl", "nod")
+event_look("tab.use_this_tab", "Use this tab",
+           "star smirk cheer white tabs@tc", "hop")
+
+event_look("verdict.rival_answer_refused", "Rival refused",
+           "angry teeth lr red swap@tr", "shake")
+event_look("verdict.approve_pressed", "Approve",
+           "lid teeth wl green check@tl", "hop")
+event_look("verdict.changes_pressed", "Needs changes",
+           "worried smirk wr amber excl@tl", "nod")
+event_look("verdict.same_answer_again", "Same answer",
+           "wide dot down grey check@tl", "blink")
+event_look("verdict.finish_approves", "Left approved",
+           "star smile out green check@tc", "hop")
+event_look("verdict.answer_refused_working", "Answer waits",
+           "lid o shrug red hourglass@tr", "shake")
+
+event_look("next.changes_pending", "Changes wait",
+           "wide smirk cheeks violet plus@tr", "lean")
+event_look("next.next_exists", "Next exists",
+           "star grin wl green plus@tl", "hop")
+event_look("next.last_changes_approved", "No next needed",
+           "lid flat down green plus@tr", "nod")
+event_look("next.time_drops_next", "Next dropped",
+           "shut o down grey clock@tl", "nod")
+event_look("next.cancel_drops_next", "Withdrawn, no next",
+           "lid smirk cheeks grey cross@tl", "nod")
+event_look("next.next_opened", "Opened next",
+           "wide teeth wr green up@tl", "hop")
 
 
 def _git(*args):

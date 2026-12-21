@@ -33,6 +33,9 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **character working** - looks: the needle turns a full circle; say: Compass is working
 - **character done** - looks: the needle points up, the face smiles and a small spark twinkles; say: Compass is done
 - **character waiting** - looks: the needle swings, the brows lift and an exclamation mark blinks; say: Compass is waiting for you
+- **character state look** - looks: the same round blue buddy with its own face, hands, disc rim colour and top corner mark for each state of a review, such as sending, saved, stopped or reconnecting, moving in a loop while the state lasts; say: the buddy's look for that state
+- **character event animation** - looks: a short move of the buddy that plays once when something happens, such as a send failing or a tab taking over, and then gives way to the look of the state that follows; say: the buddy's reaction to that event
+- **shared look pair** - looks: two states or events shown side by side with a question whether they should use one look; say: two looks that may be the same
 
 ## Review bar controls
 

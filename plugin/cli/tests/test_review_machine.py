@@ -154,7 +154,7 @@ class MachineInTheServicePage(ServeProject):
         self.assertEqual(status, 200)
         begin = text.index("// MACHINE begin")
         self.assertLess(begin, text.index("CompassNotes"), "the machine comes before the note layer")
-        self.assertIn("ph_state_send_saved_unheard", text)
+        self.assertIn("state_send_saved_unheard", text)
         self.assertEqual(text.count("// MACHINE begin"), 1)
 
     def test_a_machine_that_cannot_be_used_gives_an_error_and_no_page(self):
