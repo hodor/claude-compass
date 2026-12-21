@@ -514,6 +514,7 @@ def summarize(sessions):
     weighted = sum(kinds["weighted"] for kinds in models.values())
     return {
         "weighted": round(weighted, 1),
+        "unpriced_models": _unpriced_models(models),
         "sessions": counts,
         "by_kind": _rounded(by_kind),
         "by_source": _rounded(by_source),
@@ -525,6 +526,30 @@ def summarize(sessions):
             "largest_gap": round(max(mismatches), 4) if mismatches else None,
         },
     }
+
+
+def _unpriced_models(models):
+    """Sorted ids of the models that carry tokens and have no price. Such a
+    model weighs 0.0, so its tokens are missing from every weighted figure."""
+    return sorted(
+        model for model, kinds in models.items()
+        if records.cache_read_weight(model) is None
+        and any(kinds.get(kind, 0.0) for kind in ("input", "cache_read", "cache_write", "output"))
+    )
+
+
+def unpriced_warning(summary):
+    """One warning line naming every model with no price, or an empty string."""
+    names = summary.get("unpriced_models") or []
+    if not names:
+        return ""
+    return (
+        f"Warning: no price for model {', '.join(names)}; its tokens weigh 0 here, "
+        "so the weighted figures are understated."
+        if len(names) == 1 else
+        f"Warning: no price for models {', '.join(names)}; their tokens weigh 0 here, "
+        "so the weighted figures are understated."
+    )
 
 
 def _by_agent(launches):
@@ -677,7 +702,9 @@ def group(source):
 
 def render(summary, top=25):
     total = summary["weighted"] or 1.0
-    lines = [f"Weighted tokens: {summary['weighted']:.0f}", ""]
+    warning = unpriced_warning(summary)
+    lines = [warning] if warning else []
+    lines += [f"Weighted tokens: {summary['weighted']:.0f}", ""]
     lines += ["| Session kind | Sessions | Weighted | Share |", "|---|---|---|---|"]
     for kind, kinds in sorted(summary["by_kind"].items(), key=lambda pair: -pair[1]["weighted"]):
         lines.append(f"| {kind} | {summary['sessions'].get(kind, 0)} | {kinds['weighted']:.0f} | {kinds['weighted'] / total:.1%} |")
@@ -725,10 +752,12 @@ def render_by_agent(summary, known):
     """Markdown tables of the per-agent-type launch figures of `summary`, with
     type names outside the public vocabulary shown as `(other)`."""
     by_agent = public_by_agent(summary.get("by_agent") or {}, known)
+    warning = unpriced_warning(summary)
+    head = [warning, ""] if warning else []
     if not by_agent:
-        return "No subagent sessions."
+        return "\n".join(head + ["No subagent sessions."])
     ranked = sorted(by_agent.items(), key=lambda pair: -pair[1]["mean"])
-    lines = ["| Agent type | Sessions | Mean weighted | Median weighted |", "|---|---|---|---|"]
+    lines = head + ["| Agent type | Sessions | Mean weighted | Median weighted |", "|---|---|---|---|"]
     for name, entry in ranked:
         lines.append(f"| {name} | {entry['sessions']} | {entry['mean']:.0f} | {entry['median']:.0f} |")
     lines += ["", "| Agent type | Source family | Share |", "|---|---|---|"]
@@ -748,6 +777,9 @@ def main(argv=None):
     parser.add_argument("--plugin-root", default=str(Path(__file__).resolve().parents[2] / "plugin"))
     args = parser.parse_args(argv)
     summary = profile_project(args.project, args.private_root)
+    warning = unpriced_warning(summary)
+    if warning:
+        sys.stderr.write(warning + "\n")
     if args.json:
         text = json.dumps(summary, indent=1)
     elif args.by_agent:
