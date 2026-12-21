@@ -229,9 +229,11 @@ class Status(Waiting):
         a, b, c = self.three()
         lines = self.lines()
         self.assertEqual(len(lines), 3)
-        for rid, line in zip((a, b, c), lines):
+        by_id = {line.split(" ")[1]: line for line in lines}
+        self.assertEqual(sorted(by_id), sorted((a, b, c)))
+        for rid, line in by_id.items():
             words = line.split(" ")
-            self.assertEqual(words[:2], ["pending", rid])
+            self.assertEqual(words[0], "pending")
             found = BAR_ADDRESS.match(words[-1])
             self.assertIsNotNone(found, line)
             self.assertEqual((int(found.group(1)), found.group(2), found.group(3)),

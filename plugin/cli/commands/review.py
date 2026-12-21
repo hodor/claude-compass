@@ -191,7 +191,8 @@ later. Only a verdict, a withdrawal (`--cancel` or a newer request for the
 same document) or `--timeout S` ends it; `--timeout S` bounds the whole wait
 and prints `timeout <id>` when it runs out. `--status`
 prints one `pending <id> <file>` line per request still waiting, the first
-file followed by `(+N more)` when the request lists N more.
+file followed by `(+N more)` when the request lists N more, and by the address
+`http://127.0.0.1:<port>/r/<id>/<token>` of its review bar while the service runs.
 `--status <id>` prints the state of that review, answered or not, as the
 state list (`machine.js`) names it: a `review <id>` line, one `<part>: <state>
 (<label>)` line for the lifecycle, the send and the next version, one `verdict
@@ -434,10 +435,20 @@ def _reasons(files, whys):
 
 
 def _pending_lines(vault):
-    for request in reviewlib.pending(vault):
+    """One `pending <id> <file>` line per request still waiting, each ending
+    with the address of its review bar while the service runs."""
+    import reviewserve
+
+    pending = reviewlib.pending(vault)
+    info = reviewserve.find_running(vault) if pending else None
+    for request in pending:
         extra = len(reviewlib.request_files(request)) - 1
         more = f" (+{extra} more)" if extra > 0 else ""
-        print(f"pending {request.get('id')} {request.get('file')}{more}")
+        review_id = request.get("id")
+        address = ""
+        if info is not None and isinstance(review_id, str):
+            address = f" {reviewserve.service_address(info)}/r/{review_id}/{reviewserve.token_for(info['secret'], review_id)}"
+        print(f"pending {review_id} {request.get('file')}{more}{address}")
     return 0
 
 

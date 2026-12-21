@@ -100,6 +100,8 @@ STATE_WORDS = {
     "ready": "Next version is ready",
 }
 NEXT_LINK_WORDS = "Open the next version"
+WAITING_HEAD = "Waiting on you"
+WAITING_POLL_MS = 5000
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
@@ -340,6 +342,12 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
 .review-waiting { margin: 0; padding: 6px 12px; background: #1d2a44; color: #dbe6ff; font-size: 13px; }
 .review-waiting a { margin-left: 8px; color: inherit; text-decoration: underline; }
+.waiting-on-you { flex: 0 0 auto; max-height: 30vh; overflow-y: auto; padding: 6px 12px; background: #2a2414;
+  border-bottom: 1px solid #5a4a1c; color: #f3e3b0; font-size: 13px; }
+.waiting-on-you[hidden] { display: none; }
+.waiting-on-you p { margin: 0 0 2px; font-weight: 600; }
+.waiting-on-you ul { margin: 0; padding-left: 18px; }
+.waiting-on-you a { color: inherit; text-decoration: underline; }
 """ + BAND_STYLE + f"""
 :root {{ --host-inset-bottom: 0px; }}
 html.in-claude-app {{ --host-inset-bottom: {HOST_INSET_BOTTOM_PX}px; }}
@@ -877,12 +885,35 @@ BAR_SCRIPT = r"""
   function moveTo(next) {
     if (/^\/r\/[^\/]+\/[^\/]+$/.test(next)) location.href = next;
   }
+  var waitingList = document.querySelector(".waiting-on-you");
+  // The list of other reviews waiting on the human and the tab title's count come from each new
+  // copy of the bar.
+  function showWaiting(text) {
+    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
+    if (!found || !waitingList) return;
+    waitingList.innerHTML = found[2];
+    waitingList.setAttribute("data-count", found[1]);
+    waitingList.hidden = found[1] === "0";
+    var title = /<title>([\s\S]*?)<\/title>/.exec(text);
+    if (title) document.title = unescapeText(title[1]);
+  }
+  // The list is read again every few seconds in every state, so a review sent or answered
+  // elsewhere shows on a page that is otherwise idle.
+  function lookAtWaiting() {
+    fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      return response.text();
+    }).then(showWaiting).catch(function () {}).then(function () {
+      setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
+    });
+  }
+  if (waitingList) setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
   function watch() {
     var generation = pollGeneration;
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
     }).then(function (text) {
       if (generation !== pollGeneration) return;
+      showWaiting(text);
       if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { reviewClosed(); return; }
       if (lastBar !== null && text !== lastBar) pollDelay = 3000;
       lastBar = text;
@@ -1207,6 +1238,7 @@ __PREVIEW_SCRIPT__
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
+    "__WAITING_POLL_MS__", str(WAITING_POLL_MS)).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1548,7 +1580,21 @@ def _state_line(finished, working, activity, following):
     return "open", STATE_WORDS["open"], None
 
 
-def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None):
+def _waiting_list(entries):
+    """The `<nav class="waiting-on-you">` element for `entries`, each
+    `{"title", "url"}`: a heading and one link per entry, hidden and empty when
+    there are none."""
+    count = len(entries)
+    if not count:
+        return '<nav class="waiting-on-you" data-count="0" aria-label="Reviews waiting on you" hidden></nav>'
+    items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
+                    for w in entries)
+    return (f'<nav class="waiting-on-you" data-count="{count}" aria-label="Reviews waiting on you">'
+            f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul></nav>')
+
+
+def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
+             waiting=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1564,6 +1610,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `project` is the name of the project folder the review came from, or None:
     it shows at the start of the top line and of the tab title, and never as a
     path.
+    `waiting` lists the other reviews that wait on the human, newest first, as
+    `{"title", "url"}`: each becomes a link in the "Waiting on you" list, and
+    the tab title opens with their count. The list element is always present
+    and hidden when empty, so the polling script can fill it.
     Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
@@ -1597,10 +1647,14 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     origin = (f'<p class="project" title="Project folder: {html.escape(name)}">{html.escape(name)}</p>'
               if name else "")
     tab_title = f"{name} - {ask}" if name else ask
+    entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
+    if entries_waiting:
+        tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
+    waiting_list = _waiting_list(entries_waiting)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
             f'{band}<header class="top">{origin}{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
-            f'{panels}<div hidden data-widget-types="{types}"></div>'
+            f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
             f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
