@@ -781,3 +781,12 @@ def test_a_record_line_that_is_blank_stays_a_problem(repo):
                                      record_line=2)]})
     report = run(repo, cards, model)
     assert len(report["problems"]) == 1 and report["warnings"] == []
+
+
+def test_read_card_words_reads_picture_labels_in_either_quote():
+    card = {"headline": "H", "text": [],
+            "picture": "<svg aria-label=\"double label\"></svg>"
+                       "<svg aria-label='single label'></svg>"}
+    words = meaning.read_card_words(card)
+    assert "double label" in words
+    assert "single label" in words
