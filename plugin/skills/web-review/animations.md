@@ -10,7 +10,7 @@ Details the web-review skill points to.
 |---|---|---|
 | `anim.working_band(accent="#82c4ff")` | `(html, css)` | Compass is working and the page is still open. A light sweeps along the top edge. Put `html` first in `<body>`, `css` in a `<style>`. Pass `accent=None` to take the page's own `--cn-accent`. |
 | `anim.card_enter(css_selector)` | `css` | A card or panel appears after the page loads, for example the next round's changed cards. It slides in from the left in 0.8 seconds, once. |
-| `anim.character(look, size=64)` | `svg` | One figure says the state: `"working"` (the needle turns), `"done"` (smile and sparkle), `"waiting"` (the needle swings and an exclamation mark blinks). The SVG carries its own `<style>`. An unknown look raises ValueError. |
+| `anim.character(look, size=64)` | `svg` | One figure, Pixel Buddy with a compass disc on its belly, says the state: `"working"` (the needle turns), `"done"` (a hop, a smile and a sparkle), `"waiting"` (an arm waves, the needle swings and an exclamation mark blinks). The SVG carries its own `<style>`. An unknown look raises ValueError. |
 | `anim.flow_steps(labels)` | `svg` | A process of 2 to 6 steps in order. Boxes and arrows light one after another, 0.8 seconds apart, and stay lit. Labels are at most 3 words. |
 | `anim.before_after(before_svg, after_svg, labels=("Before", "After"))` | `svg` | A change. Two small `<svg>` strings side by side, each labelled; the after side fades in 1.2 seconds after the before side. |
 | `anim.bars_grow(values, labels)` | `svg` | 2 to 8 numbers to compare. Bars grow from the left to their share of the longest, and each value appears at the end. |

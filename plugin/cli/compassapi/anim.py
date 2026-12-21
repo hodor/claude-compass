@@ -90,12 +90,11 @@ def _literal(text: str) -> Any:
 
 @functools.lru_cache(maxsize=1)
 def _character_data() -> Dict[str, Any]:
-    """The figure's grids, palette, names and motion, read from
+    """The figure's pixels, palette, motion and names, read from
     `character.js`."""
     source = CHARACTER_FILE.read_text(encoding="utf-8")
-    names = ("GRID", "HUB", "LOOKS", "NAMES", "PALETTE", "UNDER", "NEEDLE",
-             "FACE", "MARK", "SPIN_STEPS", "WOBBLE", "MOTION", "MARK_BLINK")
-    return {name: _literal(_statement(source, name)) for name in names}
+    return {name: _literal(_statement(source, name))
+            for name in ("LOOKS", "NAMES", "ART")}
 
 
 def _number(value: float) -> str:
@@ -123,70 +122,75 @@ def _runs(rows: List[str]) -> List[Tuple[str, int, int, int]]:
     return found
 
 
-def _pixels(rows: List[str], palette: Dict[str, str]) -> str:
+def _pixels(rows: List[str], palette: Dict[str, str],
+            at: Sequence[int] = (0, 0)) -> str:
     """The rows as one `<g>` per colour, in order of first appearance, each
-    holding one rect per run."""
+    holding one rect per run, moved by `at` cells."""
+    ox, oy = at
     groups: Dict[str, List[str]] = {}
     for letter, x, y, length in _runs(rows):
         groups.setdefault(letter, []).append(
-            '<rect x="%d" y="%d" width="%d" height="1"/>' % (x, y, length))
+            '<rect x="%d" y="%d" width="%d" height="1"/>' % (
+                ox + x, oy + y, length))
     return "".join('<g fill="%s">%s</g>' % (palette[letter], "".join(rects))
                    for letter, rects in groups.items())
 
 
-def _needle(look: str, data: Dict[str, Any]) -> str:
-    """The needle for a look: an animated copy and a still copy, or one
-    plain needle when the look does not move it."""
-    hub = data["HUB"]
-    motion = data["MOTION"][look]
-    pixels = _pixels(data["NEEDLE"], data["PALETTE"])
-    if look == "done":
-        return '<g data-part="needle" data-heading="%g">%s</g>' % (
-            motion["rest"], pixels)
-    if look == "working":
-        steps = data["SPIN_STEPS"]
-        headings = [motion["rest"] + 360.0 * i / steps
-                    for i in range(steps + 1)]
-    else:
-        headings = list(data["WOBBLE"]) + [data["WOBBLE"][0]]
-    last = len(headings) - 1
-    turn = 'transform="rotate(%g %d %d)"' % (motion["rest"], hub, hub)
-    animation = (
-        '<animateTransform attributeName="transform" type="rotate" '
-        'calcMode="discrete" values="%s" keyTimes="%s" dur="%gs" '
-        'repeatCount="indefinite"/>' % (
-            ";".join("%g %d %d" % (h, hub, hub) for h in headings),
-            ";".join(_number(i / last) for i in range(last + 1)),
-            motion["seconds"]))
-    return ('<g class="cn-live" data-part="needle" data-heading="%g" %s>%s%s'
-            '</g><g class="cn-still" display="none" data-part="needle-still" %s>%s</g>' % (
-                motion["rest"], turn, pixels, animation, turn, pixels))
+def _blink(values: str, seconds: float) -> str:
+    return ('<animate attributeName="opacity" calcMode="discrete" '
+            'values="%s" dur="%gs" repeatCount="indefinite"/>' % (
+                values, seconds))
 
 
-def _mark(look: str, data: Dict[str, Any]) -> str:
+def _needle(look: str, art: Dict[str, Any]) -> str:
+    """The needle for a look: an animated copy holding one frame per
+    heading, shown one at a time, and a still copy of the first frame; or
+    one plain needle when the look does not move it."""
+    data = art["looks"][look]
+    sequence = data["headings"]
+
+    def frame(heading: int) -> str:
+        return _pixels(art["arrow"][str(heading)], art["palette"],
+                       data["disc"])
+
+    if data["seconds"] is None:
+        return '<g data-part="needle" data-heading="%d">%s</g>' % (
+            sequence[0], frame(sequence[0]))
+    frames = []
+    for heading in dict.fromkeys(sequence):
+        values = [1 if h == heading else 0 for h in sequence]
+        frames.append('<g data-heading="%d" opacity="%d">%s%s</g>' % (
+            heading, values[0], frame(heading),
+            _blink(";".join(str(v) for v in values), data["seconds"])))
+    return ('<g class="cn-live" data-part="needle" data-heading="%d">%s</g>'
+            '<g class="cn-still" display="none" data-part="needle-still" '
+            'data-heading="%d">%s</g>' % (
+                sequence[0], "".join(frames), sequence[0], frame(sequence[0])))
+
+
+def _mark(look: str, art: Dict[str, Any]) -> str:
     """The blinking mark (sparkle or exclamation) of a look: an animated
     copy and a still copy; empty for a look without one."""
-    rows = data["MARK"].get(look)
-    if not rows:
+    data = art["looks"][look]
+    if not data["mark"]:
         return ""
-    pixels = _pixels(rows, data["PALETTE"])
-    blink = data["MARK_BLINK"][look]
-    animation = ('<animate attributeName="opacity" calcMode="discrete" '
-                 'values="%s" dur="%gs" repeatCount="indefinite"/>' % (
-                     blink["values"], blink["seconds"]))
+    pixels = _pixels(data["mark"], art["palette"])
+    blink = data["blink"]
     return ('<g class="cn-live" data-part="mark">%s%s</g>'
             '<g class="cn-still" display="none" data-part="mark-still">%s</g>' % (
-                pixels, animation, pixels))
+                pixels, _blink(blink["values"], blink["seconds"]), pixels))
 
 
 def character(look: str, size: int = 64) -> str:
     """The Compass character in one look, as a standalone SVG string.
 
-    `look` is "working" (the needle turns a full circle), "done" (the needle
-    points north, the face smiles, a sparkle twinkles) or "waiting" (the
-    needle swings, the brows lift, an exclamation mark blinks). `size` is the
-    width and height in pixels. The figure is a 16 by 16 grid of rects read
-    from `character.js`; it carries its own `<style>`, so the SVG pastes into
+    The figure is Pixel Buddy, a round blue buddy wearing a Map App disc
+    whose arrow is the needle. `look` is "working" (the arrow turns a full
+    circle), "done" (the buddy hops, the arrow points north, the face smiles,
+    a sparkle twinkles) or "waiting" (an arm waves, the arrow wobbles, the
+    brows lift, an exclamation mark blinks). `size` is the width and height
+    in pixels. The figure is a 32 by 32 grid of rects read from
+    `character.js`; it carries its own `<style>`, so the SVG pastes into
     a page or saves as a file, and it holds still under
     `prefers-reduced-motion`. Raises ValueError for an unknown look or a
     `size` that is not a positive whole number.
@@ -198,17 +202,18 @@ def character(look: str, size: int = 64) -> str:
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:
         raise ValueError(f"size must be a whole number of at least 1, "
                          f"not {size!r}")
+    art = data["ART"]
     body = "".join([
-        _pixels(data["UNDER"], data["PALETTE"]),
-        _needle(look, data),
-        _pixels(data["FACE"][look], data["PALETTE"]),
-        _mark(look, data),
+        _pixels(art["looks"][look]["under"], art["palette"]),
+        _needle(look, art),
+        _pixels(art["looks"][look]["face"], art["palette"]),
+        _mark(look, art),
     ])
     return ('<svg xmlns="%s" class="cn-character-art" width="%d" height="%d" '
             'viewBox="0 0 %d %d" shape-rendering="crispEdges" role="img" '
             'aria-label="%s" focusable="false"><style>%s</style>'
             '<g stroke="none">%s</g></svg>' % (
-                SVG_NS, size, size, data["GRID"], data["GRID"],
+                SVG_NS, size, size, art["grid"], art["grid"],
                 data["NAMES"][look], CHARACTER_CSS, body))
 
 

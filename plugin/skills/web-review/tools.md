@@ -87,8 +87,8 @@ Fork, one question with a yes path and a no path:
 | Working band | A light sweeping along the top edge of the page | Compass works and the page stays open | `anim.working_band()` returns `(html, css)` |
 | Card entry | A card sliding in from the left, once | A card appears after load, such as a changed card of the next round | `anim.card_enter('article.card')` returns `css` |
 | Compass working | The figure's needle turning a full circle | A task is running | `anim.character('working')` returns `svg` |
-| Compass done | The figure smiling, a sparkle twinkling | A result is ready | `anim.character('done')` returns `svg` |
-| Compass waiting | The needle swinging, an exclamation mark blinking | Compass waits on the reader | `anim.character('waiting')` returns `svg` |
+| Compass done | The figure hopping and smiling, a sparkle twinkling | A result is ready | `anim.character('done')` returns `svg` |
+| Compass waiting | An arm waving, the needle swinging, an exclamation mark blinking | Compass waits on the reader | `anim.character('waiting')` returns `svg` |
 | Steps lighting up | Boxes joined by arrows that light one after another and stay lit | A process of 2 to 6 steps in order | `anim.flow_steps(['Write', 'Check', 'Send'])` returns `svg` |
 | Before and after | The before picture, then the after picture fading in beside it, each labelled | A change the reader should see, from two small pictures | `anim.before_after(before_svg, after_svg)` returns `svg` |
 | Bars growing | Bars that grow to their values, each value shown at the end | 2 to 8 numbers to compare | `anim.bars_grow([12, 3], ['Before', 'After'])` returns `svg` |

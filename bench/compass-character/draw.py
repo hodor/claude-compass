@@ -68,6 +68,8 @@ SPIN_HEADINGS = [15 * i for i in range(24)]
 SPIN_SECONDS = 1.2
 WOBBLE_HEADINGS = [0, 30, -30, 15, -15, 0, 0, 0]
 WOBBLE_SECONDS = 1.6
+# The blink of a corner mark: its opacity values and the seconds they take.
+MARK_BLINK = {"done": ([1, 1, 1, 0], 1.6), "waiting": ([1, 0], 0.8)}
 HUB = 8.0
 SIMPLE_FWD, SIMPLE_BACK = 2.8, 1.6
 
@@ -3190,9 +3192,8 @@ def mark_group(look, letter="y", size=GRID):
         return ""
     canvas = Canvas(size)
     canvas.put(pixels, letter)
-    blink = {"done": ([1, 1, 1, 0], 1.6), "waiting": ([1, 0], 0.8)}[look]
     return '<g data-mark="%s">%s%s</g>' % (
-        look, rects(canvas.lines()), _animate(*blink))
+        look, rects(canvas.lines()), _animate(*MARK_BLINK[look]))
 
 
 def sprite_group(variant, look, x=0, y=0, scale=1, animated=True):
