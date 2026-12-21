@@ -58,24 +58,55 @@ and `by_model` have it subtracted.
 
 A line that does not parse is counted in `skipped_lines`, a record of a type
 the reader does not know in `unknown_records`; neither stops the reading.
+
+Split. The session files hold the exact tokens of a request and the text of
+its context, never the tokens of each piece of text. `Reading.by_part` and
+`Reading.by_group` share each request's exact tokens out over the parts of the
+text in its context, in proportion to their characters, so the parts add up
+to the exact totals. The shares are estimates.
+
+While reading a file the reader keeps the characters of every piece of text
+that entered the context, summed by label (`parts.label`: a group and a part):
+the system prompt and the tool definitions the request-shape records give,
+attachments, messages, tool calls and their results (a Compass command's
+result is joined to its call by the tool-use id). A request's cache-read
+tokens go to the text that was already in context, its input and cache-write
+tokens to the text added since the previous request (to all the text when the
+request read nothing from the cache), each in proportion to characters. The
+request's own output tokens go to the group of the session that wrote them. A
+compaction empties the context, so text sent again after it counts to its own
+part.
+
+A cost is shared the same way: a request's cost is divided between its kinds
+of tokens by their list rates, and each kind's part goes to the parts in
+proportion to their tokens of that kind. A part with no priced request has no
+cost.
+
+A request with no request-shape record in its session cannot be split: its
+system prompt and tools have no known size. Its tokens and cost belong to the
+part `UNSPLIT` of the group "everything else".
 """
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import (Any, Container, Dict, List, Optional, Set, Tuple,
+                    Union)
 
 import pricelib
 import sessionslib
 from commands import capture_worker
+from compassapi import parts
 
 MAIN = "main"
 SUBAGENT = "subagent"
 CAPTURE_WORKER = "capture-worker"
 UNKNOWN_AGENT = "unknown"
 UNKNOWN_MODEL = "unknown"
+UNSPLIT = "sessions that could not be split"
 
 # A response counts toward a run when its timestamp lies within the run's
 # window widened by this much on each side.
@@ -98,6 +129,24 @@ KNOWN_RECORD_TYPES = frozenset((
     "tools-used", "derived-from", "pr-link", "worktree-state",
     "content-replacement", "attribution-snapshot", "tag",
 ))
+
+# Characters counted for an image or document block, whose encoded data says
+# nothing about its token count.
+MEDIA_CHARS = 6000
+
+# A skill body starts with this text.
+SKILL_BODY_START = "Base directory for this skill"
+
+_COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
+_LISTED_NAME = re.compile(
+    r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
+_SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
+_LABEL_CACHE_LIMIT = 5000
+# Attachments that carry the person's or an agent's own material; every other
+# attachment is text Claude Code supplies.
+_WORK_ATTACHMENTS = frozenset((
+    "queued_command", "edited_text_file", "file", "compact_file_reference",
+    "diagnostics"))
 
 _USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
                "cache_creation_input_tokens")
@@ -156,8 +205,13 @@ class Reading:
     skipped_lines: int = 0
     unknown_records: int = 0
     undated_requests: int = 0
+    unsplit_requests: int = 0
     unpriced_models: List[str] = field(default_factory=list)
     reconciliation: List[Dict[str, Any]] = field(default_factory=list)
+    _parts: Dict[Tuple[str, str], "_PartRow"] = field(
+        default_factory=dict, repr=False)
+    _rate_cache: Dict[Tuple[str, Optional[float]], Optional[Tuple[Optional[float], ...]]] = field(
+        default_factory=dict, repr=False)
 
     @property
     def totals(self) -> Dict[str, int]:
@@ -180,9 +234,51 @@ class Reading:
                                "cost_usd": _sum_cost(chosen)}
         return found
 
+    @property
+    def by_part(self) -> List[Dict[str, Any]]:
+        """The estimated share of each Compass part, one row per part with its
+        `group`, `part`, `tokens` (`input`, `output`, `cache_read`,
+        `cache_write` including the 1-hour writes, and their `total`) and
+        `cost_usd` (None when no priced request fed the part), the dearest
+        first. The rows add up to the exact totals."""
+        rows = []
+        for (group, part), row in self._parts.items():
+            rows.append({
+                "group": group, "part": part,
+                "tokens": _kinds(row.input, row.output, row.cache_read,
+                                 row.cache_write),
+                "cost_usd": row.cost if row.priced else None})
+        rows.sort(key=lambda r: (-(r["cost_usd"] or 0.0), -r["tokens"]["total"],
+                                 r["group"], r["part"]))
+        return rows
+
+    @property
+    def by_group(self) -> Dict[str, Dict[str, Any]]:
+        """The three groups in order (`parts.GROUP_COMPASS`,
+        `parts.GROUP_AGENTS`, `parts.GROUP_OTHER`), each with its `tokens` and
+        `cost_usd` (None when no request is priced) and its `token_share` and
+        `cost_share` of the whole reading (None when the whole is 0)."""
+        groups = {name: _PartRow() for name in (
+            parts.GROUP_COMPASS, parts.GROUP_AGENTS, parts.GROUP_OTHER)}
+        for (group, _part), row in self._parts.items():
+            groups.setdefault(group, _PartRow()).add(row)
+        priced = self.cost_usd is not None
+        whole_tokens = sum(row.tokens for row in groups.values())
+        whole_cost = sum(row.cost for row in groups.values())
+        found = {}
+        for name, row in groups.items():
+            kinds = _kinds(row.input, row.output, row.cache_read, row.cache_write)
+            found[name] = {
+                "tokens": kinds,
+                "cost_usd": row.cost if priced else None,
+                "token_share": kinds["total"] / whole_tokens if whole_tokens else None,
+                "cost_share": row.cost / whole_cost if priced and whole_cost else None}
+        return found
+
     def as_dict(self) -> Dict[str, Any]:
-        """The reading as plain JSON values: the totals, the cost, the counts
-        of what was skipped; no path, session id or message text."""
+        """The reading as plain JSON values: the totals, the cost, the shares
+        of the parts and groups, the counts of what was skipped; no path,
+        session id or message text."""
         return {
             "days": self.days,
             "projects": self.projects,
@@ -192,12 +288,128 @@ class Reading:
             "totals": self.totals,
             "cost_usd": self.cost_usd,
             "by_kind": self.by_kind(),
+            "by_group": self.by_group,
+            "by_part": self.by_part,
+            "unsplit_requests": self.unsplit_requests,
             "unpriced_models": list(self.unpriced_models),
             "skipped_lines": self.skipped_lines,
             "unknown_records": self.unknown_records,
             "undated_requests": self.undated_requests,
             "reconciliation": [dict(row) for row in self.reconciliation],
         }
+
+    def add_shares(self, request: Request,
+                   shares: Dict[parts.Label, List[float]]) -> None:
+        """Add the shares of one request, label by label: tokens `[input,
+        output, cache read, cache write]`, and the request's cost shared by
+        the kind weights of `_cost_weights`."""
+        totals = [request.input_tokens, request.output_tokens,
+                  request.cache_read_tokens,
+                  request.cache_write_tokens + request.cache_write_1h_tokens]
+        weights = None
+        if request.cost_usd is not None:
+            weights = _cost_weights(request, totals, self._rate_cache)
+        for label, kinds in shares.items():
+            row = self._parts.setdefault((label.group, label.part), _PartRow())
+            row.input += kinds[0]
+            row.output += kinds[1]
+            row.cache_read += kinds[2]
+            row.cache_write += kinds[3]
+            if weights is not None and request.cost_usd is not None:
+                row.cost += request.cost_usd * sum(
+                    weight * kinds[index] / totals[index]
+                    for index, weight in enumerate(weights) if totals[index] > 0)
+                row.priced = True
+
+
+@dataclass
+class _PartRow:
+    """The estimated tokens by kind and the cost of one part or group.
+    `priced` is whether a priced request fed it."""
+
+    input: float = 0.0
+    output: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    cost: float = 0.0
+    priced: bool = False
+
+    @property
+    def tokens(self) -> float:
+        return self.input + self.output + self.cache_read + self.cache_write
+
+    def add(self, other: "_PartRow") -> None:
+        self.input += other.input
+        self.output += other.output
+        self.cache_read += other.cache_read
+        self.cache_write += other.cache_write
+        self.cost += other.cost
+        self.priced = self.priced or other.priced
+
+
+def _kinds(inp: float, out: float, read: float, write: float) -> Dict[str, float]:
+    return {"input": inp, "output": out, "cache_read": read,
+            "cache_write": write, "total": inp + out + read + write}
+
+
+def _rates(model: str, prompt: int,
+           cache: Dict[Tuple[str, Optional[float]], Optional[Tuple[Optional[float], ...]]]
+           ) -> Optional[Tuple[Optional[float], ...]]:
+    """The list rate in dollars per token of each kind `(input, output, cache
+    read, 5-minute cache write, 1-hour cache write)` at the price tier of a
+    prompt of `prompt` tokens, or None when the model has no price. A kind with
+    no rate is None. Rates come from pricing the prompt and 1000 more tokens of
+    each kind; the result is kept per model and per cost of a cache read, which
+    tells the price tiers apart."""
+    base = {"cache_read": prompt}
+    zero = pricelib.price("claude", model, base)
+    priced = zero.get("state") == pricelib.STATE_PRICED and zero.get("usd") is not None
+    tier = round(zero["usd"] / prompt, 15) if priced and prompt else 0.0
+    key = (model, tier if priced else None)
+    if key in cache:
+        return cache[key]
+    found: Optional[List[Optional[float]]] = None
+    if priced:
+        found = []
+        for kind in ("input", "output", "cache_read", "cache_write",
+                     "cache_write_1h"):
+            probe = dict(base)
+            probe[kind] = probe.get(kind, 0) + 1000
+            more = pricelib.price("claude", model, probe)
+            if more.get("state") == pricelib.STATE_PRICED and more.get("usd") is not None:
+                found.append((more["usd"] - zero["usd"]) / 1000)
+            else:
+                found.append(None)
+    cache[key] = tuple(found) if found is not None else None
+    return cache[key]
+
+
+def _cost_weights(request: Request, totals: List[int],
+                  cache: Dict[Tuple[str, Optional[float]], Optional[Tuple[Optional[float], ...]]]
+                  ) -> List[float]:
+    """The fraction of a request's cost that belongs to each kind `[input,
+    output, cache read, cache write]`, from the model's list rates and the
+    request's token counts; the fractions add up to 1. When the rate of a kind
+    the request used cannot be found, the kinds share by token counts."""
+    prompt = (request.input_tokens + request.cache_read_tokens
+              + request.cache_write_tokens + request.cache_write_1h_tokens)
+    rates = _rates(request.model, prompt, cache)
+    weights = [float(count) for count in totals]
+    counts = (request.input_tokens, request.output_tokens,
+              request.cache_read_tokens, request.cache_write_tokens,
+              request.cache_write_1h_tokens)
+    if rates is not None and all(
+            rate is not None or count == 0 for rate, count in zip(rates, counts)):
+        r_in, r_out, r_read, r_write, r_hour = (rate or 0.0 for rate in rates)
+        weights = [request.input_tokens * r_in, request.output_tokens * r_out,
+                   request.cache_read_tokens * r_read,
+                   request.cache_write_tokens * r_write
+                   + request.cache_write_1h_tokens * r_hour]
+    whole = sum(weights)
+    if whole <= 0:
+        weights = [float(count) for count in totals]
+        whole = sum(weights)
+    return [weight / whole for weight in weights] if whole > 0 else [0.0] * 4
 
 
 def _iso(moment: Optional[datetime]) -> Optional[str]:
@@ -254,22 +466,17 @@ def _usage_of(message: Dict[str, Any]) -> Optional[Tuple[int, int, int, int, int
     return inp, out, read, write - hour, hour
 
 
-def _first_text(record: Dict[str, Any]) -> str:
-    message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(b.get("text", "") for b in content
-                       if isinstance(b, dict) and isinstance(b.get("text"), str))
-    return ""
-
-
 @dataclass
 class _Response:
+    """A response with the usage of its last record. `context` is the text in
+    the context at the request, `(old, new)` as characters by label (None when
+    the request cannot be split or is outside the reading). Counting a file's
+    requests drops it."""
+
     when: Optional[datetime]
     model: str
     usage: Tuple[int, int, int, int, int]
+    context: Optional[Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]] = None
 
 
 @dataclass
@@ -282,20 +489,140 @@ class _CostRun:
     model_usage: Dict[str, Any]
 
 
+def _chars(value: Any) -> int:
+    """The characters of a block of text: a string, a list or mapping of them,
+    the `text` or `content` of a block; an image or document counts
+    `MEDIA_CHARS`."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(_chars(item) for item in value)
+    if isinstance(value, dict):
+        if value.get("type") in ("image", "document"):
+            return MEDIA_CHARS
+        if isinstance(value.get("text"), str):
+            return len(value["text"])
+        if "content" in value:
+            return _chars(value["content"])
+        return len(json.dumps(value))
+    return 0
+
+
+def _list_lines(lines: List[str]) -> List[Tuple[str, int]]:
+    """(name, characters) of each entry of a listing: an entry starts with
+    `- name` and runs to the next one, a line break counting as a character."""
+    found: List[Tuple[str, int]] = []
+    for line in lines:
+        match = _LISTED_NAME.match(line)
+        if match or not found:
+            found.append((match.group(1) if match else "", len(line) + 1))
+        else:
+            name, size = found[-1]
+            found[-1] = (name, size + len(line) + 1)
+    return found
+
+
+class _Context:
+    """The text in one session's context, as characters summed by label. Text
+    added since the last counted request is new, the rest old; the request
+    prefix (system prompt and tool definitions) is held apart."""
+
+    def __init__(self, agent: str, manifest: parts.Manifest) -> None:
+        self.agent = agent
+        self.manifest = manifest
+        self.old: Dict[parts.Label, int] = {}
+        self.new: Dict[parts.Label, int] = {}
+        self.prefix: Dict[parts.Label, int] = {}
+        self.prefix_key: Optional[str] = None
+        self.prefix_new = False
+        self._labels: Dict[Tuple[str, str, str], Optional[parts.Label]] = {}
+
+    def label(self, kind: str, name: str, how: str = "") -> Optional[parts.Label]:
+        key = (kind, name, how)
+        if key not in self._labels:
+            if len(self._labels) >= _LABEL_CACHE_LIMIT:
+                self._labels.clear()
+            self._labels[key] = parts.label(
+                parts.Item(kind, name, 1, how, self.agent), self.manifest)
+        return self._labels[key]
+
+    def add(self, kind: str, name: str, chars: int, how: str = "") -> None:
+        """Add `chars` characters of text of one kind as new context."""
+        if chars <= 0:
+            return
+        found = self.label(kind, name, how)
+        if found is not None:
+            self.new[found] = self.new.get(found, 0) + chars
+
+    def aggregate(self, items: List[parts.Item]) -> Dict[parts.Label, int]:
+        """The characters of `items` summed by label."""
+        found: Dict[parts.Label, int] = {}
+        for item in items:
+            labelled = parts.label(item, self.manifest)
+            if labelled is not None and item.chars > 0:
+                found[labelled] = found.get(labelled, 0) + item.chars
+        return found
+
+    def set_prefix(self, key: str, prefix: Dict[parts.Label, int]) -> None:
+        """Take the request prefix of the shape `key`; a different shape than
+        the last one makes the whole prefix new."""
+        if key != self.prefix_key:
+            self.prefix_key = key
+            self.prefix = prefix
+            self.prefix_new = True
+
+    def snapshot(self) -> Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]:
+        """(old, new) text including the prefix, copied."""
+        old, new = dict(self.old), dict(self.new)
+        side = new if self.prefix_new else old
+        for found, size in self.prefix.items():
+            side[found] = side.get(found, 0) + size
+        return old, new
+
+    def commit(self) -> None:
+        """A request has read everything: all text becomes old."""
+        for found, size in self.new.items():
+            self.old[found] = self.old.get(found, 0) + size
+        self.new = {}
+        self.prefix_new = False
+
+    def clear(self) -> None:
+        """A compaction empties the context; the prefix stays."""
+        self.old = {}
+        self.new = {}
+
+
 class _Scan:
     """One pass over a session file: its responses by id in file order, its
-    `cost-state` runs (the last record of each distinct `startTime`), the time of its first record and whether
-    its first message is the lesson-capture prompt."""
+    `cost-state` runs (the last record of each distinct `startTime`), whether
+    its first message is the lesson-capture prompt and the text of its context
+    at each response that is in the period and not in `skip`.
 
-    def __init__(self, path: Path) -> None:
+    `agent` is the agent type of a subagent file; a top-level file is the
+    lesson-capture worker or a main session."""
+
+    def __init__(self, path: Path, agent: str = "", subagent: bool = False,
+                 manifest: Optional[parts.Manifest] = None,
+                 cutoff: Optional[datetime] = None,
+                 skip: Container[str] = frozenset()) -> None:
         self.path = path
+        self.subagent = subagent
+        self.is_capture = False if subagent else _starts_with_capture_prompt(path)
+        self.agent = agent if subagent else (CAPTURE_WORKER if self.is_capture else "")
         self.responses: Dict[str, _Response] = {}
         self.cost_runs: Dict[Optional[int], _CostRun] = {}
-        self.first_when: Optional[datetime] = None
-        self.is_capture = False
         self.skipped = 0
         self.unknown = 0
-        self._seen_user = False
+        self.cutoff = cutoff
+        self.skip = skip
+        self.context = _Context(self.agent, manifest if manifest is not None
+                                else parts.load_manifest())
+        self.shapes: Dict[str, Dict[parts.Label, int]] = {}
+        self.requests: Dict[str, str] = {}
+        self.calls: Dict[str, Tuple[str, str]] = {}
+        self.skill_calls: Dict[str, str] = {}
+        self.pending: Optional[Tuple[str, str]] = None
+        self.started: Set[str] = set()
         try:
             with open(path, "rb") as handle:
                 for number, raw in enumerate(handle):
@@ -318,35 +645,275 @@ class _Scan:
         kind = record.get("type")
         if kind not in KNOWN_RECORD_TYPES:
             self.unknown += 1
-        if self.first_when is None:
-            self.first_when = _when(record.get("timestamp"))
-        if kind == "user" and not self._seen_user:
-            self._seen_user = True
-            self.is_capture = _first_text(record).lstrip().startswith(CAPTURE_PROMPT_HEAD)
-        elif kind == "cost-state" and isinstance(record.get("modelUsage"), dict):
+        try:
+            self._record(record, kind, number)
+        except (RecursionError, TypeError, AttributeError, ValueError):
+            self.skipped += 1
+
+    def _record(self, record: Dict[str, Any], kind: Any, number: int) -> None:
+        if kind == "cost-state" and isinstance(record.get("modelUsage"), dict):
             start = _millis(record.get("startTime"))
             self.cost_runs[start] = _CostRun(
                 start, _millis(record.get("totalDuration")), record["modelUsage"])
         elif kind == "assistant":
             self._assistant(record, number)
+        elif kind == "user":
+            self._user(record)
+        elif kind == "attachment":
+            self._attachment(record)
+        elif kind == "system":
+            if record.get("subtype") == "compact_boundary":
+                self.context.clear()
+        elif kind == "api-request-shape" and isinstance(record.get("shapeHash"), str):
+            self.shapes[record["shapeHash"]] = self._prefix_of(record.get("shape"))
+        elif kind == "api-request" and isinstance(record.get("id"), str) \
+                and isinstance(record.get("shapeHash"), str):
+            self.requests[record["id"]] = record["shapeHash"]
+
+    def _prefix_of(self, shape: Any) -> Dict[parts.Label, int]:
+        """The characters of a request shape by label: the system prompt (a
+        subagent's cut into its shipped body and the rest) and each tool
+        definition."""
+        items: List[parts.Item] = []
+        if isinstance(shape, dict):
+            size = _chars(shape.get("system"))
+            if self.subagent:
+                items.extend(parts.split_agent_prompt(
+                    self.agent, size, (), self.context.manifest))
+            else:
+                items.append(parts.Item("other", "system prompt", size, "host",
+                                        self.agent))
+            tools = shape.get("tools")
+            for tool in tools if isinstance(tools, list) else []:
+                if isinstance(tool, dict):
+                    items.append(parts.Item("other", "tool", len(json.dumps(tool)),
+                                            "host", self.agent))
+        return self.context.aggregate(items)
 
     def _assistant(self, record: Dict[str, Any], number: int) -> None:
         message = record.get("message")
         if not isinstance(message, dict):
-            return
-        usage = _usage_of(message)
-        if usage is None:
             return
         key = message.get("id")
         if not isinstance(key, str) or not key:
             key = record.get("requestId")
         if not isinstance(key, str) or not key:
             key = f"line-{number}@{self.path.name}"
-        model = message.get("model")
-        model = model if isinstance(model, str) and model else UNKNOWN_MODEL
-        earlier = self.responses.get(key)
-        when = earlier.when if earlier and earlier.when else _when(record.get("timestamp"))
-        self.responses[key] = _Response(when, model, usage)
+        if key not in self.started:
+            self.started.add(key)
+            self.pending = None
+        usage = _usage_of(message)
+        if usage is not None:
+            model = message.get("model")
+            model = model if isinstance(model, str) and model else UNKNOWN_MODEL
+            earlier = self.responses.get(key)
+            when = earlier.when if earlier and earlier.when else _when(record.get("timestamp"))
+            if earlier is None:
+                self.responses[key] = _Response(
+                    when, model, usage, self._request_context(record, key, when))
+            else:
+                self.responses[key] = _Response(when, model, usage, earlier.context)
+        self._response_blocks(message)
+
+    def _request_context(self, record: Dict[str, Any], key: str,
+                         when: Optional[datetime]
+                         ) -> Optional[Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]]:
+        """The text in the context at a response's first record, then every
+        text in it becomes old. A response counted in an earlier file leaves the
+        context as it is; a request with no known prefix cannot be split."""
+        if key in self.skip:
+            return None
+        reference = record.get("requestRef")
+        shape_key = self.requests.get(reference) if isinstance(reference, str) else None
+        if shape_key in self.shapes:
+            self.context.set_prefix(shape_key, self.shapes[shape_key])
+        found = None
+        counted = when is not None and (self.cutoff is None or when >= self.cutoff)
+        if counted and self.context.prefix:
+            found = self.context.snapshot()
+        self.context.commit()
+        return found
+
+    def _response_blocks(self, message: Dict[str, Any]) -> None:
+        """Add the text a response wrote to the context."""
+        content = message.get("content")
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                self.context.add("other", "text", _chars(block.get("text")))
+            elif kind == "thinking":
+                self.context.add("other", "thinking", _chars(block.get("thinking")))
+            elif kind == "tool_use":
+                self._tool_call(block)
+
+    def _tool_call(self, block: Dict[str, Any]) -> None:
+        name = block.get("name") if isinstance(block.get("name"), str) else ""
+        given = block.get("input") if isinstance(block.get("input"), dict) else {}
+        self.context.add("other", "tool call", len(json.dumps(given)))
+        identifier = block.get("id")
+        if not isinstance(identifier, str):
+            return
+        detail = ""
+        if name in _SHELL_TOOLS:
+            command = parts.compass_command(str(given.get("command") or ""))
+            detail = "compass " + command if command else ""
+        elif name == "Skill" and isinstance(given.get("skill"), str):
+            self.skill_calls[identifier] = given["skill"]
+            self.pending = (given["skill"], "skill_call")
+        self.calls[identifier] = (name, detail)
+
+    def _user(self, record: Dict[str, Any]) -> None:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if record.get("isCompactSummary"):
+            self.context.add("other", "compaction summary", _chars(content))
+            return
+        meta = record.get("isMeta") is True
+        source = record.get("sourceToolUseID")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) \
+            else content if isinstance(content, list) else []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                self._tool_result(block)
+            elif block.get("type") == "text" and isinstance(block.get("text"), str):
+                self._text(block["text"], meta, source)
+            elif block.get("type") in ("image", "document"):
+                self.context.add("other", "media", MEDIA_CHARS)
+
+    def _tool_result(self, block: Dict[str, Any]) -> None:
+        identifier = block.get("tool_use_id")
+        name, command = self.calls.pop(identifier, ("", "")) \
+            if isinstance(identifier, str) else ("", "")
+        size = _chars(block.get("content"))
+        if name in _SHELL_TOOLS:
+            self.context.add("command_output", command, size)
+        else:
+            self.context.add("other", "tool result", size)
+
+    def _text(self, text: str, meta: bool, source: Any) -> None:
+        tag = _COMMAND_NAME.search(text)
+        if tag and meta:
+            how = "preload" if self.subagent else "command"
+            self.context.add("skill_body", tag.group(1), len(text), how)
+            self.pending = (tag.group(1), how)
+        elif tag:
+            self.context.add("other", "command", len(text))
+            self.pending = (tag.group(1), "command")
+        elif meta and (text.lstrip().startswith(SKILL_BODY_START)
+                       or (isinstance(source, str) and source in self.skill_calls)
+                       or (self.pending and self.pending[1] == "skill_call")):
+            if isinstance(source, str) and source in self.skill_calls:
+                name, how = self.skill_calls[source], "skill_call"
+            else:
+                name, how = self.pending or ("", "skill_call")
+            self.context.add("skill_body", name, len(text), how)
+            self.pending = None
+        else:
+            self.context.add("other", "message", len(text))
+
+    def _attachment(self, record: Dict[str, Any]) -> None:
+        attachment = record.get("attachment")
+        kind = attachment.get("type") if isinstance(attachment, dict) else None
+        if not isinstance(kind, str) or kind == "hook_success":
+            return
+        size = _chars(record.get("rendered"))
+        if kind == "instructions":
+            self._instructions(attachment, size)
+        elif size <= 0:
+            return
+        elif kind == "nested_memory":
+            path = attachment.get("path")
+            self.context.add("rule_file", path if isinstance(path, str) else "",
+                             size, "nested_memory")
+        elif kind == "skill_listing":
+            content = attachment.get("content")
+            self._listing("skill_list_line", str(content or "").split("\n"), size)
+        elif kind == "agent_listing_delta":
+            lines = attachment.get("addedLines")
+            self._listing("agent_list_line",
+                          [line for line in lines if isinstance(line, str)]
+                          if isinstance(lines, list) else [], size)
+        elif kind == "invoked_skills":
+            self._invoked_skills(attachment, size)
+        elif kind == "hook_additional_context":
+            self.context.add("hook_text", _first_line(attachment.get("content")), size)
+        else:
+            self.context.add("other", kind, size,
+                             "" if kind in _WORK_ATTACHMENTS else "host")
+
+    def _instructions(self, attachment: Dict[str, Any], size: int) -> None:
+        used = 0
+        files = attachment.get("files")
+        for entry in files if isinstance(files, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            chars = _chars(entry.get("content"))
+            self.context.add("rule_file", path if isinstance(path, str) else "",
+                             chars, "instructions")
+            used += chars
+        self.context.add("other", "instructions", size - used, "host")
+
+    def _listing(self, kind: str, lines: List[str], size: int) -> None:
+        used = 0
+        for name, chars in _list_lines(lines):
+            self.context.add(kind, name, chars)
+            used += chars
+        self.context.add("other", "listing", size - used, "host")
+
+    def _invoked_skills(self, attachment: Dict[str, Any], size: int) -> None:
+        used = 0
+        skills = attachment.get("skills")
+        for entry in skills if isinstance(skills, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            chars = _chars(entry.get("content"))
+            self.context.add("skill_body", name if isinstance(name, str) else "",
+                             chars, "invoked_skills")
+            used += chars
+        self.context.add("other", "invoked skills", size - used, "host")
+
+
+def _first_line(content: Any) -> str:
+    """The first line of text of a hook's added context (a list of strings)."""
+    items = content if isinstance(content, list) else [content]
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            return item.strip().split("\n", 1)[0]
+    return ""
+
+
+def _starts_with_capture_prompt(path: Path) -> bool:
+    """Whether the first message of a session file is the lesson-capture
+    prompt."""
+    try:
+        with open(path, "rb") as handle:
+            for raw in handle:
+                try:
+                    record = json.loads(raw.strip().decode("utf-8-sig"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    continue
+                if isinstance(record, dict) and record.get("type") == "user":
+                    return _first_text(record).lstrip().startswith(CAPTURE_PROMPT_HEAD)
+    except OSError:
+        pass
+    return False
+
+
+def _first_text(record: Dict[str, Any]) -> str:
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content
+                       if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
 
 
 def _agent_type(path: Path) -> str:
@@ -467,8 +1034,25 @@ def _reconcile(run: _CostRun, responses: Dict[str, _Response],
             "restored_base": base.total if base else 0}
 
 
-def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[_Scan, List[_Scan]]]:
-    """(top-level scan, its subagent scans) for each session worth reading,
+def _first_when(path: Path) -> Optional[datetime]:
+    """The timestamp of the first record of a file that has a readable one."""
+    try:
+        with open(path, "rb") as handle:
+            for raw in handle:
+                try:
+                    record = json.loads(raw.strip().decode("utf-8-sig"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    continue
+                moment = _when(record.get("timestamp")) if isinstance(record, dict) else None
+                if moment is not None:
+                    return moment
+    except OSError:
+        pass
+    return None
+
+
+def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[Path, List[Path]]]:
+    """(top-level file, its subagent files) for each session worth reading,
     earliest first."""
     keep_after = (cutoff - FILE_AGE_SLACK).timestamp()
     found = []
@@ -484,11 +1068,10 @@ def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[_Scan, List[_
                 continue
             if newest < keep_after:
                 continue
-            found.append((_Scan(top), [_Scan(p) for p in side]))
+            found.append((top, side, _first_when(top)))
     floor = datetime.min.replace(tzinfo=timezone.utc)
-    found.sort(key=lambda fam: (fam[0].first_when is None,
-                                fam[0].first_when or floor, fam[0].path.name))
-    return found
+    found.sort(key=lambda fam: (fam[2] is None, fam[2] or floor, fam[0].name))
+    return [(top, side) for top, side, _ in found]
 
 
 def _project_folders(project: Union[str, Path], all_compass: bool) -> List[List[Path]]:
@@ -516,12 +1099,21 @@ def read_project(project: Union[str, Path], days: int = 7,
     groups = _project_folders(project, all_compass)
     reading = Reading(days=days, projects=len(groups), period_start=cutoff,
                       period_end=end)
-    claimed = set()
-    unpriced = set()
+    manifest = parts.load_manifest()
+    claimed: Set[str] = set()
+    unpriced: Set[str] = set()
     for folders in groups:
-        earlier_families: List[Tuple[set, List[_Earlier]]] = []
-        for top, subagents in _families(folders, cutoff):
-            _claim(reading, top, subagents, cutoff, claimed, unpriced)
+        earlier_families: List[Tuple[Set[str], List[_Earlier]]] = []
+        for top_path, side_paths in _families(folders, cutoff):
+            top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed)
+            kind = CAPTURE_WORKER if top.is_capture else MAIN
+            _claim(reading, top, kind, None, cutoff, claimed, unpriced)
+            subagents = []
+            for side_path in side_paths:
+                agent = _agent_type(side_path)
+                side = _Scan(side_path, agent, True, manifest, cutoff, claimed)
+                _claim(reading, side, SUBAGENT, agent, cutoff, claimed, unpriced)
+                subagents.append(side)
             responses = _family_responses(top, subagents)
             runs = sorted(top.cost_runs.values(),
                           key=lambda r: -1 if r.start_ms is None else r.start_ms)
@@ -538,7 +1130,7 @@ def read_project(project: Union[str, Path], days: int = 7,
 
 
 def _fork_parent(responses: Dict[str, _Response],
-                 earlier: List[Tuple[set, List[_Earlier]]]) -> List[_Earlier]:
+                 earlier: List[Tuple[Set[str], List[_Earlier]]]) -> List[_Earlier]:
     """The cost-state runs of the earlier session that shares the most
     responses with this one, none when it shares none."""
     best, best_shared = [], 0
@@ -549,33 +1141,78 @@ def _fork_parent(responses: Dict[str, _Response],
     return best
 
 
-def _claim(reading: Reading, top: _Scan, subagents: List[_Scan],
-           cutoff: datetime, claimed: set, unpriced: set) -> None:
-    """Add the requests of a session and its subagents that no earlier file
-    claimed and that fall in the period."""
-    for scan in [top, *subagents]:
-        is_top = scan is top
-        kind = (CAPTURE_WORKER if scan.is_capture else MAIN) if is_top else SUBAGENT
-        agent = None if is_top else _agent_type(scan.path)
-        reading.files += 1
-        reading.skipped_lines += scan.skipped
-        reading.unknown_records += scan.unknown
-        for key, response in scan.responses.items():
-            if key in claimed:
-                continue
-            claimed.add(key)
-            inp, out, read, write, hour = response.usage
-            if response.when is None:
-                reading.undated_requests += 1
-                continue
-            if response.when < cutoff:
-                continue
-            cost = _price(response.model, response.usage)
-            if cost is None:
-                unpriced.add(response.model)
-            reading.requests.append(Request(
-                timestamp=response.when, model=response.model, kind=kind,
-                agent_type=agent, input_tokens=inp, output_tokens=out,
-                cache_read_tokens=read, cache_write_tokens=write,
-                cache_write_1h_tokens=hour, cost_usd=cost, response_id=key,
-                file=scan.path))
+def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
+           cutoff: datetime, claimed: Set[str], unpriced: Set[str]) -> None:
+    """Add the requests of one file that no earlier file claimed and that fall
+    in the period, and share each out over the parts of its context."""
+    reading.files += 1
+    reading.skipped_lines += scan.skipped
+    reading.unknown_records += scan.unknown
+    for key, response in scan.responses.items():
+        if key in claimed:
+            continue
+        claimed.add(key)
+        inp, out, read, write, hour = response.usage
+        if response.when is None:
+            reading.undated_requests += 1
+            continue
+        if response.when < cutoff:
+            continue
+        cost = _price(response.model, response.usage)
+        if cost is None:
+            unpriced.add(response.model)
+        request = Request(
+            timestamp=response.when, model=response.model, kind=kind,
+            agent_type=agent, input_tokens=inp, output_tokens=out,
+            cache_read_tokens=read, cache_write_tokens=write,
+            cache_write_1h_tokens=hour, cost_usd=cost, response_id=key,
+            file=scan.path)
+        reading.requests.append(request)
+        shares = _shares(scan, response, request)
+        if shares is None:
+            reading.unsplit_requests += 1
+            shares = _unsplit_shares(request)
+        reading.add_shares(request, shares)
+    for response in scan.responses.values():
+        response.context = None
+
+
+def _unsplit_shares(request: Request) -> Dict[parts.Label, List[float]]:
+    """All the tokens of a request under the part `UNSPLIT`."""
+    return {parts.Label(parts.GROUP_OTHER, UNSPLIT): [
+        float(request.input_tokens), float(request.output_tokens),
+        float(request.cache_read_tokens),
+        float(request.cache_write_tokens + request.cache_write_1h_tokens)]}
+
+
+def _shares(scan: _Scan, response: _Response, request: Request
+            ) -> Optional[Dict[parts.Label, List[float]]]:
+    """The tokens of one request by label `[input, output, cache read, cache
+    write]`, or None when it has no context to share over. Cache reads go to
+    the text already in context, input and cache writes to the text added
+    since the last request (all of it when the request read nothing from the
+    cache), each in proportion to characters; output goes to the label of a
+    response of the session, which carries the session's group."""
+    if response.context is None:
+        return None
+    write = request.cache_write_tokens + request.cache_write_1h_tokens
+    old, new = response.context
+    whole = dict(old)
+    for label, size in new.items():
+        whole[label] = whole.get(label, 0) + size
+    fresh = new if new and request.cache_read_tokens > 0 else whole
+    kept = old or whole
+    shares: Dict[parts.Label, List[float]] = {}
+    for index, count, side in ((0, request.input_tokens, fresh),
+                               (3, write, fresh),
+                               (2, request.cache_read_tokens, kept)):
+        size = sum(side.values())
+        if count <= 0 or size <= 0:
+            continue
+        for label, chars in side.items():
+            shares.setdefault(label, [0.0, 0.0, 0.0, 0.0])[index] += count * chars / size
+    if request.output_tokens:
+        found = scan.context.label("other", "response", "")
+        if found is not None:
+            shares.setdefault(found, [0.0, 0.0, 0.0, 0.0])[1] += request.output_tokens
+    return shares
