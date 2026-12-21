@@ -116,9 +116,14 @@
 // the review, starts the tour only when it holds the first step, and hands Next or Back to the host
 // when the step they reach is on another document.
 //
-// A saved note is { id, kind, anchor, resolved, deleted, messages } with
-// messages { author: "human" | "compass", at, text }. Colours come from the
-// page's CSS variables.
+// A saved note is { id, kind, anchor, resolved, deleted, messages, removed? } with
+// messages { author: "human" | "compass", at, text }. `removed` lists { author, at } of each
+// message the human deleted from the note: a message it names is left out of the note, also
+// when a reply or a saved copy still holds it. Colours come from the page's CSS variables.
+//
+// Each message of the human in an open thread has a Delete button ("Delete this message"):
+// it takes that message out of the note and saves; the note stays. A note left with no message
+// is like a newly drawn one: Send leaves it out. Messages from Compass have no Delete button.
 
 (function (root, factory) {
   const api = factory();
@@ -515,7 +520,7 @@
   const CONFIDENCES = ["sure", "maybe", "guess"];
   const VERDICT_KINDS = ["good", "bad", "research"];
   const WHOLE_CARD = { x: 0, y: 0, w: 1, h: 1 };
-  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "proposal"];
+  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "removed", "proposal"];
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
   const MIN_DRAWN = 6;
@@ -655,7 +660,9 @@
     ".cn-composer{flex:none;position:sticky;bottom:0;display:flex;flex-direction:column;gap:8px;background:var(--cn-bg2)}",
     ".cn-msg{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-line);background:var(--cn-bg)}",
     ".cn-msg[data-author=compass]{border-left:3px solid var(--cn-accent)}",
-    ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted)}",
+    ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted);display:flex;align-items:center;gap:8px}",
+    ".cn-msg-delete{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font:inherit;font-size:12px;font-weight:400;color:var(--cn-muted);background:transparent;border:1px solid var(--cn-line);border-radius:6px;padding:0 6px;cursor:pointer}",
+    ".cn-msg-delete:hover,.cn-msg-delete:focus-visible{color:var(--cn-fg);border-color:var(--cn-fg)}",
     ".cn-text{white-space:pre-wrap;overflow-wrap:anywhere}",
     ".cn-callout,.cn-proposal{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-accent);background:var(--cn-bg)}",
     ".cn-thread textarea{width:100%;font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-line);border-radius:6px;padding:6px 8px;resize:vertical}",
@@ -803,9 +810,17 @@
     return `${m.author}|${m.at}`;
   }
 
-  // The union of two message lists keyed by author and time, in time order.
-  function unionMessages(current, incoming) {
+  // The { author, at } entries of a note's `removed` list that are well formed.
+  function cleanRemoved(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((r) => isObject(r) && nonEmptyString(r.author) && nonEmptyString(r.at)).map((r) => ({ author: r.author, at: r.at }));
+  }
+
+  // The union of two message lists keyed by author and time, in time order. A
+  // message whose key is in `removed` is not added.
+  function unionMessages(current, incoming, removed) {
     const seen = new Set(current.map(messageKey));
+    if (removed) for (const key of removed) seen.add(key);
     const added = [];
     for (const raw of incoming) {
       const m = cleanMessage(raw);
@@ -916,7 +931,9 @@
     const extra = {};
     for (const key of Object.keys(raw)) if (!NOTE_FIELDS.includes(key)) extra[key] = cloneData(raw[key]);
     const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
-    const messages = rawMessages.map(cleanMessage).filter(Boolean).sort(compareMessages);
+    const removed = cleanRemoved(raw.removed);
+    const gone = new Set(removed.map(messageKey));
+    const messages = rawMessages.map(cleanMessage).filter((m) => m && !gone.has(messageKey(m))).sort(compareMessages);
     const stray = rawMessages.filter((m) => m !== undefined && cleanMessage(m) === null).map(cloneData);
     const proposal = isObject(raw.proposal) && nonEmptyString(raw.proposal.card_id)
       ? { card_id: raw.proposal.card_id, at: typeof raw.proposal.at === "string" ? raw.proposal.at : null }
@@ -928,6 +945,7 @@
       resolved: raw.resolved === true,
       deleted: raw.deleted === true,
       messages,
+      removed,
       stray,
       floor: latestStamp(messages),
       proposal,
@@ -1490,6 +1508,7 @@
         deleted: n.deleted,
         messages: n.messages.map((m) => ({ ...m })).concat(n.stray.map(cloneData)),
       };
+      if (n.removed.length) out.removed = n.removed.map((r) => ({ author: r.author, at: r.at }));
       if (n.proposal) out.proposal = { card_id: n.proposal.card_id, at: n.proposal.at };
       return out;
     }
@@ -2084,10 +2103,20 @@
       return sendPending || (!!status && status.state === "working");
     }
 
-    function messageRow(m) {
+    function messageRow(n, m) {
       const row = el("div", "cn-msg");
       row.setAttribute("data-author", m.author);
-      row.appendChild(el("div", "cn-who", authorLabel(m.author)));
+      const who = el("div", "cn-who");
+      who.appendChild(el("span", "", authorLabel(m.author)));
+      if (m.author === "human") {
+        const remove = button("", () => deleteMessage(n, m), "cn-msg-delete");
+        for (const part of withIcon("delete", "Delete")) remove.appendChild(part);
+        remove.setAttribute("aria-label", "Delete this message");
+        remove.setAttribute("title", "Delete this message");
+        remove.disabled = finished;
+        who.appendChild(remove);
+      }
+      row.appendChild(who);
       row.appendChild(el("div", "cn-text", m.text));
       return row;
     }
@@ -2099,12 +2128,12 @@
       const shown = v.shown;
       const unchanged = shown.length <= n.messages.length && shown.every((m, i) => m === n.messages[i]);
       if (!unchanged) {
-        v.list.replaceChildren(...n.messages.map(messageRow));
+        v.list.replaceChildren(...n.messages.map((m) => messageRow(n, m)));
         v.shown = n.messages.slice();
         return;
       }
       for (let i = shown.length; i < n.messages.length; i++) {
-        v.list.appendChild(messageRow(n.messages[i]));
+        v.list.appendChild(messageRow(n, n.messages[i]));
         shown.push(n.messages[i]);
       }
     }
@@ -2321,6 +2350,28 @@
       pruneTour();
       commit();
       startTourIfReady();
+    }
+
+    // Takes one message of the human out of the note and records it in `removed`, so a
+    // reply or a saved copy that still holds it does not bring it back. The note stays.
+    function deleteMessage(n, m) {
+      if (finished || !n || n.deleted || !m || m.author !== "human" || !n.messages.includes(m)) return;
+      const at = n.messages.indexOf(m);
+      n.messages = n.messages.filter((x) => x !== m);
+      n.removed = n.removed.concat([{ author: m.author, at: m.at }]);
+      if (n.view) {
+        renderMessages(n);
+        // Focus moves to the Delete button of the next message of the human, else the
+        // nearest earlier one, else the text field.
+        const rows = Array.from(n.view.list.children);
+        const own = (i) => (rows[i] ? rows[i].querySelector(".cn-msg-delete") : null);
+        let next = null;
+        for (let i = at; i < rows.length && !next; i++) next = own(i);
+        for (let i = at - 1; i >= 0 && !next; i--) next = own(i);
+        (next || n.view.ta).focus();
+      }
+      refreshView();
+      commit();
     }
 
     function acceptMove(n) {
@@ -2793,7 +2844,7 @@
     function mergeReplies(entry) {
       const n = isObject(entry) ? find(entry.id) : null;
       if (!n || !Array.isArray(entry.messages)) return false;
-      const merged = unionMessages(n.messages, entry.messages);
+      const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
       if (merged.added.length > 0) {
         n.messages = merged.messages;
         n.floor = Math.max(n.floor, latestStamp(merged.added));
@@ -2818,6 +2869,7 @@
         v.ta.disabled = true;
         v.kinds.disabled = true;
         for (const b of v.actions.querySelectorAll("button")) b.disabled = true;
+        for (const b of v.list.querySelectorAll("button")) b.disabled = true;
         for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
       }
       for (const view of answerViews.values()) {

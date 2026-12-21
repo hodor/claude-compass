@@ -1858,7 +1858,7 @@ describe("layer: threads", () => {
     ctx.layer.receive({ type: "replies", notes: [replyTo(n1, [msg("compass", "an answer", 50)])] });
     ctx.clock.set(T0 + 100000);
     ctx.layer.say(n1, "after the answer");
-    buttonNamed(ctx, /^Delete/, ensureOpen(ctx, n1)).click();
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, n1)).click();
     assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === n1), "badge left on the page");
     assert.equal(threadOf(ctx, n1), null);
     const kept = savedNote(ctx, n1);
@@ -6921,5 +6921,125 @@ describe("layer: Send carries unsaved note text and changed answers", () => {
     chooseRadio(ctx, "q1.g1", "wrong");
     buttonNamed(ctx, /^Send to Compass/).click();
     assert.equal(ctx.host.of("send").length, 2);
+  });
+});
+
+// ======================================================================
+// Deleting one message of the human from a note.
+// ======================================================================
+describe("layer: deleting one message", () => {
+  const rowsOf = (ctx, id) => kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author"));
+  const deleteIn = (row) => kit.descendants(row).find((e) => e.localName === "button" && kit.accName(e) === "Delete this message") || null;
+  const rowText = (row) => kit.descendants(row).find((e) => e.className === "cn-text").textContent;
+  const rowNamed = (ctx, id, text) => {
+    const found = rowsOf(ctx, id).find((r) => rowText(r) === text);
+    assert.ok(found, `no message "${text}" in note ${id}`);
+    return found;
+  };
+
+  it("takes one of several messages of the human out of the note, records it in removed and keeps the note", () => {
+    /** Adversarial where: the delete takes the whole note, the wrong message (the first or the last),
+     *  a message of Compass, leaves the row on the page, or saves without naming what it took out. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "one");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "an answer", 30)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(id, "two");
+    ctx.layer.say(id, "three");
+    const gone = savedNote(ctx, id).messages.find((m) => m.text === "two");
+    deleteIn(rowNamed(ctx, id, "two")).click();
+    const saved = savedNote(ctx, id);
+    assert.equal(saved.deleted, false, "the note itself stays");
+    assert.deepEqual(saved.messages.map((m) => [m.author, m.text]), [["human", "one"], ["compass", "an answer"], ["human", "three"]]);
+    assert.deepEqual(saved.removed, [{ author: "human", at: gone.at }]);
+    assert.deepEqual(rowsOf(ctx, id).map(rowText), ["one", "an answer", "three"]);
+    assert.ok(badges(ctx).some((b) => b.getAttribute("data-note-id") === id), "the badge stays");
+  });
+
+  it("offers Delete on each message of the human and on none from Compass", () => {
+    /** Adversarial where: a message of Compass can be deleted, a message of the human has no control,
+     *  the control has no accessible name, or it is not a native button the keyboard reaches. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "mine");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "theirs", 30), msg("compass", "more", 31)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(id, "mine again");
+    const rows = rowsOf(ctx, id);
+    assert.deepEqual(rows.map((r) => [r.getAttribute("data-author"), !!deleteIn(r)]),
+      [["human", true], ["compass", false], ["compass", false], ["human", true]]);
+    const control = deleteIn(rows[0]);
+    assert.equal(control.localName, "button");
+    assert.equal(control.getAttribute("type"), "button");
+    assert.ok(/Delete/.test(kit.visibleText(control)), "the control shows the word Delete");
+  });
+
+  it("leaves a note whose only message was deleted on the page with no messages, and Send leaves it out", () => {
+    /** Adversarial where: deleting the last message deletes or resolves the note, or the empty note is
+     *  handed to Compass as open at the next Send. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "only words");
+    deleteIn(rowNamed(ctx, id, "only words")).click();
+    const saved = savedNote(ctx, id);
+    assert.deepEqual([saved.deleted, saved.resolved, saved.messages.length, saved.removed.length], [false, false, 0, 1]);
+    assert.ok(badges(ctx).some((b) => b.getAttribute("data-note-id") === id));
+    assert.equal(rowsOf(ctx, id).length, 0);
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0, "an empty note was sent");
+    ctx.layer.say(id, "fresh words");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [id], "a message added later makes it open again");
+  });
+
+  it("never brings a deleted message back: not from a reply, not from a stale saved copy at reload", () => {
+    /** Adversarial where: the union of the page's messages with a reply that still holds the deleted
+     *  message (the file merged before the delete reached it) adds it back, or a reload from a file that
+     *  still lists it shows it again. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "keep this");
+    ctx.layer.say(id, "take this out");
+    const stale = clone(savedNote(ctx, id));
+    deleteIn(rowNamed(ctx, id, "take this out")).click();
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: stale.messages.concat([msg("compass", "an answer", 900)]) }] });
+    assert.deepEqual(rowsOf(ctx, id).map(rowText), ["keep this", "an answer"]);
+    ctx.layer.say(id, "later");
+    assert.ok(!savedNote(ctx, id).messages.some((m) => m.text === "take this out"), "the next save carries it again");
+    const file = clone(lastNotes(ctx));
+    file.find((n) => n.id === id).messages.push(stale.messages[1]);
+    const reloaded = startLayer({ options: { saved: { notes: file } } });
+    assert.deepEqual(rowsOf(reloaded, id).map(rowText), ["keep this", "an answer", "later"]);
+  });
+
+  it("does not hand a deleted message to Compass: a note whose last message of the human is deleted after a reply is not sent", () => {
+    /** Adversarial where: Send still names a note whose open message was deleted, or drops a note that
+     *  still ends with a message of the human. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.first, "still open");
+    const b = writeNote(ctx, "c1", AREA.far, "asked");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(b, [msg("compass", "answered", 30)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(b, "a follow up I take back");
+    deleteIn(rowNamed(ctx, b, "a follow up I take back")).click();
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [a]);
+    assert.ok(!lastNotes(ctx).some((n) => n.messages.some((m) => m.text === "a follow up I take back")));
+  });
+
+  it("moves focus to the next Delete, else the text field, and is switched off when the review is finished", () => {
+    /** Adversarial where: focus is lost to the page body after a delete, or a finished review still
+     *  takes a delete. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "first");
+    ctx.layer.say(id, "second");
+    deleteIn(rowNamed(ctx, id, "first")).click();
+    assert.equal(ctx.doc.activeElement, deleteIn(rowNamed(ctx, id, "second")));
+    deleteIn(rowNamed(ctx, id, "second")).click();
+    assert.equal(ctx.doc.activeElement, textareaOf(ctx, id));
+    ctx.layer.say(id, "third");
+    ctx.layer.receive({ type: "finished" });
+    const control = deleteIn(rowNamed(ctx, id, "third"));
+    assert.ok(isOff(control));
+    const before = ctx.host.of("notes").length;
+    control.click();
+    assert.equal(ctx.host.of("notes").length, before, "a finished review saved a delete");
   });
 });

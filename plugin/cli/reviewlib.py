@@ -121,6 +121,10 @@ handed on after it closes, by the next waiter.
   "text"}`, `author` being `"human"` or `"compass"` and `at` an ISO time. A
   note that Compass proposed to move also carries `proposal`, `{"card_id",
   "at"}`; the anchor changes only when the human accepts the move on the page.
+  A note from which the human deleted messages carries `removed`, a list of
+  `{"author", "at"}`, one per deleted message: a message it names is left out
+  of the note's `messages` whenever the page's notes are merged in. A note with
+  no messages left is not open, as a note just drawn.
   `draft` is the text the human has typed and not yet sent, and `draft_note`
   the id of the note that draft replies to, absent for a draft of a new
   note. `status` is null or `{"state": "working"|"done", "text", "step",
@@ -1910,10 +1914,36 @@ def _messages_of(note):
     return messages if isinstance(messages, list) else []
 
 
+def _removed_of(*notes):
+    """The `{"author", "at"}` entries of the notes' `removed` lists, each once,
+    in the order first met."""
+    found, seen = [], set()
+    for note in notes:
+        entries = note.get("removed") if isinstance(note, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not (isinstance(entry, dict) and isinstance(entry.get("author"), str) and entry["author"]
+                    and isinstance(entry.get("at"), str) and entry["at"]):
+                continue
+            key = _message_key(entry)
+            if key not in seen:
+                seen.add(key)
+                found.append({"author": entry["author"], "at": entry["at"]})
+    return found
+
+
+def _without_removed(messages, removed):
+    """`messages` less each one whose author and time `removed` names."""
+    gone = {_message_key(entry) for entry in removed}
+    return [m for m in messages if not (isinstance(m, dict) and m.get("author") and m.get("at")
+                                        and _message_key(m) in gone)]
+
+
 def _same_note(have, note):
     """Whether a page's note and a file's note are one note: the same first
-    message, or, when one of them has none, the same card and quote."""
-    firsts = [next(iter(merge_messages([], _messages_of(n))), None) for n in (have, note)]
+    message that neither deleted, or, when one of them has none, the same card
+    and quote."""
+    removed = _removed_of(have, note)
+    firsts = [next(iter(_without_removed(merge_messages([], _messages_of(n)), removed)), None) for n in (have, note)]
     if None not in firsts:
         return _message_key(firsts[0]) == _message_key(firsts[1])
     spots = [n["anchor"] if isinstance(n.get("anchor"), dict) else {} for n in (have, note)]
@@ -1948,8 +1978,8 @@ def _claim_note_ids(id_map, notes, bases, file_notes):
 def _merge_notes(file_notes, page_notes, bases):
     """The file's notes with the page's applied. A note keeps every field the
     file holds, takes the page's value for each field that differs from its base
-    (every field when it has no base), keeps the messages of both and, once
-    deleted, stays deleted."""
+    (every field when it has no base), keeps the messages of both less those
+    either side's `removed` names and, once deleted, stays deleted."""
     merged = list(file_notes)
     at = {n["id"]: i for i, n in enumerate(merged) if isinstance(n, dict) and isinstance(n.get("id"), str)}
     for note in page_notes:
@@ -1960,11 +1990,15 @@ def _merge_notes(file_notes, page_notes, bases):
         have = merged[at[note["id"]]]
         base = bases.get(note["id"])
         changed = {k: v for k, v in note.items() if not base or k not in base or base[k] != v}
-        merged[at[note["id"]]] = {
+        removed = _removed_of(have, note)
+        one = {
             **have, **changed,
             "deleted": have.get("deleted") is True or note.get("deleted") is True,
-            "messages": merge_messages(_messages_of(have), _messages_of(note)),
+            "messages": _without_removed(merge_messages(_messages_of(have), _messages_of(note)), removed),
         }
+        if removed:
+            one["removed"] = removed
+        merged[at[note["id"]]] = one
     return merged
 
 
