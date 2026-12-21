@@ -14,5 +14,7 @@ Modules:
 - coldread: Blind reader: judge each card of a review page from the human's own words and the card alone.
 - meaning: Meaning check: compare each card of a review page with the record lines it cites.
 - privacy: Privacy guard: find private information in text, a staged diff, or commits about to be pushed.
+- render: Build runner: run a build command with stdin closed and a time limit, and read a failure's last lines and known cause.
 - shot: Page screenshots from one shared headless browser.
+- tokens: Token reading: every request of a project's Claude Code sessions, counted once, with exact tokens and list-price cost.
 """
