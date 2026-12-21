@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import hostlib  # noqa: E402
 from commands import self_update  # noqa: E402
+from review_surfaces import obsidian as obsidian_surface  # noqa: E402
 
 
 PLUGIN_JSON = {"name": "compass", "version": "9.9.9"}
@@ -412,7 +413,7 @@ class ObsidianPluginInstallTests(SelfUpdateFixture):
         self.local_src = make_plugin_tree(self.project / "plugin", version="0.9.0")
         plugin_dir = self.local_src / "obsidian" / "compass-review"
         plugin_dir.mkdir(parents=True)
-        for name in ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js", "character.js"):
+        for name in obsidian_surface.PLUGIN_FILES:
             (plugin_dir / name).parent.mkdir(parents=True, exist_ok=True)
             (plugin_dir / name).write_text(f"// {name}", encoding="utf-8")
         fountain = Path(__file__).resolve().parents[2] / "obsidian" / "fountain"
@@ -435,6 +436,17 @@ class ObsidianPluginInstallTests(SelfUpdateFixture):
         for name in ("main.js", "manifest.json", "styles.css", "LICENSE"):
             self.assertEqual((obsidian / "plugins" / "fountain" / name).read_bytes(),
                              (self.local_src / "obsidian" / "fountain" / name).read_bytes())
+
+    def test_a_missing_shipped_file_is_named_in_the_notice_and_installs_no_partial_copy(self):
+        obsidian = self.vault / ".obsidian"
+        obsidian.mkdir()
+        (self.local_src / "obsidian" / "compass-review" / "machine.js").unlink()
+        result = self.perform(force=True)
+        self.assertIn("shipped plugin files missing", result["notice"])
+        self.assertIn("machine.js", result["notice"])
+        self.assertIn("run compass self-update --force", result["notice"])
+        self.assertFalse((obsidian / "plugins" / "compass-review").exists())
+        self.assertTrue((obsidian / "plugins" / "fountain" / "main.js").is_file())
 
     def test_a_vault_obsidian_never_opened_gets_no_obsidian_folder(self):
         self.perform(force=True)

@@ -455,7 +455,8 @@ def _install_one(root, plugin, src):
     else:
         missing = [name for name in files if not (src / name).is_file()]
         if missing:
-            return f"{plugin_id}: skipped: shipped plugin files missing from {src}: {', '.join(missing)}", [], False, False
+            return (f"{plugin_id}: skipped: shipped plugin files missing from {src}: {', '.join(missing)}; "
+                    "run compass self-update --force", [], False, False)
         if plugin_id == "fountain":
             try:
                 _version(src, plugin_id)
