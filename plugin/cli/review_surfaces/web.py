@@ -1573,7 +1573,7 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     types = html.escape(" ".join(widget_names), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, '')}</style></head><body{marked}>'
+            f'<title>{html.escape(ask)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
             f'{band}<header class="top">{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'{heading}{DECK_NAV}{done}</header>'
             f'{panels}<div hidden data-widget-types="{types}"></div>'
