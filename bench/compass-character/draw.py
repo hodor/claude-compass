@@ -13,8 +13,11 @@ of them the whole rose turns in place of the needle. Ten characters made
 from those roses come before them: Cardinal, Navigator, Skipper, Fleur,
 Bezel, Sage, Brassy, Dot, Twirl and Zephyr. First of all come the ten
 roses unchanged with a face of their own each: Sunny, Professor, Captain,
-Princess, Grumpy, Grandpa, Baron, Pixel, Zippy and Sleepy. A variant has
-three looks:
+Princess, Grumpy, Grandpa, Baron, Pixel, Zippy and Sleepy. Ahead of those
+come four designs of Pixel with its eyes outside the dial (Pixel Peek,
+Pixel Stalks, Pixel Wide and Pixel Buddy) and four rubber-hose cartoon
+characters, compass heads on bendy arms and legs: Toon Pixel, Toon Sunny,
+Toon Professor and Toon Captain. A variant has three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -2016,6 +2019,527 @@ def _rose_with_face(rose, draw_face, disc):
     return draw_look
 
 
+# ----- Pixel with its eyes outside the dial, and rubber-hose cartoon
+# characters. Every design here is on a 32 by 32 grid and keeps its eyes
+# and mouth on their own canvases; a Pixel design also names its `dial` as
+# (centre x, centre y, radius).
+
+def _embed(canvas, ox, oy, size=BIG):
+    """A `size` canvas holding `canvas` with its top left at (ox, oy)."""
+    out = Canvas(size)
+    for x, y in canvas.painted():
+        out.put([(x + ox, y + oy)], canvas.get(x, y))
+    return out
+
+
+def _app_dial(look, ox, oy):
+    """The Map App disc of a look, drawn with its top left at (ox, oy)."""
+    return _embed(_rose_app(look)["under"], ox, oy)
+
+
+def _app_arrow_at(canvas, heading, ox, oy):
+    """The Map App arrow at `heading`, drawn with its grid's top left at
+    (ox, oy)."""
+    for y, row in enumerate(_app_arrow(heading % 360)):
+        for x, char in enumerate(row):
+            if char != ".":
+                canvas.put([(x + ox, y + oy)], char)
+
+
+def _eyeball(eyes, cx, cy, r, pupil=(0, 0), lid=0, happy=False,
+             shine=False, white="w", ink="o", lid_char="B"):
+    """A round cartoon eyeball centred on the grid point (cx, cy): white
+    with a two by two pupil moved by `pupil`. `lid` rows from the top take
+    the lid colour; `happy` draws a closed ^ arc in place of the pupil;
+    `shine` puts a white pixel on the pupil."""
+    ball = [(x, y) for x, y in eyes.cells()
+            if math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= r]
+    eyes.put(ball, white)
+    left, top = int(cx) - 1 + pupil[0], int(cy) - 1 + pupil[1]
+    if happy:
+        eyes.put([(left - 1, top + 1), (left, top), (left + 1, top),
+                  (left + 2, top + 1)], ink)
+    else:
+        eyes.put([(left, top), (left + 1, top), (left, top + 1),
+                  (left + 1, top + 1)], ink)
+        if shine:
+            eyes.put([(left, top)], white)
+    if lid:
+        first = min(y for _, y in ball)
+        eyes.put([(x, y) for x, y in ball if y < first + lid], lid_char)
+
+
+def _line(canvas, a, b, char, bend=0.0):
+    """A one pixel line from pixel `a` to pixel `b`, bowed sideways by
+    `bend` pixels at its middle."""
+    (x0, y0), (x1, y1) = a, b
+    length = math.hypot(x1 - x0, y1 - y0) or 1.0
+    mx = (x0 + x1) / 2 - bend * (y1 - y0) / length
+    my = (y0 + y1) / 2 + bend * (x1 - x0) / length
+    steps = int(length * 6) + 2
+    for i in range(steps + 1):
+        t = i / steps
+        x = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * mx + t * t * x1
+        y = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * my + t * t * y1
+        canvas.put([(int(round(x)), int(round(y)))], char)
+
+
+def _pixel_peek(look):
+    """Pixel Peek: the Map App disc low in the grid, with two big eyeballs
+    peeking over its top rim."""
+    lift = 2 if look == "done" else 0
+    ox, oy = 8, 12 - lift
+    cx, cy = ox + 8, oy + 8
+    under, over = _app_dial(look, ox, oy), Canvas(BIG)
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    ey = cy - 11
+    if look == "working":
+        for x in (12.0, 20.0):
+            _eyeball(eyes, x, ey, 2.9, pupil=(0, 1), lid=3)
+        mouth.put([(14, cy + 5), (15, cy + 5), (16, cy + 5), (17, cy + 5)],
+                  "o")
+        mouth.put([(16, cy + 6)], "p")
+    elif look == "done":
+        for x in (12.0, 20.0):
+            _eyeball(eyes, x, ey, 2.9, happy=True)
+        mouth.put([(x, cy + 4) for x in range(13, 19)]
+                  + [(14, cy + 5), (17, cy + 5)], "o")
+        mouth.put([(15, cy + 5), (16, cy + 5)], "n")
+        under.fill(11, 31, 20, 31, "d")
+    else:
+        for x in (12.0, 20.0):
+            _eyeball(eyes, x, ey, 2.9, shine=True)
+        eyes.put([(10, ey - 5), (11, ey - 6), (12, ey - 6), (13, ey - 5),
+                  (18, ey - 5), (19, ey - 6), (20, ey - 6), (21, ey - 5)],
+                 "x")
+        mouth.put([(15, cy + 4), (16, cy + 4), (14, cy + 5), (17, cy + 5),
+                   (15, cy + 6), (16, cy + 6)], "o")
+    return _pixel_layers(under, over, eyes, mouth, ox, oy)
+
+
+def _pixel_layers(under, over, eyes, mouth, ox, oy):
+    """The layers of a Pixel design: the turning arrow over the disc at
+    (ox, oy), the eyes and the mouth over both."""
+    face = Canvas(BIG)
+    for part in (eyes, mouth):
+        for x, y in part.painted():
+            face.rows[y][x] = part.get(x, y)
+
+    @_turning
+    def turn(canvas, heading):
+        _app_arrow_at(canvas, heading, ox, oy)
+
+    layers = {"under": under, "over": over, "turn": turn, "size": BIG,
+              "hub": (ox + 8.0, oy + 8.0), "dial": (ox + 8.0, oy + 8.0, 7.2),
+              "eyes": eyes, "mouth": mouth}
+    return _with_face(layers, face)
+
+
+def _pixel_stalks(look):
+    """Pixel Stalks: the Map App disc with its eyes on two bendy stalks
+    that grow from the top of the rim."""
+    lift = 2 if look == "done" else 0
+    ox, oy = 8, 14 - lift
+    cx, cy = ox + 8, oy + 8
+    under, over = _app_dial(look, ox, oy), Canvas(BIG)
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    bases = ((13, oy + 1), (18, oy + 1))
+    if look == "working":
+        spots, size = ((11.0, 9.0), (21.0, 9.0)), 2.0
+        bend = (1.5, -1.5)
+    elif look == "done":
+        spots, size = ((9.0, 5.0), (23.0, 5.0)), 2.0
+        bend = (-1.0, 1.0)
+    else:
+        spots, size = ((11.0, 6.0), (21.0, 6.0)), 2.9
+        bend = (0.0, 0.0)
+    for (bx, by), (sx, sy), b in zip(bases, spots, bend):
+        _line(over, (bx, by), (int(sx), int(sy)), "x", b)
+    for side, (sx, sy) in zip((1, -1), spots):
+        if look == "working":
+            _eyeball(eyes, sx, sy, size, pupil=(side, 1))
+        elif look == "done":
+            _eyeball(eyes, sx, sy, size, happy=True)
+        else:
+            _eyeball(eyes, sx, sy, size, shine=True)
+    if look == "working":
+        mouth.put([(14, cy + 6), (15, cy + 5), (16, cy + 6), (17, cy + 5)],
+                  "o")
+    elif look == "done":
+        mouth.put([(x, cy + 4) for x in range(13, 19)], "o")
+        mouth.put([(x, cy + 5) for x in range(14, 18)], "n")
+        mouth.put([(13, cy + 5), (18, cy + 5)], "o")
+        under.fill(11, 31, 20, 31, "d")
+    else:
+        mouth.put([(14, cy + 5), (15, cy + 4), (16, cy + 4), (17, cy + 5)],
+                  "o")
+    return _pixel_layers(under, over, eyes, mouth, ox, oy)
+
+
+def _pixel_wide(look):
+    """Pixel Wide: the Map App disc with two wide set eyes out at its
+    sides, each on a short stem."""
+    lift = 2 if look == "done" else 0
+    ox, oy = 8, 10 - lift
+    cx, cy = ox + 8, oy + 8
+    under, over = _app_dial(look, ox, oy), Canvas(BIG)
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    ey = cy - 3.0
+    _line(over, (6, int(ey)), (8, int(ey) + 1), "x")
+    _line(over, (25, int(ey)), (23, int(ey) + 1), "x")
+    if look == "working":
+        _eyeball(eyes, 4.0, ey, 2.9, pupil=(1, 0), lid=2)
+        _eyeball(eyes, 28.0, ey, 2.9, pupil=(-1, 0), lid=2)
+        mouth.put([(15, cy + 5), (16, cy + 5), (17, cy + 5)], "o")
+    elif look == "done":
+        for x in (4.0, 28.0):
+            _eyeball(eyes, x, ey, 2.9, happy=True)
+        mouth.put([(12, cy + 4), (19, cy + 4)]
+                  + [(x, cy + 5) for x in range(13, 19)], "o")
+        under.fill(11, 31, 20, 31, "d")
+    else:
+        for x in (4.0, 28.0):
+            _eyeball(eyes, x, ey, 2.9, pupil=(0, -1), shine=True)
+        eyes.put([(2, int(ey) - 4), (3, int(ey) - 5), (4, int(ey) - 5),
+                  (27, int(ey) - 5), (28, int(ey) - 5), (29, int(ey) - 4)],
+                 "x")
+        mouth.fill(14, cy + 4, 16, cy + 6, "o")
+        mouth.put([(15, cy + 5)], "n")
+    return _pixel_layers(under, over, eyes, mouth, ox, oy)
+
+
+def _pixel_buddy(look):
+    """Pixel Buddy: a round blue buddy that wears the Map App disc on its
+    belly, with its eyes and mouth on its head above the disc."""
+    lift = 2 if look == "done" else 0
+    ox, oy = 8, 13 - lift
+    cx, cy = ox + 8, oy + 8
+    under, over = Canvas(BIG), Canvas(BIG)
+    under.ellipse(16, 19 - lift, 14.5, 12.5, "b")
+    under.shade(16, 19 - lift, 9.5, 15, "B", 6)
+    for x, y in _app_dial(look, ox, oy).painted():
+        under.rows[y][x] = _app_dial(look, ox, oy).get(x, y)
+    if look == "waiting":
+        under.put([(1, 9), (2, 8), (1, 8), (2, 7), (1, 7), (2, 10),
+                   (3, 11), (3, 12)], "b")
+    if look == "done":
+        under.put([(0, 13), (1, 12), (0, 12), (31, 13), (30, 12),
+                   (31, 12)], "b")
+        under.fill(10, 31, 21, 31, "d")
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    top = 8 - lift
+    if look == "working":
+        eyes.put([(10, top + 2), (11, top + 2), (12, top + 2),
+                  (19, top + 2), (20, top + 2), (21, top + 2),
+                  (10, top), (11, top + 1), (21, top), (20, top + 1)], "o")
+        mouth.put([(14, top + 3), (15, top + 4), (16, top + 4), (17, top + 4)],
+                  "o")
+    elif look == "done":
+        eyes.put([(10, top + 2), (11, top + 1), (12, top + 2),
+                  (19, top + 2), (20, top + 1), (21, top + 2)], "o")
+        mouth.put([(x, top + 3) for x in range(14, 18)], "o")
+        mouth.put([(15, top + 4), (16, top + 4)], "n")
+    else:
+        for x in (11, 20):
+            eyes.fill(x, top, x + 1, top + 2, "o")
+            eyes.put([(x, top)], "w")
+        eyes.put([(10, top - 2), (11, top - 3), (12, top - 3),
+                  (19, top - 3), (20, top - 3), (21, top - 2)], "B")
+        mouth.put([(x, top + 4) for x in range(14, 18)]
+                  + [(15, top + 5), (16, top + 5)], "o")
+    return _pixel_layers(under, over, eyes, mouth, ox, oy)
+
+
+# Rubber-hose cartoon characters: a compass head on thin bendy arms and
+# legs with white gloves and shoes. The limbs are part of the turning layer,
+# so they run while the head turns, and wave or tap a foot while it
+# wobbles. Each pose gives a pair of hands and a pair of feet, every hand or
+# foot as ((x, y), bend).
+
+def _glove(canvas, x, y):
+    """A puffy white glove centred on pixel (x, y)."""
+    canvas.put([(x + i, y + j) for j in (-1, 0, 1) for i in (-1, 0, 1)
+                if (i, j) != (-1, -1)], "w")
+
+
+def _shoe(canvas, x, y, toward, char):
+    """A cartoon shoe with its ankle at pixel (x, y), its toe pointing
+    left when `toward` is -1 and right when it is 1."""
+    canvas.put([(x, y), (x + toward, y)], char)
+    canvas.put([(x - toward, y + 1), (x, y + 1), (x + toward, y + 1),
+                (x + 2 * toward, y + 1)], char)
+    canvas.put([(x + toward, y)], "w")
+
+
+def _limbs(canvas, body, pose, before, after=None):
+    """The limbs of a pose on `canvas`, with `before(canvas)` drawn over the
+    arms and legs and `after(canvas)`, when given, drawn last. `body` is
+    (shoulders, hips, limb letter, shoe letter); `pose` is (hands, feet)."""
+    shoulders, hips, limb, shoe = body
+    hands, feet = pose
+    for start, ((x, y), bend) in zip(shoulders + hips, hands + feet):
+        _line(canvas, start, (x, y), limb, bend)
+    before(canvas)
+    for (x, y), _ in hands:
+        _glove(canvas, x, y)
+    for toward, ((x, y), _) in zip((-1, 1), feet):
+        _shoe(canvas, x, y, toward, shoe)
+    if after:
+        after(canvas)
+
+
+def _stride(heading):
+    """Which running frame a heading shows, 0 or 1; the frame changes every
+    third step of the spin."""
+    return (int(heading) // 45) % 2
+
+
+RUN_POSES = (
+    ((((5, 9), -1.5), ((26, 20), 1.5)), (((8, 27), 2.0), ((21, 26), -1.5))),
+    ((((5, 20), 1.5), ((26, 9), -1.5)), (((11, 26), 1.5), ((24, 27), -2.0))),
+)
+
+
+def _toon(head_under, head_over, face_parts, rose, body, poses, look,
+          shadow=None):
+    """A rubber-hose character. `rose(canvas, heading)` draws the turning
+    part of its head; `poses(look, heading)` gives the limb pose of a look
+    at a heading. The face goes over the head."""
+    eyes, mouth = face_parts
+
+    @_turning
+    def turn(canvas, heading):
+        _limbs(canvas, body, poses(look, heading),
+               lambda c: rose(c, heading))
+
+    under = head_under
+    if shadow:
+        under.fill(shadow[0], 30, shadow[1], 30, "d")
+    face = Canvas(BIG)
+    for part in (eyes, mouth):
+        for x, y in part.painted():
+            face.rows[y][x] = part.get(x, y)
+    return _with_face({"under": under, "over": head_over, "turn": turn,
+                       "size": BIG, "hub": (16.0, 11.0), "eyes": eyes,
+                       "mouth": mouth}, face)
+
+
+def _toon_pixel_poses(look, heading):
+    if look == "working":
+        return RUN_POSES[_stride(heading)]
+    if look == "done":
+        return ((((3, 9), -1.5), ((28, 9), 1.5)),
+                (((10, 24), 2.5), ((26, 21), -1.0)))
+    tap = 26 if heading % 360 else 27
+    return ((((10, 20), 3.0), ((21, 20), -3.0)),
+            (((11, 28), 1.0), ((21, tap), -1.0)))
+
+
+def _toon_pixel(look):
+    """Toon Pixel: the Map App disc as a rubber-hose head, its eyes on top
+    of the rim at each side."""
+    ox, oy = 8, 3
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    if look == "working":
+        _eyeball(eyes, 9.0, 3.0, 2.0, pupil=(1, 0), lid=1)
+        _eyeball(eyes, 23.0, 3.0, 2.0, pupil=(1, 0), lid=1)
+        mouth.put([(14, 15), (15, 15), (16, 15), (17, 15), (17, 16),
+                   (18, 14)], "o")
+        mouth.put([(16, 16)], "n")
+    elif look == "done":
+        _eyeball(eyes, 9.0, 3.0, 2.0, pupil=(0, 1), happy=True)
+        _eyeball(eyes, 23.0, 3.0, 2.0, pupil=(0, 1), happy=True)
+        mouth.put([(12, 13), (19, 13)] + [(x, 14) for x in range(12, 20)]
+                  + [(x, 15) for x in range(13, 19)], "o")
+        mouth.put([(14, 15), (15, 15), (16, 15), (17, 15)], "n")
+    else:
+        _eyeball(eyes, 9.0, 3.0, 2.0, pupil=(1, 1), shine=True)
+        _eyeball(eyes, 23.0, 3.0, 2.0, pupil=(-1, 1), shine=True)
+        mouth.put([(14, 15), (15, 15), (16, 15), (17, 14), (18, 13)], "o")
+    body = (((9, 13), (22, 13)), ((13, 18), (18, 18)), "x", "b")
+    layers = _toon(_app_dial(look, ox, oy), Canvas(BIG), (eyes, mouth),
+                   lambda c, h: _app_arrow_at(c, h, ox, oy), body,
+                   _toon_pixel_poses, look,
+                   shadow=(10, 21) if look == "done" else None)
+    layers["dial"] = (16.0, 11.0, 7.2)
+    return layers
+
+
+def _toon_disc(over, radius, fill, rim):
+    over.disk(16, 11, radius, rim)
+    over.disk(16, 11, radius - 0.8, fill)
+
+
+def _toon_sunny_poses(look, heading):
+    if look == "working":
+        return RUN_POSES[_stride(heading)]
+    if look == "done":
+        return ((((3, 11), -1.0), ((28, 6), 2.0)),
+                (((11, 25), 2.5), ((20, 25), -2.5)))
+    wave = {0: (5, 8), 30: (2, 4), 330: (7, 3), 15: (3, 5), 345: (6, 4)}
+    return (((wave.get(heading % 360, wave[0]), -1.5), ((21, 20), -3.5)),
+            (((12, 28), 1.0), ((19, 28), -1.0)))
+
+
+def _toon_sunny(look):
+    """Toon Sunny: the Classic four point rose as a rubber-hose head with a
+    round face, a show-off who runs, jumps for joy and waves."""
+    north = _north_cue(look, "y", "n", "r")
+    over = Canvas(BIG)
+    _toon_disc(over, 6.2, "c", "o")
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    if look == "working":
+        for x in (12, 18):
+            eyes.fill(x, 7, x + 1, 10, "o")
+            eyes.put([(x + 1, 7)], "w")
+        mouth.put([(x, 13) for x in range(12, 20)]
+                  + [(13, 14), (18, 14)], "o")
+        mouth.put([(x, 14) for x in range(14, 18)], "w")
+        mouth.put([(16, 15), (17, 15)], "n")
+    elif look == "done":
+        for x in (12, 19):
+            eyes.put([(x, 7), (x - 1, 8), (x, 8), (x + 1, 8), (x, 9),
+                      (x - 1, 10), (x + 1, 10)], "o")
+        mouth.put([(x, 12) for x in range(11, 21)]
+                  + [(11, 13), (20, 13), (12, 14), (19, 14)]
+                  + [(x, 15) for x in range(13, 19)], "o")
+        mouth.put([(x, 13) for x in range(12, 20)], "w")
+        mouth.put([(x, 14) for x in range(13, 19)], "n")
+    else:
+        for x in (12, 18):
+            eyes.fill(x, 7, x + 2, 9, "o")
+            eyes.put([(x, 7)], "w")
+            eyes.put([(x - 1, 5), (x, 4), (x + 1, 4), (x + 2, 4),
+                      (x + 3, 5)], "o")
+        mouth.put([(11, 12), (20, 12)] + [(x, 13) for x in range(12, 20)],
+                  "o")
+        mouth.put([(x, 14) for x in range(13, 19)], "o")
+        mouth.put([(x, 13) for x in range(14, 18)], "w")
+    cheeks = Canvas(BIG)
+    cheeks.put([(10, 11), (11, 11), (20, 11), (21, 11)], "p")
+    for x, y in cheeks.painted():
+        over.rows[y][x] = "p"
+
+    def rose(canvas, heading):
+        _rose_points(canvas, 16, 11, heading,
+                     _star((11.0, 4.6, "m", "i", north, north)))
+
+    body = (((10, 15), (21, 15)), ((14, 18), (17, 18)), "x", "n")
+    return _toon(Canvas(BIG), over, (eyes, mouth), rose, body,
+                 _toon_sunny_poses, look,
+                 shadow=(11, 20) if look == "done" else None)
+
+
+def _toon_professor_poses(look, heading):
+    if look == "working":
+        return RUN_POSES[1 - _stride(heading)]
+    if look == "done":
+        return ((((16, 20), 2.5), ((28, 14), 1.0)),
+                (((10, 28), 1.0), ((19, 28), -0.5)))
+    wag = {30: 26, 330: 24, 15: 26, 345: 24}.get(heading % 360, 25)
+    return ((((9, 20), 2.0), ((wag, 4), -2.0)),
+            (((11, 26 if heading % 360 else 28), 1.0), ((20, 28), -1.0)))
+
+
+def _toon_professor(look):
+    """Toon Professor: the Eight Winds rose as a rubber-hose head in square
+    glasses, a reader who bows when done and lifts a finger while it
+    waits."""
+    under, over = Canvas(BIG), Canvas(BIG)
+    _ring(under, 16, 11, 7.2, 8.2, "Y")
+    north = _north_cue(look, "y", "r", "w")
+    _rose_points(under, 16, 11, 0, _star((10.6, 3.2, "w", "z", north, "z"),
+                                         (7.0, 2.6, "y", "Y")))
+    _toon_disc(over, 6.0, "w", "Y")
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    frame = [(x, 7) for x in range(10, 15)] + [(x, 11) for x in range(10, 15)]
+    frame += [(10, y) for y in range(8, 11)] + [(14, y) for y in range(8, 11)]
+    frame += [(31 - x, y) for x, y in frame] + [(15, 8), (16, 8)]
+    eyes.put(frame, "o")
+    if look == "working":
+        eyes.put([(12, 10), (19, 10)], "o")
+        mouth.put([(13, 14), (14, 14), (15, 14), (16, 14), (17, 13),
+                   (18, 13)], "o")
+    elif look == "done":
+        eyes.put([(11, 9), (12, 8), (13, 9), (18, 9), (19, 8), (20, 9)],
+                 "o")
+        mouth.put([(12, 12), (13, 13), (14, 14), (15, 14), (16, 14),
+                   (17, 14), (18, 13), (19, 12)], "o")
+    else:
+        eyes.put([(12, 8), (12, 9), (19, 8), (19, 9), (13, 8), (13, 9),
+                  (18, 8), (18, 9)], "o")
+        eyes.put([(10, 5), (11, 5), (12, 5), (19, 5), (20, 5), (21, 5)],
+                 "o")
+        mouth.put([(15, 13), (16, 13), (15, 15), (16, 15)], "o")
+        mouth.put([(15, 14), (16, 14)], "n")
+
+    def needle(canvas, heading):
+        tip, tail = needle_pixels(heading % 360, 8.6, 5.6, 0.8, (16.0, 11.0),
+                                  BIG)
+        canvas.put(tail, "w")
+        canvas.put(tip, "n")
+
+    body = (((9, 15), (23, 15)), ((14, 19), (17, 19)), "x", "h")
+    return _toon(under, over, (eyes, mouth), needle, body,
+                 _toon_professor_poses, look)
+
+
+def _toon_captain_poses(look, heading):
+    if look == "working":
+        return (RUN_POSES[_stride(heading)][0],
+                RUN_POSES[1 - _stride(heading)][1])
+    if look == "done":
+        return ((((12, 20), 4.0), ((24, 4), -2.0)),
+                (((14, 28), 0.5), ((17, 28), -0.5)))
+    point = {30: 9, 330: 13, 15: 10, 345: 12}.get(heading % 360, 11)
+    return ((((2, point), -0.5), ((20, 20), -3.5)),
+            (((11, 28), 1.0), ((20, 28), -1.0)))
+
+
+def _toon_captain(look):
+    """Toon Captain: the Mariner rose in its navy ring as a rubber-hose
+    head, a hero who salutes when done and points the way while it
+    waits."""
+    under, over = Canvas(BIG), Canvas(BIG)
+    _ring(under, 16, 11, 9.4, 10.4, "i")
+    marker = _north_cue(look, "y", "n", "m")
+    over.put([(15, 0), (16, 0)], marker)
+    _toon_disc(over, 5.8, "c", "i")
+    eyes, mouth = Canvas(BIG), Canvas(BIG)
+    if look == "working":
+        eyes.put([(11, 6), (12, 6), (13, 7), (14, 7), (17, 7), (18, 7),
+                  (19, 6), (20, 6)], "o")
+        eyes.put([(12, 8), (13, 8), (12, 9), (13, 9), (18, 8), (19, 8),
+                  (18, 9), (19, 9)], "o")
+        mouth.put([(x, 13) for x in range(13, 19)]
+                  + [(x, 15) for x in range(13, 19)]
+                  + [(13, 14), (18, 14)], "o")
+        mouth.put([(x, 14) for x in range(14, 18)], "w")
+    elif look == "done":
+        eyes.put([(11, 6), (12, 6), (13, 6), (11, 9), (12, 8), (13, 9)],
+                 "o")
+        eyes.put([(18, 5), (19, 5), (20, 6), (18, 8), (19, 8), (18, 9),
+                  (19, 9)], "o")
+        mouth.put([(12, 13), (13, 14), (14, 14), (15, 14), (16, 14),
+                   (17, 13), (18, 12), (19, 11)], "o")
+    else:
+        eyes.put([(11, 6), (12, 6), (13, 6), (18, 4), (19, 4), (20, 5)],
+                 "o")
+        eyes.fill(12, 8, 13, 10, "o")
+        eyes.fill(18, 7, 19, 9, "o")
+        eyes.put([(12, 8), (18, 7)], "w")
+        mouth.put([(14, 14), (15, 14), (16, 13), (17, 13)], "o")
+
+    def rose(canvas, heading):
+        _rose_points(canvas, 16, 11, heading, _star(
+            (9.4, 6.6, "m", "i", "r", "n"), (8.6, 6.2, "m", "i"),
+            (7.6, 6.0, "c", "z"), spreads=(16, 16, 9)))
+
+    body = (((7, 16), (24, 16)), ((14, 21), (17, 21)), "x", "B")
+    return _toon(under, over, (eyes, mouth), rose, body,
+                 _toon_captain_poses, look)
+
+
 VARIANTS = {
     "pocket": {"name": "Pocket", "short": "Pocket", "draw": _pocket},
     "hiker": {"name": "Hiker", "short": "Hiker", "draw": _hiker},
@@ -2123,6 +2647,26 @@ for _rose, (_key, _draw_face, _disc) in ROSE_FACES.items():
                       "rose": _rose}
 # Each plain rose with its own face, in the order of the roses.
 FACE_ROSE_ORDER = tuple(ROSE_FACES[rose][0] for rose in ROSE_ORDER)
+
+# Pixel with its eyes outside the dial, then the rubber-hose cartoon
+# characters. `base` names the design each one grows from.
+TOON_DESIGNS = (
+    ("pixel_peek", "Pixel Peek", _pixel_peek, "face_pixel"),
+    ("pixel_stalks", "Pixel Stalks", _pixel_stalks, "face_pixel"),
+    ("pixel_wide", "Pixel Wide", _pixel_wide, "face_pixel"),
+    ("pixel_buddy", "Pixel Buddy", _pixel_buddy, "face_pixel"),
+    ("toon_pixel", "Toon Pixel", _toon_pixel, "face_pixel"),
+    ("toon_sunny", "Toon Sunny", _toon_sunny, "face_sunny"),
+    ("toon_professor", "Toon Professor", _toon_professor, "face_professor"),
+    ("toon_captain", "Toon Captain", _toon_captain, "face_captain"),
+)
+for _key, _name, _draw, _base in TOON_DESIGNS:
+    VARIANTS[_key] = {"name": _name, "short": _name.replace(" ", "-"),
+                      "draw": lru_cache(maxsize=None)(_draw), "base": _base}
+PIXEL_ORDER = tuple(key for key, *_ in TOON_DESIGNS
+                    if key.startswith("pixel_"))
+TOON_ORDER = tuple(key for key, *_ in TOON_DESIGNS
+                   if key.startswith("toon_"))
 
 
 LAYER_DEFAULTS = {"size": GRID, "hub": (HUB, HUB), "half_width": 0.55,
@@ -2344,8 +2888,9 @@ def choice_picture(order=None, pid="choice"):
     """The done look of each variant in `order` (every variant when None) at
     6x, in rows of five. `pid` names the picture."""
     if order is None:
-        order = (FACE_ROSE_ORDER + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER
-                 + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER)
+        order = (PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER + CHARACTER_ORDER
+                 + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
+                 + MORE_ORDER)
     cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
     height = row_h * (-(-len(order) // per_row))
@@ -2364,9 +2909,11 @@ def choice_picture(order=None, pid="choice"):
 
 
 def pair_picture(face):
-    """A plain rose above the same rose with its face: a row for each, the
-    three looks at 8x, and the face's three looks at 1x beside its row."""
-    rose = VARIANTS[face]["rose"]
+    """The design `face` grows from above `face` itself: a plain rose above
+    the rose with its face, or a face above a design built on it. A row for
+    each, the three looks at 8x, and the three looks of `face` at 1x beside
+    its row."""
+    rose = VARIANTS[face].get("rose") or VARIANTS[face]["base"]
     label_w, cell, big, gap = 150, 140, 128, 14
     width = label_w + 3 * cell + 120
     height = 30 + 2 * (big + gap)
@@ -2393,9 +2940,9 @@ def pair_picture(face):
                                    30 + big + gap + big // 2 - size // 2, 1))
     parts_.append(_text(strip_left + 50, 30 + 2 * big + gap - 2, "1x",
                         size=16))
-    return ('<svg id="pic-%s" role="img" aria-label="The %s rose and %s, its '
-            'character, in three looks" viewBox="0 0 %d %d"><title>The %s '
-            'rose and %s</title>%s</svg>' % (
+    return ('<svg id="pic-%s" role="img" aria-label="%s above %s, '
+            'in three looks" viewBox="0 0 %d %d"><title>%s above '
+            '%s</title>%s</svg>' % (
                 face.replace("_", "-"), VARIANTS[rose]["name"],
                 VARIANTS[face]["name"], width, height, VARIANTS[rose]["name"],
                 VARIANTS[face]["name"], "".join(parts_)))
@@ -2512,8 +3059,9 @@ def preview_page():
     1x (one screen pixel for each grid pixel), 4x and 8x, on the page's dark
     colours."""
     rows = []
-    for variant in (FACE_ROSE_ORDER + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER
-                    + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER):
+    for variant in (PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER
+                    + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER
+                    + CHIBI_ORDER + MORE_ORDER):
         cells = []
         size = grid_size(variant)
         for look in LOOKS:
@@ -2540,8 +3088,107 @@ def preview_page():
 # ----- the record and the cards
 
 OVERVIEW = ("You decide which compass character Compass uses on the "
-            "review pages: a map compass rose, unchanged, with a face of its "
-            "own.")
+            "review pages: Pixel with its eyes outside the dial, a "
+            "rubber-hose cartoon compass, or Sunny, Professor or Captain as "
+            "they are.")
+
+TOON_LINES = [
+    "Pixel keeps the Map App disc and arrow and moves its eyes outside the "
+    "dial: over the rim, on stalks, out at the sides or on a body.",
+    "The cartoon characters are compass heads on thin bendy rubber-hose "
+    "arms and legs with white gloves and shoes, in a 1930s cartoon style "
+    "drawn as our own design.",
+    "Working: the arrow, needle or rose turns while a cartoon runs. Done: "
+    "a happy face and a jump, a kick, a bow or a salute. Waiting: big eyes "
+    "on you with a wave, a foot tap, a raised finger or a pointing arm.",
+    "Sunny, Professor and Captain stay as they are next to their cartoon "
+    "characters.",
+]
+
+TOON_SECTIONS = {
+    "pixel_peek": [
+        "Pixel Peek: two big eyeballs peek over the top rim of the disc.",
+        "Working: heavy lids, eyes down on the arrow, tongue out. Done: "
+        "closed happy eyes, a wide grin and a hop. Waiting: shining eyes, "
+        "raised brows and a small o mouth.",
+    ],
+    "pixel_stalks": [
+        "Pixel Stalks: its eyes sit on two bendy stalks that grow from the "
+        "rim.",
+        "Working: the stalks bend in and the eyes watch the arrow. Done: the "
+        "stalks spread, happy eyes, an open grin and a hop. Waiting: tall "
+        "stalks and big shining eyes.",
+    ],
+    "pixel_wide": [
+        "Pixel Wide: two wide set eyes on short stems out at its sides.",
+        "Working: half lidded eyes look in at the arrow. Done: happy eyes, a "
+        "smile and a hop. Waiting: eyes up under raised brows and a tall "
+        "open mouth.",
+    ],
+    "pixel_buddy": [
+        "Pixel Buddy: a round blue buddy that wears the disc on its belly, "
+        "with its face on its head.",
+        "Working: focused flat eyes under frowning brows. Done: happy eyes, "
+        "arms out and a hop. Waiting: shining eyes, raised brows and a "
+        "wave.",
+    ],
+    "toon_pixel": [
+        "Toon Pixel: the Map App disc as a cartoon head, its eyes on top of "
+        "the rim at each side.",
+        "Working: it runs with its tongue out. Done: a grin, arms up and a "
+        "high kick. Waiting: hands on hips, a tapping foot and a smirk.",
+    ],
+    "toon_sunny": [
+        "Toon Sunny: the Classic four point rose as a cartoon head with "
+        "Sunny's round face, a show-off.",
+        "Working: it runs with a grin and its tongue out. Done: star eyes, a "
+        "huge open grin and a jump. Waiting: arched brows, a cheesy smile "
+        "and a big wave.",
+    ],
+    "toon_professor": [
+        "Toon Professor: the Eight Winds rose and needle as a cartoon head "
+        "in square glasses.",
+        "Working: it runs, eyes down, mouth pulled aside. Done: closed eyes, "
+        "a neat smile and a bow. Waiting: wide eyes, raised brows, a small o "
+        "mouth, a wagging finger and a tapping foot.",
+    ],
+    "toon_captain": [
+        "Toon Captain: the Mariner rose in its navy ring as a cartoon head "
+        "with thick brows.",
+        "Working: it runs, brows down, teeth clenched. Done: a wink, a smirk "
+        "and a salute. Waiting: one brow up, a side smirk and an arm that "
+        "points the way.",
+    ],
+}
+
+TOON_HEADLINES = {
+    "pixel_peek": "Pixel Peek has big eyes that peek over the top of its "
+                  "dial.",
+    "pixel_stalks": "Pixel Stalks has its eyes on two bendy stalks.",
+    "pixel_wide": "Pixel Wide has wide set eyes out at the sides of its "
+                  "dial.",
+    "pixel_buddy": "Pixel Buddy is a round buddy that wears the dial on its "
+                   "belly.",
+    "toon_pixel": "Toon Pixel is Pixel as a rubber-hose cartoon with eyes on "
+                  "its rim.",
+    "toon_sunny": "Toon Sunny is Sunny as a rubber-hose cartoon that jumps "
+                  "and waves.",
+    "toon_professor": "Toon Professor is the Professor as a rubber-hose "
+                      "cartoon that bows.",
+    "toon_captain": "Toon Captain is the Captain as a rubber-hose cartoon "
+                    "that salutes.",
+}
+
+TOON_CHOICE_NOTE = ("Toon Pixel is the one to pick: it keeps the Map App "
+                    "disc and arrow, puts the eyes outside the dial, and its "
+                    "running, kick and foot tap show the state at a "
+                    "glance.")
+
+TOON_RECOMMENDED = "Toon-Pixel"
+
+# The designs the page offers, in the order it shows them.
+PAGE_ORDER = (PIXEL_ORDER + TOON_ORDER
+              + ("face_sunny", "face_professor", "face_captain"))
 
 CHARACTER_LINES = [
     "Ten characters, each made from one compass rose style, so the rose "
@@ -3009,7 +3656,8 @@ def record_text(commit="", branch=""):
     """The page's Markdown record and the lines each card cites."""
     lines = [
         "---",
-        'title: "Compass character: compass roses with faces"',
+        'title: "Compass character: Pixel and cartoon compass '
+        'characters"',
         "type: research",
         "status: draft",
         "confidence: low",
@@ -3018,8 +3666,8 @@ def record_text(commit="", branch=""):
         "prototype]",
         "created: %s" % TODAY,
         "updated: %s" % UPDATED,
-        'summary: "Ten pixel-art map compass roses, each unchanged and '
-        'given a face and personality of its own, plus the plain roses and '
+        'summary: "Pixel with its eyes outside the dial, rubber-hose '
+        'cartoon compass characters, the rose faces, the plain roses and '
         'earlier designs, each with a working, a done and a waiting look '
         'in plain SVG animation; you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
@@ -3027,7 +3675,7 @@ def record_text(commit="", branch=""):
         'author: "builder agent"',
         "---",
         "",
-        "# Compass character: compass roses with faces",
+        "# Compass character: Pixel and cartoon compass characters",
         "",
     ]
     cites = {}
@@ -3039,6 +3687,17 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in LOOK_LINES]
     cites["looks"] = "%d-%d" % (len(lines) - 2, len(lines))
     lines.append("")
+    lines.append("## Pixel and cartoon characters")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in TOON_LINES]
+    cites["toons"] = "%d-%d" % (first, len(lines))
+    lines.append("")
+    for key in PIXEL_ORDER + TOON_ORDER:
+        lines.append("### %s" % VARIANTS[key]["name"])
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in TOON_SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
     lines.append("## Rose faces")
     first = len(lines) + 1
     lines += ["- %s" % line for line in FACE_LINES]
@@ -3106,6 +3765,7 @@ def record_text(commit="", branch=""):
     question = [
         "## Question",
         "- Which character should Compass use on the review pages?",
+        "- %s" % TOON_CHOICE_NOTE,
         "- %s" % FACE_CHOICE_NOTE,
         "- %s" % CHARACTER_CHOICE_NOTE,
         "- %s" % ROSE_CHOICE_NOTE,
@@ -3248,34 +3908,36 @@ FACE_HEADLINES = {
 def cards(cites):
     out = [{
         "id": "c-overview", "part": "overview",
-        "headline": "You decide which compass rose character the review "
-                    "pages use.",
-        "picture": choice_picture(FACE_ROSE_ORDER, "cast"),
+        "headline": "You decide which compass character the review pages "
+                    "use.",
+        "picture": choice_picture(PAGE_ORDER, "cast"),
         "text": [
-            "Each of the ten compass roses keeps its exact shape, colours "
-            "and motion and gains a face of its own.",
-            "Every face has its own eyes, mouth and personality.",
-            "Each card shows the plain rose above its character.",
+            "Pixel keeps its disc and arrow and moves its eyes outside the "
+            "dial.",
+            "The cartoon characters are compass heads on rubber-hose arms "
+            "and legs with white gloves and shoes.",
+            "Sunny, Professor and Captain stay as they are.",
         ],
         "lines": cites["overview"],
     }]
-    for key in FACE_ROSE_ORDER:
-        found = FACE_SECTIONS[key]
+    for key in PIXEL_ORDER + TOON_ORDER:
+        base = VARIANTS[VARIANTS[key]["base"]]["name"]
         out.append(_finding(
-            "c-%s" % key.replace("_", "-"), FACE_HEADLINES[key],
+            "c-%s" % key.replace("_", "-"), TOON_HEADLINES[key],
             pair_picture(key),
-            "Gave the rose a face; the rose is unchanged.", found[1],
-            "The face shows Compass's state.", cites[key]))
+            "Drew it from %s on 32 by 32 pixels." % base,
+            TOON_SECTIONS[key][1], "The character shows Compass's state.",
+            cites[key]))
     out.append({
         "id": "q-choice", "part": "question",
-        "headline": "Which rose character should Compass use on the review "
-                    "pages?",
-        "picture": choice_picture(FACE_ROSE_ORDER),
-        "choices": [VARIANTS[key]["short"] for key in FACE_ROSE_ORDER] + [
-            "None"],
-        "recommended": FACE_RECOMMENDED,
-        "text": [FACE_CHOICE_NOTE,
-                 "The plain roses and earlier designs stay in the record.",
+        "headline": "Which compass character should Compass use on the "
+                    "review pages?",
+        "picture": choice_picture(PAGE_ORDER),
+        "choices": [VARIANTS[key]["short"] for key in PAGE_ORDER] + ["None"],
+        "recommended": TOON_RECOMMENDED,
+        "text": [TOON_CHOICE_NOTE,
+                 "The other faces, roses and earlier designs stay in the "
+                 "record.",
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
     })

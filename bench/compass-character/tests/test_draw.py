@@ -65,7 +65,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
         draw.CHIBI_ORDER) | set(draw.MORE_ORDER) | set(
             draw.ROSE_ORDER) | set(draw.CHARACTER_ORDER) | set(
-                draw.FACE_ROSE_ORDER) == set(draw.VARIANTS)
+                draw.FACE_ROSE_ORDER) | set(draw.PIXEL_ORDER) | set(
+                    draw.TOON_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -280,21 +281,23 @@ def test_variant_picture_shows_each_look_at_three_sizes():
     assert set(text_runs(picture)) == {"working", "done", "waiting on you"}
 
 
-def test_cards_open_with_the_overview_then_one_card_for_each_rose_face():
+def test_cards_open_with_the_overview_then_one_card_for_each_new_design():
     cites = draw.record_text()[1]
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
     assert ids[1:-1] == ["c-%s" % v.replace("_", "-")
-                         for v in draw.FACE_ROSE_ORDER]
+                         for v in draw.PIXEL_ORDER + draw.TOON_ORDER]
     assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert all(len(c.split()) == 1 for c in choices)
     assert choices == [draw.VARIANTS[v]["short"]
-                       for v in draw.FACE_ROSE_ORDER] + ["None"]
+                       for v in draw.PAGE_ORDER] + ["None"]
     assert listing[-1]["recommended"] in choices[:-1]
+    for kept in ("Sunny", "Professor", "Captain"):
+        assert kept in choices
 
 
 def test_the_page_keeps_the_overview_and_question_ids_across_rounds():
@@ -996,12 +999,12 @@ def test_the_preview_page_draws_a_32_grid_design_at_its_own_size():
         assert draw.VARIANTS[variant]["name"] in page
 
 
-def test_the_overview_and_choice_pictures_show_every_rose_face():
+def test_the_overview_and_choice_pictures_show_every_offered_design():
     listing = draw.cards(draw.record_text()[1])
     for card in (listing[0], listing[-1]):
         shown = re.findall(r'data-variant="([a-z_]+)" data-look="done"',
                            card["picture"])
-        assert sorted(set(shown)) == sorted(draw.FACE_ROSE_ORDER)
+        assert sorted(set(shown)) == sorted(draw.PAGE_ORDER)
     assert 'id="pic-cast"' in listing[0]["picture"]
 
 
@@ -1714,3 +1717,181 @@ def test_the_record_lists_the_rose_faces_first_and_cites_each():
     for face in draw.FACE_ROSE_ORDER:
         assert all(s in cited(face) for s in draw.FACE_SECTIONS[face])
     assert draw.FACE_CHOICE_NOTE in cited("choice")
+
+
+# ----- Pixel with its eyes outside the dial, and the rubber-hose cartoons
+
+NEW_ORDER = draw.PIXEL_ORDER + draw.TOON_ORDER
+NEW_COMBOS = [(v, look) for v in NEW_ORDER for look in draw.LOOKS]
+DIALLED = draw.PIXEL_ORDER + ("toon_pixel",)
+EVERY_FACE = draw.FACE_ROSE_ORDER + NEW_ORDER
+
+
+def shape(variant, look, part):
+    """A face part's pixels and letters moved so its top left is (0, 0)."""
+    canvas = draw.parts(variant, look)[part]
+    painted = canvas.painted()
+    left = min(x for x, _ in painted)
+    top = min(y for _, y in painted)
+    return frozenset((x - left, y - top, canvas.get(x, y))
+                     for x, y in painted)
+
+
+def test_there_are_four_pixel_designs_and_four_cartoons_built_on_liked_faces():
+    assert len(draw.PIXEL_ORDER) >= 4 and len(draw.TOON_ORDER) >= 4
+    assert {draw.VARIANTS[v]["base"] for v in draw.PIXEL_ORDER} == {
+        "face_pixel"}
+    assert {draw.VARIANTS[v]["base"] for v in draw.TOON_ORDER} == {
+        "face_pixel", "face_sunny", "face_professor", "face_captain"}
+    for kept in ("face_sunny", "face_professor", "face_captain"):
+        assert kept in draw.PAGE_ORDER
+
+
+@pytest.mark.parametrize("part", ["eyes", "mouth"])
+def test_no_design_shares_an_eye_or_mouth_drawing_wherever_it_sits(part):
+    owners = {}
+    for variant in EVERY_FACE:
+        for look in draw.LOOKS:
+            drawing = shape(variant, look, part)
+            owner = owners.setdefault(drawing, variant)
+            if variant in NEW_ORDER or owner in NEW_ORDER:
+                assert owner == variant, (part, variant, owner, look)
+
+
+def test_the_face_pixels_differ_between_every_pair_of_new_designs():
+    for look in draw.LOOKS:
+        faces = {v: normalised(v, look, "face") for v in EVERY_FACE}
+        for a in NEW_ORDER:
+            for b in EVERY_FACE:
+                if a != b:
+                    assert len(faces[a] ^ faces[b]) >= 4, (look, a, b)
+
+
+@pytest.mark.parametrize("variant", NEW_ORDER)
+def test_a_new_design_has_its_own_eyes_and_mouth_in_every_look(variant):
+    for part in ("eyes", "mouth"):
+        assert len({shape(variant, look, part)
+                    for look in draw.LOOKS}) == 3, (variant, part)
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in DIALLED for look in draw.LOOKS])
+def test_pixel_eyes_sit_outside_the_dial(variant, look):
+    layers = draw.parts(variant, look)
+    cx, cy, radius = layers["dial"]
+    for x, y in layers["eyes"].painted():
+        assert math.hypot(x + 0.5 - cx, y + 0.5 - cy) > radius, (x, y)
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in DIALLED for look in draw.LOOKS])
+def test_pixel_keeps_the_map_app_disc_and_arrow(variant, look):
+    layers = draw.parts(variant, look)
+    cx, cy, _ = layers["dial"]
+    ox, oy = int(cx) - 8, int(cy) - 8
+    plain = draw.parts("rose_app", look)
+    face = layers["face"].painted()
+    rows = draw.sprite(variant, look, 0)
+    for x, y in plain["under"].painted():
+        if (x + ox, y + oy) not in face:
+            assert layers["under"].get(x + ox, y + oy) == plain[
+                "under"].get(x, y)
+    for heading in (0, 45, 90, 180, 300):
+        arrow = draw.needle_canvas("rose_app", look, heading)
+        mine = draw.needle_canvas(variant, look, heading)
+        for x, y in arrow.painted():
+            assert mine.get(x + ox, y + oy) == arrow.get(x, y), heading
+    assert any("n" in row for row in rows)
+
+
+@pytest.mark.parametrize("variant,look", NEW_COMBOS)
+def test_a_new_design_shows_its_face_over_everything_that_turns(
+        variant, look):
+    layers = draw.parts(variant, look)
+    for heading in [None] + [h % 360 for h in draw.WOBBLE_HEADINGS] + list(
+            range(0, 360, 45)):
+        rows = draw.sprite(variant, look, heading)
+        for x, y in layers["face"].painted():
+            assert rows[y][x] == layers["face"].get(x, y), (x, y, heading)
+
+
+@pytest.mark.parametrize("variant", NEW_ORDER)
+def test_a_new_design_keeps_its_corner_marks_whole(variant):
+    for look, headings in (("done", (None, 0)), ("waiting", (None,) + tuple(
+            h % 360 for h in draw.WOBBLE_HEADINGS))):
+        layers = draw.parts(variant, look)
+        for heading in headings:
+            rows = draw.sprite(variant, look, heading)
+            for x, y in draw.corner_marks(look, layers["size"]):
+                assert rows[y][x] == layers["mark"], (look, heading, x, y)
+
+
+@pytest.mark.parametrize("variant", NEW_ORDER)
+def test_a_new_design_spins_while_working_and_rests_when_done(variant):
+    frames = {tuple(draw.needle_canvas(variant, "working", h).lines())
+              for h in draw.SPIN_HEADINGS}
+    assert len(frames) >= 12
+    assert draw.needle_frames(variant, "done").count("data-heading") == 1
+
+
+@pytest.mark.parametrize("variant", draw.TOON_ORDER)
+def test_a_cartoon_has_white_gloves_and_shoes_on_bendy_limbs(variant):
+    for look in draw.LOOKS:
+        canvas = draw.needle_canvas(variant, look, draw.LOOK_HEADING[look])
+        rows = canvas.lines()
+        assert sum(row.count("w") for row in rows) >= 16, look
+        assert sum(row.count("x") for row in rows) >= 30, look
+        assert "".join(rows).count(body_shoe(variant)) >= 10, look
+
+
+def body_shoe(variant):
+    return {"toon_pixel": "b", "toon_sunny": "n", "toon_professor": "h",
+            "toon_captain": "B"}[variant]
+
+
+def limbs_of(variant, look, heading):
+    """The turning pixels below the head and outside its width."""
+    rows = draw.needle_canvas(variant, look, heading).lines()
+    return frozenset((x, y) for y, row in enumerate(rows)
+                     for x, char in enumerate(row)
+                     if char in "xw" and (y > 21 or x < 6 or x > 25))
+
+
+@pytest.mark.parametrize("variant", draw.TOON_ORDER)
+def test_a_cartoon_runs_then_strikes_a_pose_and_moves_while_it_waits(
+        variant):
+    strides = {limbs_of(variant, "working", h) for h in draw.SPIN_HEADINGS}
+    assert len(strides) >= 2
+    waits = {limbs_of(variant, "waiting", h % 360)
+             for h in draw.WOBBLE_HEADINGS}
+    assert len(waits) >= 2
+    done = limbs_of(variant, "done", 0)
+    assert done not in strides and done not in waits
+    assert len({frozenset(done)} | {limbs_of(v, "done", 0)
+                                    for v in draw.TOON_ORDER
+                                    if v != variant}) == len(
+        draw.TOON_ORDER)
+
+
+@pytest.mark.parametrize("variant", NEW_ORDER)
+def test_a_new_design_lights_its_north_cue_or_hops_when_done(variant):
+    done = draw.sprite(variant, "done")
+    working = draw.sprite(variant, "working", 0)
+    assert done != working
+    if variant in draw.PIXEL_ORDER:
+        assert "d" in done[-1]
+
+
+def test_the_record_describes_each_new_design_in_the_lines_its_card_cites():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+    assert text.index("## Pixel and cartoon characters") < text.index(
+        "## Rose faces")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for variant in NEW_ORDER:
+        assert all(s in cited(variant) for s in draw.TOON_SECTIONS[variant])
+    assert draw.TOON_CHOICE_NOTE in cited("choice")
