@@ -62,7 +62,7 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
     assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
         draw.FACE_ORDER)
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
-        draw.CHIBI_ORDER) == set(draw.VARIANTS)
+        draw.CHIBI_ORDER) | set(draw.MORE_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -282,8 +282,10 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
-    assert ids[1:-1] == ["c-%s" % v for v in draw.ALL_ORDER] + [
-        "c-simple-hiker", "c-chibi-hiker"]
+    assert ids[1:-1] == ["c-pocket", "c-hiker", "c-faces", "c-hub",
+                         "c-walker", "c-simple-hiker", "c-chibi-hiker",
+                         "c-more-cute", "c-more-shapes"]
+    assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
@@ -291,7 +293,7 @@ def test_cards_cover_the_overview_each_variant_and_a_question():
     assert all(len(c.split()) == 1 for c in choices)
     assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in
                             draw.ALL_ORDER + draw.SIMPLE_ORDER
-                            + draw.CHIBI_ORDER]
+                            + draw.CHIBI_ORDER + draw.MORE_ORDER]
     assert listing[-1]["recommended"] in {
         draw.VARIANTS[v]["short"] for v in draw.CHIBI_ORDER}
 
@@ -334,7 +336,7 @@ def test_source_and_record_carry_no_em_or_en_dash():
     source = (DRAW_DIR / "draw.py").read_text(encoding="utf-8")
     record = draw.record_text()[0]
     page = (draw.preview_page() + draw.grid_picture() + draw.simple_picture()
-            + draw.chibi_picture())
+            + draw.chibi_picture() + draw.more_picture())
     for text in (source, record, page):
         assert "\u2014" not in text and "\u2013" not in text
 
@@ -757,3 +759,267 @@ def test_the_chibi_hiker_leaves_every_earlier_variant_unchanged():
     assert draw.CHIBI_ORDER == ("chibi_feet", "chibi_loop", "chibi_hands")
     assert draw.PALETTE["p"] == "#ff9eb5"
     assert len(draw.ALL_ORDER) == 8
+
+
+# ----- the ten more designs: each its own outline, some on their own grid
+# size, hub, needle letters and mark letter
+
+MORE_COMBOS = [(v, look) for v in draw.MORE_ORDER for look in draw.LOOKS]
+
+
+def silhouette(variant):
+    """The pixels the body covers in the done look, without the needle or the
+    marks, on a 16 by 16 grid (a 32 by 32 grid is folded two to one)."""
+    layers = draw.parts(variant, "done")
+    k = layers["size"] // 16
+    return {(x // k, y // k) for canvas in (layers["under"], layers["over"])
+            for x, y in canvas.painted()}
+
+
+def test_there_are_ten_more_designs_and_none_replaces_an_earlier_one():
+    assert len(draw.MORE_ORDER) == 10 == len(set(draw.MORE_ORDER))
+    assert not set(draw.MORE_ORDER) & (set(draw.ALL_ORDER) | set(
+        draw.SIMPLE_ORDER) | set(draw.CHIBI_ORDER))
+    assert draw.CHIBI_ORDER == ("chibi_feet", "chibi_loop", "chibi_hands")
+    assert draw.SIMPLE_ORDER[0] == "simple" and len(draw.ALL_ORDER) == 8
+
+
+@pytest.mark.parametrize("variant,look", MORE_COMBOS)
+def test_a_more_design_renders_its_look_on_its_own_square_grid(variant, look):
+    size = draw.grid_size(variant)
+    assert size in (16, 32)
+    for heading in HEADINGS:
+        rows = draw.sprite(variant, look, heading)
+        assert len(rows) == size and all(len(r) == size for r in rows)
+        assert set("".join(rows)) <= set(draw.PALETTE) | {"."}
+        assert coloured(rows) > size * size // 6
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_a_more_design_needle_never_reaches_past_its_grid(variant):
+    for look in draw.LOOKS:
+        layers = draw.parts(variant, look)
+        hx, hy = layers["hub"]
+        for heading in range(0, 360, 5):
+            # drawn on a much larger grid, so nothing is clipped away
+            pixels = draw.needle_pixels(heading, layers["fwd"], layers["back"],
+                                        layers["half_width"],
+                                        (hx + 100, hy + 100), 1000)
+            for part in pixels:
+                assert part, (variant, look, heading)
+                assert all(100 <= x < 100 + layers["size"]
+                           and 100 <= y < 100 + layers["size"]
+                           for x, y in part), (variant, look, heading)
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_the_three_looks_of_a_more_design_differ_at_the_same_heading(variant):
+    frames = {tuple(draw.sprite(variant, look, 0)) for look in draw.LOOKS}
+    assert len(frames) == 3
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_a_more_design_done_look_points_its_needle_north_from_its_hub(
+        variant):
+    layers = draw.parts(variant, "done")
+    hx, hy = layers["hub"]
+    tip = letters(draw.sprite(variant, "done"), layers["tip"])
+    drawn_tip, _ = draw.needle_pixels(0, layers["fwd"], layers["back"],
+                                      layers["half_width"], layers["hub"],
+                                      layers["size"])
+    shown = set(tip) & drawn_tip
+    assert shown, "the done look shows the needle's point"
+    cx, cy = centroid(drawn_tip)
+    assert cx == hx - 0.5 and cy < hy
+    assert all(y <= hy for _, y in drawn_tip)
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_a_more_design_spins_through_24_frames_and_wobbles_through_several(
+        variant):
+    working = draw.needle_frames(variant, "working")
+    assert len(re.findall(r'<g data-heading="\d+" opacity="\d">',
+                          working)) == 24
+    waiting = draw.needle_frames(variant, "waiting")
+    headings = re.findall(r'data-heading="(\d+)"', waiting)
+    assert len(headings) == len({h % 360 for h in draw.WOBBLE_HEADINGS}) > 1
+    for markup, slots in ((working, 24), (waiting, len(draw.WOBBLE_HEADINGS))):
+        tracks = animation_values(markup)
+        for slot in range(slots):
+            assert sum(int(t[slot]) for t in tracks) == 1
+    assert "<animate" not in draw.needle_frames(variant, "done")
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_the_working_needle_of_a_more_design_shows_in_every_frame(variant):
+    seen = set()
+    for heading in draw.SPIN_HEADINGS:
+        rows = draw.sprite(variant, "working", heading)
+        seen.add(tuple(rows))
+    assert len(seen) >= 12, "the spin is visible frame to frame"
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in draw.MORE_ORDER for look in ("done", "waiting")])
+def test_a_more_design_shows_its_whole_corner_mark(variant, look):
+    layers = draw.parts(variant, look)
+    rows = draw.sprite(variant, look)
+    for x, y in draw.corner_marks(look, layers["size"]):
+        assert rows[y][x] == layers["mark"], (x, y)
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_a_more_design_outline_differs_from_every_other_variant(variant):
+    mine = silhouette(variant)
+    for other in draw.VARIANTS:
+        if other != variant:
+            assert len(mine ^ silhouette(other)) >= 12, other
+
+
+def test_the_sixteen_pixel_more_designs_differ_from_each_other_clearly():
+    small = [v for v in draw.MORE_ORDER if draw.grid_size(v) == 16]
+    assert len(small) == 9
+    for i, a in enumerate(small):
+        for b in small[i + 1:]:
+            assert len(silhouette(a) ^ silhouette(b)) >= 20, (a, b)
+
+
+def test_pin_is_two_colours_and_retro_is_four_greens():
+    for look in draw.LOOKS:
+        for heading in HEADINGS:
+            assert set("".join(draw.sprite("pin", look, heading))) == {
+                ".", "b", "w"}
+            assert set("".join(draw.sprite("retro", look, heading))) <= {
+                ".", "1", "2", "3", "4"}
+
+
+def test_sprout_antenna_hides_behind_the_head_when_it_points_down():
+    up = letters(draw.sprite("sprout", "working", 0), "n")
+    down = letters(draw.sprite("sprout", "working", 180), "n")
+    assert up and all(y <= 2 for _, y in up)
+    assert not down
+
+
+def test_watch_lid_opens_wider_when_done():
+    def lid(look):
+        under = draw.parts("watch", look)["under"].lines()
+        return [(x, y) for x, y in draw.Canvas().cells()
+                if x <= 4 and y >= 4 and under[y][x] != "."]
+
+    assert len(lid("done")) > 2 * len(lid("working"))
+    assert lid("working") == lid("waiting")
+    assert min(x for x, _ in lid("done")) == 0
+
+
+def test_lantern_glass_lights_up_gold_only_when_done():
+    def gold(look):
+        return len(letters(draw.parts("lantern", look)["under"].lines(), "y"))
+
+    assert gold("working") == gold("waiting") == 0
+    assert gold("done") >= 40
+
+
+def test_explorer_hat_tips_back_while_it_waits():
+    def hat(look):
+        over = draw.parts("explorer", look)["over"].lines()
+        return {p for p in letters(over, "k") + letters(over, "K")
+                + letters(over, "h")}
+
+    assert hat("working") == hat("done")
+    tipped = hat("waiting")
+    assert tipped != hat("working")
+    assert min(y for x, y in tipped if x <= 3) < min(
+        y for x, y in tipped if x >= 12)
+
+
+def test_chibi_32_needle_never_touches_its_eyes_brows_or_mouth():
+    for look in draw.LOOKS:
+        layers = draw.parts("chibi_big", look)
+        face = layers["face"].painted()
+        assert face
+        for heading in chibi_headings(look):
+            tip, tail = draw.needle_pixels(
+                heading % 360, layers["fwd"], layers["back"],
+                layers["half_width"], layers["hub"], layers["size"])
+            assert not (tip | tail) & face, (look, heading)
+
+
+def test_chibi_32_marks_grow_to_two_by_two_blocks():
+    assert len(draw.corner_marks("done", 32)) == 4 * len(
+        draw.corner_marks("done"))
+    rows = draw.sprite("chibi_big", "waiting")
+    assert rows[0][28:32] == "yyyy" and rows[9][28:32] == "yyyy"
+
+
+def test_the_more_picture_shows_every_more_design_at_4x_and_1x():
+    picture = draw.more_picture()
+    for variant in draw.MORE_ORDER:
+        assert picture.count('data-variant="%s"' % variant) == 6
+    assert re.search(r'<svg id="pic-[a-z]+" role="img" aria-label="[^"]+"',
+                     picture)
+    assert all(len(w.split()) <= 3 for w in text_runs(picture))
+    assert picture.count("scale(4)") == 27 and picture.count("scale(2)") == 3
+
+
+@pytest.mark.parametrize("variant", draw.MORE_ORDER)
+def test_a_more_design_card_picture_shows_three_looks_at_three_sizes(variant):
+    picture = draw.variant_picture(variant)
+    assert picture.count('data-variant="%s"' % variant) == 9
+    assert all(len(w.split()) <= 3 for w in text_runs(picture))
+    assert 'id="pic-%s"' % variant in picture
+
+
+def test_the_choice_picture_offers_every_variant():
+    picture = draw.choice_picture()
+    for variant in draw.VARIANTS:
+        assert 'data-variant="%s"' % variant in picture
+
+
+def test_the_record_describes_each_more_design_in_the_lines_its_card_cites():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for variant in draw.MORE_ORDER:
+        assert all(s in cited(variant) for s in draw.MORE_SECTIONS[variant])
+    assert all(s in cited("more") for s in draw.MORE_LINES)
+    assert draw.MORE_CHOICE_NOTE in cited("choice")
+    assert cited("choice").startswith("- Which character should Compass")
+
+
+def test_the_preview_page_draws_a_32_grid_design_at_its_own_size():
+    page = draw.preview_page()
+    assert 'viewBox="0 0 32 32"' in page
+    assert '<svg width="256" height="256" viewBox="0 0 32 32">' in page
+    for variant in draw.MORE_ORDER:
+        assert draw.VARIANTS[variant]["name"] in page
+
+
+def test_the_two_more_cards_show_all_ten_more_designs_once():
+    listing = draw.cards(draw.record_text()[1])
+    by_id = {c["id"]: c for c in listing}
+    shown = []
+    for card_id in ("c-more-cute", "c-more-shapes"):
+        shown += re.findall(r'data-variant="([a-z_]+)" data-look="done"',
+                            by_id[card_id]["picture"])
+    assert sorted(set(shown)) == sorted(draw.MORE_ORDER)
+    assert sorted(draw.CUTE_ORDER + draw.SHAPE_ORDER) == sorted(
+        draw.MORE_ORDER)
+    faces = by_id["c-faces"]["picture"]
+    for variant in ("hiker",) + draw.FACE_ORDER:
+        assert 'data-variant="%s"' % variant in faces
+
+
+def test_every_card_fits_the_page_word_limits():
+    for card in draw.cards(draw.record_text()[1]):
+        assert len(card["headline"].split()) <= 25, card["id"]
+        words = 0
+        for item in card["text"]:
+            if isinstance(item, dict):
+                words += len(item["label"].split()) + len(item["text"].split())
+            else:
+                words += len(item.split())
+        assert words <= 60, (card["id"], words)

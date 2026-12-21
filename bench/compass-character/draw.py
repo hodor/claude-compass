@@ -1,9 +1,12 @@
 """Pixel-art Compass character: design variants on a 16x16 grid.
 
-Each variant is a round compass case with a face and a needle, drawn pixel by
-pixel into a 16x16 grid of palette letters ('.' is clear). The four designs
-are Pocket, Hiker, Hub and Walker; the Hiker also comes with four other faces
-and as a simple Hiker with five faces. A variant has three looks:
+Each variant is a compass with a face and a needle, drawn pixel by pixel into
+a square grid of palette letters ('.' is clear), 16 by 16 unless the design
+sets its own size. The four designs are Pocket, Hiker, Hub and Walker; the
+Hiker also comes with four other faces, as a simple Hiker with five faces and
+as a chibi Hiker with three bodies. Ten more designs each have their own
+outline: Explorer, Sprout, Watch, Pin, Retro, Rose, Slime, Lantern, Scout and
+Chibi 32, which is drawn on a 32 by 32 grid. A variant has three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -35,11 +38,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 COMPASS = REPO / "plugin" / "cli" / "compass"
-VAULT_DIR = REPO / "bench" / "compass-character" / "page"
+VAULT_DIR = Path(os.environ.get("COMPASS_CHARACTER_DIR")
+                 or REPO / "bench" / "compass-character" / "page")
 RECORD = VAULT_DIR / "compass-character.md"
 PAGE = VAULT_DIR / "compass-character.html"
 SCRATCH = REPO / ".compass" / "tmp" / "compass-character"
 TODAY = "2026-12-19"
+UPDATED = "2026-12-20"
 
 GRID = 16
 LOOKS = ("working", "done", "waiting")
@@ -71,6 +76,15 @@ PALETTE = {
     "r": "#ff8078",   # north mark on a bezel
     "z": "#5d6b80",   # slate needle tail
     "p": "#ff9eb5",   # cheeks
+    "k": "#e3c78f",   # khaki hat and bedroll
+    "K": "#b08d52",   # khaki shade
+    "h": "#7a5230",   # leather band and backpack
+    "s": "#7fe3cf",   # teal slime
+    "S": "#3aa596",   # teal slime shade
+    "1": "#0f380f",   # handheld green, darkest
+    "2": "#306230",   # handheld green, dark
+    "3": "#8bac0f",   # handheld green, light
+    "4": "#c4d97a",   # handheld green, lightest
 }
 
 # The dark page of the review pages (plugin/cli/deck_template.html).
@@ -80,36 +94,59 @@ PAGE_COLOURS = {"bg": "#12161c", "surface": "#1b212a", "surface2": "#252e3a",
 
 
 class Canvas:
-    """A 16x16 grid of palette letters."""
+    """A square grid of palette letters, 16 by 16 unless `size` says
+    otherwise."""
 
-    def __init__(self):
-        self.rows = [["."] * GRID for _ in range(GRID)]
+    def __init__(self, size=GRID):
+        self.size = size
+        self.rows = [["."] * size for _ in range(size)]
 
     def get(self, x, y):
         return self.rows[y][x]
 
     def put(self, points, char):
         for x, y in points:
-            if 0 <= x < GRID and 0 <= y < GRID:
+            if 0 <= x < self.size and 0 <= y < self.size:
                 self.rows[y][x] = char
 
     def put_clear(self, points, char):
         """Put a letter only on pixels nothing else has drawn."""
         for x, y in points:
-            if 0 <= x < GRID and 0 <= y < GRID and self.rows[y][x] == ".":
+            if (0 <= x < self.size and 0 <= y < self.size
+                    and self.rows[y][x] == "."):
                 self.rows[y][x] = char
 
     def fill(self, x0, y0, x1, y1, char):
         self.put([(x, y) for y in range(y0, y1 + 1)
                   for x in range(x0, x1 + 1)], char)
 
+    def cells(self):
+        return [(x, y) for y in range(self.size) for x in range(self.size)]
+
     def disk(self, cx, cy, radius, char):
-        self.put([(x, y) for y in range(GRID) for x in range(GRID)
+        self.put([(x, y) for x, y in self.cells()
                   if math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= radius], char)
+
+    def ellipse(self, cx, cy, rx, ry, char):
+        self.put([(x, y) for x, y in self.cells()
+                  if ((x + 0.5 - cx) / rx) ** 2 + ((y + 0.5 - cy) / ry) ** 2
+                  <= 1], char)
+
+    def painted(self):
+        return {(x, y) for x, y in self.cells() if self.rows[y][x] != "."}
+
+    def outline(self, char):
+        """Recolour every drawn pixel that touches a clear pixel or the edge
+        of the grid."""
+        drawn = self.painted()
+        self.put([(x, y) for x, y in drawn
+                  if any((x + dx, y + dy) not in drawn
+                         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))],
+                 char)
 
     def shade(self, cx, cy, inner, outer, char, bias=2.6):
         """Colour the lower right of a ring between two radii."""
-        self.put([(x, y) for y in range(GRID) for x in range(GRID)
+        self.put([(x, y) for x, y in self.cells()
                   if inner < math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= outer
                   and (x + 0.5 - cx) + (y + 0.5 - cy) > bias],
                  char)
@@ -119,12 +156,14 @@ class Canvas:
 
 
 @lru_cache(maxsize=None)
-def needle_pixels(heading, fwd, back, half_width=0.55):
+def needle_pixels(heading, fwd, back, half_width=0.55, hub=(HUB, HUB),
+                  size=GRID):
     """The needle for a heading as two pixel sets, (tip, tail).
 
-    The needle is sampled along its length from the hub at (8, 8). Its width
-    tapers from `half_width` toward the point and never drops below 0.3, so a
-    needle pointing north is two pixels wide at every row."""
+    The needle is sampled along its length from `hub`, (8, 8) unless given.
+    Its width tapers from `half_width` toward the point and never drops below
+    0.3, so a needle pointing north from a hub on a grid line is two pixels
+    wide at every row."""
     angle = math.radians(heading)
     dx, dy = math.sin(angle), -math.cos(angle)
     px, py = math.cos(angle), math.sin(angle)
@@ -135,12 +174,12 @@ def needle_pixels(heading, fwd, back, half_width=0.55):
             width = max(0.3, half_width * (1 - 0.6 * reach / length))
             for step in range(-4, 5):
                 across = width * step / 4
-                x = HUB + sign * reach * dx + across * px
-                y = HUB + sign * reach * dy + across * py
+                x = hub[0] + sign * reach * dx + across * px
+                y = hub[1] + sign * reach * dy + across * py
                 pixels.add((math.floor(x + 1e-9), math.floor(y + 1e-9)))
             reach += 0.2
         return frozenset(p for p in pixels
-                         if 0 <= p[0] < GRID and 0 <= p[1] < GRID)
+                         if 0 <= p[0] < size and 0 <= p[1] < size)
 
     return side(fwd, 1), side(back, -1)
 
@@ -153,15 +192,20 @@ def eyes_arc(left, right, y):
     return points
 
 
-def corner_marks(look):
-    """The corner mark of a look: a sparkle when done, an exclamation mark
-    when waiting. Returned as the pixels it covers."""
+def corner_marks(look, size=GRID):
+    """The corner mark of a look: a sparkle in the top left when done, an
+    exclamation mark in the top right when waiting. Returned as the pixels it
+    covers; on a grid larger than 16 each pixel grows to a square block."""
     if look == "done":
-        return [(1, 1), (0, 2), (1, 2), (2, 2), (1, 3)]
-    if look == "waiting":
-        return [(14, 0), (15, 0), (14, 1), (15, 1), (14, 2), (15, 2),
+        base = [(1, 1), (0, 2), (1, 2), (2, 2), (1, 3)]
+    elif look == "waiting":
+        base = [(14, 0), (15, 0), (14, 1), (15, 1), (14, 2), (15, 2),
                 (14, 4), (15, 4)]
-    return []
+    else:
+        return []
+    k = size // GRID
+    return [(x * k + i, y * k + j) for x, y in base
+            for j in range(k) for i in range(k)]
 
 
 # ----- the four variants
@@ -547,6 +591,291 @@ def _walker(look):
     return {"under": under, "over": over, "fwd": 3.5, "back": 2.0, "tail": "z"}
 
 
+# ----- more designs: each one its own silhouette, most of them chibi
+
+def _blink_face(look, face, ink, left, right, top, mouth_y, blush=None,
+                width=2):
+    """A small face shared by several designs: two eyes `width` wide and two
+    tall with their top row on `top`, a mouth on `mouth_y`, an optional blush
+    pixel under each eye. Done closes the eyes into ^ ^ and smiles; waiting
+    lifts a brow over each eye and opens the mouth."""
+    if look == "done":
+        face.put(eyes_arc(left + width // 2, right + width // 2 - 1 + (
+            width % 2), top), ink)
+        face.put([(6, mouth_y), (7, mouth_y + 1), (8, mouth_y + 1),
+                  (9, mouth_y)], ink)
+    else:
+        face.fill(left, top, left + width - 1, top + 1, ink)
+        face.fill(right, top, right + width - 1, top + 1, ink)
+        if look == "working":
+            face.put([(7, mouth_y), (8, mouth_y)], ink)
+        else:
+            face.put([(left, top - 2), (left + width - 1, top - 2),
+                      (right, top - 2), (right + width - 1, top - 2)], ink)
+            face.fill(7, mouth_y, 8, mouth_y + 1, ink)
+    if blush:
+        face.put(blush, "p")
+
+
+def _with_face(layers, face):
+    """Copy the face onto the over layer and keep it as its own layer."""
+    for x, y in face.painted():
+        layers["over"].rows[y][x] = face.get(x, y)
+    layers["face"] = face
+    return layers
+
+
+def _explorer(look):
+    """A small blue compass in a khaki explorer hat with a leather band; the
+    hat tips back while it waits."""
+    under, over, face = Canvas(), Canvas(), Canvas()
+    under.disk(8, 10, 5.4, "b")
+    under.disk(8, 10, 4.4, "d")
+    if look == "waiting":
+        over.put([(x, 4) for x in range(1, 8)] +
+                 [(x, 5) for x in range(8, 15)], "k")
+        over.put([(1, 4), (14, 5)], "K")
+        over.fill(3, 1, 9, 2, "k")
+        over.put([(x, 3) for x in range(3, 10)], "h")
+        over.put([(4, 0), (5, 0), (6, 0), (7, 0), (8, 0)], "k")
+        over.put([(9, 1), (9, 2)], "K")
+    else:
+        over.put([(x, 5) for x in range(1, 15)], "k")
+        over.put([(1, 5), (14, 5)], "K")
+        over.fill(4, 2, 11, 3, "k")
+        over.put([(x, 4) for x in range(4, 12)], "h")
+        over.put([(x, 1) for x in range(5, 11)], "k")
+        over.put([(11, 2), (11, 3), (10, 1)], "K")
+    _blink_face(look, face, "w", 4, 10, 8, 12, blush=[(4, 11), (11, 11)])
+    return _with_face({"under": under, "over": over, "fwd": 3.0,
+                       "back": 1.6, "tail": "b", "hub": (8.0, 10.0)}, face)
+
+
+def _sprout(look):
+    """A round violet mascot whose body is the dial; the needle is an antenna
+    on top of its head that spins, points up and sways behind the head."""
+    over, face = Canvas(), Canvas()
+    over.disk(8, 9.6, 6.1, "o")
+    over.disk(8, 9.6, 5.3, "v")
+    over.shade(8, 9.6, 3.6, 5.3, "V", bias=2.2)
+    over.ellipse(8, 12.2, 3.2, 2.0, "l")
+    over.put([(7, 3), (8, 3)], "V")
+    _blink_face(look, face, "o", 5, 9, 8, 11, blush=[(3, 10), (12, 10)])
+    if look != "done":
+        face.put([(5, 8), (9, 8)], "w")
+    return _with_face({"under": Canvas(), "over": over, "fwd": 2.9,
+                       "back": 1.0, "tail": "V", "hub": (8.0, 3.0),
+                       "half_width": 0.45}, face)
+
+
+def _watch(look):
+    """A gold pocket watch with a bow and chain on top and a lid hinged on the
+    left: the lid stands ajar while it works or waits and swings wide open
+    when it is done. The needle is the watch hand."""
+    under, over, face = Canvas(), Canvas(), Canvas()
+    under.disk(10, 9, 5.5, "o")
+    under.disk(10, 9, 4.8, "y")
+    under.shade(10, 9, 3.8, 4.8, "Y", bias=1.8)
+    under.disk(10, 9, 3.8, "c")
+    under.put([(9, 5), (10, 5)], "r")
+    under.put([(9, 2), (10, 2)], "Y")
+    under.put([(9, 0), (10, 0), (8, 1), (11, 1)], "y")
+    under.put([(7, 1), (6, 2), (5, 2), (4, 3)], "Y")
+    if look == "done":
+        under.ellipse(2.4, 9, 2.4, 4.8, "o")
+        under.ellipse(2.4, 9, 1.6, 4.0, "y")
+        under.ellipse(2.4, 9.6, 0.9, 3.0, "Y")
+    else:
+        under.ellipse(4.0, 9, 1.0, 4.4, "o")
+        under.put([(4, 7), (4, 8), (4, 9), (4, 10)], "Y")
+    _blink_face(look, face, "o", 7, 12, 7, 12, width=1,
+                blush=[(7, 10), (12, 10)])
+    return _with_face({"under": under, "over": over, "fwd": 3.0,
+                       "back": 1.6, "tail": "z", "hub": (10.0, 9.0)}, face)
+
+
+def _pin(look):
+    """A flat icon in two colours: a blue map pin with a white needle, white
+    eyes and a white mouth, and corner marks in the same blue."""
+    under, over = Canvas(), Canvas()
+    under.disk(8, 7.5, 6.2, "b")
+    for y, (x0, x1) in zip(range(12, 16), ((4, 11), (5, 10), (6, 9), (7, 8))):
+        under.fill(x0, y, x1, y, "b")
+    if look == "done":
+        over.put(eyes_arc(4, 11, 5), "w")
+        over.put([(5, 9), (6, 10), (7, 10), (8, 10), (9, 10), (10, 9)], "w")
+    else:
+        over.fill(4, 5, 4, 6, "w")
+        over.fill(11, 5, 11, 6, "w")
+        over.put([(7, 10), (8, 10)], "w")
+        if look == "waiting":
+            over.put([(3, 3), (4, 3), (11, 3), (12, 3)], "w")
+            over.put([(7, 11), (8, 11)], "w")
+    over.fill(7, 7, 8, 7, "w")
+    return {"under": under, "over": over, "fwd": 4.2, "back": 2.0,
+            "tail": "b", "tip": "w", "mark": "b", "hub": (8.0, 7.5)}
+
+
+def _retro(look):
+    """A handheld game in four greens: a rounded box with one big rounded
+    corner, a light screen that holds the dial and the face, two buttons, a
+    pad and two small feet."""
+    under, face = Canvas(), Canvas()
+    under.fill(4, 1, 11, 1, "1")
+    under.fill(3, 2, 12, 2, "1")
+    under.fill(2, 3, 13, 12, "1")
+    under.fill(3, 13, 11, 13, "1")
+    under.fill(4, 14, 10, 14, "1")
+    under.fill(3, 3, 12, 12, "3")
+    under.fill(4, 13, 10, 13, "3")
+    under.put([(12, 12), (11, 13)], "1")
+    under.fill(3, 10, 12, 10, "1")
+    under.fill(3, 3, 12, 9, "4")
+    under.fill(4, 2, 11, 2, "4")
+    under.put([(12, y) for y in range(3, 10)] + [(x, 9) for x in range(4, 12)],
+              "3")
+    under.put([(4, 12), (5, 11), (5, 12), (6, 12), (5, 13)], "2")
+    under.put([(9, 12), (11, 11)], "2")
+    under.put([(5, 15), (6, 15), (9, 15), (10, 15)], "1")
+    _blink_face(look, face, "1", 4, 10, 4, 8)
+    return _with_face({"under": under, "over": Canvas(), "fwd": 2.4,
+                       "back": 1.2, "tail": "3", "tip": "2", "mark": "3",
+                       "hub": (8.0, 6.0)}, face)
+
+
+def _rose(look):
+    """A wind rose: an eight point gold star with a red north point and a
+    cream face in the middle."""
+    under, face = Canvas(), Canvas()
+    for x0, x1, y in ((7, 8, 0), (7, 8, 1), (6, 9, 2), (6, 9, 3)):
+        under.fill(x0, y, x1, y, "y")
+        under.fill(x0, 15 - y, x1, 15 - y, "y")
+        under.fill(y, x0, y, x1, "y")
+        under.fill(15 - y, x0, 15 - y, x1, "y")
+    under.put([(7, 0), (7, 1), (6, 2), (6, 3)], "r")
+    under.put([(8, 0), (8, 1), (9, 2), (9, 3)], "n")
+    under.put([(8, 15), (8, 14), (9, 13), (9, 12), (15, 8), (14, 8),
+               (13, 9), (12, 9)], "Y")
+    for x, y in ((3, 3), (4, 4), (12, 3), (11, 4), (3, 12), (4, 11),
+                 (12, 12), (11, 11)):
+        under.put([(x, y)], "Y" if x > 7 else "y")
+    under.disk(8, 8, 4.4, "o")
+    under.disk(8, 8, 3.6, "c")
+    _blink_face(look, face, "o", 5, 10, 7, 10, width=1)
+    return _with_face({"under": under, "over": Canvas(), "fwd": 2.4,
+                       "back": 1.4, "tail": "z"}, face)
+
+
+def _slime(look):
+    """A teal slime blob with a little compass core inside it: the needle
+    turns in its belly under a face set high on the dome."""
+    under, over, face = Canvas(), Canvas(), Canvas()
+    under.put([(x, y) for x, y in under.cells()
+               if y <= 15 and ((x + 0.5 - 8) / 7.4) ** 2
+               + ((y + 0.5 - 15.8) / 11.8) ** 2 <= 1], "s")
+    under.outline("S")
+    under.put([(4, 7), (4, 8), (5, 6)], "w")
+    under.disk(8, 12, 2.6, "S")
+    under.disk(8, 12, 1.9, "e")
+    _blink_face(look, face, "o", 5, 9, 6, 8, blush=[(4, 9), (11, 9)])
+    if look == "done":
+        face.put([(6, 8), (7, 9), (8, 9), (9, 8)], ".")
+        face.put([(7, 9), (8, 9)], "o")
+    elif look == "waiting":
+        face.put([(7, 9), (8, 9)], ".")
+    return _with_face({"under": under, "over": over, "fwd": 2.2,
+                       "back": 1.2, "tail": "s", "hub": (8.0, 12.0)}, face)
+
+
+def _lantern(look):
+    """A lantern with a handle, a cap, glass sides and a base, and the dial
+    behind the glass; the glass lights up gold when it is done."""
+    under, face = Canvas(), Canvas()
+    glass = "y" if look == "done" else "c"
+    under.put([(6, 0), (7, 0), (8, 0), (9, 0), (5, 1), (10, 1)], "z")
+    under.fill(5, 2, 10, 2, "o")
+    under.fill(4, 3, 11, 3, "z")
+    under.fill(3, 4, 12, 12, "o")
+    under.fill(4, 5, 11, 11, glass)
+    under.put([(7, 4), (8, 4), (7, 12), (8, 12)], "z")
+    under.fill(4, 13, 11, 13, "z")
+    under.fill(3, 14, 12, 14, "o")
+    if look == "done":
+        under.put([(1, 7), (1, 9), (14, 7), (14, 9), (2, 12), (13, 12)], "y")
+    _blink_face(look, face, "o", 5, 10, 7, 10, width=1,
+                blush=[(4, 9), (11, 9)])
+    return _with_face({"under": under, "over": Canvas(), "fwd": 2.6,
+                       "back": 1.6, "tail": "z", "hub": (8.0, 8.5)}, face)
+
+
+def _scout(look):
+    """A green scout compass with a brown backpack showing on both sides, a
+    rolled khaki bedroll on top and small feet."""
+    under, face = Canvas(), Canvas()
+    under.fill(0, 5, 15, 12, "h")
+    under.fill(0, 6, 0, 11, "o")
+    under.fill(15, 6, 15, 11, "o")
+    under.put([(0, 5), (15, 5), (0, 12), (15, 12)], ".")
+    under.fill(4, 0, 11, 1, "k")
+    under.put([(4, 0), (4, 1), (11, 0), (11, 1)], "K")
+    under.put([(5, 1), (10, 1)], "h")
+    under.disk(8, 8, 6.1, "o")
+    under.disk(8, 8, 5.4, "g")
+    under.shade(8, 8, 4.4, 5.4, "G")
+    under.disk(8, 8, 4.4, "e")
+    under.put([(5, 14), (6, 14), (9, 14), (10, 14)], "G")
+    under.put([(4, 15), (5, 15), (6, 15), (9, 15), (10, 15), (11, 15)], "h")
+    under.put([(3, 4), (12, 4), (3, 12), (12, 12)], "h")
+    _blink_face(look, face, "w", 4, 10, 6, 11, blush=[(4, 9), (11, 9)])
+    return _with_face({"under": under, "over": Canvas(), "fwd": 3.0,
+                       "back": 1.6, "tail": "g"}, face)
+
+
+BIG = 32
+
+
+def _chibi_big(look):
+    """The chibi Hiker drawn on a 32 by 32 grid: an outlined blue ring with a
+    shade and a red north mark, big eyes with a two by two shine, a three
+    pixel blush under each eye, a tiny mouth and two round feet."""
+    under, face = Canvas(BIG), Canvas(BIG)
+    under.ellipse(11.5, 29, 3.6, 2.4, "o")
+    under.ellipse(20.5, 29, 3.6, 2.4, "o")
+    under.ellipse(11.5, 29, 2.6, 1.4, "B")
+    under.ellipse(20.5, 29, 2.6, 1.4, "B")
+    under.disk(16, 15, 13.4, "o")
+    under.disk(16, 15, 12.4, "b")
+    under.shade(16, 15, 10.6, 12.4, "B", bias=5.0)
+    under.disk(16, 15, 10.6, "d")
+    under.fill(15, 3, 16, 4, "r")
+    if look == "done":
+        for left in (6, 22):
+            face.put([(left, 18), (left + 1, 17), (left + 2, 16),
+                      (left + 3, 17), (left + 4, 18)], "w")
+            face.put([(left + 1, 18), (left + 3, 18)], "w")
+        face.put([(13, 22), (14, 23), (15, 23), (16, 23), (17, 23),
+                  (18, 22)], "w")
+    else:
+        for left in (6, 22):
+            face.fill(left, 15, left + 3, 19, "w")
+            face.fill(left, 15, left + 1, 16, "b")
+            face.put([(left + 3, 19)], "B")
+        if look == "working":
+            face.fill(15, 22, 16, 22, "w")
+        else:
+            face.put([(6, 13), (7, 12), (8, 12), (9, 11),
+                      (22, 11), (23, 12), (24, 12), (25, 13)], "w")
+            face.fill(15, 22, 16, 24, "w")
+    face.fill(6, 21, 8, 21, "p")
+    face.fill(23, 21, 25, 21, "p")
+    over = Canvas(BIG)
+    layers = _with_face({"under": under, "over": over, "fwd": 5.6,
+                         "back": 3.2, "tail": "b", "size": BIG,
+                         "hub": (16.0, 15.0), "half_width": 1.1}, face)
+    over.fill(15, 14, 16, 15, "w")
+    return layers
+
+
 VARIANTS = {
     "pocket": {"name": "Pocket", "short": "Pocket", "draw": _pocket},
     "hiker": {"name": "Hiker", "short": "Hiker", "draw": _hiker},
@@ -576,6 +905,17 @@ VARIANTS = {
                    "draw": _chibi_layers(_chibi_loop)},
     "chibi_hands": {"name": "Chibi Hands", "short": "Chibi-Hands",
                     "draw": _chibi_layers(_chibi_hands)},
+    "explorer": {"name": "Explorer", "short": "Explorer", "draw": _explorer},
+    "sprout": {"name": "Sprout", "short": "Sprout", "draw": _sprout},
+    "watch": {"name": "Watch", "short": "Watch", "draw": _watch},
+    "pin": {"name": "Pin", "short": "Pin", "draw": _pin},
+    "retro": {"name": "Retro", "short": "Retro", "draw": _retro},
+    "rose": {"name": "Rose", "short": "Rose", "draw": _rose},
+    "slime": {"name": "Slime", "short": "Slime", "draw": _slime},
+    "lantern": {"name": "Lantern", "short": "Lantern", "draw": _lantern},
+    "scout": {"name": "Scout", "short": "Scout", "draw": _scout},
+    "chibi_big": {"name": "Chibi 32", "short": "Chibi-32",
+                  "draw": _chibi_big},
 }
 # The four designs, then the Hiker with its four other faces.
 VARIANT_ORDER = ("pocket", "hiker", "hub", "walker")
@@ -586,39 +926,59 @@ SIMPLE_ORDER = ("simple", "simple_dots", "simple_cat", "simple_sleepy",
                 "simple_shine")
 # The chibi Hiker: feet, a loop with feet, and hands.
 CHIBI_ORDER = ("chibi_feet", "chibi_loop", "chibi_hands")
+# Ten more designs, each with its own outline: an explorer hat, an antenna
+# mascot, a pocket watch, a flat two colour pin, four handheld greens, a wind
+# rose, a slime, a lantern, a scout with a backpack and a 32 by 32 chibi.
+MORE_ORDER = ("explorer", "sprout", "watch", "pin", "retro", "rose", "slime",
+              "lantern", "scout", "chibi_big")
+
+
+LAYER_DEFAULTS = {"size": GRID, "hub": (HUB, HUB), "half_width": 0.55,
+                  "tip": "n", "mark": "y"}
 
 
 def parts(variant, look):
-    """The layers of one look: under, over, the needle size and tail letter."""
+    """The layers of one look: under, over, the needle size and tail letter.
+    A design can also set its grid `size`, the needle's `hub`, `half_width`
+    and `tip` letter, and the `mark` letter of its corner marks; the defaults
+    are LAYER_DEFAULTS."""
     if variant not in VARIANTS or look not in LOOKS:
         raise ValueError("unknown variant or look: %r %r" % (variant, look))
-    return VARIANTS[variant]["draw"](look)
+    layers = dict(LAYER_DEFAULTS)
+    layers.update(VARIANTS[variant]["draw"](look))
+    return layers
+
+
+def grid_size(variant):
+    """The side of a variant's grid in pixels."""
+    return parts(variant, "done")["size"]
 
 
 def needle_canvas(variant, look, heading):
-    """The needle pixels of a heading as a canvas: tip in 'n', tail in the
-    variant's tail letter."""
+    """The needle pixels of a heading as a canvas: tip in the variant's tip
+    letter ('n' unless it sets one), tail in its tail letter."""
     layers = parts(variant, look)
-    tip, tail = needle_pixels(heading % 360, layers["fwd"], layers["back"])
-    canvas = Canvas()
+    tip, tail = needle_pixels(heading % 360, layers["fwd"], layers["back"],
+                              layers["half_width"], layers["hub"],
+                              layers["size"])
+    canvas = Canvas(layers["size"])
     canvas.put(tail, layers["tail"])
-    canvas.put(tip, "n")
+    canvas.put(tip, layers["tip"])
     return canvas
 
 
 def sprite(variant, look, heading=None):
-    """A look as 16 strings of 16 palette letters. `heading` is the needle's
-    heading in degrees; None uses the look's own resting heading."""
+    """A look as one string of palette letters for each row of its grid.
+    `heading` is the needle's heading in degrees; None uses the look's own
+    resting heading."""
     layers = parts(variant, look)
     heading = LOOK_HEADING[look] if heading is None else heading
-    out = Canvas()
+    out = Canvas(layers["size"])
     for canvas in (layers["under"], needle_canvas(variant, look, heading),
                    layers["over"]):
-        for y in range(GRID):
-            for x in range(GRID):
-                if canvas.get(x, y) != ".":
-                    out.rows[y][x] = canvas.get(x, y)
-    out.put_clear(corner_marks(look), "y")
+        for x, y in canvas.painted():
+            out.rows[y][x] = canvas.get(x, y)
+    out.put_clear(corner_marks(look, layers["size"]), layers["mark"])
     return out.lines()
 
 
@@ -682,12 +1042,12 @@ def needle_frames(variant, look):
     return "".join(out)
 
 
-def mark_group(look):
-    pixels = corner_marks(look)
+def mark_group(look, letter="y", size=GRID):
+    pixels = corner_marks(look, size)
     if not pixels:
         return ""
-    canvas = Canvas()
-    canvas.put(pixels, "y")
+    canvas = Canvas(size)
+    canvas.put(pixels, letter)
     blink = {"done": ([1, 1, 1, 0], 1.6), "waiting": ([1, 0], 0.8)}[look]
     return '<g data-mark="%s">%s%s</g>' % (
         look, rects(canvas.lines()), _animate(*blink))
@@ -701,8 +1061,9 @@ def sprite_group(variant, look, x=0, y=0, scale=1, animated=True):
     needle = (needle_frames(variant, look) if animated else
               '<g>%s</g>' % rects(
                   needle_canvas(variant, look, LOOK_HEADING[look]).lines()))
-    marks = mark_group(look) if animated else (
-        '<g>%s</g>' % rects(_marks_canvas(look).lines()))
+    marks = (mark_group(look, layers["mark"], layers["size"]) if animated
+             else '<g>%s</g>' % rects(_marks_canvas(
+                 look, layers["mark"], layers["size"]).lines()))
     return ('<g transform="translate(%s %s) scale(%s)" '
             'shape-rendering="crispEdges" stroke="none" '
             'data-variant="%s" data-look="%s">%s%s%s%s</g>' % (
@@ -710,10 +1071,23 @@ def sprite_group(variant, look, x=0, y=0, scale=1, animated=True):
                 needle, rects(layers["over"].lines()), marks))
 
 
-def _marks_canvas(look):
-    canvas = Canvas()
-    canvas.put(corner_marks(look), "y")
+def _marks_canvas(look, letter="y", size=GRID):
+    canvas = Canvas(size)
+    canvas.put(corner_marks(look, size), letter)
     return canvas
+
+
+def placed_group(variant, look, x, y, scale):
+    """A look drawn where a 16 by 16 look at `scale` would sit. A larger grid
+    is drawn at the scale that gives it the same footprint; where no whole
+    scale does, it is drawn at 1x, grown up and to the left from the same
+    bottom edge."""
+    size = grid_size(variant)
+    fit, rest = divmod(scale * GRID, size)
+    if fit and not rest:
+        return sprite_group(variant, look, x, y, fit)
+    extra = size - GRID * scale
+    return sprite_group(variant, look, x - extra // 2, y - extra, 1)
 
 
 COLUMN = 160
@@ -735,9 +1109,9 @@ def variant_picture(variant):
             '<rect x="%d" y="2" width="%d" height="%d" rx="6" fill="%s" '
             'stroke="%s"/>' % (left + 3, COLUMN - 6, VARIANT_H - 4,
                                PAGE_COLOURS["surface"], PAGE_COLOURS["border"]))
-        parts_.append(sprite_group(variant, look, left + 16, 10, 8))
-        parts_.append(sprite_group(variant, look, left + 20, 150, 4))
-        parts_.append(sprite_group(variant, look, left + 116, 198, 1))
+        parts_.append(placed_group(variant, look, left + 16, 10, 8))
+        parts_.append(placed_group(variant, look, left + 20, 150, 4))
+        parts_.append(placed_group(variant, look, left + 116, 198, 1))
         parts_.append(_text(left + COLUMN / 2, 240, LOOK_NAMES[look]))
     name = VARIANTS[variant]["name"]
     return ('<svg id="pic-%s" role="img" aria-label="The %s compass character '
@@ -770,7 +1144,7 @@ def grid_picture():
 
 def choice_picture():
     """The done look of every variant at 6x, in rows of five."""
-    order = ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
+    order = ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER
     cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
     height = row_h * (-(-len(order) // per_row))
@@ -779,7 +1153,7 @@ def choice_picture():
                                  PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
     for c, variant in enumerate(order):
         left, top = (c % per_row) * cell, (c // per_row) * row_h
-        parts_.append(sprite_group(variant, "done", left + 27, top + 12, 6))
+        parts_.append(placed_group(variant, "done", left + 27, top + 12, 6))
         parts_.append(_text(left + cell / 2, top + row_h - 12,
                             VARIANTS[variant]["short"], size=15))
     return ('<svg id="pic-choice" role="img" aria-label="The done look of '
@@ -851,16 +1225,61 @@ def chibi_picture():
             'Hikers</title>%s</svg>' % (width, height, "".join(parts_)))
 
 
+def gallery_picture(order, pid, what):
+    """Designs side by side: a column for each, the three looks at 4x one
+    under another and the three looks at 1x below. `pid` names the picture
+    and `what` describes the designs in its accessible name."""
+    cell, label_w, big, strip = 112, 150, 64, 44
+    top = 10
+    width = label_w + cell * len(order)
+    height = top + 3 * (big + 12) + strip + 36
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"], PAGE_COLOURS["border"])]
+    for r, look in enumerate(LOOKS):
+        parts_.append(_text(label_w - 12, top + r * (big + 12) + big // 2 + 5,
+                            LOOK_NAMES[look], size=16, anchor="end"))
+    strip_top = top + 3 * (big + 12) + 4
+    parts_.append(_text(label_w - 12, strip_top + 22, "1x", size=16,
+                        anchor="end"))
+    for c, variant in enumerate(order):
+        left = label_w + c * cell + (cell - big) // 2
+        for r, look in enumerate(LOOKS):
+            parts_.append(placed_group(variant, look, left,
+                                       top + r * (big + 12), 4))
+        size = grid_size(variant)
+        step = size + 4
+        first = label_w + c * cell + (cell - 3 * step + 4) // 2
+        for r, look in enumerate(LOOKS):
+            parts_.append(sprite_group(variant, look, first + r * step,
+                                       strip_top + 32 - size, 1))
+        parts_.append(_text(label_w + c * cell + cell / 2, height - 12,
+                            VARIANTS[variant]["name"], size=16))
+    return ('<svg id="pic-%s" role="img" aria-label="%s, three looks each, at '
+            '4x and 1x" viewBox="0 0 %d %d"><title>%s</title>%s</svg>' % (
+                pid, html.escape(what), width, height, html.escape(what),
+                "".join(parts_)))
+
+
+def more_picture():
+    """All ten more designs side by side, three looks each at 4x and 1x."""
+    return gallery_picture(MORE_ORDER, "more", "Ten more compass character "
+                           "designs")
+
+
 def preview_page():
     """A page that draws every look of every variant at true pixel sizes:
-    1x (16 px), 4x and 8x, on the page's dark colours."""
+    1x (one screen pixel for each grid pixel), 4x and 8x, on the page's dark
+    colours."""
     rows = []
-    for variant in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER:
+    for variant in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER:
         cells = []
+        size = grid_size(variant)
         for look in LOOKS:
             sizes = "".join(
-                '<svg width="%d" height="%d" viewBox="0 0 16 16">%s</svg>' % (
-                    16 * s, 16 * s, sprite_group(variant, look, 0, 0, 1))
+                '<svg width="%d" height="%d" viewBox="0 0 %d %d">%s</svg>' % (
+                    size * s, size * s, size, size,
+                    sprite_group(variant, look, 0, 0, 1))
                 for s in (8, 4, 1))
             cells.append('<div class="cell">%s<p>%s</p></div>' % (
                 sizes, html.escape(LOOK_NAMES[look])))
@@ -879,8 +1298,8 @@ def preview_page():
 
 # ----- the record and the cards
 
-OVERVIEW = ("You decide which of eight compass characters Compass uses on the "
-            "review pages: a round case with a face and a needle.")
+OVERVIEW = ("You decide which compass character Compass uses on the "
+            "review pages: a compass with a face and a needle.")
 
 SECTIONS = {
     "pocket": [
@@ -977,6 +1396,93 @@ CHIBI_CHOICE_NOTE = ("Chibi Feet is the chibi to pick: at the smallest size "
                      "low wide eyes, the blush and the tiny mouth are what "
                      "you see.")
 
+MORE_LINES = [
+    "Ten more designs, each with its own outline rather than a new face on "
+    "the same case. Most stay tiny and cute: big eyes, blush and a small "
+    "mouth.",
+    "Nine are drawn on the 16 by 16 grid. Chibi 32 is drawn on a 32 by 32 "
+    "grid for larger places, with the same three looks.",
+    "Every design keeps the three looks: the needle spins while it works, "
+    "points north with a smile and a sparkle when done, and wobbles with "
+    "lifted brows and a blinking exclamation mark while it waits.",
+]
+
+MORE_SECTIONS = {
+    "explorer": [
+        "A small blue compass in a khaki explorer hat with a brown band; the "
+        "brim is wider than the case.",
+        "Waiting: the hat tips back on one side while the brows lift.",
+        "Done: closed eyes and a smile under the hat, the needle pointing "
+        "north.",
+    ],
+    "sprout": [
+        "A round violet mascot whose whole body is the dial. The needle is an "
+        "antenna on top of its head.",
+        "The antenna spins and sways behind the head, so it never crosses "
+        "the face.",
+        "Done: the antenna stands straight up and the eyes close into a "
+        "smile.",
+    ],
+    "watch": [
+        "A gold pocket watch with a bow and chain on top and a lid hinged on "
+        "the left. The needle is the watch hand.",
+        "The lid stands ajar while it works or waits.",
+        "Done: the lid swings wide open beside the face.",
+    ],
+    "pin": [
+        "A flat icon in two colours: a blue map pin with a white needle, "
+        "white eyes and a white mouth.",
+        "Even the corner marks are drawn in the pin's blue, so the icon "
+        "never needs a third colour.",
+        "Done: closed eyes and a wide smile under a needle pointing up.",
+    ],
+    "retro": [
+        "A handheld game drawn in four greens only: a rounded box with one "
+        "big rounded corner, a light screen, a pad, two buttons and feet.",
+        "The dial and the face sit on the screen; the needle is dark green.",
+        "Done: closed eyes and a smile on the screen.",
+    ],
+    "rose": [
+        "A wind rose: an eight point gold star with a red north point and a "
+        "cream face in the middle.",
+        "The star's points are the outline, so it reads as a compass at a "
+        "glance.",
+        "Done: the needle lines up with the red north point.",
+    ],
+    "slime": [
+        "A teal slime blob with a little compass core in its belly. The face "
+        "sits high on the dome.",
+        "The needle turns inside the core, below the face.",
+        "Done: closed eyes, a small smile and the needle pointing north in "
+        "the core.",
+    ],
+    "lantern": [
+        "A lantern with a handle, a cap, glass sides and a base. The dial and "
+        "the face are behind the glass.",
+        "The glass is pale while it works or waits.",
+        "Done: the glass lights up gold and small sparks of light show on "
+        "both sides.",
+    ],
+    "scout": [
+        "A green scout compass with a brown backpack showing on both sides, "
+        "a rolled khaki bedroll on top and small boots.",
+        "The backpack and the bedroll make a wide square outline.",
+        "Done: closed eyes and a smile on the dark green dial.",
+    ],
+    "chibi_big": [
+        "The chibi Hiker drawn on a 32 by 32 grid: an outlined blue ring "
+        "with a shade, a red north mark, big eyes with a large shine, a "
+        "blush under each eye, a tiny mouth and two round feet.",
+        "The longer needle never touches the eyes or the mouth at any "
+        "heading.",
+        "Done: the eyes close into arcs and the mouth smiles.",
+    ],
+}
+
+MORE_CHOICE_NOTE = ("Sprout is the new design to pick: its needle is an "
+                    "antenna above the head, so the face stays clear and the "
+                    "spin, the point north and the sway all read at 16 px.")
+
 NOTE_N1 = ("The Hiker keeps its colour scheme and gains alternative "
            "eyes and mouths.")
 
@@ -1004,11 +1510,13 @@ def record_text(commit="", branch=""):
         "tags: [character, pixel-art, "
         "prototype]",
         "created: %s" % TODAY,
-        "updated: %s" % TODAY,
+        "updated: %s" % UPDATED,
         'summary: "Four original pixel-art compass characters and four other '
         'faces for the Hiker on a 16 by 16 grid, plus a simple Hiker with five '
-        'faces and a chibi Hiker with three bodies, each with a working, a done and a waiting look drawn in plain '
-        'SVG animation; you pick the one the review pages use"',
+        'faces, a chibi Hiker with three bodies and ten more designs with '
+        'their own outlines, each with a working, a done and a waiting look '
+        'drawn in plain SVG animation; you pick the one the review pages '
+        'use"',
         'git_branch: "%s"' % branch,
         'git_commit: "%s"' % commit,
         'author: "builder agent"',
@@ -1042,6 +1550,17 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in CHIBI_LINES]
     cites["chibi"] = "%d-%d" % (first, len(lines))
     lines.append("")
+    lines.append("## More designs")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in MORE_LINES]
+    cites["more"] = "%d-%d" % (first, len(lines))
+    lines.append("")
+    for key in MORE_ORDER:
+        lines.append("### %s" % VARIANTS[key]["name"])
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in MORE_SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
     lines += [
         "## Question",
         "- Which character should Compass use on the review pages?",
@@ -1052,9 +1571,10 @@ def record_text(commit="", branch=""):
         "- %s" % FACE_NOTE,
         "- %s" % SIMPLE_CHOICE_NOTE,
         "- %s" % CHIBI_CHOICE_NOTE,
+        "- %s" % MORE_CHOICE_NOTE,
         "",
     ]
-    cites["choice"] = "%d-%d" % (len(lines) - 6, len(lines) - 1)
+    cites["choice"] = "%d-%d" % (len(lines) - 7, len(lines) - 1)
     lines += [
         "## Decisions from the review",
         "- Hiker faces: %s" % NOTE_N1,
@@ -1089,6 +1609,28 @@ SIMPLE_HEADLINE = ("The simple Hiker keeps the colours and draws far less, so "
 CHIBI_HEADLINE = ("The chibi Hiker is tiny and cute: mostly head, low wide "
                   "eyes, blush and small feet or hands.")
 
+FACES_HEADLINE = ("The Hiker has four more faces that keep its colours and "
+                  "needle.")
+
+CUTE_HEADLINE = ("Five cute mascots each have their own outline: Sprout, "
+                 "Slime, Explorer, Scout and Chibi 32.")
+
+SHAPES_HEADLINE = ("Five compass objects get a face: Watch, Lantern, Rose, Pin "
+                   "and Retro.")
+
+HEADLINES = {
+    "explorer": "Explorer is a small blue compass in a khaki explorer hat.",
+    "sprout": "Sprout is a round mascot whose needle is an antenna.",
+    "watch": "Watch is a gold pocket watch whose lid opens when done.",
+    "pin": "Pin is a flat two colour map pin icon.",
+    "retro": "Retro is a handheld game drawn in four greens.",
+    "rose": "Rose is a gold wind rose star with a face in the middle.",
+    "slime": "Slime is a teal blob with a compass core in its belly.",
+    "lantern": "Lantern is a lantern whose glass lights up when done.",
+    "scout": "Scout is a green compass with a backpack and a bedroll.",
+    "chibi_big": "Chibi 32 is the chibi Hiker drawn with twice the pixels.",
+}
+
 HEADLINES = {
     "pocket": "Pocket is a gold pocket compass with a crown and cheeks.",
     "hiker": "Hiker is a blue compass with a dark dial and a red north mark.",
@@ -1106,98 +1648,114 @@ HEADLINES = {
 }
 
 
+def _spans(cites, keys):
+    """The cited ranges of several record sections, joined by commas."""
+    return ",".join(cites[key] for key in keys)
+
+
+def _finding(card_id, headline, picture, done, found, why, lines):
+    return {"id": card_id, "part": "finding", "headline": headline,
+            "picture": picture,
+            "text": [{"label": "What was done", "text": done},
+                     {"label": "What was found", "text": found},
+                     {"label": "Why it matters to this project", "text": why}],
+            "lines": lines}
+
+
+WHY_FACE = "The face and needle show at a glance what Compass is doing."
+
+CARD_FOUND = {
+    "pocket": "Gold case, cream dial and pink cheeks; the needle sits behind "
+              "the face. Done: closed eyes and a wide smile.",
+    "hiker": "Blue case, dark dial and a red north mark the needle meets "
+             "when done. Done: white closed eyes and a smile.",
+    "hub": "The centre is the face, over a long needle, so only its point "
+           "and tail show. Done: a smile and pink cheeks.",
+    "walker": "A hanging loop, arms and feet. The arms are down while it "
+              "works, one is up while it waits, both when done.",
+}
+
+# The ten more designs on two cards: the cute mascots, then the object shapes.
+CUTE_ORDER = ("sprout", "slime", "explorer", "scout", "chibi_big")
+SHAPE_ORDER = ("watch", "lantern", "rose", "pin", "retro")
+
+
 def cards(cites):
     out = [{
         "id": "c-overview", "part": "overview",
-        "headline": "You decide which of eight compass characters the review "
-                    "pages use.",
+        "headline": "You decide which compass character the review pages "
+                    "use.",
         "picture": grid_picture(),
         "text": [
-            "Each character is a round compass with a face and a needle, drawn "
-            "pixel by pixel on a 16 by 16 grid. Every one has a working look "
-            "where the needle spins, a done look where it points north and "
-            "smiles, and a waiting look where it wobbles.",
-            "The Hiker has four more faces, Dots, Cat, Sleepy and Shine. They "
-            "keep its colours and needle and change only the eyes and mouth.",
-            "The pictures move. They use plain animation inside the picture "
-            "itself, with no script and no library.",
-            "Each design card shows its three looks large (8x), medium (4x) "
-            "and smallest (1x).",
+            "Each character is a compass with a face and a needle, drawn "
+            "pixel by pixel.",
+            "Working: the needle spins. Done: it points north and smiles. "
+            "Waiting: it wobbles and an exclamation mark blinks.",
+            "The pictures move with plain animation, no script.",
+            "Cards below add Hiker faces, simple and chibi bodies, and ten "
+            "more designs.",
         ],
         "lines": cites["overview"],
     }]
-    for key in ALL_ORDER:
-        name = VARIANTS[key]["name"]
-        out.append({
-            "id": "c-%s" % key, "part": "finding",
-            "headline": HEADLINES[key],
-            "picture": variant_picture(key),
-            "text": [
-                {"label": "What was done",
-                 "text": "Drew the %s %s on a 16 by 16 grid and animated "
-                         "its three looks." % (
-                             name, "face" if key in FACE_ORDER else "design")},
-                {"label": "What was found",
-                 "text": " ".join(SECTIONS[key])},
-                {"label": "Why it matters to this project",
-                 "text": "The character gives the review page's messages a "
-                         "face, and its needle shows at a glance whether "
-                         "Compass is working, finished or waiting on you."},
-            ],
-            "lines": cites[key],
-        })
-    out.append({
-        "id": "c-simple-hiker", "part": "finding",
-        "headline": SIMPLE_HEADLINE,
-        "picture": simple_picture(),
-        "text": [
-            {"label": "What was done",
-             "text": "Drew a simpler Hiker with five faces and set it beside "
-                     "the original Hiker, each in three looks at 8x and 1x."},
-            {"label": "What was found",
-             "text": " ".join(SIMPLE_LINES)},
-            {"label": "Why it matters to this project",
-             "text": "At 16 pixels the Hiker's needle crossed the eyes and "
-                     "mouth and the case spent pixels on rim and shade. The "
-                     "simple Hiker leaves those pixels to the face."},
-        ],
-        "lines": cites["simple"],
-    })
-    out.append({
-        "id": "c-chibi-hiker", "part": "finding",
-        "headline": CHIBI_HEADLINE,
-        "picture": chibi_picture(),
-        "text": [
-            {"label": "What was done",
-             "text": "Drew three chibi Hikers on the simple Hiker's body and "
-                     "set them beside Simple Shine, each in three looks at 8x "
-                     "and 1x."},
-            {"label": "What was found",
-             "text": " ".join(CHIBI_LINES)},
-            {"label": "Why it matters to this project",
-             "text": "The character is tiny and cute. A "
-                     "body that is mostly head with low wide eyes and blush "
-                     "is the chibi shape, and small feet or hands give it a "
-                     "body without spending face pixels."},
-        ],
-        "lines": cites["chibi"],
-    })
+    for key in VARIANT_ORDER:
+        out.append(_finding(
+            "c-%s" % key, HEADLINES[key], variant_picture(key),
+            "Drew %s on a 16 by 16 grid in three looks." %
+            VARIANTS[key]["name"], CARD_FOUND[key], WHY_FACE, cites[key]))
+        if key == "hiker":
+            out.append(_finding(
+                "c-faces", FACES_HEADLINE,
+                gallery_picture(("hiker",) + FACE_ORDER, "faces",
+                                "The Hiker and its four other faces"),
+                "Drew four more Hiker faces: Dots, Cat, Sleepy and Shine.",
+                "Each keeps the Hiker's case, colours and needle and changes "
+                "only the eyes and mouth.", WHY_FACE,
+                _spans(cites, FACE_ORDER)))
+    out.append(_finding(
+        "c-simple-hiker", SIMPLE_HEADLINE, simple_picture(),
+        "Drew a simpler Hiker with five faces.",
+        "One blue ring, a plain dial and a short needle that never touches "
+        "the eyes or mouth.",
+        "At 16 pixels the Hiker's needle crossed its face.",
+        cites["simple"]))
+    out.append(_finding(
+        "c-chibi-hiker", CHIBI_HEADLINE, chibi_picture(),
+        "Drew three chibi Hikers: feet, a loop with feet, and hands.",
+        "Big low eyes with a shine, a blush pixel under each and a tiny "
+        "mouth; the needle never touches them.",
+        "The character is meant to be tiny and cute.", cites["chibi"]))
+    out.append(_finding(
+        "c-more-cute", CUTE_HEADLINE,
+        gallery_picture(CUTE_ORDER, "cute", "Five cute compass mascots"),
+        "Drew five mascots with their own outlines.",
+        "Sprout's needle is an antenna. Slime turns its needle in its belly. "
+        "Explorer's hat tips back while it waits. Scout carries a backpack. "
+        "Chibi 32 has twice the pixels.",
+        "New outlines widen the choice beyond faces.",
+        _spans(cites, ("more",) + CUTE_ORDER)))
+    out.append(_finding(
+        "c-more-shapes", SHAPES_HEADLINE,
+        gallery_picture(SHAPE_ORDER, "shapes", "Five compass objects with "
+                        "faces"),
+        "Drew five objects with faces.",
+        "Watch opens its lid when done. Lantern lights up gold when done. "
+        "Rose is a wind rose star. Pin uses two colours. Retro uses four "
+        "greens.",
+        "New outlines widen the choice beyond faces.",
+        _spans(cites, ("more",) + SHAPE_ORDER)))
     out.append({
         "id": "q-choice", "part": "question",
         "headline": "Which character should Compass use on the review pages?",
         "picture": choice_picture(),
         "choices": [VARIANTS[key]["short"]
-                    for key in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER] + [
-                        "None"],
+                    for key in ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
+                    + MORE_ORDER] + ["None"],
         "recommended": CHIBI_RECOMMENDED,
-        "text": ["Hub keeps its face clear at the smallest size, because the "
-                 "needle sits behind the face and a bare point shows around "
-                 "it.",
-                 "Walker is the closest to a mascot with arms and feet; its "
-                 "face is the smallest of the four designs.",
-                 FACE_NOTE,
-                 SIMPLE_CHOICE_NOTE,
-                 CHIBI_CHOICE_NOTE,
+        "text": ["Chibi Feet is recommended: its plain round outline leaves "
+                 "the low wide eyes, blush and tiny mouth to carry the face "
+                 "at 16 px.",
+                 "Of the ten new designs, Sprout reads best: its antenna "
+                 "needle never crosses the face.",
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
     })
