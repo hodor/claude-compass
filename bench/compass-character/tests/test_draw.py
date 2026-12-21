@@ -1457,8 +1457,8 @@ def test_the_characters_have_different_outlines():
     for i, a in enumerate(draw.CHARACTER_ORDER):
         for b in draw.CHARACTER_ORDER[i + 1:]:
             if draw.grid_size(a) == draw.grid_size(b):
-                assert len(character_outline(a) ^ character_outline(b)) >= 12, (
-                    a, b)
+                changed = character_outline(a) ^ character_outline(b)
+                assert len(changed) >= 12, (a, b)
 
 
 def test_each_character_differs_from_every_plain_rose():
@@ -1543,7 +1543,7 @@ def test_brassy_needle_never_touches_its_eyes_or_mouth():
             assert not (tip | tail) & face, (look, heading)
 
 
-def test_twirl_reads_at_16_pixels_and_zephyr_cloud_stays_while_its_rose_turns():
+def test_twirl_is_16_pixels_and_zephyr_cloud_stays_while_its_rose_turns():
     assert draw.grid_size("char_twirl") == 16
     layers = draw.parts("char_zephyr", "working")
     cloud = layers["under"].lines()
