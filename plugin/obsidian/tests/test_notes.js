@@ -3440,15 +3440,34 @@ describe("layer adversarial: hostile text and large pages", () => {
     assert.ok(touched < 500, `opening and writing took ${touched} ms`);
   });
 
-  it("draws 300 notes one after another in a few seconds", () => {
+  it("draws 300 notes one after another, each new note costing at most in proportion to the notes already drawn", () => {
     /** Adversarial where: each new note re-posts, re-places and renames every earlier note in a way that
-     *  grows faster than the number of notes. */
-    const ctx = startLayer();
+     *  grows faster than the number of notes.
+     *  The check compares two costs measured in the same run, so a slow or loaded machine slows both:
+     *  a batch of draws onto a layer that holds 30 notes, and the same batch onto a layer that holds 300.
+     *  A draw that does work in proportion to the notes it holds costs about 10 times more at 300 notes;
+     *  a draw that grows with the square of the notes costs about 100 times more. The limit of 30 times,
+     *  plus a small constant for timer and collector noise, sits between the two. Each cost is the
+     *  fastest of three batches, so one pause of the collector does not decide the result. */
     const started = Date.now();
-    for (let i = 0; i < 300; i++) writeNote(ctx, "c1", i % 2 ? AREA.first : AREA.far, `note ${i}`);
-    const took = Date.now() - started;
+    const fill = (n) => {
+      const ctx = startLayer();
+      for (let i = 0; i < n; i++) writeNote(ctx, "c1", i % 2 ? AREA.first : AREA.far, `note ${i}`);
+      return ctx;
+    };
+    const batch = (ctx) => {
+      const t = process.hrtime.bigint();
+      for (let i = 0; i < 5; i++) writeNote(ctx, "c1", AREA.first, `extra ${i}`);
+      return Number(process.hrtime.bigint() - t) / 1e6;
+    };
+    batch(fill(30));
+    const small = Math.min(batch(fill(30)), batch(fill(30)), batch(fill(30)));
+    const ctx = fill(300);
     assert.equal(badges(ctx).length, 300);
-    assert.ok(took < 3000, `${took} ms`);
+    const large = Math.min(batch(ctx), batch(ctx), batch(ctx));
+    assert.equal(badges(ctx).length, 315);
+    assert.ok(large <= 30 * small + 50, `5 draws took ${large.toFixed(1)} ms at 300 notes and ${small.toFixed(1)} ms at 30 notes`);
+    assert.ok(Date.now() - started < 15000, `the whole check took ${Date.now() - started} ms`);
   });
 });
 
