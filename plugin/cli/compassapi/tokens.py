@@ -141,6 +141,7 @@ _COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
 _LISTED_NAME = re.compile(
     r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
 _SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
+_READ_TOOL = "Read"
 _LABEL_CACHE_LIMIT = 5000
 # Attachments that carry the person's or an agent's own material; every other
 # attachment is text Claude Code supplies.
@@ -686,8 +687,9 @@ class _Scan:
             tools = shape.get("tools")
             for tool in tools if isinstance(tools, list) else []:
                 if isinstance(tool, dict):
-                    items.append(parts.Item("other", "tool", len(json.dumps(tool)),
-                                            "host", self.agent))
+                    items.append(parts.Item("other", "tool definitions",
+                                            len(json.dumps(tool)), "host",
+                                            self.agent))
         return self.context.aggregate(items)
 
     def _assistant(self, record: Dict[str, Any], number: int) -> None:
@@ -791,6 +793,8 @@ class _Scan:
         size = _chars(block.get("content"))
         if name in _SHELL_TOOLS:
             self.context.add("command_output", command, size)
+        elif name == _READ_TOOL:
+            self.context.add("other", "file read", size)
         else:
             self.context.add("other", "tool result", size)
 

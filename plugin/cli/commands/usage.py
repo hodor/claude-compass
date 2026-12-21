@@ -59,10 +59,11 @@ SHARES_NOTE = ("Shares are estimates: each request's exact tokens are shared "
                "total a part used, not how much removing it would save.")
 COST_NOTE = ("Cost is list price times exact tokens; on a subscription plan "
              "it is not a charge.")
-OTHER_NOTE = ("Parts named 'other' hold text with no Compass name: tool "
-              "results, file reads, your messages and the model's own output. "
-              "The reading keeps one total for each, not a total per kind "
-              "of text.")
+OTHER_NOTE = ("Text with no Compass name is split by kind: tool results, file "
+              "reads, your messages, the model's own output, the model's "
+              "thinking, tool calls, images and files, and the text Claude "
+              "Code supplies. A part named 'other' holds text of no known "
+              "kind.")
 
 # Entry points invoked by hooks rather than by an agent's judgment; the
 # report separates them so harness traffic does not read as adoption.

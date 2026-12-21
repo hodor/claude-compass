@@ -605,5 +605,7 @@ def test_records_of_the_wrong_shape_are_skipped_and_the_rest_still_splits(world)
                                           "usage": "none"}}])
     reading = read(world)
     assert reading.totals["requests"] == 1
-    assert tokens_of(reading, OTHER, SYSTEM)["cache_write"] == pytest.approx(10)
+    assert {row["group"] for row in reading.by_part} == {OTHER}
+    assert part_of(reading, OTHER, SYSTEM) is not None
+    assert tokens_of(reading, OTHER, parts.OTHER)["total"] == 0
     assert_adds_up(reading)

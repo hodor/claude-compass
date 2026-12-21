@@ -237,7 +237,7 @@ def test_an_image_and_a_document_both_count_as_images_and_files(world):
         picture("image", 85), picture("document", 84),
         api_call("q2", "h1"),
         say("m2", 40, "q2", [text(1)], read=10,
-            inp=2 * tokens.MEDIA_CHARS)])
+            inp=1 + 2 * tokens.MEDIA_CHARS)])
     reading = read(world)
     assert tokens_of(reading, OTHER, MEDIA)["input"] == pytest.approx(
         2 * tokens.MEDIA_CHARS)
@@ -264,7 +264,7 @@ def test_a_result_with_no_matching_call_is_a_tool_result_not_a_file_read(world):
         say("m1", 90, "q1", [text(1)], write=10),
         result("never-called", 33, 85),
         api_call("q2", "h1"),
-        say("m2", 40, "q2", [text(1)], read=10, inp=33)])
+        say("m2", 40, "q2", [text(1)], read=10, inp=1 + 33)])
     reading = read(world)
     assert tokens_of(reading, OTHER, TOOL_RESULTS)["input"] == pytest.approx(33)
     assert tokens_of(reading, OTHER, FILE_READS)["total"] == 0
@@ -296,8 +296,9 @@ def test_the_kinds_split_inside_a_compass_agent_session_too(world):
     assert tokens_of(reading, AGENTS, TOOL_CALLS)["input"] == pytest.approx(
         len(json.dumps(READ_CALL)))
     assert tokens_of(reading, AGENTS, FILE_READS)["input"] == pytest.approx(70)
-    # the main session's prompt and the subagent's own prompt stay outside
-    assert tokens_of(reading, OTHER, SYSTEM)["cache_write"] == pytest.approx(20)
+    # the main session's prompt; the subagent's 10 characters of prompt are
+    # shorter than the shipped body of its agent and belong to that body
+    assert tokens_of(reading, OTHER, SYSTEM)["cache_write"] == pytest.approx(10)
     assert part_of(reading, AGENTS, parts.OTHER) is None
     assert_adds_up(reading)
 

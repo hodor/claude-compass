@@ -10,7 +10,11 @@ Compass's agents": what the shipped agents and the lesson-capture worker read
 and write besides their shipped text) and `GROUP_OTHER` ("everything else").
 A part is one shipped thing: `skill build`, `agent builder`, `rule
 compass-pipeline`, `hook conventions`, `command review`. A name outside the
-shipped list gets the part `OWN` ("your own"); text with no name gets `OTHER`.
+shipped list gets the part `OWN` ("your own"). Text with no name gets a part
+for its kind: `TOOL_RESULTS`, `FILE_READS`, `YOUR_MESSAGES`, `MODEL_OUTPUT`,
+`MODEL_THINKING`, `TOOL_CALLS`, `MEDIA`, and for the text Claude Code supplies
+`SYSTEM_PROMPT`, `TOOL_DEFINITIONS` and `NOTICES`. `OTHER` holds text of no
+known kind.
 
 The kinds of `Item`, each with the fields `name` and `chars`:
 
@@ -27,7 +31,11 @@ The kinds of `Item`, each with the fields `name` and `chars`:
   `hook_success` records are never labelled: the model never sees them.
 - `command_output`: name is the command line of the Bash call. Compass text when
   the command runs `cli/compass <name>` or `compass <name>` with a listed name.
-- `other`: any other text; `how` is `host` for text Claude Code supplies.
+- `other`: any other text; `how` is `host` for text Claude Code supplies. Its
+  `name` is the kind of text: `tool result`, `file read`, `message`, `command`,
+  `text`, `response`, `compaction summary`, `thinking`, `tool call`, `media`,
+  `system prompt`, `tool definitions`, the type of an attachment, or the
+  remainder of a host attachment (`instructions`, `listing`, `invoked skills`).
 
 `Item.agent` is the agent type of the session the item came from ("" for a main
 session). An unlabelled item in a session of a shipped agent type, or of the
@@ -54,6 +62,16 @@ GROUP_AGENTS = "work inside Compass's agents"
 GROUP_OTHER = "everything else"
 OWN = "your own"
 OTHER = "other"
+TOOL_RESULTS = "tool results"
+FILE_READS = "file reads"
+YOUR_MESSAGES = "your messages"
+MODEL_OUTPUT = "the model's own output"
+MODEL_THINKING = "the model's thinking"
+TOOL_CALLS = "tool calls"
+MEDIA = "images and files"
+SYSTEM_PROMPT = "Claude Code's system prompt"
+TOOL_DEFINITIONS = "tool definitions"
+NOTICES = "Claude Code notices"
 CAPTURE_WORKER = "capture-worker"
 PREFIX = "compass:"
 MANIFEST_PATH = Path(__file__).with_name("parts.json")
@@ -218,6 +236,8 @@ def label(item: Item, manifest: Optional[Manifest] = None) -> Optional[Label]:
             return found
     if item.kind in _NAMED_KINDS:
         return Label(GROUP_OTHER, OWN)
+    if item.kind == "other":
+        return _plain(item, listed)
     return _unnamed(item, listed)
 
 
@@ -287,10 +307,19 @@ def _is_compass_agent(agent: str, manifest: Manifest) -> bool:
                            or bare == CAPTURE_WORKER)
 
 
-def _unnamed(item: Item, manifest: Manifest) -> Label:
+def _unnamed(item: Item, manifest: Manifest, part: str = OTHER) -> Label:
     if item.how != "host" and _is_compass_agent(item.agent, manifest):
-        return Label(GROUP_AGENTS, OTHER)
-    return Label(GROUP_OTHER, OTHER)
+        return Label(GROUP_AGENTS, part)
+    return Label(GROUP_OTHER, part)
+
+
+def _plain(item: Item, manifest: Manifest) -> Label:
+    """The label of text with no Compass name, whose part is the kind of text
+    the item's name gives. Host text of an unlisted name is a notice."""
+    part = _PLAIN_PARTS.get(item.name)
+    if part is None:
+        part = NOTICES if item.how == "host" else OTHER
+    return _unnamed(item, manifest, part)
 
 
 def _skill(item: Item, manifest: Manifest) -> Optional[Label]:
@@ -309,7 +338,7 @@ def _agent_line(item: Item, manifest: Manifest) -> Optional[Label]:
 
 def _agent_prompt(item: Item, manifest: Manifest) -> Optional[Label]:
     if item.how == "rest":
-        return Label(GROUP_OTHER, OTHER)
+        return Label(GROUP_OTHER, SYSTEM_PROMPT)
     return _agent_line(item, manifest)
 
 
@@ -336,7 +365,7 @@ def _command(item: Item, manifest: Manifest) -> Optional[Label]:
         return Label(GROUP_COMPASS, "command " + name)
     if name:
         return Label(GROUP_OTHER, OWN)
-    return _unnamed(item, manifest)
+    return _unnamed(item, manifest, TOOL_RESULTS)
 
 
 def compass_command(command_line: str) -> str:
@@ -414,6 +443,25 @@ _HANDLERS = {
     "rule_file": _rule,
     "hook_text": _hook,
     "command_output": _command,
+}
+_PLAIN_PARTS = {
+    "tool result": TOOL_RESULTS,
+    "diagnostics": TOOL_RESULTS,
+    "file read": FILE_READS,
+    "file": FILE_READS,
+    "edited_text_file": FILE_READS,
+    "compact_file_reference": FILE_READS,
+    "message": YOUR_MESSAGES,
+    "command": YOUR_MESSAGES,
+    "queued_command": YOUR_MESSAGES,
+    "text": MODEL_OUTPUT,
+    "response": MODEL_OUTPUT,
+    "compaction summary": MODEL_OUTPUT,
+    "thinking": MODEL_THINKING,
+    "tool call": TOOL_CALLS,
+    "media": MEDIA,
+    "system prompt": SYSTEM_PROMPT,
+    "tool definitions": TOOL_DEFINITIONS,
 }
 _NAMED_KINDS = {"skill_list_line", "skill_body", "agent_list_line",
                 "agent_prompt", "rule_file", "hook_text"}
