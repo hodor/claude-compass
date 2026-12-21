@@ -16,7 +16,7 @@ it.
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Union
 
 import decklib
 import sessionslib
@@ -251,3 +251,62 @@ def check(page: Union[str, Path], words_file: Union[str, Path, None] = None,
     if report["read"]:
         _write_results(find_cold_read_file(page), results)
     return report
+
+
+def middle_score(scores: Sequence[int]) -> int:
+    """The middle of an odd number of runs of one card's score."""
+    ordered = sorted(scores)
+    return ordered[len(ordered) // 2]
+
+
+def cohen_kappa(passed: Sequence[bool], understood: Sequence[bool]) -> float:
+    """Cohen's kappa between the reader's pass and the human's yes; 0.0 when
+    chance agreement is already total."""
+    total = len(passed)
+    if total == 0 or total != len(understood):
+        raise ValueError("passes and answers must be two lists of one length")
+    observed = sum(p == u for p, u in zip(passed, understood)) / total
+    chance = (sum(passed) * sum(understood)
+              + (total - sum(passed)) * (total - sum(understood))) / total ** 2
+    if chance == 1.0:
+        return 0.0
+    return (observed - chance) / (1.0 - chance)
+
+
+def auc(scores: Sequence[float], understood: Sequence[bool]) -> Optional[float]:
+    """The chance that a card the human understood scores above one he did
+    not, a tie counting half; None when one kind of answer is missing."""
+    yes = [s for s, u in zip(scores, understood) if u]
+    no = [s for s, u in zip(scores, understood) if not u]
+    if not yes or not no:
+        return None
+    wins = sum((y > n) + 0.5 * (y == n) for y in yes for n in no)
+    return wins / (len(yes) * len(no))
+
+
+def agreement_by_mark(scores: Sequence[int], understood: Sequence[bool]
+                      ) -> Dict[int, Dict[str, Optional[float]]]:
+    """For each mark from 1 to `TOP_SCORE`, a card at or above it passes:
+    `{mark: {"kappa": ..., "auc": ..., "passed": n}}`, where `auc` is that of
+    the pass rule itself (the chance a card he understood passes and one he
+    did not fails, a tie counting half)."""
+    table = {}
+    for mark in range(1, TOP_SCORE + 1):
+        passed = [score >= mark for score in scores]
+        table[mark] = {"kappa": cohen_kappa(passed, understood),
+                       "auc": auc([int(p) for p in passed], understood),
+                       "passed": sum(passed)}
+    return table
+
+
+def choose_mark(table: Dict[int, Dict[str, Optional[float]]],
+                answers_yes: int, answers_no: int,
+                minimum_kappa: float = 0.6, minimum_each: int = 5
+                ) -> Optional[int]:
+    """The mark with the highest kappa, a tie going to the higher mark; None
+    when either kind of answer is under `minimum_each` or the best kappa is
+    under `minimum_kappa`."""
+    if min(answers_yes, answers_no) < minimum_each:
+        return None
+    best = max(table, key=lambda mark: (round(table[mark]["kappa"], 12), mark))
+    return best if table[best]["kappa"] >= minimum_kappa else None
