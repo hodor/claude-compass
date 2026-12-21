@@ -12,9 +12,11 @@ A part is one shipped thing: `skill build`, `agent builder`, `rule
 compass-pipeline`, `hook conventions`, `command review`. A name outside the
 shipped list gets the part `OWN` ("your own"). Text with no name gets a part
 for its kind: `TOOL_RESULTS`, `FILE_READS`, `YOUR_MESSAGES`, `MODEL_OUTPUT`,
-`MODEL_THINKING`, `TOOL_CALLS`, `MEDIA`, and for the text Claude Code supplies
-`SYSTEM_PROMPT`, `TOOL_DEFINITIONS` and `NOTICES`. `OTHER` holds text of no
-known kind.
+`MODEL_THINKING`, `TOOL_CALLS`, `MEDIA`, `AGENT_MESSAGES` (task notifications
+and messages from other agents or sessions, which arrive as turns of the
+conversation but are not the person's words), and for the text Claude Code
+supplies `SYSTEM_PROMPT`, `TOOL_DEFINITIONS` and `NOTICES`. `OTHER` holds text
+of no known kind.
 
 The kinds of `Item`, each with the fields `name` and `chars`:
 
@@ -34,8 +36,10 @@ The kinds of `Item`, each with the fields `name` and `chars`:
 - `other`: any other text; `how` is `host` for text Claude Code supplies. Its
   `name` is the kind of text: `tool result`, `file read`, `message`, `command`,
   `text`, `response`, `compaction summary`, `thinking`, `tool call`, `media`,
-  `system prompt`, `tool definitions`, the type of an attachment, or the
-  remainder of a host attachment (`instructions`, `listing`, `invoked skills`).
+  `system prompt`, `tool definitions`, `agent message`, `system message` (a
+  notice written into the conversation, with `how` of `host`), the type of an
+  attachment, or the remainder of a host attachment (`instructions`,
+  `listing`, `invoked skills`).
 
 `Item.agent` is the agent type of the session the item came from ("" for a main
 session). An unlabelled item in a session of a shipped agent type, or of the
@@ -65,6 +69,7 @@ OTHER = "other"
 TOOL_RESULTS = "tool results"
 FILE_READS = "file reads"
 YOUR_MESSAGES = "your messages"
+AGENT_MESSAGES = "task and agent messages"
 MODEL_OUTPUT = "the model's own output"
 MODEL_THINKING = "the model's thinking"
 TOOL_CALLS = "tool calls"
@@ -95,6 +100,7 @@ _WRAPPER_WORDS = {"nohup", "time", "exec", "sudo", "command", "env", "timeout"}
 _DURATION = re.compile(r"^[0-9.]+[smhd]?$")
 _HEREDOC = re.compile(r"^<<-?(\w*)$")
 _CLI_WORD = re.compile(r"^(?:(?:.*/)?cli/)?compass(?:\.cmd)?$")
+_REDIRECT = re.compile(r"^(?:\d*>>?|\d*<|&>>?)")
 
 _cache = {}  # type: Dict[str, Tuple[Tuple[int, int], Manifest]]
 
@@ -432,7 +438,20 @@ def _segment_command(words: List[str]) -> str:
         return ""
     if not _CLI_WORD.match(words[index].replace("\\", "/").lstrip("({$`")):
         return ""
-    return words[index + 1].strip("`)};")
+    name = _first_argument(words[index + 1:]).strip("`)};")
+    return "" if name.startswith("-") else name
+
+
+def _first_argument(words: List[str]) -> str:
+    """The first word that is not a redirection (`2>&1`, `>out`, `> out`), or
+    an empty string when there is none."""
+    index = 0
+    while index < len(words):
+        found = _REDIRECT.match(words[index])
+        if not found:
+            return words[index]
+        index += 1 if len(words[index]) > found.end() else 2
+    return ""
 
 
 _HANDLERS = {
@@ -454,6 +473,8 @@ _PLAIN_PARTS = {
     "message": YOUR_MESSAGES,
     "command": YOUR_MESSAGES,
     "queued_command": YOUR_MESSAGES,
+    "agent message": AGENT_MESSAGES,
+    "system message": NOTICES,
     "text": MODEL_OUTPUT,
     "response": MODEL_OUTPUT,
     "compaction summary": MODEL_OUTPUT,

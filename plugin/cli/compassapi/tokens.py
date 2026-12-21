@@ -138,6 +138,7 @@ MEDIA_CHARS = 6000
 SKILL_BODY_START = "Base directory for this skill"
 
 _COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
+_LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\-]*)[\s>]")
 _LISTED_NAME = re.compile(
     r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
 _SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
@@ -148,6 +149,20 @@ _LABEL_CACHE_LIMIT = 5000
 _WORK_ATTACHMENTS = frozenset((
     "queued_command", "edited_text_file", "file", "compact_file_reference",
     "diagnostics"))
+
+# A user turn is not always written by the person. These tags and openings
+# mark text written by another agent or session, or a notice Claude Code
+# writes into the conversation.
+_AGENT_TAGS = frozenset((
+    "task-notification", "teammate-message", "cross-session-message",
+    "agent-message"))
+_SYSTEM_TAGS = frozenset((
+    "system-reminder", "fork-boilerplate", "local-command-caveat"))
+_AGENT_OPENINGS = ("Another Claude session sent a message",
+                   "The coordinator sent a message")
+_SYSTEM_OPENINGS = ("[SYSTEM NOTIFICATION",)
+# The origins of a queued command that are agents, not the person.
+_AGENT_ORIGINS = frozenset(("task-notification", "peer", "coordinator"))
 
 _USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
                "cache_creation_input_tokens")
@@ -817,7 +832,8 @@ class _Scan:
             self.context.add("skill_body", name, len(text), how)
             self.pending = None
         else:
-            self.context.add("other", "message", len(text))
+            name, how = _written_by(text)
+            self.context.add("other", name, len(text), how)
 
     def _attachment(self, record: Dict[str, Any]) -> None:
         attachment = record.get("attachment")
@@ -845,6 +861,12 @@ class _Scan:
             self._invoked_skills(attachment, size)
         elif kind == "hook_additional_context":
             self.context.add("hook_text", _first_line(attachment.get("content")), size)
+        elif kind == "queued_command":
+            origin = attachment.get("origin")
+            origin = origin.get("kind") if isinstance(origin, dict) else None
+            self.context.add("other",
+                             "agent message" if origin in _AGENT_ORIGINS else kind,
+                             size)
         else:
             self.context.add("other", kind, size,
                              "" if kind in _WORK_ATTACHMENTS else "host")
@@ -881,6 +903,21 @@ class _Scan:
                              chars, "invoked_skills")
             used += chars
         self.context.add("other", "invoked skills", size - used, "host")
+
+
+def _written_by(text: str) -> Tuple[str, str]:
+    """The `(name, how)` of a message that is none of a command or a skill
+    body: `agent message` for text another agent or session wrote, `system
+    message` (host text) for a notice Claude Code wrote, `message` for
+    anything else, which is the person's own."""
+    opening = text.lstrip()
+    tag = _LEADING_TAG.match(text)
+    name = tag.group(1) if tag else ""
+    if name in _AGENT_TAGS or opening.startswith(_AGENT_OPENINGS):
+        return "agent message", ""
+    if name in _SYSTEM_TAGS or opening.startswith(_SYSTEM_OPENINGS):
+        return "system message", "host"
+    return "message", ""
 
 
 def _first_line(content: Any) -> str:
