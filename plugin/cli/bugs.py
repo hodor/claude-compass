@@ -5,6 +5,10 @@ A bug is recorded as one JSON file per fingerprint under
 sessions) collapses to one record with an occurrence count - that is the local
 half of "do not duplicate". The remote half (one GitHub issue per fingerprint)
 lives in the file-bugs command. `tmp/` is gitignored, so the queue is local.
+
+A record never holds an absolute path: `scrub` rewrites a path inside the
+plugin tree as `<plugin>/...` and every other path as `<path>`, so a record
+and the issue built from it carry no home directory or project location.
 """
 
 import datetime
@@ -13,6 +17,76 @@ import json
 import re
 import traceback as traceback_mod
 from pathlib import Path
+
+
+PLUGIN_PLACEHOLDER = "<plugin>"
+PATH_PLACEHOLDER = "<path>"
+
+# A path runs until white space, a quote or a bracket.
+_PATH_BODY = r"""[^\s"'<>|*?()\[\]{},;]"""
+_WINDOWS_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]" + _PATH_BODY + "*")
+_UNC_PATH = re.compile(r"(?<![A-Za-z0-9\\])\\\\[A-Za-z0-9_.$-]+[\\/]" + _PATH_BODY + "*")
+_TILDE_PATH = re.compile(r"(?<![A-Za-z0-9_.])~[\\/]" + _PATH_BODY + "*")
+_POSIX_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.:/<>~\\-])/(?:[A-Za-z0-9_.@+-]+/)+[A-Za-z0-9_.@+-]*")
+_QUOTED_FILE = re.compile(r'(File ")([^"]+)(")')
+_ABSOLUTE_START = re.compile(r"[A-Za-z]:[\\/]|[\\/]|~")
+
+
+def _root_forms(path):
+    """Regex sources matching `path` however a log spells it: as given, with
+    forward slashes, and in the Git Bash `/d/...` form of a drive path."""
+    text = str(path).rstrip("\\/")
+    if not text:
+        return []
+    forms = {text, text.replace("\\", "/")}
+    drive = re.match(r"([A-Za-z]):[\\/](.*)", text)
+    if drive:
+        forms.add("/" + drive.group(1).lower() + "/" + drive.group(2).replace("\\", "/"))
+    sources = []
+    for form in sorted(forms, key=len, reverse=True):
+        pieces = [re.escape(piece) for piece in re.split(r"[\\/]+", form)]
+        sources.append(r"[\\/]+".join(pieces))
+    return sources
+
+
+def _default_plugin_root():
+    return Path(__file__).resolve().parent.parent
+
+
+def scrub(text, plugin_root=None, home=None):
+    """`text` with every absolute path replaced. A path inside `plugin_root`
+    (default: the tree this module is installed in) becomes `<plugin>/...`
+    with forward slashes; the home directory and every other absolute path
+    (drive, Git Bash, POSIX, UNC or `~`) becomes `<path>`. A non-string gives
+    an empty string."""
+    if not isinstance(text, str):
+        return ""
+    root = _default_plugin_root() if plugin_root is None else Path(plugin_root)
+    base = Path.home() if home is None else Path(home)
+
+    def keep_rest(match):
+        return PLUGIN_PLACEHOLDER + match.group("rest").replace("\\", "/")
+
+    for source in _root_forms(root):
+        text = re.sub(
+            r"(?<![A-Za-z0-9])" + source + r"(?P<rest>(?:[\\/]" + _PATH_BODY + r"*)?)",
+            keep_rest, text, flags=re.IGNORECASE)
+    for source in _root_forms(base):
+        text = re.sub(
+            r"(?<![A-Za-z0-9])" + source + r"(?:[\\/]" + _PATH_BODY + r"*)?",
+            PATH_PLACEHOLDER, text, flags=re.IGNORECASE)
+
+    def quoted(match):
+        inner = match.group(2)
+        if not _ABSOLUTE_START.match(inner):
+            return match.group(0)
+        return match.group(1) + PATH_PLACEHOLDER + match.group(3)
+
+    text = _QUOTED_FILE.sub(quoted, text)
+    for pattern in (_WINDOWS_PATH, _UNC_PATH, _TILDE_PATH, _POSIX_PATH):
+        text = pattern.sub(PATH_PLACEHOLDER, text)
+    return text
 
 
 def _bugs_dir(vault_root):
@@ -37,6 +111,7 @@ def _write(path, record):
 def capture(vault_root, command, signature, detail, version=None):
     """Record a bug. `signature` drives the fingerprint (so duplicates merge);
     `detail` is the human-readable body (a message or a traceback)."""
+    command, signature, detail = scrub(command), scrub(signature), scrub(detail)
     directory = _bugs_dir(vault_root)
     directory.mkdir(parents=True, exist_ok=True)
     fp = fingerprint(command, signature)
