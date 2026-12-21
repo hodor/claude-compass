@@ -69,5 +69,43 @@ class HotPathCappedSetTests(unittest.TestCase):
         )
 
 
+class HotPathClaimsTests(unittest.TestCase):
+    """Adversarial themes: text that says spawned agents load the measured
+    files, when the measure reads files on disk and observes no session."""
+
+    def test_the_docstring_says_it_estimates_file_size_and_observes_no_session(self):
+        doc = " ".join((hot_path.__doc__ or "").lower().split())
+        self.assertIn("estimate", doc)
+        self.assertIn("not a measurement of any session", doc)
+
+    def test_the_docstring_does_not_claim_a_spawned_agent_loads_the_files(self):
+        doc = " ".join((hot_path.__doc__ or "").lower().split())
+        for claim in ("every spawned agent's", "spawned agent loads", "agents load"):
+            self.assertNotIn(claim, doc)
+
+    def test_the_command_list_line_says_estimate_not_load(self):
+        import maincli
+
+        line = dict(maincli.COMMAND_SPECS)["hot-path"].lower()
+        self.assertIn("estimat", line)
+        self.assertNotIn("load", line)
+
+    def test_the_run_output_keeps_its_first_line(self):
+        import io
+        from contextlib import redirect_stdout
+
+        root = make_vault(self)
+        (root / "index.md").write_text("a" * 400, encoding="utf-8")
+        old = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = str(root.parent)
+        self.addCleanup(
+            lambda: os.environ.__setitem__("CLAUDE_PROJECT_DIR", old)
+            if old is not None else os.environ.pop("CLAUDE_PROJECT_DIR", None))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            hot_path.run([])
+        self.assertTrue(out.getvalue().startswith("100 / 5000\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
