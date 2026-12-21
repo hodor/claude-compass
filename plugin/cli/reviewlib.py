@@ -2443,7 +2443,10 @@ def while_open(request_path):
         yield
 
 
-MACHINE_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "machine.js"
+# The state list ships in the review plugin folder of whichever host carries it; the one
+# `machine.js` under `plugin/*/compass-review/` is the table every part reads.
+MACHINE_FILE = next(iter(sorted(Path(__file__).resolve().parents[1].glob("*/compass-review/machine.js"))),
+                    Path(__file__).resolve().parent / "machine.js")
 _MACHINE_JSON = re.compile(r"// MACHINE begin\s*const MACHINE = (.*?);\s*// MACHINE end", re.DOTALL)
 
 
