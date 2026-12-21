@@ -124,7 +124,12 @@ handed on after it closes, by the next waiter.
   A note from which the human deleted messages carries `removed`, a list of
   `{"author", "at"}`, one per deleted message: a message it names is left out
   of the note's `messages` whenever the page's notes are merged in. A note with
-  no messages left is not open, as a note just drawn.
+  no messages left is not open, as a note just drawn. A verdict note (kind
+  `good`, `bad` or `research` on a whole card) carries `confidence`, `"sure"`,
+  `"maybe"`, `"guess"` or null, and `confidence_at`, the ISO time it was last
+  set or cleared; a confidence changed after the note's last message makes the
+  note open. A verdict note written with no `confidence` field holds its
+  confidence as human messages of those words, the latest one counting.
   `draft` is the text the human has typed and not yet sent, and `draft_note`
   the id of the note that draft replies to, absent for a draft of a new
   note. `status` is null or `{"state": "working"|"done", "text", "step",
@@ -2483,12 +2488,38 @@ def finish(request_path):
         return sorted(fresh + changed)
 
 
+CONFIDENCES = ("sure", "maybe", "guess")
+VERDICT_KINDS = ("good", "bad", "research")
+
+
+def note_confidence(note):
+    """The confidence of a verdict note: its `confidence` field, or, for a note
+    written with no such field, its latest human message that is a confidence
+    word. None when it has none."""
+    if not isinstance(note, dict):
+        return None
+    if "confidence" in note:
+        return note["confidence"] if note["confidence"] in CONFIDENCES else None
+    if note.get("kind") not in VERDICT_KINDS:
+        return None
+    words = [m["text"].strip().lower() for m in _messages_of(note)
+             if isinstance(m, dict) and m.get("author") == "human" and isinstance(m.get("text"), str)
+             and m["text"].strip().lower() in CONFIDENCES]
+    return words[-1] if words else None
+
+
 def is_open_note(note):
-    """Whether a note waits on Compass: neither resolved nor deleted, and its
-    last message is the human's."""
+    """Whether a note waits on Compass: neither resolved nor deleted, it has a
+    message, and its last message is the human's or its `confidence_at` is
+    later than that message."""
     messages = note.get("messages") if isinstance(note, dict) else None
-    return (isinstance(note, dict) and not note.get("resolved") and not note.get("deleted")
-            and bool(messages) and isinstance(messages[-1], dict) and messages[-1].get("author") == "human")
+    if not (isinstance(note, dict) and not note.get("resolved") and not note.get("deleted")
+            and bool(messages) and isinstance(messages[-1], dict)):
+        return False
+    if messages[-1].get("author") == "human":
+        return True
+    changed, last = _moment(note.get("confidence_at")), _moment(messages[-1].get("at"))
+    return changed is not None and last is not None and changed > last
 
 
 def shown_notes(body):

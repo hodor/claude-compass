@@ -6062,20 +6062,47 @@ describe("layer: a verdict on each card", () => {
     assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [false, true]);
   });
 
-  it("saves a confidence as a human message, keeps the earlier one when it changes, and ignores a repeat", () => {
-    /** Adversarial where: the confidence text is saved with another case or spacing, a changed confidence
-     *  edits the saved message (a saved message is never changed by the file's merge), a repeated press
-     *  adds a message, or the pressed state follows the first message instead of the latest. */
+  it("sets the confidence as a field of the note, changes it in place, clears it on a second press, and adds no message", () => {
+    /** Adversarial where: a confidence press adds a message to the thread, a change keeps the old word
+     *  pressed, a second press of the pressed word leaves it set or sets another, the cleared state is
+     *  not saved (so the file keeps the old word), or the time of the change is not after the seed. */
     const ctx = startLayer();
     markOf(ctx, "c1", "good").click();
+    const shown = () => ["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w)));
     sureOf(ctx, "c1", "sure").click();
-    sureOf(ctx, "c1", "sure").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"]]);
+    let note = liveNotes(ctx)[0];
+    assert.deepEqual(note.messages.map((m) => [m.author, m.text]), [["human", "good"]]);
+    assert.equal(note.confidence, "sure");
+    assert.ok(note.confidence_at > note.messages[0].at, "the change is stamped after the seed");
+    assert.deepEqual(shown(), [true, false, false]);
     sureOf(ctx, "c1", "maybe").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"], ["human", "maybe"]]);
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
-    const stamps = liveNotes(ctx)[0].messages.map((m) => m.at);
-    assert.ok(stamps[0] < stamps[1] && stamps[1] < stamps[2], "each later message has the later time");
+    note = liveNotes(ctx)[0];
+    assert.deepEqual([note.confidence, note.messages.length], ["maybe", 1]);
+    assert.deepEqual(shown(), [false, true, false]);
+    const before = note.confidence_at;
+    sureOf(ctx, "c1", "maybe").click();
+    note = liveNotes(ctx)[0];
+    assert.equal(note.confidence, null, "a press of the pressed word clears it");
+    assert.ok(note.confidence_at > before);
+    assert.deepEqual(shown(), [false, false, false]);
+    assert.equal(note.messages.length, 1);
+    const id = note.id;
+    assert.ok(!kit.descendants(ensureOpen(ctx, id)).some((e) => e.hasAttribute("data-author") && /sure|maybe|guess/.test(e.textContent)), "no confidence word in the thread");
+  });
+
+  it("hands a verdict whose confidence changed after Compass answered to Compass at the next Send", () => {
+    /** Adversarial where: a confidence change after a reply is lost to Compass because the last message
+     *  is Compass's, or a verdict note with no change since the reply is sent again. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    const id = liveNotes(ctx)[0].id;
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "compass", at: isoMicro(T0 + 500000), text: "noted" }] }] });
+    ctx.clock.set(T0 + 600000);
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0, "nothing changed since the reply");
+    sureOf(ctx, "c1", "guess").click();
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, [id]);
   });
 
   it("keeps a half-typed message in the note's thread when a confidence is pressed", () => {
@@ -6106,33 +6133,69 @@ describe("layer: a verdict on each card", () => {
     const again = liveNotes(ctx);
     assert.equal(again.length, 1);
     assert.notEqual(again[0].id, first);
-    assert.deepEqual(again[0].messages.map((m) => m.text), ["bad"], "no confidence is carried over");
+    assert.deepEqual(again[0].messages.map((m) => m.text), ["bad"]);
+    assert.equal(again[0].confidence, null, "no confidence is carried over");
   });
 
   it("restores the kind and the confidence from saved notes", () => {
-    /** Adversarial where: a reload shows no verdict, shows the kind without the confidence, shows the
-     *  first confidence instead of the latest, or counts a message from Compass as the reader's confidence. */
+    /** Adversarial where: a reload shows no verdict, shows the kind without the confidence, or shows a
+     *  cleared confidence as set. */
     const first = startLayer();
     markOf(first, "c1", "bad").click();
     sureOf(first, "c1", "sure").click();
     sureOf(first, "c1", "guess").click();
-    const saved = { notes: lastNotes(first) };
-    const reloaded = startLayer({ options: { saved } });
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(first) } } });
     assert.deepEqual([pressed(markOf(reloaded, "c1", "good")), pressed(markOf(reloaded, "c1", "bad"))], [false, true]);
     assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(reloaded, "c1", w))), [false, false, true]);
-    const noted = JSON.parse(JSON.stringify(saved));
-    noted.notes[0].messages.push({ author: "compass", at: isoMicro(T0 + 999000), text: "maybe" });
-    const withReply = startLayer({ options: { saved: noted } });
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(withReply, "c1", w))), [false, false, true], "Compass's word is not a confidence");
+    sureOf(first, "c1", "guess").click();
+    const cleared = startLayer({ options: { saved: { notes: lastNotes(first) } } });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(cleared, "c1", w))), [false, false, false]);
   });
 
-  it("follows a confidence that arrives from the service", () => {
-    /** Adversarial where: a reply merged into the note leaves the control showing the old confidence. */
+  it("reads a note saved with confidence messages: the latest is the confidence and none is shown as a comment", () => {
+    /** Adversarial where: an older notes file (each confidence a human message) loads with no confidence,
+     *  the first word instead of the latest, Compass's word as the reader's, the words left in the thread,
+     *  the words brought back by the next save, or a plain note's message "sure" taken as a confidence. */
+    const first = startLayer();
+    markOf(first, "c1", "bad").click();
+    const id = liveNotes(first)[0].id;
+    const old = clone(lastNotes(first));
+    const legacy = old.find((n) => n.id === id);
+    delete legacy.confidence;
+    delete legacy.confidence_at;
+    legacy.messages.push(
+      { author: "human", at: isoMicro(T0 + 100000), text: "sure" },
+      { author: "human", at: isoMicro(T0 + 200000), text: "a real comment" },
+      { author: "human", at: isoMicro(T0 + 300000), text: "Guess" },
+      { author: "compass", at: isoMicro(T0 + 400000), text: "maybe" });
+    const plain = { id: "n9", kind: "note", anchor: { card_id: "c1", card: "Latency budget", quote: "" }, resolved: false, deleted: false,
+      messages: [{ author: "human", at: isoMicro(T0 + 100000), text: "sure" }] };
+    const ctx = startLayer({ options: { saved: { notes: old.concat([plain]) } } });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, false, true]);
+    const texts = (nid) => kit.descendants(ensureOpen(ctx, nid)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(texts(id), ["bad", "a real comment", "maybe"]);
+    assert.deepEqual(texts("n9"), ["sure"], "a plain note keeps its message");
+    ctx.layer.say(id, "after reload");
+    const saved = savedNote(ctx, id);
+    assert.equal(saved.confidence, "guess");
+    assert.deepEqual(saved.messages.map((m) => m.text), ["bad", "a real comment", "maybe", "after reload"]);
+    assert.deepEqual(saved.removed.map((r) => r.at), [isoMicro(T0 + 100000), isoMicro(T0 + 300000)]);
+  });
+
+  it("follows a confidence that arrives from the service, and only a newer one", () => {
+    /** Adversarial where: a reply carrying a newer confidence leaves the control showing the old one, an
+     *  older copy takes back a newer press, or a human word in a reply to a new verdict note becomes a
+     *  confidence. */
     const ctx = startLayer();
     markOf(ctx, "c1", "good").click();
     const id = liveNotes(ctx)[0].id;
-    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "human", at: isoMicro(T0 + 500000), text: "maybe" }] }] });
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
+    const shown = () => ["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w)));
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [], confidence: "maybe", confidence_at: isoMicro(T0 + 500000) }] });
+    assert.deepEqual(shown(), [false, true, false]);
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [], confidence: "sure", confidence_at: isoMicro(T0 + 400000) }] });
+    assert.deepEqual(shown(), [false, true, false], "an older copy does not win");
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "human", at: isoMicro(T0 + 600000), text: "guess" }] }] });
+    assert.deepEqual(shown(), [false, true, false], "a typed word is a comment");
   });
 
   it("is switched off, and posts nothing, when the review is closed", () => {
@@ -6167,7 +6230,7 @@ describe("layer: a verdict on each card", () => {
     sureOf(ctx, "c1", "sure").click();
     markOf(ctx, "c2", "bad").click();
     sureOf(ctx, "c2", "maybe").click();
-    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text)]), [["c1", "good", ["good", "sure"]], ["c2", "bad", ["bad", "maybe"]]]);
+    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text), n.confidence]), [["c1", "good", ["good"], "sure"], ["c2", "bad", ["bad"], "maybe"]]);
     markOf(ctx, "c1", "good").click();
     assert.deepEqual(liveNotes(ctx).map((n) => n.anchor.card_id), ["c2"]);
     assert.deepEqual([pressed(markOf(ctx, "c2", "bad")), pressed(sureOf(ctx, "c2", "maybe"))], [true, true]);
@@ -6328,7 +6391,8 @@ describe("layer: a verdict press opens its note for a comment", () => {
     assert.equal(ctx.doc.activeElement, textareaOf(ctx, id), "a confidence press opens the note with the field focused");
     kit.type(textareaOf(ctx, id), "sure about it");
     buttonNamed(ctx, /^Add message$/, threadOf(ctx, id)).click();
-    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["good", "sure", "sure about it"]);
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["good", "sure about it"]);
+    assert.equal(live(ctx)[0].confidence, "sure");
   });
 
   it("keeps the confidence reading and the seed word when the verdict is changed", () => {

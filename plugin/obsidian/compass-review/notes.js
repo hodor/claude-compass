@@ -70,9 +70,15 @@
 // anchored to the whole card (no element, no quote, the whole-card share) whose kind is the
 // verdict. A press seeds the note with one human message holding the verdict word, so Compass
 // sees the verdict as an open note at once, and opens the note with its text field focused so a
-// comment can be typed; each confidence chosen is a human message holding that word, and the
-// latest one is the confidence. Pressing the active verdict again deletes the note. The control is read from the notes, so it
-// shows the saved state after a reload and after replies arrive, and is disabled when finished.
+// comment can be typed. The confidence is a field of the note, `confidence` (sure, maybe, guess or
+// null) with `confidence_at`, the time it was last set or cleared: pressing a word sets it and
+// shows it pressed, pressing the pressed word clears it, and neither adds a message. A note whose
+// confidence changed after its last message waits on Compass as one whose last message is the
+// human's. A verdict note saved with no `confidence` field holds its confidence as human messages
+// of the confidence words: on load the latest one is the confidence, and those messages go to
+// `removed` and are not shown. Pressing the active verdict again deletes the note. The control is
+// read from the notes, so it shows the saved state after a reload and after replies arrive, and is
+// disabled when finished.
 //
 // An open note panel is placed by placePanel, which keeps it inside the viewport and
 // off its own marker, the toolbar, the elements `options.avoid()` lists (boot lists the
@@ -116,7 +122,8 @@
 // the review, starts the tour only when it holds the first step, and hands Next or Back to the host
 // when the step they reach is on another document.
 //
-// A saved note is { id, kind, anchor, resolved, deleted, messages, removed? } with
+// A saved note is { id, kind, anchor, resolved, deleted, messages, removed?, confidence?,
+// confidence_at? } with
 // messages { author: "human" | "compass", at, text }. `removed` lists { author, at } of each
 // message the human deleted from the note: a message it names is left out of the note, also
 // when a reply or a saved copy still holds it. Colours come from the page's CSS variables.
@@ -520,7 +527,7 @@
   const CONFIDENCES = ["sure", "maybe", "guess"];
   const VERDICT_KINDS = ["good", "bad", "research"];
   const WHOLE_CARD = { x: 0, y: 0, w: 1, h: 1 };
-  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "removed", "proposal"];
+  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "removed", "confidence", "confidence_at", "proposal"];
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
   const MIN_DRAWN = 6;
@@ -926,6 +933,28 @@
     return Array.isArray(raw) && raw.every((d) => Number.isInteger(d) && d >= 0) ? raw.slice() : [];
   }
 
+  // Whether an anchor covers a whole card: no element, no quote, not placed by hand, the whole-card share.
+  function isWholeCardAnchor(a) {
+    const s = a.share;
+    return !nonEmptyString(a.element_id) && !a.quote && a.by_hand !== true &&
+      isObject(s) && s.x === WHOLE_CARD.x && s.y === WHOLE_CARD.y && s.w === WHOLE_CARD.w && s.h === WHOLE_CARD.h;
+  }
+
+  // A verdict note with no `confidence` field holds its confidence as human messages of the
+  // confidence words: the latest becomes the confidence and those messages move to `removed`.
+  function adoptConfidenceWords(n) {
+    if (n.confidenceKnown || !VERDICT_KINDS.includes(n.kind) || !nonEmptyString(n.anchor.card_id) || !isWholeCardAnchor(n.anchor)) return false;
+    const words = n.messages.filter((m) => m.author === "human" && CONFIDENCES.includes(m.text.trim().toLowerCase()));
+    if (words.length === 0) return false;
+    const last = words[words.length - 1];
+    n.confidence = last.text.trim().toLowerCase();
+    n.confidenceAt = last.at;
+    n.confidenceKnown = true;
+    n.messages = n.messages.filter((m) => !words.includes(m));
+    n.removed = n.removed.concat(words.map((m) => ({ author: m.author, at: m.at })));
+    return true;
+  }
+
   function normalizeNote(raw) {
     if (!isObject(raw) || !nonEmptyString(raw.id)) return null;
     const extra = {};
@@ -938,7 +967,7 @@
     const proposal = isObject(raw.proposal) && nonEmptyString(raw.proposal.card_id)
       ? { card_id: raw.proposal.card_id, at: typeof raw.proposal.at === "string" ? raw.proposal.at : null }
       : null;
-    return {
+    const note = {
       id: raw.id,
       kind: KINDS.includes(raw.kind) ? raw.kind : "note",
       anchor: isObject(raw.anchor) ? cloneData(raw.anchor) : {},
@@ -946,6 +975,9 @@
       deleted: raw.deleted === true,
       messages,
       removed,
+      confidence: CONFIDENCES.includes(raw.confidence) ? raw.confidence : null,
+      confidenceAt: nonEmptyString(raw.confidence_at) ? raw.confidence_at : null,
+      confidenceKnown: Object.prototype.hasOwnProperty.call(raw, "confidence"),
       stray,
       floor: latestStamp(messages),
       proposal,
@@ -956,6 +988,10 @@
       view: null,
       suppressClick: false,
     };
+    adoptConfidenceWords(note);
+    const stamp = parseStamp(note.confidenceAt);
+    if (Number.isFinite(stamp) && stamp > note.floor) note.floor = stamp;
+    return note;
   }
 
   function mount(options) {
@@ -1509,6 +1545,10 @@
         messages: n.messages.map((m) => ({ ...m })).concat(n.stray.map(cloneData)),
       };
       if (n.removed.length) out.removed = n.removed.map((r) => ({ author: r.author, at: r.at }));
+      if (n.confidenceKnown) {
+        out.confidence = n.confidence;
+        out.confidence_at = n.confidenceAt;
+      }
       if (n.proposal) out.proposal = { card_id: n.proposal.card_id, at: n.proposal.at };
       return out;
     }
@@ -2401,13 +2441,9 @@
 
     // ---- a verdict on a whole card ----
     // A card's verdict is the live note anchored to the whole card (no element, no quote, the
-    // whole-card share); its kind is the verdict and its latest message that is a confidence
-    // word is the confidence.
+    // whole-card share); its kind is the verdict and its `confidence` field the confidence.
     function isVerdictNote(n, cardId) {
-      const a = n.anchor;
-      const s = a.share;
-      return a.card_id === cardId && !nonEmptyString(a.element_id) && !a.quote && a.by_hand !== true &&
-        isObject(s) && s.x === WHOLE_CARD.x && s.y === WHOLE_CARD.y && s.w === WHOLE_CARD.w && s.h === WHOLE_CARD.h;
+      return n.anchor.card_id === cardId && isWholeCardAnchor(n.anchor);
     }
 
     function isVerdict(n) {
@@ -2420,12 +2456,7 @@
     }
 
     function confidenceOf(n) {
-      for (let i = n.messages.length - 1; i >= 0; i--) {
-        const m = n.messages[i];
-        const word = m.author === "human" ? m.text.trim().toLowerCase() : "";
-        if (CONFIDENCES.includes(word)) return word;
-      }
-      return null;
+      return n.confidence;
     }
 
     // Whether the note's only message is the word its verdict press seeded it with.
@@ -2447,7 +2478,7 @@
       }
       const target = cardEntry(measurePage(), cardId);
       if (!target) return;
-      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [] });
+      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [], confidence: null });
       n.messages = [{ author: "human", at: stampFor(n), text: VERDICT_WORD[kind] }];
       n.view = buildView(n);
       notes.push(n);
@@ -2457,12 +2488,14 @@
       commit();
     }
 
-    // A changed confidence is a new message, so the earlier one stays in the note.
+    // Sets the verdict's confidence to `word`, or clears it when `word` is the confidence it has,
+    // and opens the note with its text field focused. The thread gets no message.
     function setConfidence(cardId, word) {
       const n = verdictNoteOf(cardId);
-      if (finished || !n || !CONFIDENCES.includes(word) || confidenceOf(n) === word) return;
-      n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text: word }]);
-      renderMessages(n);
+      if (finished || !n || !CONFIDENCES.includes(word)) return;
+      n.confidence = n.confidence === word ? null : word;
+      n.confidenceAt = stampFor(n);
+      n.confidenceKnown = true;
       openNote(n, true);
       commit();
       startTourIfReady();
@@ -2614,8 +2647,14 @@
     }
 
     // ---- Send to Compass ----
+    // Notes that wait on Compass: not resolved, with a message, and either their last message is the
+    // human's or their confidence changed after it.
     function openNotes() {
-      return live().filter((n) => !n.resolved && n.messages.length > 0 && n.messages[n.messages.length - 1].author === "human");
+      return live().filter((n) => {
+        if (n.resolved || n.messages.length === 0) return false;
+        const last = n.messages[n.messages.length - 1];
+        return last.author === "human" || parseStamp(n.confidenceAt) > parseStamp(last.at);
+      });
     }
 
     // The answers as last sent: { id: [choice, text] } as JSON, null before the first send of this page.
@@ -2845,8 +2884,18 @@
       const n = isObject(entry) ? find(entry.id) : null;
       if (!n || !Array.isArray(entry.messages)) return false;
       const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
+      const confidence = Object.prototype.hasOwnProperty.call(entry, "confidence") ? entry.confidence : undefined;
+      if ((confidence === null || CONFIDENCES.includes(confidence)) && nonEmptyString(entry.confidence_at) &&
+          (n.confidenceAt === null || parseStamp(entry.confidence_at) > parseStamp(n.confidenceAt))) {
+        n.confidence = confidence;
+        n.confidenceAt = entry.confidence_at;
+        n.confidenceKnown = true;
+        const stamp = parseStamp(entry.confidence_at);
+        if (Number.isFinite(stamp)) n.floor = Math.max(n.floor, stamp);
+      }
       if (merged.added.length > 0) {
         n.messages = merged.messages;
+        adoptConfidenceWords(n);
         n.floor = Math.max(n.floor, latestStamp(merged.added));
         if (!n.deleted && !threadShown(n) && merged.added.some((m) => m.author !== "human")) n.unread = true;
         if (!n.deleted) renderMessages(n);

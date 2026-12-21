@@ -97,8 +97,9 @@ Notes travel through the files beside the request (the shapes are in
 `reviewlib`). A waiter that finds a send (`<id>.send.<n>.json`) whose
 document's notes file is whole hands it on and ends, the review staying open:
 `sent <id> <n>: <file>: <N> open notes`, then per open note a line
-`note <note-id> <kind> card "<card title>": "<quoted text>"` and an indented
-line with the note's last message; then, when answers changed since the previous
+`note <note-id> <kind> card "<card title>": "<quoted text>"` (a verdict note
+with a confidence has it after the kind: `note n3 good (sure) card ...`) and an
+indented line with the note's last message; then, when answers changed since the previous
 send, one block: `answers <id> send <n>: <K> changed of <M>` and a line
 `<answer-id> <choice|-> <JSON string>` for each changed answer in page order
 (a verdict prints the block `answers <id> verdict: <M> of <M>` with every
@@ -526,9 +527,13 @@ def _print_document(rel, path, newline):
 
 
 def _note_line(note):
+    """`note <id> <kind> card "<card>": "<quote>"`; a note with a confidence
+    has it after the kind, in brackets: `note n3 good (sure) card ...`."""
     anchor = note.get("anchor") if isinstance(note.get("anchor"), dict) else {}
+    confidence = reviewlib.note_confidence(note)
     return (f'note {_one_line(note.get("id", ""))} {_one_line(note.get("kind", ""))} '
-            f'card "{_one_line(anchor.get("card", ""))}": "{_one_line(anchor.get("quote", ""))}"')
+            + (f"({confidence}) " if confidence else "")
+            + f'card "{_one_line(anchor.get("card", ""))}": "{_one_line(anchor.get("quote", ""))}"')
 
 
 def _last_message(note):

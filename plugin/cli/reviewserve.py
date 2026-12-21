@@ -388,17 +388,26 @@ def message_key(message):
     return json.dumps(message, sort_keys=True, default=str)
 
 
+def note_keys(note):
+    """The keys of what a note holds that a page must be told of: one per
+    message, and one for its confidence as last set or cleared."""
+    messages = note.get("messages") if isinstance(note.get("messages"), list) else []
+    keys = {message_key(m) for m in messages}
+    if "confidence" in note:
+        keys.add(json.dumps(["confidence", note.get("confidence"), note.get("confidence_at")], default=str))
+    return keys
+
+
 def remember_notes(known, notes):
-    """Add each note's message keys to `known`, `{note id: {message key}}`."""
+    """Add each note's keys (`note_keys`) to `known`, `{note id: {key}}`."""
     for note in notes:
         if isinstance(note, dict) and isinstance(note.get("id"), str):
-            messages = note.get("messages") if isinstance(note.get("messages"), list) else []
-            known.setdefault(note["id"], set()).update(message_key(m) for m in messages)
+            known.setdefault(note["id"], set()).update(note_keys(note))
 
 
 def holds_more(notes, knowns):
-    """Whether `notes` holds a note, or a message of one, that none of the
-    `knowns` maps has."""
+    """Whether `notes` holds a note, or a message or confidence of one, that
+    none of the `knowns` maps has."""
     for note in notes:
         if not isinstance(note, dict):
             continue
@@ -410,8 +419,7 @@ def holds_more(notes, knowns):
                 held |= known[note["id"]]
         if not found:
             return True
-        messages = note.get("messages") if isinstance(note.get("messages"), list) else []
-        if any(message_key(m) not in held for m in messages):
+        if any(key not in held for key in note_keys(note)):
             return True
     return False
 
