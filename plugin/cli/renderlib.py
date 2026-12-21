@@ -20,6 +20,8 @@ and `last_lines`.
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -49,7 +51,7 @@ def find_compass_home():
     return Path(configured) if configured else Path.home() / ".compass"
 
 
-def _positive_int(value):
+def _is_positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
@@ -67,7 +69,7 @@ def load_settings(home=None):
     if not isinstance(data, dict):
         return settings
     for key in SETTINGS_KEYS:
-        if _positive_int(data.get(key)):
+        if _is_positive_int(data.get(key)):
             settings[key] = data[key]
     return settings
 
@@ -134,7 +136,7 @@ class _WindowsJob:
             self.handle = None
 
 
-def _popen_options():
+def _build_popen_options():
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {"start_new_session": True}
@@ -150,8 +152,6 @@ def _end_tree(process, job):
                 check=False,
             )
     else:
-        import signal
-
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
@@ -169,12 +169,16 @@ def _decode(data):
 def run_process(argv, timeout):
     """Run `argv` with standard input closed and `timeout` seconds to finish.
     A command that cannot start comes back as exit status 1 with the
-    operating system's message as its output."""
+    operating system's message as its output. The program name is looked up on
+    PATH first, so a Windows `.cmd` shim such as `npx` starts like any other
+    program."""
+    resolved = shutil.which(argv[0]) if argv else None
+    command = [resolved, *argv[1:]] if resolved else list(argv)
     try:
         process = subprocess.Popen(
-            argv,
+            command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            **_popen_options(),
+            **_build_popen_options(),
         )
     except OSError as exc:
         return ProcessResult(1, f"{type(exc).__name__}: {exc}\n")

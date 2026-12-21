@@ -471,6 +471,30 @@ def test_render_help_exits_0():
     assert "render run" in done.stdout
 
 
+def test_help_flags_after_the_separator_belong_to_the_command(home):
+    runner = FakeRunner("", 0)
+    assert run_render(["run", "--", "marp", "--help", "-h"], runner) == 0
+    assert runner.calls[0][0] == ["marp", "--help", "-h"]
+
+
+def test_help_before_the_separator_prints_usage_without_running(home, capsys):
+    runner = FakeRunner("", 0)
+    assert run_render(["run", "--help", "--", "marp"], runner) == 0
+    assert runner.calls == []
+    assert "render run" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a .cmd shim is a Windows file kind")
+def test_a_cmd_shim_on_path_starts_by_its_bare_name(tmp_path, monkeypatch):
+    shim_folder = tmp_path / "shims"
+    shim_folder.mkdir()
+    (shim_folder / "shimtool.cmd").write_text("@echo shim ran\r\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(shim_folder) + os.pathsep + os.environ["PATH"])
+    result = renderlib.run_process(["shimtool"], 60)
+    assert result.returncode == 0
+    assert "shim ran" in result.output
+
+
 def test_entry_point_reports_the_cause_line(home):
     env = dict(os.environ, COMPASS_HOME=str(home))
     done = subprocess.run(

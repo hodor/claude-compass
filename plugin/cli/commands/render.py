@@ -11,7 +11,7 @@ import sys
 
 import renderlib
 
-USAGE = """\
+HELP = """\
 usage: compass render <subcommand>
 
   render run [--timeout S] [--lines N] [--out FILE] -- <command...>
@@ -60,7 +60,7 @@ def _parse_run(args):
     return flags, command
 
 
-def _whole_number(name, text):
+def _parse_whole_number(name, text):
     try:
         number = int(text)
     except ValueError:
@@ -70,7 +70,7 @@ def _whole_number(name, text):
     return number
 
 
-def _exit_code(status):
+def _map_exit_status(status):
     """The code `render run` returns for a command's exit status: 2 and a
     negative status (a signal) become 1, since no command exits 2."""
     return 1 if status == 2 or status < 0 else status
@@ -87,7 +87,7 @@ def _report_failure(result, lines, timeout):
         out.write(f"timed out after {timeout} seconds; the command and everything it started were ended\n")
         return 1
     out.write(f"exit code: {result.returncode}\n")
-    return _exit_code(result.returncode)
+    return _map_exit_status(result.returncode)
 
 
 def _report_success(out_file):
@@ -111,9 +111,9 @@ def _run_run(args, runner):
         timeout = settings["timeout_seconds"]
         lines = settings["last_lines"]
         if "--timeout" in flags:
-            timeout = _whole_number("--timeout", flags["--timeout"])
+            timeout = _parse_whole_number("--timeout", flags["--timeout"])
         if "--lines" in flags:
-            lines = _whole_number("--lines", flags["--lines"])
+            lines = _parse_whole_number("--lines", flags["--lines"])
     except ValueError as exc:
         return _fail(str(exc))
     result = (runner or renderlib.run_process)(command, timeout)
@@ -124,8 +124,13 @@ def _run_run(args, runner):
 
 def run(args, runner=None):
     """Entry point. `runner(argv, timeout)` returns a `renderlib.ProcessResult`
-    and defaults to `renderlib.run_process`."""
+    and defaults to `renderlib.run_process`. The command a `--` introduces is
+    never read as help."""
+    before_command = args[:args.index("--")] if "--" in args else args
+    if any(arg in ("-h", "--help") for arg in before_command):
+        sys.stdout.write(HELP)
+        return 0
     if args and args[0] == "run":
         return _run_run(args[1:], runner)
-    sys.stderr.write(USAGE)
+    sys.stderr.write(HELP)
     return 1
