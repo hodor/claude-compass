@@ -2024,6 +2024,13 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
         attrs.append('data-mark="%s"' % mark)
     parts = ["<article %s>" % " ".join(attrs),
              "<h2>%s</h2>" % html.escape(card["headline"])]
+    if card.get("options"):
+        parts.append(_render_options(card))
+    elif card["part"] == "question":
+        parts.append(_render_answer(
+            card["id"], card["headline"], "Your answer",
+            card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES,
+            card.get("recommended")))
     if (card.get("picture") or "").strip():
         parts.append('<div class="picture">%s</div>' % card["picture"].strip())
     parts.append('<div class="body">')
@@ -2050,13 +2057,6 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
                     _guess_answer_id(card["id"], guess_number),
                     guesses[index], "Is this right?", GUESS_CHOICES,
                     GUESS_CHOICES, GUESS_RECOMMENDED))
-    if card.get("options"):
-        parts.append(_render_options(card))
-    elif card["part"] == "question":
-        parts.append(_render_answer(
-            card["id"], card["headline"], "Your answer",
-            card.get("choices") or QUESTION_CHOICES, QUESTION_CHOICES,
-            card.get("recommended")))
     sources = card.get("sources") or []
     if sources:
         parts.append('<p class="src-title">Source</p><ul class="sources">')

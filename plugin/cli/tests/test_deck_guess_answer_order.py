@@ -52,3 +52,29 @@ def test_no_piece_is_an_empty_paragraph():
     page = decklib._render_card(_card(text), "rec", "abc", None)
     assert "<p></p>" not in page
     assert _order(page) == ["guess", "c1.g1", "guess", "c1.g2"]
+
+
+def test_a_question_card_shows_its_answer_right_after_the_question():
+    card = {"id": "q1", "part": "question",
+            "headline": "Which bed gets the tomatoes?",
+            "picture": "<svg><rect/><rect/><rect/></svg>",
+            "text": ["North: more sun.", "South: near the tap.",
+                     "Nobody measured the shade [guess: south is shadier]"],
+            "choices": ["North", "South"], "recommended": "North"}
+    page = decklib._render_card(card, "rec", "abc", None)
+    question_end = page.index("</h2>")
+    answer = page.index('data-answer-id="q1"')
+    assert question_end < answer < page.index('class="picture"')
+    assert answer < page.index("North: more sun.")
+    assert page.index('data-answer-id="q1"') < page.index('data-answer-id="q1.g1"')
+    assert page.count('data-answer-id="q1"') == 1
+
+
+def test_an_options_card_shows_its_pick_right_after_the_question():
+    card = {"id": "q2", "part": "question", "headline": "Which layout?",
+            "text": ["Two layouts were drawn."],
+            "options": [{"id": "flat", "kind": "text", "text": "Flat"},
+                        {"id": "raised", "kind": "text", "text": "Raised"}]}
+    page = decklib._render_card(card, "rec", "abc", None)
+    assert page.index("</h2>") < page.index('data-answer-id="q2"') < page.index(
+        "Two layouts were drawn.")
