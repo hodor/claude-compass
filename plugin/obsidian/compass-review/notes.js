@@ -70,9 +70,15 @@
 // anchored to the whole card (no element, no quote, the whole-card share) whose kind is the
 // verdict. A press seeds the note with one human message holding the verdict word, so Compass
 // sees the verdict as an open note at once, and opens the note with its text field focused so a
-// comment can be typed; each confidence chosen is a human message holding that word, and the
-// latest one is the confidence. Pressing the active verdict again deletes the note. The control is read from the notes, so it
-// shows the saved state after a reload and after replies arrive, and is disabled when finished.
+// comment can be typed. The confidence is a field of the note, `confidence` (sure, maybe, guess or
+// null) with `confidence_at`, the time it was last set or cleared: pressing a word sets it and
+// shows it pressed, pressing the pressed word clears it, and neither adds a message. A note whose
+// confidence changed after its last message waits on Compass as one whose last message is the
+// human's. A verdict note saved with no `confidence` field holds its confidence as human messages
+// of the confidence words: on load the latest one is the confidence, and those messages go to
+// `removed` and are not shown. Pressing the active verdict again deletes the note. The control is
+// read from the notes, so it shows the saved state after a reload and after replies arrive, and is
+// disabled when finished.
 //
 // An open note panel is placed by placePanel, which keeps it inside the viewport and
 // off its own marker, the toolbar, the elements `options.avoid()` lists (boot lists the
@@ -116,9 +122,15 @@
 // the review, starts the tour only when it holds the first step, and hands Next or Back to the host
 // when the step they reach is on another document.
 //
-// A saved note is { id, kind, anchor, resolved, deleted, messages } with
-// messages { author: "human" | "compass", at, text }. Colours come from the
-// page's CSS variables.
+// A saved note is { id, kind, anchor, resolved, deleted, messages, removed?, confidence?,
+// confidence_at? } with
+// messages { author: "human" | "compass", at, text }. `removed` lists { author, at } of each
+// message the human deleted from the note: a message it names is left out of the note, also
+// when a reply or a saved copy still holds it. Colours come from the page's CSS variables.
+//
+// Each message of the human in an open thread has a Delete button ("Delete this message"):
+// it takes that message out of the note and saves; the note stays. A note left with no message
+// is like a newly drawn one: Send leaves it out. Messages from Compass have no Delete button.
 
 (function (root, factory) {
   const api = factory();
@@ -515,7 +527,7 @@
   const CONFIDENCES = ["sure", "maybe", "guess"];
   const VERDICT_KINDS = ["good", "bad", "research"];
   const WHOLE_CARD = { x: 0, y: 0, w: 1, h: 1 };
-  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "proposal"];
+  const NOTE_FIELDS = ["id", "kind", "anchor", "resolved", "deleted", "messages", "removed", "confidence", "confidence_at", "proposal"];
   // Where a note with no recorded area sits on its card, as fractions of the card.
   const DEFAULT_SHARE = { x: 0.02, y: 0.02, w: 0.3, h: 0.08 };
   const MIN_DRAWN = 6;
@@ -655,7 +667,9 @@
     ".cn-composer{flex:none;position:sticky;bottom:0;display:flex;flex-direction:column;gap:8px;background:var(--cn-bg2)}",
     ".cn-msg{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-line);background:var(--cn-bg)}",
     ".cn-msg[data-author=compass]{border-left:3px solid var(--cn-accent)}",
-    ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted)}",
+    ".cn-who{font-size:12px;font-weight:600;color:var(--cn-muted);display:flex;align-items:center;gap:8px}",
+    ".cn-msg-delete{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font:inherit;font-size:12px;font-weight:400;color:var(--cn-muted);background:transparent;border:1px solid var(--cn-line);border-radius:6px;padding:0 6px;cursor:pointer}",
+    ".cn-msg-delete:hover,.cn-msg-delete:focus-visible{color:var(--cn-fg);border-color:var(--cn-fg)}",
     ".cn-text{white-space:pre-wrap;overflow-wrap:anywhere}",
     ".cn-callout,.cn-proposal{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-accent);background:var(--cn-bg)}",
     ".cn-thread textarea{width:100%;font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-line);border-radius:6px;padding:6px 8px;resize:vertical}",
@@ -746,12 +760,19 @@
   }
 
   // ---- message stamps: `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, sortable as text ----
+  // Microseconds since the epoch of an ISO time; a time with no zone is UTC, and a zone offset
+  // (`+02:00`, `-0500`, `Z`) is applied, so times written in different zones order by the moment.
   function parseStamp(text) {
-    const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?/.exec(String(text));
+    const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?\s*(Z|z|[+-]\d{2}(?::?\d{2})?)?$/.exec(String(text).trim());
     if (!m) return NaN;
-    const base = Date.parse(`${m[1]}Z`);
+    const base = Date.parse(`${m[1]}T${m[2].length === 5 ? `${m[2]}:00` : m[2]}Z`);
     if (!Number.isFinite(base)) return NaN;
-    return base * 1000 + Number((m[2] || "").padEnd(6, "0"));
+    let offset = 0;
+    if (m[4] && m[4] !== "Z" && m[4] !== "z") {
+      const z = /^([+-])(\d{2}):?(\d{2})?$/.exec(m[4]);
+      offset = (z[1] === "-" ? -1 : 1) * (Number(z[2]) * 60 + Number(z[3] || 0)) * 60000;
+    }
+    return (base - offset) * 1000 + Number((m[3] || "").slice(0, 6).padEnd(6, "0"));
   }
 
   function formatStamp(micro) {
@@ -803,9 +824,17 @@
     return `${m.author}|${m.at}`;
   }
 
-  // The union of two message lists keyed by author and time, in time order.
-  function unionMessages(current, incoming) {
+  // The { author, at } entries of a note's `removed` list that are well formed.
+  function cleanRemoved(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((r) => isObject(r) && nonEmptyString(r.author) && nonEmptyString(r.at)).map((r) => ({ author: r.author, at: r.at }));
+  }
+
+  // The union of two message lists keyed by author and time, in time order. A
+  // message whose key is in `removed` is not added.
+  function unionMessages(current, incoming, removed) {
     const seen = new Set(current.map(messageKey));
+    if (removed) for (const key of removed) seen.add(key);
     const added = [];
     for (const raw of incoming) {
       const m = cleanMessage(raw);
@@ -911,23 +940,51 @@
     return Array.isArray(raw) && raw.every((d) => Number.isInteger(d) && d >= 0) ? raw.slice() : [];
   }
 
+  // Whether an anchor covers a whole card: no element, no quote, not placed by hand, the whole-card share.
+  function isWholeCardAnchor(a) {
+    const s = a.share;
+    return !nonEmptyString(a.element_id) && !a.quote && a.by_hand !== true &&
+      isObject(s) && s.x === WHOLE_CARD.x && s.y === WHOLE_CARD.y && s.w === WHOLE_CARD.w && s.h === WHOLE_CARD.h;
+  }
+
+  // A verdict note with no `confidence` field holds its confidence as human messages of the
+  // confidence words: the latest becomes the confidence and those messages move to `removed`.
+  function adoptConfidenceWords(n) {
+    if (n.confidenceKnown || !VERDICT_KINDS.includes(n.kind) || !nonEmptyString(n.anchor.card_id) || !isWholeCardAnchor(n.anchor)) return false;
+    const words = n.messages.filter((m) => m.author === "human" && CONFIDENCES.includes(m.text.trim().toLowerCase()));
+    if (words.length === 0) return false;
+    const last = words[words.length - 1];
+    n.confidence = last.text.trim().toLowerCase();
+    n.confidenceAt = last.at;
+    n.confidenceKnown = true;
+    n.messages = n.messages.filter((m) => !words.includes(m));
+    n.removed = n.removed.concat(words.map((m) => ({ author: m.author, at: m.at })));
+    return true;
+  }
+
   function normalizeNote(raw) {
     if (!isObject(raw) || !nonEmptyString(raw.id)) return null;
     const extra = {};
     for (const key of Object.keys(raw)) if (!NOTE_FIELDS.includes(key)) extra[key] = cloneData(raw[key]);
     const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
-    const messages = rawMessages.map(cleanMessage).filter(Boolean).sort(compareMessages);
+    const removed = cleanRemoved(raw.removed);
+    const gone = new Set(removed.map(messageKey));
+    const messages = rawMessages.map(cleanMessage).filter((m) => m && !gone.has(messageKey(m))).sort(compareMessages);
     const stray = rawMessages.filter((m) => m !== undefined && cleanMessage(m) === null).map(cloneData);
     const proposal = isObject(raw.proposal) && nonEmptyString(raw.proposal.card_id)
       ? { card_id: raw.proposal.card_id, at: typeof raw.proposal.at === "string" ? raw.proposal.at : null }
       : null;
-    return {
+    const note = {
       id: raw.id,
       kind: KINDS.includes(raw.kind) ? raw.kind : "note",
       anchor: isObject(raw.anchor) ? cloneData(raw.anchor) : {},
       resolved: raw.resolved === true,
       deleted: raw.deleted === true,
       messages,
+      removed,
+      confidence: CONFIDENCES.includes(raw.confidence) ? raw.confidence : null,
+      confidenceAt: nonEmptyString(raw.confidence_at) ? raw.confidence_at : null,
+      confidenceKnown: Object.prototype.hasOwnProperty.call(raw, "confidence"),
       stray,
       floor: latestStamp(messages),
       proposal,
@@ -938,6 +995,10 @@
       view: null,
       suppressClick: false,
     };
+    adoptConfidenceWords(note);
+    const stamp = parseStamp(note.confidenceAt);
+    if (Number.isFinite(stamp) && stamp > note.floor) note.floor = stamp;
+    return note;
   }
 
   function mount(options) {
@@ -1490,6 +1551,11 @@
         deleted: n.deleted,
         messages: n.messages.map((m) => ({ ...m })).concat(n.stray.map(cloneData)),
       };
+      if (n.removed.length) out.removed = n.removed.map((r) => ({ author: r.author, at: r.at }));
+      if (n.confidenceKnown) {
+        out.confidence = n.confidence;
+        out.confidence_at = n.confidenceAt;
+      }
       if (n.proposal) out.proposal = { card_id: n.proposal.card_id, at: n.proposal.at };
       return out;
     }
@@ -1751,7 +1817,7 @@
     }
 
     function refreshView() {
-      const list = live();
+      const list = inDocumentOrder();
       let ctx = null;
       for (let i = 0; i < list.length; i++) {
         const n = list[i];
@@ -1798,6 +1864,9 @@
         v.proposal.hidden = !target;
         if (target) v.proposalText.textContent = `Compass proposes moving this note to the card "${target.card.title}".`;
       }
+      keepOrder(marksEl, list.map((n) => n.view.mark));
+      keepOrder(tray, list.map((n) => n.view.mark));
+      keepOrder(threadsEl, list.map((n) => n.view.thread));
       syncVerdicts();
       if (selecting) showOutline();
       marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
@@ -1840,14 +1909,35 @@
       return { top: hit.slide.cards.indexOf(hit.card) * 1e6 + share.y, left: share.x };
     }
 
-    function listedNotes() {
+    // The live notes in document order: by slide, then the top of the mark, then its left; a note
+    // with no place on the page comes after every placed one. Notes at one spot keep the order they
+    // were made in. Every list of notes (numbers, threads, marks, the notes list, Send) uses it, so
+    // a reply, a reload or a send never reorders them.
+    function inDocumentOrder() {
       const entries = live().map((n, i) => {
         const at = placedBox(n) ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
         const { top, left } = markPosition(n);
-        return { n, num: i + 1, slideAt: at < 0 ? Infinity : at, top, left };
+        return { n, made: i, slideAt: at < 0 ? Infinity : at, top, left };
       });
       const before = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
-      return entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.num - b.num);
+      entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.made - b.made);
+      return entries.map((e) => e.n);
+    }
+
+    function listedNotes() {
+      return inDocumentOrder().map((n, i) => ({ n, num: i + 1 }));
+    }
+
+    // Puts the children of `parent` that are among `elements` in the order of `elements`, after
+    // its other children; nothing moves when they are in order. Focus inside a moved element is
+    // given back to it.
+    function keepOrder(parent, elements) {
+      const mine = elements.filter((e) => e.parentNode === parent);
+      const current = Array.from(parent.children).filter((e) => mine.includes(e));
+      if (current.every((e, i) => e === mine[i])) return;
+      const active = doc.activeElement;
+      for (const e of mine) parent.appendChild(e);
+      if (active && doc.activeElement !== active && typeof active.focus === "function" && mine.some((e) => e.contains(active))) active.focus();
     }
 
     function buildRow(n) {
@@ -2084,10 +2174,20 @@
       return sendPending || (!!status && status.state === "working");
     }
 
-    function messageRow(m) {
+    function messageRow(n, m) {
       const row = el("div", "cn-msg");
       row.setAttribute("data-author", m.author);
-      row.appendChild(el("div", "cn-who", authorLabel(m.author)));
+      const who = el("div", "cn-who");
+      who.appendChild(el("span", "", authorLabel(m.author)));
+      if (m.author === "human") {
+        const remove = button("", () => deleteMessage(n, m), "cn-msg-delete");
+        for (const part of withIcon("delete", "Delete")) remove.appendChild(part);
+        remove.setAttribute("aria-label", "Delete this message");
+        remove.setAttribute("title", "Delete this message");
+        remove.disabled = finished;
+        who.appendChild(remove);
+      }
+      row.appendChild(who);
       row.appendChild(el("div", "cn-text", m.text));
       return row;
     }
@@ -2099,12 +2199,12 @@
       const shown = v.shown;
       const unchanged = shown.length <= n.messages.length && shown.every((m, i) => m === n.messages[i]);
       if (!unchanged) {
-        v.list.replaceChildren(...n.messages.map(messageRow));
+        v.list.replaceChildren(...n.messages.map((m) => messageRow(n, m)));
         v.shown = n.messages.slice();
         return;
       }
       for (let i = shown.length; i < n.messages.length; i++) {
-        v.list.appendChild(messageRow(n.messages[i]));
+        v.list.appendChild(messageRow(n, n.messages[i]));
         shown.push(n.messages[i]);
       }
     }
@@ -2220,7 +2320,7 @@
         const step = ev.key === "ArrowRight" || ev.key === "ArrowDown" ? 1 : ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 0;
         if (!step) return;
         ev.preventDefault();
-        const shown = live().filter((o) => !isHiddenByAncestor(o.view.mark));
+        const shown = inDocumentOrder().filter((o) => !isHiddenByAncestor(o.view.mark));
         const at = shown.indexOf(n) + step;
         if (at >= 0 && at < shown.length) shown[at].view.badge.focus();
       });
@@ -2323,6 +2423,28 @@
       startTourIfReady();
     }
 
+    // Takes one message of the human out of the note and records it in `removed`, so a
+    // reply or a saved copy that still holds it does not bring it back. The note stays.
+    function deleteMessage(n, m) {
+      if (finished || !n || n.deleted || !m || m.author !== "human" || !n.messages.includes(m)) return;
+      const at = n.messages.indexOf(m);
+      n.messages = n.messages.filter((x) => x !== m);
+      n.removed = n.removed.concat([{ author: m.author, at: m.at }]);
+      if (n.view) {
+        renderMessages(n);
+        // Focus moves to the Delete button of the next message of the human, else the
+        // nearest earlier one, else the text field.
+        const rows = Array.from(n.view.list.children);
+        const own = (i) => (rows[i] ? rows[i].querySelector(".cn-msg-delete") : null);
+        let next = null;
+        for (let i = at; i < rows.length && !next; i++) next = own(i);
+        for (let i = at - 1; i >= 0 && !next; i--) next = own(i);
+        (next || n.view.ta).focus();
+      }
+      refreshView();
+      commit();
+    }
+
     function acceptMove(n) {
       if (!n.proposal) return;
       const target = cardEntry(measurePage(), n.proposal.card_id);
@@ -2350,13 +2472,9 @@
 
     // ---- a verdict on a whole card ----
     // A card's verdict is the live note anchored to the whole card (no element, no quote, the
-    // whole-card share); its kind is the verdict and its latest message that is a confidence
-    // word is the confidence.
+    // whole-card share); its kind is the verdict and its `confidence` field the confidence.
     function isVerdictNote(n, cardId) {
-      const a = n.anchor;
-      const s = a.share;
-      return a.card_id === cardId && !nonEmptyString(a.element_id) && !a.quote && a.by_hand !== true &&
-        isObject(s) && s.x === WHOLE_CARD.x && s.y === WHOLE_CARD.y && s.w === WHOLE_CARD.w && s.h === WHOLE_CARD.h;
+      return n.anchor.card_id === cardId && isWholeCardAnchor(n.anchor);
     }
 
     function isVerdict(n) {
@@ -2369,12 +2487,7 @@
     }
 
     function confidenceOf(n) {
-      for (let i = n.messages.length - 1; i >= 0; i--) {
-        const m = n.messages[i];
-        const word = m.author === "human" ? m.text.trim().toLowerCase() : "";
-        if (CONFIDENCES.includes(word)) return word;
-      }
-      return null;
+      return n.confidence;
     }
 
     // Whether the note's only message is the word its verdict press seeded it with.
@@ -2396,7 +2509,7 @@
       }
       const target = cardEntry(measurePage(), cardId);
       if (!target) return;
-      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [] });
+      const n = normalizeNote({ id: newId(), kind, anchor: anchorFields(cardRecord(target, WHOLE_CARD)), messages: [], confidence: null });
       n.messages = [{ author: "human", at: stampFor(n), text: VERDICT_WORD[kind] }];
       n.view = buildView(n);
       notes.push(n);
@@ -2406,12 +2519,14 @@
       commit();
     }
 
-    // A changed confidence is a new message, so the earlier one stays in the note.
+    // Sets the verdict's confidence to `word`, or clears it when `word` is the confidence it has,
+    // and opens the note with its text field focused. The thread gets no message.
     function setConfidence(cardId, word) {
       const n = verdictNoteOf(cardId);
-      if (finished || !n || !CONFIDENCES.includes(word) || confidenceOf(n) === word) return;
-      n.messages = n.messages.concat([{ author: "human", at: stampFor(n), text: word }]);
-      renderMessages(n);
+      if (finished || !n || !CONFIDENCES.includes(word)) return;
+      n.confidence = n.confidence === word ? null : word;
+      n.confidenceAt = stampFor(n);
+      n.confidenceKnown = true;
       openNote(n, true);
       commit();
       startTourIfReady();
@@ -2563,8 +2678,14 @@
     }
 
     // ---- Send to Compass ----
+    // Notes that wait on Compass: not resolved, with a message, and either their last message is the
+    // human's or their confidence changed after it.
     function openNotes() {
-      return live().filter((n) => !n.resolved && n.messages.length > 0 && n.messages[n.messages.length - 1].author === "human");
+      return inDocumentOrder().filter((n) => {
+        if (n.resolved || n.messages.length === 0) return false;
+        const last = n.messages[n.messages.length - 1];
+        return last.author === "human" || parseStamp(n.confidenceAt) > parseStamp(last.at);
+      });
     }
 
     // The answers as last sent: { id: [choice, text] } as JSON, null before the first send of this page.
@@ -2793,9 +2914,19 @@
     function mergeReplies(entry) {
       const n = isObject(entry) ? find(entry.id) : null;
       if (!n || !Array.isArray(entry.messages)) return false;
-      const merged = unionMessages(n.messages, entry.messages);
+      const merged = unionMessages(n.messages, entry.messages, n.removed.map(messageKey));
+      const confidence = Object.prototype.hasOwnProperty.call(entry, "confidence") ? entry.confidence : undefined;
+      if ((confidence === null || CONFIDENCES.includes(confidence)) && nonEmptyString(entry.confidence_at) &&
+          (n.confidenceAt === null || parseStamp(entry.confidence_at) > parseStamp(n.confidenceAt))) {
+        n.confidence = confidence;
+        n.confidenceAt = entry.confidence_at;
+        n.confidenceKnown = true;
+        const stamp = parseStamp(entry.confidence_at);
+        if (Number.isFinite(stamp)) n.floor = Math.max(n.floor, stamp);
+      }
       if (merged.added.length > 0) {
         n.messages = merged.messages;
+        adoptConfidenceWords(n);
         n.floor = Math.max(n.floor, latestStamp(merged.added));
         if (!n.deleted && !threadShown(n) && merged.added.some((m) => m.author !== "human")) n.unread = true;
         if (!n.deleted) renderMessages(n);
@@ -2818,6 +2949,7 @@
         v.ta.disabled = true;
         v.kinds.disabled = true;
         for (const b of v.actions.querySelectorAll("button")) b.disabled = true;
+        for (const b of v.list.querySelectorAll("button")) b.disabled = true;
         for (const b of v.proposal.querySelectorAll("button")) b.disabled = true;
       }
       for (const view of answerViews.values()) {

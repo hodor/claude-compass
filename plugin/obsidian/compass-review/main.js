@@ -2070,23 +2070,48 @@ function unionMessages(...lists) {
 // The notes of the file with the page's notes applied: a note keeps every field
 // the file holds (a proposal, fields added by a newer writer), takes the page's
 // values for the fields the page changed since the copy in `bases` (all of them
-// for a note with no copy), keeps every message of both and, once deleted, stays
-// deleted.
+// for a note with no copy), keeps every message of both less those either side's
+// `removed` names and, once deleted, stays deleted.
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-// The key of a note's earliest message, null for a note with no message.
-function firstKey(note) {
-  const first = unionMessages(note.messages)[0];
+// The { author, at } entries of the notes' `removed` lists (the messages the human
+// deleted from a note), each once, in the order first met.
+function removedOf(...notes) {
+  const seen = new Set();
+  const found = [];
+  for (const note of notes) {
+    for (const entry of isPlain(note) && Array.isArray(note.removed) ? note.removed : []) {
+      if (!isPlain(entry) || typeof entry.author !== "string" || entry.author === "" || typeof entry.at !== "string" || entry.at === "") continue;
+      const key = messageKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ author: entry.author, at: entry.at });
+    }
+  }
+  return found;
+}
+
+// `messages` less each one whose author and time `removed` names.
+function withoutRemoved(messages, removed) {
+  const gone = new Set(removed.map(messageKey));
+  return messages.filter((m) => !(isPlain(m) && gone.has(messageKey(m))));
+}
+
+// The key of a note's earliest message that `removed` does not name, null for a note with none.
+function firstKey(note, removed) {
+  const first = withoutRemoved(unionMessages(note.messages), removed)[0];
   return first ? messageKey(first) : null;
 }
 
 // Whether `note` (from a page) and `have` (from the file) are one note: the same
-// first message, or, when one of them has none yet, the same card and quote.
+// first message that neither deleted, or, when one of them has none yet, the same
+// card and quote.
 function sameNote(have, note) {
-  const a = firstKey(have);
-  const b = firstKey(note);
+  const removed = removedOf(have, note);
+  const a = firstKey(have, removed);
+  const b = firstKey(note, removed);
   if (a !== null && b !== null) return a === b;
   const spot = (n) => {
     const anchor = isPlain(n.anchor) ? n.anchor : {};
@@ -2170,22 +2195,27 @@ function mergeNotes(fileNotes, pageNotes, bases) {
     for (const key of Object.keys(note)) {
       if (!base || !sameJson(note[key], base[key])) changed[key] = note[key];
     }
-    out[at.get(note.id)] = {
+    const removed = removedOf(have, note);
+    const one = {
       ...have,
       ...changed,
       deleted: have.deleted === true || note.deleted === true,
-      messages: unionMessages(have.messages, note.messages),
+      messages: withoutRemoved(unionMessages(have.messages, note.messages), removed),
     };
+    if (removed.length) one.removed = removed;
+    out[at.get(note.id)] = one;
   }
   return out;
 }
 
-// Whether `whole` (a notes file as read back) holds every note of `notes` with every one of its messages.
+// Whether `whole` (a notes file as read back) holds every note of `notes` with every one of its
+// messages; a message the file's note names in `removed` counts as held.
 function holdsNotes(whole, notes) {
   return notes.every((n) => {
     const got = whole.notes.find((x) => isPlain(x) && x.id === n.id);
     if (!got) return false;
     const held = new Set((Array.isArray(got.messages) ? got.messages : []).filter(isPlain).map(messageKey));
+    for (const entry of removedOf(got)) held.add(messageKey(entry));
     return (Array.isArray(n.messages) ? n.messages : []).every((m) => !isPlain(m) || held.has(messageKey(m)));
   });
 }

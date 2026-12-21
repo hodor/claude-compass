@@ -1858,7 +1858,7 @@ describe("layer: threads", () => {
     ctx.layer.receive({ type: "replies", notes: [replyTo(n1, [msg("compass", "an answer", 50)])] });
     ctx.clock.set(T0 + 100000);
     ctx.layer.say(n1, "after the answer");
-    buttonNamed(ctx, /^Delete/, ensureOpen(ctx, n1)).click();
+    buttonNamed(ctx, /^Delete note$/, ensureOpen(ctx, n1)).click();
     assert.ok(!badges(ctx).some((b) => b.getAttribute("data-note-id") === n1), "badge left on the page");
     assert.equal(threadOf(ctx, n1), null);
     const kept = savedNote(ctx, n1);
@@ -6062,20 +6062,47 @@ describe("layer: a verdict on each card", () => {
     assert.deepEqual([pressed(markOf(ctx, "c1", "good")), pressed(markOf(ctx, "c1", "bad"))], [false, true]);
   });
 
-  it("saves a confidence as a human message, keeps the earlier one when it changes, and ignores a repeat", () => {
-    /** Adversarial where: the confidence text is saved with another case or spacing, a changed confidence
-     *  edits the saved message (a saved message is never changed by the file's merge), a repeated press
-     *  adds a message, or the pressed state follows the first message instead of the latest. */
+  it("sets the confidence as a field of the note, changes it in place, clears it on a second press, and adds no message", () => {
+    /** Adversarial where: a confidence press adds a message to the thread, a change keeps the old word
+     *  pressed, a second press of the pressed word leaves it set or sets another, the cleared state is
+     *  not saved (so the file keeps the old word), or the time of the change is not after the seed. */
     const ctx = startLayer();
     markOf(ctx, "c1", "good").click();
+    const shown = () => ["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w)));
     sureOf(ctx, "c1", "sure").click();
-    sureOf(ctx, "c1", "sure").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"]]);
+    let note = liveNotes(ctx)[0];
+    assert.deepEqual(note.messages.map((m) => [m.author, m.text]), [["human", "good"]]);
+    assert.equal(note.confidence, "sure");
+    assert.ok(note.confidence_at > note.messages[0].at, "the change is stamped after the seed");
+    assert.deepEqual(shown(), [true, false, false]);
     sureOf(ctx, "c1", "maybe").click();
-    assert.deepEqual(liveNotes(ctx)[0].messages.map((m) => [m.author, m.text]), [["human", "good"], ["human", "sure"], ["human", "maybe"]]);
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
-    const stamps = liveNotes(ctx)[0].messages.map((m) => m.at);
-    assert.ok(stamps[0] < stamps[1] && stamps[1] < stamps[2], "each later message has the later time");
+    note = liveNotes(ctx)[0];
+    assert.deepEqual([note.confidence, note.messages.length], ["maybe", 1]);
+    assert.deepEqual(shown(), [false, true, false]);
+    const before = note.confidence_at;
+    sureOf(ctx, "c1", "maybe").click();
+    note = liveNotes(ctx)[0];
+    assert.equal(note.confidence, null, "a press of the pressed word clears it");
+    assert.ok(note.confidence_at > before);
+    assert.deepEqual(shown(), [false, false, false]);
+    assert.equal(note.messages.length, 1);
+    const id = note.id;
+    assert.ok(!kit.descendants(ensureOpen(ctx, id)).some((e) => e.hasAttribute("data-author") && /sure|maybe|guess/.test(e.textContent)), "no confidence word in the thread");
+  });
+
+  it("hands a verdict whose confidence changed after Compass answered to Compass at the next Send", () => {
+    /** Adversarial where: a confidence change after a reply is lost to Compass because the last message
+     *  is Compass's, or a verdict note with no change since the reply is sent again. */
+    const ctx = startLayer();
+    markOf(ctx, "c1", "good").click();
+    const id = liveNotes(ctx)[0].id;
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "compass", at: isoMicro(T0 + 500000), text: "noted" }] }] });
+    ctx.clock.set(T0 + 600000);
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0, "nothing changed since the reply");
+    sureOf(ctx, "c1", "guess").click();
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, [id]);
   });
 
   it("keeps a half-typed message in the note's thread when a confidence is pressed", () => {
@@ -6106,33 +6133,69 @@ describe("layer: a verdict on each card", () => {
     const again = liveNotes(ctx);
     assert.equal(again.length, 1);
     assert.notEqual(again[0].id, first);
-    assert.deepEqual(again[0].messages.map((m) => m.text), ["bad"], "no confidence is carried over");
+    assert.deepEqual(again[0].messages.map((m) => m.text), ["bad"]);
+    assert.equal(again[0].confidence, null, "no confidence is carried over");
   });
 
   it("restores the kind and the confidence from saved notes", () => {
-    /** Adversarial where: a reload shows no verdict, shows the kind without the confidence, shows the
-     *  first confidence instead of the latest, or counts a message from Compass as the reader's confidence. */
+    /** Adversarial where: a reload shows no verdict, shows the kind without the confidence, or shows a
+     *  cleared confidence as set. */
     const first = startLayer();
     markOf(first, "c1", "bad").click();
     sureOf(first, "c1", "sure").click();
     sureOf(first, "c1", "guess").click();
-    const saved = { notes: lastNotes(first) };
-    const reloaded = startLayer({ options: { saved } });
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(first) } } });
     assert.deepEqual([pressed(markOf(reloaded, "c1", "good")), pressed(markOf(reloaded, "c1", "bad"))], [false, true]);
     assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(reloaded, "c1", w))), [false, false, true]);
-    const noted = JSON.parse(JSON.stringify(saved));
-    noted.notes[0].messages.push({ author: "compass", at: isoMicro(T0 + 999000), text: "maybe" });
-    const withReply = startLayer({ options: { saved: noted } });
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(withReply, "c1", w))), [false, false, true], "Compass's word is not a confidence");
+    sureOf(first, "c1", "guess").click();
+    const cleared = startLayer({ options: { saved: { notes: lastNotes(first) } } });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(cleared, "c1", w))), [false, false, false]);
   });
 
-  it("follows a confidence that arrives from the service", () => {
-    /** Adversarial where: a reply merged into the note leaves the control showing the old confidence. */
+  it("reads a note saved with confidence messages: the latest is the confidence and none is shown as a comment", () => {
+    /** Adversarial where: an older notes file (each confidence a human message) loads with no confidence,
+     *  the first word instead of the latest, Compass's word as the reader's, the words left in the thread,
+     *  the words brought back by the next save, or a plain note's message "sure" taken as a confidence. */
+    const first = startLayer();
+    markOf(first, "c1", "bad").click();
+    const id = liveNotes(first)[0].id;
+    const old = clone(lastNotes(first));
+    const legacy = old.find((n) => n.id === id);
+    delete legacy.confidence;
+    delete legacy.confidence_at;
+    legacy.messages.push(
+      { author: "human", at: isoMicro(T0 + 100000), text: "sure" },
+      { author: "human", at: isoMicro(T0 + 200000), text: "a real comment" },
+      { author: "human", at: isoMicro(T0 + 300000), text: "Guess" },
+      { author: "compass", at: isoMicro(T0 + 400000), text: "maybe" });
+    const plain = { id: "n9", kind: "note", anchor: { card_id: "c1", card: "Latency budget", quote: "" }, resolved: false, deleted: false,
+      messages: [{ author: "human", at: isoMicro(T0 + 100000), text: "sure" }] };
+    const ctx = startLayer({ options: { saved: { notes: old.concat([plain]) } } });
+    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, false, true]);
+    const texts = (nid) => kit.descendants(ensureOpen(ctx, nid)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(texts(id), ["bad", "a real comment", "maybe"]);
+    assert.deepEqual(texts("n9"), ["sure"], "a plain note keeps its message");
+    ctx.layer.say(id, "after reload");
+    const saved = savedNote(ctx, id);
+    assert.equal(saved.confidence, "guess");
+    assert.deepEqual(saved.messages.map((m) => m.text), ["bad", "a real comment", "maybe", "after reload"]);
+    assert.deepEqual(saved.removed.map((r) => r.at), [isoMicro(T0 + 100000), isoMicro(T0 + 300000)]);
+  });
+
+  it("follows a confidence that arrives from the service, and only a newer one", () => {
+    /** Adversarial where: a reply carrying a newer confidence leaves the control showing the old one, an
+     *  older copy takes back a newer press, or a human word in a reply to a new verdict note becomes a
+     *  confidence. */
     const ctx = startLayer();
     markOf(ctx, "c1", "good").click();
     const id = liveNotes(ctx)[0].id;
-    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "human", at: isoMicro(T0 + 500000), text: "maybe" }] }] });
-    assert.deepEqual(["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w))), [false, true, false]);
+    const shown = () => ["sure", "maybe", "guess"].map((w) => pressed(sureOf(ctx, "c1", w)));
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [], confidence: "maybe", confidence_at: isoMicro(T0 + 500000) }] });
+    assert.deepEqual(shown(), [false, true, false]);
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [], confidence: "sure", confidence_at: isoMicro(T0 + 400000) }] });
+    assert.deepEqual(shown(), [false, true, false], "an older copy does not win");
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: [{ author: "human", at: isoMicro(T0 + 600000), text: "guess" }] }] });
+    assert.deepEqual(shown(), [false, true, false], "a typed word is a comment");
   });
 
   it("is switched off, and posts nothing, when the review is closed", () => {
@@ -6167,7 +6230,7 @@ describe("layer: a verdict on each card", () => {
     sureOf(ctx, "c1", "sure").click();
     markOf(ctx, "c2", "bad").click();
     sureOf(ctx, "c2", "maybe").click();
-    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text)]), [["c1", "good", ["good", "sure"]], ["c2", "bad", ["bad", "maybe"]]]);
+    assert.deepEqual(liveNotes(ctx).map((n) => [n.anchor.card_id, n.kind, n.messages.map((m) => m.text), n.confidence]), [["c1", "good", ["good"], "sure"], ["c2", "bad", ["bad"], "maybe"]]);
     markOf(ctx, "c1", "good").click();
     assert.deepEqual(liveNotes(ctx).map((n) => n.anchor.card_id), ["c2"]);
     assert.deepEqual([pressed(markOf(ctx, "c2", "bad")), pressed(sureOf(ctx, "c2", "maybe"))], [true, true]);
@@ -6328,7 +6391,8 @@ describe("layer: a verdict press opens its note for a comment", () => {
     assert.equal(ctx.doc.activeElement, textareaOf(ctx, id), "a confidence press opens the note with the field focused");
     kit.type(textareaOf(ctx, id), "sure about it");
     buttonNamed(ctx, /^Add message$/, threadOf(ctx, id)).click();
-    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["good", "sure", "sure about it"]);
+    assert.deepEqual(live(ctx)[0].messages.map((m) => m.text), ["good", "sure about it"]);
+    assert.equal(live(ctx)[0].confidence, "sure");
   });
 
   it("keeps the confidence reading and the seed word when the verdict is changed", () => {
@@ -6921,5 +6985,210 @@ describe("layer: Send carries unsaved note text and changed answers", () => {
     chooseRadio(ctx, "q1.g1", "wrong");
     buttonNamed(ctx, /^Send to Compass/).click();
     assert.equal(ctx.host.of("send").length, 2);
+  });
+});
+
+// ======================================================================
+// Deleting one message of the human from a note.
+// ======================================================================
+describe("layer: deleting one message", () => {
+  const rowsOf = (ctx, id) => kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author"));
+  const deleteIn = (row) => kit.descendants(row).find((e) => e.localName === "button" && kit.accName(e) === "Delete this message") || null;
+  const rowText = (row) => kit.descendants(row).find((e) => e.className === "cn-text").textContent;
+  const rowNamed = (ctx, id, text) => {
+    const found = rowsOf(ctx, id).find((r) => rowText(r) === text);
+    assert.ok(found, `no message "${text}" in note ${id}`);
+    return found;
+  };
+
+  it("takes one of several messages of the human out of the note, records it in removed and keeps the note", () => {
+    /** Adversarial where: the delete takes the whole note, the wrong message (the first or the last),
+     *  a message of Compass, leaves the row on the page, or saves without naming what it took out. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "one");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "an answer", 30)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(id, "two");
+    ctx.layer.say(id, "three");
+    const gone = savedNote(ctx, id).messages.find((m) => m.text === "two");
+    deleteIn(rowNamed(ctx, id, "two")).click();
+    const saved = savedNote(ctx, id);
+    assert.equal(saved.deleted, false, "the note itself stays");
+    assert.deepEqual(saved.messages.map((m) => [m.author, m.text]), [["human", "one"], ["compass", "an answer"], ["human", "three"]]);
+    assert.deepEqual(saved.removed, [{ author: "human", at: gone.at }]);
+    assert.deepEqual(rowsOf(ctx, id).map(rowText), ["one", "an answer", "three"]);
+    assert.ok(badges(ctx).some((b) => b.getAttribute("data-note-id") === id), "the badge stays");
+  });
+
+  it("offers Delete on each message of the human and on none from Compass", () => {
+    /** Adversarial where: a message of Compass can be deleted, a message of the human has no control,
+     *  the control has no accessible name, or it is not a native button the keyboard reaches. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "mine");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [msg("compass", "theirs", 30), msg("compass", "more", 31)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(id, "mine again");
+    const rows = rowsOf(ctx, id);
+    assert.deepEqual(rows.map((r) => [r.getAttribute("data-author"), !!deleteIn(r)]),
+      [["human", true], ["compass", false], ["compass", false], ["human", true]]);
+    const control = deleteIn(rows[0]);
+    assert.equal(control.localName, "button");
+    assert.equal(control.getAttribute("type"), "button");
+    assert.ok(/Delete/.test(kit.visibleText(control)), "the control shows the word Delete");
+  });
+
+  it("leaves a note whose only message was deleted on the page with no messages, and Send leaves it out", () => {
+    /** Adversarial where: deleting the last message deletes or resolves the note, or the empty note is
+     *  handed to Compass as open at the next Send. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "only words");
+    deleteIn(rowNamed(ctx, id, "only words")).click();
+    const saved = savedNote(ctx, id);
+    assert.deepEqual([saved.deleted, saved.resolved, saved.messages.length, saved.removed.length], [false, false, 0, 1]);
+    assert.ok(badges(ctx).some((b) => b.getAttribute("data-note-id") === id));
+    assert.equal(rowsOf(ctx, id).length, 0);
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 0, "an empty note was sent");
+    ctx.layer.say(id, "fresh words");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [id], "a message added later makes it open again");
+  });
+
+  it("never brings a deleted message back: not from a reply, not from a stale saved copy at reload", () => {
+    /** Adversarial where: the union of the page's messages with a reply that still holds the deleted
+     *  message (the file merged before the delete reached it) adds it back, or a reload from a file that
+     *  still lists it shows it again. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "keep this");
+    ctx.layer.say(id, "take this out");
+    const stale = clone(savedNote(ctx, id));
+    deleteIn(rowNamed(ctx, id, "take this out")).click();
+    ctx.layer.receive({ type: "replies", notes: [{ id, messages: stale.messages.concat([msg("compass", "an answer", 900)]) }] });
+    assert.deepEqual(rowsOf(ctx, id).map(rowText), ["keep this", "an answer"]);
+    ctx.layer.say(id, "later");
+    assert.ok(!savedNote(ctx, id).messages.some((m) => m.text === "take this out"), "the next save carries it again");
+    const file = clone(lastNotes(ctx));
+    file.find((n) => n.id === id).messages.push(stale.messages[1]);
+    const reloaded = startLayer({ options: { saved: { notes: file } } });
+    assert.deepEqual(rowsOf(reloaded, id).map(rowText), ["keep this", "an answer", "later"]);
+  });
+
+  it("does not hand a deleted message to Compass: a note whose last message of the human is deleted after a reply is not sent", () => {
+    /** Adversarial where: Send still names a note whose open message was deleted, or drops a note that
+     *  still ends with a message of the human. */
+    const ctx = startLayer();
+    const a = writeNote(ctx, "c1", AREA.first, "still open");
+    const b = writeNote(ctx, "c1", AREA.far, "asked");
+    ctx.layer.receive({ type: "replies", notes: [replyTo(b, [msg("compass", "answered", 30)])] });
+    ctx.clock.set(T0 + 60000);
+    ctx.layer.say(b, "a follow up I take back");
+    deleteIn(rowNamed(ctx, b, "a follow up I take back")).click();
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.of("send")[0].notes, [a]);
+    assert.ok(!lastNotes(ctx).some((n) => n.messages.some((m) => m.text === "a follow up I take back")));
+  });
+
+  it("moves focus to the next Delete, else the text field, and is switched off when the review is finished", () => {
+    /** Adversarial where: focus is lost to the page body after a delete, or a finished review still
+     *  takes a delete. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "first");
+    ctx.layer.say(id, "second");
+    deleteIn(rowNamed(ctx, id, "first")).click();
+    assert.equal(ctx.doc.activeElement, deleteIn(rowNamed(ctx, id, "second")));
+    deleteIn(rowNamed(ctx, id, "second")).click();
+    assert.equal(ctx.doc.activeElement, textareaOf(ctx, id));
+    ctx.layer.say(id, "third");
+    ctx.layer.receive({ type: "finished" });
+    const control = deleteIn(rowNamed(ctx, id, "third"));
+    assert.ok(isOff(control));
+    const before = ctx.host.of("notes").length;
+    control.click();
+    assert.equal(ctx.host.of("notes").length, before, "a finished review saved a delete");
+  });
+});
+
+// ======================================================================
+// One order for notes everywhere: their place in the document.
+// ======================================================================
+describe("layer: notes keep document order", () => {
+  // Written in an order unlike the document's: the far words of c1, card c3 (slide 2), the first
+  // words of c1, then card c2. Document order: first words of c1, far words of c1, c2, c3.
+  function written(ctx) {
+    const far = writeNote(ctx, "c1", AREA.far, "far words");
+    const onC3 = writeNote(ctx, "c3", AREA.c3text, "on the cold start card");
+    const first = writeNote(ctx, "c1", AREA.first, "first words");
+    const onC2 = writeNote(ctx, "c2", AREA.c2text, "on the rollout card");
+    return { order: [first, far, onC2, onC3] };
+  }
+  const threadIds = (ctx) => everything(ctx).filter((e) => e.getAttribute("role") === "comment").map((e) => e.getAttribute("data-note-id"));
+  const badgeIds = (ctx) => badges(ctx).map((b) => b.getAttribute("data-note-id"));
+  const numberOf = (ctx, id) => /^Note (\d+) on /.exec(badgeOf(ctx, id).getAttribute("aria-label"))[1];
+  function assertOrder(ctx, order, when) {
+    assert.deepEqual(threadIds(ctx), order, `${when}: threads`);
+    assert.deepEqual(badgeIds(ctx), order, `${when}: marks`);
+    assert.deepEqual(order.map((id) => numberOf(ctx, id)), ["1", "2", "3", "4"], `${when}: numbers`);
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx), order, `${when}: the notes list`);
+  }
+
+  it("lists threads, marks, numbers, the notes list and Send in document order before and after replies and a reload", () => {
+    /** Adversarial where: notes keep the order they were written in, a reply moves its note to the top
+     *  or the end (ordered by last activity), Send names notes in another order, or a reload of the file
+     *  with the replies orders them otherwise. */
+    const ctx = startLayer();
+    const { order } = written(ctx);
+    assertOrder(ctx, order, "as written");
+    const [first, far, onC2, onC3] = order;
+    ctx.layer.receive({ type: "replies", notes: [
+      replyTo(onC3, [msg("compass", "answer on c3", 100)]),
+      replyTo(first, [msg("compass", "answer on first", 300)]),
+      replyTo(onC2, [msg("compass", "answer on c2", 200)]),
+    ] });
+    assertOrder(ctx, order, "after replies");
+    ctx.clock.set(T0 + 400000);
+    ctx.layer.say(far, "more on far");
+    assertOrder(ctx, order, "after a later message");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, [far], "only the note waiting on Compass");
+    for (const id of [first, onC2, onC3]) ctx.layer.say(id, "follow up");
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready", step: null, of: null } });
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, order, "Send names the notes in document order");
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx) } } });
+    assertOrder(reloaded, order, "after a reload");
+  });
+
+  it("inserts a new note at its place and leaves the others in order", () => {
+    /** Adversarial where: a new note goes to the end or the start, or its arrival reorders the rest. */
+    const ctx = startLayer();
+    const { order } = written(ctx);
+    const mid = writeNote(ctx, "c1", AREA.mid, "middle words");
+    const want = [order[0], mid, ...order.slice(1)];
+    assert.deepEqual(threadIds(ctx), want);
+    assert.deepEqual(badgeIds(ctx), want);
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx), want);
+  });
+
+  it("shows the messages of a thread oldest first, the human's and Compass's by time, whatever zone a time is written in", () => {
+    /** Adversarial where: replies are appended after the human's later messages, messages are grouped by
+     *  author, or a time with a zone offset is read as UTC and sorts out of place. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "opening");
+    ctx.clock.set(T0 + 100000);
+    ctx.layer.say(id, "second, from the human");
+    const second = savedNote(ctx, id).messages[1].at;
+    const before = new Date(Date.parse(second.replace("000+00:00", "Z")) - 30000);
+    const shifted = `${new Date(before.getTime() + 2 * 3600000).toISOString().slice(0, 19)}.000000+02:00`;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [
+      { author: "compass", at: isoMicro(T0 + 900000), text: "latest, from Compass" },
+      { author: "compass", at: shifted, text: "between, from Compass" },
+    ])] });
+    const texts = kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(texts, ["opening", "between, from Compass", "second, from the human", "latest, from Compass"]);
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx).map((n) => (n.id === id ? { ...n, messages: n.messages.concat([{ author: "compass", at: shifted, text: "between, from Compass" }, { author: "compass", at: isoMicro(T0 + 900000), text: "latest, from Compass" }]) } : n)) } } });
+    const again = kit.descendants(ensureOpen(reloaded, id)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(again, texts, "a reload shows the same order");
   });
 });

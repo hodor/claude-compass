@@ -96,9 +96,11 @@ exits 1.
 Notes travel through the files beside the request (the shapes are in
 `reviewlib`). A waiter that finds a send (`<id>.send.<n>.json`) whose
 document's notes file is whole hands it on and ends, the review staying open:
-`sent <id> <n>: <file>: <N> open notes`, then per open note a line
-`note <note-id> <kind> card "<card title>": "<quoted text>"` and an indented
-line with the note's last message; then, when answers changed since the previous
+`sent <id> <n>: <file>: <N> open notes`, then per open note, in the order
+of the page (by card, then top to bottom, then left to right), a line
+`note <note-id> <kind> card "<card title>": "<quoted text>"` (a verdict note
+with a confidence has it after the kind: `note n3 good (sure) card ...`) and an
+indented line with the note's last message; then, when answers changed since the previous
 send, one block: `answers <id> send <n>: <K> changed of <M>` and a line
 `<answer-id> <choice|-> <JSON string>` for each changed answer in page order
 (a verdict prints the block `answers <id> verdict: <M> of <M>` with every
@@ -526,9 +528,13 @@ def _print_document(rel, path, newline):
 
 
 def _note_line(note):
+    """`note <id> <kind> card "<card>": "<quote>"`; a note with a confidence
+    has it after the kind, in brackets: `note n3 good (sure) card ...`."""
     anchor = note.get("anchor") if isinstance(note.get("anchor"), dict) else {}
+    confidence = reviewlib.note_confidence(note)
     return (f'note {_one_line(note.get("id", ""))} {_one_line(note.get("kind", ""))} '
-            f'card "{_one_line(anchor.get("card", ""))}": "{_one_line(anchor.get("quote", ""))}"')
+            + (f"({confidence}) " if confidence else "")
+            + f'card "{_one_line(anchor.get("card", ""))}": "{_one_line(anchor.get("quote", ""))}"')
 
 
 def _last_message(note):
@@ -536,15 +542,21 @@ def _last_message(note):
     return f"  {_one_line(last.get('author', ''))}: {_one_line(last.get('text', ''))}"
 
 
-def _print_note_lines(request_path, indexes, after_break=True):
+def _page_of(documents, index):
+    """The text of the page at position `index` of `documents`, "" for none."""
+    return _page_text(documents[index][1]) if 0 <= index < len(documents) else ""
+
+
+def _print_note_lines(request_path, indexes, documents, after_break=True):
     """One `note` line per note that is not deleted, for each document
-    position in `indexes` that has a whole notes file; a resolved note ends
-    `(resolved)`. Nothing is printed for a review with no notes file."""
+    position in `indexes` that has a whole notes file, in the page's order
+    (`reviewlib.notes_in_page_order`); a resolved note ends `(resolved)`.
+    Nothing is printed for a review with no notes file."""
     for index in indexes:
         body = reviewlib.read_notes(reviewlib.notes_path(request_path, index))
         if body is None:
             continue
-        for note in reviewlib.shown_notes(body):
+        for note in reviewlib.notes_in_page_order(reviewlib.shown_notes(body), _page_of(documents, index)):
             if not after_break:
                 print()
                 after_break = True
@@ -602,14 +614,14 @@ def _print_answer(request, verdict, documents, root, vault, surface_root, covere
     indexes = sorted(covered) if covered is not None else range(len(documents))
     if not several:
         clean = _print_document(request["file"], documents[0][1], newline=False)
-        _print_note_lines(request_path, indexes, clean)
+        _print_note_lines(request_path, indexes, documents, clean)
         _print_answers(request["id"], request_path, documents, indexes)
         return
     edited = {path for path in verdict.get("edited", []) if isinstance(path, str)}
     for rel, path, _ in walked:
         if _one_line(marks.get(rel, (False, "", ""))[1]) or rel in edited:
             _print_document(rel, path, newline=True)
-    _print_note_lines(request_path, indexes)
+    _print_note_lines(request_path, indexes, documents)
     _print_answers(request["id"], request_path, documents, indexes)
 
 
@@ -731,7 +743,8 @@ def _hand_send(request, request_path, documents):
     notes = reviewlib.read_notes(reviewlib.notes_path(request_path, body["index"]))
     if notes is None:
         return False
-    open_notes = [note for note in notes["notes"] if reviewlib.is_open_note(note)]
+    open_notes = reviewlib.notes_in_page_order([note for note in notes["notes"] if reviewlib.is_open_note(note)],
+                                               _page_of(documents, body["index"]))
     name = body.get("file") if isinstance(body.get("file"), str) else (
         documents[body["index"]][0] if 0 <= body["index"] < len(documents) else "")
     print(f"sent {request['id']} {n}: {name}: {len(open_notes)} open notes")
