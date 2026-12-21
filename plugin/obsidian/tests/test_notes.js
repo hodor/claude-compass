@@ -6520,6 +6520,104 @@ describe("layer: Go with recommended", () => {
   });
 });
 
+describe("layer: open questions", () => {
+  function questionLayer(rows, saved = {}) {
+    const doc = new kit.FakeDocument();
+    const root = doc.createElement("div");
+    doc.body.appendChild(root);
+    for (const [id, choices, want] of rows) {
+      const set = answerField(doc, id, choices);
+      if (want) set.setAttribute("data-recommended", want);
+      root.appendChild(set);
+    }
+    const clock = kit.makeClock(T0, 1000);
+    const host = kit.makeHost();
+    const page = layerPage();
+    const layer = notes().mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, saved, widgets: require("../compass-review/widgets/index.js").builtIns });
+    return { doc, root, host, layer };
+  }
+  const THREE = [["q1", ["yes", "no"], "yes"], ["q2", ["a", "b"], "b"], ["q3", ["x", "y"], null]];
+  const told = (ctx) => ctx.host.of("questions");
+
+  it("counts the questions with no answer, in page order, and names the first", () => {
+    /** Adversarial where: an answered question is counted open, the order is not the page's, or the
+     *  first is not the first open one. */
+    const ctx = questionLayer(THREE);
+    assert.deepEqual(ctx.layer.openQuestions(), { total: 3, open: 3, ids: ["q1", "q2", "q3"], first: "q1" });
+    chooseRadio(ctx, "q1", "no");
+    assert.deepEqual(ctx.layer.openQuestions(), { total: 3, open: 2, ids: ["q2", "q3"], first: "q2" });
+  });
+
+  it("counts a text with no choice as an answer and a cleared field as none", () => {
+    /** Adversarial where: only a choice counts, or a field emptied again still counts as answered. */
+    const ctx = questionLayer(THREE);
+    typeInto(ctx, "q3", "my reasons");
+    assert.equal(ctx.layer.openQuestions().open, 2);
+    typeInto(ctx, "q3", "   ");
+    assert.equal(ctx.layer.openQuestions().open, 3);
+  });
+
+  it("starts from the stored answers", () => {
+    /** Adversarial where: a reload forgets what was answered and shows every question open. */
+    const ctx = questionLayer(THREE, { answers: { q2: { choice: "a", text: "", about: "x", at: isoMicro(T0) } } });
+    assert.deepEqual(ctx.layer.openQuestions().ids, ["q1", "q3"]);
+  });
+
+  it("tells the host the open questions at the start and after each change, and says nothing when the count did not change", () => {
+    /** Adversarial where: the host never learns the count, hears it again on every keystroke, or is
+     *  not told when the last question is answered. */
+    const ctx = questionLayer(THREE);
+    assert.equal(told(ctx).length, 1);
+    assert.deepEqual(told(ctx)[0], { type: "questions", total: 3, open: 3, ids: ["q1", "q2", "q3"], first: "q1" });
+    typeInto(ctx, "q1", "a");
+    typeInto(ctx, "q1", "ab");
+    assert.equal(told(ctx).length, 2, "one message for the change, none for the next keystroke");
+    chooseRadio(ctx, "q2", "a");
+    chooseRadio(ctx, "q3", "x");
+    const last = told(ctx).pop();
+    assert.deepEqual([last.open, last.ids, last.first], [0, [], null]);
+  });
+
+  it("sends nothing on a page with no question, and nothing once the review is finished", () => {
+    /** Adversarial where: a page with no question still posts a count, or a finished review posts. */
+    const none = questionLayer([]);
+    assert.equal(told(none).length, 0);
+    assert.deepEqual(none.layer.openQuestions(), { total: 0, open: 0, ids: [], first: null });
+    const ctx = questionLayer(THREE);
+    ctx.layer.receive({ type: "finished" });
+    const before = told(ctx).length;
+    ctx.layer.goWithRecommended();
+    assert.equal(told(ctx).length, before);
+  });
+
+  it("counts a question as answered once Go with recommended applies its recommended choice", () => {
+    /** Adversarial where: a recommended choice that is only shown counts as given, a question with no
+     *  recommendation is counted answered, or the count does not follow the press. */
+    const ctx = questionLayer(THREE);
+    assert.equal(ctx.layer.openQuestions().open, 3);
+    buttonNamed(ctx, /^Go with recommended$/).click();
+    assert.deepEqual(ctx.layer.openQuestions().ids, ["q3"]);
+    assert.deepEqual(told(ctx).pop().ids, ["q3"]);
+  });
+
+  it("brings the asked question into view and focuses its first control when the host asks", () => {
+    /** Adversarial where: the link from the bar goes to the wrong question or to none. */
+    const ctx = questionLayer(THREE);
+    const shown = [];
+    const focused = [];
+    for (const id of ["q1", "q3"]) {
+      const set = answerSet(ctx, id);
+      set.scrollIntoView = () => shown.push(id);
+      for (const control of [...radiosOf(set), set.querySelector("textarea")]) control.focus = () => focused.push(id);
+    }
+    ctx.layer.receive({ type: "question-go", id: "q3" });
+    assert.deepEqual(shown, ["q3"]);
+    assert.deepEqual(focused, ["q3"]);
+    ctx.layer.receive({ type: "question-go", id: "missing" });
+    assert.deepEqual(shown, ["q3"]);
+  });
+});
+
 describe("layer: note and mark controls are made by the registered factories", () => {
   const builtIns = require("../compass-review/widgets/index.js").builtIns;
   const storedNote = () => ({ notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "words", 0)])], draft: "", status: null, tour: [] });

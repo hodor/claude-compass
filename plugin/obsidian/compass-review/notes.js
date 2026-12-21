@@ -57,6 +57,7 @@
 // Layer methods: draw({ cardId, area, kind }) -> note id, say(noteId, text),
 // setKind(noteId, kind), placeMark(noteId, area), markBox(noteId), viewSlide(slideId),
 // refresh(), reposition(), receive(message), goWithRecommended() -> count set,
+// openQuestions() -> { total, open, ids, first } (the questions with no choice and no text),
 // addWidget(record, parent) -> widget, drawn through the factory registered for record.type.
 // The layer's `widgets` is its registry, from createWidgetRegistry(): register(type, factory)
 // with type { name, fields }, types(), fields(name), create(record, host). A widget has
@@ -109,11 +110,12 @@
 // "Got it: 6 marked Good. Chosen: <label>." It keeps off the toolbar, the open notes, the notes list,
 // the tour bar and the elements `options.avoid()` lists.
 //
-// Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
+// Messages to the host: questions { total, open, ids, first } (sent when the open questions change),
+// notes { rev, notes }, send { n, at, notes }, draft
 // { note, text }, widget { record, rev }, tour { seen, round },
 // tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
-// Messages from the host: saved { rev }, replies { notes }, status { status }
+// Messages from the host: question-go { id } (bring that question into view), saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
 // tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id },
 // send-failed { n, error } (the host could not save send n: Send turns back on, the page says the
@@ -1116,6 +1118,7 @@
       if (view) view.rev = rev;
       post({ type: "widget", record, rev });
       updateSaveState();
+      reportQuestions();
     }
 
     function hostFor(element, view) {
@@ -1674,6 +1677,46 @@
       return set;
     }
 
+    // Whether a widget record holds an answer: a choice other than none, or a text.
+    function recordAnswered(record) {
+      const word = isObject(record) ? (record.choice !== undefined ? record.choice : record.picked) : null;
+      const text = isObject(record) ? record.text : null;
+      return (nonEmptyString(word) && word !== "-") || (typeof text === "string" && text.trim() !== "");
+    }
+
+    // The questions of the page (the fieldsets named by data-answer-id) and those with no answer, in
+    // page order; `first` is the first open one.
+    function openQuestions() {
+      let total = 0;
+      const ids = [];
+      for (const view of answerViews.values()) {
+        if (!nonEmptyString(view.set.getAttribute("data-answer-id"))) continue;
+        total += 1;
+        if (!recordAnswered(view.widget.save())) ids.push(view.id);
+      }
+      return { total, open: ids.length, ids, first: ids.length ? ids[0] : null };
+    }
+
+    let reportedQuestions = null;
+    // Tells the host the open questions whenever they differ from what it was last told.
+    function reportQuestions() {
+      const now = openQuestions();
+      if (now.total === 0) return;
+      const key = JSON.stringify(now.ids);
+      if (key === reportedQuestions) return;
+      reportedQuestions = key;
+      post({ type: "questions", ...now });
+    }
+
+    // Brings the question `id` into view and puts the cursor in its first control.
+    function goToQuestion(id) {
+      const view = answerViews.get(id);
+      if (!view) return;
+      if (typeof view.set.scrollIntoView === "function") view.set.scrollIntoView({ block: "center" });
+      const control = view.radios[0] || view.area;
+      if (control && typeof control.focus === "function") control.focus();
+    }
+
     function savedWidget(type, id) {
       const held = Array.isArray(saved.widgets) ? saved.widgets : [];
       return held.find((r) => isObject(r) && r.type === type && r.id === id) || null;
@@ -1725,6 +1768,7 @@
       if (Array.from(answerViews.values()).some((v) => nonEmptyString(v.set.getAttribute("data-recommended")))) {
         bar.insertBefore(recommendedBtn, sendBtn);
       }
+      reportQuestions();
     }
 
     // ---- geometry and what is shown ----
@@ -3085,6 +3129,8 @@
         hintEl.hidden = false;
         resaveNotes = true;
         renderStatus();
+      } else if (message.type === "question-go") {
+        if (nonEmptyString(message.id)) goToQuestion(message.id);
       } else if (message.type === "tour-at") {
         tourAt(message.order);
       } else if (message.type === "move-proposal") {
@@ -3133,7 +3179,7 @@
     if (status && status.state === "done" && !finished && tourUnseen && tourSteps.length > 0) speakRoundEnd();
     if (finished) finish();
 
-    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, widgets, addWidget };
+    return { draw, say, setKind: changeKind, placeMark, markBox, viewSlide, refresh: relayout, reposition: refreshView, receive, goWithRecommended, openQuestions, widgets, addWidget };
   }
 
   const bootedLayers = new WeakMap();
