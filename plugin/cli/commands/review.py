@@ -1,5 +1,5 @@
 """`compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S]
-[--no-wait]` and `compass review --status`, `compass review --wait <id>`,
+[--no-wait]` and `compass review --status [<id> [--json]]`, `compass review --wait <id>`,
 `compass review --cancel <id>`, `compass review --close <id>`,
 `compass review --reply <id> <note> <text>`,
 `compass review --progress <id> working|done <text> [--step K --of M]`,
@@ -192,6 +192,17 @@ same document) or `--timeout S` ends it; `--timeout S` bounds the whole wait
 and prints `timeout <id>` when it runs out. `--status`
 prints one `pending <id> <file>` line per request still waiting, the first
 file followed by `(+N more)` when the request lists N more.
+`--status <id>` prints the state of that review, answered or not, as the
+state list (`machine.js`) names it: a `review <id>` line, one `<part>: <state>
+(<label>)` line for the lifecycle, the send and the next version, one `verdict
+<file>: <state>` line per document, a line for each live part (`agent`,
+`connection`, `page`, `tab`), an `allowed:` line naming the actions the review's
+files allow and a `refused <action>: <reason>` line for each they refuse. A
+live part reads `unknown: no service` when no review service answers; with one
+running, the service says what it holds (`connection`, `tab` and a count of
+open pages) and the rest reads `unknown` with the reason. `--json` prints the
+state as one JSON object, its live parts and a `service` object beside them. An
+id that names no review prints a message on stderr and exits 1.
 `--cancel <id>` withdraws that pending request (removes its request file),
 which ends its waiter with `withdrawn <id>` and clears the review in the
 surface; an id that is not pending prints a message on stderr.
@@ -259,7 +270,7 @@ POLL_SECONDS = 0.5
 ACK_SECONDS = 60
 
 USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S] [--no-wait]\n"
-         "       compass review --status\n"
+         "       compass review --status [<id> [--json]]\n"
          "       compass review --wait <id> [--timeout S]\n"
          "       compass review --cancel <id>\n"
          "       compass review --close <id>\n"
@@ -276,7 +287,7 @@ USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [
 
 def _parse(args):
     opts = {"files": [], "whys": [], "title": None, "timeout": None, "wait": True,
-            "status": False, "install": False, "cancel": None, "rewait": None, "close": None,
+            "status": False, "status_id": None, "json": False, "install": False, "cancel": None, "rewait": None, "close": None,
             "editor": None, "selected": False, "reply": None, "progress": None,
             "tour": None, "propose": None, "step": None, "of": None,
             "serve": False, "detach": False, "stop": False, "port": None}
@@ -285,6 +296,11 @@ def _parse(args):
         arg = args[i]
         if arg == "--status":
             opts["status"] = True
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                i += 1
+                opts["status_id"] = args[i]
+        elif arg == "--json":
+            opts["json"] = True
         elif arg == "--install":
             opts["install"] = True
         elif arg == "--selected":
@@ -366,6 +382,10 @@ def _parse(args):
     if sum(modes) > 1:
         raise ValueError("--status, --cancel, --close, --install, --wait, --editor, --reply, --progress, "
                          "--tour, --propose-move and --serve are separate runs")
+    if opts["status"] and opts["files"]:
+        raise ValueError("--status takes one review id")
+    if opts["json"] and not (opts["status"] and opts["status_id"] is not None):
+        raise ValueError("--json goes with --status <id>")
     if (opts["detach"] or opts["stop"] or opts["port"] is not None) and not opts["serve"]:
         raise ValueError("--detach, --stop and --port go with --serve")
     if opts["serve"] and (opts["files"] or opts["whys"] or opts["title"] is not None or opts["timeout"] is not None
@@ -413,16 +433,80 @@ def _reasons(files, whys):
     return reasons
 
 
-def _status():
+def _pending_lines(vault):
+    for request in reviewlib.pending(vault):
+        extra = len(reviewlib.request_files(request)) - 1
+        more = f" (+{extra} more)" if extra > 0 else ""
+        print(f"pending {request.get('id')} {request.get('file')}{more}")
+    return 0
+
+
+def _live_parts(state, vault, review_id):
+    """`(live, why, service)` for the live parts of a review: `live` maps each
+    part to its state, `why` to the words that follow `unknown`, and `service`
+    describes the review service that was asked."""
+    import reviewserve
+
+    live, why = dict(state["live"]), {}
+    info = reviewserve.find_running(vault)
+    if info is None:
+        return live, {part: "no service" for part in live}, {"running": False}
+    held = reviewserve.request_state(info, review_id)
+    if held is None:
+        return live, {part: "the service did not answer" for part in live}, {"running": True, "answered": False}
+    tabs, pages = held.get("tabs", 0), held.get("pages", 0)
+    given = held.get("live") if isinstance(held.get("live"), dict) else {}
+    for part in live:
+        live[part] = given.get(part, "unknown")
+    why["agent"] = "not recorded"
+    why["connection"] = "no page open"
+    why["page"] = f"its own state is held by the page ({pages} page{'' if pages == 1 else 's'} open)" if pages else "no page open"
+    why["tab"] = f"{tabs} tabs open" if tabs > 1 else "no tab open"
+    return live, why, {"running": True, "tabs": tabs, "pages": pages}
+
+
+def _state_lines(state, live, why, service, labels):
+    lines = [f"review {state['id']}"]
+    for part in ("lifecycle", "send", "next"):
+        name = state["parts"][part]
+        lines.append(f"{part}: {name} ({labels.get(f'{part}.{name}', name)})")
+    for document in state["parts"]["verdict"]:
+        lines.append(f"verdict {document['file']}: {document['state']}")
+    for part, name in live.items():
+        if name == "unknown":
+            lines.append(f"{part}: unknown: {why.get(part, 'not held by the service')}")
+        elif part == "tab":
+            lines.append(f"tab: {name} ({service['tabs']} tab open)")
+        else:
+            lines.append(f"{part}: {name}")
+    lines.append("allowed: " + (", ".join(state["allowed"]) or "none"))
+    lines += [f"refused {action}: {reason}" for action, reason in state["refused"].items()]
+    return lines
+
+
+def _status(review_id=None, as_json=False):
     try:
         vault = vaultlib.find_vault_root()
     except FileNotFoundError:
         print("no .compass vault found")
         return 1
-    for request in reviewlib.pending(vault):
-        extra = len(reviewlib.request_files(request)) - 1
-        more = f" (+{extra} more)" if extra > 0 else ""
-        print(f"pending {request.get('id')} {request.get('file')}{more}")
+    if review_id is None:
+        return _pending_lines(vault)
+    found = reviewlib.find_request(vault, review_id)
+    if found is None:
+        sys.stderr.write(f"compass review: no review with id {review_id!r}\n")
+        return 1
+    try:
+        state = reviewlib.review_state(found[0], found[1])
+        labels = {f"{s['part']}.{s['id']}": s["label"] for s in reviewlib.load_machine()["states"]}
+    except reviewlib.MachineError as exc:
+        sys.stderr.write(f"compass review: {exc}\n")
+        return 1
+    live, why, service = _live_parts(state, vault, review_id)
+    if as_json:
+        print(json.dumps({**state, "live": live, "service": service}))
+    else:
+        print("\n".join(_state_lines(state, live, why, service, labels)))
     return 0
 
 
@@ -987,7 +1071,7 @@ def run(args):
     if opts["serve"]:
         return _serve(opts)
     if opts["status"]:
-        return _status()
+        return _status(opts["status_id"], opts["json"])
     if opts["cancel"] is not None:
         return _cancel(opts["cancel"])
     if opts["close"] is not None:
