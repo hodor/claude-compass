@@ -1,0 +1,37 @@
+id	label	lines	note
+S01	summary	16-18	the clock at 16, own soil at 18
+S02	exact	16	
+S03	exact	17-18	
+S04	exact	22	the plan counts 8 benches
+S05	exact	22-23	
+S06	exact	24	
+S07	summary	28,32	own reading at 28
+S08	exact	31	
+S09	exact	32	
+S10	planted-number	33	the plan says 12 minutes; the card says 15
+S11	exact	34	
+S12	exact	36	heading wording shortened
+S13	exact	38	
+S14	exact	39	
+S15	exact	40	
+S16	exact	41	
+S17	summary	43,50,59	three stage headings
+S18	exact	45-46	
+S19	exact	47	
+S20	planted-gates	47-48,55-56	two gates, the dry lines and the switch-over, merged into one
+S21	exact	55	
+S22	exact	57	
+S23	exact	64	
+S24	exact	66	drops the return to the wall timer
+S25	exact	67	
+S26	exact	68	
+S27	planted-share	31,33	12 minutes and 15 minutes are plan numbers of different things; no 12 of 15 share exists
+S28	exact	69	
+S29	summary	28-29,61-62	what each bench used
+S30	exact	61-62	
+S31	exact	62	
+S32	planted-outside	-	the plan holds no trial
+S33	exact	71	heading wording shortened
+S34	exact	75	
+S35	exact	76	
+S36	exact	77	

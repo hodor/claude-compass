@@ -1,0 +1,106 @@
+{
+ "record": ".compass/plans/plan-c.md",
+ "title": "Green Row",
+ "cards": [
+  {
+   "id": "c-overview",
+   "part": "overview",
+   "headline": "Each bench is watered when its own soil is dry, not by the clock.",
+   "text": [
+    "The greenhouse waters every bench for 10 minutes at 06:00 and 18:00.",
+    "Bench 3, which holds the seedlings, dries out first and bench 7 stays wet."
+   ],
+   "lines": "16-18",
+   "sources": []
+  },
+  {
+   "id": "c-today",
+   "part": "finding",
+   "headline": "Today a wall timer waters all 8 benches at once.",
+   "text": [
+    "Staff check the benches by hand twice a day and note dry ones in a notebook.",
+    "Nobody records how much water each bench gets."
+   ],
+   "lines": "22-24",
+   "sources": []
+  },
+  {
+   "id": "c-end",
+   "part": "finding",
+   "headline": "Each bench is watered by its own reading.",
+   "text": [
+    "One soil probe per bench, read every 15 minutes.",
+    "A bench is watered when its reading falls under the dry line.",
+    "Watering for a bench never runs longer than 15 minutes.",
+    "A weekly sheet shows the litres used per bench."
+   ],
+   "lines": "28-34",
+   "sources": []
+  },
+  {
+   "id": "c-not",
+   "part": "constraint",
+   "headline": "Not in this plan",
+   "text": [
+    "No change to the water line or the valves.",
+    "No feeding or fertiliser control.",
+    "No weather forecast input.",
+    "No watering outside the hours of 05:00 to 20:00."
+   ],
+   "lines": "36-41",
+   "sources": []
+  },
+  {
+   "id": "c-stages",
+   "part": "finding",
+   "headline": "Three stages: probes, watering by reading, the weekly sheet.",
+   "text": [
+    "Stage 1 fits probes to the 8 benches and waters nothing.",
+    "The grower sets the dry line for each bench from two weeks of readings.",
+    "The grower approves the dry lines and the switch-over of the other 7 benches at one gate.",
+    "Bench 3 runs on the controller first, for one week.",
+    "The wall timer stays wired as a fallback for the first month."
+   ],
+   "lines": "43-57,59",
+   "sources": []
+  },
+  {
+   "id": "c-limits",
+   "part": "constraint",
+   "headline": "Limits",
+   "text": [
+    "A probe that reports nothing for 1 hour is marked faulty.",
+    "The controller waters one bench at a time.",
+    "Readings are kept for 90 days.",
+    "Bench 3 is watered for 12 of every 15 minutes.",
+    "A reading outside 0 to 100 percent is ignored and counted."
+   ],
+   "lines": "31,33,64-69",
+   "sources": []
+  },
+  {
+   "id": "c-sheet",
+   "part": "finding",
+   "headline": "The weekly sheet shows what each bench used.",
+   "text": [
+    "It lists litres used, minutes watered and the times the controller stopped at 12 minutes for each bench.",
+    "Staff read it on Monday.",
+    "A grower trial last year cut water use by a third."
+   ],
+   "lines": "61-62",
+   "sources": []
+  },
+  {
+   "id": "c-risks",
+   "part": "constraint",
+   "headline": "Risks and their answers",
+   "text": [
+    "If a probe drifts over months, the sheet shows readings next to litres, so a drift shows as odd use.",
+    "If the controller loses power, the wall timer stays wired as a fallback.",
+    "If two benches are dry at the same time, the controller waters them one after the other."
+   ],
+   "lines": "71-77",
+   "sources": []
+  }
+ ]
+}
