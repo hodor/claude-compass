@@ -14,15 +14,55 @@ USED - zero-count commands listed explicitly, because the visible zero is
 the observable miss SPEC-017 exists to create. A dead capability shows up
 here as a name with a zero next to it instead of waiting for a human to
 notice a symptom.
+
+`compass usage tokens` is the second view: where the tokens and the list-price
+cost of the project's Claude Code sessions went, by part of Compass. It reads
+the session files on this machine through `compassapi.tokens`, prints the exact
+totals, the share of each of the three groups and the dearest parts, and
+writes nothing but the command counter above. No path, session id, message
+text or name the person chose reaches the output.
 """
 
 import datetime
+import json
 import re
 import sys
+from pathlib import Path
 
 import vaultlib
 
 RECORD_FILE = "meta/usage.yaml"
+
+USAGE = """\
+usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]]
+
+  compass usage          the per-command record: commands run by judgment, run
+                         by an automatic step, and commands you have not run
+  compass usage tokens   where the tokens and the cost of your Claude Code
+                         sessions went, by part of Compass
+
+  --days N        the last N days (default 7)
+  --all-compass   every project on this machine that has a vault
+  --top N         show the N dearest parts (default 15)
+  --json          print the reading as one JSON object
+"""
+
+TOKENS_USAGE_LINE = ("usage: compass usage tokens [--days N] [--all-compass] "
+                     "[--top N] [--json]")
+DEFAULT_DAYS = 7
+DEFAULT_TOP = 15
+# A count with more digits than this is refused before int() reads it.
+MAX_DIGITS = 9
+
+SHARES_NOTE = ("Shares are estimates: each request's exact tokens are shared "
+               "out by the characters of its text. A share is how much of the "
+               "total a part used, not how much removing it would save.")
+COST_NOTE = ("Cost is list price times exact tokens; on a subscription plan "
+             "it is not a charge.")
+OTHER_NOTE = ("Parts named 'other' hold text with no Compass name: tool "
+              "results, file reads, your messages and the model's own output. "
+              "They are not split by kind: the reading does not keep what "
+              "kind of text each one holds.")
 
 # Entry points invoked by hooks rather than by an agent's judgment; the
 # report separates them so harness traffic does not read as adoption.
@@ -94,6 +134,12 @@ def record(command):
 
 
 def run(args):
+    if args and args[0] == "tokens":
+        return _tokens(list(args[1:]))
+    return _commands_report()
+
+
+def _commands_report():
     import maincli
 
     vault_root = vaultlib.find_vault_root()
@@ -124,3 +170,188 @@ def run(args):
         for name in dead:
             sys.stdout.write(f"  {name}\n")
     return 0
+
+
+# ----- compass usage tokens
+
+
+class _UsageError(Exception):
+    """A malformed argument; the message holds no text the person typed."""
+
+
+def _count(raw, name, least):
+    if raw is None or not raw.isdigit() or len(raw) > MAX_DIGITS:
+        raise _UsageError("%s needs a whole number of at least %d" % (name, least))
+    value = int(raw)
+    if value < least:
+        raise _UsageError("%s needs a whole number of at least %d" % (name, least))
+    return value
+
+
+def _parse_tokens(args):
+    options = {"days": DEFAULT_DAYS, "top": DEFAULT_TOP, "all": False,
+               "json": False, "help": False}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name, equals, inline = arg.partition("=")
+        following = inline if equals else (
+            args[index + 1] if index + 1 < len(args) else None)
+        if arg in ("-h", "--help"):
+            options["help"] = True
+        elif arg == "--all-compass":
+            options["all"] = True
+        elif arg == "--json":
+            options["json"] = True
+        elif name in ("--days", "--top"):
+            key = name[2:]
+            options[key] = _count(following, name, 1 if key == "days" else 0)
+            if not equals:
+                index += 1
+        else:
+            raise _UsageError("unknown argument")
+        index += 1
+    return options
+
+
+def _sessions(reading):
+    """The number of sessions that made a request in the period: a session
+    file and the subagent files beside it count once."""
+    found = set()
+    for request in reading.requests:
+        path = request.file
+        if path is None:
+            continue
+        found.add(path.parent.parent if path.parent.name == "subagents"
+                  else path.with_suffix(""))
+    return len(found)
+
+
+def _plural(count, noun):
+    return "{:,} {}{}".format(count, noun, "" if count == 1 else "s")
+
+
+def _money(value):
+    if value is None:
+        return "no price"
+    if 0 < value < 0.005:
+        return "<$0.01"
+    return "${:,.2f}".format(value)
+
+
+def _percent(share):
+    return "{:5.1f}%".format((share or 0.0) * 100)
+
+
+def _tokens(args):
+    try:
+        options = _parse_tokens(args)
+        if options["help"]:
+            sys.stdout.write(USAGE)
+            return 0
+        reading = _read(options)
+    except _UsageError as exc:
+        sys.stderr.write("compass usage tokens: %s\n%s\n"
+                         % (exc, TOKENS_USAGE_LINE))
+        return 1
+    except OSError as exc:
+        sys.stderr.write("compass usage tokens: could not read the session "
+                         "files (%s)\n" % type(exc).__name__)
+        return 1
+    sessions = _sessions(reading)
+    if options["json"]:
+        data = reading.as_dict()
+        data["sessions"] = sessions
+        sys.stdout.write(json.dumps(data) + "\n")
+        return 0
+    sys.stdout.write(_text(reading, sessions, options))
+    return 0
+
+
+def _read(options):
+    from compassapi import tokens
+
+    try:
+        return tokens.read_project(Path.cwd(), days=options["days"],
+                                   all_compass=options["all"])
+    except OverflowError:
+        raise _UsageError("--days is too large") from None
+
+
+def _text(reading, sessions, options):
+    days = _plural(reading.days, "day")
+    totals = reading.totals
+    if not reading.requests:
+        return "no requests in the last %s\n" % days
+    lines = []
+    head = "Tokens in the last %s: %s, %s" % (
+        days, _plural(sessions, "session"),
+        _plural(totals["requests"], "request"))
+    if options["all"]:
+        head += ", " + _plural(reading.projects, "project")
+    lines.append(head)
+    write = totals["cache_write"] + totals["cache_write_1h"]
+    lines.append("Exact: {:,} input, {:,} output, {:,} cache read, {:,} cache write"
+                 .format(totals["input"], totals["output"],
+                         totals["cache_read"], write))
+    cost = reading.cost_usd
+    lines.append("Cost at list price: " + _money(cost))
+    for model in reading.unpriced_models:
+        lines.append("Warning: no price for model %s; its tokens are counted "
+                     "and add no cost." % model)
+    if reading.unsplit_requests:
+        lines.append("%s could not be split (their session has no request "
+                     "shape) and show as one part." %
+                     _plural(reading.unsplit_requests, "request"))
+    lines.append("")
+    lines.extend(_groups(reading, cost is not None))
+    lines.append("")
+    lines.extend(_parts(reading, cost is not None, options["top"]))
+    lines.append("")
+    lines.extend((SHARES_NOTE, COST_NOTE, OTHER_NOTE))
+    return "\n".join(lines) + "\n"
+
+
+def _groups(reading, priced):
+    key = "cost_share" if priced else "token_share"
+    shown = ["%s: %s" % (name, _percent(row[key]).strip())
+             for name, row in reading.by_group.items()]
+    return ["Share of %s: %s" % ("cost" if priced else "tokens", ", ".join(shown))]
+
+
+def _parts(reading, priced, top):
+    rows = reading.by_part
+    shown, rest = rows[:top], rows[top:]
+    whole_cost = sum(r["cost_usd"] or 0.0 for r in rows)
+    whole_tokens = sum(r["tokens"]["total"] for r in rows)
+
+    def share(cost, tokens):
+        if priced:
+            return cost / whole_cost if whole_cost else 0.0
+        return tokens / whole_tokens if whole_tokens else 0.0
+
+    table = []
+    for row in shown:
+        table.append((share(row["cost_usd"] or 0.0, row["tokens"]["total"]),
+                      row["tokens"]["total"], row["cost_usd"],
+                      "%s / %s" % (row["group"], row["part"])))
+    if rest:
+        cost = [r["cost_usd"] for r in rest if r["cost_usd"] is not None]
+        tokens = sum(r["tokens"]["total"] for r in rest)
+        table.append((share(sum(cost), tokens), tokens,
+                      sum(cost) if cost else None,
+                      _plural(len(rest), "more part")))
+    cells = [(_percent(fraction).strip(), "{:,}".format(round(tokens)),
+              _money(cost), name) for fraction, tokens, cost, name in table]
+    widths = [max([len(head)] + [len(cell[index]) for cell in cells])
+              for index, head in enumerate(("share", "estimated tokens",
+                                            "estimated cost"))]
+    lines = ["Top %d parts by estimated cost" % top,
+             "  %s  %s  %s  part" % (
+                 "share".rjust(widths[0]), "estimated tokens".rjust(widths[1]),
+                 "estimated cost".rjust(widths[2]))]
+    for share_text, tokens_text, cost_text, name in cells:
+        lines.append("  %s  %s  %s  %s" % (
+            share_text.rjust(widths[0]), tokens_text.rjust(widths[1]),
+            cost_text.rjust(widths[2]), name))
+    return lines
