@@ -62,7 +62,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
     assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
         draw.FACE_ORDER)
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
-        draw.CHIBI_ORDER) | set(draw.MORE_ORDER) == set(draw.VARIANTS)
+        draw.CHIBI_ORDER) | set(draw.MORE_ORDER) | set(
+            draw.ROSE_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -277,31 +278,27 @@ def test_variant_picture_shows_each_look_at_three_sizes():
     assert set(text_runs(picture)) == {"working", "done", "waiting on you"}
 
 
-def test_cards_cover_the_overview_each_variant_and_a_question():
+def test_cards_open_with_the_overview_then_one_card_for_each_rose():
     cites = draw.record_text()[1]
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
-    assert ids[1:-1] == ["c-pocket", "c-hiker", "c-faces", "c-hub",
-                         "c-walker", "c-simple-hiker", "c-chibi-hiker",
-                         "c-more-cute", "c-more-shapes"]
+    assert ids[1:-1] == ["c-%s" % v.replace("_", "-")
+                         for v in draw.ROSE_ORDER]
     assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
-    assert listing[-1]["recommended"] in choices
     assert all(len(c.split()) == 1 for c in choices)
-    assert choices[:-1] == [draw.VARIANTS[v]["short"] for v in
-                            draw.ALL_ORDER + draw.SIMPLE_ORDER
-                            + draw.CHIBI_ORDER + draw.MORE_ORDER]
-    assert listing[-1]["recommended"] in {
-        draw.VARIANTS[v]["short"] for v in draw.CHIBI_ORDER}
+    assert choices == [draw.VARIANTS[v]["short"] for v in draw.ROSE_ORDER] + [
+        "None"]
+    assert listing[-1]["recommended"] == draw.VARIANTS["rose_classic"][
+        "short"]
 
 
-def test_the_page_keeps_every_card_id_it_was_first_sent_with():
+def test_the_page_keeps_the_overview_and_question_ids_across_rounds():
     ids = {c["id"] for c in draw.cards(draw.record_text()[1])}
-    assert {"c-overview", "c-pocket", "c-hiker", "c-hub", "c-walker",
-            "c-simple-hiker", "q-choice"} <= ids
+    assert {"c-overview", "q-choice"} <= ids
 
 
 def test_record_cites_lines_that_hold_the_words_it_describes():
@@ -998,19 +995,13 @@ def test_the_preview_page_draws_a_32_grid_design_at_its_own_size():
         assert draw.VARIANTS[variant]["name"] in page
 
 
-def test_the_two_more_cards_show_all_ten_more_designs_once():
+def test_the_overview_and_choice_pictures_show_every_rose_once():
     listing = draw.cards(draw.record_text()[1])
-    by_id = {c["id"]: c for c in listing}
-    shown = []
-    for card_id in ("c-more-cute", "c-more-shapes"):
-        shown += re.findall(r'data-variant="([a-z_]+)" data-look="done"',
-                            by_id[card_id]["picture"])
-    assert sorted(set(shown)) == sorted(draw.MORE_ORDER)
-    assert sorted(draw.CUTE_ORDER + draw.SHAPE_ORDER) == sorted(
-        draw.MORE_ORDER)
-    faces = by_id["c-faces"]["picture"]
-    for variant in ("hiker",) + draw.FACE_ORDER:
-        assert 'data-variant="%s"' % variant in faces
+    for card in (listing[0], listing[-1]):
+        shown = re.findall(r'data-variant="([a-z_]+)" data-look="done"',
+                           card["picture"])
+        assert sorted(set(shown)) == sorted(draw.ROSE_ORDER)
+        assert not set(shown) - set(draw.ROSE_ORDER)
 
 
 def test_every_card_fits_the_page_word_limits():
@@ -1023,3 +1014,285 @@ def test_every_card_fits_the_page_word_limits():
             else:
                 words += len(item.split())
         assert words <= 60, (card["id"], words)
+
+
+# ----- the compass roses: map and chart roses whose rose or needle turns
+
+ROSE_COMBOS = [(v, look) for v in draw.ROSE_ORDER for look in draw.LOOKS]
+ROSE_HEADINGS = sorted(set(draw.SPIN_HEADINGS) | {
+    h % 360 for h in draw.WOBBLE_HEADINGS})
+
+
+def turning(variant, look, heading):
+    """The pixels of the part that turns at a heading."""
+    return draw.needle_canvas(variant, look, heading).painted()
+
+
+def test_there_are_ten_roses_listed_first_in_the_record():
+    assert len(draw.ROSE_ORDER) == 10 == len(set(draw.ROSE_ORDER))
+    assert not set(draw.ROSE_ORDER) & (set(draw.ALL_ORDER) | set(
+        draw.MORE_ORDER) | set(draw.SIMPLE_ORDER) | set(draw.CHIBI_ORDER))
+    text, cites = draw.record_text()
+    first_rose = int(cites[draw.ROSE_ORDER[0]].split("-")[0])
+    first_old = int(cites[draw.ALL_ORDER[0]].split("-")[0])
+    assert first_rose < first_old
+    assert text.index("## Compass roses") < text.index("## Pocket")
+
+
+@pytest.mark.parametrize("variant,look", ROSE_COMBOS)
+def test_a_rose_renders_its_look_on_its_own_grid_in_palette_letters(
+        variant, look):
+    size = draw.grid_size(variant)
+    assert size in (16, 32)
+    for heading in (None, 0, 15, 45, 90, 200, 330):
+        rows = draw.sprite(variant, look, heading)
+        assert len(rows) == size and all(len(r) == size for r in rows)
+        assert set("".join(rows)) <= set(draw.PALETTE) | {"."}
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_turning_part_stays_inside_its_grid_and_never_vanishes(
+        variant):
+    size = draw.grid_size(variant)
+    north = len(turning(variant, "working", 0))
+    for heading in range(0, 360, 5):
+        pixels = turning(variant, "working", heading)
+        # clipping at the grid edge or a point dropping out would shrink it
+        assert len(pixels) >= 0.8 * north, (variant, heading)
+        assert all(0 <= x < size and 0 <= y < size for x, y in pixels)
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_leaves_the_bottom_row_clear_unless_it_holds_a_letter(
+        variant):
+    size = draw.grid_size(variant)
+    for look in draw.LOOKS:
+        for heading in ROSE_HEADINGS:
+            rows = draw.sprite(variant, look, heading)
+            marks = set(draw.corner_marks(look, size))
+            for x, y in [(x, size - 1) for x in range(size)]:
+                assert rows[y][x] == "." or (x, y) in marks or (
+                    variant == "rose_classic"), (variant, look, x, y)
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_the_three_looks_of_a_rose_differ_at_the_same_heading(variant):
+    frames = {tuple(draw.sprite(variant, look, 0)) for look in draw.LOOKS}
+    assert len(frames) == 3
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_turns_through_24_frames_and_wobbles_through_several(variant):
+    working = draw.needle_frames(variant, "working")
+    assert len(re.findall(r'<g data-heading="\d+" opacity="\d">',
+                          working)) == 24
+    waiting = draw.needle_frames(variant, "waiting")
+    assert len(re.findall(r'data-heading="(\d+)"', waiting)) == len(
+        {h % 360 for h in draw.WOBBLE_HEADINGS}) > 1
+    for markup, slots in ((working, 24), (waiting, len(draw.WOBBLE_HEADINGS))):
+        tracks = animation_values(markup)
+        for slot in range(slots):
+            assert sum(int(t[slot]) for t in tracks) == 1
+    assert "<animate" not in draw.needle_frames(variant, "done")
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_every_frame_of_a_rose_spin_is_a_different_picture(variant):
+    frames = {tuple(draw.sprite(variant, "working", h))
+              for h in draw.SPIN_HEADINGS}
+    assert len(frames) >= 20
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_done_look_points_north_with_red_at_the_top(variant):
+    layers = draw.parts(variant, "done")
+    size, (hx, hy) = layers["size"], layers["hub"]
+    north = turning(variant, "done", 0)
+    # at heading 0 the turning part is balanced about the north line
+    cx, _ = centroid(north)
+    assert abs(cx - (hx - 0.5)) <= 0.6, cx
+    canvas = draw.needle_canvas(variant, "done", 0)
+    top = min(y for _, y in north)
+    tip = [(x, y) for x, y in north if y <= top + 2]
+    assert any(abs(x + 0.5 - hx) <= 2 and canvas.get(x, y) in {
+        "n", "r", "R", "u", "y", "w"} for x, y in tip), tip
+    assert top < hy - size // 4
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_done_look_lights_a_north_cue_the_working_look_lacks(variant):
+    working = draw.sprite(variant, "working", 0)
+    done = draw.sprite(variant, "done", 0)
+    size = draw.grid_size(variant)
+    marks = set(draw.corner_marks("done", size))
+    changed = {(x, y) for y in range(size) for x in range(size)
+               if working[y][x] != done[y][x] and (x, y) not in marks}
+    assert changed, "done shows more than the sparkle"
+    assert any(y < size // 2 or x < 2 or x > size - 3 for x, y in changed)
+
+
+@pytest.mark.parametrize("variant", draw.ROSE_ORDER)
+def test_a_rose_waiting_look_differs_from_working_beyond_the_mark(variant):
+    size = draw.grid_size(variant)
+    marks = set(draw.corner_marks("waiting", size))
+    working = draw.sprite(variant, "working", 0)
+    waiting = draw.sprite(variant, "waiting", 0)
+    assert any(working[y][x] != waiting[y][x] and (x, y) not in marks
+               for y in range(size) for x in range(size))
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in draw.ROSE_ORDER for look in ("done", "waiting")])
+def test_a_rose_shows_its_whole_corner_mark(variant, look):
+    layers = draw.parts(variant, look)
+    for heading in (None, 0) + tuple(
+            h % 360 for h in draw.WOBBLE_HEADINGS):
+        rows = draw.sprite(variant, look, heading)
+        for x, y in draw.corner_marks(look, layers["size"]):
+            assert rows[y][x] == layers["mark"], (x, y, heading)
+
+
+def test_the_roses_differ_from_each_other_and_from_every_earlier_design():
+    for variant in draw.ROSE_ORDER:
+        mine = draw.sprite(variant, "done", 0)
+        for other in draw.VARIANTS:
+            if other == variant:
+                continue
+            theirs = draw.sprite(other, "done", 0)
+            if len(theirs) != len(mine):
+                continue
+            changed = sum(a != b for ra, rb in zip(mine, theirs)
+                          for a, b in zip(ra, rb))
+            assert changed >= len(mine) * len(mine) // 10, (variant, other)
+
+
+def test_the_rose_silhouettes_differ_pairwise():
+    small = {}
+    for variant in draw.ROSE_ORDER:
+        small[variant] = silhouette(variant) | {
+            (x // (draw.grid_size(variant) // 16), y // (
+                draw.grid_size(variant) // 16))
+            for x, y in turning(variant, "done", 0)}
+    for i, a in enumerate(draw.ROSE_ORDER):
+        for b in draw.ROSE_ORDER[i + 1:]:
+            if draw.grid_size(a) == draw.grid_size(b):
+                assert len(small[a] ^ small[b]) >= 10, (a, b)
+
+
+def test_classic_letters_stay_still_while_the_rose_turns_and_n_lights_up():
+    working = draw.parts("rose_classic", "working")["over"]
+    for look, colour in (("working", "w"), ("done", "y"), ("waiting", "n")):
+        over = draw.parts("rose_classic", look)["over"]
+        assert over.get(14, 0) == colour
+        assert over.get(28, 14) == working.get(28, 14) == "w"
+    for heading in (0, 45, 90):
+        rows = draw.sprite("rose_classic", "working", heading)
+        assert rows[0][14] == "w" and rows[14][28] == "w"
+
+
+def test_eight_winds_and_brass_keep_the_rose_still_and_turn_a_needle():
+    for variant in ("rose_eight", "rose_brass"):
+        layers = draw.parts(variant, "working")
+        assert "turn" not in layers
+        assert draw.needle_canvas(variant, "working", 90).painted() != \
+            draw.needle_canvas(variant, "working", 0).painted()
+        under = layers["under"].lines()
+        assert draw.parts(variant, "waiting")["under"].lines() == under or (
+            variant == "rose_eight")
+
+
+def test_mariner_and_bearing_markers_light_gold_when_done_and_red_waiting():
+    for variant in ("rose_mariner", "rose_bearing"):
+        colours = {look: draw.parts(variant, look)["over"].get(15, 0)
+                   for look in draw.LOOKS}
+        assert colours == {"working": "m", "done": "y", "waiting": "n"}
+
+
+def test_bearing_red_tick_meets_the_marker_only_at_north():
+    north = draw.needle_canvas("rose_bearing", "done", 0)
+    assert {north.get(15, 3), north.get(16, 3)} & {"n"}
+    east = draw.needle_canvas("rose_bearing", "working", 90)
+    assert "n" not in {east.get(x, y) for x in range(13, 19)
+                       for y in range(0, 6)}
+
+
+def test_mariner_has_sixteen_points():
+    canvas = draw.needle_canvas("rose_mariner", "done", 0)
+    tips = 0
+    for i in range(16):
+        x, y = draw._polar(16, 16, 22.5 * i, 5.0)
+        if canvas.get(int(x), int(y)) != ".":
+            tips += 1
+    assert tips == 16
+
+
+def test_fleur_north_arm_is_a_red_fleur_de_lis_wider_than_a_point():
+    canvas = draw.needle_canvas("rose_fleur", "done", 0)
+    red_rows = {}
+    for x, y in canvas.painted():
+        if canvas.get(x, y) in ("n", "r"):
+            red_rows.setdefault(y, set()).add(x)
+    assert red_rows and max(red_rows) < 16
+    assert max(len(xs) for xs in red_rows.values()) >= 7
+
+
+def test_antique_keeps_to_the_map_palette():
+    allowed = {".", "P", "q", "Q", "R"}
+    for look in draw.LOOKS:
+        for heading in (0, 45, 200):
+            assert set("".join(draw.sprite("rose_antique", look,
+                                           heading))) <= allowed
+
+
+def test_map_app_is_flat_and_rings_blue_when_done_amber_while_waiting():
+    rings = {look: draw.parts("rose_app", look)["under"].get(3, 3)
+             for look in draw.LOOKS}
+    assert rings == {"working": "w", "done": "b", "waiting": "y"}
+    for look in draw.LOOKS:
+        layers = draw.parts("rose_app", look)
+        body = set("".join(layers["under"].lines() + layers["over"].lines()
+                           + draw.needle_canvas("rose_app", look,
+                                                45).lines()))
+        assert len(body - {"."}) <= 4
+
+
+def test_little_rose_and_map_app_read_at_16_pixels():
+    for variant in ("rose_little", "rose_app"):
+        assert draw.grid_size(variant) == 16
+        rows = draw.sprite(variant, "done")
+        red = letters(rows, "n") + letters(rows, "r")
+        assert red and max(y for _, y in red) < 8
+        assert coloured(rows) >= 40
+
+
+def test_rose_face_keeps_its_face_small_and_drawn_over_the_rose():
+    for look in draw.LOOKS:
+        layers = draw.parts("rose_face", look)
+        face = layers["face"].painted()
+        assert face and all(12 <= x <= 19 and 11 <= y <= 20
+                            for x, y in face)
+        for heading in (0, 45, 200):
+            rows = draw.sprite("rose_face", look, heading)
+            assert all(rows[y][x] == layers["face"].get(x, y)
+                       for x, y in face)
+
+
+def test_every_rose_card_picture_shows_its_three_looks_at_three_sizes():
+    for variant in draw.ROSE_ORDER:
+        picture = draw.variant_picture(variant)
+        assert picture.count('data-variant="%s"' % variant) == 9
+        assert all(len(w.split()) <= 3 for w in text_runs(picture))
+
+
+def test_the_record_describes_each_rose_in_the_lines_its_card_cites():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for variant in draw.ROSE_ORDER:
+        assert all(s in cited(variant) for s in draw.ROSE_SECTIONS[variant])
+    assert all(s in cited("roses") for s in draw.ROSE_LINES)
+    assert draw.ROSE_CHOICE_NOTE in cited("choice")
