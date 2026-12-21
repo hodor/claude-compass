@@ -72,17 +72,17 @@ def test_the_description_is_one_short_sentence(front):
     assert description.endswith(".")
 
 
-def test_the_manifest_of_compass_names_lists_the_skill():
+def test_the_plugin_manifest_lists_the_compass_usage_skill():
     assert "compass-usage" in parts.load_manifest()["skills"]
 
 
 # ----- the commands it runs
 
 def test_the_skill_runs_compass_usage_tokens_in_both_path_forms(text):
-    lines = [l for l in text.splitlines() if "usage tokens" in l]
-    assert any('python3 "$CLAUDE_PLUGIN_ROOT/cli/compass" usage tokens' in l
-               for l in lines)
-    assert any("python3 .claude/cli/compass usage tokens" in l for l in lines)
+    lines = [row for row in text.splitlines() if "usage tokens" in row]
+    assert any('python3 "$CLAUDE_PLUGIN_ROOT/cli/compass" usage tokens' in row
+               for row in lines)
+    assert any("python3 .claude/cli/compass usage tokens" in row for row in lines)
 
 
 def test_every_compass_command_in_the_skill_is_one_the_cli_dispatches(text):

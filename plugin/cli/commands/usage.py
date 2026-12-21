@@ -61,8 +61,8 @@ COST_NOTE = ("Cost is list price times exact tokens; on a subscription plan "
              "it is not a charge.")
 OTHER_NOTE = ("Parts named 'other' hold text with no Compass name: tool "
               "results, file reads, your messages and the model's own output. "
-              "They are not split by kind: the reading does not keep what "
-              "kind of text each one holds.")
+              "The reading keeps one total for each, not a total per kind "
+              "of text.")
 
 # Entry points invoked by hooks rather than by an agent's judgment; the
 # report separates them so harness traffic does not read as adoption.
@@ -239,6 +239,12 @@ def _money(value):
     return "${:,.2f}".format(value)
 
 
+def _printable(name):
+    """A model name cut to 60 characters, with any character outside letters,
+    digits and `._:/@-` shown as `?`."""
+    return re.sub(r"[^A-Za-z0-9._:/@-]", "?", name[:60])
+
+
 def _percent(share):
     return "{:5.1f}%".format((share or 0.0) * 100)
 
@@ -298,7 +304,7 @@ def _text(reading, sessions, options):
     lines.append("Cost at list price: " + _money(cost))
     for model in reading.unpriced_models:
         lines.append("Warning: no price for model %s; its tokens are counted "
-                     "and add no cost." % model)
+                     "and add no cost." % _printable(model))
     if reading.unsplit_requests:
         lines.append("%s could not be split (their session has no request "
                      "shape) and show as one part." %
@@ -346,7 +352,9 @@ def _parts(reading, priced, top):
     widths = [max([len(head)] + [len(cell[index]) for cell in cells])
               for index, head in enumerate(("share", "estimated tokens",
                                             "estimated cost"))]
-    lines = ["Top %d parts by estimated cost" % top,
+    what = "estimated " + ("cost" if priced else "tokens")
+    lines = ["Top %d parts by %s" % (len(shown), what) if shown
+             else "Parts by " + what,
              "  %s  %s  %s  part" % (
                  "share".rjust(widths[0]), "estimated tokens".rjust(widths[1]),
                  "estimated cost".rjust(widths[2]))]

@@ -8,7 +8,6 @@ import json
 import os
 import re
 import sys
-import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 
@@ -22,7 +21,6 @@ from commands import usage as usage_cmd  # noqa: E402
 from compassapi import parts, privacy  # noqa: E402
 
 SONNET = "claude-sonnet-5-5"
-OPUS = "claude-opus-5-5"
 UNPRICED = "claude-haiku-9-9"
 PERSON = "invented-person-7421"
 OWN_SKILL = "jordan-invented-notes"
@@ -188,13 +186,13 @@ def money(value):
 
 # ----- the report in order
 
-def test_the_report_runs_in_the_agreed_order(world):
+def test_the_report_prints_headline_totals_cost_shares_parts_then_notes_in_that_order(world):
     plain_session(world)
     code, out, err = invoke("tokens")
     assert code == 0, err
     marks = [out.index(text) for text in (
         "last 7 days", "Exact", "Cost at list price", "Share of cost",
-        "Top 15 parts", SHARES_NOTE, COST_NOTE)]
+        "parts by estimated cost", SHARES_NOTE, COST_NOTE)]
     assert marks == sorted(marks), out
     lines = out.splitlines()
     assert "1 session," in lines[0] and "2 requests" in lines[0]
@@ -221,7 +219,7 @@ def test_the_group_line_carries_each_groups_share_of_cost(world):
     plain_session(world)
     _, out, _ = invoke("tokens")
     data = as_json(world)
-    line = next(l for l in out.splitlines() if l.startswith("Share of cost"))
+    line = next(row for row in out.splitlines() if row.startswith("Share of cost"))
     for group in (COMPASS, AGENTS, OTHER):
         share = data["by_group"][group]["cost_share"]
         assert "{}: {:.1f}%".format(group, share * 100) in line, line
@@ -230,14 +228,14 @@ def test_the_group_line_carries_each_groups_share_of_cost(world):
 def test_the_part_rows_are_sorted_by_cost_and_name_their_group(world):
     plain_session(world)
     _, out, _ = invoke("tokens")
-    rows = [l for l in out.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
+    rows = [row for row in out.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
     assert rows, out
-    costs = [float(re.search(r"\$([\d,]+\.\d\d)", l).group(1).replace(",", ""))
-             for l in rows]
+    costs = [float(re.search(r"\$([\d,]+\.\d\d)", row).group(1).replace(",", ""))
+             for row in rows]
     assert costs == sorted(costs, reverse=True)
-    assert any(OTHER + " / " + parts.OTHER in l for l in rows)
-    assert any(COMPASS + " / rule compass-pipeline" in l for l in rows)
-    assert any(OTHER + " / " + parts.OWN in l for l in rows)
+    assert any(OTHER + " / " + parts.OTHER in row for row in rows)
+    assert any(COMPASS + " / rule compass-pipeline" in row for row in rows)
+    assert any(OTHER + " / " + parts.OWN in row for row in rows)
 
 
 def test_the_default_list_holds_15_parts_then_the_rest_summed(world):
@@ -246,7 +244,7 @@ def test_the_default_list_holds_15_parts_then_the_rest_summed(world):
     every = data["by_part"]
     assert len(every) > 17
     _, out, _ = invoke("tokens")
-    rows = [l for l in out.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
+    rows = [row for row in out.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
     assert len(rows) == 16, out
     rest = rows[-1]
     assert "%d more parts" % (len(every) - 15) in rest
@@ -259,10 +257,10 @@ def test_top_n_changes_how_many_parts_show_and_zero_shows_only_the_rest(world):
     many_part_session(world)
     every = len(as_json(world)["by_part"])
     _, two, _ = invoke("tokens", "--top", "2")
-    rows = [l for l in two.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
+    rows = [row for row in two.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
     assert len(rows) == 3 and "%d more parts" % (every - 2) in rows[-1]
     code, none, _ = invoke("tokens", "--top", "0")
-    rows = [l for l in none.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
+    rows = [row for row in none.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
     assert code == 0 and len(rows) == 1 and "%d more parts" % every in rows[0]
 
 
@@ -270,7 +268,7 @@ def test_a_top_larger_than_the_parts_shows_every_part_and_no_rest_row(world):
     plain_session(world)
     every = len(as_json(world)["by_part"])
     _, out, _ = invoke("tokens", "--top", "500")
-    rows = [l for l in out.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
+    rows = [row for row in out.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
     assert len(rows) == every and "more part" not in out
 
 
@@ -278,11 +276,11 @@ def test_the_part_rows_add_up_to_the_totals_shown(world):
     many_part_session(world)
     _, out, _ = invoke("tokens", "--top", "3")
     data = as_json(world)
-    rows = [l for l in out.splitlines() if re.match(r"^\s+\d+\.\d%", l)]
-    tokens = sum(tokens_of_row(l) for l in rows)
+    rows = [row for row in out.splitlines() if re.match(r"^\s+\d+\.\d%", row)]
+    tokens = sum(tokens_of_row(row) for row in rows)
     estimate = sum(r["tokens"]["total"] for r in data["by_part"])
     assert abs(tokens - estimate) <= len(rows)
-    shares = sum(float(re.match(r"^\s+(\d+\.\d)%", l).group(1)) for l in rows)
+    shares = sum(float(re.match(r"^\s+(\d+\.\d)%", row).group(1)) for row in rows)
     assert abs(shares - 100.0) <= 0.1 * len(rows)
 
 
@@ -295,7 +293,7 @@ def test_the_two_fixed_lines_and_the_other_line_close_the_report(world):
     tail = out.splitlines()[-3:]
     assert tail[0] == SHARES_NOTE and tail[1] == COST_NOTE
     assert tail[2].startswith("Parts named 'other'")
-    assert "tool results" in tail[2] and "not split" in tail[2]
+    assert "tool results" in tail[2] and "one total" in tail[2]
 
 
 # ----- models with no price
@@ -517,7 +515,7 @@ def test_the_only_file_written_is_the_command_counter(world):
 
 # ----- bare `compass usage` and the help
 
-def test_bare_usage_prints_the_command_counts_exactly_as_before(world):
+def test_bare_usage_prints_the_per_command_record(world):
     meta = world["project"] / ".compass" / "meta"
     meta.mkdir(parents=True, exist_ok=True)
     (meta / "usage.yaml").write_text(
@@ -547,8 +545,25 @@ def test_the_help_names_both_views_and_every_option(world):
         assert text in out
 
 
-def test_the_command_list_line_names_both_views_and_keeps_its_phrase():
+def test_the_command_list_line_names_both_views_and_has_the_phrase_commands_you_have_not_run():
     helps = dict(maincli.COMMAND_SPECS)
     line = helps["usage"]
     assert "commands you have not run" in line.lower()
     assert "tokens" in line
+
+
+def test_a_model_name_with_control_characters_is_shown_cleaned(world):
+    plain_session(world, model="odd\x1b[31m-model\n" + "z" * 100)
+    _, out, _ = invoke("tokens")
+    assert "\x1b" not in out
+    warning = next(row for row in out.splitlines() if row.startswith("Warning"))
+    assert "odd??31m-model?" in warning and len(warning) < 160
+
+
+def test_the_heading_counts_the_parts_shown(world):
+    plain_session(world)
+    _, few, _ = invoke("tokens")
+    shown = len(as_json(world)["by_part"])
+    assert "Top %d parts by estimated cost" % shown in few
+    _, none, _ = invoke("tokens", "--top", "0")
+    assert "Top 0" not in none and "Parts by estimated cost" in none
