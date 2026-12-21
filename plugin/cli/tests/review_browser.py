@@ -17,6 +17,7 @@ window and nothing touches a service the machine already runs.
 """
 
 import base64
+import copy
 import json
 import os
 import random
@@ -178,6 +179,14 @@ class CommandFailed(AssertionError):
     pass
 
 
+class DefectShown(AssertionError):
+    """A fault of the review round trip, observed. A test that keeps a known
+    fault raises it as soon as the faulty state shows, naming what the page
+    showed and what the review files held, and is marked
+    `xfail(raises=DefectShown, strict=True)`; the lines after it assert what
+    the review should do."""
+
+
 class GardenProject:
     """A scratch project holding the garden-planner record and page, its own
     note service and its own Compass home."""
@@ -271,6 +280,21 @@ class GardenProject:
     def serve(self):
         """Start the note service on a scratch port; returns its address."""
         self.port = free_port()
+        out = self.compass("review", "--serve", "--detach", "--port", str(self.port)).stdout
+        info = json.loads((self.vault / "tmp" / "review" / "serve.json").read_text(encoding="utf-8"))
+        if info["port"] in RESERVED_PORTS:
+            raise CommandFailed(f"the service took a reserved port: {out}")
+        self.port, self.secret = info["port"], info["secret"]
+        return f"http://127.0.0.1:{self.port}"
+
+    def restart_service(self, port=None):
+        """Stop the note service this project started and start it again, on
+        the port it held or on `port`; the secret in `serve.json` carries over.
+        Returns the new address."""
+        held = self.port
+        self.compass("review", "--serve", "--stop", timeout=30)
+        self.stopped = False
+        self.port = held if port is None else port
         out = self.compass("review", "--serve", "--detach", "--port", str(self.port)).stdout
         info = json.loads((self.vault / "tmp" / "review" / "serve.json").read_text(encoding="utf-8"))
         if info["port"] in RESERVED_PORTS:
@@ -396,6 +420,10 @@ class HeadlessBrowser:
         self.link.call("Page.navigate", {"url": url})
         self.wait("document.readyState === 'complete'", what="page load")
 
+    def focus(self):
+        """Bring this tab to the front of the browser."""
+        self.link.call("Page.bringToFront")
+
     def frame_offset(self):
         """The page frame's top left corner in the top page's coordinates."""
         box = self.eval("(function(){var f=document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe');"
@@ -429,6 +457,38 @@ class HeadlessBrowser:
         Path(path).write_bytes(base64.b64decode(shot["data"]))
 
 
+class BrowserTab(HeadlessBrowser):
+    """A second tab of a running `HeadlessBrowser`, driven over its own
+    DevTools connection. It shares the browser process and profile; closing it
+    closes the tab and leaves the browser running."""
+
+    def __init__(self, parent):
+        self.profile = parent.profile
+        self.process = parent.process
+        self.port = parent.port
+        target = cdplib.fetch_json(parent.port, "/json/new?about:blank", "PUT")
+        self.link = cdplib.Socket(target["webSocketDebuggerUrl"])
+        self.link.call("Emulation.setDeviceMetricsOverride", {
+            "width": 1400, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.link.call("Page.enable")
+        self.link.call("Runtime.enable")
+        self.link.call("Page.bringToFront")
+
+    def close(self):
+        if self.link is not None:
+            try:
+                self.link.call("Page.close")
+            except Exception:  # noqa: BLE001
+                pass
+            self.link.close()
+            self.link = None
+
+
+def open_tab(browser):
+    """A second tab of `browser`."""
+    return BrowserTab(browser)
+
+
 SHOWN_FRAME = "document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe')"
 
 
@@ -454,6 +514,15 @@ class ReviewSession:
                                   .read_text(encoding="utf-8"))
         self.url = project.bar_url(self.review_id)
         self.waiter = None
+
+    def use_tab(self, browser):
+        """The same review driven through another tab, `browser` (a
+        `BrowserTab`): the human-side helpers act on that tab, and the files
+        and commands are shared."""
+        other = copy.copy(self)
+        other.browser = browser
+        other.waiter = None
+        return other
 
     # ----- the human's side
 
@@ -573,6 +642,14 @@ class ReviewSession:
 
     def review_files(self):
         return sorted(p.name for p in (self.project.vault / "tmp" / "review").iterdir())
+
+    def list_send_files(self):
+        """The names of the review's send files, by number."""
+        return [name for name in self.review_files() if ".send." in name and not name.endswith(".taken")]
+
+    def list_taken_markers(self):
+        """The names of the review's taken markers of sends."""
+        return [name for name in self.review_files() if ".send." in name and name.endswith(".taken")]
 
     def compass_round(self, replies, tour, finding=FINDING_V2, record=RECORD_V2, during=None,
                       rebuild_after_done=False, compost=False):
