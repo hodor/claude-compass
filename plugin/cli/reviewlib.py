@@ -2195,6 +2195,49 @@ def page_fields(page_text):
     return fields
 
 
+def _given(answer):
+    """Whether a stored answer holds a choice or a text."""
+    if not isinstance(answer, dict):
+        return False
+    choice, text = answer.get("choice"), answer.get("text")
+    return (isinstance(choice, str) and choice.strip() not in ("", "-")) or (isinstance(text, str) and text.strip() != "")
+
+
+def open_questions(compass_vault, request_path, request, positions):
+    """`{position: [answer id]}` for the documents among `positions` whose
+    `.html` page holds a question (a `data-answer-id` fieldset) with no answer
+    in the document's notes file, in page order; a document with none is left
+    out. An answer is given once it holds a choice or a text."""
+    located = locate(compass_vault, request)
+    if located is None:
+        return {}
+    found = {}
+    for position in positions:
+        rel, path = located[1][position]
+        if not rel.lower().endswith(".html"):
+            continue
+        try:
+            page_text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        body = read_json(notes_path(request_path, position))
+        held = body.get("answers") if isinstance(body, dict) else None
+        held = held if isinstance(held, dict) else {}
+        ids = [answer_id for answer_id, _ in page_answers(page_text) if not _given(held.get(answer_id))]
+        if ids:
+            found[position] = ids
+    return found
+
+
+def open_questions_words(count):
+    """The sentence that tells the human how many questions are open, in the
+    words of the `approve_refused_open_questions` event of the state list;
+    `question` stands for the one question."""
+    event = next(e for e in _machine_of()["events"] if e["id"] == "approve_refused_open_questions")
+    words = event["message"].replace("{n}", str(count))
+    return words.replace("questions", "question") if count == 1 else words
+
+
 def save_answer(request_path, index, answer_id, choice, text, about=""):
     """Store the human's answer `answer_id` whole in the notes file of the
     document at `index`: `{"choice", "text", "about", "at"}`. An empty choice is
