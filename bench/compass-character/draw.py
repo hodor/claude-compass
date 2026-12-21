@@ -5128,7 +5128,7 @@ event_look("next.last_changes_approved", "No next needed",
            "lid flat down green plus@tr", "nod")
 event_look("next.time_drops_next", "Next dropped",
            "shut o down grey clock@tl", "nod")
-event_look("next.cancel_drops_next", "Withdrawn, none",
+event_look("next.cancel_drops_next", "Withdrawn, no next",
            "lid smirk cheeks grey cross@tl", "nod")
 event_look("next.next_opened", "Opened next",
            "wide teeth wr green up@tl", "hop")

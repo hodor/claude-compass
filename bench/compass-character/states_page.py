@@ -567,9 +567,7 @@ def write_records(project, machine=None):
     machine = machine or export_character.load_machine()
     folder = Path(project) / FOLDER
     folder.mkdir(parents=True, exist_ok=True)
-    vault = Path(project) / ".compass"
-    commit = _git(vault, "rev-parse", "--short", "HEAD")[1][:12] \
-        if (vault / ".git").exists() else ""
+    commit = _git(Path(project), "rev-parse", "--short", "HEAD")[1][:12]
     branch = _git(Path(project), "branch", "--show-current")[1]
     written, cites = {}, {}
     text, found = main_record(machine, commit, branch)
