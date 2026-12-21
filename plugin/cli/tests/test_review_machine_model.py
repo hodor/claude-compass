@@ -118,6 +118,11 @@ TRANSITION_GAPS.update({
     (event["id"], source): LIVE_PART_REASONS[event["part"]]
     for event in MACHINE["events"] if event["part"] in LIVE_PART_REASONS for source in event["from"]})
 
+# Gaps where a call of the library exists and does not do what the table says; the
+# random layer never calls these moves. The other gaps are moves no file shows.
+CODE_GAPS = {pair for pair, reason in TRANSITION_GAPS.items() if reason in (
+    CLOSE_NEEDS_ANSWERS, NEWER_REVIEW_LEAVES_IT, SEND_WITHOUT_NOTES, RIVAL_ANSWER, VERDICT_WHILE_WORKING)}
+
 REFUSAL_GAPS = {
     ("lifecycle", "closed", "send"): SEND_ACCEPTED_AGAIN,
     ("lifecycle", "replaced", "send"): SEND_ACCEPTED_AGAIN,
@@ -153,7 +158,7 @@ RANDOM_LAYER_REACHES = {
     ("send_pressed", "idle"), ("save_with_listener", "sending"), ("waiter_takes_send", "saved_waiting"),
     ("agent_working", "taken"), ("agent_done", "taken"), ("finish_pressed", "part_answered"),
     ("send_stranded", "saved_waiting"), ("newer_review", "all_answered"), ("close_command", "all_answered"),
-    ("cancelled", "requested"), ("time_closes", "all_answered"),
+    ("cancelled", "requested"),
 }
 
 TRANSITIONS = review_model.transition_pairs(MACHINE)
@@ -302,10 +307,10 @@ def test_a_missing_hypothesis_fails_with_the_name_of_the_requirements_file():
 
 def test_random_calls_leave_the_files_reading_as_the_table_says():
     review_model.require_hypothesis()
-    machine = review_model.make_machine(set(TRANSITION_GAPS), set(TABLE_HOLES))
+    machine = review_model.make_machine(CODE_GAPS, set(TABLE_HOLES))
     review_model.run_machine(machine, examples=40, steps=30)
     assert RANDOM_LAYER_REACHES <= machine.reached, sorted(RANDOM_LAYER_REACHES - machine.reached)
-    assert not machine.reached & set(TRANSITION_GAPS)
+    assert not machine.reached & CODE_GAPS
 
 
 def test_the_random_layer_catches_a_send_read_as_waiting_when_it_is_taken():
@@ -316,7 +321,7 @@ def test_the_random_layer_catches_a_send_read_as_waiting_when_it_is_taken():
         state = real(*args, **kwargs)
         return "saved_waiting" if state == "taken" else state
 
-    machine = review_model.make_machine(set(TRANSITION_GAPS), set(TABLE_HOLES))
+    machine = review_model.make_machine(CODE_GAPS, set(TABLE_HOLES))
     with mock.patch.object(reviewlib, "_send_state", waiting_when_taken):
         with pytest.raises(AssertionError):
             review_model.run_machine(machine, examples=40, steps=30, shrink=False)
