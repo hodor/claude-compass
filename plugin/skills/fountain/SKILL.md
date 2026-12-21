@@ -22,19 +22,19 @@ Use LF line endings for scripts. Convert an existing script's CRLF to LF as a se
 
 Keep BetterFountain's `fountain.general.numberScenesOnSave` off for a text-only edit; enabling it appends scene numbers.
 
-Run `compass fountain-check` after every edit. Use `HEAD` only when its bytes match the established LF baseline:
+Run the fountain check after every edit, through `compass code`. Use `HEAD` only when its bytes match the established LF baseline:
 
 ```text
-compass fountain-check <script.fountain> --rev HEAD
+compass code -c "from compassapi import fountain; fountain.report('<script.fountain>', rev='HEAD')"
 ```
 
-Otherwise, including untracked scripts or a committed CRLF version, save a byte-for-byte LF snapshot before the scene edit and use `--before`:
+Otherwise, including untracked scripts or a committed CRLF version, save a byte-for-byte LF snapshot before the scene edit and pass it as `before`:
 
 ```text
-compass fountain-check <script.fountain> --before <baseline.fountain>
+compass code -c "from compassapi import fountain; fountain.report('<script.fountain>', before='<baseline.fountain>')"
 ```
 
-Always pass `--rev` or `--before`. Inspect the diff as well: the checker cannot diagnose parser-dependent action/cue changes. Confirm the intended scene change, preserved BOM and final-newline state, and intact two-space lines.
+Always pass `rev` or `before`. A clean edit prints nothing and exits 0; each break prints `<file>:<line>: <code>: <sentence>` and exits 1. Inspect the diff as well: the check cannot diagnose parser-dependent action/cue changes. Confirm the intended scene change, preserved BOM and final-newline state, and intact two-space lines.
 
 ## Vault links
 
@@ -42,6 +42,12 @@ Always pass `--rev` or `--before`. Inspect the diff as well: the checker cannot 
 - Scripts link out with `[[>target]]` or the alias form `[[>target|label]]`; follow these links in Fountain's read-only view. Plain `[[text]]` inside a script is a Fountain note.
 - Inbound backlinks work, and scripts appear as graph nodes with attachments shown. Outbound script links remain outside Obsidian's index.
 - Note renames rewrite script links. When renaming a script, accept Obsidian's link-update prompt.
+
+## Checkout and Compass tools
+
+- When a project's git attributes can check files out with CRLF, add `*.fountain text eol=lf` to `.gitattributes`. Keep `-text` on fixture scripts whose bytes must not change. Review any existing script's line-ending normalization as its own change, apart from a scene edit.
+- A script write reaches `compass sync --hook` and records its write signal. Compass reads only markdown for properties, index lines and outbound links, so a script stays an attachment target: no index entry, no properties check, no scan of the links inside it. Editors reload an outside edit with no extra hook.
+- `compass validate` resolves a note's `[[pilot.fountain]]` and reports a bare `[[pilot]]` as a link to a missing document.
 
 ## Preview differences
 

@@ -243,14 +243,14 @@ class FountainSkillTextTest(unittest.TestCase):
         )
 
     def test_checker_commands_use_the_established_lf_baseline(self):
-        commands = re.findall(r"compass fountain-check[^`\n]*", self.text)
+        commands = re.findall(r"compass code -c \"from compassapi import fountain;[^`\n]*", self.text)
         self.assertTrue(
-            any(re.search(r"fountain-check\s+\S+.*--rev\s+HEAD\b", command) for command in commands),
+            any(re.search(r"fountain\.report\('[^']+', rev='HEAD'\)", command) for command in commands),
             "show a concrete file argument and explicit HEAD command",
         )
         self.assertTrue(
-            any(re.search(r"fountain-check\s+\S+.*--before\s+\S+", command) for command in commands),
-            "show a file argument and a saved --before path",
+            any(re.search(r"fountain\.report\('[^']+', before='[^']+'\)", command) for command in commands),
+            "show a file argument and a saved before path",
         )
         self.check_block(
             "HEAD is safe only when it matches the established LF baseline",
@@ -258,12 +258,12 @@ class FountainSkillTextTest(unittest.TestCase):
         )
         self.check_block(
             "otherwise use an LF snapshot saved before the scene edit",
-            r"--before", r"otherwise|else|missing|untracked|crlf",
+            r"`before`", r"otherwise|else|missing|untracked|crlf",
             r"\blf\b", r"snapshot|cop[yi]", r"before", r"scene edit",
         )
         self.check_block(
             "the checker is required after every edit",
-            r"compass fountain-check", r"after", r"every|each", r"edit",
+            r"fountain check", r"after", r"every|each", r"edit",
         )
 
     def test_diff_inspection_covers_parser_dependent_action_and_cue_changes(self):
