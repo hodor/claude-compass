@@ -17,6 +17,7 @@ No test starts a model: the model call is a function the tests replace, and
 the command-line test replaces `subprocess.run`.
 """
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -550,3 +551,417 @@ def test_a_mark_needs_five_answers_of_each_kind_and_a_kappa_of_0_6():
     assert coldread.choose_mark(table, 4, 6) is None
     blurred = coldread.agreement_by_mark([2, 2, 1, 1], [True, False, True, False])
     assert coldread.choose_mark(blurred, 5, 5) is None
+
+
+# ----- the reader's views of a card: words, page context, picture
+
+PICTURE_LABEL = "Builder sends the full report to the writer"
+
+
+def make_picture_card(card_id, headline, text, label=PICTURE_LABEL,
+                      quote="'"):
+    svg = ("<svg id={q}pic-{i}{q} xmlns={q}http://www.w3.org/2000/svg{q} "
+           "viewBox={q}0 0 462 170{q} role={q}img{q} aria-label={q}{l}{q}>"
+           "<rect width={q}462{q} height={q}170{q} fill={q}#1e293b{q}/>"
+           "</svg>").format(q=quote, i=card_id, l=label)
+    card = make_card(card_id, text, headline)
+    card["picture"] = svg
+    return card
+
+
+PAGE_CARDS = [
+    make_card("c-one", "First body sentence of one.", "First headline"),
+    make_picture_card("c-two", "Second headline", "Second body sentence."),
+    make_card("c-three", "Third body sentence of three.", "Third headline"),
+]
+
+
+def test_the_variants_are_named_and_each_one_turns_four_parts_on_or_off():
+    assert list(coldread.VARIANTS) == [
+        "card", "context", "picture", "headline-picture", "full"]
+    for spec in coldread.VARIANTS.values():
+        assert set(spec) == {"text", "labels", "picture", "page"}
+    assert coldread.VARIANTS["card"] == {
+        "text": True, "labels": True, "picture": False, "page": False}
+    assert coldread.VARIANTS["headline-picture"]["text"] is False
+    assert coldread.VARIANTS["headline-picture"]["picture"] is True
+    assert coldread.VARIANTS["context"]["page"] is True
+    assert coldread.VARIANTS["context"]["picture"] is False
+    assert coldread.VARIANTS["full"]["page"] is True
+    assert coldread.VARIANTS["full"]["picture"] is True
+
+
+def test_view_words_with_labels_and_text_are_the_words_the_reader_always_got():
+    card = PAGE_CARDS[1]
+    assert coldread.view_card_words(card, text=True, labels=True) \
+        == meaning.read_card_words(card)
+    assert PICTURE_LABEL in meaning.read_card_words(card)
+
+
+def test_view_words_without_labels_leave_out_the_picture_labels_only():
+    words = coldread.view_card_words(PAGE_CARDS[1], text=True, labels=False)
+    assert "Second headline" in words and "Second body sentence." in words
+    assert PICTURE_LABEL not in words
+
+
+def test_view_words_without_text_hold_the_headline_alone():
+    card = make_picture_card("c-x", "Only this headline", "Hidden body text.")
+    words = coldread.view_card_words(card, text=False, labels=False)
+    assert words == "Only this headline"
+
+
+def test_the_page_context_names_the_title_the_place_and_every_headline():
+    context = coldread.describe_page("rec-page", PAGE_CARDS, 1)
+    assert "rec-page" in context
+    assert "card 2 of 3" in context
+    for headline in ("First headline", "Second headline", "Third headline"):
+        assert headline in context
+    marked = [line for line in context.splitlines() if "Second headline" in line]
+    assert len(marked) == 1 and "this card" in marked[0]
+
+
+def test_the_page_context_holds_no_other_cards_body_text_or_picture_labels():
+    context = coldread.describe_page("rec-page", PAGE_CARDS, 0)
+    for body in ("First body sentence of one.", "Second body sentence.",
+                 "Third body sentence of three.", PICTURE_LABEL):
+        assert body not in context
+
+
+def test_the_page_context_holds_the_cards_part_name():
+    cards = [dict(card) for card in PAGE_CARDS]
+    cards[2]["part"] = "decision"
+    assert 'part "decision"' in coldread.describe_page("t", cards, 2)
+
+
+def test_the_card_variant_message_is_the_message_the_reader_always_got():
+    message = coldread.build_message(WORDS, "words of the card")
+    assert message == "His words:\n%s\n\nThe card:\nwords of the card\n" % (
+        WORDS.strip())
+
+
+def test_a_message_with_page_context_puts_it_between_his_words_and_the_card():
+    message = coldread.build_message(WORDS, "words of the card",
+                                     page="page lines")
+    assert message.index("His words:") < message.index("The page:") \
+        < message.index("The card:")
+    assert "page lines" in message
+
+
+def test_the_card_variants_prompt_is_the_system_prompt_unchanged():
+    assert coldread.system_prompt_for("card") == coldread.SYSTEM_PROMPT
+
+
+def test_a_picture_variant_prompt_tells_the_reader_the_picture_is_an_image():
+    for name in ("picture", "headline-picture", "full"):
+        prompt = coldread.system_prompt_for(name)
+        assert prompt.startswith(coldread.SYSTEM_PROMPT)
+        assert "image" in prompt[len(coldread.SYSTEM_PROMPT):]
+    assert "image" not in coldread.system_prompt_for("context")
+
+
+def test_a_page_variant_prompt_tells_the_reader_what_the_page_section_is():
+    for name in ("context", "full"):
+        assert "The page:" in coldread.system_prompt_for(name)[
+            len(coldread.SYSTEM_PROMPT):]
+    assert "The page:" not in coldread.system_prompt_for("picture")
+
+
+def test_an_unknown_variant_is_refused():
+    with pytest.raises(ValueError):
+        coldread.system_prompt_for("everything")
+
+
+class ViewReader:
+    """A stand-in runner that records the extra arguments a call carries."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, message, **extra):
+        self.calls.append((message, extra))
+        return json.dumps({"meaning": "m", "steps": [], "must_know": [],
+                           "understand": "yes", "could_act": "yes",
+                           "unclear": []})
+
+
+def test_read_card_card_variant_calls_the_runner_with_the_message_alone():
+    runner = ViewReader()
+    coldread.read_card(PAGE_CARDS[0], WORDS, runner=runner)
+    assert len(runner.calls) == 1
+    message, extra = runner.calls[0]
+    assert extra == {}
+    assert "The page:" not in message
+
+
+def test_read_card_context_variant_passes_the_prompt_and_the_page_lines():
+    runner = ViewReader()
+    coldread.read_card(PAGE_CARDS[2], WORDS, runner=runner, variant="context",
+                       page_title="rec-page", page_cards=PAGE_CARDS, index=2)
+    message, extra = runner.calls[0]
+    assert "The page:" in message and "card 3 of 3" in message
+    assert extra == {"system_prompt": coldread.system_prompt_for("context")}
+
+
+def test_read_card_picture_variant_passes_the_image_and_leaves_labels_out(
+        tmp_path):
+    image = tmp_path / "c-two.png"
+    image.write_bytes(b"PNG")
+    runner = ViewReader()
+    coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner, variant="picture",
+                       image=image)
+    message, extra = runner.calls[0]
+    assert PICTURE_LABEL not in message
+    assert "Second body sentence." in message
+    assert extra["image"] == image
+    assert extra["system_prompt"] == coldread.system_prompt_for("picture")
+
+
+def test_read_card_headline_picture_variant_sends_no_body_text(tmp_path):
+    image = tmp_path / "c-two.png"
+    image.write_bytes(b"PNG")
+    runner = ViewReader()
+    coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner,
+                       variant="headline-picture", image=image)
+    message, _ = runner.calls[0]
+    assert "Second headline" in message
+    assert "Second body sentence." not in message
+
+
+def test_read_card_full_variant_holds_his_words_the_page_and_the_image(
+        tmp_path):
+    image = tmp_path / "c-two.png"
+    image.write_bytes(b"PNG")
+    runner = ViewReader()
+    coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner, variant="full",
+                       page_title="rec-page", page_cards=PAGE_CARDS, index=1,
+                       image=image)
+    message, extra = runner.calls[0]
+    for line in WORDS.splitlines():
+        assert line in message
+    assert "card 2 of 3" in message
+    assert extra["image"] == image
+
+
+def test_a_picture_variant_without_an_image_is_refused_before_any_call():
+    runner = ViewReader()
+    with pytest.raises(coldread.ColdReadError):
+        coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner,
+                           variant="picture")
+    assert runner.calls == []
+
+
+def test_a_page_variant_without_the_page_cards_is_refused_before_any_call():
+    runner = ViewReader()
+    with pytest.raises(coldread.ColdReadError):
+        coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner,
+                           variant="context")
+    assert runner.calls == []
+
+
+def test_no_view_carries_the_record_a_cited_line_or_the_glossary(tmp_path):
+    image = tmp_path / "c-two.png"
+    image.write_bytes(b"PNG")
+    for name in coldread.VARIANTS:
+        runner = ViewReader()
+        coldread.read_card(PAGE_CARDS[1], WORDS, runner=runner, variant=name,
+                           page_title="rec-page", page_cards=PAGE_CARDS,
+                           index=1, image=image)
+        message, _ = runner.calls[0]
+        for planted in (RECORD_SENTENCE, CITED_SENTENCE, GLOSSARY_SENTENCE):
+            assert planted not in message
+        assert RECORD not in message
+
+
+# ----- the picture as an image
+
+def test_a_picture_is_rendered_to_a_png_the_size_of_its_view_box(
+        tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_take(target, out, width, height, wait_ms=0, full_page=False):
+        seen.update(target=str(target), out=str(out), width=width,
+                    height=height,
+                    html=Path(str(target)).read_text(encoding="utf-8"))
+        Path(out).write_bytes(b"PNG")
+        return None
+
+    monkeypatch.setattr(coldread.shot, "take", fake_take)
+    out = tmp_path / "pics" / "c-two.png"
+    got = coldread.render_picture(PAGE_CARDS[1], out)
+    assert got == out and out.read_bytes() == b"PNG"
+    assert (seen["width"], seen["height"]) == (462, 170)
+    assert "<svg" in seen["html"] and PICTURE_LABEL in seen["html"]
+    assert not Path(seen["target"]).exists()
+
+
+def test_a_view_box_in_double_quotes_gives_the_same_size(tmp_path, monkeypatch):
+    sizes = []
+    monkeypatch.setattr(
+        coldread.shot, "take",
+        lambda target, out, width, height, wait_ms=0, full_page=False:
+        (sizes.append((width, height)), Path(out).write_bytes(b"x")))
+    card = make_picture_card("c-d", "H", "T", quote='"')
+    coldread.render_picture(card, tmp_path / "d.png")
+    assert sizes == [(462, 170)]
+
+
+def test_a_card_with_no_picture_renders_nothing_and_starts_no_browser(
+        tmp_path, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a browser was started for a card with no picture")
+
+    monkeypatch.setattr(coldread.shot, "take", refuse)
+    assert coldread.render_picture(PAGE_CARDS[0], tmp_path / "x.png") is None
+    assert not (tmp_path / "x.png").exists()
+
+
+def test_a_picture_with_no_view_box_is_rendered_at_a_default_size(
+        tmp_path, monkeypatch):
+    sizes = []
+    monkeypatch.setattr(
+        coldread.shot, "take",
+        lambda target, out, width, height, wait_ms=0, full_page=False:
+        (sizes.append((width, height)), Path(out).write_bytes(b"x")))
+    card = make_card("c-n", "T", "H")
+    card["picture"] = "<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+    coldread.render_picture(card, tmp_path / "n.png")
+    assert sizes == [coldread.DEFAULT_PICTURE_SIZE]
+
+
+# ----- the command line that sends an image
+
+def fake_stream(result_text, is_error=False):
+    lines = [json.dumps({"type": "system"}),
+             json.dumps({"type": "assistant"}),
+             json.dumps({"type": "result", "is_error": is_error,
+                         "result": result_text})]
+    return "\n".join(lines) + "\n"
+
+
+def patch_launch(monkeypatch):
+    monkeypatch.setattr(meaning.routinglib, "launch_command",
+                        lambda family, which=None: ["claude"])
+    monkeypatch.setattr(meaning.routinglib, "cli_path",
+                        lambda family, which=None: "/bin/claude")
+
+
+def test_an_image_call_is_blind_streams_one_user_message_and_reads_the_result(
+        tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+    image = tmp_path / "pic.png"
+    image.write_bytes(b"\x89PNGdata")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["cwd"] = kwargs["cwd"]
+        seen["input"] = kwargs["input"]
+        seen["was_empty"] = list(Path(kwargs["cwd"]).iterdir()) == []
+        return subprocess.CompletedProcess(argv, 0, fake_stream("the answer"),
+                                           "")
+
+    monkeypatch.setattr(meaning.subprocess, "run", fake_run)
+    answer = REAL_RUN_CLAUDE("the message", image=image, model="sonnet",
+                             system_prompt="my prompt")
+    assert answer == "the answer"
+    argv = seen["argv"]
+    for flag in ("-p", "--strict-mcp-config", "--no-session-persistence",
+                 "--disable-slash-commands", "--verbose"):
+        assert flag in argv
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    assert argv[argv.index("--system-prompt") + 1] == "my prompt"
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    lines = seen["input"].splitlines()
+    assert len(lines) == 1
+    sent = json.loads(lines[0])
+    assert sent["type"] == "user" and sent["message"]["role"] == "user"
+    blocks = sent["message"]["content"]
+    kinds = [block["type"] for block in blocks]
+    assert sorted(kinds) == ["image", "text"]
+    picture = [b for b in blocks if b["type"] == "image"][0]["source"]
+    assert picture["type"] == "base64" and picture["media_type"] == "image/png"
+    assert base64.b64decode(picture["data"]) == b"\x89PNGdata"
+    assert [b for b in blocks if b["type"] == "text"][0]["text"] \
+        == "the message"
+    assert seen["was_empty"]
+    assert not Path(seen["cwd"]).exists()
+    assert Path(__file__).resolve().parents[3] not in Path(
+        seen["cwd"]).resolve().parents
+
+
+def test_an_image_call_that_reports_an_error_raises_in_plain_words(
+        tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+    image = tmp_path / "pic.png"
+    image.write_bytes(b"x")
+    monkeypatch.setattr(
+        meaning.subprocess, "run",
+        lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0, fake_stream("boom", is_error=True), ""))
+    with pytest.raises(meaning.MeaningError):
+        REAL_RUN_CLAUDE("m", image=image)
+
+
+def test_an_image_call_with_no_result_line_raises(tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+    image = tmp_path / "pic.png"
+    image.write_bytes(b"x")
+    monkeypatch.setattr(
+        meaning.subprocess, "run",
+        lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0, json.dumps({"type": "system"}) + "\nnot json\n", ""))
+    with pytest.raises(meaning.MeaningError):
+        REAL_RUN_CLAUDE("m", image=image)
+
+
+def test_an_image_call_that_exits_nonzero_raises(tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+    image = tmp_path / "pic.png"
+    image.write_bytes(b"x")
+    monkeypatch.setattr(
+        meaning.subprocess, "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "bad"))
+    with pytest.raises(meaning.MeaningError):
+        REAL_RUN_CLAUDE("m", image=image)
+
+
+def test_an_image_that_cannot_be_read_raises_before_any_process_starts(
+        tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a process started")
+
+    monkeypatch.setattr(meaning.subprocess, "run", refuse)
+    with pytest.raises(meaning.MeaningError):
+        REAL_RUN_CLAUDE("m", image=tmp_path / "missing.png")
+
+
+def test_a_text_call_with_a_model_and_prompt_changes_only_those_flags(
+        monkeypatch):
+    patch_launch(monkeypatch)
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["input"] = kwargs["input"]
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(meaning.subprocess, "run", fake_run)
+    REAL_RUN_CLAUDE("the message", model="opus", system_prompt="p")
+    argv = seen["argv"]
+    assert argv[argv.index("--model") + 1] == "opus"
+    assert argv[argv.index("--system-prompt") + 1] == "p"
+    assert "--input-format" not in argv
+    assert seen["input"] == "the message"
+
+
+def test_a_model_error_inside_a_view_run_becomes_a_reader_error():
+    def failing(message, **extra):
+        raise meaning.MeaningError("the model did not answer")
+
+    with pytest.raises(coldread.ColdReadError):
+        coldread.read_card(PAGE_CARDS[0], WORDS, runner=failing)
