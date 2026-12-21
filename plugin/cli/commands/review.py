@@ -97,7 +97,7 @@ Notes travel through the files beside the request (the shapes are in
 `reviewlib`). A waiter that finds a send (`<id>.send.<n>.json`) whose
 document's notes file is whole hands it on and ends, the review staying open:
 `sent <id> <n>: <file>: <N> open notes`, then per open note, in the order
-of the page (by card, then top to bottom, then left to right), a line
+of the page (by slide, then the mark's top, then its left), a line
 `note <note-id> <kind> card "<card title>": "<quoted text>"` (a verdict note
 with a confidence has it after the kind: `note n3 good (sure) card ...`) and an
 indented line with the note's last message; then, when answers changed since the previous

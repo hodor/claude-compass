@@ -1,15 +1,17 @@
-"""Tests for the order in which the wait lists a review's notes: the order of
-the page, by card (the page's `data-card-id` values in document order), then the
-top and then the left of the mark's share of its card. Notes whose card the page
-does not hold follow in the file's order, and notes at one spot keep the file's
-order, so the order never depends on when a note was written or answered.
+"""Tests for the order in which the wait lists a review's notes: the order the
+page shows them, by slide, then the top and then the left of the mark on its
+slide (`anchor.spot`, written by the page), then the file's order. The shared
+cases in `fixtures/notes_order/cases.json` are also run against the note
+layer's `notesInPageOrder`, so the wait and the page agree.
 
 Adversarial themes: notes listed in file order (the order they were written),
-a reply moving its note, a note on a card the page lacks taking first place, or
-share values that are not numbers breaking the sort.
+a reply moving its note, two cards side by side ordered by card instead of by
+the mark's place on the slide, a note on no slide taking first place, or a
+spot that is not two numbers breaking the sort.
 """
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -24,41 +26,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 from commands import review  # noqa: E402
 
-PAGE = """<!DOCTYPE html><html><body>
-<section data-slide-id="s1"><article data-card-id="c-top"></article><article data-card-id='c-next'></article></section>
-<section data-slide-id="s2"><article data-card-id="c-last"></article><article data-card-id="c-top"></article></section>
-</body></html>"""
+CASES = json.loads((Path(__file__).resolve().parent / "fixtures" / "notes_order" / "cases.json").read_text(encoding="utf-8"))
+PAGE = CASES["page"]
 
 
-def note(note_id, card_id, y=0.0, x=0.0, messages=None):
+def note(note_id, card_id, slide_id, y, x, messages=None):
     return {"id": note_id, "kind": "comment",
-            "anchor": {"card_id": card_id, "card": card_id, "quote": "", "share": {"x": x, "y": y, "w": 0.1, "h": 0.1}},
+            "anchor": {"slide_id": slide_id, "card_id": card_id, "card": card_id, "quote": "", "spot": {"y": y, "x": x}},
             "resolved": False, "deleted": False,
             "messages": messages or [{"author": "human", "at": "2026-01-01T10:00:00+00:00", "text": f"words of {note_id}"}]}
 
 
 class PageOrder(unittest.TestCase):
-    def test_notes_follow_the_page_whatever_order_the_file_holds(self):
-        """Adversarial where: the file's order wins, the second mention of a
-        card counts, the left decides before the top, or a note on a card the
-        page lacks comes first."""
-        notes = [note("n1", "c-last"), note("n2", "gone"), note("n3", "c-top", y=0.5),
-                 note("n4", "c-top", y=0.1, x=0.6), note("n5", "c-next"), note("n6", "c-top", y=0.1, x=0.2),
-                 note("n7", "also-gone")]
-        ordered = [n["id"] for n in reviewlib.notes_in_page_order(notes, PAGE)]
-        self.assertEqual(ordered, ["n6", "n4", "n3", "n5", "n1", "n2", "n7"])
-        self.assertEqual(reviewlib.card_order(PAGE), ["c-top", "c-next", "c-last"])
+    def test_the_page_reads_into_the_slides_the_note_layer_measures(self):
+        """Adversarial where: a card id in single quotes is missed, a card is
+        put on the wrong slide, or a card on two slides is kept once."""
+        self.assertEqual(reviewlib.page_slides(PAGE), CASES["slides"])
 
-    def test_a_document_with_no_page_and_odd_anchors_keep_the_files_order(self):
-        """Adversarial where: a Markdown document's notes (no cards) are
-        reordered by their share, or an anchor with no share, a share of text
-        or a boolean breaks the sort."""
-        notes = [note("n1", "c-top", y=0.9), note("n2", "c-top", y=0.1)]
+    def test_every_shared_case_gives_its_order(self):
+        """Adversarial where: the wait orders notes by another rule than the
+        page (card order before the mark's top, no spot first, the file's order
+        before the slide)."""
+        for case in CASES["cases"]:
+            with self.subTest(case["name"]):
+                got = reviewlib.notes_in_page_order(copy.deepcopy(case["notes"]), PAGE)
+                self.assertEqual([n["id"] for n in got], case["order"])
+
+    def test_a_document_with_no_page_and_odd_notes_keep_the_files_order(self):
+        """Adversarial where: a Markdown document's notes are reordered by
+        their spot, or a note that is not a dict breaks the sort."""
+        notes = [note("n1", "left", "s1", 0.9, 0.0), note("n2", "left", "s1", 0.1, 0.0)]
         self.assertEqual([n["id"] for n in reviewlib.notes_in_page_order(notes, "")], ["n1", "n2"])
-        odd = [{"id": "a", "anchor": {"card_id": "c-top", "share": {"y": "low", "x": True}}},
-               {"id": "b", "anchor": "not a dict"}, {"id": "c", "anchor": {"card_id": "c-top"}}, "not a note"]
+        odd = [{"id": "a", "anchor": "not a dict"}, "not a note", note("b", "left", "s1", 0.5, 0.5)]
         self.assertEqual([n["id"] if isinstance(n, dict) else n for n in reviewlib.notes_in_page_order(odd, PAGE)],
-                         ["a", "c", "b", "not a note"])
+                         ["b", "a", "not a note"])
 
 
 class SendLines(unittest.TestCase):
@@ -89,8 +90,9 @@ class SendLines(unittest.TestCase):
         others, moves it."""
         human = lambda text, day: {"author": "human", "at": f"2026-01-0{day}T10:00:00+00:00", "text": text}  # noqa: E731
         compass = lambda text, day: {"author": "compass", "at": f"2026-01-0{day}T10:00:00+00:00", "text": text}  # noqa: E731
-        notes = [note("n1", "c-last", messages=[human("a", 1)]), note("n2", "c-next", messages=[human("b", 2)]),
-                 note("n3", "c-top", messages=[human("c", 3)])]
+        notes = [note("n1", "lower", "s2", 0.0, 0.0, messages=[human("a", 1)]),
+                 note("n2", "left", "s1", 0.6, 0.1, messages=[human("b", 2)]),
+                 note("n3", "right", "s1", 0.2, 0.7, messages=[human("c", 3)])]
         self.assertEqual(self.hand_on(notes, 1), ["n3", "n2", "n1"])
         notes[1]["messages"] += [compass("answer", 5), human("more", 6)]
         notes[0]["messages"] += [compass("answer", 4), human("more", 7)]
