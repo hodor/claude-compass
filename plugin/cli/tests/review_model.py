@@ -295,6 +295,16 @@ def _taken_twice(world):
     world.unmark_sends()
 
 
+def _changes_with_the_rest_answered(world, source):
+    """A review whose first document asks for changes and whose other documents
+    are approved, so a day with no change closes it while the next version is
+    still being prepared."""
+    world.claim()
+    world.answer(0, "changes", "rework it")
+    for position in range(1, len(world.documents)):
+        world.answer(position, "approved")
+
+
 def _then(prepare, call):
     return lambda world: world.attempt(lambda: prepare(world), lambda: call(world))
 
@@ -357,6 +367,9 @@ DRIVERS = {
     "answer_refused_working": Driver(_answer_while_working),
     "changes_pending": Driver(lambda w: w.answer(0, "changes", "rework it")),
     "next_exists": Driver(lambda w: w.newer()),
+    "last_changes_approved": Driver(lambda w: w.answer(0, "approved")),
+    "time_drops_next": Driver(lambda w: w.age(), setup=_changes_with_the_rest_answered),
+    "cancel_drops_next": Driver(lambda w: w.cancel()),
 }
 FILE_SOURCES = {("send", "sending"): "idle"}
 
@@ -583,7 +596,7 @@ def make_machine(gap_pairs, holes, documents=2):
             if asking and model.parts["next"] == "no_next":
                 model.fire("changes_pending")
             elif not asking and model.parts["next"] != "no_next":
-                model.derive("next", "no_next")
+                model.fire("last_changes_approved")
 
         def strand(self):
             if self.model.send in OUTSTANDING_SENDS:
@@ -707,7 +720,7 @@ def make_machine(gap_pairs, holes, documents=2):
             self.strand()
             model.verdicts = []
             if model.parts["next"] != "no_next":
-                model.derive("next", "no_next")
+                model.fire("cancel_drops_next")
             assert self.world.cancel(), "a review nobody answered was not withdrawn"
 
         @precondition(lambda self: self.settled() and self.model.lifecycle == "all_answered"
@@ -729,7 +742,7 @@ def make_machine(gap_pairs, holes, documents=2):
             model.fire("time_closes")
             self.strand()
             if model.parts["next"] == "preparing":
-                model.derive("next", "no_next")
+                model.fire("time_drops_next")
             self.world.age()
 
         @precondition(lambda self: self.model.lifecycle in reviewlib.ENDED_LIFECYCLES)

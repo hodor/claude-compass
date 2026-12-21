@@ -146,17 +146,16 @@ REFUSAL_GAPS = {
     ("send", "working", "changes"): VERDICT_ACCEPTED_WORKING,
 }
 
-# Changes of the file-read parts the table lists no event for.
-TABLE_HOLES = {
-    ("next", "preparing", "no_next"): "the last document asking for changes was approved, or a day passed with no "
-                                      "next review",
-}
+# Changes of the file-read parts the table lists no event for; the model asks
+# for each one by name.
+TABLE_HOLES = {}
 
 # Moves a run of the random layer reaches.
 RANDOM_LAYER_REACHES = {
     ("page_claims", "requested"), ("first_answer", "open"), ("last_answer", "part_answered"),
     ("send_pressed", "idle"), ("save_with_listener", "sending"), ("waiter_takes_send", "saved_waiting"),
-    ("agent_working", "taken"), ("agent_done", "taken"), ("finish_pressed", "part_answered"),
+    ("agent_working", "taken"), ("agent_done", "taken"), ("finish_pressed", "all_answered"),
+    ("last_changes_approved", "preparing"),
     ("send_stranded", "saved_waiting"), ("newer_review", "all_answered"), ("close_command", "all_answered"),
     ("cancelled", "requested"),
 }
