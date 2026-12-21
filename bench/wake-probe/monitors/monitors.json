@@ -1,0 +1,7 @@
+[
+  {
+    "name": "wake-probe-monitor",
+    "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" monitor; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" monitor; fi",
+    "description": "Prints one line when a monitor trigger file appears"
+  }
+]

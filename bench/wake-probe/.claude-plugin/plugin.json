@@ -1,0 +1,5 @@
+{
+  "name": "wake-probe",
+  "version": "0.0.1",
+  "description": "Probe for what wakes an idle Claude Code session: a monitor, an asyncRewake hook, and hooks that log their input"
+}
