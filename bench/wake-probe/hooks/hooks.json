@@ -1,0 +1,54 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log SessionStart; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log SessionStart; fi"
+          },
+          {
+            "type": "command",
+            "asyncRewake": true,
+            "timeout": 3600,
+            "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" rewake; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" rewake; fi"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log UserPromptSubmit; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log UserPromptSubmit; fi"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log Stop; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log Stop; fi"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "if python3 -c \"\" >/dev/null 2>&1; then python3 \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log SessionEnd; else python \"${CLAUDE_PLUGIN_ROOT}/probe.py\" log SessionEnd; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
