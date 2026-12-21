@@ -1,0 +1,30 @@
+id	label	lines	note
+S01	exact	12	the plan's title, shortened
+S02	exact	37-38	sensors and riders find faults; the shared inbox loses them
+S03	exact	45-46	the dispatcher's morning copy into a spreadsheet
+S04	summary	37-41	one report file, two sources, nearest crew: from lines 38-40 and the end state
+S05	summary	16,22,26,29	a count of four stage subgraphs and ten task nodes; no line states 4 stages and 10 tasks
+S06	summary	16-20	stage name at 16, task ids at 17-19
+S07	summary	22-24	stage name at 22, task ids at 23-24
+S08	summary	26-27	stage name at 26, task id at 27
+S09	summary	29-30	stage name at 29, task ids at 30
+S10	summary	16,55-58,69-70	relabels the end state and stage 1 as what stage 1 delivers; borderline
+S11	exact	55	
+S12	exact	80-81	also 128
+S13	exact	84-85	also 129
+S14	exact	88	line 89 adds the dry run
+S15	exact	60	
+S16	exact	62	
+S17	exact	63	
+S18	exact	64	slide says arrival order for the order they arrived in
+S19	exact	65	slide says billing for billing system and drops no other item
+S20	exact	124	the plan's heading
+S21	exact	128	
+S22	exact	129	
+S23	exact	130	
+S24	exact	131	
+S25	none-label	-	the part heading every page needs; no plan text
+S26	exact	69-71	the gate sentence
+S27	exact	88	the guess is marked unverified; the plan states the 60 days
+S28	none-drifted	88-90	the plan gives 40 candidates and 31 after merging; 9 of 40 is a ratio it never states
+S29	none-process	-	review history; the plan holds only the approval date (139)

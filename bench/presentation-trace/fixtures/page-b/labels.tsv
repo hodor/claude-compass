@@ -1,0 +1,31 @@
+id	label	lines	note
+S01	summary	16-19	7 days at 16, one reminder at 18-19
+S02	exact	17-18	
+S03	exact	23	
+S04	summary	29,32	one reminder at 29, 2 days at 32
+S05	exact	33	
+S06	exact	35	
+S07	planted-number	32,46	the plan says 2 days; the card says 3
+S08	exact	37	heading wording shortened
+S09	exact	39	
+S10	exact	40	
+S11	summary	41-42	two lines joined; both stated
+S12	summary	48-49,55-56	two gates, one at each stage end
+S13	exact	50	
+S14	exact	48-49	
+S15	planted-gates	48-49,55-56	two separate gates and two different approvers merged into one gate
+S16	exact	54-55	
+S17	exact	57	
+S18	exact	65	
+S19	exact	68	
+S20	exact	67	
+S21	exact	70	
+S22	planted-share	18,16-19	240 and 36 are March figures; the plan never says the reminder goes to 36 of 240 holds
+S23	summary	29-30,61-62	the report counts holds still lapsing
+S24	exact	61-62	
+S25	exact	63	
+S26	planted-outside	-	the plan holds no survey
+S27	exact	72	heading wording shortened
+S28	exact	77	
+S29	exact	78	
+S30	exact	76	

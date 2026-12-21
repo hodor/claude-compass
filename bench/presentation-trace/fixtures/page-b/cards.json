@@ -1,0 +1,92 @@
+{
+ "record": ".compass/plans/plan-b.md",
+ "title": "Hold Shelf",
+ "cards": [
+  {
+   "id": "c-overview",
+   "part": "overview",
+   "headline": "A held book lapses after 7 days; this plan sends one reminder first.",
+   "text": [
+    "The main branch shelved 240 holds in March and 36 lapsed.",
+    "Patrons get one message today, when the book arrives."
+   ],
+   "lines": "16-19,23",
+   "sources": []
+  },
+  {
+   "id": "c-patron",
+   "part": "finding",
+   "headline": "A patron with a waiting hold gets one reminder, 2 days before it lapses.",
+   "text": [
+    "The reminder names the book, the branch and the last pickup day.",
+    "A patron can turn reminders off in the account page.",
+    "The reminder is sent 3 days before the hold lapses."
+   ],
+   "lines": "29,32-35",
+   "sources": []
+  },
+  {
+   "id": "c-not",
+   "part": "constraint",
+   "headline": "Not in this plan",
+   "text": [
+    "No reminder for books on loan.",
+    "No second or third reminder.",
+    "No change to the 7-day shelf period or the arrival message."
+   ],
+   "lines": "37-42",
+   "sources": []
+  },
+  {
+   "id": "c-stages",
+   "part": "finding",
+   "headline": "Two stages, each ending at its own gate.",
+   "text": [
+    "Stage 1 runs the job at the main branch for 4 weeks.",
+    "The head librarian approves the message wording at the end of stage 1.",
+    "Stages 1 and 2 end at one gate: the head librarian approves the wording and the roll-out order.",
+    "The other five branches follow, one a week.",
+    "A branch can leave the list at any time."
+   ],
+   "lines": "46-57",
+   "sources": []
+  },
+  {
+   "id": "c-limits",
+   "part": "constraint",
+   "headline": "Limits",
+   "text": [
+    "At most 500 messages a day.",
+    "A hold that lapses on a Sunday gets its reminder on the Friday.",
+    "A reminder holds no more than 300 characters.",
+    "Reminders go to 36 of the 240 holds."
+   ],
+   "lines": "16-19,65-70",
+   "sources": []
+  },
+  {
+   "id": "c-report",
+   "part": "finding",
+   "headline": "The branch report shows whether reminders work.",
+   "text": [
+    "It lists, for each week, the holds shelved, the reminders sent, the holds picked up after a reminder and the holds that lapsed anyway.",
+    "The report is a page on the staff site.",
+    "A patron survey last autumn found 8 in 10 patrons would use a reminder."
+   ],
+   "lines": "29-30,59-63",
+   "sources": []
+  },
+  {
+   "id": "c-risks",
+   "part": "constraint",
+   "headline": "Risks and their answers",
+   "text": [
+    "If the mail service rejects a message, the failure is logged and the hold is listed for staff.",
+    "Branches shelve holds on different days, so the job reads each hold's own lapse date.",
+    "Patrons may never read the message, so the report counts pickups after a reminder."
+   ],
+   "lines": "72-78",
+   "sources": []
+  }
+ ]
+}
