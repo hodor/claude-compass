@@ -302,12 +302,15 @@ PRIVACY_HOOK_FIX = (
 
 def _check_git_hooks(project_root):
     """Row for the privacy guard's git hooks (pre-commit, commit-msg,
-    pre-push). OK when each holds the guard block or the folder is not a git
-    repository; WARN naming the hooks that lack it. Read-only."""
+    pre-push). OK when the folder is not a git repository, when the
+    repository leaves `compass.privacyGuard` off, or when each hook holds the
+    guard block; WARN naming the hooks that lack it. Read-only."""
     name = "privacy check on commit"
     try:
         if not privacy.is_in_git_repo(str(project_root)):
             return Check(name, OK, "not a git repository, nothing to check")
+        if not privacy.is_enabled(str(project_root)):
+            return Check(name, OK, "off in this repository")
         status = privacy.read_hooks_status(str(project_root))
         missing = [hook for hook, installed in status.items() if not installed]
         if missing:

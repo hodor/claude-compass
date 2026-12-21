@@ -74,6 +74,7 @@ def repo(tmp_path, home):
     run_git(r, "config", "user.email", "owner" + "@" + "owner-mail.io")
     run_git(r, "config", "user.name", "Owner")
     run_git(r, "config", "commit.gpgsign", "false")
+    run_git(r, "config", "compass.privacyGuard", "true")
     return r
 
 
@@ -383,10 +384,10 @@ def test_unknown_and_missing_commands_exit_nonzero_without_a_traceback():
     assert privacy.main(["nonsense"]) == 2
 
 
-def test_pre_commit_command_outside_a_repo_fails_closed_with_one_line(home, tmp_path, monkeypatch, capsys):
+def test_pre_commit_command_outside_a_repo_passes_silently(home, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert privacy.main(["pre-commit"]) == 1
-    assert capsys.readouterr().err.count("\n") == 1
+    assert privacy.main(["pre-commit"]) == 0
+    assert capsys.readouterr().err == ""
 
 
 # --- discovery and install ---------------------------------------------------
@@ -571,3 +572,49 @@ def test_a_pre_push_hook_of_the_project_still_reads_the_refs_after_the_guard(hoo
     commit(hooked, "a.md", "nothing private\n", "Add a")
     assert run_git(hooked, "push", "origin", "HEAD:refs/heads/main", check=False).returncode == 0
     assert "refs/heads/main" in seen.read_text(encoding="utf-8")
+
+
+# --- the guard runs only where a repository turns it on ----------------------
+
+
+def test_installed_hooks_pass_a_leaking_commit_where_the_guard_is_off(hooked, home):
+    write_denylist(home, SECRET_TERM + "\n")
+    run_git(hooked, "config", "--unset", "compass.privacyGuard")
+    stage(hooked, "notes.md", "the " + SECRET_TERM + " build\n")
+    proc = run_git(hooked, "commit", "-q", "-m", "Add notes", check=False)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+
+
+def test_hook_commands_pass_where_the_guard_is_off(repo, home, monkeypatch):
+    write_denylist(home, SECRET_TERM + "\n")
+    run_git(repo, "config", "compass.privacyGuard", "false")
+    stage(repo, "notes.md", "the " + SECRET_TERM + " build\n")
+    monkeypatch.chdir(repo)
+    assert privacy.main(["pre-commit"]) == 0
+    message = repo / "msg.txt"
+    message.write_text("Mention " + SECRET_TERM + "\n", encoding="utf-8")
+    assert privacy.main(["commit-msg", str(message)]) == 0
+    run_git(repo, "config", "compass.privacyGuard", "true")
+    assert privacy.main(["pre-commit"]) == 1
+
+
+def test_remove_hooks_keeps_the_projects_own_lines_and_deletes_guard_only_hooks(repo):
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    (hooks / "pre-commit").write_text("#!/bin/sh\necho own-check\n", encoding="utf-8", newline="\n")
+    privacy.install_hooks(str(repo))
+    run_git(repo, "config", "--unset", "compass.privacyGuard")
+    result = privacy.remove_hooks(str(repo))
+    assert result == {"pre-commit": "removed", "commit-msg": "deleted", "pre-push": "deleted"}
+    kept = (hooks / "pre-commit").read_text(encoding="utf-8")
+    assert "echo own-check" in kept and privacy.GUARD_BEGIN not in kept
+    assert not (hooks / "commit-msg").exists() and not (hooks / "pre-push").exists()
+    assert privacy.remove_hooks(str(repo)) == {
+        "pre-commit": "absent", "commit-msg": "absent", "pre-push": "absent"}
+
+
+def test_remove_hooks_leaves_a_repository_that_turns_the_guard_on(repo):
+    privacy.install_hooks(str(repo))
+    result = privacy.remove_hooks(str(repo))
+    assert all(state.startswith("skipped:") for state in result.values())
+    assert all(privacy.read_hooks_status(str(repo)).values())

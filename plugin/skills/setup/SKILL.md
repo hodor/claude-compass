@@ -187,19 +187,6 @@ The same merge sets `includeGitInstructions: false` when `settings.json` lacks t
 
 Then write the permission allowlist into the same `.claude/settings.json`. The JSON, why `Bash(python3:*)` is in it, and how an existing `permissions` key is merged: `permissions.md` in this skill's folder; read it before writing the permissions.
 
-### 2c. Install the privacy git hooks
-
-Install a pre-commit, commit-msg and pre-push hook that block a commit or push adding private information. The hooks scan the staged diff and the messages with a script and no model.
-
-The scan covers home-directory paths with a user name, other people's email addresses, credential shapes, session ids in transcript paths and each entry of `~/.compass/private/denylist.txt`. Keep the denylist outside the repository: one literal or `re:` regex per line, `#` for comments. A missing file is allowed. Mark a test fixture line with `privacy: fixture`.
-
-```bash
-if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
-"$PYBIN" .claude/cli/compass code -c "from compassapi import privacy; print(privacy.install_hooks('.'))"
-```
-
-Expect each hook to report `installed`, `updated` or `unchanged`. A hook of the project's own that starts with a shell shebang keeps its lines and gains the guard block. A hook in another language reports `skipped`. A folder outside git reports `skipped: not a git repository`. `compass doctor` row `privacy check on commit` warns until all three hooks carry the guard.
-
 ### 3A. New project - scaffold the vault
 
 ```

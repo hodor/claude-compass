@@ -19,10 +19,15 @@ line names a denylist entry.
 A line of a test file that holds the text `privacy: fixture` is skipped; the
 marker is honored nowhere else.
 
+The hook commands check only a repository that turns the guard on with
+`git config compass.privacyGuard true`; in any other repository they pass
+every commit and push. `remove_hooks(project)` takes the guard block out of
+a project's hooks.
+
 Run as a script by the git hooks, with no model and only the standard library:
 
     python privacy.py pre-commit | commit-msg <file> | pre-push <remote> <url>
-    python privacy.py range <rev-range> | install [dir] | status [dir]
+    python privacy.py range <rev-range> | install [dir] | remove [dir] | status [dir]
 
 Each command exits 1 when it finds something and prints one line per finding.
 """
@@ -42,6 +47,7 @@ MAX_PRINTED = 60
 GUARD_BEGIN = "# >>> compass privacy guard >>>"
 GUARD_END = "# <<< compass privacy guard <<<"
 HOOK_NAMES = ("pre-commit", "commit-msg", "pre-push")
+ENABLE_KEY = "compass.privacyGuard"
 
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _EDGE_L = r"(?<![A-Za-z0-9])"
@@ -515,6 +521,46 @@ def install_hooks(project: str = ".") -> Dict[str, str]:
     return result
 
 
+def is_enabled(project: str = ".") -> bool:
+    """True when the repository holding `project` sets `compass.privacyGuard` to true."""
+    try:
+        value = _run_git_text(["config", "--bool", "--get", ENABLE_KEY], project, check=False)
+    except (RuntimeError, OSError):
+        return False
+    return value.strip() == "true"
+
+
+def remove_hooks(project: str = ".") -> Dict[str, str]:
+    """Take the guard block out of the project's pre-commit, commit-msg and
+    pre-push hooks. Returns `{hook: state}` with state `removed`, `deleted`
+    (the hook held only a shebang and the block), `absent` or
+    `skipped: <reason>`. The hook's other lines stay. A repository that
+    turns the guard on keeps its hooks."""
+    folder = _find_hooks_dir(project)
+    if folder is None:
+        return {name: "skipped: not a git repository" for name in HOOK_NAMES}
+    if is_enabled(project):
+        return {name: "skipped: the guard is on in this repository" for name in HOOK_NAMES}
+    result: Dict[str, str] = {}
+    for name in HOOK_NAMES:
+        target = folder / name
+        try:
+            old = target.read_bytes().decode("utf-8", errors="replace") if target.exists() else ""
+            if not _has_block(old):
+                result[name] = "absent"
+                continue
+            new = _replace_block(old, "")
+            if not [line for line in new.splitlines() if line.strip() and not line.startswith("#!")]:
+                target.unlink()
+                result[name] = "deleted"
+            else:
+                target.write_text(new, encoding="utf-8", newline="\n")
+                result[name] = "removed"
+        except OSError as exc:
+            result[name] = f"skipped: {exc.strerror or exc}"
+    return result
+
+
 def read_hooks_status(project: str = ".") -> Dict[str, bool]:
     """`{hook: guard installed}` for the project's git hooks folder; all False outside a git repository."""
     folder = _find_hooks_dir(project)
@@ -554,6 +600,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     cmd, rest = args[0], args[1:]
     try:
+        if cmd in HOOK_NAMES and not is_enabled("."):
+            if cmd == "pre-push":
+                sys.stdin.read()
+            return 0
         skipped = load_denylist().skipped
         if cmd == "pre-commit":
             return _print_report(scan_staged(), skipped, "commit")
@@ -567,6 +617,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _print_report(scan_range(rest[0] if len(rest) == 1 else rest), skipped, "range")
         if cmd == "install":
             for name, state in install_hooks(rest[0] if rest else ".").items():
+                sys.stdout.write(f"{name}: {state}\n")
+            return 0
+        if cmd == "remove":
+            for name, state in remove_hooks(rest[0] if rest else ".").items():
                 sys.stdout.write(f"{name}: {state}\n")
             return 0
         if cmd == "status":

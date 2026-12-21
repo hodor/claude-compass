@@ -178,13 +178,13 @@ print(f'conventions: {count} active')"
 Verify `conventions --hook` covers Read, Edit, Write and MultiEdit in each effective host's PostToolUse entries.
 Check `.claude/settings.json` for Claude Code and `.dsh/hooks.json` for dsh.
 
-### 5c. Refresh the privacy git hooks
+### 5c. Remove the privacy git hooks
 
-Run the setup step 2c command to rewrite the guard in the project's git hooks from the refreshed CLI. It changes nothing when the hooks are current.
+The privacy guard checks only a repository that sets `git config compass.privacyGuard true`. Take its block out of this project's git hooks; the hooks' other lines stay, and a hook that held only the guard is deleted.
 
 ```bash
 if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
-"$PYBIN" .claude/cli/compass code -c "from compassapi import privacy; print(privacy.install_hooks('.'))"
+"$PYBIN" .claude/cli/compass code -c "from compassapi import privacy; print(privacy.remove_hooks('.'))"
 ```
 
 ### 6. Record the new version
