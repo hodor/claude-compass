@@ -11,7 +11,10 @@ of maps and nautical charts come first: Classic, Eight Winds, Mariner,
 Fleur, Bearing, Antique, Brass, Map App, Little Rose and Rose Face. In most
 of them the whole rose turns in place of the needle. Ten characters made
 from those roses come before them: Cardinal, Navigator, Skipper, Fleur,
-Bezel, Sage, Brassy, Dot, Twirl and Zephyr. A variant has three looks:
+Bezel, Sage, Brassy, Dot, Twirl and Zephyr. First of all come the ten
+roses unchanged with a face of their own each: Sunny, Professor, Captain,
+Princess, Grumpy, Grandpa, Baron, Pixel, Zippy and Sleepy. A variant has
+three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -1744,6 +1747,275 @@ def _char_zephyr(look):
     return _hop(layers, 1, (17, 29, 31, "d")) if look == "done" else layers
 
 
+# ----- rose faces: each plain compass rose with a face of its own. The rose
+# is drawn exactly as the plain rose; the face sits on a small disc over its
+# centre, so the rose keeps its shape, colours and motion. Each face draws
+# its eyes, its mouth and its cheeks on separate canvases.
+
+def _copy(canvas):
+    out = Canvas(canvas.size)
+    out.rows = [list(row) for row in canvas.rows]
+    return out
+
+
+def _m(points, size=BIG):
+    """Points mirrored across the vertical centre line of the grid."""
+    return [(size - 1 - x, y) for x, y in points]
+
+
+def _sym(points, size=BIG):
+    return list(points) + _m(points, size)
+
+
+def _mug_sunny(look, eyes, mouth, cheeks):
+    """Sunny, a cheerful show-off: round eyes with a shine, a toothy grin."""
+    if look == "working":
+        eyes.put([(13, 14), (13, 15), (19, 14), (19, 15)], "o")
+        mouth.put([(15, 18), (16, 18)], "o")
+        mouth.put([(16, 19), (17, 19)], "p")
+    elif look == "done":
+        for cx in (13, 18):
+            eyes.put([(cx, 13), (cx - 1, 14), (cx, 14), (cx + 1, 14),
+                      (cx, 15)], "o")
+        mouth.put([(x, 17) for x in range(13, 19)] + [(13, 18), (18, 18)]
+                  + [(x, 19) for x in range(14, 18)], "o")
+        mouth.put([(x, 18) for x in range(14, 18)], "w")
+    else:
+        eyes.put(_sym([(12, 14), (13, 14), (12, 15), (13, 15),
+                       (11, 12), (12, 11), (13, 11)]), "o")
+        eyes.put(_sym([(12, 14)]), "w")
+        mouth.put([(13, 18), (18, 18)] + [(x, 17) for x in range(14, 18)],
+                  "o")
+        mouth.put([(x, 18) for x in range(14, 18)], "w")
+    cheeks.put(_sym([(11, 17), (12, 17)]), "p")
+
+
+def _mug_professor(look, eyes, mouth, cheeks):
+    """The Professor, a nerdy reader: square glasses, a thinking mouth."""
+    frame = [(x, 12) for x in range(11, 15)] + [(x, 15) for x in range(11, 15)]
+    frame += [(11, 13), (11, 14), (14, 13), (14, 14)]
+    eyes.put(_sym(frame), "o")
+    if look == "working":
+        eyes.put([(12, 14), (18, 14)], "o")
+        mouth.put([(14, 18), (15, 18), (16, 18), (17, 17)], "o")
+    elif look == "done":
+        eyes.put([(12, 14), (13, 13), (18, 13), (19, 14)], "o")
+        mouth.put([(13, 17), (14, 18), (15, 18), (16, 18), (17, 18),
+                   (18, 17)], "o")
+    else:
+        eyes.put(_sym([(12, 13), (13, 13), (12, 14), (13, 14),
+                       (12, 10), (13, 10), (14, 10)]), "o")
+        mouth.put([(14, 18), (15, 19), (16, 18), (17, 19)], "o")
+
+
+def _mug_captain(look, eyes, mouth, cheeks):
+    """The Captain, a brave hero: thick brows, a wink, a smirk."""
+    if look == "working":
+        eyes.put(_sym([(11, 12), (12, 12), (13, 13), (14, 13), (12, 13),
+                       (12, 15), (13, 15)]), "o")
+        mouth.put([(x, 18) for x in range(13, 19)], "o")
+    elif look == "done":
+        eyes.put([(11, 15), (12, 14), (13, 15), (11, 12), (12, 12),
+                   (13, 12)], "o")
+        eyes.put([(18, 14), (19, 14), (18, 15), (19, 15), (18, 11),
+                   (19, 11), (20, 12)], "o")
+        eyes.put([(18, 14)], "w")
+        mouth.put([(13, 18), (14, 18), (15, 18), (16, 18), (17, 17),
+                   (18, 16)], "o")
+    else:
+        eyes.put([(11, 12), (12, 12), (13, 12), (18, 10), (19, 10),
+                   (20, 11)], "o")
+        eyes.put(_sym([(12, 14), (13, 14), (12, 15), (13, 15)]), "o")
+        eyes.put(_sym([(13, 14)]), "w")
+        mouth.put([(15, 18), (16, 18), (17, 18), (18, 17)], "o")
+
+
+def _mug_princess(look, eyes, mouth, cheeks):
+    """The Princess, graceful and shy: long lashes, red lips, a blush."""
+    if look == "working":
+        eyes.put(_sym([(12, 14), (13, 15), (14, 14), (11, 13)]), "o")
+        mouth.put([(15, 18), (16, 18)], "r")
+    elif look == "done":
+        eyes.put(_sym([(12, 15), (13, 14), (14, 15), (12, 13)]), "o")
+        mouth.put([(14, 17), (15, 18), (16, 18), (17, 17)], "r")
+    else:
+        eyes.put(_sym([(12, 13), (13, 13), (12, 14), (13, 14), (12, 15),
+                       (13, 15), (11, 12), (14, 12)]), "o")
+        eyes.put(_sym([(13, 13)]), "w")
+        mouth.put([(15, 18), (16, 18), (15, 19), (16, 19)], "r")
+    cheeks.put(_sym([(12, 17)]), "p")
+
+
+def _mug_grumpy(look, eyes, mouth, cheeks):
+    """Grumpy, a precise grump: heavy brows, half lidded eyes, a frown."""
+    if look == "working":
+        eyes.put(_sym([(11, 12), (12, 12), (13, 13), (14, 13),
+                       (12, 15), (13, 15)]), "o")
+        eyes.put(_sym([(12, 14), (13, 14)]), "x")
+        mouth.put([(13, 19), (14, 18), (15, 18), (16, 18), (17, 18),
+                   (18, 19)], "o")
+    elif look == "done":
+        eyes.put(_sym([(12, 15), (13, 15), (14, 15), (12, 13), (13, 13)]),
+                 "o")
+        mouth.put([(14, 18), (15, 19), (16, 19), (17, 18)], "o")
+        cheeks.put(_sym([(11, 17)]), "p")
+    else:
+        eyes.put([(12, 13), (13, 13), (12, 15), (13, 15), (18, 11),
+                   (19, 11), (20, 12), (18, 14), (19, 14), (18, 15),
+                   (19, 15)], "o")
+        eyes.put([(12, 14), (13, 14)], "x")
+        mouth.put([(x, 18) for x in range(14, 18)], "o")
+
+
+def _mug_grandpa(look, eyes, mouth, cheeks):
+    """Grandpa, a wise old map: bushy brows and a big moustache."""
+    if look == "working":
+        eyes.put(_sym([(11, 12), (12, 12), (13, 12), (14, 12), (12, 13),
+                       (13, 13), (14, 13)]), "q")
+        eyes.put(_sym([(12, 14), (13, 14)]), "Q")
+        mouth.put([(x, 17) for x in range(12, 20)] + [(11, 18), (20, 18)],
+                  "Q")
+    elif look == "done":
+        eyes.put(_sym([(11, 11), (12, 11), (13, 11), (14, 11), (12, 12),
+                       (13, 12)]), "q")
+        eyes.put(_sym([(12, 15), (13, 14), (14, 15)]), "Q")
+        mouth.put([(x, 17) for x in range(13, 19)] + [(12, 16), (11, 15),
+                                                      (19, 16), (20, 15)],
+                  "Q")
+        mouth.put([(15, 19), (16, 19)], "R")
+    else:
+        eyes.put(_sym([(11, 10), (12, 10), (13, 10), (14, 10), (12, 11),
+                       (13, 11)]), "q")
+        eyes.put(_sym([(12, 13), (13, 13), (12, 14), (13, 14)]), "Q")
+        mouth.put([(x, 17) for x in range(12, 20)] + [(15, 19), (16, 19),
+                                                      (15, 20), (16, 20)],
+                  "Q")
+
+
+def _mug_baron(look, eyes, mouth, cheeks):
+    """The Baron, a proud aristocrat: a monocle on a chain, a pursed mouth."""
+    ring = [(x, 12) for x in range(17, 21)] + [(x, 15) for x in range(17, 21)]
+    ring += [(17, 13), (17, 14), (20, 13), (20, 14)]
+    eyes.put(ring + [(21, 16), (22, 17), (22, 18)], "A")
+    if look == "working":
+        eyes.put([(12, 14), (13, 14), (18, 13), (19, 13), (18, 14),
+                   (19, 14)], "E")
+        mouth.put([(14, 19), (15, 18), (16, 18), (17, 19)], "E")
+    elif look == "done":
+        eyes.put([(11, 15), (12, 14), (13, 14), (14, 15), (18, 14),
+                   (19, 14)], "E")
+        mouth.put([(x, 17) for x in range(14, 18)] + [(14, 18), (17, 18)]
+                  + [(x, 19) for x in range(14, 18)], "E")
+        mouth.put([(15, 18), (16, 18)], "n")
+    else:
+        eyes.put([(11, 11), (12, 10), (13, 10), (12, 13), (13, 13),
+                   (12, 14), (13, 14), (18, 13), (19, 13), (18, 14),
+                   (19, 14)], "E")
+        eyes.put([(18, 13)], "H")
+        mouth.put([(15, 18), (16, 18), (14, 19), (17, 19), (15, 20),
+                   (16, 20)], "E")
+
+
+def _mug_pixel(look, eyes, mouth, cheeks):
+    """Pixel, a bubbly app: wide set eyes and a cat mouth around the arrow,
+    which works as its nose; the eyes squeeze shut while it works."""
+    if look == "working":
+        eyes.put([(3, 4), (4, 5), (3, 6), (12, 4), (11, 5), (12, 6)], "o")
+        mouth.put([(5, 12), (6, 13), (7, 12), (8, 12), (9, 13), (10, 12)],
+                  "o")
+    elif look == "done":
+        eyes.put([(3, 5), (4, 4), (5, 5), (10, 5), (11, 4), (12, 5)], "o")
+        mouth.put([(x, 12) for x in range(5, 11)]
+                  + [(x, 13) for x in range(6, 10)], "o")
+        cheeks.put([(2, 7), (13, 7)], "p")
+    else:
+        eyes.put([(4, 3), (4, 4), (4, 5), (11, 3), (11, 4), (11, 5)], "o")
+        mouth.put([(7, 12), (8, 12), (7, 13), (8, 13)], "o")
+
+
+def _mug_zippy(look, eyes, mouth, cheeks):
+    """Zippy, a hyper spinner: dizzy eyes while it twirls, a big grin."""
+    if look == "working":
+        eyes.put([(5, 6), (6, 7), (10, 6), (9, 7)], "o")
+        mouth.put([(6, 9), (7, 10), (8, 9), (9, 10)], "o")
+    elif look == "done":
+        eyes.put([(5, 7), (6, 6), (7, 7), (8, 7), (9, 6), (10, 7)], "o")
+        mouth.put([(6, 9), (9, 9), (6, 10), (7, 10), (8, 10), (9, 10)], "o")
+    else:
+        eyes.put([(5, 6), (6, 6), (5, 7), (6, 7), (9, 6), (10, 6), (9, 7),
+                   (10, 7)], "o")
+        mouth.put([(7, 9), (8, 9)], "o")
+
+
+def _mug_sleepy(look, eyes, mouth, cheeks):
+    """Sleepy, a dozy dreamer: heavy lids, a yawn, one eye peeking."""
+    if look == "working":
+        eyes.put([(13, 15), (14, 15), (17, 15), (18, 15)], "o")
+        eyes.put([(13, 16), (18, 16)], "z")
+        mouth.put([(15, 18), (16, 18), (17, 19)], "o")
+    elif look == "done":
+        eyes.put([(13, 15), (14, 16), (17, 16), (18, 15)], "o")
+        mouth.put([(14, 18), (15, 19), (16, 19), (17, 19), (18, 18)], "o")
+    else:
+        eyes.put([(13, 15), (14, 15), (17, 14), (18, 14), (17, 15),
+                   (18, 15)], "o")
+        mouth.put([(15, 18), (16, 18), (15, 19), (16, 19), (15, 20),
+                   (16, 20)], "o")
+    cheeks.put([(13, 17), (18, 17)], "p")
+
+
+# For each rose: the face's key, its drawing and the disc the face sits on as
+# (radius, fill, rim width, rim letter for each look).
+ROSE_FACES = {
+    "rose_classic": ("face_sunny", _mug_sunny, (5.6, "c", 0.8,
+                                                  ("o", "o", "o"))),
+    "rose_eight": ("face_professor", _mug_professor,
+                   (5.8, "w", 0.8, ("Y", "Y", "Y"))),
+    "rose_mariner": ("face_captain", _mug_captain,
+                     (5.6, "c", 0.8, ("i", "i", "i"))),
+    "rose_fleur": ("face_princess", _mug_princess,
+                   (5.4, "c", 0.8, ("Y", "y", "n"))),
+    "rose_bearing": ("face_grumpy", _mug_grumpy,
+                     (5.6, "m", 0.8, ("x", "x", "x"))),
+    "rose_antique": ("face_grandpa", _mug_grandpa,
+                     (5.6, "P", 0.8, ("q", "q", "q"))),
+    "rose_brass": ("face_baron", _mug_baron,
+                   (5.6, "H", 0.8, ("E", "E", "n"))),
+    "rose_app": ("face_pixel", _mug_pixel, (0.0, "w", 0.0, (None,) * 3)),
+    "rose_little": ("face_zippy", _mug_zippy,
+                    (3.4, "c", 0.9, ("y", "y", "n"))),
+    "rose_face": ("face_sleepy", _mug_sleepy, (4.6, "c", 0.8, ("o",) * 3)),
+}
+
+
+def _rose_with_face(rose, draw_face, disc):
+    """A look builder: the plain rose `rose` with the face `draw_face` on a
+    disc `(radius, fill, rim width, rim letters by look)` over its centre;
+    a radius of 0 draws the face straight on the rose."""
+    @lru_cache(maxsize=None)
+    def draw_look(look):
+        layers = dict(VARIANTS[rose]["draw"](look))
+        size = layers.get("size", GRID)
+        centre = size / 2
+        over = _copy(layers["over"])
+        radius, fill, rim, rims = disc
+        rim_letter = rims[LOOKS.index(look)]
+        if radius and rim_letter:
+            over.disk(centre, centre, radius, rim_letter)
+        if radius:
+            over.disk(centre, centre, radius - rim, fill)
+        eyes, mouth, cheeks = Canvas(size), Canvas(size), Canvas(size)
+        draw_face(look, eyes, mouth, cheeks)
+        face = Canvas(size)
+        for part in (cheeks, eyes, mouth):
+            for x, y in part.painted():
+                face.rows[y][x] = part.get(x, y)
+        layers["over"] = over
+        layers["eyes"], layers["mouth"] = eyes, mouth
+        return _with_face(layers, face)
+    return draw_look
+
+
 VARIANTS = {
     "pocket": {"name": "Pocket", "short": "Pocket", "draw": _pocket},
     "hiker": {"name": "Hiker", "short": "Hiker", "draw": _hiker},
@@ -1839,6 +2111,18 @@ ROSE_ORDER = ("rose_classic", "rose_eight", "rose_mariner", "rose_fleur",
 CHARACTER_ORDER = ("char_cardinal", "char_navigator", "char_skipper",
                    "char_fleur", "char_bezel", "char_sage", "char_brassy",
                    "char_dot", "char_twirl", "char_zephyr")
+
+FACE_NAMES = {"face_sunny": "Sunny", "face_professor": "Professor",
+              "face_captain": "Captain", "face_princess": "Princess",
+              "face_grumpy": "Grumpy", "face_grandpa": "Grandpa",
+              "face_baron": "Baron", "face_pixel": "Pixel",
+              "face_zippy": "Zippy", "face_sleepy": "Sleepy"}
+for _rose, (_key, _draw_face, _disc) in ROSE_FACES.items():
+    VARIANTS[_key] = {"name": FACE_NAMES[_key], "short": FACE_NAMES[_key],
+                      "draw": _rose_with_face(_rose, _draw_face, _disc),
+                      "rose": _rose}
+# Each plain rose with its own face, in the order of the roses.
+FACE_ROSE_ORDER = tuple(ROSE_FACES[rose][0] for rose in ROSE_ORDER)
 
 
 LAYER_DEFAULTS = {"size": GRID, "hub": (HUB, HUB), "half_width": 0.55,
@@ -2056,12 +2340,12 @@ def grid_picture():
             'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
 
 
-def choice_picture(order=None):
+def choice_picture(order=None, pid="choice"):
     """The done look of each variant in `order` (every variant when None) at
-    6x, in rows of five."""
+    6x, in rows of five. `pid` names the picture."""
     if order is None:
-        order = (CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
-                 + MORE_ORDER)
+        order = (FACE_ROSE_ORDER + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER
+                 + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER)
     cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
     height = row_h * (-(-len(order) // per_row))
@@ -2073,9 +2357,48 @@ def choice_picture(order=None):
         parts_.append(placed_group(variant, "done", left + 27, top + 12, 6))
         parts_.append(_text(left + cell / 2, top + row_h - 12,
                             VARIANTS[variant]["short"], size=15))
-    return ('<svg id="pic-choice" role="img" aria-label="The done look of '
+    return ('<svg id="pic-%s" role="img" aria-label="The done look of '
             'every compass character variant side by side" '
-            'viewBox="0 0 %d %d">%s</svg>' % (width, height, "".join(parts_)))
+            'viewBox="0 0 %d %d">%s</svg>' % (pid, width, height,
+                                              "".join(parts_)))
+
+
+def pair_picture(face):
+    """A plain rose above the same rose with its face: a row for each, the
+    three looks at 8x, and the face's three looks at 1x beside its row."""
+    rose = VARIANTS[face]["rose"]
+    label_w, cell, big, gap = 150, 140, 128, 14
+    width = label_w + 3 * cell + 120
+    height = 30 + 2 * (big + gap)
+    parts_ = ['<rect x="2" y="2" width="%d" height="%d" rx="6" fill="%s" '
+              'stroke="%s"/>' % (width - 4, height - 4,
+                                 PAGE_COLOURS["surface"],
+                                 PAGE_COLOURS["border"])]
+    for c, look in enumerate(LOOKS):
+        parts_.append(_text(label_w + c * cell + cell / 2, 22,
+                            LOOK_NAMES[look], size=16))
+    for r, variant in enumerate((rose, face)):
+        top = 30 + r * (big + gap)
+        parts_.append(_text(label_w - 12, top + big // 2 + 6,
+                            VARIANTS[variant]["name"], size=18,
+                            anchor="end"))
+        for c, look in enumerate(LOOKS):
+            parts_.append(placed_group(variant, look,
+                                       label_w + c * cell + (cell - big) // 2,
+                                       top, 8))
+    size = grid_size(face)
+    strip_left = label_w + 3 * cell + 8
+    for c, look in enumerate(LOOKS):
+        parts_.append(sprite_group(face, look, strip_left + c * (size + 4),
+                                   30 + big + gap + big // 2 - size // 2, 1))
+    parts_.append(_text(strip_left + 50, 30 + 2 * big + gap - 2, "1x",
+                        size=16))
+    return ('<svg id="pic-%s" role="img" aria-label="The %s rose and %s, its '
+            'character, in three looks" viewBox="0 0 %d %d"><title>The %s '
+            'rose and %s</title>%s</svg>' % (
+                face.replace("_", "-"), VARIANTS[rose]["name"],
+                VARIANTS[face]["name"], width, height, VARIANTS[rose]["name"],
+                VARIANTS[face]["name"], "".join(parts_)))
 
 
 def simple_picture():
@@ -2189,8 +2512,8 @@ def preview_page():
     1x (one screen pixel for each grid pixel), 4x and 8x, on the page's dark
     colours."""
     rows = []
-    for variant in (CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER
-                    + CHIBI_ORDER + MORE_ORDER):
+    for variant in (FACE_ROSE_ORDER + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER
+                    + SIMPLE_ORDER + CHIBI_ORDER + MORE_ORDER):
         cells = []
         size = grid_size(variant)
         for look in LOOKS:
@@ -2217,8 +2540,8 @@ def preview_page():
 # ----- the record and the cards
 
 OVERVIEW = ("You decide which compass character Compass uses on the "
-            "review pages: a map compass rose turned into a character with "
-            "a face, or one of the plain roses and earlier designs.")
+            "review pages: a map compass rose, unchanged, with a face of its "
+            "own.")
 
 CHARACTER_LINES = [
     "Ten characters, each made from one compass rose style, so the rose "
@@ -2319,6 +2642,84 @@ CHARACTER_CHOICE_NOTE = ("Bezel is the character to pick: its round outline "
                          "with a red north tick says compass at a glance.")
 
 CHARACTER_RECOMMENDED = "Bezel"
+
+FACE_LINES = [
+    "Each of the ten compass roses keeps its exact shape, colours and motion "
+    "and gains a face of its own on a small disc over its centre.",
+    "No two faces share eyes or a mouth, and each face has its own "
+    "personality with its own expression in every look.",
+    "Working: the rose or needle turns while the face works in character. "
+    "Done: it points north, the north cue lights and the face is happy in "
+    "its own way. Waiting: it wobbles, the exclamation mark blinks and the "
+    "face reacts to you.",
+]
+
+FACE_SECTIONS = {
+    "face_sunny": [
+        "Classic with Sunny, a cheerful show-off: round eyes, blush and a "
+        "toothy grin.",
+        "Working: eyes glance aside and the tongue pokes out. Done: star "
+        "eyes and a big grin with teeth. Waiting: arched brows and a cheesy "
+        "smile.",
+    ],
+    "face_professor": [
+        "Eight Winds with the Professor, a nerdy reader in square glasses.",
+        "Working: eyes down on the needle, mouth pulled aside. Done: eyes "
+        "close behind the glasses with a neat smile. "
+        "Waiting: wide eyes, brows above the glasses and a wavy mouth.",
+    ],
+    "face_captain": [
+        "Mariner with the Captain, a brave hero with thick brows.",
+        "Working: brows down, narrow eyes and a clenched mouth. Done: a wink "
+        "with a glint and a smirk. Waiting: one brow up and a small smirk.",
+    ],
+    "face_princess": [
+        "Fleur with the Princess, graceful and shy: long lashes, red lips "
+        "and a blush.",
+        "Working: eyes lowered. Done: happy lashed eyes and a red smile. "
+        "Waiting: tall shining eyes and lips in a small o.",
+    ],
+    "face_grumpy": [
+        "Bearing with Grumpy, a precise grump: heavy brows, half lidded "
+        "eyes and a frown.",
+        "Working: a scowl. Done: eyes shut, a grudging smile and a blush. "
+        "Waiting: one brow raised in doubt and a flat mouth.",
+    ],
+    "face_grandpa": [
+        "Antique with Grandpa, a wise old map with bushy brows and a big "
+        "moustache, in map ink only.",
+        "Working: a squint under heavy brows. Done: the moustache curls up "
+        "over a red smile. Waiting: the brows rise and the mouth opens.",
+    ],
+    "face_baron": [
+        "Brass with the Baron, a proud aristocrat with a monocle on a chain.",
+        "Working: a squint and a pursed mouth. Done: a laugh with the mouth "
+        "wide open. Waiting: a raised brow, a stare through the monocle and "
+        "a round mouth.",
+    ],
+    "face_pixel": [
+        "Map App with Pixel, a bubbly app with a cat mouth and the arrow "
+        "for a nose.",
+        "Working: eyes squeezed shut in effort. Done: happy eyes and an open "
+        "mouth. Waiting: tall eyes and a small mouth.",
+    ],
+    "face_zippy": [
+        "Little Rose with Zippy, a hyper spinner.",
+        "Working: dizzy eyes and a wobbly mouth. Done: a wide happy face and "
+        "an open grin. Waiting: big round eyes.",
+    ],
+    "face_sleepy": [
+        "Rose Face with Sleepy, a dozy dreamer with heavy lids and a blush.",
+        "Working: half asleep. Done: content closed eyes and a smile. "
+        "Waiting: one eye peeks open over a yawn.",
+    ],
+}
+
+FACE_CHOICE_NOTE = ("Sunny on Classic is the one to pick: the N, E, S and W "
+                    "say map at once, and its big grin and star eyes read at "
+                    "16 px.")
+
+FACE_RECOMMENDED = "Sunny"
 
 SECTIONS = {
     "pocket": [
@@ -2608,7 +3009,7 @@ def record_text(commit="", branch=""):
     """The page's Markdown record and the lines each card cites."""
     lines = [
         "---",
-        'title: "Compass character: compass rose characters"',
+        'title: "Compass character: compass roses with faces"',
         "type: research",
         "status: draft",
         "confidence: low",
@@ -2617,16 +3018,16 @@ def record_text(commit="", branch=""):
         "prototype]",
         "created: %s" % TODAY,
         "updated: %s" % UPDATED,
-        'summary: "Ten pixel-art characters made from map compass rose '
-        'styles, plus the plain roses and earlier designs, each with a '
-        'working, a done and a waiting look drawn in plain SVG animation; '
-        'you pick the one the review pages use"',
+        'summary: "Ten pixel-art map compass roses, each unchanged and '
+        'given a face and personality of its own, plus the plain roses and '
+        'earlier designs, each with a working, a done and a waiting look '
+        'in plain SVG animation; you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
         'git_commit: "%s"' % commit,
         'author: "builder agent"',
         "---",
         "",
-        "# Compass character: compass rose characters",
+        "# Compass character: compass roses with faces",
         "",
     ]
     cites = {}
@@ -2638,6 +3039,19 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in LOOK_LINES]
     cites["looks"] = "%d-%d" % (len(lines) - 2, len(lines))
     lines.append("")
+    lines.append("## Rose faces")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in FACE_LINES]
+    cites["faces"] = "%d-%d" % (first, len(lines))
+    lines.append("")
+    for key in FACE_ROSE_ORDER:
+        lines.append("### %s on %s" % (VARIANTS[key]["name"],
+                                       VARIANTS[VARIANTS[key]["rose"]][
+                                           "name"]))
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in FACE_SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
     lines.append("## Rose characters")
     first = len(lines) + 1
     lines += ["- %s" % line for line in CHARACTER_LINES]
@@ -2692,6 +3106,7 @@ def record_text(commit="", branch=""):
     question = [
         "## Question",
         "- Which character should Compass use on the review pages?",
+        "- %s" % FACE_CHOICE_NOTE,
         "- %s" % CHARACTER_CHOICE_NOTE,
         "- %s" % ROSE_CHOICE_NOTE,
         "- Hub keeps its face clear at the smallest size, because the needle "
@@ -2813,40 +3228,53 @@ CHARACTER_HEADLINES = {
 WHY_CHARACTER = "The face shows Compass's state."
 
 
+FACE_HEADLINES = {
+    "face_sunny": "Classic gets Sunny, a cheerful show-off with a toothy "
+                  "grin.",
+    "face_professor": "Eight Winds gets the Professor, a nerdy reader in "
+                      "glasses.",
+    "face_captain": "Mariner gets the Captain, a brave hero who winks.",
+    "face_princess": "Fleur gets the Princess, shy, with lashes and red "
+                     "lips.",
+    "face_grumpy": "Bearing gets Grumpy, a precise grump with a frown.",
+    "face_grandpa": "Antique gets Grandpa, a wise old map with a moustache.",
+    "face_baron": "Brass gets the Baron, a proud aristocrat with a monocle.",
+    "face_pixel": "Map App gets Pixel, a bubbly app with a cat mouth.",
+    "face_zippy": "Little Rose gets Zippy, a hyper spinner with dizzy eyes.",
+    "face_sleepy": "Rose Face gets Sleepy, a dozy dreamer who peeks.",
+}
+
+
 def cards(cites):
     out = [{
         "id": "c-overview", "part": "overview",
         "headline": "You decide which compass rose character the review "
                     "pages use.",
-        "picture": gallery_picture(CHARACTER_ORDER, "characters",
-                                   "Ten compass rose characters"),
+        "picture": choice_picture(FACE_ROSE_ORDER, "cast"),
         "text": [
-            "Each character is a map compass rose with a face and a "
-            "personality.",
-            "Working: busy and focused, it turns its rose or needle. Done: "
-            "it points north, smiles and hops. Waiting: it looks at you with "
-            "lifted brows and the exclamation mark blinks.",
-            "The pictures move with plain animation, no script.",
+            "Each of the ten compass roses keeps its exact shape, colours "
+            "and motion and gains a face of its own.",
+            "Every face has its own eyes, mouth and personality.",
+            "Each card shows the plain rose above its character.",
         ],
         "lines": cites["overview"],
     }]
-    for key in CHARACTER_ORDER:
-        size = grid_size(key)
-        found = CHARACTER_SECTIONS[key]
+    for key in FACE_ROSE_ORDER:
+        found = FACE_SECTIONS[key]
         out.append(_finding(
-            "c-%s" % key.replace("_", "-"), CHARACTER_HEADLINES[key],
-            variant_picture(key),
-            "Drew it on %d by %d pixels." % (size, size),
-            " ".join(found[1:]), WHY_CHARACTER, cites[key]))
+            "c-%s" % key.replace("_", "-"), FACE_HEADLINES[key],
+            pair_picture(key),
+            "Gave the rose a face; the rose is unchanged.", found[1],
+            "The face shows Compass's state.", cites[key]))
     out.append({
         "id": "q-choice", "part": "question",
-        "headline": "Which character should Compass use on the review "
+        "headline": "Which rose character should Compass use on the review "
                     "pages?",
-        "picture": choice_picture(CHARACTER_ORDER),
-        "choices": [VARIANTS[key]["short"] for key in CHARACTER_ORDER] + [
+        "picture": choice_picture(FACE_ROSE_ORDER),
+        "choices": [VARIANTS[key]["short"] for key in FACE_ROSE_ORDER] + [
             "None"],
-        "recommended": CHARACTER_RECOMMENDED,
-        "text": [CHARACTER_CHOICE_NOTE,
+        "recommended": FACE_RECOMMENDED,
+        "text": [FACE_CHOICE_NOTE,
                  "The plain roses and earlier designs stay in the record.",
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],

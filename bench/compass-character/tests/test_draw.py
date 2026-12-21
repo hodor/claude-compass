@@ -7,6 +7,7 @@ animation whose frames overlap or leave a gap; marks that paint over the body;
 a picture whose labels run past three words.
 """
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -63,8 +64,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
         draw.FACE_ORDER)
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
         draw.CHIBI_ORDER) | set(draw.MORE_ORDER) | set(
-            draw.ROSE_ORDER) | set(draw.CHARACTER_ORDER) == set(
-                draw.VARIANTS)
+            draw.ROSE_ORDER) | set(draw.CHARACTER_ORDER) | set(
+                draw.FACE_ROSE_ORDER) == set(draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -279,20 +280,20 @@ def test_variant_picture_shows_each_look_at_three_sizes():
     assert set(text_runs(picture)) == {"working", "done", "waiting on you"}
 
 
-def test_cards_open_with_the_overview_then_one_card_for_each_character():
+def test_cards_open_with_the_overview_then_one_card_for_each_rose_face():
     cites = draw.record_text()[1]
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
     assert ids[1:-1] == ["c-%s" % v.replace("_", "-")
-                         for v in draw.CHARACTER_ORDER]
+                         for v in draw.FACE_ROSE_ORDER]
     assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert all(len(c.split()) == 1 for c in choices)
     assert choices == [draw.VARIANTS[v]["short"]
-                       for v in draw.CHARACTER_ORDER] + ["None"]
+                       for v in draw.FACE_ROSE_ORDER] + ["None"]
     assert listing[-1]["recommended"] in choices[:-1]
 
 
@@ -995,12 +996,13 @@ def test_the_preview_page_draws_a_32_grid_design_at_its_own_size():
         assert draw.VARIANTS[variant]["name"] in page
 
 
-def test_the_overview_and_choice_pictures_show_every_character():
+def test_the_overview_and_choice_pictures_show_every_rose_face():
     listing = draw.cards(draw.record_text()[1])
     for card in (listing[0], listing[-1]):
         shown = re.findall(r'data-variant="([a-z_]+)" data-look="done"',
                            card["picture"])
-        assert sorted(set(shown)) == sorted(draw.CHARACTER_ORDER)
+        assert sorted(set(shown)) == sorted(draw.FACE_ROSE_ORDER)
+    assert 'id="pic-cast"' in listing[0]["picture"]
 
 
 def test_every_card_fits_the_page_word_limits():
@@ -1155,7 +1157,7 @@ def test_the_roses_differ_from_each_other_and_from_every_earlier_design():
     for variant in draw.ROSE_ORDER:
         mine = draw.sprite(variant, "done", 0)
         for other in draw.VARIANTS:
-            if other == variant:
+            if other == variant or other in draw.FACE_ROSE_ORDER:
                 continue
             theirs = draw.sprite(other, "done", 0)
             if len(theirs) != len(mine):
@@ -1568,3 +1570,147 @@ def test_the_record_describes_each_character_in_the_lines_its_card_cites():
                    for s in draw.CHARACTER_SECTIONS[variant])
     assert all(s in cited("characters") for s in draw.CHARACTER_LINES)
     assert draw.CHARACTER_CHOICE_NOTE in cited("choice")
+
+
+# ----- the rose faces: each plain rose unchanged, with a face of its own
+
+FACE_COMBOS = [(v, look) for v in draw.FACE_ROSE_ORDER for look in draw.LOOKS]
+ROSE_FACE_HEADINGS = (0, 15, 30, 45, 90, 180, 270, 330, 345)
+
+
+def rose_of(face):
+    return draw.VARIANTS[face]["rose"]
+
+
+def normalised(variant, look, part):
+    """A face part's pixels relative to the grid's centre."""
+    layers = draw.parts(variant, look)
+    half = layers["size"] // 2
+    return frozenset((x - half, y - half)
+                     for x, y in layers[part].painted())
+
+
+def test_every_rose_has_one_face_and_every_face_one_rose():
+    roses = [rose_of(face) for face in draw.FACE_ROSE_ORDER]
+    assert roses == list(draw.ROSE_ORDER)
+    assert len(set(draw.FACE_ROSE_ORDER)) == 10
+    names = [draw.VARIANTS[v]["short"] for v in draw.FACE_ROSE_ORDER]
+    assert len(set(names)) == 10
+    assert not set(names) & {draw.VARIANTS[v]["short"]
+                             for v in draw.ROSE_ORDER}
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_rose_face_leaves_its_rose_turning_exactly_as_the_plain_rose(
+        face, look):
+    rose = rose_of(face)
+    mine, plain = draw.parts(face, look), draw.parts(rose, look)
+    assert mine["under"].lines() == plain["under"].lines()
+    for key in ("size", "hub", "fwd", "back", "tail", "tip", "mark",
+                "half_width"):
+        assert mine.get(key) == plain.get(key), key
+    for heading in ROSE_FACE_HEADINGS:
+        assert (draw.needle_canvas(face, look, heading).lines()
+                == draw.needle_canvas(rose, look, heading).lines())
+    assert draw.needle_frames(face, look) == draw.needle_frames(rose, look)
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_rose_face_changes_only_its_centre_disc_and_face_pixels(
+        face, look):
+    rose = rose_of(face)
+    layers = draw.parts(face, look)
+    size = layers["size"]
+    radius = draw.ROSE_FACES[rose][2][0]
+    centre = size / 2
+    drawn = layers["face"].painted()
+    for heading in (None,) + ROSE_FACE_HEADINGS:
+        mine = draw.sprite(face, look, heading)
+        plain = draw.sprite(rose, look, heading)
+        for y in range(size):
+            for x in range(size):
+                if mine[y][x] == plain[y][x] or (x, y) in drawn:
+                    continue
+                assert math.hypot(x + 0.5 - centre, y + 0.5 - centre) <= (
+                    radius), (face, look, heading, x, y)
+
+
+@pytest.mark.parametrize("face,look", FACE_COMBOS)
+def test_a_rose_face_always_shows_over_the_turning_rose(face, look):
+    layers = draw.parts(face, look)
+    for heading in (None,) + ROSE_FACE_HEADINGS:
+        rows = draw.sprite(face, look, heading)
+        for x, y in layers["face"].painted():
+            assert rows[y][x] == layers["face"].get(x, y), (x, y, heading)
+
+
+@pytest.mark.parametrize("part", ["eyes", "mouth"])
+def test_no_two_rose_faces_share_an_eye_or_mouth_drawing(part):
+    drawings = {}
+    for face in draw.FACE_ROSE_ORDER:
+        for look in draw.LOOKS:
+            drawing = normalised(face, look, part)
+            assert drawing, (face, look, part)
+            owner = drawings.setdefault(drawing, face)
+            assert owner == face, (part, face, owner, look)
+
+
+def test_the_face_pixels_differ_between_every_pair_of_rose_faces():
+    for look in draw.LOOKS:
+        faces = {face: normalised(face, look, "face")
+                 for face in draw.FACE_ROSE_ORDER}
+        for i, a in enumerate(draw.FACE_ROSE_ORDER):
+            for b in draw.FACE_ROSE_ORDER[i + 1:]:
+                assert len(faces[a] ^ faces[b]) >= 4, (look, a, b)
+
+
+@pytest.mark.parametrize("face", draw.FACE_ROSE_ORDER)
+def test_a_rose_face_has_its_own_eyes_and_mouth_in_every_look(face):
+    for part in ("eyes", "mouth"):
+        drawings = {normalised(face, look, part) for look in draw.LOOKS}
+        assert len(drawings) == 3, (face, part)
+
+
+@pytest.mark.parametrize("face", draw.FACE_ROSE_ORDER)
+def test_a_rose_face_keeps_the_rose_corner_marks_whole(face):
+    for look, headings in (("done", (None, 0)), ("waiting", (None,) + tuple(
+            h % 360 for h in draw.WOBBLE_HEADINGS))):
+        layers = draw.parts(face, look)
+        for heading in headings:
+            rows = draw.sprite(face, look, heading)
+            for x, y in draw.corner_marks(look, layers["size"]):
+                assert rows[y][x] == layers["mark"]
+
+
+def test_rose_faces_keep_the_north_cue_their_rose_had_at_the_centre():
+    for face, done, waiting in (("face_princess", "y", "n"),
+                                ("face_baron", "E", "n"),
+                                ("face_zippy", "y", "n")):
+        over = {look: "".join(draw.parts(face, look)["over"].lines())
+                for look in draw.LOOKS}
+        assert waiting in over["waiting"] and done in over["done"]
+        assert over["waiting"].count("n") > over["working"].count("n")
+
+
+def test_the_pair_picture_shows_the_plain_rose_above_its_face():
+    for face in draw.FACE_ROSE_ORDER:
+        picture = draw.pair_picture(face)
+        assert picture.count('data-variant="%s"' % rose_of(face)) == 3
+        assert picture.count('data-variant="%s"' % face) == 6
+        assert all(len(w.split()) <= 3 for w in text_runs(picture))
+        assert re.search(r'<svg id="pic-[a-z-]+" role="img" aria-label=',
+                         picture)
+
+
+def test_the_record_lists_the_rose_faces_first_and_cites_each():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+    assert text.index("## Rose faces") < text.index("## Rose characters")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for face in draw.FACE_ROSE_ORDER:
+        assert all(s in cited(face) for s in draw.FACE_SECTIONS[face])
+    assert draw.FACE_CHOICE_NOTE in cited("choice")
