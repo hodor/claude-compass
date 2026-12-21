@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from commands import context_check
+import vaultlib
 
 ACTIVE_WINDOW_SECONDS = 600
 EXTENDED_SUFFIX = "[1m]"
@@ -141,6 +142,74 @@ def compass_home():
 
 def run_dir(project_path, run_id):
     return compass_home() / "sessions" / project_key(project_path) / run_id
+
+
+def top_level_transcripts(folder):
+    """The top-level `*.jsonl` files of a transcript folder, sorted by name;
+    none when the folder is missing or not a folder."""
+    try:
+        return sorted(p for p in Path(folder).glob("*.jsonl") if p.is_file())
+    except OSError:
+        return []
+
+
+def first_cwd(folder):
+    """The first `cwd` recorded in a transcript folder's top-level files."""
+    for path in top_level_transcripts(folder):
+        try:
+            for record in records(path):
+                cwd = record.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def project_of(start, honor_env=False):
+    """(transcript folder, vault) of the project whose vault is the nearest
+    `.compass/` at or above `start`, read from its main checkout; raises
+    FileNotFoundError when there is none."""
+    found = vaultlib.find_vault_root(start, honor_env=honor_env)
+    main = main_checkout(found.parent)
+    vault = main / ".compass"
+    return transcripts_dir(main), vault if vault.is_dir() else found
+
+
+def vault_projects():
+    """([transcript folders], vault) of every project whose vault lies at or
+    above the first recorded cwd of a transcript folder, that cwd being an
+    existing directory. A project's folders are those of its root and of the
+    subfolders sessions started in; folders recording one cwd count once."""
+    root = config_dir() / "projects"
+    try:
+        folders = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    projects = {}
+    seen = set()
+    for folder in folders:
+        cwd = first_cwd(folder)
+        if cwd is None:
+            continue
+        try:
+            if not Path(cwd).is_dir():
+                continue
+            _, vault = project_of(cwd)
+            vault_key, cwd_key = vault.resolve(), Path(cwd).resolve()
+        except (OSError, ValueError, FileNotFoundError):
+            continue
+        if cwd_key in seen:
+            continue
+        seen.add(cwd_key)
+        projects.setdefault(vault_key, (vault, []))[1].append(folder)
+    return [(group, vault) for vault, group in projects.values()]
+
+
+def this_project():
+    """([transcript folder], vault) of the project holding the working directory."""
+    folder, vault = project_of(None, honor_env=True)
+    return [folder], vault
 
 
 def subagent_transcripts(transcript):

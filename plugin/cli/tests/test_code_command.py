@@ -2,9 +2,11 @@
 
 import ast
 import io
+import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import sessionslib  # noqa: E402
 import shotlib  # noqa: E402
 from commands import code  # noqa: E402
 
@@ -235,7 +238,7 @@ def test_the_launcher_lists_modules_and_prints_the_folder(tmp_path):
     listing = run_launcher(["code", "--list"], tmp_path)
     assert listing.returncode == 0, listing.stderr
     names = [line.split()[0] for line in listing.stdout.splitlines()]
-    assert names == ["anim", "coldread", "meaning", "privacy", "shot"]
+    assert names == ["anim", "coldread", "meaning", "privacy", "shot", "tokens"]
     where = run_launcher(["code", "--where"], tmp_path)
     assert Path(where.stdout.strip()) == API_DIR
 
@@ -246,6 +249,34 @@ def test_the_launcher_imports_an_api_module(tmp_path):
          "from compassapi import shot; print(shot.take.__name__)"], tmp_path)
     assert done.returncode == 0, done.stderr
     assert done.stdout == "take\n"
+
+
+def test_the_launcher_reads_the_totals_of_a_projects_sessions(tmp_path):
+    project = tmp_path / "proj"
+    (project / ".compass").mkdir(parents=True)
+    config = tmp_path / "claude"
+    folder = config / "projects" / sessionslib.project_key(project.resolve())
+    folder.mkdir(parents=True)
+    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    (folder / "s.jsonl").write_text(json.dumps({
+        "type": "assistant", "timestamp": stamp,
+        "message": {"id": "m1", "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 3, "output_tokens": 4,
+                              "cache_read_input_tokens": 5,
+                              "cache_creation_input_tokens": 6}}}) + "\n",
+        encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(LAUNCHER), "code", "-c",
+         "from compassapi import tokens\n"
+         "r = tokens.read_project('.')\n"
+         "print(r.totals['requests'], r.totals['output'])"],
+        cwd=project, capture_output=True, text=True, encoding="utf-8",
+        timeout=60,
+        env={**os.environ, "COMPASS_NO_LAUNCH": str(tmp_path / "l.txt"),
+             "COMPASS_HOME": str(tmp_path / "home"),
+             "CLAUDE_CONFIG_DIR": str(config)})
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "1 4\n"
 
 
 def test_the_launcher_reads_a_script_from_stdin(tmp_path):
