@@ -49,7 +49,7 @@ Card rules, each with its reason:
 
 ## Waiting for a send
 
-Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note. The review stays open. Start a new wait after each round.
+Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note. The review stays open. A send asks for the next version: answer every note, then revise the record and the page as "Answering a send" says, every step, before the next wait. Start a new wait after each round.
 
 The address you give the human is the review bar's (`/r/<id>/<token>`, as `--serve` prints it), never a page's.
 

@@ -22,7 +22,7 @@ NEW_SENTENCES = [
     "It commits the record and the page together before it sends them.",
     "A point the agent did not check shows the waiting on you icon and words.",
     "From the page you can open the Markdown in your Markdown editor at any time.",
-    "When you press Send to Compass, the agent answers each note on the page and waits again.",
+    "When you press Send to Compass, the agent answers each note on the page, changes the Markdown record and the page to follow your notes, commits them, and sends you the next version",
     "When you press Approve, the agent does the work that follows.",
     "When you press Needs changes, the agent changes the document and sends you the next version.",
     "When you press Done, the review is approved and closed.",

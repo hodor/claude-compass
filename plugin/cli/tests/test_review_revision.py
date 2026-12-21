@@ -244,7 +244,7 @@ class RuleText(Revisions):
         rule = (Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md").read_text(
             encoding="utf-8")
         paragraph = next(line for line in rule.splitlines() if line.startswith("**Review in a visual surface.**"))
-        self.assertIn("the agent answers each note on the page and waits again", paragraph)
+        self.assertIn("changes the Markdown record and the page to follow your notes", paragraph)
         self.assertIn("You can change any answer until the review closes.", paragraph)
         self.assertIn("The agent keeps `compass review --wait <id>` running until it prints `closed <id>`.", paragraph)
         self.assertIn("A line `revised <file>: <old> -> <new>` is your new answer for that document.", paragraph)
