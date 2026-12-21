@@ -14,6 +14,7 @@ Modules:
 - coldread: Blind reader: judge each card of a review page from the human's own words and the card alone.
 - fountain: Fountain check: compare a script edit with its earlier bytes and report the breaks that plain text shows.
 - meaning: Meaning check: compare each card of a review page with the record lines it cites.
+- parts: Compass parts: label each piece of context text as Compass text, work inside Compass's agents, or everything else.
 - privacy: Privacy guard: find private information in text, a staged diff, or commits about to be pushed.
 - render: Build runner: run a build command with stdin closed and a time limit, and read a failure's last lines and known cause.
 - shot: Page screenshots from one shared headless browser.
