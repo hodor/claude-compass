@@ -17,8 +17,10 @@ never reaches the waiting agent, a revised page that stays out of sight until
 the human reopens it, a tour that a stale page plays and claims, words typed
 while Compass works, a second send of one review, a send the service refuses,
 a send no wait has taken yet, answers that never leave the page, a finished
-review whose wait never ends, and a notes list or a thread whose order moves
-when replies arrive.
+review whose wait never ends, a notes list or a thread whose order moves
+when replies arrive, unsent words in several notes lost when the revised page
+loads, a page rebuilt after Compass reported done, Needs changes and the move
+to the next version, and a review of two documents.
 """
 
 import json
@@ -325,3 +327,134 @@ def test_the_notes_list_and_each_thread_keep_their_order_through_a_revised_round
     human = next(i for i, text in enumerate(thread) if "Count the beds twice." in text)
     reply = next(i for i, text in enumerate(thread) if "Counted twice: the numbers hold." in text)
     assert human < reply, thread
+
+
+def field_values(session):
+    return session.frame_eval("Array.from(D.querySelectorAll('.cn-field')).map(function(t){return t.value;})")
+
+
+def wait_revised(session, finding=rb.FINDING_V2, seconds=20):
+    session.frame_wait("D.body.innerHTML.indexOf(%s) >= 0" % json.dumps(finding), seconds=seconds,
+                       what="the revised page on the open tab")
+    session.wait_layer()
+
+
+def visible_tour(session, seconds=10):
+    return session.frame_wait("(function(){var t=D.querySelector('.cn-tour');"
+                              "return t&&!t.hidden&&getComputedStyle(t).display!=='none'?t.innerText:'';})()",
+                              seconds=seconds, what="the tour on the shown page")
+
+
+def test_every_note_keeps_its_unsaved_words_when_the_revised_page_loads(session):
+    """Adversarial where: the page keeps one unsaved draft, so when the
+    revised page loads, the words typed in every note but the last are
+    gone."""
+    session.open_bar()
+    session.draw_note("pic-overview", "First words, never saved.")
+    session.go_to_card("c-finding")
+    session.draw_note("pic-finding", "Second words, never saved.")
+    session.project.write_record(rb.RECORD_V2)
+    session.project.commit_all("revise the garden planner record")
+    session.rebuild_page(rb.PAGE_REL, rb.garden_cards(rb.FINDING_V2))
+    session.project.commit_all("revise the garden planner page")
+    wait_revised(session)
+    held = field_values(session)
+    assert "First words, never saved." in held, held
+    assert "Second words, never saved." in held, held
+
+
+def test_a_page_rebuilt_after_done_still_shows_its_tour_on_the_revised_page(session):
+    """Adversarial where: Compass reports done before it rebuilds the page,
+    the stale page plays the tour and marks the round seen, and the revised
+    page that loads next never shows the tour."""
+    first_round(session)
+    session.compass_round([("n1", REPLY)], TOUR, rebuild_after_done=True)
+    wait_revised(session)
+    first = visible_tour(session)
+    assert "Step 1 of 2" in first, first
+    assert TOUR[0]["text"] in session.frame_eval("D.body.innerText")
+
+
+def test_needs_changes_ends_the_wait_and_the_open_tab_moves_to_the_next_version(session):
+    """Adversarial where: Needs changes writes no answer the agent's wait
+    reads, the bar takes up to half a minute to say Compass is working, or
+    the open tab stays on the old review when Compass sends the revised
+    document as a new review."""
+    session.open_bar()
+    session.type_in_bar("Count the north beds again.")
+    session.start_wait()
+    session.press_bar_button("changes")
+    out = session.wait_output()
+    assert '"verdict": "changes"' in out.replace("'", '"'), out
+    assert "Count the north beds again." in out, out
+    session.project.compass("review", "--progress", session.review_id, "working", "Counting the beds again")
+    session.browser.wait("(document.querySelector('.review-state')||{}).textContent.indexOf("
+                         "'Counting the beds again') >= 0", seconds=8,
+                         what="the bar saying what Compass works on within seconds of the answer")
+    session.project.write_record(rb.RECORD_V2)
+    session.project.commit_all("revise the garden planner record")
+    session.rebuild_page(rb.PAGE_REL, rb.garden_cards(rb.FINDING_V2))
+    session.project.commit_all("revise the garden planner page")
+    following = session.project.request_review()
+    assert following != session.review_id
+    session.browser.wait("location.pathname.indexOf(%s) >= 0" % json.dumps(f"/r/{following}/"), seconds=30,
+                         what="the open tab moving to the next version's bar")
+    session.wait_layer()
+    assert session.frame_eval("D.body.innerHTML.indexOf(%s) >= 0" % json.dumps(rb.FINDING_V2))
+
+
+@pytest.fixture
+def two_documents(browser):
+    project = rb.GardenProject()
+    try:
+        browser.open("about:blank")
+        made = rb.ReviewSession(project, browser, compost=True)
+        yield made
+        if made.waiter is not None:
+            made.waiter.kill()
+            made.waiter.communicate()
+        browser.open("about:blank")
+    finally:
+        project.stop_service()
+        project.remove()
+
+
+def test_a_two_document_review_takes_a_send_from_each_page_tours_across_both_and_answers_each(two_documents):
+    """Adversarial where: the second document's page sends into the first
+    document's files, the revised round reloads one page only, the tour stops
+    at the end of the first document instead of moving to the second tab, or
+    approving one document closes the other."""
+    session = two_documents
+    session.open_bar()
+    assert session.browser.eval("document.querySelectorAll('[role=tab]').length") == 2
+    session.draw_note("pic-overview", "Tall plants also shade the path.")
+    session.start_wait()
+    session.send()
+    out = session.wait_output()
+    assert re.search(r"^sent \S+ 1: specs/SPEC-001-garden\.html: 1 open notes$", out, re.M), out
+    session.show_tab(1)
+    session.go_to_card("k-finding")
+    session.draw_note("pic-k-finding", "Cover the bin with a lid.")
+    session.start_wait()
+    session.send()
+    out = session.wait_output()
+    assert re.search(r"^sent \S+ \d+: specs/SPEC-002-compost\.html: 1 open notes$", out, re.M), out
+    assert "human: Cover the bin with a lid." in out, out
+    session.show_tab(0)
+    tour = [{"card": "c-finding", "text": "The garden finding now counts 1 shaded bed."},
+            {"card": "k-finding", "text": "The compost finding now says 7 days with a lid."}]
+    session.compass_round([], tour, compost=True)
+    wait_revised(session)
+    first = visible_tour(session)
+    assert "Step 1 of 2" in first, first
+    session.press_frame_button("Next")
+    session.wait_tab(1)
+    second = visible_tour(session)
+    assert "Step 2 of 2" in second and tour[1]["text"] in second, second
+    assert session.frame_eval("D.body.innerHTML.indexOf(%s) >= 0" % json.dumps(rb.COMPOST_FINDING_V2)), \
+        "the second document's page was not revised in place"
+    session.start_wait()
+    session.press_bar_button("approve")
+    out = session.wait_output()
+    assert re.search(r"^file \S*SPEC-002-compost\S* approved", out, re.M), out
+    assert re.search(r"^still open \S+: \S*SPEC-001-garden", out, re.M), out

@@ -260,6 +260,7 @@ HOST_SCRIPT = r"""
         return;
       }
       var body = message;
+      if (message && message.type === "tour" && served) body = Object.assign({}, message, { page: served });
       if (message && message.type === "draft") {
         draftRev += 1;
         body = Object.assign({}, message, { rev: draftRev });
@@ -297,6 +298,13 @@ HOST_SCRIPT = r"""
       listeners.push(handler);
     }
   };
+  var served = "";
+  try {
+    served = JSON.parse(document.getElementById("compass-notes-state").textContent).page || "";
+  } catch (e) {
+    served = "";
+  }
+  if (!/^[0-9a-f]{64}$/.test(served)) served = "";
   CompassNotes.boot(host);
   if (window.parent && window.parent !== window) window.addEventListener("message", function (event) {
     var data = event.data;
@@ -310,13 +318,7 @@ HOST_SCRIPT = r"""
     closed = false;
   }
   if (closed) return;
-  var served = "";
-  try {
-    served = JSON.parse(document.getElementById("compass-notes-state").textContent).page || "";
-  } catch (e) {
-    served = "";
-  }
-  var source = new EventSource(base + "/events" + (/^[0-9a-f]{64}$/.test(served) ? "?page=" + served : ""));
+  var source = new EventSource(base + "/events" + (served ? "?page=" + served : ""));
   function reloadWhenSaved() {
     var waited = turn;
     waited.then(function () {
@@ -947,6 +949,9 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
+        shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
+        if isinstance(shown_on, str) and shown_on != state["page"] and state["seen_round"] >= 1:
+            state["seen_round"] -= 1
         closed = reviewlib.closed_path(request_path).exists()
         if closed:
             state["finished"] = True
@@ -1246,7 +1251,9 @@ class Handler(BaseHTTPRequestHandler):
             if message.get("seen") is not True or type(message.get("round")) is not int or message["round"] < 1:
                 raise Refusal(400, "a tour mark is seen and a round from 1")
             with page.lock:
-                reviewlib.mark_tour_seen(request_path, index, message["round"])
+                shown_on = message.get("page")
+                reviewlib.mark_tour_seen(request_path, index, message["round"],
+                                         shown_on if isinstance(shown_on, str) and _TOKEN.fullmatch(shown_on) else None)
             return None
         if kind == "move-accepted":
             note, card = message.get("note"), message.get("card_id")
@@ -1364,13 +1371,15 @@ class Service:
             if body is not None or text is None:
                 break
             time.sleep(0.02)
-        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "tour_plan": [],
-                 "answers": {}, "widgets": []}
+        saved = {"notes": [], "draft": "", "draft_note": None, "drafts": {}, "status": None, "tour": [],
+                 "tour_plan": [], "answers": {}, "widgets": []}
         seen_round = 0
         if body is not None:
             saved = {"notes": body["notes"],
                      "draft": body["draft"] if isinstance(body.get("draft"), str) else "",
                      "draft_note": body["draft_note"] if isinstance(body.get("draft_note"), str) else None,
+                     "drafts": {k: v for k, v in body["drafts"].items() if isinstance(k, str) and isinstance(v, str)}
+                     if isinstance(body.get("drafts"), dict) else {},
                      "status": body["status"] if isinstance(body.get("status"), dict) else None,
                      "tour": body["tour"] if isinstance(body.get("tour"), list) else [],
                      "tour_plan": tour_plan(body),
