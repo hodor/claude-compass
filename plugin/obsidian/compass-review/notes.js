@@ -760,12 +760,19 @@
   }
 
   // ---- message stamps: `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, sortable as text ----
+  // Microseconds since the epoch of an ISO time; a time with no zone is UTC, and a zone offset
+  // (`+02:00`, `-0500`, `Z`) is applied, so times written in different zones order by the moment.
   function parseStamp(text) {
-    const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?/.exec(String(text));
+    const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?\s*(Z|z|[+-]\d{2}(?::?\d{2})?)?$/.exec(String(text).trim());
     if (!m) return NaN;
-    const base = Date.parse(`${m[1]}Z`);
+    const base = Date.parse(`${m[1]}T${m[2].length === 5 ? `${m[2]}:00` : m[2]}Z`);
     if (!Number.isFinite(base)) return NaN;
-    return base * 1000 + Number((m[2] || "").padEnd(6, "0"));
+    let offset = 0;
+    if (m[4] && m[4] !== "Z" && m[4] !== "z") {
+      const z = /^([+-])(\d{2}):?(\d{2})?$/.exec(m[4]);
+      offset = (z[1] === "-" ? -1 : 1) * (Number(z[2]) * 60 + Number(z[3] || 0)) * 60000;
+    }
+    return (base - offset) * 1000 + Number((m[3] || "").slice(0, 6).padEnd(6, "0"));
   }
 
   function formatStamp(micro) {
@@ -1810,7 +1817,7 @@
     }
 
     function refreshView() {
-      const list = live();
+      const list = inDocumentOrder();
       let ctx = null;
       for (let i = 0; i < list.length; i++) {
         const n = list[i];
@@ -1857,6 +1864,9 @@
         v.proposal.hidden = !target;
         if (target) v.proposalText.textContent = `Compass proposes moving this note to the card "${target.card.title}".`;
       }
+      keepOrder(marksEl, list.map((n) => n.view.mark));
+      keepOrder(tray, list.map((n) => n.view.mark));
+      keepOrder(threadsEl, list.map((n) => n.view.thread));
       syncVerdicts();
       if (selecting) showOutline();
       marksToggle.textContent = marksHidden ? "Show marks" : "Hide marks";
@@ -1899,14 +1909,35 @@
       return { top: hit.slide.cards.indexOf(hit.card) * 1e6 + share.y, left: share.x };
     }
 
-    function listedNotes() {
+    // The live notes in document order: by slide, then the top of the mark, then its left; a note
+    // with no place on the page comes after every placed one. Notes at one spot keep the order they
+    // were made in. Every list of notes (numbers, threads, marks, the notes list, Send) uses it, so
+    // a reply, a reload or a send never reorders them.
+    function inDocumentOrder() {
       const entries = live().map((n, i) => {
         const at = placedBox(n) ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
         const { top, left } = markPosition(n);
-        return { n, num: i + 1, slideAt: at < 0 ? Infinity : at, top, left };
+        return { n, made: i, slideAt: at < 0 ? Infinity : at, top, left };
       });
       const before = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
-      return entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.num - b.num);
+      entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.made - b.made);
+      return entries.map((e) => e.n);
+    }
+
+    function listedNotes() {
+      return inDocumentOrder().map((n, i) => ({ n, num: i + 1 }));
+    }
+
+    // Puts the children of `parent` that are among `elements` in the order of `elements`, after
+    // its other children; nothing moves when they are in order. Focus inside a moved element is
+    // given back to it.
+    function keepOrder(parent, elements) {
+      const mine = elements.filter((e) => e.parentNode === parent);
+      const current = Array.from(parent.children).filter((e) => mine.includes(e));
+      if (current.every((e, i) => e === mine[i])) return;
+      const active = doc.activeElement;
+      for (const e of mine) parent.appendChild(e);
+      if (active && doc.activeElement !== active && typeof active.focus === "function" && mine.some((e) => e.contains(active))) active.focus();
     }
 
     function buildRow(n) {
@@ -2289,7 +2320,7 @@
         const step = ev.key === "ArrowRight" || ev.key === "ArrowDown" ? 1 : ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 0;
         if (!step) return;
         ev.preventDefault();
-        const shown = live().filter((o) => !isHiddenByAncestor(o.view.mark));
+        const shown = inDocumentOrder().filter((o) => !isHiddenByAncestor(o.view.mark));
         const at = shown.indexOf(n) + step;
         if (at >= 0 && at < shown.length) shown[at].view.badge.focus();
       });
@@ -2650,7 +2681,7 @@
     // Notes that wait on Compass: not resolved, with a message, and either their last message is the
     // human's or their confidence changed after it.
     function openNotes() {
-      return live().filter((n) => {
+      return inDocumentOrder().filter((n) => {
         if (n.resolved || n.messages.length === 0) return false;
         const last = n.messages[n.messages.length - 1];
         return last.author === "human" || parseStamp(n.confidenceAt) > parseStamp(last.at);

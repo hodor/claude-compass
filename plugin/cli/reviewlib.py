@@ -2488,6 +2488,39 @@ def finish(request_path):
         return sorted(fresh + changed)
 
 
+def card_order(page_text):
+    """The `data-card-id` values of a page's text, each once, in document order."""
+    seen = []
+    for found in _CARD_ID.finditer(page_text or ""):
+        card = html.unescape(found.group(1) if found.group(1) is not None else found.group(2))
+        if card not in seen:
+            seen.append(card)
+    return seen
+
+
+def notes_in_page_order(notes, page_text=""):
+    """`notes` in the order of the page: by the position of the note's card
+    among the page's cards, then the top and then the left of the mark's share
+    of its card. A note whose card the page does not hold comes after those
+    whose card it holds, in the file's order, and notes at one spot keep the
+    file's order."""
+    cards = {card: at for at, card in enumerate(card_order(page_text))}
+
+    def place(item):
+        position, note = item
+        anchor = note.get("anchor") if isinstance(note, dict) and isinstance(note.get("anchor"), dict) else {}
+        share = anchor.get("share") if isinstance(anchor.get("share"), dict) else {}
+
+        def number(key):
+            value = share.get(key)
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+        card = cards.get(anchor.get("card_id"))
+        if card is None:
+            return (1, 0, 0, 0, position)
+        return (0, card, number("y"), number("x"), position)
+    return [note for _, note in sorted(enumerate(notes), key=place)]
+
+
 CONFIDENCES = ("sure", "maybe", "guess")
 VERDICT_KINDS = ("good", "bad", "research")
 

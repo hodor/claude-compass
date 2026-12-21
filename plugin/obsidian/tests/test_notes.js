@@ -7107,3 +7107,88 @@ describe("layer: deleting one message", () => {
     assert.equal(ctx.host.of("notes").length, before, "a finished review saved a delete");
   });
 });
+
+// ======================================================================
+// One order for notes everywhere: their place in the document.
+// ======================================================================
+describe("layer: notes keep document order", () => {
+  // Written in an order unlike the document's: the far words of c1, card c3 (slide 2), the first
+  // words of c1, then card c2. Document order: first words of c1, far words of c1, c2, c3.
+  function written(ctx) {
+    const far = writeNote(ctx, "c1", AREA.far, "far words");
+    const onC3 = writeNote(ctx, "c3", AREA.c3text, "on the cold start card");
+    const first = writeNote(ctx, "c1", AREA.first, "first words");
+    const onC2 = writeNote(ctx, "c2", AREA.c2text, "on the rollout card");
+    return { order: [first, far, onC2, onC3] };
+  }
+  const threadIds = (ctx) => everything(ctx).filter((e) => e.getAttribute("role") === "comment").map((e) => e.getAttribute("data-note-id"));
+  const badgeIds = (ctx) => badges(ctx).map((b) => b.getAttribute("data-note-id"));
+  const numberOf = (ctx, id) => /^Note (\d+) on /.exec(badgeOf(ctx, id).getAttribute("aria-label"))[1];
+  function assertOrder(ctx, order, when) {
+    assert.deepEqual(threadIds(ctx), order, `${when}: threads`);
+    assert.deepEqual(badgeIds(ctx), order, `${when}: marks`);
+    assert.deepEqual(order.map((id) => numberOf(ctx, id)), ["1", "2", "3", "4"], `${when}: numbers`);
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx), order, `${when}: the notes list`);
+  }
+
+  it("lists threads, marks, numbers, the notes list and Send in document order before and after replies and a reload", () => {
+    /** Adversarial where: notes keep the order they were written in, a reply moves its note to the top
+     *  or the end (ordered by last activity), Send names notes in another order, or a reload of the file
+     *  with the replies orders them otherwise. */
+    const ctx = startLayer();
+    const { order } = written(ctx);
+    assertOrder(ctx, order, "as written");
+    const [first, far, onC2, onC3] = order;
+    ctx.layer.receive({ type: "replies", notes: [
+      replyTo(onC3, [msg("compass", "answer on c3", 100)]),
+      replyTo(first, [msg("compass", "answer on first", 300)]),
+      replyTo(onC2, [msg("compass", "answer on c2", 200)]),
+    ] });
+    assertOrder(ctx, order, "after replies");
+    ctx.clock.set(T0 + 400000);
+    ctx.layer.say(far, "more on far");
+    assertOrder(ctx, order, "after a later message");
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, [far], "only the note waiting on Compass");
+    for (const id of [first, onC2, onC3]) ctx.layer.say(id, "follow up");
+    ctx.layer.receive({ type: "status", status: { state: "done", text: "Ready", step: null, of: null } });
+    sendButton(ctx).click();
+    assert.deepEqual(ctx.host.last("send").notes, order, "Send names the notes in document order");
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx) } } });
+    assertOrder(reloaded, order, "after a reload");
+  });
+
+  it("inserts a new note at its place and leaves the others in order", () => {
+    /** Adversarial where: a new note goes to the end or the start, or its arrival reorders the rest. */
+    const ctx = startLayer();
+    const { order } = written(ctx);
+    const mid = writeNote(ctx, "c1", AREA.mid, "middle words");
+    const want = [order[0], mid, ...order.slice(1)];
+    assert.deepEqual(threadIds(ctx), want);
+    assert.deepEqual(badgeIds(ctx), want);
+    nlOpen(ctx);
+    assert.deepEqual(nlIds(ctx), want);
+  });
+
+  it("shows the messages of a thread oldest first, the human's and Compass's by time, whatever zone a time is written in", () => {
+    /** Adversarial where: replies are appended after the human's later messages, messages are grouped by
+     *  author, or a time with a zone offset is read as UTC and sorts out of place. */
+    const ctx = startLayer();
+    const id = writeNote(ctx, "c1", AREA.first, "opening");
+    ctx.clock.set(T0 + 100000);
+    ctx.layer.say(id, "second, from the human");
+    const second = savedNote(ctx, id).messages[1].at;
+    const before = new Date(Date.parse(second.replace("000+00:00", "Z")) - 30000);
+    const shifted = `${new Date(before.getTime() + 2 * 3600000).toISOString().slice(0, 19)}.000000+02:00`;
+    ctx.layer.receive({ type: "replies", notes: [replyTo(id, [
+      { author: "compass", at: isoMicro(T0 + 900000), text: "latest, from Compass" },
+      { author: "compass", at: shifted, text: "between, from Compass" },
+    ])] });
+    const texts = kit.descendants(ensureOpen(ctx, id)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(texts, ["opening", "between, from Compass", "second, from the human", "latest, from Compass"]);
+    const reloaded = startLayer({ options: { saved: { notes: lastNotes(ctx).map((n) => (n.id === id ? { ...n, messages: n.messages.concat([{ author: "compass", at: shifted, text: "between, from Compass" }, { author: "compass", at: isoMicro(T0 + 900000), text: "latest, from Compass" }]) } : n)) } } });
+    const again = kit.descendants(ensureOpen(reloaded, id)).filter((e) => e.hasAttribute("data-author")).map((r) => kit.descendants(r).find((e) => e.className === "cn-text").textContent);
+    assert.deepEqual(again, texts, "a reload shows the same order");
+  });
+});
