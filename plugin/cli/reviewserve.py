@@ -168,6 +168,9 @@ import reviewlib
 from review_surfaces import obsidian, vscode, web
 
 DEFAULT_PORT = 8770
+# Names the first port a start tries in place of DEFAULT_PORT, so a test run
+# keeps its services clear of a review service already running on the machine.
+PORT_VARIABLE = "COMPASS_REVIEW_PORT"
 IDLE_SECONDS = 3600
 SERVICE_NAME = "compass-review"
 HOST = "127.0.0.1"
@@ -1221,9 +1224,9 @@ for _verb in ("GET", "POST", "OPTIONS"):
 class Service:
     """One project's note service. `port` is the first port tried."""
 
-    def __init__(self, compass_vault, port=DEFAULT_PORT, idle_seconds=IDLE_SECONDS):
+    def __init__(self, compass_vault, port=None, idle_seconds=IDLE_SECONDS):
         self.vault = Path(compass_vault)
-        self.port = port
+        self.port = default_port() if port is None else port
         self.idle_seconds = idle_seconds
         held = read_info(self.vault)
         self.secret = held["secret"] if held else secrets.token_urlsafe(32)
@@ -1704,6 +1707,15 @@ def probe_service(info):
     return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
                                                                               proof.encode("utf-8")))
+
+
+def default_port():
+    """The first port a start tries: `COMPASS_REVIEW_PORT` when it holds a
+    port number from 1 to 65535, else DEFAULT_PORT."""
+    value = os.environ.get(PORT_VARIABLE, "").strip()
+    if value.isdigit() and 1 <= int(value) <= 65535:
+        return int(value)
+    return DEFAULT_PORT
 
 
 def find_running(compass_vault):

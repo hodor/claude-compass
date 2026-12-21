@@ -18,6 +18,12 @@ secret and `serve.json` and clears every page, viewer and landing of an
 earlier test, and detaches at the end of the test. A test of starting, stopping, port search or detaching starts
 a service of its own.
 
+No test reaches the machine's own review service or Compass home:
+`COMPASS_REVIEW_PORT` points every review service the run starts at a free
+scratch port far from 8770, `COMPASS_HOME` points at an empty folder of the
+run, and a test that spawns a service asked to search from 8770's range fails
+at teardown.
+
 No test writes into the repository's own vault: the station log, the subagent
 capture files and the capture state are write-guarded, and a test that reaches
 one fails at teardown. A project directory with no `.compass` makes the vault
@@ -25,8 +31,10 @@ lookup climb from the working directory, which inside this repository ends at
 the real vault.
 """
 
+import atexit
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import webbrowser
@@ -80,6 +88,64 @@ def no_real_browser(monkeypatch):
 
 LAUNCH_RECORD = Path(tempfile.gettempdir()) / f"compass-test-launches-{os.getpid()}.txt"
 os.environ["COMPASS_NO_LAUNCH"] = str(LAUNCH_RECORD)
+
+
+def _scratch_port_base():
+    """A free port from the system's ephemeral range, at least PORT_TRIES
+    below its top, so every review service a test starts searches upward from
+    it and never reaches the review port of a service running on the machine."""
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        if port > 10000 and port + 200 < 65536:
+            return port
+
+
+# Every review service the suite starts, in this process or in a `compass`
+# child, searches for its port from SCRATCH_PORT, and every Compass home the
+# code reads is an empty folder of the run.
+SCRATCH_PORT = _scratch_port_base()
+os.environ["COMPASS_REVIEW_PORT"] = str(SCRATCH_PORT)
+SCRATCH_HOME = Path(tempfile.mkdtemp(prefix="compass-test-home-"))
+atexit.register(shutil.rmtree, SCRATCH_HOME, True)
+os.environ["COMPASS_HOME"] = str(SCRATCH_HOME)
+OWNER_PORTS = range(8770, 8770 + 200)
+
+
+def asks_owner_port(argv):
+    """Whether `argv` starts a review service searching from a port in
+    OWNER_PORTS."""
+    argv = [str(part) for part in argv]
+    if "--serve" not in argv or "--port" not in argv:
+        return False
+    index = argv.index("--port") + 1
+    return index < len(argv) and argv[index].isdigit() and int(argv[index]) in OWNER_PORTS
+
+
+@pytest.fixture(autouse=True)
+def no_owner_review_port(monkeypatch):
+    """Fail a test that starts a review service process asked to search from
+    a port in the machine's own review range, 8770 and the ports a start
+    searches above it. Yields the record of refused starts; a test that
+    expects one clears it."""
+    import reviewserve
+
+    asked = []
+    real_spawn = reviewserve.spawn_service
+
+    def spawn(argv, *args, **kwargs):
+        if asks_owner_port(argv):
+            asked.append(" ".join(str(part) for part in argv[-4:]))
+            raise RuntimeError("a test asked for a review service on the machine's review port")
+        return real_spawn(argv, *args, **kwargs)
+
+    monkeypatch.setattr(reviewserve, "spawn_service", spawn)
+    os.environ["COMPASS_REVIEW_PORT"] = str(SCRATCH_PORT)
+    os.environ["COMPASS_HOME"] = str(SCRATCH_HOME)
+    yield asked
+    if asked:
+        pytest.fail("test started a review service on the machine's review port: " + "; ".join(asked))
 
 
 @pytest.fixture(autouse=True)
