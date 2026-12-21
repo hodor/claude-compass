@@ -1397,16 +1397,9 @@ def is_closed(request_path, request, now=None):
     is gone or `<id>.closed` exists; a request that is not revisable once it
     is answered; a revisable one once it is answered and a later request
     lists one of its documents or `REVISE_SECONDS` have passed since its
-    newest answer or revision. No revision is written once it is closed."""
-    if not Path(request_path).exists() or closed_path(request_path).exists():
-        return True
-    answered = is_answered(request_path, request)
-    if not is_revisable(request) or not answered:
-        return answered
-    if _later_listing(request_path, request):
-        return True
-    newest = last_answered_at(request_path, request)
-    return newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
+    newest answer or revision. No revision is written once it is closed. It is
+    the lifecycle of `review_state` being one of `ENDED_LIFECYCLES`."""
+    return review_ended(request_path, request, now)
 
 
 def open_answered(compass_vault, document):
@@ -2576,21 +2569,230 @@ def load_machine(path=None):
     return machine
 
 
-def compass_works(request_path):
-    """Whether Compass has a send to answer: a send exists, handed on by a
-    waiter or not, and no notes file of the review reports `done` with an
-    `after_send` of at least the newest send's number."""
-    newest = max((n for n, _, _ in send_files(request_path)), default=0)
-    if newest == 0:
-        return False
+# The states of the parts a review's files hold, as the table of `machine.js` names them.
+ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
+WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")
+OPEN_ROUND_SENDS = ("taken", "working")
+FILE_PARTS = ("lifecycle", "send", "verdict", "next")
+LIVE_PARTS = ("agent", "connection", "page", "tab")
+
+
+def _lifecycle(request_path, request, now, exact):
+    """The lifecycle state of a review read from its files: `withdrawn` when
+    the request file is gone; `replaced` when a later request lists one of its
+    documents and the review is closed or answered and revisable; `closed` on
+    the `<id>.closed` marker, an answer to a request that is not revisable, or
+    `REVISE_SECONDS` after the newest answer; `all_answered`, `part_answered`,
+    `open` (its `<id>.seen` exists) or `requested` otherwise. With `exact` False
+    a closed marker is `closed` without looking for a later request, so a
+    caller that asks only whether the review ended reads fewer files."""
+    if request is None or not Path(request_path).exists():
+        return "withdrawn"
+    marker = closed_path(request_path).exists()
+    if marker and not exact:
+        return "closed"
+    answered = is_answered(request_path, request)
+    timed_out = False
+    if answered and is_revisable(request):
+        newest = last_answered_at(request_path, request)
+        timed_out = newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
+        if timed_out and not exact:
+            return "closed"
+    if marker or (answered and is_revisable(request)):
+        if _later_listing(request_path, request):
+            return "replaced"
+        if marker or timed_out:
+            return "closed"
+    if answered:
+        return "all_answered" if is_revisable(request) else "closed"
+    if answered_indexes(request_path, request):
+        return "part_answered"
+    return "open" if seen_path(request_path).exists() else "requested"
+
+
+def _statuses(request_path):
+    """`[(notes path, status)]` for each notes file of the review that holds a
+    status object."""
+    found = []
     for _, path in notes_files(request_path):
         body = read_notes(path)
         status = body.get("status") if body else None
-        seen = status.get("after_send") if isinstance(status, dict) else None
-        if (isinstance(status, dict) and status.get("state") == "done"
-                and isinstance(seen, int) and not isinstance(seen, bool) and seen >= newest):
-            return False
-    return True
+        if isinstance(status, dict):
+            found.append((path, status))
+    return found
+
+
+def _status_follows_send(request_path, path, status, wanted, number, taken):
+    """Whether `status`, read from the notes file `path`, has the state
+    `wanted` and was written after send `number` was handed on: its
+    `after_send` is `number` or more; a status without one counts only when the
+    send was handed on (`taken`) and the file is no older than its marker."""
+    if status.get("state") != wanted:
+        return False
+    seen = status.get("after_send")
+    if isinstance(seen, int) and not isinstance(seen, bool):
+        return seen >= number
+    if not taken:
+        return False
+    try:
+        marker = next(marker_of(p) for n, p, _ in send_files(request_path) if n == number)
+        return Path(path).stat().st_mtime_ns >= marker.stat().st_mtime_ns
+    except (OSError, StopIteration):
+        return True
+
+
+def _send_state(request_path, lifecycle):
+    """The send state of a review read from its files: `idle` with no send;
+    `working` or `taken` while a send handed on has no `done` status after it (a
+    `working` status after it makes it `working`); `saved_waiting` for a send
+    nobody has handed on that no `done` status answers; `stranded` for either
+    once the review has ended; `done` when the newest send is answered."""
+    sends = send_files(request_path)
+    if not sends:
+        return "idle"
+    newest = sends[-1][0]
+    taken = {n for n, path, _ in sends if marker_of(path).exists()}
+    handed = max(taken, default=0)
+    statuses = _statuses(request_path)
+
+    def after(wanted, number):
+        return any(_status_follows_send(request_path, path, status, wanted, number, number in taken)
+                   for path, status in statuses)
+
+    round_open = handed > 0 and not after("done", handed)
+    works = not after("done", newest)
+    if lifecycle in ENDED_LIFECYCLES:
+        return "stranded" if works or round_open else "done"
+    if round_open:
+        return "working" if after("working", handed) else "taken"
+    return "saved_waiting" if works else "done"
+
+
+def _verdict_states(request_path, request):
+    """`[{"index", "file", "state", "moved"}]`, one per listed document: its
+    current verdict as `unanswered`, `approved` or `changes`; `moved` is True
+    for a document a newer review took over."""
+    current = current_verdicts(request_path, request)
+    moved = moved_indexes(request_path, request)
+    return [{"index": i, "file": name, "state": current.get(i, "unanswered"), "moved": i in moved}
+            for i, name in enumerate(request_files(request))]
+
+
+def _next_state(request_path, request):
+    """`no_next`, `preparing` or `next_ready`: what `next_version` finds."""
+    following = next_version(request_path, request)
+    if following is None:
+        return "no_next"
+    return "preparing" if following["id"] is None else "next_ready"
+
+
+_MACHINE_HELD = {}
+
+
+def _machine_of(path=None):
+    """`load_machine()` once per version of the file."""
+    source = Path(path) if path is not None else MACHINE_FILE
+    try:
+        stamp = source.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    held = _MACHINE_HELD.get(source)
+    if held is None or held[0] != stamp:
+        held = _MACHINE_HELD[source] = (stamp, load_machine(source))
+    return held[1]
+
+
+def _refusal(machine, state, action):
+    """The reason state `state` of the table refuses `action`."""
+    return ((state.get("refusals") or {}).get(action) or state.get("refusal")
+            or f"{machine['actions'][action]['label']} is not allowed now.")
+
+
+def _actions(machine, parts):
+    """`(allowed, refused, undecided)` for the actions of the table, from the
+    states of the parts the files hold. An action is allowed when every file part
+    that governs it allows it; for the verdict part, when a document that no newer
+    review holds allows it. `refused` maps an action to the reason of the first
+    part that refuses it. An action only live parts govern is `undecided`."""
+    by_key = {f"{s['part']}.{s['id']}": s for s in machine["states"]}
+    allowed, refused, undecided = [], {}, []
+    for action, spec in machine["actions"].items():
+        governed = [part for part in spec["parts"] if part in FILE_PARTS]
+        if not governed:
+            undecided.append(action)
+            continue
+        reason = None
+        for part in governed:
+            states = parts[part]
+            if part == "verdict":
+                states = [d["state"] for d in states if not d["moved"]]
+                options = [by_key[f"verdict.{state}"] for state in states]
+                if options and not any(action in o["allows"] for o in options):
+                    reason = _refusal(machine, options[0], action)
+                continue
+            state = by_key[f"{part}.{states}"]
+            if action not in state["allows"]:
+                reason = _refusal(machine, state, action)
+            if reason:
+                break
+        if reason:
+            refused[action] = reason
+        else:
+            allowed.append(action)
+    return allowed, refused, undecided
+
+
+def review_state(request_path, request=None, now=None, only=None, exact=True):
+    """The state of the review whose request file is `request_path`, read from
+    the files beside it: `{"id", "parts", "live"}` and, when every file part is
+    read, `"allowed"`, `"refused"` and `"undecided"`.
+
+    `parts` maps `lifecycle`, `send` and `next` to a state of the table in
+    `machine.js` and `verdict` to one `{"index", "file", "state", "moved"}` per
+    listed document. `live` maps each part only a running service, page or agent
+    holds (`agent`, `connection`, `page`, `tab`) to `unknown`. `allowed` lists
+    the actions the file parts allow, in the table's order; `refused` maps each
+    action a file part refuses to its reason; `undecided` lists the actions only
+    live parts decide. `only` names the file parts to read, and a reading of
+    some of them holds no actions. `request` is the request body when the caller
+    has it, `now` a time in seconds. With `exact` False a review closed by its
+    marker reads `closed` even when a newer review replaced it."""
+    request_path = Path(request_path)
+    if request is None:
+        request = read_json(request_path)
+    wanted = FILE_PARTS if only is None else tuple(only)
+    lifecycle = _lifecycle(request_path, request, now, exact)
+    parts = {}
+    for name in wanted:
+        if name == "lifecycle":
+            parts[name] = lifecycle
+        elif name == "send":
+            parts[name] = _send_state(request_path, lifecycle)
+        elif name == "verdict":
+            parts[name] = _verdict_states(request_path, request) if request is not None else []
+        elif name == "next":
+            parts[name] = _next_state(request_path, request) if request is not None else "no_next"
+        else:
+            raise ValueError(f"{name!r} is not a part the files hold")
+    state = {"id": request_path.name[: -len(".request.json")], "parts": parts,
+             "live": {name: "unknown" for name in LIVE_PARTS}}
+    if only is None:
+        allowed, refused, undecided = _actions(_machine_of(), parts)
+        state.update(allowed=allowed, refused=refused, undecided=undecided)
+    return state
+
+
+def review_ended(request_path, request=None, now=None):
+    """Whether the review is over: its lifecycle is one of `ENDED_LIFECYCLES`."""
+    state = review_state(request_path, request, now, only=("lifecycle",), exact=False)
+    return state["parts"]["lifecycle"] in ENDED_LIFECYCLES
+
+
+def compass_works(request_path):
+    """Whether Compass has a send to answer: the send part of `review_state`
+    is one of `WORKING_SENDS`: a send exists, handed on by a waiter or not, and
+    no notes file of the review reports `done` after it."""
+    return review_state(request_path, only=("send",), exact=False)["parts"]["send"] in WORKING_SENDS
 
 
 def finish(request_path):
@@ -2775,34 +2977,12 @@ def _newest_taken_send(request_path):
     return max((n for n, path, _ in send_files(request_path) if marker_of(path).exists()), default=0)
 
 
-def _is_done_after_last_send(request_path, path, body, newest):
-    """Whether the status in the notes file `path` is `done` and was written
-    after the newest taken send. A status records `after_send`, the newest
-    taken send when it was written; one without it is judged by the file's
-    time against the marker of that send."""
-    status = body.get("status") if body else None
-    if not isinstance(status, dict) or status.get("state") != "done":
-        return False
-    seen = status.get("after_send")
-    if isinstance(seen, int) and not isinstance(seen, bool):
-        return seen >= newest
-    try:
-        marker = next(marker_of(p) for n, p, _ in send_files(request_path) if n == newest)
-        return path.stat().st_mtime_ns >= marker.stat().st_mtime_ns
-    except (OSError, StopIteration):
-        return True
-
-
 def send_round_open(request_path):
-    """Whether a send round is on: a waiter has handed a send on and no notes
-    file of the review reports `done` since the newest one handed on. In a
-    round the review's documents are open to a subagent; a new taken send
-    opens the next round."""
-    newest = _newest_taken_send(request_path)
-    if newest == 0:
-        return False
-    return not any(_is_done_after_last_send(request_path, path, read_notes(path), newest)
-                   for _, path in notes_files(request_path))
+    """Whether a send round is on: the send part of `review_state` is one of
+    `OPEN_ROUND_SENDS`, a waiter has handed a send on and no notes file of the
+    review reports `done` since the newest one handed on. In a round the review's
+    documents are open to a subagent; a new taken send opens the next round."""
+    return review_state(request_path, only=("send",), exact=False)["parts"]["send"] in OPEN_ROUND_SENDS
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):

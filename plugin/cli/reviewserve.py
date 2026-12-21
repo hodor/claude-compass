@@ -129,6 +129,15 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        that took the address within
                                        `MOVE_WAIT_SECONDS`>, "here": <live pages
                                        already showing the review>}`.
+    POST /state                        `{"secret", "review"}`: the live parts of the
+                                       review `review` the service holds, answered
+                                       `{"review", "live": {"agent", "connection",
+                                       "page", "tab"}, "tabs": <bars showing the
+                                       review that polled within `LIVE_SECONDS`>,
+                                       "pages": <page sessions held for it>}`. A part
+                                       the service cannot know reads `unknown`.
+                                       Answered 404 for an unknown review and 400
+                                       when `review` is not a string.
     POST /stop                         `{"secret"}` ends the service.
 
 A request whose Host is not this service's address (`127.0.0.1:<port>` or
@@ -825,6 +834,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.stop_service()
         if path == "/arrive" and verb == "POST":
             return self.take_arrival(service)
+        if path == "/state" and verb == "POST":
+            return self.take_state_request(service)
         segments = path.split("/")
         if len(segments) < 3 or segments[0] != "" or segments[1] != "r":
             raise Refusal(404, "not found")
@@ -905,6 +916,12 @@ class Handler(BaseHTTPRequestHandler):
         moved, here = service.arrive(review_id)
         self.answer(200, {"moved": moved, "here": here})
 
+    def take_state_request(self, service):
+        review_id = self.read_secret_body(service).get("review")
+        if not isinstance(review_id, str):
+            raise Refusal(400, "the review is an id")
+        self.answer(200, service.live_state(review_id))
+
     def is_client_gone(self):
         """Whether the browser closed the connection of the request being held."""
         try:
@@ -958,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
         if isinstance(shown_on, str) and shown_on != state["page"] and state["seen_round"] >= 1:
             state["seen_round"] -= 1
-        closed = reviewlib.closed_path(request_path).exists()
+        closed = reviewlib.review_ended(request_path, request)
         if closed:
             state["finished"] = True
         else:
@@ -981,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
                            "rel": rel})
-        closed = reviewlib.closed_path(request_path).exists()
+        closed = reviewlib.review_ended(request_path, request)
         if not closed:
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
@@ -1302,7 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     quiet_since = time.monotonic()
                 service.halted.wait(POLL_SECONDS)
-            if not service.halted.is_set() and reviewlib.closed_path(request_path).exists():
+            if (not service.halted.is_set() and Path(request_path).exists()
+                    and reviewlib.review_ended(request_path)):
                 self.wfile.write(b'data: {"type": "finished"}\n\n')
                 self.wfile.flush()
         except Exception:  # noqa: BLE001
@@ -1359,12 +1377,30 @@ class Service:
         request = reviewlib.read_json(path)
         if request is None or request.get("id") != review_id:
             raise Refusal(404, "no such review")
-        if not read_only and reviewlib.closed_path(path).exists():
+        if not read_only and reviewlib.review_ended(path, request):
             raise Refusal(410, "the review is closed")
         return path, request
 
     def review_is_open(self, request_path):
-        return Path(request_path).exists() and not reviewlib.closed_path(request_path).exists()
+        return not reviewlib.review_ended(request_path)
+
+    def live_state(self, review_id):
+        """The live parts of review `review_id` that this service holds: how many
+        bars polled for it within `LIVE_SECONDS` (`tabs`) and how many page sessions
+        it keeps for it (`pages`). `connection` reads `connected` while either is
+        there and `tab` reads `owner` for exactly one bar; the agent and the page's
+        own state are not held here and read `unknown`. A Refusal when the review is
+        unknown."""
+        self.open_review(review_id, read_only=True)
+        now = time.monotonic()
+        with self.lock:
+            tabs = sum(1 for viewer in self.viewers.values()
+                       if viewer.get("review") == review_id and viewer["moving"] is None
+                       and now - viewer["beat"] <= LIVE_SECONDS)
+            pages = sum(1 for held, _ in self.pages if held == review_id)
+        live = {"agent": "unknown", "connection": "connected" if tabs or pages else "unknown",
+                "page": "unknown", "tab": "owner" if tabs == 1 else "unknown"}
+        return {"review": review_id, "live": live, "tabs": tabs, "pages": pages}
 
     def state_of(self, request_path, index):
         """`(state block, notes file text, notes body)` of the page at `index`:
@@ -1455,7 +1491,7 @@ class Service:
         """Whether a page showing review `review_id` moves to a review listing
         `documents`: its review is closed or gone, or lists one of them."""
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
-        if not path.exists() or reviewlib.closed_path(path).exists():
+        if reviewlib.review_ended(path):
             return True
         request = reviewlib.read_json(path)
         return request is not None and bool(documents & set(reviewlib.request_files(request)))
@@ -1678,7 +1714,7 @@ class Service:
             requests = list(directory.glob("*.request.json"))
         except OSError:
             return False
-        return any(not reviewlib.closed_path(path).exists() for path in requests)
+        return any(not reviewlib.review_ended(path) for path in requests)
 
     def watch_idle(self):
         """Stop once, for `idle_seconds`, nothing has been open or connected."""
@@ -1828,10 +1864,10 @@ def list_open_reviews(compass_vault):
     directory = reviewlib.review_dir(compass_vault)
     found = []
     for path in sorted(directory.glob("*.request.json")):
-        if reviewlib.closed_path(path).exists():
-            continue
         request = reviewlib.read_json(path)
-        review_id = request.get("id") if request else None
+        if request is None or reviewlib.review_ended(path, request):
+            continue
+        review_id = request.get("id")
         if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
             continue
         title = request.get("title")
@@ -2032,6 +2068,23 @@ def arrive(info, review_id):
     if response.status != 200 or not isinstance(answer, dict):
         return 0
     return sum(n for n in (answer.get("moved"), answer.get("here")) if type(n) is int)
+
+
+def ask_state(info, review_id):
+    """The answer of the service `info` names to a state request for review
+    `review_id`, `{"review", "live", "tabs", "pages"}`, or None when the service
+    does not answer or refuses."""
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
+    try:
+        connection.request("POST", "/state", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
+                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+    return answer if response.status == 200 and isinstance(answer, dict) else None
 
 
 def stop_running(compass_vault):
