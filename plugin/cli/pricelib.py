@@ -40,8 +40,15 @@ from pathlib import Path
 import routinglib
 import sensorlib
 
-# The date every price below was read from its vendor page.
+# The date the DeepSeek, OpenAI and Kimi prices below were read from their
+# vendor pages.
 PRICES_READ = "2026-12-04"
+
+# The date the Anthropic prices below were read from their vendor page.
+ANTHROPIC_PRICES_READ = "2026-12-21"
+
+# The read date of each vendor whose table differs from `PRICES_READ`.
+VENDOR_PRICES_READ = {"anthropic": ANTHROPIC_PRICES_READ}
 
 # The vendor pages behind the rate table.
 DEEPSEEK_PRICES_URL = "https://api-docs.deepseek.com/quick_start/pricing"
@@ -69,11 +76,18 @@ KIMI_SUBSCRIPTION_URL = "https://www.kimi.com/en/help/kimi-code/benefits"
 # long context column publishes no cache write price, so a long context write
 # is unknown rather than charged as fresh input.
 #
-# Anthropic, read 2026-12-04 from
+# Anthropic, read 2026-12-21 from
 # https://platform.claude.com/docs/en/about-claude/pricing
-# Claude Opus 5.5: input $4, output $20, 5 minute cache writes $5, 1 hour
-# cache writes $8, cache hits $0.20. Claude Sonnet 5.5: input $2, output $10,
-# 5 minute cache writes $2.50, 1 hour cache writes $4, cache hits $0.10.
+# "Model pricing" table, columns base input, 5m cache writes, 1h cache
+# writes, cache hits and refreshes, output:
+# Claude Fable 5.2: $8, $10, $16, $0.20, $40.
+# Claude Opus 5.6 and Claude Opus 5.5: $4, $5, $8, $0.20, $20.
+# Claude Sonnet 5.6 and Claude Sonnet 5.5: $2, $2.50, $4, $0.10, $10.
+# Claude Haiku 5.5, prompts up to 100,000 tokens: $0.10, $0.125, $0.20,
+# $0.01, $0.50; prompts over 100,000 tokens: $0.50, $0.625, $1, $0.05, $2.50.
+# "Long context pricing": a Haiku 5.5 prompt's length counts all of its input
+# tokens, cache reads and cache writes included, and each request is priced
+# on its own.
 PRICES = {
     "deepseek-flash": {
         "vendor": "deepseek",
@@ -120,6 +134,22 @@ PRICES = {
             "output": 75.0,
         },
     },
+    "claude-fable-5-2": {
+        "vendor": "anthropic",
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.20,
+        "cache_write": 10.0,
+        "cache_write_1h": 16.0,
+    },
+    "claude-opus-5-6": {
+        "vendor": "anthropic",
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.20,
+        "cache_write": 5.0,
+        "cache_write_1h": 8.0,
+    },
     "claude-opus-5-5": {
         "vendor": "anthropic",
         "input": 4.0,
@@ -135,6 +165,34 @@ PRICES = {
         "cache_read": 0.10,
         "cache_write": 2.50,
         "cache_write_1h": 4.0,
+    },
+    "claude-sonnet-5-6": {
+        "vendor": "anthropic",
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.10,
+        "cache_write": 2.50,
+        "cache_write_1h": 4.0,
+    },
+    "claude-haiku-5-5": {
+        "vendor": "anthropic",
+        # A prompt (input, cache reads and cache writes) over this many
+        # tokens pays the long column.
+        "long_context_over": 100_000,
+        "short": {
+            "input": 0.10,
+            "output": 0.50,
+            "cache_read": 0.01,
+            "cache_write": 0.125,
+            "cache_write_1h": 0.20,
+        },
+        "long": {
+            "input": 0.50,
+            "output": 2.50,
+            "cache_read": 0.05,
+            "cache_write": 0.625,
+            "cache_write_1h": 1.0,
+        },
     },
 }
 
@@ -155,16 +213,26 @@ MODEL_ALIASES = {
     "claude-opus-5.5": "claude-opus-5-5",
     "claude-sonnet-5-5": "claude-sonnet-5-5",
     "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude-fable-5-2": "claude-fable-5-2",
+    "claude-fable-5.2": "claude-fable-5-2",
+    "claude-opus-5-6": "claude-opus-5-6",
+    "claude-opus-5.6": "claude-opus-5-6",
+    "claude-sonnet-5-6": "claude-sonnet-5-6",
+    "claude-sonnet-5.6": "claude-sonnet-5-6",
+    "claude-haiku-5-5": "claude-haiku-5-5",
+    "claude-haiku-5.5": "claude-haiku-5-5",
 }
 
 # A bare Claude family name, as the model policy writes it. It names whichever
-# model of that family the rate table prices. A family with no row (`haiku`)
-# is absent here and prices as unpriced, with a reason naming the family.
+# model of that family the rate table prices. A family with no row is absent
+# here and prices as unpriced, with a reason naming the family.
 CLAUDE_FAMILY_ALIASES = {
     "sonnet": "claude-sonnet-5-5",
     "claude-sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
     "claude-opus": "claude-opus-5-5",
+    "haiku": "claude-haiku-5-5",
+    "claude-haiku": "claude-haiku-5-5",
 }
 CLAUDE_FAMILY_NAMES = frozenset(
     ("sonnet", "opus", "haiku", "claude-sonnet", "claude-opus", "claude-haiku"))
@@ -709,6 +777,16 @@ def _rate_key(entry, usage, ts):
             inputs = inputs or 0
         window = "long" if inputs > OPENAI_LONG_CONTEXT else "short"
         return entry[window], window
+    if "long_context_over" in entry:
+        # A total with no input split is priced in the short column, the
+        # cheapest class it could be, as `_usd` prices it as uncached input.
+        prompt = 0
+        for key in ("input", "cache_read", "cache_write", "cache_write_1h"):
+            count = _count(usage.get(key)) if isinstance(usage, dict) else None
+            if count is not None:
+                prompt += count
+        window = "long" if prompt > entry["long_context_over"] else "short"
+        return entry[window], window
     return entry, "standard"
 
 
@@ -787,14 +865,16 @@ def price(family, model, usage, ts=None):
                 f"{PRICES_READ})"),
         }
     if key is None or key not in PRICES:
+        read = ANTHROPIC_PRICES_READ if family_name == "claude" \
+            else PRICES_READ
         if family_name == "claude" and key in CLAUDE_FAMILY_NAMES:
             reason = (
                 f"the model id '{display}' is a Claude family name with no "
-                f"priced model in the rate table read {PRICES_READ}")
+                f"priced model in the rate table read {read}")
         else:
             reason = (
                 f"the model id '{display}' is not in the rate table read "
-                f"{PRICES_READ}")
+                f"{read}")
         return {
             "family": family_name,
             "model": display,
@@ -873,7 +953,7 @@ def price(family, model, usage, ts=None):
         "usd": dollars,
         "state": STATE_PRICED,
         "reason": f"{key} priced at the {vendor} {window} rates read "
-                  f"{PRICES_READ}",
+                  f"{VENDOR_PRICES_READ.get(vendor, PRICES_READ)}",
     }
 
 
