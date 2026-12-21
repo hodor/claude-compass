@@ -1,19 +1,28 @@
-// The Compass character of the review pages: a small pixel-art compass that shows
+// The Compass character of the review pages: a small pixel-art buddy wearing a compass that shows
 // whether Compass is working, is done, or is waiting on the reader, and says short
 // messages beside it.
 //
-// The figure is an inline SVG on a 16 by 16 grid of whole-cell rects with crisp edges: a
-// blue case with a dark dial, a red north mark, a needle and a face. Colours are the
+// The figure is Pixel Buddy: a round blue buddy with its eyes and mouth on its head and a Map App
+// disc on its belly, a white disc whose red and grey arrow is the needle. It is an inline SVG on a
+// 32 by 32 grid of whole-cell rects with crisp edges, drawn at 64 by 64 pixels. Colours are the
 // character's own and do not follow the page. Only CSS and SMIL move it, and the SVG is made of
-// rects and groups alone.
+// rects and groups alone, with SMIL animate elements inside them. The arrow keeps one group of
+// pixels for each heading it shows, and an animate on opacity shows one group at a time, so every
+// frame is a crisp pixel picture.
 //
 // Looks:
-//   working  the needle turns through a full circle in four quarter turns
-//   done     the needle points north, the face smiles and a sparkle twinkles
-//   waiting  the needle swings north, east, north, west, the brows lift and an exclamation mark blinks
+//   working  the arrow turns through a full circle in 24 steps of 15 degrees in 1.2 seconds,
+//            the eyes narrow under slanted brows and the disc rim is white
+//   done     the buddy hops two cells up over a shadow, both hands go up, the arrow points north,
+//            the eyes close happily, the disc rim turns blue and a sparkle twinkles
+//   waiting  one arm waves, the arrow wobbles 30 degrees either side of north, the brows lift,
+//            the mouth opens, the disc rim turns amber and an exclamation mark blinks
+//
+// The pixels in ART come from bench/compass-character/draw.py, which draws Pixel Buddy;
+// bench/compass-character/export_character.py writes them here and its test keeps the two equal.
 //
 // With the reader's reduced-motion setting on, the SMIL timeline of the figure is paused
-// and the CSS animations are off, so the figure holds still.
+// and the CSS animations are off, so the figure holds still on the first step of each look.
 //
 //   create({ doc, root, look, onChange }) -> { el, setLook(look), say(text), dismiss(), dispose() }
 //     draws one element of class "cn-character" into `root`. It carries data-look and holds
@@ -24,7 +33,8 @@
 //     figure's box changes with it. setLook(look) to a look the figure does not have also says
 //     that look's line: working "Working on your notes", done "Ready for you", waiting "Waiting
 //     on you". create says the line of its first look. The needle is the element with data-part="needle"; its
-//     data-heading is its heading in degrees clockwise from north when the animation starts.
+//     data-heading is the arrow's heading in degrees clockwise from north when the animation
+//     starts. It holds one group per heading shown, each with its own data-heading.
 //   place({ view, size, avoid }) -> { x, y, w, h, overlap }
 //     the spot of a box `size` inside `view` ({ x, y, w, h }, x and y 0 when absent) that
 //     covers the least area of the rects in `avoid`. A spot that only touches a rect is free.
@@ -40,8 +50,6 @@
   else root.CompassCharacter = api;
 })(typeof self !== "undefined" ? self : this, function () {
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const GRID = 16;
-  const HUB = 8;
   const LOOKS = Object.freeze(["working", "done", "waiting"]);
   const NAMES = {
     working: "Compass character, working",
@@ -53,155 +61,754 @@
     done: "Ready for you",
     waiting: "Waiting on you",
   };
-  const PALETTE = {
-    o: "#0b1118",
-    b: "#82c4ff",
-    B: "#4a86c4",
-    d: "#252e3a",
-    r: "#ff8078",
-    w: "#f1f4f8",
-    n: "#ff5a52",
-    y: "#ffd166",
+  // ART begin
+  const ART = {
+    "grid": 32,
+    "palette": {
+      "B": "#4a86c4",
+      "b": "#82c4ff",
+      "d": "#252e3a",
+      "n": "#ff5a52",
+      "o": "#0b1118",
+      "w": "#f1f4f8",
+      "x": "#9aa5b4",
+      "y": "#ffd166"
+    },
+    "arrow": {
+      "0": [
+        "................",
+        "................",
+        "................",
+        ".......nn.......",
+        ".......nn.......",
+        "......nnnn......",
+        "......nnnn......",
+        ".....nnnnnn.....",
+        ".....xxxxxx.....",
+        "......xxxx......",
+        "......xxxx......",
+        ".......xx.......",
+        ".......xx.......",
+        "................",
+        "................",
+        "................"
+      ],
+      "15": [
+        "................",
+        "................",
+        ".........n......",
+        "........nn......",
+        "........nn......",
+        ".......nnn......",
+        "......nnnn......",
+        ".....xnnnnn.....",
+        ".....xxxxxn.....",
+        "......xxxx......",
+        "......xxx.......",
+        "......xx........",
+        "......xx........",
+        "......x.........",
+        "................",
+        "................"
+      ],
+      "30": [
+        "................",
+        "................",
+        "................",
+        "..........n.....",
+        "........nnn.....",
+        ".......nnnn.....",
+        "......nnnnn.....",
+        ".....xxnnnn.....",
+        ".....xxxxnn.....",
+        ".....xxxxx......",
+        ".....xxxx.......",
+        ".....xxx........",
+        ".....x..........",
+        "................",
+        "................",
+        "................"
+      ],
+      "45": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "..........nn....",
+        ".......nnnnn....",
+        "......nnnnn.....",
+        ".....xxnnnn.....",
+        ".....xxxnnn.....",
+        ".....xxxxn......",
+        "....xxxxx.......",
+        "....xx..........",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "60": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......nnnnnn...",
+        "......xnnnnn....",
+        ".....xxxnnnn....",
+        "....xxxxnnn.....",
+        "....xxxxxn......",
+        "...xxxxxx.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "75": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......nn.......",
+        "......xxnnnnnn..",
+        ".....xxxnnnnn...",
+        "...xxxxxnnn.....",
+        "..xxxxxxnn......",
+        ".......xx.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "90": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......xn.......",
+        ".....xxxnnn.....",
+        "...xxxxxnnnnn...",
+        "...xxxxxnnnnn...",
+        ".....xxxnnn.....",
+        ".......xn.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "105": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......xx.......",
+        "..xxxxxxnn......",
+        "...xxxxxnnn.....",
+        ".....xxxnnnnn...",
+        "......xxnnnnnn..",
+        ".......nn.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "120": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        "...xxxxxx.......",
+        "....xxxxxn......",
+        "....xxxxnnn.....",
+        ".....xxxnnnn....",
+        "......xnnnnn....",
+        ".......nnnnnn...",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "135": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "....xx..........",
+        "....xxxxx.......",
+        ".....xxxxn......",
+        ".....xxxnnn.....",
+        ".....xxnnnn.....",
+        "......nnnnn.....",
+        ".......nnnnn....",
+        "..........nn....",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "150": [
+        "................",
+        "................",
+        "................",
+        ".....x..........",
+        ".....xxx........",
+        ".....xxxx.......",
+        ".....xxxxx......",
+        ".....xxxxnn.....",
+        ".....xxnnnn.....",
+        "......nnnnn.....",
+        ".......nnnn.....",
+        "........nnn.....",
+        "..........n.....",
+        "................",
+        "................",
+        "................"
+      ],
+      "165": [
+        "................",
+        "................",
+        "......x.........",
+        "......xx........",
+        "......xx........",
+        "......xxx.......",
+        "......xxxx......",
+        ".....xxxxxn.....",
+        ".....xnnnnn.....",
+        "......nnnn......",
+        ".......nnn......",
+        "........nn......",
+        "........nn......",
+        ".........n......",
+        "................",
+        "................"
+      ],
+      "180": [
+        "................",
+        "................",
+        "................",
+        ".......xx.......",
+        ".......xx.......",
+        "......xxxx......",
+        "......xxxx......",
+        ".....xxxxxx.....",
+        ".....nnnnnn.....",
+        "......nnnn......",
+        "......nnnn......",
+        ".......nn.......",
+        ".......nn.......",
+        "................",
+        "................",
+        "................"
+      ],
+      "195": [
+        "................",
+        "................",
+        ".........x......",
+        "........xx......",
+        "........xx......",
+        ".......xxx......",
+        "......xxxx......",
+        ".....nxxxxx.....",
+        ".....nnnnnx.....",
+        "......nnnn......",
+        "......nnn.......",
+        "......nn........",
+        "......nn........",
+        "......n.........",
+        "................",
+        "................"
+      ],
+      "210": [
+        "................",
+        "................",
+        "................",
+        "..........x.....",
+        "........xxx.....",
+        ".......xxxx.....",
+        "......xxxxx.....",
+        ".....nnxxxx.....",
+        ".....nnnnxx.....",
+        ".....nnnnn......",
+        ".....nnnn.......",
+        ".....nnn........",
+        ".....n..........",
+        "................",
+        "................",
+        "................"
+      ],
+      "225": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "..........xx....",
+        ".......xxxxx....",
+        "......xxxxx.....",
+        ".....nnxxxx.....",
+        ".....nnnxxx.....",
+        ".....nnnnx......",
+        "....nnnnn.......",
+        "....nn..........",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "240": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......xxxxxx...",
+        "......nxxxxx....",
+        ".....nnnxxxx....",
+        "....nnnnxxx.....",
+        "....nnnnnx......",
+        "...nnnnnn.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "255": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......xx.......",
+        "......nnxxxxxx..",
+        ".....nnnxxxxx...",
+        "...nnnnnxxx.....",
+        "..nnnnnnxx......",
+        ".......nn.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "270": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......nx.......",
+        ".....nnnxxx.....",
+        "...nnnnnxxxxx...",
+        "...nnnnnxxxxx...",
+        ".....nnnxxx.....",
+        ".......nx.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "285": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".......nn.......",
+        "..nnnnnnxx......",
+        "...nnnnnxxx.....",
+        ".....nnnxxxxx...",
+        "......nnxxxxxx..",
+        ".......xx.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "300": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        "...nnnnnn.......",
+        "....nnnnnx......",
+        "....nnnnxxx.....",
+        ".....nnnxxxx....",
+        "......nxxxxx....",
+        ".......xxxxxx...",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "315": [
+        "................",
+        "................",
+        "................",
+        "................",
+        "....nn..........",
+        "....nnnnn.......",
+        ".....nnnnx......",
+        ".....nnnxxx.....",
+        ".....nnxxxx.....",
+        "......xxxxx.....",
+        ".......xxxxx....",
+        "..........xx....",
+        "................",
+        "................",
+        "................",
+        "................"
+      ],
+      "330": [
+        "................",
+        "................",
+        "................",
+        ".....n..........",
+        ".....nnn........",
+        ".....nnnn.......",
+        ".....nnnnn......",
+        ".....nnnnxx.....",
+        ".....nnxxxx.....",
+        "......xxxxx.....",
+        ".......xxxx.....",
+        "........xxx.....",
+        "..........x.....",
+        "................",
+        "................",
+        "................"
+      ],
+      "345": [
+        "................",
+        "................",
+        "......n.........",
+        "......nn........",
+        "......nn........",
+        "......nnn.......",
+        "......nnnn......",
+        ".....nnnnnx.....",
+        ".....nxxxxx.....",
+        "......xxxx......",
+        ".......xxx......",
+        "........xx......",
+        "........xx......",
+        ".........x......",
+        "................",
+        "................"
+      ]
+    },
+    "looks": {
+      "working": {
+        "under": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "..........bbbbbbbbbbbb..........",
+          "........bbbbbbbbbbbbbbbb........",
+          ".......bbbbbbbbbbbbbbbbbb.......",
+          ".....bbbbbbbbbbbbbbbbbbbbbb.....",
+          "....bbbbbbbbbbbbbbbbbbbbbbbb....",
+          "....bbbbbbbbbbbbbbbbbbbbbbbb.B..",
+          "...bbbbbbbbbbbbbbbbbbbbbbbbbBB..",
+          "..bbbbbbbbbbbwwwwwwbbbbbbbbBBB..",
+          "..bbbbbbbbbwwwwwwwwwwbbbbbBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbbBBBBBB.",
+          "..bbbbbbbwwwwwwwwwwwwwwbBBBBBB..",
+          "...bbbbbbbwwwwwwwwwwwwbbBBBBBB..",
+          "....bbbbbbwwwwwwwwwwwwbBBBBBBB..",
+          "....bbbbbbbwwwwwwwwwwbBBBBBBB...",
+          ".....bbbbbbbbwwwwwwbBBBBBBBB....",
+          ".......bbbbbbBBBBBBBBBBBBBBB....",
+          "........bbbbBBBBBBBBBBBBBBB.....",
+          "..........bBBBBBBBBBBBBBBB......",
+          "..........BBBBBBBBBBBBBB........"
+        ],
+        "face": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "..........o..........o..........",
+          "...........o........o...........",
+          "..........ooo......ooo..........",
+          "..............o.................",
+          "...............ooo..............",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................"
+        ],
+        "disc": [8, 13],
+        "headings": [0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300, 315, 330, 345],
+        "seconds": 1.2,
+        "mark": null,
+        "blink": null
+      },
+      "done": {
+        "under": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "..........bbbbbbbbbbbb..........",
+          "........bbbbbbbbbbbbbbbb........",
+          ".......bbbbbbbbbbbbbbbbbb.......",
+          ".....bbbbbbbbbbbbbbbbbbbbbb.....",
+          "....bbbbbbbbbbbbbbbbbbbbbbbb....",
+          "....bbbbbbbbbbbbbbbbbbbbbbbb.B..",
+          "...bbbbbbbbbbbbbbbbbbbbbbbbbBB..",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbBBBbb",
+          "b.bbbbbbbbbbbwwwwwwbbbbbbbBBBBBb",
+          "..bbbbbbbbbbwwwwwwwwbbbbbBBBBBB.",
+          "..bbbbbbbbbwwwwwwwwwwbbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbbBBBBBB.",
+          "..bbbbbbbbwwwwwwwwwwwwbbBBBBBB..",
+          "...bbbbbbbbwwwwwwwwwwbbbBBBBBB..",
+          "....bbbbbbbbwwwwwwwwbbbBBBBBBB..",
+          "....bbbbbbbbbwwwwwwbbbBBBBBBB...",
+          ".....bbbbbbbbbbbbbbbBBBBBBBB....",
+          ".......bbbbbbBBBBBBBBBBBBBBB....",
+          "........bbbbBBBBBBBBBBBBBBB.....",
+          "..........bBBBBBBBBBBBBBBB......",
+          "..........BBBBBBBBBBBBBB........",
+          ".........BBBBBBBBBBBBBB.........",
+          "..........dddddddddddd.........."
+        ],
+        "face": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "...........o........o...........",
+          "..........o.o......o.o..........",
+          "..............oooo..............",
+          "...............nn...............",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................"
+        ],
+        "disc": [8, 11],
+        "headings": [0],
+        "seconds": null,
+        "mark": [
+          "................................",
+          "................................",
+          "..yy............................",
+          "..yy............................",
+          "yyyyyy..........................",
+          "yyyyyy..........................",
+          "..yy............................",
+          "..yy............................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................"
+        ],
+        "blink": {
+          "values": "1;1;1;0",
+          "seconds": 1.6
+        }
+      },
+      "waiting": {
+        "under": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          ".bb.......bbbbbbbbbbbb..........",
+          ".bb.....bbbbbbbbbbbbbbbb........",
+          ".b.....bbbbbbbbbbbbbbbbbb.......",
+          "..b..bbbbbbbbbbbbbbbbbbbbbb.....",
+          "...bbbbbbbbbbbbbbbbbbbbbbbbb....",
+          "...bbbbbbbbbbbbbbbbbbbbbbbbb.B..",
+          "...bbbbbbbbbbbbbbbbbbbbbbbbbBB..",
+          "..bbbbbbbbbbbyyyyyybbbbbbbbBBB..",
+          "..bbbbbbbbbyywwwwwwyybbbbbBBBBB.",
+          "..bbbbbbbbyywwwwwwwwyybbbBBBBBB.",
+          "..bbbbbbbbywwwwwwwwwwybbbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybbBBBBBB.",
+          "..bbbbbbbywwwwwwwwwwwwybBBBBBB..",
+          "...bbbbbbbywwwwwwwwwwybbBBBBBB..",
+          "....bbbbbbyywwwwwwwwyybBBBBBBB..",
+          "....bbbbbbbyywwwwwwyybBBBBBBB...",
+          ".....bbbbbbbbyyyyyybBBBBBBBB....",
+          ".......bbbbbbBBBBBBBBBBBBBBB....",
+          "........bbbbBBBBBBBBBBBBBBB.....",
+          "..........bBBBBBBBBBBBBBBB......",
+          "..........BBBBBBBBBBBBBB........"
+        ],
+        "face": [
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "...........BB......BB...........",
+          "..........B..........B..........",
+          "................................",
+          "...........wo.......wo..........",
+          "...........oo.......oo..........",
+          "...........oo.......oo..........",
+          "................................",
+          "..............oooo..............",
+          "...............oo...............",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................"
+        ],
+        "disc": [8, 13],
+        "headings": [0, 30, 330, 15, 345, 0, 0, 0],
+        "seconds": 1.6,
+        "mark": [
+          "............................yyyy",
+          "............................yyyy",
+          "............................yyyy",
+          "............................yyyy",
+          "............................yyyy",
+          "............................yyyy",
+          "................................",
+          "................................",
+          "............................yyyy",
+          "............................yyyy",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................",
+          "................................"
+        ],
+        "blink": {
+          "values": "1;0",
+          "seconds": 0.8
+        }
+      }
+    }
   };
-
-  const UNDER = [
-    "......oooo......",
-    "....oobbbboo....",
-    "...obbbrrbbbo...",
-    "..obbddddddbbo..",
-    ".obbddddddddbbo.",
-    ".obddddddddddBo.",
-    "obbddddddddddBBo",
-    "oboddddddddddoBo",
-    "oboddddddddddoBo",
-    "obbddddddddddBBo",
-    ".obddddddddddBo.",
-    ".obbddddddddBBo.",
-    "..obbddddddBBo..",
-    "...obBBooBBBo...",
-    "....ooBBBBoo....",
-    "......oooo......",
-  ];
-  const NEEDLE = [
-    "................",
-    "................",
-    "................",
-    ".......nn.......",
-    ".......nn.......",
-    ".......nn.......",
-    ".......nn.......",
-    ".......nn.......",
-    ".......nn.......",
-    ".......bb.......",
-    ".......bb.......",
-    "................",
-    "................",
-    "................",
-    "................",
-    "................",
-  ];
-  const FACE = {
-    working: [
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "....ww....ww....",
-      "....ww....ww....",
-      ".......ww.......",
-      ".......ww.......",
-      "................",
-      "................",
-      ".......ww.......",
-      "................",
-      "................",
-      "................",
-      "................",
-    ],
-    done: [
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      ".....w....w.....",
-      "....w.w..w.w....",
-      ".......ww.......",
-      ".......ww.......",
-      "................",
-      ".....w....w.....",
-      "......w..w......",
-      ".......ww.......",
-      "................",
-      "................",
-      "................",
-    ],
-    waiting: [
-      "................",
-      "................",
-      "................",
-      "................",
-      "....ww....ww....",
-      "................",
-      "....ww....ww....",
-      "....ww.ww.ww....",
-      ".......ww.......",
-      "................",
-      "................",
-      ".......ww.......",
-      ".......ww.......",
-      "................",
-      "................",
-      "................",
-    ],
-  };
-  const MARK = {
-    done: [
-      "................",
-      ".y..............",
-      "yyy.............",
-      ".y..............",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-    ],
-    waiting: [
-      "..............yy",
-      "..............yy",
-      "..............yy",
-      "................",
-      "..............yy",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-    ],
-  };
-  const SPIN_STEPS = 4;
-  const WOBBLE = [0, 90, 0, -90];
-  const MOTION = {
-    working: { rest: 90, seconds: 1.2 },
-    done: { rest: 0 },
-    waiting: { rest: 0, seconds: 1.6 },
-  };
-  const MARK_BLINK = { done: { values: "1;1;1;0", seconds: 1.6 }, waiting: { values: "1;0", seconds: 0.8 } };
+  // ART end
 
   const CSS = [
     ".cn-character{position:fixed;right:12px;bottom:12px;width:max-content;max-width:calc(100vw - 24px);display:flex;flex-direction:column;align-items:flex-end;gap:6px;pointer-events:none;font:13px/1.4 var(--font-interface,system-ui,sans-serif)}",
@@ -266,6 +873,9 @@
     return { x: best.x, y: best.y, w, h, overlap: best.overlap };
   }
 
+  const GRID = ART.grid;
+  const PALETTE = ART.palette;
+
   function runsOf(rows) {
     const found = [];
     rows.forEach((row, y) => {
@@ -312,49 +922,49 @@
       return node;
     }
 
-    function pixels(parent, rows) {
+    function pixels(parent, rows, at) {
+      const [ox, oy] = at || [0, 0];
       const byLetter = new Map();
       for (const run of runsOf(rows)) {
         if (!byLetter.has(run.letter)) byLetter.set(run.letter, svg("g", { fill: PALETTE[run.letter] }));
-        byLetter.get(run.letter).appendChild(svg("rect", { x: run.x, y: run.y, width: run.length, height: 1 }));
+        byLetter.get(run.letter).appendChild(svg("rect", { x: ox + run.x, y: oy + run.y, width: run.length, height: 1 }));
       }
       for (const group of byLetter.values()) parent.appendChild(group);
     }
 
-    function needleOf(name) {
-      const motion = MOTION[name];
-      const needle = svg("g", { "data-part": "needle", "data-heading": motion.rest });
-      pixels(needle, NEEDLE);
-      if (name === "done") return needle;
-      needle.setAttribute("transform", `rotate(${motion.rest} ${HUB} ${HUB})`);
-      let headings;
-      if (name === "working") headings = Array.from({ length: SPIN_STEPS + 1 }, (_, i) => motion.rest + (360 * i) / SPIN_STEPS);
-      else headings = WOBBLE.concat(WOBBLE[0]);
-      const last = headings.length - 1;
-      needle.appendChild(svg("animateTransform", {
-        attributeName: "transform",
-        type: "rotate",
+    function blinking(values, seconds) {
+      return svg("animate", {
+        attributeName: "opacity",
         calcMode: "discrete",
-        values: headings.map((h) => `${h} ${HUB} ${HUB}`).join(";"),
-        keyTimes: headings.map((_, i) => String(Math.round((i / last) * 1e5) / 1e5)).join(";"),
-        dur: `${motion.seconds}s`,
+        values,
+        dur: `${seconds}s`,
         repeatCount: "indefinite",
-      }));
+      });
+    }
+
+    function needleOf(name) {
+      const art = ART.looks[name];
+      const sequence = art.headings;
+      const needle = svg("g", { "data-part": "needle", "data-heading": sequence[0] });
+      for (const heading of new Set(sequence)) {
+        const frame = svg("g", { "data-heading": heading });
+        pixels(frame, ART.arrow[heading], art.disc);
+        if (art.seconds !== null) {
+          const values = sequence.map((h) => (h === heading ? 1 : 0));
+          frame.setAttribute("opacity", String(values[0]));
+          frame.appendChild(blinking(values.join(";"), art.seconds));
+        }
+        needle.appendChild(frame);
+      }
       return needle;
     }
 
     function markOf(name) {
-      if (!MARK[name]) return null;
+      const art = ART.looks[name];
+      if (!art.mark) return null;
       const mark = svg("g", { "data-part": "mark" });
-      pixels(mark, MARK[name]);
-      const blink = MARK_BLINK[name];
-      mark.appendChild(svg("animate", {
-        attributeName: "opacity",
-        calcMode: "discrete",
-        values: blink.values,
-        dur: `${blink.seconds}s`,
-        repeatCount: "indefinite",
-      }));
+      pixels(mark, art.mark);
+      mark.appendChild(blinking(art.blink.values, art.blink.seconds));
       return mark;
     }
 
@@ -368,9 +978,9 @@
         focusable: "false",
       });
       const body = svg("g", { stroke: "none" });
-      pixels(body, UNDER);
+      pixels(body, ART.looks[name].under);
       body.appendChild(needleOf(name));
-      pixels(body, FACE[name]);
+      pixels(body, ART.looks[name].face);
       const mark = markOf(name);
       if (mark) body.appendChild(mark);
       picture.appendChild(body);

@@ -1,6 +1,7 @@
 """Tests for `compassapi.anim`: the strings it returns are valid, honour
 reduced motion, fetch nothing, and carry the data of the shipped layer."""
 
+import json
 import os
 import re
 import sys
@@ -32,34 +33,27 @@ def read_block(name):
     return CHARACTER_JS[start:CHARACTER_JS.index("\n  const ", start + 1)]
 
 
-def read_rows(text):
-    """Every 16-cell grid row (letters and dots) inside `text`, in order."""
-    return re.findall(r'"([.A-Za-z]{16})"', text)
+def read_art():
+    """The ART object of character.js, read as JSON without the code under
+    test."""
+    match = re.search(r"const ART = (\{.*?\});\n\s*// ART end", CHARACTER_JS,
+                      re.DOTALL)
+    assert match, "character.js holds no ART statement"
+    return json.loads(match.group(1))
 
 
-def collect_cells(grid_rows):
-    """`{(x, y): letter}` for the non-clear cells of grid rows."""
-    return {(x, y): ch for y, row in enumerate(grid_rows)
+ART = read_art()
+
+
+def collect_cells(grid_rows, at=(0, 0)):
+    """`{(x, y): letter}` for the non-clear cells of grid rows moved by
+    `at`."""
+    return {(x + at[0], y + at[1]): ch for y, row in enumerate(grid_rows)
             for x, ch in enumerate(row) if ch != "."}
 
 
-def read_face_rows(look):
-    """The 16 rows of one look's face, from the FACE block."""
-    text = read_block("FACE")
-    start = text.index("%s: [" % look)
-    return read_rows(text[start:text.index("]", start)])
-
-
-def read_mark_rows(look):
-    """The 16 rows of one look's mark, from the MARK block."""
-    text = read_block("MARK")
-    start = text.index("%s: [" % look)
-    return read_rows(text[start:text.index("]", start)])
-
-
-def read_palette():
-    """`{letter: colour}` from the PALETTE block."""
-    return dict(re.findall(r'(\w): "(#[0-9a-f]{6})"', read_block("PALETTE")))
+def coloured(cells):
+    return {xy: ART["palette"][ch] for xy, ch in cells.items()}
 
 
 def collect_painted(svg_text, skip=()):
@@ -83,13 +77,56 @@ def collect_painted(svg_text, skip=()):
     return found
 
 
+def painted_in(group):
+    """`{(x, y): colour}` painted by the rects anywhere under `group`."""
+    got = {}
+
+    def walk(node, fill):
+        fill = node.get("fill", fill)
+        if node.tag == SVG + "rect":
+            for dx in range(int(node.get("width"))):
+                got[(int(node.get("x")) + dx, int(node.get("y")))] = fill
+        for child in node:
+            walk(child, fill)
+
+    walk(group, None)
+    return got
+
+
+def part_of(svg_text, part):
+    root = ET.fromstring(svg_text)
+    return next(g for g in root.iter(SVG + "g") if g.get("data-part") == part)
+
+
+def collect_part(svg_text, part):
+    """`{(x, y): colour}` painted inside the group whose data-part is `part`."""
+    return painted_in(part_of(svg_text, part))
+
+
+def frames_of(needle):
+    return [g for g in needle.findall(SVG + "g") if g.get("data-heading")]
+
+
+def played(needle):
+    """The headings the live needle shows, one per step, in order."""
+    frames = frames_of(needle)
+    values = [f.find(SVG + "animate").get("values").split(";")
+              for f in frames]
+    steps = []
+    for step in range(len(values[0])):
+        shown = [f for f, v in zip(frames, values) if v[step] == "1"]
+        assert len(shown) == 1, "exactly one frame shows at step %d" % step
+        steps.append(int(shown[0].get("data-heading")))
+    return steps
+
+
 # ----- the character
 
 @pytest.mark.parametrize("look", LOOKS)
 def test_each_look_is_well_formed_svg_with_a_name_and_a_viewbox(look):
     root = ET.fromstring(anim.character(look))
     assert root.tag == SVG + "svg"
-    assert root.get("viewBox") == "0 0 16 16"
+    assert root.get("viewBox") == "0 0 32 32"
     assert root.get("role") == "img"
     assert root.get("aria-label").startswith("Compass character")
     assert root.get("focusable") == "false"
@@ -97,40 +134,28 @@ def test_each_look_is_well_formed_svg_with_a_name_and_a_viewbox(look):
 
 @pytest.mark.parametrize("look", LOOKS)
 def test_the_body_and_face_pixels_equal_the_grids_in_character_js(look):
-    colours = read_palette()
-    under = read_rows(read_block("UNDER"))
-    assert len(under) == 16
-    expected = {}
-    for grid in (under, read_face_rows(look)):
-        for xy, letter in collect_cells(grid).items():
-            expected[xy] = colours[letter]
+    data = ART["looks"][look]
+    assert len(data["under"]) == 32
+    expected = coloured(collect_cells(data["under"]))
+    expected.update(coloured(collect_cells(data["face"])))
     assert collect_painted(anim.character(look), skip=("needle", "mark")) == expected
 
 
-def collect_part(svg_text, part):
-    """`{(x, y): colour}` painted inside the group whose data-part is `part`."""
-    root = ET.fromstring(svg_text)
-    group = next(g for g in root.iter(SVG + "g") if g.get("data-part") == part)
-    got = {}
-    for fill_group in group.findall(SVG + "g"):
-        for rect in fill_group.findall(SVG + "rect"):
-            for dx in range(int(rect.get("width"))):
-                got[(int(rect.get("x")) + dx, int(rect.get("y")))] = fill_group.get("fill")
-    return got
-
-
 @pytest.mark.parametrize("look", LOOKS)
-def test_the_needle_cells_equal_the_needle_grid(look):
-    colours = read_palette()
-    needle = collect_cells(read_rows(read_block("NEEDLE")))
-    expected = {xy: colours[ch] for xy, ch in needle.items()}
-    assert collect_part(anim.character(look), "needle") == expected
+def test_each_needle_frame_is_the_arrow_of_its_heading_at_the_disc(look):
+    data = ART["looks"][look]
+    needle = part_of(anim.character(look), "needle")
+    frames = frames_of(needle) or [needle]
+    assert {int(f.get("data-heading")) for f in frames} == set(data["headings"])
+    for frame in frames:
+        heading = frame.get("data-heading")
+        assert painted_in(frame) == coloured(
+            collect_cells(ART["arrow"][heading], data["disc"]))
 
 
 @pytest.mark.parametrize("look", ("done", "waiting"))
 def test_the_mark_cells_equal_the_mark_grid(look):
-    colours = read_palette()
-    expected = {xy: colours[ch] for xy, ch in collect_cells(read_mark_rows(look)).items()}
+    expected = coloured(collect_cells(ART["looks"][look]["mark"]))
     assert collect_part(anim.character(look), "mark") == expected
 
 
@@ -146,30 +171,32 @@ def test_working_has_no_mark():
                 if g.get("data-part") in ("mark", "mark-still")]
 
 
-def test_the_working_needle_turns_four_quarter_turns_in_1_2_seconds():
-    root = ET.fromstring(anim.character("working"))
-    turn = next(root.iter(SVG + "animateTransform"))
-    assert turn.get("type") == "rotate"
-    assert turn.get("dur") == "1.2s"
-    assert turn.get("repeatCount") == "indefinite"
-    assert turn.get("calcMode") == "discrete"
-    assert [v.split()[0] for v in turn.get("values").split(";")] == [
-        "90", "180", "270", "360", "450"]
-    assert turn.get("keyTimes") == "0;0.25;0.5;0.75;1"
-    assert all(v.split()[1:] == ["8", "8"] for v in turn.get("values").split(";"))
+def test_the_working_needle_turns_a_full_circle_in_24_steps_in_1_2_seconds():
+    needle = part_of(anim.character("working"), "needle")
+    assert played(needle) == [15 * i for i in range(24)]
+    for frame in frames_of(needle):
+        blink = frame.find(SVG + "animate")
+        assert (blink.get("dur"), blink.get("repeatCount"),
+                blink.get("calcMode"), blink.get("attributeName")) == (
+            "1.2s", "indefinite", "discrete", "opacity")
 
 
-def test_the_waiting_needle_swings_north_east_north_west():
-    root = ET.fromstring(anim.character("waiting"))
-    turn = next(root.iter(SVG + "animateTransform"))
-    assert [v.split()[0] for v in turn.get("values").split(";")] == [
-        "0", "90", "0", "-90", "0"]
-    assert turn.get("dur") == "1.6s"
+def test_the_waiting_needle_wobbles_either_side_of_north_and_settles():
+    needle = part_of(anim.character("waiting"), "needle")
+    assert played(needle) == [0, 30, 330, 15, 345, 0, 0, 0]
+    assert {f.find(SVG + "animate").get("dur")
+            for f in frames_of(needle)} == {"1.6s"}
+
+
+def test_each_frame_starts_shown_or_hidden_as_its_first_step_says():
+    for look in ("working", "waiting"):
+        for frame in frames_of(part_of(anim.character(look), "needle")):
+            first = frame.find(SVG + "animate").get("values").split(";")[0]
+            assert frame.get("opacity") == first
 
 
 def test_the_waiting_mark_blinks_on_and_off_every_0_8_seconds():
-    root = ET.fromstring(anim.character("waiting"))
-    blink = next(root.iter(SVG + "animate"))
+    blink = part_of(anim.character("waiting"), "mark").find(SVG + "animate")
     assert (blink.get("values"), blink.get("dur")) == ("1;0", "0.8s")
 
 
@@ -180,9 +207,18 @@ def test_the_still_copies_are_hidden_even_when_the_style_is_stripped():
 
 
 def test_the_done_needle_does_not_move():
-    root = ET.fromstring(anim.character("done"))
+    text = anim.character("done")
+    needle = part_of(text, "needle")
+    assert needle.get("data-heading") == "0"
+    assert not list(needle.iter(SVG + "animate"))
+    assert part_of(text, "mark").find(SVG + "animate").get("values") == "1;1;1;0"
+
+
+@pytest.mark.parametrize("look", LOOKS)
+def test_no_pixel_is_moved_by_a_transform(look):
+    root = ET.fromstring(anim.character(look))
     assert not list(root.iter(SVG + "animateTransform"))
-    assert next(root.iter(SVG + "animate")).get("values") == "1;1;1;0"
+    assert all(e.get("transform") is None for e in root.iter())
 
 
 @pytest.mark.parametrize("look", LOOKS)
@@ -204,11 +240,16 @@ def test_every_animation_is_paired_with_a_still_copy_shown_under_reduced_motion(
     assert ".cn-still{display:none}" in css
 
 
-def test_the_still_needle_rests_at_the_heading_the_animation_starts_at():
-    root = ET.fromstring(anim.character("working"))
-    live = next(g for g in root.iter(SVG + "g") if g.get("data-part") == "needle")
-    still = next(g for g in root.iter(SVG + "g") if g.get("data-part") == "needle-still")
-    assert live.get("transform") == still.get("transform") == "rotate(90 8 8)"
+@pytest.mark.parametrize("look", ("working", "waiting"))
+def test_the_still_needle_rests_on_the_frame_the_animation_starts_at(look):
+    text = anim.character(look)
+    live = part_of(text, "needle")
+    still = part_of(text, "needle-still")
+    first = played(live)[0]
+    assert live.get("data-heading") == still.get("data-heading") == str(first)
+    shown = next(f for f in frames_of(live)
+                 if f.get("data-heading") == str(first))
+    assert painted_in(still) == painted_in(shown)
 
 
 @pytest.mark.parametrize("bad", ["", "Working", "thinking", "done ", None, 3,
@@ -228,7 +269,7 @@ def test_a_bad_size_is_refused(bad):
 def test_size_sets_width_and_height_only():
     root = ET.fromstring(anim.character("done", size=128))
     assert (root.get("width"), root.get("height")) == ("128", "128")
-    assert root.get("viewBox") == "0 0 16 16"
+    assert root.get("viewBox") == "0 0 32 32"
 
 
 @pytest.mark.parametrize("look", LOOKS)
