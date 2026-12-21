@@ -537,7 +537,8 @@ def test_the_best_mark_wins_and_a_tie_goes_to_the_higher_one():
     table = coldread.agreement_by_mark(scores, understood)
     assert [table[m]["passed"] for m in (1, 2, 3, 4)] == [6, 4, 4, 2]
     assert table[2]["kappa"] == table[3]["kappa"]
-    assert coldread.choose_mark(table, 5, 5, minimum_kappa=0.0) == 3
+    assert table[4]["kappa"] == table[3]["kappa"]
+    assert coldread.choose_mark(table, 5, 5, minimum_kappa=0.0) == 4
 
 
 def test_a_mark_needs_five_answers_of_each_kind_and_a_kappa_of_0_6():
