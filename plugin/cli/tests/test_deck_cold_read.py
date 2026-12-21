@@ -592,7 +592,7 @@ def test_the_variants_are_named_and_each_one_turns_four_parts_on_or_off():
     assert coldread.VARIANTS["full"]["picture"] is True
 
 
-def test_view_words_with_labels_and_text_are_the_words_the_reader_always_got():
+def test_view_words_with_labels_and_text_equal_the_cards_words():
     card = make_picture_card("c-q", "Quoted", "Body.", quote='"')
     assert coldread.view_card_words(card, text=True, labels=True) \
         == meaning.read_card_words(card)
@@ -635,7 +635,7 @@ def test_the_page_context_holds_the_cards_part_name():
     assert 'part "decision"' in coldread.describe_page("t", cards, 2)
 
 
-def test_the_card_variant_message_is_the_message_the_reader_always_got():
+def test_a_message_without_page_context_holds_his_words_then_the_card():
     message = coldread.build_message(WORDS, "words of the card")
     assert message == "His words:\n%s\n\nThe card:\nwords of the card\n" % (
         WORDS.strip())
@@ -649,28 +649,28 @@ def test_a_message_with_page_context_puts_it_between_his_words_and_the_card():
     assert "page lines" in message
 
 
-def test_the_card_variants_prompt_is_the_system_prompt_unchanged():
-    assert coldread.system_prompt_for("card") == coldread.SYSTEM_PROMPT
+def test_the_card_variants_prompt_equals_the_system_prompt():
+    assert coldread.find_system_prompt("card") == coldread.SYSTEM_PROMPT
 
 
 def test_a_picture_variant_prompt_tells_the_reader_the_picture_is_an_image():
     for name in ("picture", "headline-picture", "full"):
-        prompt = coldread.system_prompt_for(name)
+        prompt = coldread.find_system_prompt(name)
         assert prompt.startswith(coldread.SYSTEM_PROMPT)
         assert "image" in prompt[len(coldread.SYSTEM_PROMPT):]
-    assert "image" not in coldread.system_prompt_for("context")
+    assert "image" not in coldread.find_system_prompt("context")
 
 
 def test_a_page_variant_prompt_tells_the_reader_what_the_page_section_is():
     for name in ("context", "full"):
-        assert "The page:" in coldread.system_prompt_for(name)[
+        assert "The page:" in coldread.find_system_prompt(name)[
             len(coldread.SYSTEM_PROMPT):]
-    assert "The page:" not in coldread.system_prompt_for("picture")
+    assert "The page:" not in coldread.find_system_prompt("picture")
 
 
 def test_an_unknown_variant_is_refused():
     with pytest.raises(ValueError):
-        coldread.system_prompt_for("everything")
+        coldread.find_system_prompt("everything")
 
 
 class ViewReader:
@@ -701,7 +701,7 @@ def test_read_card_context_variant_passes_the_prompt_and_the_page_lines():
                        page_title="rec-page", page_cards=PAGE_CARDS, index=2)
     message, extra = runner.calls[0]
     assert "The page:" in message and "card 3 of 3" in message
-    assert extra == {"system_prompt": coldread.system_prompt_for("context")}
+    assert extra == {"system_prompt": coldread.find_system_prompt("context")}
 
 
 def test_read_card_picture_variant_passes_the_image_and_leaves_labels_out(
@@ -715,7 +715,7 @@ def test_read_card_picture_variant_passes_the_image_and_leaves_labels_out(
     assert PICTURE_LABEL not in message
     assert "Second body sentence." in message
     assert extra["image"] == image
-    assert extra["system_prompt"] == coldread.system_prompt_for("picture")
+    assert extra["system_prompt"] == coldread.find_system_prompt("picture")
 
 
 def test_read_card_headline_picture_variant_sends_no_body_text(tmp_path):
@@ -796,12 +796,18 @@ def test_a_picture_is_rendered_to_a_png_the_size_of_its_view_box(
     assert not Path(seen["target"]).exists()
 
 
-def test_a_view_box_in_double_quotes_gives_the_same_size(tmp_path, monkeypatch):
-    sizes = []
+def record_sizes(monkeypatch, sizes):
+    """Replace the browser with a function that records each size asked for
+    and writes a stand-in PNG."""
     monkeypatch.setattr(
         coldread.shot, "take",
         lambda target, out, width, height, wait_ms=0, full_page=False:
         (sizes.append((width, height)), Path(out).write_bytes(b"x")))
+
+
+def test_a_view_box_in_double_quotes_gives_the_same_size(tmp_path, monkeypatch):
+    sizes = []
+    record_sizes(monkeypatch, sizes)
     card = make_picture_card("c-d", "H", "T", quote='"')
     coldread.render_picture(card, tmp_path / "d.png")
     assert sizes == [(462, 170)]
@@ -820,11 +826,8 @@ def test_a_card_with_no_picture_renders_nothing_and_starts_no_browser(
 def test_a_picture_with_no_view_box_is_rendered_at_a_default_size(
         tmp_path, monkeypatch):
     sizes = []
-    monkeypatch.setattr(
-        coldread.shot, "take",
-        lambda target, out, width, height, wait_ms=0, full_page=False:
-        (sizes.append((width, height)), Path(out).write_bytes(b"x")))
-    card = make_card("c-n", "T", "H")
+    record_sizes(monkeypatch, sizes)
+    card = make_card("c-n", "Body.", "Headline")
     card["picture"] = "<svg xmlns='http://www.w3.org/2000/svg'></svg>"
     coldread.render_picture(card, tmp_path / "n.png")
     assert sizes == [coldread.DEFAULT_PICTURE_SIZE]
@@ -930,6 +933,20 @@ def test_an_image_call_that_exits_nonzero_raises(tmp_path, monkeypatch):
         REAL_RUN_CLAUDE("m", image=image)
 
 
+def test_an_image_of_an_unknown_file_type_raises_before_any_process_starts(
+        tmp_path, monkeypatch):
+    patch_launch(monkeypatch)
+    image = tmp_path / "pic.bmp"
+    image.write_bytes(b"x")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a process started")
+
+    monkeypatch.setattr(meaning.subprocess, "run", refuse)
+    with pytest.raises(meaning.MeaningError):
+        REAL_RUN_CLAUDE("m", image=image)
+
+
 def test_an_image_that_cannot_be_read_raises_before_any_process_starts(
         tmp_path, monkeypatch):
     patch_launch(monkeypatch)
@@ -940,6 +957,11 @@ def test_an_image_that_cannot_be_read_raises_before_any_process_starts(
     monkeypatch.setattr(meaning.subprocess, "run", refuse)
     with pytest.raises(meaning.MeaningError):
         REAL_RUN_CLAUDE("m", image=tmp_path / "missing.png")
+
+
+def test_the_model_and_prompt_are_named_never_taken_by_position():
+    with pytest.raises(TypeError):
+        REAL_RUN_CLAUDE("m", "image.png")
 
 
 def test_a_text_call_with_a_model_and_prompt_changes_only_those_flags(
@@ -962,8 +984,52 @@ def test_a_text_call_with_a_model_and_prompt_changes_only_those_flags(
 
 
 def test_a_model_error_inside_a_view_run_becomes_a_reader_error():
-    def failing(message, **extra):
+    def fail_with_model_error(message, **extra):
         raise meaning.MeaningError("the model did not answer")
 
     with pytest.raises(coldread.ColdReadError):
-        coldread.read_card(PAGE_CARDS[0], WORDS, runner=failing)
+        coldread.read_card(PAGE_CARDS[0], WORDS, runner=fail_with_model_error)
+
+
+def test_unclear_points_in_a_picture_view_keep_the_headline_and_picture_words_only(
+        tmp_path):
+    card = make_picture_card("c-q", "Retry headline", "Hidden body sentence.",
+                             quote='"')
+    image = tmp_path / "c-q.png"
+    image.write_bytes(b"PNG")
+
+    class Quoting(ViewReader):
+        def __call__(self, message, **extra):
+            return json.dumps({
+                "meaning": "m", "steps": [], "must_know": [],
+                "understand": "partly", "could_act": "no",
+                "unclear": ["Retry headline", PICTURE_LABEL,
+                            "Hidden body sentence."]})
+
+    got = coldread.read_card(card, WORDS, runner=Quoting(),
+                             variant="headline-picture", image=image)
+    assert got["unclear"] == ["Retry headline", PICTURE_LABEL]
+
+
+def test_unclear_points_in_a_page_view_never_quote_another_cards_headline():
+    class Quoting(ViewReader):
+        def __call__(self, message, **extra):
+            return json.dumps({
+                "meaning": "m", "steps": [], "must_know": [],
+                "understand": "partly", "could_act": "no",
+                "unclear": ["Third headline", "Second body sentence."]})
+
+    got = coldread.read_card(PAGE_CARDS[1], WORDS, runner=Quoting(),
+                             variant="context", page_title="p",
+                             page_cards=PAGE_CARDS, index=1)
+    assert got["unclear"] == ["Second body sentence."]
+
+
+def test_a_view_box_of_zero_size_is_rendered_at_the_default_size(
+        tmp_path, monkeypatch):
+    sizes = []
+    record_sizes(monkeypatch, sizes)
+    card = make_card("c-z", "Body.", "Headline")
+    card["picture"] = "<svg viewBox='0 0 0 0'></svg>"
+    coldread.render_picture(card, tmp_path / "z.png")
+    assert sizes == [coldread.DEFAULT_PICTURE_SIZE]

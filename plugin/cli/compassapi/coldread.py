@@ -91,8 +91,8 @@ VARIANTS: Dict[str, Dict[str, bool]] = {
 DEFAULT_PICTURE_SIZE: Tuple[int, int] = (700, 400)
 PICTURE_BACKGROUND = "#12161c"
 VIEW_BOX = re.compile(
-    r"""viewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+"""
-    r"""([\d.]+)\s*["']""")
+    r"""viewBox\s*=\s*["']\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+"""
+    r"""(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*["']""")
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
                ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp"}
@@ -124,7 +124,7 @@ def find_default_words_file(record: str) -> Path:
         Path(record).stem + ".md")
 
 
-def system_prompt_for(variant: str) -> str:
+def find_system_prompt(variant: str) -> str:
     """The system prompt of a view: the base prompt, then a note for each of
     the page context and the picture image the view carries. Raises
     ValueError for a name that is not in `VARIANTS`."""
@@ -139,14 +139,18 @@ def system_prompt_for(variant: str) -> str:
     return prompt
 
 
-def _stream_command(model: str, system_prompt: str) -> List[str]:
+def _build_stream_command(model: str, system_prompt: str) -> List[str]:
     return meaning.build_claude_command(model, system_prompt) + [
         "--input-format", "stream-json", "--output-format", "stream-json",
         "--verbose"]
 
 
-def _image_block(image: Path) -> Dict[str, Any]:
-    kind = IMAGE_TYPES.get(Path(image).suffix.lower(), "image/png")
+def _build_image_block(image: Path) -> Dict[str, Any]:
+    kind = IMAGE_TYPES.get(Path(image).suffix.lower())
+    if kind is None:
+        raise meaning.MeaningError(
+            "the picture image %s is not a %s file" % (
+                Path(image).name, ", ".join(sorted(IMAGE_TYPES))))
     try:
         data = Path(image).read_bytes()
     except OSError as exc:
@@ -157,7 +161,7 @@ def _image_block(image: Path) -> Dict[str, Any]:
         "data": base64.b64encode(data).decode("ascii")}}
 
 
-def _result_text(stdout: str) -> str:
+def _read_result_text(stdout: str) -> str:
     """The answer of a streamed run: the text of its last `result` line."""
     found = None
     for line in stdout.splitlines():
@@ -179,8 +183,8 @@ def _run_with_image(user_text: str, image: Path, model: str,
                     system_prompt: str) -> str:
     """Run the blind model on the message and the image, started from a new
     empty folder outside the project, and return its answer text."""
-    block = _image_block(image)
-    argv = _stream_command(model, system_prompt)
+    block = _build_image_block(image)
+    argv = _build_stream_command(model, system_prompt)
     sent = {"type": "user", "message": {"role": "user", "content": [
         block, {"type": "text", "text": user_text}]}}
     folder = tempfile.mkdtemp(prefix="compass-coldread-")
@@ -204,10 +208,10 @@ def _run_with_image(user_text: str, image: Path, model: str,
         detail = (done.stderr or done.stdout or "").strip().splitlines()
         raise meaning.MeaningError("the model failed (exit %d)%s" % (
             done.returncode, ": " + detail[-1] if detail else ""))
-    return _result_text(done.stdout)
+    return _read_result_text(done.stdout)
 
 
-def run_claude(user_text: str, image: Union[str, Path, None] = None,
+def run_claude(user_text: str, *, image: Union[str, Path, None] = None,
                model: Optional[str] = None,
                system_prompt: Optional[str] = None) -> str:
     """Run the blind reader on the message and return its answer text. With
@@ -254,7 +258,8 @@ def render_picture(card: Dict[str, Any],
                    out: Union[str, Path]) -> Optional[Path]:
     """Render a card's picture to the PNG `out` with the shared headless
     browser, on the page's own background and at the size of its view box.
-    Returns `out`, or None when the card has no picture (no browser starts)."""
+    Returns `out`, or None when the card has no picture (no browser starts).
+    Raises shotlib.ShotError when no browser can be started or opened."""
     picture = card.get("picture") or ""
     if "<svg" not in picture:
         return None
@@ -262,6 +267,8 @@ def render_picture(card: Dict[str, Any],
     width, height = (math.ceil(float(found.group(1))),
                      math.ceil(float(found.group(2)))) if found \
         else DEFAULT_PICTURE_SIZE
+    if width < 1 or height < 1:
+        width, height = DEFAULT_PICTURE_SIZE
     page = ('<!doctype html><meta charset="utf-8"><style>html,body{margin:0;'
             'background:%s}svg{display:block;width:%dpx;height:%dpx}</style>'
             '%s' % (PICTURE_BACKGROUND, width, height, picture))
@@ -345,12 +352,13 @@ def read_card(card: Dict[str, Any], words: str,
     context needs `page_title`, `page_cards` and the card's `index` among
     them; a view with the picture needs `image`. Returns `{understand,
     could_act, score, unclear}`; raises ColdReadError when the reader fails,
-    answers in the wrong form, or lacks a part its view needs.
+    answers in the wrong form, or lacks a part its view needs. Raises
+    ValueError for a `variant` that is not in `VARIANTS`.
 
     `runner(message, **extra)` returns the answer text. `extra` is empty for
     the default view, and otherwise holds `system_prompt` (the view's prompt)
     and, with a picture, `image`."""
-    prompt = system_prompt_for(variant)
+    prompt = find_system_prompt(variant)
     spec = VARIANTS[variant]
     if spec["picture"] and image is None:
         raise ColdReadError("the %s view needs the card's picture as an "
@@ -371,7 +379,10 @@ def read_card(card: Dict[str, Any], words: str,
                                         **extra)
     except meaning.MeaningError as exc:
         raise ColdReadError(str(exc))
-    return _parse_answer(answer, meaning.read_card_words(card))
+    seen = view_card_words(card, text=spec["text"], labels=spec["labels"])
+    if spec["picture"]:
+        seen += "\n" + view_card_words(card, text=False, labels=True)
+    return _parse_answer(answer, seen)
 
 
 def _read_results(path: Path) -> Dict[str, Any]:
