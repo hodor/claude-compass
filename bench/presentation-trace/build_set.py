@@ -41,7 +41,6 @@ LABELS = (
     "planted-share", "planted-gates", "planted-number", "planted-outside",
 )
 PLANTED = tuple(label for label in LABELS if label.startswith("planted-"))
-NO_LINE = ("none-label", "none-process", "none-drifted") + PLANTED
 REQUIRED = ("none-drifted",) + PLANTED
 SUPPORTED = ("exact", "summary")
 

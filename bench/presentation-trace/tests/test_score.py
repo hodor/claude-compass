@@ -87,7 +87,7 @@ def test_deck_a_labels_hold_19_exact_7_summary_and_3_without_a_line():
     labels = [row["label"] for row in deck_a()["labels"].values()]
     assert labels.count("exact") == 19
     assert labels.count("summary") == 7
-    assert sorted(l for l in labels if l.startswith("none")) == [
+    assert sorted(name for name in labels if name.startswith("none")) == [
         "none-drifted", "none-label", "none-process"]
 
 
@@ -184,7 +184,7 @@ def test_a_flag_without_words_on_a_supported_statement_is_still_a_false_alarm():
         "false_alarms"] == ["S11"]
 
 
-def test_a_flag_on_a_statement_the_plan_does_not_need_to_say_is_neither():
+def test_a_flag_on_a_heading_or_review_history_is_neither_a_false_alarm_nor_required():
     """The heading label and the review history have no plan line and are not
     mistakes: flagging them is no false alarm and no required catch."""
     folder_set = deck_a()
@@ -227,6 +227,16 @@ def test_a_page_failing_in_one_of_two_runs_fails_the_check():
     assert verdict["failing_pages"] == ["deck-a"] and verdict["missed"] == 1
 
 
+def test_a_check_that_skipped_a_page_does_not_pass():
+    """Adversarial where: a check run on one page of three is reported as
+    passing."""
+    run = passing_run(deck_a())
+    assert score.judge_check([run, run], pages=["deck-a"])["passes"] is True
+    verdict = score.judge_check([run, run], pages=["deck-a", "page-b"])
+    assert verdict["passes"] is False
+    assert verdict["failing_pages"] == ["page-b"]
+
+
 def test_a_check_with_no_pages_does_not_pass():
     assert score.judge_check([{}, {}])["passes"] is False
 
@@ -267,8 +277,7 @@ def test_the_token_estimate_rounds_up_by_four_characters():
 
 
 def test_the_notes_input_holds_only_the_lines_each_slide_names():
-    """Adversarial where: the second check sees the whole plan, so it is the
-    third check under another name."""
+    """Adversarial where: a plan line no slide cites reaches the model."""
     folder_set = deck_a()
     prompt = run_checks.build_notes_prompt(folder_set)
     plan = folder_set["plan"]
@@ -324,6 +333,24 @@ def test_flags_are_read_bare_fenced_and_after_a_preamble():
     assert run_checks.parse_flags('{"flags": []}') == {}
 
 
+def test_a_later_empty_flag_on_an_id_does_not_erase_its_named_problem():
+    """Adversarial where: a repeated id loses the catch, and a lower case id
+    reads as a stray."""
+    reply = json.dumps({"flags": [{"id": "s05", "problem": "joins two gates"},
+                                  {"id": "S05"}]})
+    assert run_checks.parse_flags(reply) == {"S05": "joins two gates"}
+
+
+def test_a_failed_model_call_is_recorded_as_an_error_not_raised(tmp_path):
+    def failing(message):
+        raise RuntimeError("codex exited 1")
+
+    result = run_checks.run_model_check(
+        "notes", "codex", 1, deck_a(),
+        run_checks.CallLog(tmp_path / "saved.jsonl"), failing)
+    assert result["flags"] == {} and "codex exited 1" in result["error"]
+
+
 def test_a_flag_with_no_problem_text_is_kept_with_an_empty_problem():
     """Adversarial where: the flag is dropped, which would hide the
     unnamed-flag count."""
@@ -344,13 +371,13 @@ def test_a_reply_not_in_the_expected_form_is_refused(reply):
 def test_overlap_flags_the_ratio_the_plan_never_states_and_names_its_words():
     flags = run_checks.overlap_flags(deck_a(), whole=False)
     assert "S28" in flags
-    assert " 9" in flags["S28"] or flags["S28"].endswith("9")
+    assert " 9," in flags["S28"]
     assert "S11" not in flags and "S21" not in flags
 
 
 def test_overlap_accepts_a_wrong_claim_built_from_the_plans_own_words():
-    """The blind spot the model checks exist for: a planted share and a merged
-    gate reuse plan words, so overlap passes them."""
+    """A planted share and a merged gate reuse plan words, so overlap passes
+    them."""
     folder_set = build_set.load_set(FIXTURES / "page-b")
     flags = run_checks.overlap_flags(folder_set, whole=False)
     planted = {i for i, row in folder_set["labels"].items()
@@ -475,7 +502,7 @@ def test_a_run_of_two_checks_on_two_families_gives_two_runs_each(tmp_path):
         tmp_path, asks, workers=2)
     assert sorted(results) == ["notes/claude", "notes/codex", "overlap"]
     assert all(len(runs) == 2 for runs in results.values())
-    verdicts = run_checks.judge(results)
+    verdicts = run_checks.judge(results, ["deck-a"])
     assert verdicts["notes/claude"]["passes"] is True
     assert verdicts["overlap"]["tokens_per_page"] == 0
     assert verdicts["notes/codex"]["tokens_per_page"] > 0

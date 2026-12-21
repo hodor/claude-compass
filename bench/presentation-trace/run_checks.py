@@ -183,7 +183,10 @@ def parse_flags(text):
                         item.get("id"), str):
                     raise ValueError("a flag has no id")
                 problem = item.get("problem", "")
-                flags[item["id"]] = problem if isinstance(problem, str) else ""
+                problem = problem if isinstance(problem, str) else ""
+                found = item["id"].strip().upper()
+                if problem.strip() or found not in flags:
+                    flags[found] = problem
             return flags
     raise ValueError("reply holds no object with a list of flags")
 
@@ -227,6 +230,7 @@ class CallLog:
 
 
 def digest(text):
+    """A short hash of a message, the key of a saved call."""
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")
                           ).hexdigest()[:16]
 
@@ -264,8 +268,12 @@ def run_model_check(check, family, run, folder_set, log, ask):
                else build_whole_prompt)(folder_set)
     tokens, seconds, error = 0, 0.0, None
     for _ in range(2):
-        reply, took = ask_logged(log, ask, check, family, run,
-                                 folder_set["name"], message)
+        try:
+            reply, took = ask_logged(log, ask, check, family, run,
+                                     folder_set["name"], message)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return {"flags": {}, "tokens": tokens, "seconds": seconds,
+                    "error": "the model call failed: %s" % exc}
         tokens += score.estimate_tokens(message) + score.estimate_tokens(reply)
         seconds += took
         try:
@@ -290,6 +298,7 @@ def load_meaning():
 
 
 def git(repo, *args):
+    """The output of a git command run in `repo`; raises on failure."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
         ["git", "-c", "user.name=Trace", "-c", "user.email=trace@example.test",
@@ -325,19 +334,24 @@ def write_card_file(folder_set, repo):
     record = plans / (folder_set["name"] + ".md")
     record.write_text("\n".join(folder_set["plan"]), encoding="utf-8",
                       newline="\n")
-    git(repo, "init", "-q")
-    git(repo, "add", doc["record"])
-    git(repo, "commit", "-q", "-m", "record")
+    if not (Path(repo) / ".git").exists():
+        git(repo, "init", "-q")
+        git(repo, "add", doc["record"])
+        git(repo, "commit", "-q", "-m", "record")
     stored = {"record": doc["record"], "title": folder_set["name"],
               "round": 1, "commit": git(repo, "rev-parse", "HEAD"),
               "used_ids": [c["id"] for c in doc["cards"]],
               "cards": doc["cards"]}
     (plans / (folder_set["name"] + ".cards.md")).write_text(
         cardsourcelib.render_markdown(stored), encoding="utf-8", newline="\n")
-    return plans / (folder_set["name"] + ".html"), slides
+    page = plans / (folder_set["name"] + ".html")
+    meaning.find_meaning_file(page).write_text(
+        json.dumps({"cards": {}}), encoding="utf-8")
+    return page, slides
 
 
 def normal(text):
+    """A text in lower case, without markup, on one line of single spaces."""
     return " ".join(re.sub(r"[*`_]", "", text.lower()).split())
 
 
@@ -391,6 +405,7 @@ def family_runner(family, check, run, set_name, log, tally):
 def run_meaning(family, run, folder_set, log, work):
     """One run of the meaning check on a set, on a card file made fresh."""
     meaning, _ = load_meaning()
+    import decklib
     repo = Path(work) / "pages" / ("%s-run%d" % (family, run)) \
         / folder_set["name"]
     page, slides = write_card_file(folder_set, repo)
@@ -400,7 +415,8 @@ def run_meaning(family, run, folder_set, log, work):
     error = None
     try:
         report = meaning.check(page, runner=runner)
-    except Exception as exc:  # the check reports its own failures as problems
+    except (OSError, ValueError, KeyError, RuntimeError, decklib.DeckError,
+            subprocess.SubprocessError) as exc:
         return {"flags": {}, "tokens": tally["tokens"],
                 "seconds": tally["seconds"], "error": str(exc),
                 "unmapped": []}
@@ -473,12 +489,14 @@ def run_all(sets, checks, families, work, asks, workers=WORKERS):
     return results
 
 
-def judge(results):
-    """`{key: verdict}`: each check's verdict with its mean tokens a page."""
+def judge(results, pages):
+    """`{key: verdict}`: each check's verdict with its mean tokens a page; a
+    check passes only when it ran on every page in `pages`."""
     verdicts = {}
     for key, runs in results.items():
         verdict = score.judge_check(
-            [{page: r["score"] for page, r in run.items()} for run in runs])
+            [{page: r["score"] for page, r in run.items()} for run in runs],
+            pages=pages)
         rows = [{"page": page, "run": n, "tokens": r["tokens"]}
                 for n, run in enumerate(runs) for page, r in run.items()]
         verdict["tokens_per_page"] = score.tokens_per_page(rows)
@@ -547,7 +565,7 @@ def _main(argv=None):
     needs_model = any(c in MODEL_CHECKS for c in checks)
     asks = {f: make_ask(f) for f in families} if needs_model else {}
     results = run_all(sets, checks, families, work, asks, args.workers)
-    verdicts = judge(results)
+    verdicts = judge(results, list(sets))
     (work / "results.json").write_text(
         json.dumps({"results": results, "verdicts": verdicts}, indent=1),
         encoding="utf-8")
@@ -561,5 +579,6 @@ def _main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(_main())
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, RuntimeError, OSError,
+            subprocess.SubprocessError, build_set.SetError) as error:
         sys.exit("error: %s" % error)

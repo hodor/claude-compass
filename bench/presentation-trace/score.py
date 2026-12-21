@@ -79,17 +79,21 @@ def score_page(labels, flags):
     }
 
 
-def judge_check(runs):
+def judge_check(runs, pages=None):
     """The verdict of one check from its runs, each `{page: page score}`.
 
-    Passes only with RUNS_REQUIRED runs and every page passing in every run."""
+    Passes only with RUNS_REQUIRED runs and every page passing in every run;
+    with `pages` given, every run must also cover every one of them."""
+    uncovered = sorted({page for run in runs for page in (pages or ())
+                        if page not in run})
     failing = sorted({
         page for run in runs for page, score in run.items()
         if not score["passes"]})
     return {
-        "passes": len(runs) >= RUNS_REQUIRED and bool(runs[0]) and not failing,
+        "passes": len(runs) >= RUNS_REQUIRED and bool(runs[0])
+        and not failing and not uncovered,
         "run_count": len(runs),
-        "failing_pages": failing,
+        "failing_pages": failing + uncovered,
         "missed": sum(len(s["missed"]) for run in runs for s in run.values()),
         "false_alarms": sum(len(s["false_alarms"]) for run in runs
                             for s in run.values()),
