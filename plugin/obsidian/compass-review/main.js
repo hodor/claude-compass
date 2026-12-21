@@ -3654,7 +3654,11 @@ class CompassReview extends Plugin {
       } else if (data.type === "send") {
         const at = data.at;
         const named = Array.isArray(data.notes) ? data.notes.filter((id) => typeof id === "string").map((id) => rec.idMap.get(id) || id) : [];
-        this.enqueueNotes(rec, () => this.writeSend(rec, at, named));
+        const number = data.n;
+        this.enqueueNotes(rec, async () => {
+          await this.writeSend(rec, at, named);
+          if (Number.isInteger(number)) this.post(rec, { type: "send-saved", n: number });
+        });
       } else if (data.type === "answer") {
         if (typeof data.id !== "string" || data.id.trim() === "" || typeof data.text !== "string") return;
         if (data.choice !== null && data.choice !== undefined && typeof data.choice !== "string") return;
