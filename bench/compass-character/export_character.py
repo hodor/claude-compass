@@ -19,10 +19,28 @@ Commands (run from the repository root):
 
   python bench/compass-character/export_character.py           write character.js
   python bench/compass-character/export_character.py --check   exit 1 when it differs
+  python bench/compass-character/export_character.py --out <file>
+                                                  write a preview character.js
+
+The preview is a whole character.js: the renderer of preview_character.js and
+the art of every look in draw.STATE_LOOKS, one for each state and event of
+the review state list (machine.js). Its ART statement holds:
+
+  grid, palette, arrow   as above
+  rows      the pool of distinct 32 letter rows every pose draws from
+  poses     for each pose: `under` and `over`, 32 row indexes each, and
+            `disc`, the cell where the arrow grid's top left sits
+  looks     for each look: `kind` ("state" or "event"), `name`, `loop`,
+            `still` (the step that stands for the look), `steps` (pose id,
+            heading in degrees and milliseconds for each step) and, for an
+            event, `settle`, the state look that follows it
+  rest      the state look a character starts in
 """
 
 import json
+import re
 import sys
+from pathlib import Path
 
 import draw
 
@@ -30,6 +48,9 @@ VARIANT = "pixel_buddy"
 ARROW_GRID = draw.GRID
 CHARACTER_JS = (draw.REPO / "plugin" / "obsidian" / "compass-review" /
                 "character.js")
+MACHINE_JS = (draw.REPO / "plugin" / "obsidian" / "compass-review" /
+              "machine.js")
+PREVIEW_TEMPLATE = Path(__file__).resolve().with_name("preview_character.js")
 BEGIN = "// ART begin"
 END = "// ART end"
 INDENT = "  "
@@ -137,6 +158,118 @@ def written(text):
     return before + statement() + after
 
 
+def load_machine(path=None):
+    """The review state list: the JSON between the MACHINE markers of
+    machine.js as a dict."""
+    text = Path(path or MACHINE_JS).read_text(encoding="utf-8")
+    found = re.search(r"// MACHINE begin\s*const MACHINE = (.*?);\s*"
+                      r"// MACHINE end", text, re.DOTALL)
+    if not found:
+        raise ValueError("machine.js holds no table between its MACHINE "
+                         "markers")
+    return json.loads(found.group(1))
+
+
+def settle_of(event):
+    """The id of the state look an event settles into: the state it leads to,
+    or the first state it starts from when it leaves the state as it is."""
+    target = event["from"][0] if event["to"] == "=" else event["to"]
+    return draw.look_id("state", event["part"], target)
+
+
+def looks_art(machine=None):
+    """The ART data of every look of the state list, as the dict the preview's
+    `const ART` holds. Raises ValueError naming each state or event of the
+    list that has no look in draw.STATE_LOOKS, and each look the list does
+    not use."""
+    machine = machine or load_machine()
+    wanted = {item["look"] for item in machine["states"] + machine["events"]}
+    missing = sorted(wanted - set(draw.STATE_LOOKS))
+    extra = sorted(set(draw.STATE_LOOKS) - wanted)
+    if missing or extra:
+        raise ValueError("the state list and draw.STATE_LOOKS disagree: no "
+                         "look drawn for %s; no state or event for %s" % (
+                             ", ".join(missing) or "none",
+                             ", ".join(extra) or "none"))
+    rows, row_ids, poses, pose_ids, arrow, looks = [], {}, {}, {}, {}, {}
+
+    def row_id(row):
+        if row not in row_ids:
+            row_ids[row] = len(rows)
+            rows.append(row)
+        return row_ids[row]
+
+    def pose_id(pose):
+        under, over, disc = draw.pose_layers(pose)
+        key = (tuple(under.lines()), tuple(over.lines()), tuple(disc))
+        if key not in pose_ids:
+            pose_ids[key] = "p%d" % len(poses)
+            poses[pose_ids[key]] = {
+                "under": [row_id(r) for r in key[0]],
+                "over": [row_id(r) for r in key[1]], "disc": list(disc)}
+        return pose_ids[key]
+
+    for look_id in (item["look"] for item in
+                    machine["states"] + machine["events"]):
+        look = draw.STATE_LOOKS[look_id]
+        steps = []
+        for step in look.steps:
+            heading = step.heading % 360
+            pid = pose_id(step.pose)
+            if str(heading) not in arrow:
+                arrow[str(heading)] = [r[:] for r in draw._app_arrow(heading)]
+            steps.append([pid, heading, step.ms])
+        looks[look_id] = {"kind": look.kind, "name": look.name,
+                          "loop": look.loop, "still": look.still,
+                          "steps": steps}
+    for event in machine["events"]:
+        looks[event["look"]]["settle"] = settle_of(event)
+    letters = set()
+    for row in rows:
+        letters.update(row)
+    for grid in arrow.values():
+        for row in grid:
+            letters.update(row)
+    letters.discard(".")
+    rest = machine["rest"].replace(".", "_")
+    return {"grid": draw.BIG,
+            "palette": {k: draw.PALETTE[k] for k in sorted(letters)},
+            "arrow": dict(sorted(arrow.items(), key=lambda i: int(i[0]))),
+            "rows": rows, "poses": poses, "looks": looks,
+            "rest": "state_" + rest}
+
+
+def _preview_json(art):
+    """The preview's ART as JSON with one row, pose or look on each line."""
+    pad = INDENT * 2
+    sections = []
+    for key, value in art.items():
+        if key in ("rows",):
+            body = "[\n%s\n%s]" % (",\n".join(
+                pad + INDENT + json.dumps(r) for r in value), pad)
+        elif key in ("poses", "looks"):
+            body = "{\n%s\n%s}" % (",\n".join(
+                '%s%s%s: %s' % (pad, INDENT, json.dumps(k), json.dumps(v))
+                for k, v in value.items()), pad)
+        elif key == "arrow":
+            body = _json(value, 2)
+        else:
+            body = json.dumps(value)
+        sections.append('%s%s: %s' % (pad, json.dumps(key), body))
+    return "{\n%s\n%s}" % (",\n".join(sections), INDENT)
+
+
+def preview_text(machine=None):
+    """The whole preview character.js: the renderer with the art of every look
+    between its ART lines."""
+    text = PREVIEW_TEMPLATE.read_text(encoding="utf-8")
+    start = text.index(INDENT + BEGIN + "\n")
+    stop = text.index(INDENT + END + "\n", start)
+    art = "%s%s\n%sconst ART = %s;\n" % (
+        INDENT, BEGIN, INDENT, _preview_json(looks_art(machine)))
+    return text[:start] + art + text[stop:]
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     text = CHARACTER_JS.read_text(encoding="utf-8")
@@ -146,6 +279,11 @@ def main(argv=None):
             print("character.js differs from draw.py's Pixel Buddy; run "
                   "python bench/compass-character/export_character.py")
             return 1
+        return 0
+    if len(args) == 2 and args[0] == "--out":
+        target = Path(args[1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(preview_text().encode("utf-8"))
         return 0
     if args:
         print(__doc__)
