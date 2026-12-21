@@ -178,6 +178,7 @@
     "build",
     "checkup",
     "clone-old",
+    "compass-usage",
     "consolidate",
     "consolidate-memory",
     "control-loop",
