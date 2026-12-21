@@ -19,6 +19,7 @@ import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -51,6 +52,14 @@ def run_routing(vault, rows, *argv):
     return code, out.getvalue()
 
 
+def without_haiku_alias():
+    """The family alias table with no `haiku` row, so the family name has no
+    priced model."""
+    aliases = {name: key for name, key in pricelib.CLAUDE_FAMILY_ALIASES.items()
+               if "haiku" not in name}
+    return mock.patch.object(pricelib, "CLAUDE_FAMILY_ALIASES", aliases)
+
+
 def claude_row(model, task="TASK-1"):
     return {"family": "claude", "model": model, "agent": "builder",
             "task": task, "ts": TUESDAY_PEAK, "usage": dict(USAGE)}
@@ -78,8 +87,16 @@ class FamilyAliasPriceTests(unittest.TestCase):
         priced = pricelib.price("claude", "sonnet[1m]", USAGE, TUESDAY_PEAK)
         self.assertEqual(priced["model_key"], "claude-sonnet-5-5")
 
-    def test_haiku_has_no_priced_model_and_is_not_priced_at_another_rate(self):
+    def test_haiku_resolves_to_the_priced_haiku_row(self):
         priced = pricelib.price("claude", "haiku", USAGE, TUESDAY_PEAK)
+        self.assertEqual(priced["state"], pricelib.STATE_PRICED)
+        self.assertEqual(priced["model_key"], "claude-haiku-5-5")
+        # 1M input is a prompt over 100,000 tokens: the long column.
+        self.assertAlmostEqual(priced["usd"], 0.50 + 0.25)
+
+    def test_a_family_with_no_priced_model_is_not_priced_at_another_rate(self):
+        with without_haiku_alias():
+            priced = pricelib.price("claude", "haiku", USAGE, TUESDAY_PEAK)
         self.assertEqual(priced["state"], pricelib.STATE_UNPRICED)
         self.assertIsNone(priced["usd"])
         self.assertIn("haiku", priced["reason"])
@@ -112,9 +129,10 @@ class RoutingReportTests(unittest.TestCase):
         self.assertIn("usd=6.000000", totals)
         self.assertIn("unpriced=none", totals)
 
-    def test_a_haiku_row_prints_the_reason_plainly(self):
+    def test_a_family_row_with_no_priced_model_prints_the_reason_plainly(self):
         vault = make_project(self)
-        _code, out = run_routing(vault, [claude_row("haiku")])
+        with without_haiku_alias():
+            _code, out = run_routing(vault, [claude_row("haiku")])
         reason_lines = [l for l in out.splitlines() if l.startswith("routing: unpriced ")]
         self.assertEqual(len(reason_lines), 1)
         self.assertIn("model=haiku", reason_lines[0])
@@ -123,9 +141,11 @@ class RoutingReportTests(unittest.TestCase):
 
     def test_every_unpriced_model_gets_one_reason_line(self):
         vault = make_project(self)
-        _code, out = run_routing(vault, [
-            claude_row("haiku", "TASK-1"), claude_row("claude-imaginary-9", "TASK-2"),
-            claude_row("claude-imaginary-9", "TASK-3")])
+        with without_haiku_alias():
+            _code, out = run_routing(vault, [
+                claude_row("haiku", "TASK-1"),
+                claude_row("claude-imaginary-9", "TASK-2"),
+                claude_row("claude-imaginary-9", "TASK-3")])
         reason_lines = [l for l in out.splitlines() if l.startswith("routing: unpriced ")]
         self.assertEqual(len(reason_lines), 2)
 
@@ -137,7 +157,8 @@ class RoutingReportTests(unittest.TestCase):
 
     def test_json_carries_the_reason_of_an_unpriced_group(self):
         vault = make_project(self)
-        _code, out = run_routing(vault, [claude_row("haiku")], "--json")
+        with without_haiku_alias():
+            _code, out = run_routing(vault, [claude_row("haiku")], "--json")
         row = json.loads(out)["rows"][0]
         self.assertEqual(row["state"], "unpriced")
         self.assertIn("no priced", row["reason"])
