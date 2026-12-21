@@ -9,8 +9,9 @@ outline: Explorer, Sprout, Watch, Pin, Retro, Rose, Slime, Lantern, Scout and
 Chibi 32, which is drawn on a 32 by 32 grid. Ten compass roses in the style
 of maps and nautical charts come first: Classic, Eight Winds, Mariner,
 Fleur, Bearing, Antique, Brass, Map App, Little Rose and Rose Face. In most
-of them the whole rose turns in place of the needle. A variant has three
-looks:
+of them the whole rose turns in place of the needle. Ten characters made
+from those roses come before them: Cardinal, Navigator, Skipper, Fleur,
+Bezel, Sage, Brassy, Dot, Twirl and Zephyr. A variant has three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -1273,6 +1274,476 @@ def _rose_face(look):
                        "size": BIG, "hub": (C, C)}, face)
 
 
+# ----- rose characters: each compass rose style as a character with a face,
+# and limbs or a body built from the rose. Working looks focused and busy,
+# done hops with a happy face, waiting looks at the viewer with lifted brows.
+
+def _per_look(draw_part, size=BIG):
+    """One cached turn layer for each look: `draw_part(canvas, heading,
+    look)` draws the part that turns."""
+    return {look: _turning(
+        lambda canvas, heading, look=look: draw_part(canvas, heading, look),
+        size) for look in LOOKS}
+
+
+def _shifted(canvas, dy):
+    """A copy of `canvas` moved `dy` rows up."""
+    out = Canvas(canvas.size)
+    out.put([(x, y - dy) for x, y in canvas.painted()], ".")
+    for x, y in canvas.painted():
+        if 0 <= y - dy < canvas.size:
+            out.rows[y - dy][x] = canvas.get(x, y)
+    return out
+
+
+def _hop(layers, dy, shadow):
+    """The layers of a done look that hops: everything moves `dy` rows up and
+    a shadow `(x0, x1, y, letter)` stays on the ground below."""
+    for key in ("under", "over", "face"):
+        if key in layers:
+            layers[key] = _shifted(layers[key], dy)
+    hx, hy = layers.get("hub", (HUB, HUB))
+    layers["hub"] = (hx, hy - dy)
+    if "turn" in layers:
+        base = layers["turn"]
+
+        def turn(heading):
+            rows = [list(row) for row in base(heading)]
+            size = len(rows)
+            return tuple("".join(rows[y + dy]) if y + dy < size else
+                         "." * size for y in range(size))
+        layers["turn"] = turn
+    x0, x1, y, letter = shadow
+    layers["under"].fill(x0, y, x1, y, letter)
+    return layers
+
+
+def _face(face, look, lx, rx, ey, my, ink="o", shine="w", blush="p"):
+    """A character face on a 32 by 32 grid. The eyes are two pixels wide with
+    their left columns at `lx` and `rx` and their top on row `ey`; the mouth
+    sits on row `my` under the middle. Working: eyes half closed under brows
+    that slant in, a flat mouth. Done: closed ^ ^ eyes and a wide smile.
+    Waiting: tall eyes with a shine looking out, raised brows, an open
+    mouth."""
+    mx = (lx + rx + 1) // 2 - 1
+    if look == "working":
+        for x in (lx, rx):
+            face.fill(x, ey + 1, x + 1, ey + 2, ink)
+        face.put([(lx - 1, ey - 1), (lx, ey - 1), (lx + 1, ey),
+                  (rx, ey), (rx + 1, ey - 1), (rx + 2, ey - 1)], ink)
+        face.put([(mx, my), (mx + 1, my)], ink)
+    elif look == "done":
+        for x in (lx, rx):
+            face.put([(x - 1, ey + 2), (x, ey + 1), (x + 1, ey + 1),
+                      (x + 2, ey + 2)], ink)
+        face.put([(mx - 2, my - 1), (mx - 1, my), (mx, my), (mx + 1, my),
+                  (mx + 2, my), (mx + 3, my - 1), (mx, my + 1),
+                  (mx + 1, my + 1)], ink)
+    else:
+        for x in (lx, rx):
+            face.fill(x, ey, x + 1, ey + 2, ink)
+            face.put([(x, ey)], shine)
+        face.put([(lx - 1, ey - 2), (lx, ey - 3), (lx + 1, ey - 3),
+                  (rx, ey - 3), (rx + 1, ey - 3), (rx + 2, ey - 2)], ink)
+        face.fill(mx, my, mx + 1, my + 1, ink)
+    if blush:
+        face.put([(lx - 1, ey + 4), (lx, ey + 4), (rx + 1, ey + 4),
+                  (rx + 2, ey + 4)], blush)
+
+
+def _character(under, over, face, turn=None, **needle):
+    layers = {"under": under, "over": over, "size": BIG}
+    if turn is not None:
+        layers["turn"] = turn
+    layers.update(needle)
+    return _with_face(layers, face)
+
+
+# Cardinal: a classic four point rose whose points are its hat, arms and
+# feet; it juggles the letters N, E, S and W around itself.
+
+def _cardinal_letters(canvas, heading, look):
+    north = _north_cue(look, "y", "n", "r")
+    for i, glyph in enumerate("NESW"):
+        x, y = _polar(C, C, heading + 90 * i, 13.4)
+        width = len(GLYPHS[glyph][0])
+        _letter(canvas, glyph, int(round(x - width / 2)), int(round(y - 2.5)),
+                north if glyph == "N" else "w")
+
+
+CARDINAL_TURN = _per_look(_cardinal_letters)
+
+
+@lru_cache(maxsize=None)
+def _char_cardinal(look):
+    """Cardinal: a classic two-tone four point rose as a body, the red north
+    point its hat, the east and west points its arms and the south point its
+    leg, with the letters N, E, S and W circling it. Working: it juggles the
+    letters round. Done: the letters settle with a gold N and both arms go
+    up. Waiting: one arm waves."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    arms = {"working": (90, 270), "done": (50, 310),
+            "waiting": (90, 300)}[look]
+    _rose_points(under, C, C, 0, [
+        (180, 10.0, 4.2, 45, "m", "i"), (arms[0], 10.0, 4.2, 45, "m", "i"),
+        (arms[1], 10.0, 4.2, 45, "m", "i"), (0, 10.4, 4.2, 45, "r", "n")])
+    under.fill(12, 25, 14, 26, "i")
+    under.fill(17, 25, 19, 26, "i")
+    over.disk(C, C + 0.5, 4.9, "o")
+    over.disk(C, C + 0.5, 4.1, "c")
+    _face(face, look, 12, 18, 14, 19)
+    return _character(under, over, face, CARDINAL_TURN[look], hub=(C, C))
+
+
+# Navigator: an eight point chart rose who holds a small compass and
+# studies its needle.
+
+@lru_cache(maxsize=None)
+def _char_navigator(look):
+    """Navigator: an eight point chart rose with a gold ring and a face, who
+    holds a small compass in both hands. Working: it looks down at the
+    spinning needle. Done: the needle points north, the rose's north point
+    turns gold and it hops. Waiting: it looks up at you while the needle
+    wobbles."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    cy = 12.0
+    _ring(under, C, cy, 7.6, 8.6, "Y")
+    north = _north_cue(look, "y", "r", "w")
+    _rose_points(under, C, cy, 0, _star((11.6, 4.2, "w", "z", north, "z"),
+                                        (10.0, 3.4, "y", "Y")))
+    under.disk(C, cy, 5.6, "o")
+    under.disk(C, cy, 4.8, "c")
+    under.disk(C, 24, 6.0, "o")
+    under.disk(C, 24, 5.0, "w")
+    under.put([(15, 19), (16, 19)], "r")
+    under.fill(8, 23, 10, 25, "c")
+    under.fill(21, 23, 23, 25, "c")
+    under.put([(8, 23), (23, 23)], "o")
+    under.fill(11, 30, 13, 31, "z")
+    under.fill(18, 30, 20, 31, "z")
+    over.disk(C, 24, 1.0, "o")
+    _face(face, look, 12, 18, 10, 15)
+    if look == "working":
+        face.put([(12, 11), (13, 11), (18, 11), (19, 11)], ".")
+    layers = _character(under, over, face, hub=(C, 24.0), fwd=4.4,
+                        back=2.6, half_width=0.7, tail="z")
+    return _hop(layers, 2, (10, 21, 31, "d")) if look == "done" else layers
+
+
+# Skipper: a sixteen point mariner's rose as a ship's wheel, steered by
+# two hands, under a sailor cap.
+
+def _skipper_rose(canvas, heading, look):
+    _rose_points(canvas, C, 16.0, heading, _star(
+        (10.6, 4.0, "m", "i", "r", "n"), (8.6, 3.4, "m", "i"),
+        (7.0, 2.8, "c", "z"), spreads=(22.5, 22.5, 11.25)))
+
+
+SKIPPER_TURN = _per_look(_skipper_rose)
+
+
+@lru_cache(maxsize=None)
+def _char_skipper(look):
+    """Skipper: a sixteen point nautical rose inside a blue ring like a
+    ship's wheel, a face in the middle, a sailor cap whose pompom is the
+    north marker, hands on the ring and two feet. Working: it steers, the
+    rose turning behind the face. Done: the red point meets the pompom,
+    which lights gold, and it hops. Waiting: one hand lets go to wave."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    _ring(under, C, 16.0, 11.0, 12.2, "i")
+    over.disk(C, 16.0, 5.6, "o")
+    over.disk(C, 16.0, 4.8, "c")
+    over.fill(11, 3, 20, 4, "w")
+    over.fill(10, 5, 21, 5, "i")
+    over.fill(14, 1, 17, 2, _north_cue(look, "y", "n", "m"))
+    hands = [(2, 15), (28, 15)] if look != "waiting" else [(0, 8), (28, 15)]
+    for x, y in hands:
+        over.fill(x, y, x + 1, y + 2, "c")
+        over.put([(x, y)], "o")
+    under.fill(11, 29, 13, 30, "i")
+    under.fill(18, 29, 20, 30, "i")
+    _face(face, look, 12, 18, 14, 19)
+    layers = _character(under, over, face, SKIPPER_TURN[look],
+                        hub=(C, 16.0))
+    return _hop(layers, 1, (10, 21, 31, "d")) if look == "done" else layers
+
+
+# Fleur: a gold rose with a red fleur-de-lis crown and a twirling skirt of
+# blue points.
+
+def _fleur_skirt(canvas, heading, look):
+    _rose_points(canvas, C, 17.0, heading, [
+        (45 + 90 * i, 12.0, 4.2, 45, "m", "i") for i in range(4)] + [
+        (0, 15.0, 3.0, 30, "r", "n")])
+
+
+FLEUR_TURN = _per_look(_fleur_skirt)
+
+
+@lru_cache(maxsize=None)
+def _char_fleur(look):
+    """Fleur: a gold rose whose north is a red fleur-de-lis worn as a crown,
+    the east and west points her arms and the south point her gown, with a
+    skirt of blue points and one red point behind. Working: she twirls the
+    skirt round. Done: the red point stops behind the crown, the crown
+    glints, both arms rise and she hops. Waiting: the skirt sways
+    and she looks up with lifted brows."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    arms = (90, 270) if look != "done" else (60, 300)
+    _rose_points(over, C, 17.0, 0, [
+        (180, 13.5, 4.4, 45, "y", "Y"), (arms[0], 11.5, 4.0, 45, "y", "Y"),
+        (arms[1], 11.5, 4.0, 45, "y", "Y")])
+    crown = Canvas(BIG)
+    _fleur(crown, 0, "n", "r")
+    for x, y in crown.painted():
+        if y <= 10:
+            over.rows[y][x] = crown.get(x, y)
+    over.disk(C, 17.0, 5.6, "Y")
+    over.disk(C, 17.0, 4.8, "c")
+    _face(face, look, 12, 18, 15, 20)
+    if look == "done":
+        _glint(over, 21, 2)
+    layers = _character(under, over, face, FLEUR_TURN[look], hub=(C, 17.0))
+    return _hop(layers, 1, (11, 20, 31, "d")) if look == "done" else layers
+
+
+# Bezel: a round bearing compass whose degree ring turns; the face is on the
+# dial, over a pale four point rose.
+
+def _bezel_ring(canvas, heading, look):
+    _ring(canvas, C, 17.0, 11.4, 13.6, "i")
+    for i in range(24):
+        angle = heading + 15 * i
+        if i == 0:
+            _ray(canvas, C, 17.0, angle, 11.0, 13.4, "n")
+        elif i % 6 == 0:
+            _ray(canvas, C, 17.0, angle, 11.4, 13.4, "w")
+        else:
+            _ray(canvas, C, 17.0, angle, 12.4, 13.4, "m")
+
+
+BEZEL_TURN = _per_look(_bezel_ring)
+
+
+@lru_cache(maxsize=None)
+def _char_bezel(look):
+    """Bezel: a bearing compass with a degree ring, a pale four point rose on
+    its dial and a face over the rose, a marker on top and small feet.
+    Working: it turns its ring tick by tick with a focused look. Done: the
+    red tick meets the marker, which lights gold, and it hops. Waiting: a
+    hand comes up to wave."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    under.disk(C, 17.0, 11.4, "c")
+    _rose_points(under, C, 17.0, 0, _star((10.6, 2.8, "m", "x", "r", "n")))
+    under.fill(10, 30, 13, 31, "i")
+    under.fill(18, 30, 21, 31, "i")
+    over.fill(14, 1, 17, 2, _north_cue(look, "y", "n", "m"))
+    if look == "waiting":
+        over.fill(0, 10, 1, 12, "i")
+        over.put([(1, 13), (2, 14)], "i")
+    face_disc = Canvas(BIG)
+    face_disc.disk(C, 17.0, 5.0, "c")
+    for x, y in face_disc.painted():
+        over.rows[y][x] = "c"
+    _face(face, look, 12, 18, 15, 20)
+    layers = _character(under, over, face, BEZEL_TURN[look], hub=(C, 17.0))
+    return _hop(layers, 1, (10, 21, 31, "d")) if look == "done" else layers
+
+
+# Sage: an old map rose on a torn piece of parchment, with round spectacles
+# and a moustache; the rose on its belly turns.
+
+def _sage_rose(canvas, heading, look):
+    _rose_points(canvas, C, 21.0, heading, _star(
+        (6.8, 2.2, "q", "Q", "R", "Q"), (4.6, 1.7, "q", "Q")))
+
+
+SAGE_TURN = _per_look(_sage_rose)
+
+SAGE_EDGE = (14.6, 12.0, 13.2, 11.4, 13.8, 11.8, 14.2, 11.2, 13.6, 11.6, 13.0,
+             12.2)
+
+
+@lru_cache(maxsize=None)
+def _char_sage(look):
+    """Sage: an antique map rose drawn in sepia on a torn piece of parchment,
+    the parchment its body, with round spectacles, a brown moustache and
+    two ink feet. Working: it peers down at the rose turning on its belly.
+    Done: the rose points north, the torn edge warms to red and it hops.
+    Waiting: the brows rise over the spectacles."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    _fill_polygon(under, [_polar(C, 16.5, 30 * i, r)
+                          for i, r in enumerate(SAGE_EDGE)], "P")
+    _outline_of(under.painted(), _north_cue(look, "R", "Q", "q"), under)
+    _ring(under, C, 21.0, 7.4, 7.9, "q")
+    for x in (10, 18):
+        over.put([(x - 1, y) for y in range(8, 12)] +
+                 [(x + 4, y) for y in range(8, 12)] +
+                 [(x + i, 7) for i in range(4)] +
+                 [(x + i, 12) for i in range(4)], "Q")
+    over.put([(14, 9), (15, 9), (16, 9), (17, 9)], "Q")
+    over.put([(12, 14), (13, 14), (14, 13), (15, 13), (16, 13), (17, 13),
+              (18, 14), (19, 14)], "Q")
+    under.fill(11, 30, 13, 31, "Q")
+    under.fill(18, 30, 20, 31, "Q")
+    if look == "waiting":
+        face.put([(10, 5), (11, 4), (12, 4), (19, 4), (20, 4), (21, 5)], "Q")
+    for x in (11, 19):
+        if look == "done":
+            face.put([(x - 1, 10), (x, 9), (x + 1, 9), (x + 2, 10)], "Q")
+        elif look == "working":
+            face.fill(x, 10, x + 1, 10, "Q")
+        else:
+            face.fill(x, 8, x + 1, 10, "Q")
+    if look == "done":
+        face.put([(13, 15), (14, 16), (15, 16), (16, 16), (17, 16),
+                  (18, 15)], "Q")
+    elif look == "working":
+        face.put([(15, 15), (16, 15)], "Q")
+    else:
+        face.fill(15, 15, 16, 16, "Q")
+    layers = _character(under, over, face, SAGE_TURN[look], hub=(C, 21.0),
+                        mark="P")
+    return _hop(layers, 1, (11, 20, 31, "q")) if look == "done" else layers
+
+
+# Brassy: an engraved brass pocket compass with a face above its needle.
+
+@lru_cache(maxsize=None)
+def _char_brassy(look):
+    """Brassy: an engraved brass compass with a polished rim, a bow on top,
+    an engraved rose, hands on its rim and small feet; the eyes sit above
+    the blued steel needle and the mouth below it. Working: the needle spins
+    under a focused frown. Done: the needle points north, the rim glints and
+    it hops. Waiting: the centre pin turns red and it looks at you."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    cy = 17.0
+    under.disk(C, 2.6, 2.6, "a")
+    under.disk(C, 2.6, 1.3, ".")
+    under.fill(15, 4, 16, 5, "A")
+    under.disk(C, cy, 12.4, "a")
+    under.shade(C, cy, 11.0, 12.4, "A", bias=4.0)
+    under.put([(x, y) for x, y in under.cells()
+               if 11.0 < math.hypot(x + 0.5 - C, y + 0.5 - cy) <= 12.4
+               and (x + 0.5 - C) + (y + 0.5 - cy) < -8], "H")
+    _ring(under, C, cy, 10.4, 11.0, "E")
+    rose = Canvas(BIG)
+    _rose_points(rose, C, 19.0, 0, _star((7.0, 2.2, "H", "A", "H", "A"),
+                                         (4.6, 1.6, "H", "A")))
+    for x, y in rose.painted():
+        under.rows[y][x] = rose.get(x, y)
+    under.fill(9, 29, 12, 30, "A")
+    under.fill(19, 29, 22, 30, "A")
+    for x in (2, 28):
+        under.fill(x, 18, x + 1, 20, "A")
+    over.disk(C, 19.0, 1.4, "n" if look == "waiting" else "E")
+    _face(face, look, 10, 20, 10, 26, ink="E", shine="H")
+    if look == "done":
+        _glint(over, 8, 8, "w")
+    layers = _character(under, over, face, hub=(C, 19.0), fwd=5.6, back=3.4,
+                        half_width=0.9, tip="u", tail="E")
+    return _hop(layers, 1, (9, 22, 31, "d")) if look == "done" else layers
+
+
+# Dot: the location dot of a map app, with a heading beam that turns.
+
+def _dot_beam(canvas, heading, look):
+    _fill_polygon(canvas, [_polar(C, 18.0, heading + 28, 9.0),
+                           _polar(C, 18.0, heading + 14, 14.4),
+                           _polar(C, 18.0, heading, 15.0),
+                           _polar(C, 18.0, heading - 14, 14.4),
+                           _polar(C, 18.0, heading - 28, 9.0)], "b")
+
+
+DOT_TURN = _per_look(_dot_beam)
+
+
+@lru_cache(maxsize=None)
+def _char_dot(look):
+    """Dot: the blue location dot of a map app with a white rim, a face and
+    a pale blue heading beam. Working: the beam sweeps round. Done: the beam
+    points north, the rim turns gold and it hops. Waiting: the beam sways
+    and it looks at you."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    over.disk(C, 18.0, 9.6, _north_cue(look, "y", "w", "w"))
+    over.disk(C, 18.0, 8.0, "u")
+    over.fill(12, 28, 14, 28, "u")
+    over.fill(17, 28, 19, 28, "u")
+    _face(face, look, 12, 18, 16, 21, ink="w", shine="u", blush=None)
+    layers = _character(under, over, face, DOT_TURN[look], hub=(C, 18.0))
+    return _hop(layers, 2, (11, 20, 31, "d")) if look == "done" else layers
+
+
+# Twirl: the little sixteen pixel rose with a tiny face; the whole rose
+# twirls behind it.
+
+def _twirl_rose(canvas, heading, look):
+    _rose_points(canvas, 8.0, 8.0, heading, _star(
+        (7.6, 2.6, "m", "i", "r", "n"), (5.0, 2.0, "c", "z")))
+
+
+TWIRL_TURN = _per_look(_twirl_rose, GRID)
+
+
+@lru_cache(maxsize=None)
+def _char_twirl(look):
+    """Twirl: the little eight point rose on 16 by 16 with a tiny cream face.
+    Working: the rose twirls behind the face, the eyes set on the work.
+    Done: it stops at north, smiles and hops. Waiting: it sways and looks up
+    with wide eyes."""
+    over, face = Canvas(), Canvas()
+    over.disk(8, 8, 3.4, "c")
+    if look == "done":
+        face.put([(5, 8), (6, 7), (9, 7), (10, 8)], "o")
+        face.put([(6, 9), (7, 10), (8, 10), (9, 9)], "o")
+    elif look == "working":
+        face.put([(6, 8), (9, 8), (7, 10), (8, 10)], "o")
+    else:
+        face.put([(6, 7), (6, 8), (9, 7), (9, 8), (7, 10), (8, 10)], "o")
+        face.put([(5, 6), (10, 6)], "o")
+    layers = {"under": Canvas(), "over": over, "turn": TWIRL_TURN[look]}
+    _with_face(layers, face)
+    return _hop(layers, 1, (6, 9, 15, "d")) if look == "done" else layers
+
+
+# Zephyr: a wind cloud from the corner of an old map, blowing a small rose
+# round.
+
+def _zephyr_rose(canvas, heading, look):
+    _rose_points(canvas, 23.0, 23.0, heading, _star(
+        (7.6, 2.4, "m", "i", "r", "n"), (5.0, 1.8, "y", "Y")))
+
+
+ZEPHYR_TURN = _per_look(_zephyr_rose)
+
+
+@lru_cache(maxsize=None)
+def _char_zephyr(look):
+    """Zephyr: a puffy wind cloud like the wind heads on old maps, with
+    puffed cheeks, blowing at a small rose beside it. Working: it blows and
+    the rose spins. Done: the rose points north, the cloud smiles and they
+    hop. Waiting: it stops to look at you with lifted brows."""
+    under, over, face = Canvas(BIG), Canvas(BIG), Canvas(BIG)
+    for cx, cy, rx, ry in ((12, 15, 9.0, 6.4), (8, 12, 4.6, 4.2),
+                           (15, 10, 5.4, 4.6), (6, 18, 4.0, 3.4),
+                           (17, 19, 4.6, 3.6)):
+        under.ellipse(cx, cy, rx, ry, "w")
+    under.outline("m")
+    _face(face, look, 8, 14, 12, 18, blush=None)
+    face.put([(6, 17), (7, 17)], "p")
+    if look == "working":
+        mouth = [(x, y) for x, y in face.painted() if y >= 18]
+        face.put(mouth, ".")
+        face.put([(13, 18), (13, 19), (12, 17), (12, 20), (11, 18),
+                  (11, 19)], "o")
+        face.put([(14, 17), (15, 17)], "p")
+        under.put([(18, 18), (19, 19), (20, 19), (21, 20), (16, 21),
+                   (17, 22)], "b")
+    layers = _character(under, over, face, ZEPHYR_TURN[look],
+                        hub=(23.0, 23.0))
+    return _hop(layers, 1, (17, 29, 31, "d")) if look == "done" else layers
+
+
 VARIANTS = {
     "pocket": {"name": "Pocket", "short": "Pocket", "draw": _pocket},
     "hiker": {"name": "Hiker", "short": "Hiker", "draw": _hiker},
@@ -1330,6 +1801,21 @@ VARIANTS = {
                     "draw": _rose_little},
     "rose_face": {"name": "Rose Face", "short": "Rose-Face",
                   "draw": _rose_face},
+    "char_cardinal": {"name": "Cardinal", "short": "Cardinal",
+                      "draw": _char_cardinal},
+    "char_navigator": {"name": "Navigator", "short": "Navigator",
+                       "draw": _char_navigator},
+    "char_skipper": {"name": "Skipper", "short": "Skipper",
+                     "draw": _char_skipper},
+    "char_fleur": {"name": "Fleur", "short": "Fleur", "draw": _char_fleur},
+    "char_bezel": {"name": "Bezel", "short": "Bezel", "draw": _char_bezel},
+    "char_sage": {"name": "Sage", "short": "Sage", "draw": _char_sage},
+    "char_brassy": {"name": "Brassy", "short": "Brassy",
+                    "draw": _char_brassy},
+    "char_dot": {"name": "Dot", "short": "Dot", "draw": _char_dot},
+    "char_twirl": {"name": "Twirl", "short": "Twirl", "draw": _char_twirl},
+    "char_zephyr": {"name": "Zephyr", "short": "Zephyr",
+                    "draw": _char_zephyr},
 }
 # The four designs, then the Hiker with its four other faces.
 VARIANT_ORDER = ("pocket", "hiker", "hub", "walker")
@@ -1349,6 +1835,10 @@ MORE_ORDER = ("explorer", "sprout", "watch", "pin", "retro", "rose", "slime",
 ROSE_ORDER = ("rose_classic", "rose_eight", "rose_mariner", "rose_fleur",
               "rose_bearing", "rose_antique", "rose_brass", "rose_app",
               "rose_little", "rose_face")
+# The compass roses as characters, each from one rose style.
+CHARACTER_ORDER = ("char_cardinal", "char_navigator", "char_skipper",
+                   "char_fleur", "char_bezel", "char_sage", "char_brassy",
+                   "char_dot", "char_twirl", "char_zephyr")
 
 
 LAYER_DEFAULTS = {"size": GRID, "hub": (HUB, HUB), "half_width": 0.55,
@@ -1570,7 +2060,7 @@ def choice_picture(order=None):
     """The done look of each variant in `order` (every variant when None) at
     6x, in rows of five."""
     if order is None:
-        order = (ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
+        order = (CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
                  + MORE_ORDER)
     cell, row_h, per_row = 150, 150, 5
     width = cell * per_row
@@ -1699,8 +2189,8 @@ def preview_page():
     1x (one screen pixel for each grid pixel), 4x and 8x, on the page's dark
     colours."""
     rows = []
-    for variant in (ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
-                    + MORE_ORDER):
+    for variant in (CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER
+                    + CHIBI_ORDER + MORE_ORDER):
         cells = []
         size = grid_size(variant)
         for look in LOOKS:
@@ -1727,8 +2217,108 @@ def preview_page():
 # ----- the record and the cards
 
 OVERVIEW = ("You decide which compass character Compass uses on the "
-            "review pages: a compass rose as drawn on maps and charts, or "
-            "one of the earlier compasses with a face.")
+            "review pages: a map compass rose turned into a character with "
+            "a face, or one of the plain roses and earlier designs.")
+
+CHARACTER_LINES = [
+    "Ten characters, each made from one compass rose style, so the rose "
+    "stays what you see first: rose points become a hat, arms, a gown or "
+    "feet, and a face sits in the middle or above the needle.",
+    "Working: the character is busy and focused: it turns its rose, ring, "
+    "letters or needle with half closed eyes under a frown.",
+    "Done: the rose or needle points north, the face smiles with closed "
+    "eyes, a north cue lights up and most of them hop with a shadow below. "
+    "Waiting on you: it looks out at you with wide eyes and lifted brows, "
+    "the rose wobbles, some wave a hand and the exclamation mark blinks.",
+]
+
+CHARACTER_SECTIONS = {
+    "char_cardinal": [
+        "From Classic: a two-tone four point rose whose red north point is "
+        "a hat, east and west points arms and south point a leg.",
+        "Personality: a show-off juggler. Working: it juggles the letters "
+        "N, E, S and W round itself.",
+        "Done: the letters settle with a gold N and both arms go up. "
+        "Waiting: one arm waves.",
+    ],
+    "char_navigator": [
+        "From Eight Winds: an eight point chart rose in a gold ring with a "
+        "face, holding a small compass in both hands.",
+        "Personality: a careful student. Working: it looks down at the "
+        "spinning needle of its compass.",
+        "Done: the needle points north, the north point turns gold and it "
+        "hops. Waiting: it looks up at you.",
+    ],
+    "char_skipper": [
+        "From Mariner: a sixteen point rose inside a blue ring like a ship's "
+        "wheel, under a sailor cap whose pompom is the north marker.",
+        "Personality: a brave sailor. Working: it steers, the rose turning "
+        "behind its face.",
+        "Done: the red point meets the pompom, which lights gold, and it "
+        "hops. Waiting: one hand lets go to wave.",
+    ],
+    "char_fleur": [
+        "From Fleur: a gold rose whose red fleur-de-lis north is a crown; "
+        "the east and west points are arms, the south point a gown.",
+        "Personality: graceful and a little royal. Working: she twirls a "
+        "skirt of blue points behind her.",
+        "Done: the crown glints, both arms rise and she hops. Waiting: the "
+        "skirt sways and she looks up.",
+    ],
+    "char_bezel": [
+        "From Bearing: a round bearing compass with a ring of degree ticks, "
+        "a pale rose on its dial and a big face over the rose.",
+        "Personality: precise. Working: it turns its ring with a focused "
+        "frown.",
+        "Done: the red tick meets the marker on top, which lights gold, and "
+        "it hops. Waiting: a hand comes up to wave.",
+    ],
+    "char_sage": [
+        "From Antique: a torn piece of parchment with a sepia rose on its "
+        "belly, round spectacles and a brown moustache.",
+        "Personality: an old, wise map. Working: it peers down at the rose "
+        "on its belly.",
+        "Done: the rose points north, the torn edge warms to red and it "
+        "hops. Waiting: the brows rise over the spectacles.",
+    ],
+    "char_brassy": [
+        "From Brass: an engraved brass compass with a polished rim, a bow on "
+        "top, hands on its rim and small feet.",
+        "Personality: sturdy and proud. Working: the blued needle spins "
+        "between its eyes and mouth.",
+        "Done: the needle points north, the rim glints and it hops. "
+        "Waiting: the centre pin turns red.",
+    ],
+    "char_dot": [
+        "From Map App: the blue location dot of a map app with a white rim, "
+        "a face and a pale blue heading beam.",
+        "Personality: friendly and modern. Working: the beam sweeps round.",
+        "Done: the beam points north, the rim turns gold and it hops. "
+        "Waiting: the beam sways and it looks at you.",
+    ],
+    "char_twirl": [
+        "From Little Rose: the eight point rose on 16 by 16 with a tiny "
+        "cream face, for the smallest places.",
+        "Personality: small and full of energy. Working: the whole rose "
+        "twirls behind its face.",
+        "Done: it stops at north, smiles and hops. Waiting: it sways and "
+        "looks up with wide eyes.",
+    ],
+    "char_zephyr": [
+        "New: a puffy wind cloud like the wind heads in the corners of old "
+        "maps, blowing at a small rose beside it.",
+        "Personality: playful. Working: it puffs its cheeks and blows, and "
+        "the rose spins.",
+        "Done: the rose points north, the cloud smiles and they hop. "
+        "Waiting: it stops blowing to look at you.",
+    ],
+}
+
+CHARACTER_CHOICE_NOTE = ("Bezel is the character to pick: its round outline "
+                         "and big face read at 16 px, and the ring of ticks "
+                         "with a red north tick says compass at a glance.")
+
+CHARACTER_RECOMMENDED = "Bezel"
 
 SECTIONS = {
     "pocket": [
@@ -2018,8 +2608,7 @@ def record_text(commit="", branch=""):
     """The page's Markdown record and the lines each card cites."""
     lines = [
         "---",
-        'title: "Compass character: map compass roses and pixel-art '
-        'designs"',
+        'title: "Compass character: compass rose characters"',
         "type: research",
         "status: draft",
         "confidence: low",
@@ -2028,8 +2617,8 @@ def record_text(commit="", branch=""):
         "prototype]",
         "created: %s" % TODAY,
         "updated: %s" % UPDATED,
-        'summary: "Ten pixel-art compass roses in the style of maps and '
-        'nautical charts, plus the earlier compass characters, each with a '
+        'summary: "Ten pixel-art characters made from map compass rose '
+        'styles, plus the plain roses and earlier designs, each with a '
         'working, a done and a waiting look drawn in plain SVG animation; '
         'you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
@@ -2037,7 +2626,7 @@ def record_text(commit="", branch=""):
         'author: "builder agent"',
         "---",
         "",
-        "# Compass character: map compass roses and pixel-art designs",
+        "# Compass character: compass rose characters",
         "",
     ]
     cites = {}
@@ -2049,6 +2638,17 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in LOOK_LINES]
     cites["looks"] = "%d-%d" % (len(lines) - 2, len(lines))
     lines.append("")
+    lines.append("## Rose characters")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in CHARACTER_LINES]
+    cites["characters"] = "%d-%d" % (first, len(lines))
+    lines.append("")
+    for key in CHARACTER_ORDER:
+        lines.append("### %s" % VARIANTS[key]["name"])
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in CHARACTER_SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
     lines.append("## Compass roses")
     first = len(lines) + 1
     lines += ["- %s" % line for line in ROSE_LINES]
@@ -2092,6 +2692,7 @@ def record_text(commit="", branch=""):
     question = [
         "## Question",
         "- Which character should Compass use on the review pages?",
+        "- %s" % CHARACTER_CHOICE_NOTE,
         "- %s" % ROSE_CHOICE_NOTE,
         "- Hub keeps its face clear at the smallest size, because the needle "
         "sits behind the face and a bare point shows around it.",
@@ -2188,38 +2789,65 @@ ROSE_FOUND = {
 WHY_ROSE = "A map rose says compass at a glance, and its motion says state."
 
 
+CHARACTER_HEADLINES = {
+    "char_cardinal": "Cardinal is a classic rose that juggles the letters N, "
+                     "E, S and W.",
+    "char_navigator": "Navigator is an eight point rose studying the compass "
+                      "in its hands.",
+    "char_skipper": "Skipper is a mariner's rose steering itself like a "
+                    "ship's wheel.",
+    "char_fleur": "Fleur is a gold rose wearing her fleur-de-lis as a "
+                  "crown.",
+    "char_bezel": "Bezel is a bearing compass with a big face and a turning "
+                  "ring.",
+    "char_sage": "Sage is an old parchment map with spectacles and a "
+                 "moustache.",
+    "char_brassy": "Brassy is a proud brass compass with a needle under its "
+                   "eyes.",
+    "char_dot": "Dot is a map app's location dot with a heading beam.",
+    "char_twirl": "Twirl is the little 16 pixel rose that twirls behind its "
+                  "face.",
+    "char_zephyr": "Zephyr is an old map's wind cloud blowing a rose round.",
+}
+
+WHY_CHARACTER = "The face shows Compass's state."
+
+
 def cards(cites):
     out = [{
         "id": "c-overview", "part": "overview",
-        "headline": "You decide which compass rose the review pages use.",
-        "picture": gallery_picture(ROSE_ORDER, "roses",
-                                   "Ten compass rose designs"),
+        "headline": "You decide which compass rose character the review "
+                    "pages use.",
+        "picture": gallery_picture(CHARACTER_ORDER, "characters",
+                                   "Ten compass rose characters"),
         "text": [
-            "Each design is a compass rose as drawn on maps and charts.",
-            "Working: the rose or a needle over it turns. Done: it points "
-            "north and a north cue lights up. Waiting: it wobbles, the north "
-            "cue turns red and an exclamation mark blinks.",
+            "Each character is a map compass rose with a face and a "
+            "personality.",
+            "Working: busy and focused, it turns its rose or needle. Done: "
+            "it points north, smiles and hops. Waiting: it looks at you with "
+            "lifted brows and the exclamation mark blinks.",
             "The pictures move with plain animation, no script.",
         ],
         "lines": cites["overview"],
     }]
-    for key in ROSE_ORDER:
+    for key in CHARACTER_ORDER:
         size = grid_size(key)
+        found = CHARACTER_SECTIONS[key]
         out.append(_finding(
-            "c-%s" % key.replace("_", "-"), ROSE_HEADLINES[key],
+            "c-%s" % key.replace("_", "-"), CHARACTER_HEADLINES[key],
             variant_picture(key),
-            "Drew %s on a %d by %d grid in three looks." % (
-                VARIANTS[key]["name"], size, size),
-            ROSE_FOUND[key], WHY_ROSE, cites[key]))
+            "Drew it on %d by %d pixels." % (size, size),
+            " ".join(found[1:]), WHY_CHARACTER, cites[key]))
     out.append({
         "id": "q-choice", "part": "question",
-        "headline": "Which compass rose should Compass use on the review "
+        "headline": "Which character should Compass use on the review "
                     "pages?",
-        "picture": choice_picture(ROSE_ORDER),
-        "choices": [VARIANTS[key]["short"] for key in ROSE_ORDER] + ["None"],
-        "recommended": ROSE_RECOMMENDED,
-        "text": [ROSE_CHOICE_NOTE,
-                 "The earlier designs stay in the record.",
+        "picture": choice_picture(CHARACTER_ORDER),
+        "choices": [VARIANTS[key]["short"] for key in CHARACTER_ORDER] + [
+            "None"],
+        "recommended": CHARACTER_RECOMMENDED,
+        "text": [CHARACTER_CHOICE_NOTE,
+                 "The plain roses and earlier designs stay in the record.",
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
     })

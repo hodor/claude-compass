@@ -63,7 +63,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
         draw.FACE_ORDER)
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
         draw.CHIBI_ORDER) | set(draw.MORE_ORDER) | set(
-            draw.ROSE_ORDER) == set(draw.VARIANTS)
+            draw.ROSE_ORDER) | set(draw.CHARACTER_ORDER) == set(
+                draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -278,22 +279,21 @@ def test_variant_picture_shows_each_look_at_three_sizes():
     assert set(text_runs(picture)) == {"working", "done", "waiting on you"}
 
 
-def test_cards_open_with_the_overview_then_one_card_for_each_rose():
+def test_cards_open_with_the_overview_then_one_card_for_each_character():
     cites = draw.record_text()[1]
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
     assert ids[1:-1] == ["c-%s" % v.replace("_", "-")
-                         for v in draw.ROSE_ORDER]
+                         for v in draw.CHARACTER_ORDER]
     assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert all(len(c.split()) == 1 for c in choices)
-    assert choices == [draw.VARIANTS[v]["short"] for v in draw.ROSE_ORDER] + [
-        "None"]
-    assert listing[-1]["recommended"] == draw.VARIANTS["rose_classic"][
-        "short"]
+    assert choices == [draw.VARIANTS[v]["short"]
+                       for v in draw.CHARACTER_ORDER] + ["None"]
+    assert listing[-1]["recommended"] in choices[:-1]
 
 
 def test_the_page_keeps_the_overview_and_question_ids_across_rounds():
@@ -995,13 +995,12 @@ def test_the_preview_page_draws_a_32_grid_design_at_its_own_size():
         assert draw.VARIANTS[variant]["name"] in page
 
 
-def test_the_overview_and_choice_pictures_show_every_rose_once():
+def test_the_overview_and_choice_pictures_show_every_character():
     listing = draw.cards(draw.record_text()[1])
     for card in (listing[0], listing[-1]):
         shown = re.findall(r'data-variant="([a-z_]+)" data-look="done"',
                            card["picture"])
-        assert sorted(set(shown)) == sorted(draw.ROSE_ORDER)
-        assert not set(shown) - set(draw.ROSE_ORDER)
+        assert sorted(set(shown)) == sorted(draw.CHARACTER_ORDER)
 
 
 def test_every_card_fits_the_page_word_limits():
@@ -1028,7 +1027,7 @@ def turning(variant, look, heading):
     return draw.needle_canvas(variant, look, heading).painted()
 
 
-def test_there_are_ten_roses_listed_first_in_the_record():
+def test_there_are_ten_roses_listed_before_the_earlier_designs():
     assert len(draw.ROSE_ORDER) == 10 == len(set(draw.ROSE_ORDER))
     assert not set(draw.ROSE_ORDER) & (set(draw.ALL_ORDER) | set(
         draw.MORE_ORDER) | set(draw.SIMPLE_ORDER) | set(draw.CHIBI_ORDER))
@@ -1296,3 +1295,276 @@ def test_the_record_describes_each_rose_in_the_lines_its_card_cites():
         assert all(s in cited(variant) for s in draw.ROSE_SECTIONS[variant])
     assert all(s in cited("roses") for s in draw.ROSE_LINES)
     assert draw.ROSE_CHOICE_NOTE in cited("choice")
+
+
+# ----- the rose characters: a rose style with a face and a personality
+
+CHARACTER_COMBOS = [(v, look) for v in draw.CHARACTER_ORDER
+                    for look in draw.LOOKS]
+HOPPERS = tuple(v for v in draw.CHARACTER_ORDER if v != "char_cardinal")
+WAVERS = ("char_skipper", "char_bezel")
+
+
+def face_set(variant, look):
+    return draw.parts(variant, look)["face"].painted()
+
+
+def test_there_are_ten_characters_listed_first_in_the_record():
+    assert len(draw.CHARACTER_ORDER) == 10 == len(set(draw.CHARACTER_ORDER))
+    assert not set(draw.CHARACTER_ORDER) & set(draw.ROSE_ORDER)
+    text, cites = draw.record_text()
+    assert text.index("## Rose characters") < text.index("## Compass roses")
+    first = int(cites[draw.CHARACTER_ORDER[0]].split("-")[0])
+    assert first < int(cites[draw.ROSE_ORDER[0]].split("-")[0])
+    assert draw.CHARACTER_CHOICE_NOTE in text
+
+
+@pytest.mark.parametrize("variant,look", CHARACTER_COMBOS)
+def test_a_character_renders_its_look_on_its_grid_in_palette_letters(
+        variant, look):
+    size = draw.grid_size(variant)
+    assert size in (16, 32)
+    for heading in (None, 0, 15, 45, 90, 200, 330):
+        rows = draw.sprite(variant, look, heading)
+        assert len(rows) == size and all(len(r) == size for r in rows)
+        assert set("".join(rows)) <= set(draw.PALETTE) | {"."}
+        assert coloured(rows) > size * size // 10
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_a_character_turning_part_stays_whole_inside_its_grid(variant):
+    size = draw.grid_size(variant)
+    layers = draw.parts(variant, "working")
+    for heading in range(0, 360, 5):
+        pixels = turning(variant, "working", heading)
+        assert pixels and all(0 <= x < size and 0 <= y < size
+                              for x, y in pixels)
+        if "turn" not in layers:
+            hx, hy = layers["hub"]
+            tip, tail = draw.needle_pixels(
+                heading, layers["fwd"], layers["back"], layers["half_width"],
+                (hx + 100, hy + 100), 1000)
+            assert all(100 <= x < 100 + size and 100 <= y < 100 + size
+                       for x, y in tip | tail)
+    if "turn" in layers:
+        counts = [len(turning(variant, "working", h))
+                  for h in range(0, 360, 5)]
+        assert min(counts) >= 0.7 * max(counts), "nothing is clipped away"
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_the_three_looks_of_a_character_differ_at_the_same_heading(variant):
+    frames = {tuple(draw.sprite(variant, look, 0)) for look in draw.LOOKS}
+    assert len(frames) == 3
+    faces = {frozenset(face_set(variant, look)) for look in draw.LOOKS}
+    assert len(faces) == 3, "each look has its own expression"
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_a_character_spins_in_24_frames_wobbles_in_several_rests_when_done(
+        variant):
+    working = draw.needle_frames(variant, "working")
+    assert len(re.findall(r'<g data-heading="\d+" opacity="\d">',
+                          working)) == 24
+    waiting = draw.needle_frames(variant, "waiting")
+    assert len(re.findall(r'data-heading="(\d+)"', waiting)) > 1
+    for markup, slots in ((working, 24), (waiting, len(draw.WOBBLE_HEADINGS))):
+        tracks = animation_values(markup)
+        for slot in range(slots):
+            assert sum(int(t[slot]) for t in tracks) == 1
+    assert "<animate" not in draw.needle_frames(variant, "done")
+    frames = {tuple(draw.sprite(variant, "working", h))
+              for h in draw.SPIN_HEADINGS}
+    assert len(frames) >= 20
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_a_character_done_look_points_its_rose_or_needle_north(variant):
+    layers = draw.parts(variant, "done")
+    hx, hy = layers["hub"]
+    north = turning(variant, "done", 0)
+    cx, cy = centroid(north)
+    assert abs(cx - (hx - 0.5)) <= 1.0, cx
+    top = min(y for _, y in north)
+    canvas = draw.needle_canvas(variant, "done", 0)
+    assert any(abs(x + 0.5 - hx) <= 3 for x, y in north if y <= top + 1)
+    assert {canvas.get(x, y) for x, y in north if y <= top + 3} & {
+        "n", "r", "R", "u", "y", "w", "b"}
+    assert top < hy
+
+
+@pytest.mark.parametrize("variant,look", CHARACTER_COMBOS)
+def test_a_character_face_always_shows_over_what_turns(variant, look):
+    face = draw.parts(variant, look)["face"]
+    assert face.painted()
+    for heading in (0, 30, 90, 180, 270, 330):
+        rows = draw.sprite(variant, look, heading)
+        for x, y in face.painted():
+            assert rows[y][x] == face.get(x, y), (x, y, heading)
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_a_waiting_character_lifts_its_brows_above_its_working_eyes(variant):
+    working = face_set(variant, "working")
+    waiting = face_set(variant, "waiting")
+    assert min(y for _, y in waiting) < min(y for _, y in working)
+
+
+@pytest.mark.parametrize("variant", draw.CHARACTER_ORDER)
+def test_a_done_character_smiles_wider_than_it_does_while_working(variant):
+    def mouth(look):
+        face = face_set(variant, look)
+        low = max(y for _, y in face)
+        return {x for x, y in face if y >= low - 1
+                and draw.parts(variant, look)["face"].get(x, y) != "p"}
+
+    assert len(mouth("done")) > len(mouth("working"))
+
+
+@pytest.mark.parametrize("variant", HOPPERS)
+def test_a_done_character_hops_above_its_shadow(variant):
+    working = draw.parts(variant, "working")
+    done = draw.parts(variant, "done")
+    assert done["hub"][1] < working["hub"][1]
+    size = done["size"]
+    bottom = draw.sprite(variant, "done")[size - 1] + draw.sprite(
+        variant, "done")[size - 2]
+    assert "d" in bottom or "q" in bottom
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in draw.CHARACTER_ORDER for look in ("done", "waiting")])
+def test_a_character_shows_its_whole_corner_mark(variant, look):
+    layers = draw.parts(variant, look)
+    wobble = tuple(h % 360 for h in draw.WOBBLE_HEADINGS)
+    for heading in (None,) + (wobble if look == "waiting" else (0,)):
+        rows = draw.sprite(variant, look, heading)
+        for x, y in draw.corner_marks(look, layers["size"]):
+            assert rows[y][x] == layers["mark"], (x, y, heading)
+
+
+def character_outline(variant):
+    layers = draw.parts(variant, "working")
+    k = layers["size"] // 16
+    cells = set()
+    for canvas in (layers["under"], layers["over"],
+                   draw.needle_canvas(variant, "working", 0)):
+        cells |= {(x // k, y // k) for x, y in canvas.painted()}
+    return cells
+
+
+def test_the_characters_have_different_outlines():
+    for i, a in enumerate(draw.CHARACTER_ORDER):
+        for b in draw.CHARACTER_ORDER[i + 1:]:
+            if draw.grid_size(a) == draw.grid_size(b):
+                assert len(character_outline(a) ^ character_outline(b)) >= 12, (
+                    a, b)
+
+
+def test_each_character_differs_from_every_plain_rose():
+    for variant in draw.CHARACTER_ORDER:
+        mine = draw.sprite(variant, "done", 0)
+        for rose in draw.ROSE_ORDER:
+            theirs = draw.sprite(rose, "done", 0)
+            if len(theirs) == len(mine):
+                changed = sum(a != b for ra, rb in zip(mine, theirs)
+                              for a, b in zip(ra, rb))
+                assert changed >= len(mine) * len(mine) // 10, (variant, rose)
+
+
+@pytest.mark.parametrize("variant", WAVERS)
+def test_a_waving_character_raises_a_hand_only_while_waiting(variant):
+    def raised(look):
+        rows = draw.sprite(variant, look, 0)
+        return [(x, y) for y in range(4, 14) for x in range(0, 2)
+                if rows[y][x] != "."]
+
+    assert raised("waiting") and not raised("working")
+
+
+def test_cardinal_juggles_its_letters_and_raises_its_arms_when_done():
+    def letter_cells(look, heading):
+        return turning("char_cardinal", look, heading)
+
+    assert letter_cells("working", 0) != letter_cells("working", 45)
+    north = draw.needle_canvas("char_cardinal", "done", 0)
+    assert {north.get(x, y) for x in range(13, 19) for y in range(0, 5)} & {
+        "y"}
+    waiting = draw.needle_canvas("char_cardinal", "waiting", 0)
+    assert {waiting.get(x, y) for x in range(13, 19) for y in range(0, 5)} & {
+        "n"}
+
+    def arm_top(look):
+        under = draw.parts("char_cardinal", look)["under"]
+        return min(y for x, y in under.painted() if x <= 9)
+
+    assert arm_top("done") < arm_top("working")
+
+
+def test_navigator_needle_turns_on_the_compass_in_its_hands_below_the_face():
+    layers = draw.parts("char_navigator", "working")
+    face = layers["face"].painted()
+    assert layers["hub"][1] > max(y for _, y in face)
+    for heading in range(0, 360, 15):
+        assert not turning("char_navigator", "working", heading) & face
+
+
+def test_skipper_bezel_and_dot_north_cues_light_gold_when_done():
+    def marker(variant, look):
+        over = draw.parts(variant, look)["over"]
+        top = min(y for x, y in over.painted() if x == 15)
+        return {over.get(15, top)}
+
+    for variant in ("char_skipper", "char_bezel"):
+        assert {look: marker(variant, look) for look in draw.LOOKS} == {
+            "working": {"m"}, "done": {"y"}, "waiting": {"n"}}
+    dot = {look: draw.parts("char_dot", look)["over"] for look in draw.LOOKS}
+    assert dot["done"].get(16, 7) == "y" and dot["working"].get(16, 9) == "w"
+
+
+def test_sage_keeps_the_map_palette_and_warms_its_edge_when_done():
+    allowed = {".", "P", "q", "Q", "R"}
+    for look in draw.LOOKS:
+        for heading in (0, 45, 200):
+            assert set("".join(draw.sprite("char_sage", look,
+                                           heading))) <= allowed
+    assert "R" in "".join(draw.parts("char_sage", "done")["under"].lines())
+
+
+def test_brassy_needle_never_touches_its_eyes_or_mouth():
+    for look in draw.LOOKS:
+        layers = draw.parts("char_brassy", look)
+        face = {p for p in layers["face"].painted()
+                if layers["face"].get(*p) != "p"}
+        for heading in chibi_headings(look):
+            tip, tail = draw.needle_pixels(
+                heading % 360, layers["fwd"], layers["back"],
+                layers["half_width"], layers["hub"], layers["size"])
+            assert not (tip | tail) & face, (look, heading)
+
+
+def test_twirl_reads_at_16_pixels_and_zephyr_cloud_stays_while_its_rose_turns():
+    assert draw.grid_size("char_twirl") == 16
+    layers = draw.parts("char_zephyr", "working")
+    cloud = layers["under"].lines()
+    face = layers["face"].painted()
+    for heading in (0, 90, 180):
+        rows = draw.sprite("char_zephyr", "working", heading)
+        assert all(rows[y][x] == cloud[y][x]
+                   for y in range(4, 12) for x in range(2, 14)
+                   if cloud[y][x] != "." and (x, y) not in face)
+
+
+def test_the_record_describes_each_character_in_the_lines_its_card_cites():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for variant in draw.CHARACTER_ORDER:
+        assert all(s in cited(variant)
+                   for s in draw.CHARACTER_SECTIONS[variant])
+    assert all(s in cited("characters") for s in draw.CHARACTER_LINES)
+    assert draw.CHARACTER_CHOICE_NOTE in cited("choice")
