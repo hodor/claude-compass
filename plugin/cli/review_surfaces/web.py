@@ -10,7 +10,10 @@ a record and its page share a tab), the slide controls of a deck page and
 Finish review. A deck page in the bar reports its slide state by
 `postMessage`; the bar answers `compass-deck-host`, the page hides its own
 navigation row, and the bar's Previous, Next and What changed icons send
-`compass-deck-command` messages to it. A document that is an `.html` page shows its page, served with
+`compass-deck-command` messages to it. A page whose tour moves to a step on
+another document posts `compass-tour` with that document's position and the
+step's order; the bar shows that document's tab and sends `compass-tour-at`
+to its page, which plays the tour from that step. A document that is an `.html` page shows its page, served with
 the note layer; every tab has Approve, Needs changes with a note box, and a
 control that opens its Markdown record in the editor named by `markdown_editor`
 in `meta/plugin.yaml`, and "Edit here", which shows the record's Markdown in a
@@ -709,6 +712,13 @@ BAR_SCRIPT = r"""
   }
   if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("message", function (event) {
     var data = event.data;
+    if (data && data.type === "compass-tour") {
+      var from = Array.prototype.some.call(document.querySelectorAll(".stage iframe"), function (frame) {
+        return frame.contentWindow === event.source;
+      });
+      if (from) moveTour(data);
+      return;
+    }
     if (!data || data.type !== "compass-deck") return;
     Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
       if (frame.contentWindow !== event.source) return;
@@ -717,6 +727,22 @@ BAR_SCRIPT = r"""
     });
     renderDeck();
   });
+  function frameOf(position) {
+    var frames = Array.prototype.slice.call(document.querySelectorAll(".stage iframe"));
+    for (var k = 0; k < frames.length; k++) {
+      var at = /\/r\/[^\/]+\/([0-9]+)\//.exec(frames[k].getAttribute("src") || "");
+      if (at && Number(at[1]) === position) return frames[k];
+    }
+    return null;
+  }
+  function moveTour(data) {
+    if (typeof data.document !== "number") return;
+    var frame = frameOf(data.document);
+    if (!frame || !frame.contentWindow) return;
+    var section = frame.closest ? frame.closest("[role=tabpanel]") : null;
+    if (section) show(section.getAttribute("data-document"));
+    frame.contentWindow.postMessage({ type: "compass-tour-at", order: data.order }, "*");
+  }
   if (deckNav) {
     Array.prototype.forEach.call(deckNav.querySelectorAll("[data-deck]"), function (button) {
       button.addEventListener("click", function () {

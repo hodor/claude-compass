@@ -90,11 +90,12 @@ A revision never drops what the human approved or liked without saying so. Its t
 - A step is one or two sentences. Longer steps are refused whole, and model-written steps drift into line-by-line reading.
 - Each step says what changed and why. One step says what stayed the same.
 - Changes that others build on come first. Items placed last draw fewer comments.
-- Also add each step's text to its note as a message with `--reply`, so the change sits inside the note it answers.
+- Each step names the `card` it changed and the `note` it answers, if any. The tour moves to each step's card, on any page, so each changed card gets its own step.
+- Also add each step's text to its note as a message with `--reply`.
 
 ```json
-[{"note": "n-1", "text": "The gate card now names its owner. You asked who decides."},
- {"note": "n-2", "text": "The second picture shows both options side by side."}]
+[{"note": "n-1", "card": "c-gate", "text": "The gate card now names its owner. You asked who decides."},
+ {"card": "c-options", "text": "The second picture shows both options side by side."}]
 ```
 
 ## Adding a widget

@@ -126,8 +126,12 @@ handed on after it closes, by the next waiter.
   note. `status` is null or `{"state": "working"|"done", "text", "step",
   "of", "after_send"}`, `step` and `of` being integers or null and
   `after_send` the number of the newest send taken when the status was
-  written. `tour` is a list of `{"note", "text"}` steps, each naming a note
-  and holding one or two sentences, `tour_stored` true once
+  written. `tour` is the list of this document's `{"note"?, "card"?, "text"}`
+  steps, each naming a note, a card of the document's page, or both, and
+  holding one or two sentences; `tour_plan` lists, for each step of the whole
+  review's tour in order, the position of the document that holds it, so a
+  page knows which of its steps comes where and which document the step
+  before or after it is on; `tour_stored` true once
   `compass review --tour` stored the tour of this review (a tour seeded from an
   earlier review leaves it absent), and `tour_seen` the highest tour round
   the human has seen. A note is open when it is
@@ -240,6 +244,7 @@ _SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _PARTIAL_NAME = re.compile(r"\.verdict\.(\d+)\.json$")
 _FIELDSET_TAG = re.compile(r"<fieldset\b[^>]*>", re.I)
+_CARD_ID = re.compile(r"""<[a-zA-Z][^>]*?\sdata-card-id\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _ANSWER_ID = re.compile(r'\bdata-answer-id="([^"]*)"')
 _ANSWER_ABOUT = re.compile(r'\bdata-about="([^"]*)"')
 _INPUT_TAG = re.compile(r"<input\b[^>]*>", re.I)
@@ -782,7 +787,7 @@ def carried_notes(compass_vault, paths, before=None):
     earlier review that lists that document: its notes that are not deleted,
     each with all its messages, kind, resolved flag and anchor, plus
     `carried_from` naming that review, and its tour steps that name a kept
-    note. A document no earlier review lists gets `(None, [], [])`; one an
+    note or name a card and no note. A document no earlier review lists gets `(None, [], [])`; one an
     earlier review lists with no notes gets that review's id and no notes.
     `before` is a request id: only requests stamped before it count; with None
     every request in the folder counts. The files read are left as they are."""
@@ -791,8 +796,9 @@ def carried_notes(compass_vault, paths, before=None):
         kept = _kept_notes(body)
         ids = {n["id"] for n in kept}
         tour = body.get("tour") if body else None
-        steps = [{"note": t["note"], "text": t["text"]} for t in (tour if isinstance(tour, list) else [])
-                 if isinstance(t, dict) and t.get("note") in ids and isinstance(t.get("text"), str)]
+        steps = [_tour_step(t) for t in (tour if isinstance(tour, list) else [])
+                 if isinstance(t, dict) and isinstance(t.get("text"), str)
+                 and (t.get("note") in ids if "note" in t else isinstance(t.get("card"), str))]
         found.append((rid, [{**copy.deepcopy(n), "carried_from": rid} for n in kept], steps))
     return found
 
@@ -1805,35 +1811,84 @@ def _sentences(text):
     return [part for part in _SENTENCE_END.split(text.strip()) if part]
 
 
+def _tour_step(step):
+    """The stored form of a tour step: its note and card when it names them,
+    and its text."""
+    out = {key: step[key] for key in ("note", "card") if isinstance(step.get(key), str)}
+    out["text"] = step["text"].strip()
+    return out
+
+
+def page_cards(request_path):
+    """`{position: {card id}}` for each listed document of the review that is an
+    `.html` page that can be read: the `data-card-id` values it holds."""
+    request = read_json(request_path)
+    located = locate(vault_of_request(request_path), request) if request is not None else None
+    cards = {}
+    for position, (rel, path) in enumerate(located[1] if located else []):
+        if not rel.lower().endswith(".html"):
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        cards[position] = {html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
+                           for m in _CARD_ID.finditer(text)}
+    return cards
+
+
 def set_tour(request_path, steps):
-    """Store the tour: each step, in order, in the notes file of the note it
-    names. A step that is malformed, names no note, or runs past
-    `TOUR_STEP_SENTENCES` sentences refuses the whole tour and the stored one
-    stays."""
-    files = notes_files(request_path)
-    if not files:
-        raise NotesError("this review has no notes file yet")
+    """Store the tour. A step is `{"note"?, "card"?, "text"}` and names a note
+    of the review, a card of one of the review's pages, or both, the card then
+    on the page of the note's document. Each step is stored, in order, in the
+    notes file of the document that holds it (the file is created for a page
+    that has none yet), and every notes file gets the same `tour_plan`. A step
+    that is malformed, names a note or card that does not exist, a card on
+    another page than its note, a card that more than one page holds with no
+    note to choose between them, or runs past `TOUR_STEP_SENTENCES` sentences
+    refuses the whole tour and the stored one stays."""
+    if not isinstance(steps, list) or not steps:
+        raise NotesError("the tour is a non-empty list of {note, card, text} steps")
     owner = {}
-    for _, path in files:
+    for index, path in notes_files(request_path):
         body = read_notes(path)
         for note in (body or {"notes": []})["notes"]:
             if isinstance(note, dict) and isinstance(note.get("id"), str):
-                owner.setdefault(note["id"], path)
-    if not isinstance(steps, list) or not steps:
-        raise NotesError("the tour is a non-empty list of {note, text} steps")
-    clean = []
+                owner.setdefault(note["id"], index)
+    cards = None
+    clean, plan = [], []
     for number, step in enumerate(steps, 1):
-        if (not isinstance(step, dict) or not isinstance(step.get("note"), str)
-                or not isinstance(step.get("text"), str) or not step["text"].strip()):
-            raise NotesError(f"tour step {number} needs a note and a text")
-        if step["note"] not in owner:
+        if (not isinstance(step, dict) or not isinstance(step.get("text"), str) or not step["text"].strip()
+                or any(key in step and not (isinstance(step[key], str) and step[key]) for key in ("note", "card"))
+                or not ("note" in step or "card" in step)):
+            raise NotesError(f"tour step {number} needs a text and a note, a card or both")
+        if "note" in step and step["note"] not in owner:
             raise NotesError(f"tour step {number} names the note {step['note']!r}, which does not exist")
         if len(_sentences(step["text"])) > TOUR_STEP_SENTENCES:
             raise NotesError(f"tour step {number} has more than {TOUR_STEP_SENTENCES} sentences")
-        clean.append({"note": step["note"], "text": step["text"].strip()})
-    _change_all([(path, lambda body, mine=[step for step in clean if owner[step["note"]] == path]:
-                  body.update(tour=mine, tour_stored=True))
-                 for _, path in files])
+        index = owner.get(step.get("note"))
+        if "card" in step:
+            if cards is None:
+                cards = page_cards(request_path)
+            holders = [at for at, held in sorted(cards.items()) if step["card"] in held]
+            if not holders:
+                raise NotesError(f"tour step {number} names the card {step['card']!r}, which no page of this review holds")
+            if index is not None and index not in holders:
+                raise NotesError(f"tour step {number} names the card {step['card']!r}, "
+                                 f"which is not on the page of the note {step['note']!r}")
+            if index is None and len(holders) > 1:
+                raise NotesError(f"tour step {number} names the card {step['card']!r}, which several pages hold: "
+                                 "name a note too, to say which page")
+            if index is None:
+                index = holders[0]
+        clean.append((index, _tour_step(step)))
+        plan.append(index)
+    held = {index for index, _ in notes_files(request_path)}
+    for index in sorted(set(plan) - held):
+        _write_page(request_path, index, lambda body: None)
+    _change_all([(path, lambda body, mine=[step for at, step in clean if at == index]:
+                  body.update(tour=mine, tour_stored=True, tour_plan=list(plan)))
+                 for index, path in notes_files(request_path)])
 
 
 def propose_move(request_path, note_id, card_id):

@@ -40,6 +40,7 @@ import sys
 import tempfile
 import unittest
 from collections import namedtuple
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -586,22 +587,26 @@ class WebReviewSkillTest(unittest.TestCase):
                 data = json.loads(body)
             except ValueError:
                 continue
-            if isinstance(data, list) and data and all(isinstance(s, dict) and "note" in s for s in data):
+            if isinstance(data, list) and data and all(isinstance(s, dict) and "text" in s and ("note" in s or "card" in s)
+                                                       for s in data):
                 examples.append(data)
+        self.assertTrue(examples, "the skill shows no tour example")
         for number, steps in enumerate(examples, 1):
-            with self.subTest(example=number), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(example=number), tempfile.TemporaryDirectory() as folder, mock.patch.object(
+                    reviewlib, "page_cards", lambda _path, held={s["card"] for s in steps if "card" in s}: {0: held}):
                 request = Path(folder) / "r1.request.json"
                 notes = [{"id": step["note"], "kind": "comment",
                           "anchor": {"card_id": "c", "card": "Card", "quote": "words"},
                           "resolved": False, "deleted": False,
                           "messages": [{"author": "human", "at": "2026-01-01T10:00:00+00:00",
-                                        "text": "a note"}]} for step in steps]
+                                        "text": "a note"}]} for step in steps if "note" in step]
                 (Path(folder) / "r1.notes.0.json").write_text(json.dumps(
                     {"id": "r1", "index": 0, "file": "a.md", "notes": notes, "draft": "",
                      "status": None, "tour": []}), encoding="utf-8")
                 reviewlib.set_tour(request, steps)
                 stored = json.loads((Path(folder) / "r1.notes.0.json").read_text(encoding="utf-8"))
-                self.assertEqual([s["note"] for s in stored["tour"]], [s["note"] for s in steps])
+                self.assertEqual([(s.get("note"), s.get("card")) for s in stored["tour"]],
+                                 [(s.get("note"), s.get("card")) for s in steps])
 
     def test_things_the_human_ruled_out_appear_only_as_prohibitions(self):
         """Adversarial where: a skill sentence that tells the agent to add a

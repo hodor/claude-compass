@@ -236,6 +236,12 @@ HOST_SCRIPT = r"""
   }
   var host = {
     post: function (message) {
+      if (message && message.type === "tour-hand") {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "compass-tour", document: message.position, order: message.order }, "*");
+        }
+        return;
+      }
       var body = message;
       if (message && message.type === "draft") {
         draftRev += 1;
@@ -263,6 +269,11 @@ HOST_SCRIPT = r"""
     }
   };
   CompassNotes.boot(host);
+  if (window.parent && window.parent !== window) window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (event.source !== window.parent || !data || data.type !== "compass-tour-at") return;
+    deliver({ type: "tour-at", order: data.order });
+  });
   var closed = false;
   try {
     closed = JSON.parse(document.getElementById("compass-notes-state").textContent).finished === true;
@@ -405,6 +416,19 @@ def holds_more(notes, knowns):
     return False
 
 
+def tour_plan(body):
+    """The `tour_plan` of a notes body: the document position of each step of
+    the review's tour, or [] when it holds none."""
+    plan = body.get("tour_plan") if body else None
+    return plan if isinstance(plan, list) and all(type(at) is int and at >= 0 for at in plan) else []
+
+
+def tour_key(body):
+    """What tells one stored tour from another: its steps and its plan."""
+    tour = body.get("tour") if body else None
+    return json.dumps([tour if isinstance(tour, list) else [], tour_plan(body)], sort_keys=True)
+
+
 def frame_notes(id_map, file_notes):
     """The file's notes as a page whose renamed notes are `id_map` (the page's id
     to the file's id) knows them: a note under a renamed id carries the page's
@@ -545,7 +569,7 @@ class Page:
         self.known = {}
         self.text = text
         self.status = "null"
-        self.tour = "[]"
+        self.tour = tour_key(None)
         self.proposals = set()
         self.fields = None
         if body is not None:
@@ -559,7 +583,7 @@ class Page:
         if isinstance(body.get("status"), dict):
             self.status = json.dumps(body["status"], sort_keys=True)
         if isinstance(body.get("tour"), list):
-            self.tour = json.dumps(body["tour"], sort_keys=True)
+            self.tour = tour_key(body)
         self.proposals = proposals_of(body["notes"])
 
 
@@ -586,9 +610,9 @@ class Stream:
             out.append({"type": "replies", "notes": notes})
             remember_notes(self.sent, notes)
         tour = body.get("tour")
-        if isinstance(tour, list) and tour and json.dumps(tour, sort_keys=True) != self.tour:
-            self.tour = json.dumps(tour, sort_keys=True)
-            out.append({"type": "tour", "steps": tour})
+        if isinstance(tour, list) and tour and tour_key(body) != self.tour:
+            self.tour = tour_key(body)
+            out.append({"type": "tour", "steps": tour, "plan": tour_plan(body)})
         status = body.get("status")
         if isinstance(status, dict) and json.dumps(status, sort_keys=True) != self.status:
             self.status = json.dumps(status, sort_keys=True)
@@ -1254,7 +1278,8 @@ class Service:
             if body is not None or text is None:
                 break
             time.sleep(0.02)
-        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "answers": {}, "widgets": []}
+        saved = {"notes": [], "draft": "", "draft_note": None, "status": None, "tour": [], "tour_plan": [],
+                 "answers": {}, "widgets": []}
         seen_round = 0
         if body is not None:
             saved = {"notes": body["notes"],
@@ -1262,11 +1287,12 @@ class Service:
                      "draft_note": body["draft_note"] if isinstance(body.get("draft_note"), str) else None,
                      "status": body["status"] if isinstance(body.get("status"), dict) else None,
                      "tour": body["tour"] if isinstance(body.get("tour"), list) else [],
+                     "tour_plan": tour_plan(body),
                      "answers": body["answers"] if isinstance(body.get("answers"), dict) else {},
                      "widgets": reviewlib.held_widgets(body)}
             seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
         sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
-        return {"saved": saved, "sends": sends, "seen_round": seen_round}, text, body
+        return {"saved": saved, "sends": sends, "seen_round": seen_round, "document": index}, text, body
 
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""

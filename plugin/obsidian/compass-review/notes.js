@@ -32,7 +32,8 @@
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
 //   options.goTo(id)   the page's own navigation to a slide
-//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, answers }
+//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, tour_plan, answers }
+//   options.position   the position of this page's document in the review's list of documents
 //   options.sends      how many sends earlier sessions made
 //   options.seenRound  the highest round whose tour was already shown
 //   options.finished   true when the review is closed: the layer shows "Review finished" and takes no
@@ -103,10 +104,17 @@
 //
 // Messages to the host: notes { rev, notes }, send { n, at, notes }, draft
 // { note, text }, widget { record, rev }, tour { seen, round },
+// tour-hand { position, order } (the next step of the tour is on another document),
 // move-accepted { note, card_id }.
 // Messages from the host: saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
-// tour { steps }, move-proposal { note, card_id }.
+// tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id }.
+//
+// A tour step is { note?, card?, text }: it shows its text inside the note it names, or, with no
+// note on the page, in the tour bar over the card it names. `tour_plan` lists the document of each
+// step of the review's whole tour; with it and `options.position` the page numbers its steps across
+// the review, starts the tour only when it holds the first step, and hands Next or Back to the host
+// when the step they reach is on another document.
 //
 // A saved note is { id, kind, anchor, resolved, deleted, messages } with
 // messages { author: "human" | "compass", at, text }. Colours come from the
@@ -601,6 +609,8 @@
     ".cn-row-new{padding:0 8px;border-radius:999px;background:var(--cn-kind);color:var(--cn-bg2);font-size:12px;font-weight:700}",
     ".cn-row-first{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}",
     ".cn-tour{top:12px;border-color:var(--cn-accent)}",
+    ".cn-tour-text{max-width:36rem}",
+    ".cn-tour-card{--cn-kind:var(--cn-accent)}",
     ".cn-status{font-weight:600}",
     ".cn-status-mark{display:inline-flex;align-items:center;justify-content:center;width:1.1em;height:1.1em;margin-right:.5em;vertical-align:-.2em;color:var(--cn-accent)}",
     ".cn-status-mark .cn-icon{width:100%;height:100%}",
@@ -886,7 +896,19 @@
 
   function validSteps(raw) {
     if (!Array.isArray(raw)) return [];
-    return raw.filter((s) => isObject(s) && nonEmptyString(s.note) && nonEmptyString(s.text)).map((s) => ({ note: s.note, text: s.text }));
+    const named = (v) => v === undefined || nonEmptyString(v);
+    return raw
+      .filter((s) => isObject(s) && nonEmptyString(s.text) && named(s.note) && named(s.card) && (nonEmptyString(s.note) || nonEmptyString(s.card)))
+      .map((s) => {
+        const step = { text: s.text, order: null };
+        if (nonEmptyString(s.note)) step.note = s.note;
+        if (nonEmptyString(s.card)) step.card = s.card;
+        return step;
+      });
+  }
+
+  function validPlan(raw) {
+    return Array.isArray(raw) && raw.every((d) => Number.isInteger(d) && d >= 0) ? raw.slice() : [];
   }
 
   function normalizeNote(raw) {
@@ -937,7 +959,10 @@
     let sendPending = false;
     let sends = Number.isInteger(options.sends) && options.sends > 0 ? options.sends : 0;
     let seenRound = Number.isInteger(options.seenRound) && options.seenRound > 0 ? options.seenRound : 0;
+    const ownDocument = Number.isInteger(options.position) && options.position >= 0 ? options.position : null;
     let tourSteps = validSteps(saved.tour);
+    let tourPlan = validPlan(saved.tour_plan);
+    let tourCard = null;
     let tourList = [];
     let tourIdx = 0;
     let tourActive = false;
@@ -1161,15 +1186,21 @@
     dock.appendChild(notesPanel);
 
     const tourLabel = el("span", "cn-tour-label");
+    const tourText = el("span", "cn-tour-text");
+    tourText.hidden = true;
+    const tourOutline = el("div", "cn-outline cn-tour-card");
+    tourOutline.setAttribute("aria-hidden", "true");
+    tourOutline.hidden = true;
     const tourBack = button("Back", () => stepTour(-1));
     const tourNext = button("Next", () => stepTour(1));
     const tourEnd = button("End tour", () => endTour());
     tourBar.appendChild(tourLabel);
+    tourBar.appendChild(tourText);
     tourBar.appendChild(tourBack);
     tourBar.appendChild(tourNext);
     tourBar.appendChild(tourEnd);
 
-    for (const child of [styleEl, surface, selectOutline, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
+    for (const child of [styleEl, surface, selectOutline, tourOutline, marksEl, verdictsEl, tray, threadsEl, dock, tourBar]) layerEl.appendChild(child);
     const earlier = mounted.get(root);
     if (earlier) earlier();
     mounted.set(root, () => {
@@ -1704,6 +1735,7 @@
       page = measurePage();
       for (const n of live()) placeNote(n);
       refreshView();
+      placeTourCard();
     }
 
     function badgeName(n, num, state) {
@@ -1984,7 +2016,7 @@
     }
 
     function doneWords() {
-      const count = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; }).length;
+      const count = planned() ? tourPlan.length : tourSteps.filter(stepAlive).length;
       if (count === 0) return "All done, thank you! Nothing changed on this page.";
       return `All done, thank you! ${count} ${count === 1 ? "change" : "changes"}: the tour starts now.`;
     }
@@ -2560,19 +2592,61 @@
       return live().some((n) => n.view.ta.value.trim() !== "");
     }
 
+    function noteAlive(step) {
+      const n = nonEmptyString(step.note) ? find(step.note) : null;
+      return !!n && !n.deleted;
+    }
+
+    function stepAlive(step) {
+      return noteAlive(step) || (nonEmptyString(step.card) && !!cardEntry(page, step.card));
+    }
+
+    // Numbers the page's steps across the review's tour when the plan holds exactly as many
+    // steps of this document as the page has; otherwise the steps are numbered on this page alone.
+    function numberSteps() {
+      const mine = [];
+      tourPlan.forEach((d, i) => { if (d === ownDocument) mine.push(i + 1); });
+      const fits = ownDocument !== null && tourPlan.length > 0 && mine.length === tourSteps.length;
+      tourSteps.forEach((s, i) => { s.order = fits ? mine[i] : null; });
+    }
+
+    function planned() {
+      return tourSteps.length > 0 && tourSteps.every((s) => s.order !== null);
+    }
+
+    function claimRound() {
+      const round = Math.max(sends, 1);
+      if (round <= seenRound) return;
+      seenRound = round;
+      post({ type: "tour", seen: true, round });
+    }
+
     function startTourIfReady() {
       // A review opened with a stored tour and no send yet plays it as round 1,
       // so a revised page shows its tour the first time it is opened.
       const round = Math.max(sends, 1);
       if (finished || tourActive || !status || status.state !== "done" || round <= seenRound) return;
       if (typing()) return;
-      const list = tourSteps.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
+      if (planned() && !tourSteps.some((s) => s.order === 1)) return;
+      const list = tourSteps.filter(stepAlive);
       if (list.length === 0) return;
-      seenRound = round;
+      claimRound();
       tourList = list;
       tourIdx = 0;
       tourActive = true;
-      post({ type: "tour", seen: true, round });
+      showTourStep();
+    }
+
+    // Plays the tour from the step numbered `order`, handed over from another document.
+    function tourAt(order) {
+      if (finished || !Number.isInteger(order) || !planned()) return;
+      const list = tourSteps.filter(stepAlive);
+      const at = list.findIndex((s) => s.order >= order);
+      if (at < 0) return;
+      claimRound();
+      tourList = list;
+      tourIdx = at;
+      tourActive = true;
       showTourStep();
     }
 
@@ -2581,39 +2655,66 @@
         n.view.callout.hidden = true;
         n.view.callout.textContent = "";
       }
+      tourText.hidden = true;
+      tourText.textContent = "";
+      tourCard = null;
+      placeTourCard();
+    }
+
+    function placeTourCard() {
+      const hit = tourCard ? cardEntry(page, tourCard) : null;
+      tourOutline.hidden = !hit || hit.slide.id !== slide;
+      if (hit) setBox(tourOutline, hit.card.box);
+    }
+
+    function showStepSlide(target) {
+      if (target && target !== slide) {
+        viewSlide(target);
+        if (typeof options.goTo === "function") options.goTo(target);
+      }
     }
 
     function showTourStep() {
       clearCallouts();
       const step = tourList[tourIdx];
-      const n = find(step.note);
-      if (n && !n.deleted) {
-        const target = noteSlide(n);
-        if (target && target !== slide) {
-          viewSlide(target);
-          if (typeof options.goTo === "function") options.goTo(target);
-        }
+      if (noteAlive(step)) {
+        const n = find(step.note);
+        showStepSlide(noteSlide(n));
         n.view.callout.textContent = `What changed: ${step.text}`;
         n.view.callout.hidden = false;
         marksHidden = false;
         openNote(n, false);
+      } else {
+        const hit = cardEntry(page, step.card);
+        if (hit) showStepSlide(hit.slide.id);
+        tourText.textContent = `What changed: ${step.text}`;
+        tourText.hidden = false;
+        tourCard = step.card;
+        placeTourCard();
       }
       renderTourBar();
     }
 
     function renderTourBar() {
-      tourLabel.textContent = `Step ${tourIdx + 1} of ${tourList.length}`;
-      tourBack.disabled = tourIdx === 0;
-      tourNext.hidden = tourIdx >= tourList.length - 1;
+      const step = tourList[tourIdx];
+      if (planned()) {
+        tourLabel.textContent = `Step ${step.order} of ${tourPlan.length}`;
+        tourBack.disabled = step.order === 1;
+        tourNext.hidden = step.order >= tourPlan.length;
+      } else {
+        tourLabel.textContent = `Step ${tourIdx + 1} of ${tourList.length}`;
+        tourBack.disabled = tourIdx === 0;
+        tourNext.hidden = tourIdx >= tourList.length - 1;
+      }
       tourBar.hidden = false;
       placeCharacter();
     }
 
-    // Drops the steps whose note was deleted; the step in view moves on to the
-    // next one when its own note is the one deleted.
+    // Drops the steps whose note was deleted and whose card is not on the page; the step in view
+    // moves on to the next one when it is the one dropped.
     function pruneTour() {
       if (!tourActive) return;
-      const kept = tourList.filter((s) => { const n = find(s.note); return !!n && !n.deleted; });
+      const kept = tourList.filter(stepAlive);
       if (kept.length === tourList.length) return;
       const current = tourList[tourIdx];
       const stays = kept.includes(current);
@@ -2629,10 +2730,28 @@
     }
 
     function stepTour(by) {
-      const next = tourIdx + by;
-      if (!tourActive || next < 0 || next >= tourList.length) return;
-      tourIdx = next;
-      showTourStep();
+      if (!tourActive) return;
+      if (!planned()) {
+        const next = tourIdx + by;
+        if (next < 0 || next >= tourList.length) return;
+        tourIdx = next;
+        showTourStep();
+        return;
+      }
+      for (let order = tourList[tourIdx].order + by; order >= 1 && order <= tourPlan.length; order += by) {
+        const mine = tourSteps.find((s) => s.order === order);
+        if (!mine) {
+          post({ type: "tour-hand", position: tourPlan[order - 1], order });
+          endTour();
+          return;
+        }
+        const at = tourList.indexOf(mine);
+        if (at >= 0) {
+          tourIdx = at;
+          showTourStep();
+          return;
+        }
+      }
     }
 
     function endTour() {
@@ -2721,8 +2840,12 @@
       } else if (message.type === "tour") {
         if (!Array.isArray(message.steps) || tourActive) return;
         tourSteps = validSteps(message.steps);
+        tourPlan = validPlan(message.plan);
+        numberSteps();
         startTourIfReady();
         if (status && status.state === "done" && !finished) speakRoundEnd();
+      } else if (message.type === "tour-at") {
+        tourAt(message.order);
       } else if (message.type === "move-proposal") {
         const n = nonEmptyString(message.note) ? find(message.note) : null;
         if (n) setProposal(n, message.card_id, null);
@@ -2747,6 +2870,7 @@
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] the character was not drawn", e);
       }
     }
+    numberSteps();
     relayout();
     const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
     if (draftNote && !draftNote.deleted && typeof saved.draft === "string" && saved.draft !== "") {
@@ -2885,6 +3009,7 @@
       saved: state.saved || {},
       sends: state.sends || 0,
       seenRound: state.seen_round || 0,
+      position: state.document,
       finished: state.finished === true,
       widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
       character: window.CompassCharacter || null,

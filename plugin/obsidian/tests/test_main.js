@@ -9254,6 +9254,53 @@ describe("page: Compass's side reaches the page", () => {
     assert.ok(frame.contentWindow.posted.slice(base).every((p) => p.target === "*"));
   });
 
+  // Adversarial where: the page is not told its document position or the stored
+  // plan, so it cannot number its steps across the review; the plan is not sent
+  // with the tour; or a change of the plan alone is held back as already sent.
+  test("page: the page is told its position and the tour's plan, and a new plan reaches it", async () => {
+    const tour = [{ card: "c-finding", text: "The finding card is shorter." }];
+    const { app, frame } = await pgOpen(pgSeed(pgBody([pgNote("n1")], { tour, tour_plan: [1, 1] })));
+    const state = JSON.parse(/<script type="application\/json" id="compass-notes-state">([\s\S]*?)<\/script>/.exec(pgDoc(frame))[1]);
+    assert.equal(state.document, 1);
+    assert.deepEqual(state.saved.tour_plan, [1, 1]);
+    const base = frame.contentWindow.posted.length;
+    app.store.set(PG_NOTES, JSON.stringify(pgBody([pgNote("n1")], { tour, tour_plan: [0, 1] }), null, 2));
+    await app.listeners.modify(pgNotesFile(PG_NOTES));
+    const fresh = () => frame.contentWindow.posted.slice(base).map((p) => p.message);
+    const sent = await pgUntil(() => fresh().find((m) => m.type === "tour"), "the tour with its new plan");
+    assert.deepEqual(sent, { type: "tour", steps: tour, plan: [0, 1] });
+  });
+
+  // Adversarial where: a tour handed to another page of the review is dropped,
+  // reaches the page that handed it, is posted before the other page's frame is
+  // loaded and lost, or names another step than the one handed.
+  test("page: a tour handed to another page shows that page and tells it the step", async () => {
+    pgFresh();
+    const one = PG_DECK.replace("</body>", "<p>PAGE-ONE</p></body>");
+    const two = PG_DECK.replace("</body>", "<p>PAGE-TWO</p></body>");
+    const second = "specs/probe2.html";
+    const { app, plugin } = await loaded({
+      [PG_PAGE]: one,
+      [second]: two,
+      ...reviewFiles("1", PG_PAGE, { files: [{ file: PG_PAGE, why: "" }, { file: second, why: "" }] }),
+      [`${PLUGIN_DIR}/notes.js`]: PG_LAYER,
+    });
+    pgTrack(app);
+    await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+    await sleep();
+    const frameOne = await pgUntil(() => pgFramesIn(panelEl(app)).find((f) => pgDoc(f).includes("PAGE-ONE")), "the first page");
+    await pgLoad(frameOne);
+    await pgQuiet();
+    await pgFromFrame(frameOne, { type: "tour-hand", position: 1, order: 2 });
+    const frameTwo = await pgUntil(() => pgFramesIn(panelEl(app)).find((f) => pgDoc(f).includes("PAGE-TWO")), "the second page");
+    assert.deepEqual(pgPosted(frameTwo, "tour-at"), [], "nothing is posted before the frame loads");
+    await pgLoad(frameTwo);
+    await pgQuiet();
+    assert.deepEqual(pgPosted(frameTwo, "tour-at").map((p) => p.message), [{ type: "tour-at", order: 2 }]);
+    assert.deepEqual(pgPosted(frameOne, "tour-at"), [], "the page that handed the tour is not told");
+    assert.deepEqual(pgErrors, []);
+  });
+
   // Adversarial where: a change to another review's notes file, to the record's
   // own notes file or to a file that is no notes file reaches this page; or a
   // notes file caught half written is read as whole and clears what the page

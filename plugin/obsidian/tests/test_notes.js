@@ -2395,6 +2395,87 @@ describe("layer: the tour", () => {
     }
     assert.ok(kit.visibleText(threadOf(ctx, "n1")).includes(TOUR_STEPS[1].text));
   });
+
+  const tourCard = (ctx) => everything(ctx).find((e) => /\bcn-tour-card\b/.test(e.getAttribute("class") || ""));
+
+  it("moves to the card of each step when every step answers the same note", () => {
+    /** Adversarial where: steps that answer one note but changed different cards all show on that
+     *  note's slide, so Next stays on the same slide and the same note; or a card-only step's text is
+     *  not shown, or the card is not outlined. */
+    const steps = [
+      { note: "n1", card: "c1", text: "The budget card names the owner." },
+      { card: "c3", text: "The risk card has a new picture." },
+      { card: "c2", text: "The rollout plan lost a step." },
+    ];
+    const ctx = startLayer({ options: tourSaved(DONE, steps, { sends: 0, seenRound: 0 }) });
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "3"]);
+    assert.equal(ctx.currentSlide, "s1");
+    assert.ok(kit.visibleText(threadOf(ctx, "n1")).includes(steps[0].text));
+    buttonNamed(ctx, /^Next$/).click();
+    assert.deepEqual(stepShown(ctx).slice(1), ["2", "3"]);
+    assert.equal(ctx.currentSlide, "s2", "the slide of the second step's card");
+    assert.ok(pageText(ctx).includes(steps[1].text), "the card-only step's text is shown");
+    assert.ok(!threadOf(ctx, "n1") || !kit.visibleText(threadOf(ctx, "n1")).includes(steps[1].text));
+    assert.ok(tourCard(ctx) && !kit.isHidden(tourCard(ctx)), "the step's card is outlined");
+    buttonNamed(ctx, /^Next$/).click();
+    assert.equal(ctx.currentSlide, "s1", "back to the slide of the third step's card");
+    assert.ok(pageText(ctx).includes(steps[2].text));
+    assert.ok(!pageText(ctx).includes(steps[1].text), "the earlier step's text is gone");
+    buttonNamed(ctx, /^End tour$/).click();
+    assert.ok(kit.isHidden(tourCard(ctx)), "the outline ends with the tour");
+    assert.ok(!pageText(ctx).includes(steps[2].text));
+  });
+
+  it("skips a card-only step whose card is not on the page", () => {
+    /** Adversarial where: a step naming a card the page lacks throws, or counts as a step and leaves an
+     *  empty stop in the tour. */
+    const steps = [{ card: "c-gone", text: "Gone." }, { card: "c3", text: "Here." }];
+    const ctx = startLayer({ options: tourSaved(DONE, steps, { sends: 0, seenRound: 0 }) });
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "1"]);
+    assert.ok(pageText(ctx).includes("Here."));
+  });
+
+  it("numbers the steps across the review's documents and hands Next and Back to the host at a page's edge", () => {
+    /** Adversarial where: a page counts only its own steps, plays its part of the tour at the same time
+     *  as the other page, ends the tour at its last step instead of handing over, hands over to the
+     *  wrong document or step, or ignores the host when the tour comes back to it. */
+    const steps = [{ card: "c1", text: "First here." }, { card: "c3", text: "Third here." }];
+    const ctx = startLayer({ options: { ...tourSaved(DONE, steps, { tour_plan: [0, 1, 0], sends: 0, seenRound: 0 }), position: 0 } });
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "3"]);
+    assert.ok(pageText(ctx).includes("First here."));
+    buttonNamed(ctx, /^Next$/).click();
+    assert.deepEqual(ctx.host.of("tour-hand").map((m) => [m.position, m.order]), [[1, 2]]);
+    assert.equal(stepShown(ctx), null, "the tour leaves this page");
+    ctx.layer.receive({ type: "tour-at", order: 3 });
+    assert.deepEqual(stepShown(ctx).slice(1), ["3", "3"]);
+    assert.equal(ctx.currentSlide, "s2");
+    assert.ok(!hasButton(ctx, /^Next$/), "the last step of the review");
+    buttonNamed(ctx, /^Back$/).click();
+    assert.deepEqual(ctx.host.of("tour-hand").map((m) => [m.position, m.order]), [[1, 2], [1, 2]]);
+    assert.deepEqual(seen(ctx).map((m) => m.round), [1], "the round is marked seen once");
+  });
+
+  it("leaves a page that does not hold the first step waiting until the tour is handed to it", () => {
+    /** Adversarial where: every page of the review starts its own part of the tour at done, a page
+     *  handed the tour shows another step than the one it was handed, or a page that does not know its
+     *  position drops its steps instead of playing them on its own. */
+    const steps = [{ card: "c3", text: "Second." }];
+    const unplaced = startLayer({ options: tourSaved(null, []) });
+    unplaced.layer.receive({ type: "tour", steps, plan: [0, 1] });
+    unplaced.layer.receive({ type: "status", status: DONE });
+    assert.deepEqual(stepShown(unplaced).slice(1), ["1", "1"], "a page with no position plays its own steps");
+    const placed = startLayer({ options: { ...tourSaved(null, []), position: 1 } });
+    placed.layer.receive({ type: "tour", steps, plan: [0, 1] });
+    placed.layer.receive({ type: "status", status: DONE });
+    assert.equal(stepShown(placed), null, "no tour before it is handed over");
+    assert.equal(seen(placed).length, 0);
+    placed.layer.receive({ type: "tour-at", order: 2 });
+    assert.deepEqual(stepShown(placed).slice(1), ["2", "2"]);
+    assert.equal(placed.currentSlide, "s2");
+    assert.ok(pageText(placed).includes("Second."));
+    buttonNamed(placed, /^Back$/).click();
+    assert.deepEqual(placed.host.of("tour-hand").map((m) => [m.position, m.order]), [[0, 1]]);
+  });
 });
 
 // ---- move proposals ----

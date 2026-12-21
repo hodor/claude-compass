@@ -20,9 +20,11 @@
 //   <dir>/<id>.notes.<i>.json   written here, whole, for the listed `.html` page
 //     at position <i> (the review panel draws the page in a sandboxed frame
 //     with the note layer `notes.js`): {"id", "index", "file", "notes", "draft",
-//     "status", "tour"}, read back before the page is told "saved"; `compass
-//     review --reply`, `--progress` and `--tour` write into it too, and the
-//     page receives what they wrote.
+//     "status", "tour", "tour_plan"}, read back before the page is told "saved";
+//     `compass review --reply`, `--progress` and `--tour` write into it too, and
+//     the page receives what they wrote. A page whose tour reaches a step on
+//     another document posts `tour-hand`; the panel shows that document's page
+//     and sends it `tour-at`, so the tour goes on there.
 //   <dir>/<id>.send.<n>.json   written here when the human sends his notes on
 //     the page: {"id", "n", "index", "file", "at"}, `n` one past the highest
 //     send on disk.
@@ -1968,6 +1970,17 @@ function parseNotesBody(text) {
   return body !== null && Array.isArray(body.notes) ? body : null;
 }
 
+// The document position of each step of the review's tour, [] when the body holds none.
+function tourPlanOf(body) {
+  const plan = body && body.tour_plan;
+  return Array.isArray(plan) && plan.every((d) => Number.isInteger(d) && d >= 0) ? plan : [];
+}
+
+// What tells one stored tour from another: its steps and its plan.
+function tourKey(body) {
+  return JSON.stringify([body && Array.isArray(body.tour) ? body.tour : [], tourPlanOf(body)]);
+}
+
 function heldWidgets(body) {
   if (!isPlain(body.widgets)) return [];
   const entries = Object.values(body.widgets).filter((e) => isPlain(e) && isPlain(e.record));
@@ -3175,7 +3188,8 @@ class CompassReview extends Plugin {
       dirty: false,
       lastText: null,
       lastStatus: "null",
-      lastTour: "[]",
+      lastTour: tourKey(null),
+      tourAt: null,
       pushTurn: 0,
       deliveredTurn: 0,
       idMap: new Map(),
@@ -3232,13 +3246,13 @@ class CompassReview extends Plugin {
     } catch (e) {
       console.warn(`[compass-review] the character ${CHARACTER_FILE} could not be read`, e);
     }
-    let saved = { notes: [], draft: "", status: null, tour: [], answers: {}, widgets: [] };
+    let saved = { notes: [], draft: "", status: null, tour: [], tour_plan: [], answers: {}, widgets: [] };
     let seenRound = 0;
     let sends = 0;
     rec.answerFields = pageAnswerFields(pageText);
     rec.lastText = null;
     rec.lastStatus = "null";
-    rec.lastTour = "[]";
+    rec.lastTour = tourKey(null);
     rec.idMap = new Map();
     rec.base = new Map();
     if (rec.entry) {
@@ -3256,18 +3270,19 @@ class CompassReview extends Plugin {
           draft_note: typeof body.draft_note === "string" ? body.draft_note : null,
           status: isPlain(body.status) ? body.status : null,
           tour: Array.isArray(body.tour) ? body.tour : [],
+          tour_plan: tourPlanOf(body),
           answers: isPlain(body.answers) ? body.answers : {},
           widgets: heldWidgets(body),
         };
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
         rec.lastStatus = JSON.stringify(saved.status);
-        rec.lastTour = JSON.stringify(saved.tour);
+        rec.lastTour = tourKey(body);
         for (const n of body.notes) if (isPlain(n) && typeof n.id === "string") rec.base.set(n.id, cloneJson(n));
       }
       sends = await this.lastSendNumber(rec.entry);
     }
-    return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound });
+    return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound, document: rec.i });
   }
 
   // Puts the page of `rec` into `slot`: the frame is made once and moved when
@@ -3408,6 +3423,10 @@ class CompassReview extends Plugin {
     }
     rec.refreshing = false;
     rec.loaded = true;
+    if (rec.tourAt !== null) {
+      this.post(rec, { type: "tour-at", order: rec.tourAt });
+      rec.tourAt = null;
+    }
     if (!rec.dirty) return;
     rec.dirty = false;
     this.pushNotes(rec, true).catch((e) => console.warn("[compass-review] reading the notes failed", e));
@@ -3418,6 +3437,19 @@ class CompassReview extends Plugin {
     rec.loaded = false;
     rec.doc = await this.pageSrcdoc(rec, await this.app.vault.adapter.read(rec.file));
     if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
+  }
+
+  // Moves the tour to step `order` on the review's document at `position`: the walk shows that
+  // document's page, and the page plays the tour from that step once its frame is loaded.
+  async handTour(entry, position, order) {
+    if (!entry || !Number.isInteger(position) || !Number.isInteger(order) || order < 1) return;
+    const target = entry.files[position];
+    if (!target || !isPagePath(target.file)) return;
+    await this.visit(entry, position);
+    const rec = entry.pages && entry.pages.get(target.file);
+    if (!rec) return;
+    if (rec.frame && rec.loaded) this.post(rec, { type: "tour-at", order });
+    else rec.tourAt = order;
   }
 
   // Tells the pages of the review file at `path` what Compass wrote there.
@@ -3459,9 +3491,9 @@ class CompassReview extends Plugin {
     }
     rec.deliveredTurn = turn;
     this.post(rec, { type: "replies", notes: notesForFrame(rec.idMap, body.notes) });
-    if (Array.isArray(body.tour) && body.tour.length > 0 && JSON.stringify(body.tour) !== rec.lastTour) {
-      rec.lastTour = JSON.stringify(body.tour);
-      this.post(rec, { type: "tour", steps: body.tour });
+    if (Array.isArray(body.tour) && body.tour.length > 0 && tourKey(body) !== rec.lastTour) {
+      rec.lastTour = tourKey(body);
+      this.post(rec, { type: "tour", steps: body.tour, plan: tourPlanOf(body) });
     }
     if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
       rec.lastStatus = JSON.stringify(body.status);
@@ -3486,6 +3518,10 @@ class CompassReview extends Plugin {
           if (waiting) return;
           this.releaseHold(rec.entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }
+        return;
+      }
+      if (data.type === "tour-hand") {
+        this.handTour(rec.entry, data.position, data.order).catch((e) => console.warn("[compass-review] moving the tour failed", e));
         return;
       }
       if (data.type === "notes") {

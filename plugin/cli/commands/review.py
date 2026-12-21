@@ -114,8 +114,11 @@ the note; `--progress <id> working|done <text> [--step K --of M]` stores the
 status in every notes file of the review (a send round ends at `done`), or
 in `<id>.progress.json` for a review with no notes file whose human asked for
 changes, whose closed page then says Compass is preparing the next version;
-`--tour <id> <steps.json>` stores the steps, a JSON list of `{"note", "text"}`,
-refusing the whole tour when a step runs past two sentences or names no note;
+`--tour <id> <steps.json>` stores the steps, a JSON list of `{"note"?, "card"?,
+"text"}`, each naming the note it answers, the card of a review page it changed,
+or both; the page's tour moves to each step's card or note, across the review's
+documents, and the whole tour is refused when a step runs past two sentences or
+names a note or card the review does not hold;
 a new review of a document an earlier review listed starts with that review's
 tour, which a stored tour replaces, and `--progress <id> done` on such a review
 is refused until a tour is stored for it;
