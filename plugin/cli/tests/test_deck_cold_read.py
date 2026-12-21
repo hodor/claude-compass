@@ -501,3 +501,51 @@ def test_words_needs_a_file_name(setup, capsys):
 def test_the_deck_usage_names_cold_read(capsys):
     assert deck.run([]) == 1
     assert "--cold-read" in capsys.readouterr().err
+
+
+# Agreement with the human's answers: how the pass mark is chosen.
+
+def test_the_middle_of_three_runs_is_the_score():
+    assert coldread.middle_score([4, 1, 2]) == 2
+    assert coldread.middle_score([3, 3, 0]) == 3
+
+
+def test_kappa_is_one_for_full_agreement_and_zero_by_chance():
+    assert coldread.cohen_kappa([True, False, True, False],
+                                [True, False, True, False]) == 1.0
+    assert coldread.cohen_kappa([True, True, True, True],
+                                [True, False, True, False]) == 0.0
+    assert coldread.cohen_kappa([True, False, True, False],
+                                [False, True, False, True]) == -1.0
+
+
+def test_kappa_rejects_lists_of_unequal_length():
+    with pytest.raises(ValueError):
+        coldread.cohen_kappa([True], [True, False])
+
+
+def test_auc_counts_a_tie_as_half_and_needs_both_kinds_of_answer():
+    assert coldread.auc([3, 1], [True, False]) == 1.0
+    assert coldread.auc([2, 2], [True, False]) == 0.5
+    assert coldread.auc([1, 3], [True, False]) == 0.0
+    assert coldread.auc([1, 2], [True, True]) is None
+
+
+def test_the_best_mark_wins_and_a_tie_goes_to_the_higher_one():
+    scores = [4, 4, 3, 3, 1, 1]
+    understood = [True, True, True, False, False, False]
+    table = coldread.agreement_by_mark(scores, understood)
+    assert [table[m]["passed"] for m in (1, 2, 3, 4)] == [6, 4, 4, 2]
+    assert table[2]["kappa"] == table[3]["kappa"]
+    assert coldread.choose_mark(table, 5, 5, minimum_kappa=0.0) == 3
+
+
+def test_a_mark_needs_five_answers_of_each_kind_and_a_kappa_of_0_6():
+    scores = [4, 4, 4, 4, 4, 0, 0, 0, 0, 0]
+    understood = [True] * 5 + [False] * 5
+    table = coldread.agreement_by_mark(scores, understood)
+    assert coldread.choose_mark(table, 5, 5) == 4
+    assert coldread.choose_mark(table, 6, 4) is None
+    assert coldread.choose_mark(table, 4, 6) is None
+    blurred = coldread.agreement_by_mark([2, 2, 1, 1], [True, False, True, False])
+    assert coldread.choose_mark(blurred, 5, 5) is None
