@@ -1009,8 +1009,12 @@ class Handler(BaseHTTPRequestHandler):
             following = reviewlib.next_version(request_path, request)
             if following is not None and following["id"] is not None:
                 following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
+        waiting = [{"title": other["title"], "url": f"/r/{other['id']}/{token_for(service.secret, other['id'])}"}
+                   for other in reviewlib.list_waiting_reviews(service.vault, except_id=review_id)
+                   if _ID.fullmatch(other["id"])]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working,
-                           activity=activity, following=following, project=service.vault.resolve().parent.name)
+                           activity=activity, following=following, project=service.vault.resolve().parent.name,
+                           waiting=waiting)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):

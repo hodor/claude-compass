@@ -1452,6 +1452,39 @@ def pending(compass_vault):
     return [request for _, request in _pending_entries(compass_vault)]
 
 
+WAITING_LIFECYCLES = ("requested", "open")
+
+
+def list_waiting_reviews(compass_vault, except_id=None):
+    """`[{"id", "title"}]` for each review of the vault that waits on the
+    human, newest request first: its lifecycle in `review_state` is
+    `requested` or `open`, so no document has an answer and the review is not
+    closed, withdrawn or replaced. A review with no title is named by the file name of its
+    first document, and a title is one line. `except_id` leaves one review out."""
+    directory = review_dir(compass_vault)
+    if not directory.is_dir():
+        return []
+    found = []
+    for path in directory.glob("*.request.json"):
+        request = read_json(path)
+        review_id = request.get("id") if isinstance(request, dict) else None
+        if not isinstance(review_id, str) or review_id == except_id:
+            continue
+        if review_state(path, request, only=("lifecycle",))["parts"]["lifecycle"] not in WAITING_LIFECYCLES:
+            continue
+        title = request.get("title")
+        if not isinstance(title, str) or not title.strip():
+            files = request_files(request)
+            title = Path(files[0]).name if files else review_id
+        try:
+            sent = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        found.append((sent, review_id, " ".join(title.split())))
+    found.sort(reverse=True)
+    return [{"id": review_id, "title": title} for _, review_id, title in found]
+
+
 def cancel(compass_vault, request_id):
     """Withdraw the pending request whose id is exactly `request_id` by
     removing its request file and the changes record and claim beside it; True
