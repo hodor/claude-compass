@@ -36,7 +36,8 @@ Card list as JSON:
 
 Question choices:
 
-- A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess. Each marked guess gets Right, Wrong and Not sure and its own text field, so the human answers where the question stands.
+- A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess answer.
+- A marked guess draws the Waiting on you mark on every card. On a card with `"ask_guesses": "yes"` each guess also gets Right, Wrong and Not sure and its own text field, right after the guess. The card file holds it as an `ask_guesses: yes` line.
 
 
 The meaning file:

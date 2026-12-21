@@ -11,7 +11,7 @@ import decklib  # noqa: E402
 
 def _card(text):
     return {"id": "c1", "part": "finding", "headline": "Garden beds",
-            "text": text}
+            "text": text, "ask_guesses": "yes"}
 
 
 def _order(html_text):
@@ -60,7 +60,8 @@ def test_a_question_card_shows_its_answer_right_after_the_question():
             "picture": "<svg><rect/><rect/><rect/></svg>",
             "text": ["North: more sun.", "South: near the tap.",
                      "Nobody measured the shade [guess: south is shadier]"],
-            "choices": ["North", "South"], "recommended": "North"}
+            "choices": ["North", "South"], "recommended": "North",
+            "ask_guesses": "yes"}
     page = decklib._render_card(card, "rec", "abc", None)
     question_end = page.index("</h2>")
     answer = page.index('data-answer-id="q1"')

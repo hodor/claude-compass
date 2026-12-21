@@ -14,7 +14,8 @@
         "The nested layout read the same files in 31 seconds. [guess]"
       ],
       "lines": "3,4,7,8",
-      "sources": []
+      "sources": [],
+      "ask_guesses": "yes"
     },
     {
       "id": "c-question",

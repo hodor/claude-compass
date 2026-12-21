@@ -55,6 +55,7 @@ def test_two_answers_with_one_id_are_refused(project):
     doc = load_cards()
     question = pick_card(doc, "c-question")
     question["text"] = ["A claim. [guess: the disk was idle]"]
+    question["ask_guesses"] = "yes"
     twin = copy.deepcopy(question)
     twin["id"] = "c-question.g1"
     twin["headline"] = "A second question that reuses the guess id."

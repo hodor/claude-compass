@@ -128,7 +128,7 @@ The review layer draws a widget for each saved answer. Built-in types are in `pl
 |---|---|---|
 | `answer` | One-word choices and a text field under a question | A card with part `question`; `choices` sets the words (default Yes, No, Not sure) and `recommended` names the one to go with |
 | `choice` | A pick between pictures, texts or videos, and a text field | A card with `options` |
-| `waiting` | Right, Wrong, Not sure and a text field beside a "Waiting on you" point | `[guess: the words]` in the card text |
+| `waiting` | Right, Wrong, Not sure and a text field beside a "Waiting on you" point | `[guess: the words]` in the text of a card with `"ask_guesses": "yes"` |
 | `note` | A note box with its kind | The human, on any area of the page |
 | `mark` | A Good or Bad mark | The human, on any area of the page |
 | `verdict` | Approve and Needs changes, and a note | The review bar, on every document |

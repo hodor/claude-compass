@@ -27,10 +27,10 @@ The card list is JSON with `record` and `cards`, one object per card with `id`, 
 
 Card rules, each with its reason:
 
-- Make the first card the overview: it says what the page shows and what the human decides, and names every guess in the record.
+- Make the first card the overview: it says what the page shows and what the human decides, and names each guess in the record.
 - Make one card per point, each opening with its plain sentence.
 - Make each card stand alone. State what it is about and answers first: an answer without its question cannot be judged.
-- Write a point you did not check as `[guess: the words]` in the card text. The record keeps that marker. The page draws it with the "Waiting on you" icon and the words "Waiting on you", so the human sees what you did not check.
+- Check a point yourself when you can. `[guess: the words]` marks an unchecked point that matters to the decision; the page draws it with the "Waiting on you" icon and words. `"ask_guesses": "yes"` adds an answer under each guess.
 - A `question` card may list one-word `choices` (default Yes, No, Not sure) and a `recommended` one for "Go with recommended".
 - A card may list `options` (pictures, texts or videos) in place of `choices`, and `recommended` may name an option id: see `card-format.md`.
 - A picture shows that card's own content: its structure, numbers, flow or the thing itself. Never use decoration: it scored below text alone and lowered learning.

@@ -63,7 +63,9 @@ MARK_ROWS = [
 
 def marked_cards():
     doc = load_cards()
-    pick_card(doc, "c-finding")["text"].append(TWO_MARKS)
+    finding = pick_card(doc, "c-finding")
+    finding["text"].append(TWO_MARKS)
+    finding["ask_guesses"] = "yes"
     return doc
 
 
