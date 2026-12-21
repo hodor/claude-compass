@@ -233,7 +233,10 @@ def test_the_part_rows_are_sorted_by_cost_and_name_their_group(world):
     costs = [float(re.search(r"\$([\d,]+\.\d\d)", row).group(1).replace(",", ""))
              for row in rows]
     assert costs == sorted(costs, reverse=True)
-    assert any(OTHER + " / " + parts.OTHER in row for row in rows)
+    for part in ("your messages", "Claude Code's system prompt",
+                 "the model's own output"):
+        assert any(OTHER + " / " + part in row for row in rows), part
+    assert not any(OTHER + " / " + parts.OTHER in row for row in rows)
     assert any(COMPASS + " / rule compass-pipeline" in row for row in rows)
     assert any(OTHER + " / " + parts.OWN in row for row in rows)
 
@@ -292,8 +295,12 @@ def test_the_two_fixed_lines_and_the_other_line_close_the_report(world):
     assert SHARES_NOTE in out and COST_NOTE in out
     tail = out.splitlines()[-3:]
     assert tail[0] == SHARES_NOTE and tail[1] == COST_NOTE
-    assert tail[2].startswith("Parts named 'other'")
-    assert "tool results" in tail[2] and "one total" in tail[2]
+    assert tail[2].startswith("Text with no Compass name is split by kind")
+    for kind in ("tool results", "file reads", "your messages",
+                 "the model's own output", "the model's thinking",
+                 "tool calls", "images and files"):
+        assert kind in tail[2], kind
+    assert "one total" not in out
 
 
 # ----- models with no price
