@@ -3,11 +3,11 @@
 
 What they pin (builds on `test_review_web.py` and `test_review_bar_project.py`).
 
-    `reviewlib.waiting_reviews(compass_vault, except_id=None)` lists the
+    `reviewlib.list_waiting_reviews(compass_vault, except_id=None)` lists the
     reviews of the project that wait on the human: each one's lifecycle in
     `review_state` is `requested` or `open` (no answer to any document yet, not
     closed, withdrawn or replaced). Each entry is `{"id", "title"}`, newest
-    request first; a review with no title is named by its first document.
+    request first; a review with no title is named by the file name of its first document.
     `except_id` leaves one review out.
 
     `web.bar_html(..., waiting=[{"title", "url"}, ...])` carries a
@@ -53,25 +53,24 @@ ONE = {"title": "Ship the quokka tier?", "url": "/r/20261219T101500-aaaaaa/" + "
 TWO = {"title": "Rename the vault?", "url": "/r/20261220T101500-bbbbbb/" + "b" * 64}
 
 
-def bar(**kw):
+def build_bar(**kw):
     return web_module().bar_html("Approve?", DOCS, **kw)
 
 
-def markup(page):
+def strip_scripts(page):
     return re.sub(r"<script>.*?</script>", "", page, flags=re.DOTALL)
 
 
-def the_list(page):
-    found = re.search(r'<nav class="waiting-on-you"([^>]*)>(.*?)</nav>', markup(page), re.DOTALL)
-    return found
+def find_list(page):
+    return re.search(r'<nav class="waiting-on-you"([^>]*)>(.*?)</nav>', strip_scripts(page), re.DOTALL)
 
 
-def links(page):
-    found = the_list(page)
+def read_links(page):
+    found = find_list(page)
     return re.findall(r'<a href="([^"]*)"[^>]*>(.*?)</a>', found.group(2)) if found else []
 
 
-def tab_title(page):
+def read_tab_title(page):
     return re.search(r"<title>(.*?)</title>", page).group(1)
 
 
@@ -79,35 +78,35 @@ class Markup(unittest.TestCase):
     def test_each_waiting_review_is_a_link_with_its_question_in_the_given_order(self):
         """Adversarial where: the entries come out sorted again, the title is
         not the link text, or the url is not the link target."""
-        page = bar(waiting=[TWO, ONE])
-        self.assertEqual(links(page), [(TWO["url"], TWO["title"]), (ONE["url"], ONE["title"])])
-        self.assertIn('data-count="2"', the_list(page).group(1))
-        self.assertNotIn("hidden", the_list(page).group(1))
+        page = build_bar(waiting=[TWO, ONE])
+        self.assertEqual(read_links(page), [(TWO["url"], TWO["title"]), (ONE["url"], ONE["title"])])
+        self.assertIn('data-count="2"', find_list(page).group(1))
+        self.assertNotIn("hidden", find_list(page).group(1))
 
     def test_no_entries_leave_a_hidden_empty_list_and_the_plain_title(self):
         """Adversarial where: an empty list shows, no element exists for the
         script to fill later, or the title carries a count of zero."""
         for waiting in (None, []):
-            page = bar(waiting=waiting)
-            found = the_list(page)
+            page = build_bar(waiting=waiting)
+            found = find_list(page)
             self.assertIsNotNone(found)
             self.assertIn("hidden", found.group(1))
             self.assertIn('data-count="0"', found.group(1))
-            self.assertEqual(links(page), [])
-            self.assertEqual(tab_title(page), "Approve?")
+            self.assertEqual(read_links(page), [])
+            self.assertEqual(read_tab_title(page), "Approve?")
 
     def test_the_count_opens_the_tab_title_before_the_project_name(self):
         """Adversarial where: the count is missing from the title, trails it,
         or counts something other than the entries."""
-        page = bar(waiting=[ONE, TWO], project="garden-planner")
-        self.assertEqual(tab_title(page), "(2 waiting) garden-planner - Approve?")
-        self.assertEqual(tab_title(bar(waiting=[ONE])), "(1 waiting) Approve?")
+        page = build_bar(waiting=[ONE, TWO], project="garden-planner")
+        self.assertEqual(read_tab_title(page), "(2 waiting) garden-planner - Approve?")
+        self.assertEqual(read_tab_title(build_bar(waiting=[ONE])), "(1 waiting) Approve?")
 
     def test_a_title_that_is_markup_is_escaped_in_the_text_and_the_target(self):
         """Adversarial where: a question with tags or quotes becomes markup of
         the page, or breaks out of the link target."""
         hostile = {"title": '<img src=x onerror=alert(1)>"&', "url": '/r/x/y"><script>alert(2)</script>'}
-        page = markup(bar(waiting=[hostile]))
+        page = strip_scripts(build_bar(waiting=[hostile]))
         self.assertNotIn("<img", page)
         self.assertNotIn("<script>alert", page)
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;&quot;&amp;", page)
@@ -115,13 +114,13 @@ class Markup(unittest.TestCase):
     def test_the_list_sits_outside_the_header_row(self):
         """Adversarial where: a long list lands inside the one-row header and
         pushes the tabs and buttons out of line."""
-        page = markup(bar(waiting=[ONE, TWO]))
+        page = strip_scripts(build_bar(waiting=[ONE, TWO]))
         header = re.search(r'<header class="top">.*?</header>', page, re.DOTALL).group(0)
         self.assertNotIn("waiting-on-you", header)
 
 
 class Waiting(WebProject):
-    def three(self):
+    def send_three(self):
         """Three reviews, oldest first, one document each; the request files
         get distinct times so the order does not rest on the clock tick."""
         self.serve()
@@ -133,55 +132,55 @@ class Waiting(WebProject):
             os.utime(path, ns=(10**18 + number * 10**9, 10**18 + number * 10**9))
         return ids
 
-    def listed(self, except_id=None):
-        return [(w["id"], w["title"]) for w in reviewlib.waiting_reviews(self.vault, except_id)]
+    def list_waiting(self, except_id=None):
+        return [(w["id"], w["title"]) for w in reviewlib.list_waiting_reviews(self.vault, except_id)]
 
 
 class Library(Waiting):
     def test_waiting_reviews_come_newest_first_and_leave_out_the_one_asked(self):
         """Adversarial where: the order is oldest first or by id text, or the
         review being viewed is listed beside itself."""
-        a, b, c = self.three()
-        self.assertEqual(self.listed(), [(c, "Second spec question"), (b, "Spec question"), (a, "Plan question")])
-        self.assertEqual(self.listed(except_id=c), [(b, "Spec question"), (a, "Plan question")])
+        a, b, c = self.send_three()
+        self.assertEqual(self.list_waiting(), [(c, "Second spec question"), (b, "Spec question"), (a, "Plan question")])
+        self.assertEqual(self.list_waiting(except_id=c), [(b, "Spec question"), (a, "Plan question")])
 
     def test_an_answered_closed_or_withdrawn_review_is_not_waiting(self):
         """Adversarial where: a review the human answered, closed or withdrew
         still reads as waiting."""
-        a, b, c = self.three()
+        a, b, c = self.send_three()
         self.assertEqual(self.verdict(0, "approved", rid=a), 200)
-        self.assertEqual([i for i, _ in self.listed()], [c, b])
+        self.assertEqual([i for i, _ in self.list_waiting()], [c, b])
         reviewlib.closed_path(reviewlib.review_dir(self.vault) / f"{b}.request.json").write_bytes(b"")
-        self.assertEqual([i for i, _ in self.listed()], [c])
+        self.assertEqual([i for i, _ in self.list_waiting()], [c])
         self.assertTrue(reviewlib.cancel(self.vault, c))
-        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.list_waiting(), [])
 
     def test_a_review_with_no_title_is_named_by_its_first_document(self):
         """Adversarial where: an untitled review is listed with an empty or
         None question."""
         self.serve()
         rid = self.send(str(self.plan))["id"]
-        self.assertEqual(self.listed(), [(rid, self.rel(self.plan))])
+        self.assertEqual(self.list_waiting(), [(rid, self.plan.name)])
 
     def test_a_title_is_one_line(self):
         """Adversarial where: a title with a line break reaches the list as
         two lines."""
         self.serve()
         rid = self.send(str(self.plan), "--title", "first line\nsecond   line")["id"]
-        self.assertEqual(self.listed(), [(rid, "first line second line")])
+        self.assertEqual(self.list_waiting(), [(rid, "first line second line")])
 
 
 class Served(Waiting):
     def test_a_bar_lists_every_other_waiting_review_with_its_own_token(self):
         """Adversarial where: the bar lists itself, lists another review under
         the wrong token, lists them oldest first, or carries a local path."""
-        a, b, c = self.three()
+        a, b, c = self.send_three()
         self.rid = c
         status, _, text = self.bar()
         self.assertEqual(status, 200)
-        self.assertEqual(links(text), [(f"/r/{b}/{self.token(b)}", "Spec question"),
+        self.assertEqual(read_links(text), [(f"/r/{b}/{self.token(b)}", "Spec question"),
                                        (f"/r/{a}/{self.token(a)}", "Plan question")])
-        self.assertTrue(tab_title(text).startswith(f"(2 waiting) {self.vault.resolve().parent.name} - "))
+        self.assertTrue(read_tab_title(text).startswith(f"(2 waiting) {self.vault.resolve().parent.name} - "))
         project = self.vault.resolve().parent
         for local in (str(project), project.as_posix(), str(self.vault), self.vault.as_posix()):
             self.assertNotIn(local, text)
@@ -191,34 +190,34 @@ class Served(Waiting):
         one review shows a list of one."""
         self.start(self.plan)
         text = self.bar()[2]
-        self.assertEqual(links(text), [])
-        self.assertNotIn("waiting)", tab_title(text))
+        self.assertEqual(read_links(text), [])
+        self.assertNotIn("waiting)", read_tab_title(text))
 
     def test_the_list_follows_the_files_on_the_next_look(self):
         """Adversarial where: the list is built once and a later copy of the bar
         keeps showing a review that was answered, or misses a new one."""
-        a, b, c = self.three()
+        a, _, c = self.send_three()
         self.rid = c
-        self.assertEqual(len(links(self.bar()[2])), 2)
+        self.assertEqual(len(read_links(self.bar()[2])), 2)
         self.assertEqual(self.verdict(0, "approved", rid=a), 200)
-        self.assertEqual([t for _, t in links(self.bar()[2])], ["Spec question"])
+        self.assertEqual([t for _, t in read_links(self.bar()[2])], ["Spec question"])
         fresh = self.send(str(self.page), "--title", "Page question")["id"]
-        self.assertIn(f"/r/{fresh}/{self.token(fresh)}", [u for u, _ in links(self.bar()[2])])
+        self.assertIn(f"/r/{fresh}/{self.token(fresh)}", [u for u, _ in read_links(self.bar()[2])])
 
     def test_a_closed_review_still_lists_the_ones_that_wait(self):
         """Adversarial where: the list is dropped from a finished bar, so a
         human who ends one review forgets the others."""
-        a, b, c = self.three()
+        a, _, _ = self.send_three()
         self.rid = a
         self.assertEqual(self.verdict(0, "approved"), 200)
         self.route("done", {})
         text = self.bar()[2]
         self.assertIn("data-finished", text)
-        self.assertEqual(len(links(text)), 2)
+        self.assertEqual(len(read_links(text)), 2)
 
 
 class Status(Waiting):
-    def lines(self):
+    def read_lines(self):
         code, out, err = self.review("--status")
         self.assertEqual(code, 0, err)
         return out.splitlines()
@@ -226,8 +225,8 @@ class Status(Waiting):
     def test_each_pending_line_ends_with_the_address_to_open_when_the_service_runs(self):
         """Adversarial where: the address is missing, belongs to another
         review, uses another token, or replaces the file name."""
-        a, b, c = self.three()
-        lines = self.lines()
+        a, b, c = self.send_three()
+        lines = self.read_lines()
         self.assertEqual(len(lines), 3)
         by_id = {line.split(" ")[1]: line for line in lines}
         self.assertEqual(sorted(by_id), sorted((a, b, c)))
@@ -244,7 +243,7 @@ class Status(Waiting):
         and breaks the line a reader or a script splits."""
         self.serve()
         rid = self.send(str(self.plan), str(self.doc), str(self.spec2), "--title", "Three")["id"]
-        line = self.lines()[0]
+        line = self.read_lines()[0]
         self.assertTrue(line.startswith(f"pending {rid} {self.rel(self.plan)} (+2 more) http://127.0.0.1:"), line)
 
     def test_with_no_service_the_line_is_the_plain_one(self):
@@ -253,7 +252,7 @@ class Status(Waiting):
         self.serve()
         rid = self.send(str(self.plan))["id"]
         self.service.stop()
-        self.assertEqual(self.lines(), [f"pending {rid} {self.rel(self.plan)}"])
+        self.assertEqual(self.read_lines(), [f"pending {rid} {self.rel(self.plan)}"])
 
 
 BAR_PRELUDE = r"""
@@ -262,7 +261,7 @@ LIST.innerHTML = "";
 """
 
 
-def node_run(replies, start_text=""):
+def run_node(replies, start_text=""):
     node = shutil.which("node")
     if node is None:
         raise unittest.SkipTest("node is not installed")
@@ -293,8 +292,8 @@ class ScriptFollowsTheList(unittest.TestCase):
         """Adversarial where: the list is read only from the first copy of the
         page, a copy with entries leaves the list hidden, a later copy with
         none leaves the old entries, or the tab title keeps its first words."""
-        replies = [bar(waiting=[ONE, TWO]), bar(waiting=[ONE]), bar(waiting=[])]
-        rounds = node_run(replies)
+        replies = [build_bar(waiting=[ONE, TWO]), build_bar(waiting=[ONE]), build_bar(waiting=[])]
+        rounds = run_node(replies)
         seen = rounds[:3]
         self.assertEqual([r["count"] for r in seen], ["2", "1", "0"])
         self.assertEqual([r["hidden"] for r in seen], [False, False, True])
@@ -308,6 +307,6 @@ class ScriptFollowsTheList(unittest.TestCase):
         """Adversarial where: the script builds the links from the text and
         drops the escaping of a title."""
         hostile = {"title": "<b>x</b> & y", "url": "/r/x/y"}
-        rounds = node_run([bar(waiting=[hostile])])
+        rounds = run_node([build_bar(waiting=[hostile])])
         self.assertIn("&lt;b&gt;x&lt;/b&gt; &amp; y", rounds[0]["list"])
         self.assertNotIn("<b>", rounds[0]["list"])

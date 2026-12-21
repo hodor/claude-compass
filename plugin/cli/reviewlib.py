@@ -1455,12 +1455,12 @@ def pending(compass_vault):
 WAITING_LIFECYCLES = ("requested", "open")
 
 
-def waiting_reviews(compass_vault, except_id=None):
+def list_waiting_reviews(compass_vault, except_id=None):
     """`[{"id", "title"}]` for each review of the vault that waits on the
     human, newest request first: its lifecycle in `review_state` is
     `requested` or `open`, so no document has an answer and the review is not
-    closed, withdrawn or replaced. A review with no title is named by its first
-    document, and a title is one line. `except_id` leaves one review out."""
+    closed, withdrawn or replaced. A review with no title is named by the file name of its
+    first document, and a title is one line. `except_id` leaves one review out."""
     directory = review_dir(compass_vault)
     if not directory.is_dir():
         return []
@@ -1475,7 +1475,7 @@ def waiting_reviews(compass_vault, except_id=None):
         title = request.get("title")
         if not isinstance(title, str) or not title.strip():
             files = request_files(request)
-            title = files[0] if files else review_id
+            title = Path(files[0]).name if files else review_id
         try:
             sent = path.stat().st_mtime_ns
         except OSError:

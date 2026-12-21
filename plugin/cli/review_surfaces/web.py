@@ -1580,7 +1580,7 @@ def _state_line(finished, working, activity, following):
     return "open", STATE_WORDS["open"], None
 
 
-def _waiting_list(entries):
+def render_waiting_list(entries):
     """The `<nav class="waiting-on-you">` element for `entries`, each
     `{"title", "url"}`: a heading and one link per entry, hidden and empty when
     there are none."""
@@ -1650,7 +1650,7 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
     if entries_waiting:
         tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
-    waiting_list = _waiting_list(entries_waiting)
+    waiting_list = render_waiting_list(entries_waiting)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
