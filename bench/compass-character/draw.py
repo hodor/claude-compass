@@ -4790,7 +4790,7 @@ def _state_steps(pose, heading, move):
              "ccw": ([h for h in reversed(SPIN)], 50),
              "wobble": (list(WOBBLE), 200),
              "swing": ([0, 45, 0, -45], 450),
-             "jitter": ([0, 12, -12, 6, -6, 0], 80)}
+             "jitter": ([0, 15, -15, 15, -15, 0], 80)}
     sequence, ms = paths[move]
     return [Step(pose, h % 360, ms) for h in sequence], True
 
@@ -4822,7 +4822,7 @@ def _event_steps(pose, heading, move):
         return [Step(pose, h, 40) for h in SPIN[::2]] + [held]
     if move == "swing":
         return [Step(pose, h % 360, 150) for h in (0, 45, -45, 30)] + [held]
-    return [Step(pose, h % 360, 70) for h in (0, 12, -12, 6)] + [held]
+    return [Step(pose, h % 360, 70) for h in (0, 15, -15, 15)] + [held]
 
 
 def _register(look_id, kind, name, recipe, move, steps, loop):

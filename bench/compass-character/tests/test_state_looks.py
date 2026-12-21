@@ -249,7 +249,7 @@ def test_a_look_defined_twice_is_refused(monkeypatch):
     ("dot flat down white sparkle", "unknown mark"),
     ("dot flat down white none tone=plaid", "unknown tone"),
     ("dot flat down white excl@middle", "unknown slot"),
-    ("dot flat cheer white excl@tl", "covers the arms"),
+    ("dot flat cheer white ques@tl", "covers the arms"),
 ])
 def test_a_look_naming_a_part_the_buddy_lacks_is_refused(monkeypatch, recipe,
                                                          problem):

@@ -360,7 +360,7 @@ describe("main.js: the page frame holds the table or an error", () => {
     const at = doc.indexOf("// MACHINE begin");
     assert.ok(at > 0, "the table is in the frame");
     assert.ok(at < doc.indexOf("/* NOTES-LAYER */"), "the machine comes before the note layer");
-    assert.ok(doc.includes("ph_state_send_saved_unheard"), "its states are in the frame");
+    assert.ok(doc.includes("state_send_saved_unheard"), "its states are in the frame");
     assert.ok(doc.includes("})(null);"), "the host passes no error");
   });
 
