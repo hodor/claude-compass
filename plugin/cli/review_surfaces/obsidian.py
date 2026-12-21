@@ -31,7 +31,7 @@ from review_surfaces import foreground
 NAME = "obsidian"
 label = "Obsidian"
 PLUGIN_ID = "compass-review"
-PLUGIN_FILES = ("main.js", "manifest.json", "styles.css", "notes.js", "widgets/index.js", "character.js")
+PLUGIN_FILES = ("main.js", "manifest.json", "styles.css", "machine.js", "notes.js", "widgets/index.js", "character.js")
 FOUNTAIN_FILES = ("main.js", "manifest.json", "styles.css", "LICENSE")
 BUNDLED_PLUGINS = (
     {"id": PLUGIN_ID, "files": PLUGIN_FILES, "review": True},

@@ -1938,6 +1938,8 @@ function pipelineFor(specPath, docs) {
 const NOTES_LAYER_FILE = "notes.js";
 const WIDGETS_FILE = "widgets/index.js";
 const CHARACTER_FILE = "character.js";
+const MACHINE_FILE = "machine.js";
+const MACHINE_TABLE = /\/\/ MACHINE begin\s*const MACHINE = ([\s\S]*?);\s*\/\/ MACHINE end/;
 const PAGE_BACKGROUND = "#12161c";
 const PAGE_SANDBOX = "allow-scripts";
 const NOTES_LOCK_WAIT_MS = 30000;
@@ -2265,6 +2267,43 @@ function bootInFrame() {
 function maskInert(text) {
   const blank = (m) => m.replace(/[^\n]/g, " ");
   return text.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, blank);
+}
+
+// Why the text of `machine.js` holds no usable table, or null when it holds one:
+// the JSON between its MACHINE markers parses to an object with parts, states
+// and events.
+function machineTableError(text) {
+  const marked = MACHINE_TABLE.exec(String(text));
+  if (!marked) return `${MACHINE_FILE} holds no table between its MACHINE markers`;
+  let table;
+  try {
+    table = JSON.parse(marked[1]);
+  } catch (e) {
+    return `the table in ${MACHINE_FILE} is not valid JSON: ${e.message}`;
+  }
+  if (!isPlain(table) || !isPlain(table.parts) || !Array.isArray(table.states) || !Array.isArray(table.events)) {
+    return `the table in ${MACHINE_FILE} lacks its parts, states or events`;
+  }
+  return null;
+}
+
+// The script that puts an error banner at the top of the page when the review
+// state list did not load (`message`) or when the loaded list reports
+// problems of its own.
+function machineGuardSource(message) {
+  return `(function (message) {
+  var error = message || (self.CompassMachine ? self.CompassMachine.error : "the review state list did not load");
+  if (!error) return;
+  function show() {
+    var box = document.createElement("div");
+    box.className = "compass-machine-error";
+    box.setAttribute("role", "alert");
+    box.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:2147483647;padding:8px 12px;background:#7a1f1f;color:#fff;font:13px/1.4 system-ui,sans-serif";
+    box.textContent = "The review state list cannot be used: " + error;
+    (document.body || document.documentElement).appendChild(box);
+  }
+  if (document.body) show(); else document.addEventListener("DOMContentLoaded", show);
+})(${JSON.stringify(message || null)});`;
 }
 
 // The text of the frame: `pageText` with a dark background rule at the top of
@@ -3258,11 +3297,24 @@ class CompassReview extends Plugin {
   }
 
   // The text of the frame for `rec`: the page, the layer and the state of the
-  // notes file of the review the page is listed in.
+  // notes file of the review the page is listed in. The review state list
+  // (`machine.js`) comes first in the layer; when it cannot be read, holds no
+  // table or holds a table that is not sound, the page shows that as an error
+  // in place of the list.
   async pageSrcdoc(rec, pageText) {
     let layer = "";
+    let machineError = null;
     try {
-      layer = await this.app.vault.adapter.read(`${this.manifest.dir}/${NOTES_LAYER_FILE}`);
+      const machineText = await this.app.vault.adapter.read(`${this.manifest.dir}/${MACHINE_FILE}`);
+      machineError = machineTableError(machineText);
+      if (!machineError) layer += machineText + "\n";
+    } catch (e) {
+      machineError = `${MACHINE_FILE} cannot be read: ${e && e.message ? e.message : e}`;
+      console.warn(`[compass-review] the review state list ${MACHINE_FILE} could not be read`, e);
+    }
+    layer += machineGuardSource(machineError) + "\n";
+    try {
+      layer += await this.app.vault.adapter.read(`${this.manifest.dir}/${NOTES_LAYER_FILE}`);
     } catch (e) {
       console.warn(`[compass-review] the note layer ${NOTES_LAYER_FILE} could not be read`, e);
     }
