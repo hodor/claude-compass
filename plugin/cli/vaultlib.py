@@ -31,6 +31,48 @@ TYPE_TO_DIR = {
     "convention": "conventions",
 }
 
+# Vault-relative paths `compass sync` writes from the vault's own content:
+# the indexes, catalogs and working set it regenerates after every vault
+# write. Exact matches only: a nested folder's index.md is an artifact,
+# except the conventions store's, which sync regenerates from the entries.
+SYNC_OUTPUTS = frozenset({
+    "index.md",
+    "conventions/index.md",
+    "meta/tag-index.yaml",
+    "meta/lessons-catalog.yaml",
+    "meta/working-set.yaml",
+})
+
+# Vault-relative files Compass's hooks and CLI calls write on their own,
+# with no agent asking: the per-command usage record, the capture settings
+# materialized on first read, the install record, and the append-only run
+# logs. Together with SYNC_OUTPUTS and everything under BOOKKEEPING_DIRS they
+# are Compass's bookkeeping, which any session rewrites as a side effect.
+BOOKKEEPING_FILES = SYNC_OUTPUTS | frozenset({
+    "meta/usage.yaml",
+    "meta/capture.json",
+    "meta/installed.json",
+    "meta/route-log.jsonl",
+    "meta/station-log.jsonl",
+    "meta/clone-log.jsonl",
+})
+
+# Vault-relative folders whose every file is runtime scratch: per-session
+# state, locks, logs and reports.
+BOOKKEEPING_DIRS = ("tmp/",)
+
+
+def is_bookkeeping(rel):
+    """True when `rel`, a vault-relative path in either slash direction, is a
+    file Compass's hooks and CLI calls write on their own."""
+    rel = str(rel).replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if os.name == "nt":
+        rel = rel.casefold()
+    return rel in BOOKKEEPING_FILES or rel.startswith(BOOKKEEPING_DIRS)
+
+
 CARD_FILE_SUFFIX = ".cards.md"
 
 # A loop folder is `loops/LOOP-NNN-name/`; only its `index.md` is an artifact.
