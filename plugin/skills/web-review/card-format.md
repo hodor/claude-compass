@@ -15,7 +15,7 @@ Card limits:
 
 - A headline has at most 25 words and one sentence.
 - A card holds at most 60 words below its headline: its paragraphs and its labelled parts. The words of a picture and of an answer widget do not count.
-- A page holds at most 12 cards. A document that needs more goes to the human as more than one review.
+- A page holds as few cards as the record needs, three when three are enough, and at most 12. A document that needs more goes to the human as more than one review.
 - `deck check` and `deck build` refuse a page over a limit, name the card and the count, and the build leaves the earlier page in place. Make the idea simpler or split it into another card.
 
 

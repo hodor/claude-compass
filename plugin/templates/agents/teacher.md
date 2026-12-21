@@ -47,6 +47,7 @@ Follow these steps on every card:
 
 - Every card cites the record lines it says, in `lines`.
 - A card holds at most 60 words below its headline.
+- A page holds as few cards as the record needs: a record with three points is a page of three or four cards. Never add a card to fill a page.
 - A page holds at most 12 cards. A topic that needs more room becomes more cards in order, overview first. Past 12 cards it becomes a second review, with its own record and page.
 - A point you did not check is written `[guess: the words]`.
 - You write nothing the record does not hold. A claim the record lacks goes into the record first, by the agent that owns the record, never by you.

@@ -56,7 +56,7 @@ MARK_ROWS = [
     ("words_after_the_mark", "c-overview", FIRST_SENTENCE,
      ["the disk was idle"]),
     ("a_bare_mark", "c-overview", SECOND_SENTENCE, [None]),
-    ("two_marks_in_one_paragraph", "c-finding", "Two marks:",
+    ("two_marks_in_one_text_item", "c-finding", "Two marks:",
      ["alpha words", "beta words"]),
 ]
 
@@ -121,7 +121,10 @@ def assert_marks(tree, symbol):
     beside them; with `symbol` None no icon is drawn at all."""
     for name, card_id, sentence, words in MARK_ROWS:
         paragraph = paragraph_holding(tree, card_id, sentence)
-        marks = outermost_marks(paragraph)
+        paragraphs = find_article(tree, card_id).find_all("p")
+        start = next(i for i, p in enumerate(paragraphs) if p is paragraph)
+        marks = [m for p in paragraphs[start:start + len(words)]
+                 for m in outermost_marks(p)][:len(words)]
         assert len(marks) == len(words), (name, [squeeze(m.text()) for m in marks])
         for mark, expected in zip(marks, words):
             shown = squeeze(text_without_icons(mark))

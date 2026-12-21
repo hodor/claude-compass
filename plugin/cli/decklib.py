@@ -1979,6 +1979,22 @@ def _guesses_of(item):
             for found in GUESS_IN_TEXT.finditer(text)]
 
 
+def _text_pieces(item):
+    """A text item cut after each `[guess]` marker, so each guess's answer
+    sits right after the guess: the first piece keeps the item's label, and
+    a blank tail after the last marker is dropped. An item with at most one
+    marker stays whole."""
+    text = item["text"] if isinstance(item, dict) else item
+    ends = [found.end() for found in GUESS_IN_TEXT.finditer(text)]
+    if len(ends) < 2:
+        return [item]
+    cuts = [0] + ends + ([len(text)] if text[ends[-1]:].strip() else [])
+    pieces = [text[start:end].strip() for start, end in zip(cuts, cuts[1:])]
+    if isinstance(item, dict):
+        return [dict(item, text=pieces[0])] + pieces[1:]
+    return pieces
+
+
 def _render_text(item, more=None, icon_name=None):
     if isinstance(item, dict):
         return "<p><strong>%s</strong> %s</p>" % (
@@ -2024,13 +2040,16 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
         return _render_record_line(line) if line else None
     guess_number = 0
     for item in card.get("text", []):
-        parts.append(_render_text(item, more, icon_name))
-        for words in _guesses_of(item):
-            guess_number += 1
-            parts.append(_render_answer(
-                _guess_answer_id(card["id"], guess_number), words,
-                "Is this right?", GUESS_CHOICES, GUESS_CHOICES,
-                GUESS_RECOMMENDED))
+        guesses = _guesses_of(item)
+        pieces = _text_pieces(item)
+        for index, piece in enumerate(pieces):
+            parts.append(_render_text(piece, more, icon_name))
+            if index < len(guesses):
+                guess_number += 1
+                parts.append(_render_answer(
+                    _guess_answer_id(card["id"], guess_number),
+                    guesses[index], "Is this right?", GUESS_CHOICES,
+                    GUESS_CHOICES, GUESS_RECOMMENDED))
     if card.get("options"):
         parts.append(_render_options(card))
     elif card["part"] == "question":
