@@ -43,6 +43,12 @@ Always pass `--rev` or `--before`. Inspect the diff as well: the checker cannot 
 - Inbound backlinks work, and scripts appear as graph nodes with attachments shown. Outbound script links remain outside Obsidian's index.
 - Note renames rewrite script links. When renaming a script, accept Obsidian's link-update prompt.
 
+## Checkout and Compass tools
+
+- When a project's git attributes can check files out with CRLF, add `*.fountain text eol=lf` to `.gitattributes`. Keep `-text` on fixture scripts whose bytes must not change. Review any existing script's line-ending normalization as its own change, apart from a scene edit.
+- A script write reaches `compass sync --hook` and records its write signal. Compass reads only markdown for properties, index lines and outbound links, so a script stays an attachment target: no index entry, no properties check, no scan of the links inside it. Editors reload an outside edit with no extra hook.
+- `compass validate` resolves a note's `[[pilot.fountain]]` and reports a bare `[[pilot]]` as a link to a missing document.
+
 ## Preview differences
 
 Preserve the source text and explain these differences when comparing previews:
