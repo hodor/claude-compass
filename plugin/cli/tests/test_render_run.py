@@ -77,11 +77,11 @@ def run_render(args, runner=None):
     return render.run(args, runner=runner)
 
 
-def numbered(count, prefix="line"):
+def number_lines(count, prefix="line"):
     return "\n".join(f"{prefix} {n}" for n in range(1, count + 1)) + "\n"
 
 
-def pid_alive(pid):
+def is_pid_alive(pid):
     if sys.platform == "win32":
         import ctypes
 
@@ -184,7 +184,7 @@ def test_output_with_no_known_cause_prints_no_cause_line(home, capsys):
 
 
 def test_cause_shown_even_when_it_scrolled_out_of_the_tail(home, capsys):
-    output = f"FileNotFoundError: {WIN_ERROR_2}\n" + numbered(60)
+    output = f"FileNotFoundError: {WIN_ERROR_2}\n" + number_lines(60)
     run_render(["run", "--", "manim"], FakeRunner(output, 1))
     out = capsys.readouterr().out
     assert MISSING_EXECUTABLE in out
@@ -215,7 +215,7 @@ def test_a_missing_command_is_reported_as_a_missing_executable(home, capsys):
 
 
 def test_failure_prints_only_the_last_30_lines_and_returns_the_exit_code(home, capsys):
-    code = run_render(["run", "--", "tool"], FakeRunner(numbered(100), 3))
+    code = run_render(["run", "--", "tool"], FakeRunner(number_lines(100), 3))
     out = capsys.readouterr().out
     assert code == 3
     assert "line 100" in out and "line 71" in out
@@ -240,7 +240,7 @@ def test_crlf_line_ends_count_once(home, capsys):
 
 
 def test_lines_flag_prints_exactly_that_many(home, capsys):
-    run_render(["run", "--lines", "5", "--", "tool"], FakeRunner(numbered(50), 1))
+    run_render(["run", "--lines", "5", "--", "tool"], FakeRunner(number_lines(50), 1))
     shown = [ln for ln in capsys.readouterr().out.splitlines() if re.fullmatch(r"line \d+", ln)]
     assert shown == [f"line {n}" for n in range(46, 51)]
 
@@ -260,7 +260,7 @@ def test_empty_output_still_reports_the_exit_code(home, capsys):
 
 
 def test_defaults_are_300_seconds_and_30_lines(home, capsys):
-    runner = FakeRunner(numbered(60), 1)
+    runner = FakeRunner(number_lines(60), 1)
     run_render(["run", "--", "tool"], runner)
     assert runner.calls[0][1] == 300
     shown = [ln for ln in capsys.readouterr().out.splitlines() if re.fullmatch(r"line \d+", ln)]
@@ -269,7 +269,7 @@ def test_defaults_are_300_seconds_and_30_lines(home, capsys):
 
 def test_render_json_changes_both_defaults(home, capsys):
     write_settings(home, {"timeout_seconds": 2, "last_lines": 4})
-    runner = FakeRunner(numbered(60), 1)
+    runner = FakeRunner(number_lines(60), 1)
     run_render(["run", "--", "tool"], runner)
     assert runner.calls[0][1] == 2
     shown = [ln for ln in capsys.readouterr().out.splitlines() if re.fullmatch(r"line \d+", ln)]
@@ -278,7 +278,7 @@ def test_render_json_changes_both_defaults(home, capsys):
 
 def test_flags_win_over_render_json(home, capsys):
     write_settings(home, {"timeout_seconds": 2, "last_lines": 4})
-    runner = FakeRunner(numbered(60), 1)
+    runner = FakeRunner(number_lines(60), 1)
     run_render(["run", "--timeout", "9", "--lines", "6", "--", "tool"], runner)
     assert runner.calls[0][1] == 9
     shown = [ln for ln in capsys.readouterr().out.splitlines() if re.fullmatch(r"line \d+", ln)]
@@ -434,9 +434,9 @@ def test_timeout_ends_the_command_and_its_grandchild(home, tmp_path, capsys):
     assert pid_file.is_file(), "the command never started its grandchild"
     pid = int(pid_file.read_text())
     deadline = time.time() + 10
-    while pid_alive(pid) and time.time() < deadline:
+    while is_pid_alive(pid) and time.time() < deadline:
         time.sleep(0.2)
-    assert not pid_alive(pid)
+    assert not is_pid_alive(pid)
 
 
 def test_timeout_keeps_the_output_written_before_it(home):
