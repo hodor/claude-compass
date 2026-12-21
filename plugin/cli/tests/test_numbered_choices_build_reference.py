@@ -120,8 +120,8 @@ class BuildReferenceTest(unittest.TestCase):
         self.assertTrue(review.startswith("**Review in a visual surface.**"))
         for needle in (
             "when an agent needs your decision on a document, it sends the document to you for review.",
-            "when you press approve, the agent does the work that follows.",
-            "when you press needs changes, the agent changes the document and sends you the next version.",
+            "when you press approve, the agent removes the \"you decide\" box from the document, follows your notes, does the work that follows,",
+            "when you press needs changes, the agent applies your notes and your edits, and sends you the next version",
             "a document outside `.compass` goes to your markdown editor.",
             "when no review page can open (`not configured`), the agent asks you in the terminal with numbered options",
             "the agent runs `compass review --cancel <id>` and takes that reply as your answer",
