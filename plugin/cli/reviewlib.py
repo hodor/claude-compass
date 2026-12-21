@@ -121,6 +121,9 @@ handed on after it closes, by the next waiter.
   "text"}`, `author` being `"human"` or `"compass"` and `at` an ISO time. A
   note that Compass proposed to move also carries `proposal`, `{"card_id",
   "at"}`; the anchor changes only when the human accepts the move on the page.
+  A page writes into the anchor of each placed note `slide_id` and `spot`,
+  `{"y", "x"}`, the top left of the mark on its slide as fractions of the box
+  around the slide's cards; `notes_in_page_order` orders notes by them.
   A note from which the human deleted messages carries `removed`, a list of
   `{"author", "at"}`, one per deleted message: a message it names is left out
   of the note's `messages` whenever the page's notes are merged in. A note with
@@ -214,6 +217,7 @@ import copy
 import glob
 import html
 import json
+import math
 import os
 import posixpath
 import re
@@ -2488,36 +2492,63 @@ def finish(request_path):
         return sorted(fresh + changed)
 
 
-def card_order(page_text):
-    """The `data-card-id` values of a page's text, each once, in document order."""
-    seen = []
-    for found in _CARD_ID.finditer(page_text or ""):
-        card = html.unescape(found.group(1) if found.group(1) is not None else found.group(2))
-        if card not in seen:
-            seen.append(card)
-    return seen
+_SLIDE_OR_CARD = re.compile(r"""<[a-zA-Z][^>]*?\sdata-(slide|card)-id\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def page_slides(page_text):
+    """The slides of a page as the note layer measures them, in document order:
+    `[{"id", "cards"}]`, one per element holding `data-slide-id`, `cards` being
+    the `data-card-id` values that follow it before the next slide."""
+    slides = []
+    for found in _SLIDE_OR_CARD.finditer(page_text or ""):
+        value = html.unescape(found.group(2) if found.group(2) is not None else found.group(3))
+        if found.group(1) == "slide":
+            slides.append({"id": value, "cards": []})
+        elif slides:
+            slides[-1]["cards"].append(value)
+    return slides
+
+
+def _spot(anchor):
+    """The `spot` `{"y", "x"}` of an anchor when both are numbers, else None."""
+    spot = anchor.get("spot")
+    if not isinstance(spot, dict):
+        return None
+    y, x = spot.get("y"), spot.get("x")
+    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (y, x))
+    return (y, x) if numbers else None
 
 
 def notes_in_page_order(notes, page_text=""):
-    """`notes` in the order of the page: by the position of the note's card
-    among the page's cards, then the top and then the left of the mark's share
-    of its card. A note whose card the page does not hold comes after those
-    whose card it holds, in the file's order, and notes at one spot keep the
-    file's order."""
-    cards = {card: at for at, card in enumerate(card_order(page_text))}
+    """`notes` in the order the review page shows them (the note layer's
+    `notesInPageOrder` and `compareOrderKeys`): by the index of the note's
+    slide among `page_slides` (the slide its anchor's `slide_id` names, else the
+    first holding its `card_id`; a note on no slide of the page last), then the
+    top and then the left of `anchor.spot`, the mark's place on its slide that
+    the page writes (a note with no spot after those with one on its slide),
+    then the file's order. Notes on no slide come last, in the file's order."""
+    slides = page_slides(page_text)
+    infinity = float("inf")
+
+    def slide_of(anchor):
+        named = anchor.get("slide_id")
+        if isinstance(named, str) and named:
+            for at, slide in enumerate(slides):
+                if slide["id"] == named:
+                    return at
+        card = anchor.get("card_id")
+        if isinstance(card, str) and card:
+            for at, slide in enumerate(slides):
+                if card in slide["cards"]:
+                    return at
+        return infinity
 
     def place(item):
         position, note = item
         anchor = note.get("anchor") if isinstance(note, dict) and isinstance(note.get("anchor"), dict) else {}
-        share = anchor.get("share") if isinstance(anchor.get("share"), dict) else {}
-
-        def number(key):
-            value = share.get(key)
-            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
-        card = cards.get(anchor.get("card_id"))
-        if card is None:
-            return (1, 0, 0, 0, position)
-        return (0, card, number("y"), number("x"), position)
+        slide = slide_of(anchor)
+        spot = (_spot(anchor) if slide != infinity else None) or (infinity, infinity)
+        return (slide, spot[0], spot[1], position)
     return [note for _, note in sorted(enumerate(notes), key=place)]
 
 

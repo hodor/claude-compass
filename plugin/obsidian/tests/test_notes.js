@@ -7192,3 +7192,49 @@ describe("layer: notes keep document order", () => {
     assert.deepEqual(again, texts, "a reload shows the same order");
   });
 });
+
+// ======================================================================
+// The page's order of notes, shared with reviewlib.notes_in_page_order.
+// ======================================================================
+describe("notes in page order: the cases shared with the wait", () => {
+  const fs = require("node:fs");
+  const CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "cli", "tests", "fixtures", "notes_order", "cases.json"), "utf8"));
+
+  it("orders every shared case as the wait does", () => {
+    /** Adversarial where: the page and the wait order notes by different rules, so the notes Compass is
+     *  handed come in another order than the human sees them. */
+    for (const c of CASES.cases) assert.deepEqual(notes().notesInPageOrder(clone(c.notes), CASES.slides).map((n) => n.id), c.order, c.name);
+  });
+
+  // Two cards side by side on slide s1 and one card on slide s2.
+  function sideBySide() {
+    const left = makeCard("left", "Left card", "words on the left card", { box: { x: 0, y: 0, w: 300, h: 400 } });
+    const right = makeCard("right", "Right card", "words on the right card", { box: { x: 320, y: 0, w: 300, h: 400 } });
+    const lower = makeCard("lower", "Lower card", "words on the lower card", { box: { x: 0, y: 500, w: 620, h: 300 } });
+    return { slides: [makeSlide("s1", "One", 1, [left, right]), makeSlide("s2", "Two", 2, [lower])] };
+  }
+
+  it("writes each mark's spot on its slide, so the saved notes order as the page shows them", () => {
+    /** Adversarial where: the page saves no spot (the wait cannot know the place on the slide), the spot
+     *  is relative to the card (so a low mark on the right card sorts before a high mark on the left one),
+     *  or the page's own order and the order of its saved notes differ for cards side by side. */
+    const page = sideBySide();
+    const ctx = startLayer({ page });
+    const ids = [
+      ctx.layer.draw({ cardId: "left", area: { x: 20, y: 300, w: 40, h: 20 } }),
+      ctx.layer.draw({ cardId: "right", area: { x: 400, y: 60, w: 40, h: 20 } }),
+      ctx.layer.draw({ cardId: "lower", area: { x: 20, y: 600, w: 40, h: 20 } }),
+      ctx.layer.draw({ cardId: "left", area: { x: 20, y: 60, w: 40, h: 20 } }),
+      ctx.layer.draw({ cardId: "right", area: { x: 400, y: 200, w: 40, h: 20 } }),
+    ];
+    for (const id of ids) ctx.layer.say(id, `words of ${id}`);
+    const want = [ids[3], ids[1], ids[4], ids[0], ids[2]];
+    assert.deepEqual(badges(ctx).map((b) => b.getAttribute("data-note-id")), want, "the page's order");
+    const saved = lastNotes(ctx);
+    for (const n of saved) assert.ok(Number.isFinite(n.anchor.spot.y) && Number.isFinite(n.anchor.spot.x), `${n.id} has no spot`);
+    const slides = page.slides.map((s) => ({ id: s.id, cards: s.cards.map((c) => c.id) }));
+    assert.deepEqual(notes().notesInPageOrder(saved, slides).map((n) => n.id), want, "the saved notes' order");
+    const right = saved.find((n) => n.id === ids[1]).anchor.spot;
+    assert.ok(right.x > 0.5 && right.y < 0.25, `the spot ${JSON.stringify(right)} is not on the slide`);
+  });
+});

@@ -158,6 +158,66 @@
     return out;
   }
 
+  // ---- document order of notes ----
+  // A note's place in the document is its slide's index, then `spot`, the top left corner of its
+  // mark on that slide: { y, x } as fractions of the box around the slide's measured cards. On a
+  // slide whose cards have no size, the spot is { y: the card's index on the slide plus the mark's
+  // share top, x: the share left }. The page writes the spot of each placed note into its anchor as
+  // `anchor.spot`, so a reader with only the notes file and the page's slide list (reviewlib's
+  // notes_in_page_order) orders the notes as the page does.
+
+  function roundSpot(v) {
+    return Math.round(v * 1e6) / 1e6;
+  }
+
+  // The spot of a mark whose box is `box` on card `cardId` of `slide`, `share` the mark's share of its card.
+  function slideSpot(slide, cardId, box, share) {
+    const sized = slide.cards.filter((c) => isRect(c.box) && c.box.w > 0 && c.box.h > 0);
+    const card = slide.cards.find((c) => c.id === cardId);
+    if (sized.length && card && sized.includes(card)) {
+      const minX = Math.min(...sized.map((c) => c.box.x));
+      const minY = Math.min(...sized.map((c) => c.box.y));
+      const w = Math.max(...sized.map((c) => c.box.x + c.box.w)) - minX;
+      const h = Math.max(...sized.map((c) => c.box.y + c.box.h)) - minY;
+      return { y: roundSpot((box.y - minY) / h), x: roundSpot((box.x - minX) / w) };
+    }
+    const at = card ? slide.cards.indexOf(card) : 0;
+    return { y: roundSpot(at + (share ? share.y : 0)), x: roundSpot(share ? share.x : 0) };
+  }
+
+  function isSpot(v) {
+    return isObject(v) && Number.isFinite(v.y) && Number.isFinite(v.x);
+  }
+
+  // Orders keys { slideAt, spot, made }: by slide, then the spot's top, then its left (a note with
+  // no spot after those with one on its slide), then `made`. Notes on no slide come last, by `made`.
+  function compareOrderKeys(a, b) {
+    const before = (p, q) => (p === q ? 0 : p < q ? -1 : 1);
+    if (a.slideAt === Infinity || b.slideAt === Infinity) return before(a.slideAt, b.slideAt) || a.made - b.made;
+    const top = (k) => (isSpot(k.spot) ? k.spot.y : Infinity);
+    const left = (k) => (isSpot(k.spot) ? k.spot.x : Infinity);
+    return before(a.slideAt, b.slideAt) || before(top(a), top(b)) || before(left(a), left(b)) || a.made - b.made;
+  }
+
+  // Saved notes in the page's order, given the page's slides as [{ id, cards: [card id] }]: the
+  // slide is the one the anchor's slide_id names, else the first holding its card_id, and the spot
+  // is `anchor.spot`. The same rule as reviewlib.notes_in_page_order.
+  function notesInPageOrder(notes, slides) {
+    const slideOf = (anchor) => {
+      if (!isObject(anchor)) return Infinity;
+      let at = nonEmptyString(anchor.slide_id) ? slides.findIndex((sl) => sl.id === anchor.slide_id) : -1;
+      if (at < 0 && nonEmptyString(anchor.card_id)) at = slides.findIndex((sl) => sl.cards.includes(anchor.card_id));
+      return at < 0 ? Infinity : at;
+    };
+    return notes
+      .map((n, made) => {
+        const anchor = isObject(n) ? n.anchor : null;
+        return { n, key: { slideAt: slideOf(anchor), spot: isObject(anchor) && isSpot(anchor.spot) ? anchor.spot : null, made } };
+      })
+      .sort((a, b) => compareOrderKeys(a.key, b.key))
+      .map((e) => e.n);
+  }
+
   function overlaps(a, b) {
     return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
   }
@@ -1551,6 +1611,8 @@
         deleted: n.deleted,
         messages: n.messages.map((m) => ({ ...m })).concat(n.stray.map(cloneData)),
       };
+      const spot = n.deleted ? null : markSpot(n);
+      if (spot) out.anchor.spot = spot;
       if (n.removed.length) out.removed = n.removed.map((r) => ({ author: r.author, at: r.at }));
       if (n.confidenceKnown) {
         out.confidence = n.confidence;
@@ -1899,28 +1961,24 @@
       return nonEmptyString(n.anchor.card) ? n.anchor.card : "this card";
     }
 
-    // A mark's position for ordering: its box, or for a card drawn with no size the card's index on its slide plus the mark's share of the card.
-    function markPosition(n) {
+    // The spot of a placed note's mark on its slide (see slideSpot), null for a note not placed.
+    function markSpot(n) {
       const box = placedBox(n);
-      if (!box) return { top: 0, left: 0 };
-      const hit = cardEntry(page, n.place.cardId);
-      if (!hit || (hit.card.box.w > 0 && hit.card.box.h > 0)) return { top: box.y, left: box.x };
-      const share = recordOf(n.anchor).share;
-      return { top: hit.slide.cards.indexOf(hit.card) * 1e6 + share.y, left: share.x };
+      const hit = box ? cardEntry(page, n.place.cardId) : null;
+      return hit ? slideSpot(hit.slide, hit.card.id, box, recordOf(n.anchor).share) : null;
     }
 
-    // The live notes in document order: by slide, then the top of the mark, then its left; a note
-    // with no place on the page comes after every placed one. Notes at one spot keep the order they
-    // were made in. Every list of notes (numbers, threads, marks, the notes list, Send) uses it, so
-    // a reply, a reload or a send never reorders them.
+    // The live notes in document order (compareOrderKeys): by slide, then the top of the mark on the
+    // slide, then its left; a note with no place on the page comes after every placed one, and notes
+    // at one spot keep the order they were made in. Every list of notes (numbers, threads, marks,
+    // the notes list, Send) uses it, so a reply, a reload or a send never reorders them.
     function inDocumentOrder() {
-      const entries = live().map((n, i) => {
-        const at = placedBox(n) ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
-        const { top, left } = markPosition(n);
-        return { n, made: i, slideAt: at < 0 ? Infinity : at, top, left };
+      const entries = live().map((n, made) => {
+        const spot = markSpot(n);
+        const at = spot ? page.slides.findIndex((s) => s.id === n.place.slideId) : -1;
+        return { n, key: { slideAt: at < 0 ? Infinity : at, spot, made } };
       });
-      const before = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
-      entries.sort((a, b) => before(a.slideAt, b.slideAt) || before(a.top, b.top) || before(a.left, b.left) || a.made - b.made);
+      entries.sort((a, b) => compareOrderKeys(a.key, b.key));
       return entries.map((e) => e.n);
     }
 
@@ -3196,6 +3254,6 @@
     return layer;
   }
 
-  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry };
+  const api = { recordAnchor, findAnchor, moveAnchor, placePanel, hostBottomInset, mount, boot, createWidgetRegistry, notesInPageOrder };
   return api;
 });

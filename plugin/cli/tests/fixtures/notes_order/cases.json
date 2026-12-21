@@ -1,0 +1,502 @@
+{
+  "about": "Cases for ordering a review's notes as its page shows them. A reader (notes.js notesInPageOrder(notes, slides), reviewlib.notes_in_page_order(notes, page)) orders `notes` for the page `page`, whose slides as the note layer measures them are `slides`; the result's ids must equal `order`. reviewlib.page_slides(page) must equal `slides`.",
+  "page": "<!DOCTYPE html><html><body>\n<section class=\"slide\" data-slide-id=\"s1\"><div class=\"row\"><article data-card-id=\"left\"></article><article data-card-id='right'></article></div></section>\n<section class=\"slide\" data-slide-id=\"s2\"><article data-card-id=\"lower\"></article><article data-card-id=\"left\"></article></section>\n</body></html>",
+  "slides": [
+    {
+      "id": "s1",
+      "cards": [
+        "left",
+        "right"
+      ]
+    },
+    {
+      "id": "s2",
+      "cards": [
+        "lower",
+        "left"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "two cards side by side: the higher mark comes first, whichever card holds it",
+      "why": "On one slide the order is the mark's top on the slide, then its left, not the card's order in the page.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.6,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "right",
+            "card": "right",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.2,
+              "x": 0.7
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.2,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n3",
+        "n2",
+        "n1"
+      ]
+    },
+    {
+      "name": "marks at one height on cards side by side go left to right",
+      "why": "At one top the left of the mark decides.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "right",
+            "card": "right",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.3,
+              "x": 0.55
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.3,
+              "x": 0.05
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n2",
+        "n1"
+      ]
+    },
+    {
+      "name": "the slide decides before the spot",
+      "why": "A mark high on a later slide comes after a low mark on an earlier one.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "lower",
+            "card": "lower",
+            "quote": "",
+            "slide_id": "s2",
+            "spot": {
+              "y": 0.0,
+              "x": 0.0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.99,
+              "x": 0.99
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n2",
+        "n1"
+      ]
+    },
+    {
+      "name": "a note with no slide_id goes on the first slide holding its card",
+      "why": "A note the CLI wrote names only its card; a card on two slides counts on the first.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "lower",
+            "card": "lower",
+            "quote": "",
+            "slide_id": "s2",
+            "spot": {
+              "y": 0.1,
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "spot": {
+              "y": 0.5,
+              "x": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "lower",
+            "card": "lower",
+            "quote": "",
+            "spot": {
+              "y": 0.0,
+              "x": 0.0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n2",
+        "n3",
+        "n1"
+      ]
+    },
+    {
+      "name": "a note with no spot follows the spotted notes of its slide in file order",
+      "why": "Without the page's spot the place on the slide is unknown, so the note waits for the next save of the page at the end of its slide.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "right",
+            "card": "right",
+            "quote": "",
+            "slide_id": "s1"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "lower",
+            "card": "lower",
+            "quote": "",
+            "slide_id": "s2",
+            "spot": {
+              "y": 0.0,
+              "x": 0.0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.9,
+              "x": 0.9
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1"
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n3",
+        "n1",
+        "n4",
+        "n2"
+      ]
+    },
+    {
+      "name": "a spot that is not two numbers counts as no spot",
+      "why": "Text, true or a missing coordinate are not a place.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": "0.1",
+              "x": 0.1
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": true,
+              "x": 0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.5
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.8,
+              "x": 0.8
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n4",
+        "n1",
+        "n2",
+        "n3"
+      ]
+    },
+    {
+      "name": "notes on no slide of the page come last, in file order whatever their spot",
+      "why": "An unknown slide or card sorts after every slide, and with no slide the spot says nothing about order.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "gone",
+            "card": "gone",
+            "quote": "",
+            "slide_id": "gone",
+            "spot": {
+              "y": 0.0,
+              "x": 0.0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n4",
+          "kind": "note",
+          "anchor": {
+            "card_id": "gone",
+            "card": "gone",
+            "quote": "",
+            "slide_id": "gone",
+            "spot": {
+              "y": -1.0,
+              "x": -1.0
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "missing",
+            "card": "missing",
+            "quote": ""
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n3",
+          "kind": "note",
+          "anchor": {
+            "card_id": "lower",
+            "card": "lower",
+            "quote": "",
+            "slide_id": "s2",
+            "spot": {
+              "y": 0.9,
+              "x": 0.9
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n3",
+        "n1",
+        "n4",
+        "n2"
+      ]
+    },
+    {
+      "name": "notes at one spot keep the file's order",
+      "why": "Two marks at the same place stay in the order they were written.",
+      "notes": [
+        {
+          "id": "n1",
+          "kind": "note",
+          "anchor": {
+            "card_id": "left",
+            "card": "left",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.4,
+              "x": 0.4
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        },
+        {
+          "id": "n2",
+          "kind": "note",
+          "anchor": {
+            "card_id": "right",
+            "card": "right",
+            "quote": "",
+            "slide_id": "s1",
+            "spot": {
+              "y": 0.4,
+              "x": 0.4
+            }
+          },
+          "resolved": false,
+          "deleted": false,
+          "messages": []
+        }
+      ],
+      "order": [
+        "n1",
+        "n2"
+      ]
+    }
+  ]
+}
