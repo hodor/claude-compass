@@ -1397,9 +1397,9 @@ def is_closed(request_path, request, now=None):
     is gone or `<id>.closed` exists; a request that is not revisable once it
     is answered; a revisable one once it is answered and a later request
     lists one of its documents or `REVISE_SECONDS` have passed since its
-    newest answer or revision. No revision is written once it is closed. It is
-    the lifecycle of `review_state` being one of `ENDED_LIFECYCLES`."""
-    return review_ended(request_path, request, now)
+    newest answer or revision. No revision is written once it is closed. The
+    answer is the `lifecycle` part of `review_state`."""
+    return has_ended(request_path, request, now)
 
 
 def open_answered(compass_vault, document):
@@ -2428,10 +2428,10 @@ def answer_document(request_path, request, position, word, note=""):
 def while_open(request_path):
     """Hold the review's answer lock for the block, so a write made inside it
     and `finish` never interleave: raises `AnswerRefused` with reason `closed`
-    when the request is gone or `<id>.closed` exists, and writes nothing."""
+    when the review has ended (see `has_ended`), and writes nothing."""
     turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
     with _turn(turn):
-        if not Path(request_path).exists() or closed_path(request_path).exists():
+        if has_ended(request_path):
             raise AnswerRefused("closed", "the review is closed")
         yield
 
@@ -2579,18 +2579,21 @@ LIVE_PARTS = ("agent", "connection", "page", "tab")
 
 def _lifecycle(request_path, request, now, exact):
     """The lifecycle state of a review read from its files: `withdrawn` when
-    the request file is gone; `replaced` when a later request lists one of its
+    the request file is gone (a request file that cannot be read yet is read as
+    `open`); `replaced` when a later request lists one of its
     documents and the review is closed or answered and revisable; `closed` on
     the `<id>.closed` marker, an answer to a request that is not revisable, or
     `REVISE_SECONDS` after the newest answer; `all_answered`, `part_answered`,
     `open` (its `<id>.seen` exists) or `requested` otherwise. With `exact` False
     a closed marker is `closed` without looking for a later request, so a
     caller that asks only whether the review ended reads fewer files."""
-    if request is None or not Path(request_path).exists():
+    if not Path(request_path).exists():
         return "withdrawn"
     marker = closed_path(request_path).exists()
     if marker and not exact:
         return "closed"
+    if request is None:
+        return "closed" if marker else ("open" if seen_path(request_path).exists() else "requested")
     answered = is_answered(request_path, request)
     timed_out = False
     if answered and is_revisable(request):
@@ -2782,7 +2785,7 @@ def review_state(request_path, request=None, now=None, only=None, exact=True):
     return state
 
 
-def review_ended(request_path, request=None, now=None):
+def has_ended(request_path, request=None, now=None):
     """Whether the review is over: its lifecycle is one of `ENDED_LIFECYCLES`."""
     state = review_state(request_path, request, now, only=("lifecycle",), exact=False)
     return state["parts"]["lifecycle"] in ENDED_LIFECYCLES

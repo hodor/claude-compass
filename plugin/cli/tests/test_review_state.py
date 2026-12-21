@@ -16,8 +16,8 @@ keeps a time-closed review open or answers a state request without the secret,
 that does not exist.
 
 Every state the table reads from files has one test named
-`test_reads_<part>_<state>`; a state no file set can show yet is in
-`NOT_READABLE_FROM_FILES` and the table decides which are listed.
+`test_reads_<part>_<state>`; a state no set of review files can show is in
+`NOT_READABLE_FROM_FILES`.
 """
 
 import json
@@ -28,14 +28,14 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
-from tests.test_review_notes import NotesProject, make_note, make_notes_body  # noqa: E402
+from tests.test_review_notes import NotesProject, make_note  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, answer_body, part  # noqa: E402
 from tests.test_review_revisable import one_answer  # noqa: E402
 from tests.test_review_serve import ServeProject, free_start_port, http_request  # noqa: E402
 
 DAY = 24 * 3600
 
-# File-read states of the table that no set of review files shows yet: a waiting
+# File-read states of the table that no set of review files shows: a waiting
 # command leaves no mark in the files, so a send nobody takes cannot be told from
 # one a waiting command is about to take.
 NOT_READABLE_FROM_FILES = {"send.saved_unheard"}
@@ -99,6 +99,13 @@ class StateFiles:
     def end(self, rid):
         reviewlib.closed_path(self.path_of(rid)).write_bytes(b"")
 
+    def later_review(self, rid):
+        """A request listing the documents of review `rid` whose time stamp is
+        later than any real one, so it counts as a newer review at once."""
+        later = "29991231T235959-ffffff"
+        body = {**json.loads(self.path_of(rid).read_text("utf-8")), "id": later}
+        self.path_of(rid).with_name(later + ".request.json").write_text(json.dumps(body), encoding="utf-8")
+
 
 class StateProject(StateFiles, NotesProject):
     """A project with a review of SPEC1 and the files each state needs."""
@@ -145,7 +152,7 @@ class FileStates(StateProject):
     def test_reads_lifecycle_replaced(self):
         rid = self.start()
         self.answer_whole(rid)
-        self.start()
+        self.later_review(rid)
         self.assertEqual(self.part(rid, "lifecycle"), "replaced")
 
     def test_a_review_answered_25_hours_ago_reads_closed_and_one_answered_23_hours_ago_does_not(self):
@@ -174,7 +181,7 @@ class FileStates(StateProject):
         rid = self.start()
         self.answer_whole(rid)
         self.end(rid)
-        self.start()
+        self.later_review(rid)
         self.assertEqual(self.part(rid, "lifecycle"), "replaced")
 
     def test_a_newer_review_leaves_a_part_answered_older_review_part_answered(self):
@@ -186,6 +193,16 @@ class FileStates(StateProject):
         self.git("commit", "--allow-empty", "-q", "-m", "revised")
         self.start()
         self.assertEqual(self.part(old, "lifecycle"), "part_answered")
+
+    def test_a_request_file_that_cannot_be_read_does_not_read_as_withdrawn(self):
+        """Adversarial where: a request caught half written reads as a gone
+        review, so a page is moved off a review the human is still on."""
+        rid = self.start()
+        self.path_of(rid).write_text("{", encoding="utf-8")
+        state = self.state(rid)
+        self.assertEqual(state["parts"]["lifecycle"], "requested")
+        self.assertEqual(state["parts"]["verdict"], [])
+        self.assertFalse(reviewlib.has_ended(self.path_of(rid)))
 
     def test_a_review_with_no_request_file_is_withdrawn_and_reads_without_failing(self):
         """Adversarial where: the reading raises for a request that is gone, or
@@ -334,7 +351,7 @@ class FileStates(StateProject):
     def test_reads_next_next_ready(self):
         rid = self.start()
         self.answer_whole(rid, "changes")
-        self.start()
+        self.later_review(rid)
         self.assertEqual(self.part(rid, "next"), "next_ready")
 
     def test_a_changes_answer_given_25_hours_ago_with_no_next_review_reads_no_next(self):
@@ -448,8 +465,9 @@ class Allowed(StateProject):
 
 
 class OldHelpersAgree(StateProject):
-    """The helpers the state replaced, held here as they were written, against
-    the state reading on one review as its files change."""
+    """The state reading against reference copies of the send and close tests
+    (`compass_works`, `send_round_open`, `is_closed`), on one review as its
+    files change."""
 
     def old_works(self, path):
         newest = max((n for n, _, _ in reviewlib.send_files(path)), default=0)
@@ -546,7 +564,7 @@ class OldHelpersAgree(StateProject):
         first = self.start()
         self.answer_whole(first)
         self.agree(first, "answered")
-        self.start()
+        self.later_review(first)
         self.agree(first, "replaced")
 
     def test_a_status_that_lacks_after_send_answers_a_taken_send_and_not_an_untaken_one(self):
@@ -638,7 +656,7 @@ class ServiceEnds(ServedStateProject):
         service = self.serve()
         reviewlib.verdict_path(self.request_path(self.rid)).write_text(
             json.dumps(one_answer(self.rid)), encoding="utf-8")
-        self.send(str(self.doc))
+        self.later_review(self.rid)
         self.assertFalse(service.review_is_open(self.request_path(self.rid)))
         self.assertTrue(service.leaves_for(self.rid, set()))
 

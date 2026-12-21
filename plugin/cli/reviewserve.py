@@ -920,7 +920,7 @@ class Handler(BaseHTTPRequestHandler):
         review_id = self.read_secret_body(service).get("review")
         if not isinstance(review_id, str):
             raise Refusal(400, "the review is an id")
-        self.answer(200, service.live_state(review_id))
+        self.answer(200, service.read_live_state(review_id))
 
     def is_client_gone(self):
         """Whether the browser closed the connection of the request being held."""
@@ -975,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
         if isinstance(shown_on, str) and shown_on != state["page"] and state["seen_round"] >= 1:
             state["seen_round"] -= 1
-        closed = reviewlib.review_ended(request_path, request)
+        closed = reviewlib.has_ended(request_path, request)
         if closed:
             state["finished"] = True
         else:
@@ -998,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
                            "rel": rel})
-        closed = reviewlib.review_ended(request_path, request)
+        closed = reviewlib.has_ended(request_path, request)
         if not closed:
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
@@ -1320,7 +1320,7 @@ class Handler(BaseHTTPRequestHandler):
                     quiet_since = time.monotonic()
                 service.halted.wait(POLL_SECONDS)
             if (not service.halted.is_set() and Path(request_path).exists()
-                    and reviewlib.review_ended(request_path)):
+                    and reviewlib.has_ended(request_path)):
                 self.wfile.write(b'data: {"type": "finished"}\n\n')
                 self.wfile.flush()
         except Exception:  # noqa: BLE001
@@ -1377,14 +1377,14 @@ class Service:
         request = reviewlib.read_json(path)
         if request is None or request.get("id") != review_id:
             raise Refusal(404, "no such review")
-        if not read_only and reviewlib.review_ended(path, request):
+        if not read_only and reviewlib.has_ended(path, request):
             raise Refusal(410, "the review is closed")
         return path, request
 
     def review_is_open(self, request_path):
-        return not reviewlib.review_ended(request_path)
+        return not reviewlib.has_ended(request_path)
 
-    def live_state(self, review_id):
+    def read_live_state(self, review_id):
         """The live parts of review `review_id` that this service holds: how many
         bars polled for it within `LIVE_SECONDS` (`tabs`) and how many page sessions
         it keeps for it (`pages`). `connection` reads `connected` while either is
@@ -1491,7 +1491,7 @@ class Service:
         """Whether a page showing review `review_id` moves to a review listing
         `documents`: its review is closed or gone, or lists one of them."""
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
-        if reviewlib.review_ended(path):
+        if reviewlib.has_ended(path):
             return True
         request = reviewlib.read_json(path)
         return request is not None and bool(documents & set(reviewlib.request_files(request)))
@@ -1714,7 +1714,7 @@ class Service:
             requests = list(directory.glob("*.request.json"))
         except OSError:
             return False
-        return any(not reviewlib.review_ended(path) for path in requests)
+        return any(not reviewlib.has_ended(path) for path in requests)
 
     def watch_idle(self):
         """Stop once, for `idle_seconds`, nothing has been open or connected."""
@@ -1865,7 +1865,7 @@ def list_open_reviews(compass_vault):
     found = []
     for path in sorted(directory.glob("*.request.json")):
         request = reviewlib.read_json(path)
-        if request is None or reviewlib.review_ended(path, request):
+        if request is None or reviewlib.has_ended(path, request):
             continue
         review_id = request.get("id")
         if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
@@ -2070,7 +2070,7 @@ def arrive(info, review_id):
     return sum(n for n in (answer.get("moved"), answer.get("here")) if type(n) is int)
 
 
-def ask_state(info, review_id):
+def request_state(info, review_id):
     """The answer of the service `info` names to a state request for review
     `review_id`, `{"review", "live", "tabs", "pages"}`, or None when the service
     does not answer or refuses."""

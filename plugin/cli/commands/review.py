@@ -451,9 +451,9 @@ def _live_parts(state, vault, review_id):
     info = reviewserve.find_running(vault)
     if info is None:
         return live, {part: "no service" for part in live}, {"running": False}
-    held = reviewserve.ask_state(info, review_id)
+    held = reviewserve.request_state(info, review_id)
     if held is None:
-        return live, {part: "the service did not answer" for part in live}, {"running": True}
+        return live, {part: "the service did not answer" for part in live}, {"running": True, "answered": False}
     tabs, pages = held.get("tabs", 0), held.get("pages", 0)
     given = held.get("live") if isinstance(held.get("live"), dict) else {}
     for part in live:
