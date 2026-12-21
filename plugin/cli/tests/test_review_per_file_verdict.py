@@ -191,8 +191,8 @@ class DocumentedShape(unittest.TestCase):
         paragraph = re.search(r"^\*\*Review in a visual surface\.\*\*.*$", text, re.M).group(0)
         self.assertIn("One review can hold several documents", paragraph)
         self.assertIn("You answer each document on its own, and each answer applies to that document only.", paragraph)
-        self.assertIn("When you press Approve, the agent does the work that follows.", paragraph)
-        self.assertIn("When you press Needs changes, the agent changes the document and sends you the next version.",
+        self.assertIn("When you press Approve, the agent removes the \"You decide\" box from the document, follows your notes, does the work that follows,", paragraph)
+        self.assertIn("When you press Needs changes, the agent applies your notes and your edits, and sends you the next version",
                       paragraph)
 
 
