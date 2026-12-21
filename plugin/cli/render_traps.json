@@ -21,12 +21,12 @@
     "id": "latex-missing-sty",
     "pattern": "File [`'\u2018]([^`'\u2019\\s]+?)\\.sty[`'\u2019] not found",
     "cause": "LaTeX is missing the package file \\1.sty",
-    "fix": "compass render setup latex --add \\1"
+    "fix": "compass code -c \"from compassapi import render; render.setup_latex(add=['\\1'])\""
   },
   {
     "id": "missing-executable",
     "pattern": "\\[WinError 2\\]|\\[Errno 2\\] No such file or directory",
     "cause": "an executable is missing: LaTeX when the scene uses MathTex or Tex, else ffmpeg",
-    "fix": "run compass render setup latex for MathTex or Tex; otherwise put ffmpeg on PATH"
+    "fix": "for MathTex or Tex install LaTeX with compass code -c \"from compassapi import render; render.setup_latex()\"; otherwise put ffmpeg on PATH"
   }
 ]

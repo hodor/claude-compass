@@ -1,4 +1,4 @@
-"""Running a build command for `compass render run`.
+"""Running a build command for the `render` module of `compassapi`.
 
 A build runs with its standard input closed, so a prompt reads end of file
 instead of waiting, and with a time limit. A run that outlives the limit is
