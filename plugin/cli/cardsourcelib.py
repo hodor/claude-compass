@@ -34,7 +34,7 @@ The front block holds `record`, `title`, `round`, `commit` and `used_ids` in
 that order, then `since` (the commit of the last review) when the page opens
 with the "Since your last review" slide. Each `##` heading opens a card whose headline it holds. A block of
 key lines (`id`, `part`, `lines`, `choice`, `option`, `source`, `recommended`,
-`order`) follows. An `option` line holds one JSON object on one line, an option of
+`ask_guesses`, `order`) follows. An `option` line holds one JSON object on one line, an option of
 the card's choice between pictures, texts or videos: `id`, `kind` (`picture`,
 `text` or `video`), `src` for a picture or a video, `text` for a text, and an
 optional `label`. Each other block is one paragraph of text, its lines joined with
@@ -51,14 +51,14 @@ import json
 import re
 
 KEY_LINE = re.compile(
-    r"^(id|part|lines|recommended|choice|option|source|order): ?(.*)$")
+    r"^(id|part|lines|recommended|ask_guesses|choice|option|source|order): ?(.*)$")
 OPTION_KINDS = ("picture", "text", "video")
 FRONT_KEYS = ("record", "title", "round", "commit", "used_ids")
 OPTIONAL_FRONT_KEYS = ("since",)
 DOCUMENT_KEYS = FRONT_KEYS + ("cards",)
 DOCUMENT_KEYS_SINCE = FRONT_KEYS + OPTIONAL_FRONT_KEYS + ("cards",)
 CARD_KEYS = ("id", "part", "headline", "picture", "text", "lines",
-             "sources", "choices", "options", "recommended")
+             "sources", "choices", "options", "recommended", "ask_guesses")
 REQUIRED_CARD_KEYS = ("id", "part", "headline", "text", "sources")
 FENCE_LINES = ("```", "```svg")
 WHOLE_NUMBER = re.compile(r"[0-9]+")
@@ -191,6 +191,8 @@ def _card_blocks(card):
     keys.extend(_source_line(s, where) for s in card["sources"])
     if "recommended" in card:
         keys.append("recommended: " + _single_line(card["recommended"], where))
+    if "ask_guesses" in card:
+        keys.append("ask_guesses: " + _single_line(card["ask_guesses"], where))
     if list(card) != [k for k in CARD_KEYS if k in card]:
         keys.append("order: " + " ".join(card))
     blocks = ["## " + _single_line(card["headline"], where), "\n".join(keys)]

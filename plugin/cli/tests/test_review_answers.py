@@ -114,6 +114,7 @@ def make_cards():
         if n % 3 == 0:
             card["choices"] = ["Flat", "Nested", "Neither"]
         if n == 14:
+            card["ask_guesses"] = "yes"
             card["text"] = card["text"] + [
                 "The first run read 400 files. [guess: the cache was warm]",
                 "The second run read them again. [guess: no restart between runs]",

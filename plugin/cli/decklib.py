@@ -75,6 +75,9 @@ WAITING_MEANING = "waiting on you"
 QUESTION_CHOICES = ("Yes", "No", "Not sure")
 GUESS_CHOICES = ("Right", "Wrong", "Not sure")
 GUESS_RECOMMENDED = "Right"
+# The value of a card's `ask_guesses` field that gives each marked guess of
+# the card its own Right, Wrong, Not sure answer.
+ASK_GUESSES = "yes"
 ABOUT_NAME_LIMIT = 80
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -326,6 +329,7 @@ class _Card:
         self.labels = []
         self.has_legend = False
         self.guesses = 0
+        self.asks_guesses = attrs.get("data-ask-guesses") == ASK_GUESSES
         self.answers = {}
 
 
@@ -1168,10 +1172,17 @@ def _guess_answer_id(card_id, number):
     return "%s.g%d" % (card_id, number)
 
 
+def _asks_guesses(card):
+    return card.get("ask_guesses") == ASK_GUESSES
+
+
 def _answer_ids(card):
     """The ids of the answers a card's page draws: the card's own id when it is
-    a question or lists options, and one for each marked guess."""
+    a question or lists options, and one for each marked guess when the card
+    asks about its guesses."""
     ids = [card["id"]] if card["part"] == "question" or card.get("options") else []
+    if not _asks_guesses(card):
+        return ids
     number = 0
     for item in card.get("text", []):
         for _ in _guesses_of(item):
@@ -1193,8 +1204,9 @@ def _check_answer_ids(cards):
 
 
 def _check_answers(parser, problems):
-    """Every question card and every marked guess has an answer: a `fieldset`
-    with `data-answer-id` holding a textarea with an accessible name."""
+    """Every question card, and every marked guess of a card that asks about
+    its guesses, has an answer: a `fieldset` with `data-answer-id` holding a
+    textarea with an accessible name."""
     uses = {}
     for card in parser.cards:
         uses[card.id] = uses.get(card.id, 0) + 1
@@ -1203,7 +1215,8 @@ def _check_answers(parser, problems):
             continue
         wanted = [(card.id, "question card")] if card.part == "question" else []
         wanted += [(_guess_answer_id(card.id, number), "guess")
-                   for number in range(1, card.guesses + 1)]
+                   for number in range(1, card.guesses + 1)
+                   if card.asks_guesses]
         for answer_id, what in wanted:
             answer = card.answers.get(answer_id)
             if answer is None or not answer["areas"]:
@@ -1701,6 +1714,9 @@ def _check_card_shape(card, position):
                         % where)
     if not isinstance(card.get("lines", ""), str):
         raise DeckError("%s: lines is not a string" % where)
+    if "ask_guesses" in card and card["ask_guesses"] not in (ASK_GUESSES, None):
+        raise DeckError("%s: ask_guesses is \"%s\" or absent"
+                        % (where, ASK_GUESSES))
     for source in card.get("sources", []) or []:
         href = source.get("href", "") if isinstance(source, dict) else ""
         if not (isinstance(source, dict) and isinstance(
@@ -2022,6 +2038,8 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
             "%s@%s:%s" % (stem, commit, card["lines"]), quote=True))
     if mark:
         attrs.append('data-mark="%s"' % mark)
+    if _asks_guesses(card):
+        attrs.append('data-ask-guesses="%s"' % ASK_GUESSES)
     parts = ["<article %s>" % " ".join(attrs),
              "<h2>%s</h2>" % html.escape(card["headline"])]
     if card.get("options"):
@@ -2045,10 +2063,11 @@ def _render_card(card, stem, commit, mark, record_lines=(), icon_name=None):
     def more(words):
         line = guess_record_line(record_lines, numbers, words)
         return _render_record_line(line) if line else None
+    asks = _asks_guesses(card)
     guess_number = 0
     for item in card.get("text", []):
-        guesses = _guesses_of(item)
-        pieces = _text_pieces(item)
+        guesses = _guesses_of(item) if asks else []
+        pieces = _text_pieces(item) if asks else [item]
         for index, piece in enumerate(pieces):
             parts.append(_render_text(piece, more, icon_name))
             if index < len(guesses):
@@ -2280,7 +2299,8 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
         card.setdefault("text", [])
         if card.get("sources") is None:
             card["sources"] = []
-        for key in ("picture", "choices", "options", "recommended"):
+        for key in ("picture", "choices", "options", "recommended",
+                    "ask_guesses"):
             if key in card and card[key] is None:
                 del card[key]
         card["sources"] = [
