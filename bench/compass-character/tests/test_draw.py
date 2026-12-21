@@ -66,7 +66,8 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
         draw.CHIBI_ORDER) | set(draw.MORE_ORDER) | set(
             draw.ROSE_ORDER) | set(draw.CHARACTER_ORDER) | set(
                 draw.FACE_ROSE_ORDER) | set(draw.PIXEL_ORDER) | set(
-                    draw.TOON_ORDER) == set(draw.VARIANTS)
+                    draw.TOON_ORDER) | set(draw.BUDDY_ORDER) == set(
+                        draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
         assert len(sprites) == 8
@@ -281,23 +282,23 @@ def test_variant_picture_shows_each_look_at_three_sizes():
     assert set(text_runs(picture)) == {"working", "done", "waiting on you"}
 
 
-def test_cards_open_with_the_overview_then_one_card_for_each_new_design():
+def test_cards_open_with_the_overview_then_one_card_for_each_buddy():
     cites = draw.record_text()[1]
     listing = draw.cards(cites)
     ids = [c["id"] for c in listing]
     assert ids[0] == "c-overview" and ids[-1] == "q-choice"
     assert ids[1:-1] == ["c-%s" % v.replace("_", "-")
-                         for v in draw.PIXEL_ORDER + draw.TOON_ORDER]
+                         for v in draw.BUDDY_ORDER]
     assert len(listing) <= 12
     for card in listing:
         assert card["picture"].startswith("<svg") and card["lines"]
     choices = listing[-1]["choices"]
     assert all(len(c.split()) == 1 for c in choices)
-    assert choices == [draw.VARIANTS[v]["short"]
-                       for v in draw.PAGE_ORDER] + ["None"]
+    assert choices == [draw.VARIANTS[v]["short"] for v in (
+        ("pixel_buddy",) + draw.BUDDY_ORDER)] + ["None"]
     assert listing[-1]["recommended"] in choices[:-1]
-    for kept in ("Sunny", "Professor", "Captain"):
-        assert kept in choices
+    for card in listing[1:-1]:
+        assert 'data-variant="pixel_buddy"' in card["picture"]
 
 
 def test_the_page_keeps_the_overview_and_question_ids_across_rounds():
@@ -1004,7 +1005,8 @@ def test_the_overview_and_choice_pictures_show_every_offered_design():
     for card in (listing[0], listing[-1]):
         shown = re.findall(r'data-variant="([a-z_]+)" data-look="done"',
                            card["picture"])
-        assert sorted(set(shown)) == sorted(draw.PAGE_ORDER)
+        assert sorted(set(shown)) == sorted(("pixel_buddy",)
+                                            + draw.BUDDY_ORDER)
     assert 'id="pic-cast"' in listing[0]["picture"]
 
 
@@ -1721,7 +1723,7 @@ def test_the_record_lists_the_rose_faces_first_and_cites_each():
 
 # ----- Pixel with its eyes outside the dial, and the rubber-hose cartoons
 
-NEW_ORDER = draw.PIXEL_ORDER + draw.TOON_ORDER
+NEW_ORDER = draw.PIXEL_ORDER + draw.TOON_ORDER + draw.BUDDY_ORDER
 NEW_COMBOS = [(v, look) for v in NEW_ORDER for look in draw.LOOKS]
 DIALLED = draw.PIXEL_ORDER + ("toon_pixel",)
 EVERY_FACE = draw.FACE_ROSE_ORDER + NEW_ORDER
@@ -1892,6 +1894,127 @@ def test_the_record_describes_each_new_design_in_the_lines_its_card_cites():
         span = [int(n) for n in cites[key].split("-")]
         return " ".join(lines[span[0] - 1:span[-1]])
 
-    for variant in NEW_ORDER:
+    for variant in draw.PIXEL_ORDER + draw.TOON_ORDER:
         assert all(s in cited(variant) for s in draw.TOON_SECTIONS[variant])
     assert draw.TOON_CHOICE_NOTE in cited("choice")
+
+
+# ----- the buddy family
+
+def body_of(variant, look="working"):
+    """The pixels of a buddy's body: its under layer without the shadow."""
+    layers = draw.parts(variant, look)
+    return {(x, y) for x, y in layers["under"].painted()
+            if layers["under"].get(x, y) != "d"}
+
+
+def test_there_are_at_least_eight_buddies_in_two_grid_sizes():
+    assert len(draw.BUDDY_ORDER) >= 8
+    sizes = {draw.grid_size(v) for v in draw.BUDDY_ORDER}
+    assert sizes == {16, 32}
+    assert all(draw.VARIANTS[v]["base"] == "pixel_buddy"
+               for v in draw.BUDDY_ORDER)
+
+
+@pytest.mark.parametrize("look", draw.LOOKS)
+def test_the_buddy_disc_is_the_map_app_drawing_at_any_size(look):
+    plain = draw.parts("rose_app", look)
+    canvas = draw.Canvas()
+    draw._map_dial(canvas, 8.0, 8.0, 7.2, look)
+    assert canvas.lines() == plain["under"].lines()
+    for heading in (0, 30, 90, 135, 210, 345):
+        arrow = draw.Canvas()
+        draw._map_arrow(arrow, 8.0, 8.0, 7.2, heading)
+        assert arrow.lines() == draw.needle_canvas(
+            "rose_app", look, heading).lines()
+
+
+@pytest.mark.parametrize("variant,look", [
+    (v, look) for v in draw.BUDDY_ORDER for look in draw.LOOKS])
+def test_a_buddy_wears_the_map_app_disc_and_arrow_on_its_belly(
+        variant, look):
+    layers = draw.parts(variant, look)
+    cx, cy, radius = layers["dial"]
+    size = layers["size"]
+    disc = draw.Canvas(size)
+    draw._map_dial(disc, cx, cy, radius, look)
+    for x, y in disc.painted():
+        assert layers["under"].get(x, y) == disc.get(x, y), (x, y)
+    for heading in (0, 45, 90, 180, 270):
+        arrow = draw.Canvas(size)
+        draw._map_arrow(arrow, cx, cy, radius, heading)
+        mine = draw.needle_canvas(variant, look, heading)
+        assert arrow.painted()
+        for x, y in arrow.painted():
+            assert mine.get(x, y) == arrow.get(x, y), heading
+    eyes_bottom = max(y for _, y in layers["eyes"].painted())
+    assert eyes_bottom < cy - radius + 1
+    assert all(math.hypot(x + 0.5 - cx, y + 0.5 - cy) > radius - 0.5
+               for x, y in layers["face"].painted())
+
+
+def test_the_buddies_are_smaller_than_pixel_buddy():
+    big = len(body_of("pixel_buddy")) / 32 ** 2
+    for variant in draw.BUDDY_ORDER:
+        size = draw.grid_size(variant)
+        body = body_of(variant)
+        if size == 32:
+            assert len(body) / size ** 2 < big * 0.6, variant
+        rows = {y for _, y in body}
+        assert max(rows) - min(rows) + 1 <= 24, variant
+
+
+def test_every_buddy_has_its_own_body_shape():
+    for size in (16, 32):
+        group = [v for v in draw.BUDDY_ORDER if draw.grid_size(v) == size]
+        for i, a in enumerate(group):
+            for b in group[i + 1:]:
+                assert len(body_of(a) ^ body_of(b)) >= 12, (a, b)
+
+
+def arm_outside(variant, heading):
+    """The turning pixels of a waiting buddy that lie off its body."""
+    canvas = draw.needle_canvas(variant, "waiting", heading)
+    body = body_of(variant, "waiting")
+    return frozenset(p for p in canvas.painted() if p not in body)
+
+
+@pytest.mark.parametrize("variant", draw.BUDDY_ORDER)
+def test_a_waiting_buddy_waves_a_long_arm_clear_of_its_body(variant):
+    frames = {arm_outside(variant, h % 360) for h in draw.WOBBLE_HEADINGS}
+    assert len(frames) >= 3
+    least = 6 if draw.grid_size(variant) == 32 else 3
+    for frame in frames:
+        assert len(frame) >= least, variant
+    body_top = min(y for _, y in body_of(variant, "waiting"))
+    highest = min(min(y for _, y in frame) for frame in frames)
+    assert highest < body_top + 3, variant
+
+
+@pytest.mark.parametrize("variant", draw.BUDDY_ORDER)
+def test_a_done_buddy_hops_with_its_arms_up(variant):
+    size = draw.grid_size(variant)
+    assert "d" in draw.sprite(variant, "done")[-1]
+    working = body_of(variant, "working")
+    done = body_of(variant, "done")
+    assert min(y for _, y in done) < min(y for _, y in working)
+    arms = draw.needle_canvas(variant, "done", 0)
+    cx, cy, radius = draw.parts(variant, "done")["dial"]
+    raised = [y for x, y in arms.painted()
+              if x < size // 4 or x >= size - size // 4]
+    assert min(raised) < cy - radius, variant
+
+
+def test_the_record_describes_each_buddy_in_the_lines_its_card_cites():
+    text, cites = draw.record_text()
+    lines = text.split("\n")
+    assert text.index("## Buddy family") < text.index(
+        "## Pixel and cartoon characters")
+
+    def cited(key):
+        span = [int(n) for n in cites[key].split("-")]
+        return " ".join(lines[span[0] - 1:span[-1]])
+
+    for variant in draw.BUDDY_ORDER:
+        assert all(s in cited(variant) for s in draw.BUDDY_SECTIONS[variant])
+    assert draw.BUDDY_CHOICE_NOTE in cited("choice")

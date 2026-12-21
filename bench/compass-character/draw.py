@@ -17,7 +17,10 @@ Princess, Grumpy, Grandpa, Baron, Pixel, Zippy and Sleepy. Ahead of those
 come four designs of Pixel with its eyes outside the dial (Pixel Peek,
 Pixel Stalks, Pixel Wide and Pixel Buddy) and four rubber-hose cartoon
 characters, compass heads on bendy arms and legs: Toon Pixel, Toon Sunny,
-Toon Professor and Toon Captain. A variant has three looks:
+Toon Professor and Toon Captain. First on the page come eight small
+buddies of the Pixel Buddy family, each wearing a Map App disc on its belly:
+Bean, Ball, Pear, Sprinter, Brick and Beeper on a 32 by 32 grid, Peanut and
+Mochi on a 16 by 16 grid. A variant has three looks:
 
   working   the needle spins through 24 headings
   done      the needle points north, the face smiles, a sparkle twinkles
@@ -2540,6 +2543,396 @@ def _toon_captain(look):
                  _toon_captain_poses, look)
 
 
+# ----- the buddy family: small round buddies that wear a Map App disc on
+# the belly and have their face on the head above it. The disc is the Map
+# App design drawn at any radius; the arms turn with the arrow, so they
+# keep busy while working, go up for a hop when done and wave while
+# waiting.
+
+def _map_dial(canvas, cx, cy, radius, look):
+    """The Map App disc centred on (cx, cy): a rim in the colour of the look
+    and a white face, in the proportions of the 16 pixel Map App."""
+    canvas.disk(cx, cy, radius,
+                {"done": "b", "waiting": "y"}.get(look, "w"))
+    canvas.disk(cx, cy, radius * 6.3 / 7.2, "w")
+
+
+def _map_arrow(canvas, cx, cy, radius, heading):
+    """The Map App arrow for a disc of `radius` centred on (cx, cy): a red
+    half to the heading and a grey half away from it."""
+    width, length = radius * 2.8 / 7.2, radius * 6.2 / 7.2
+    left = _polar(cx, cy, heading - 90, width)
+    right = _polar(cx, cy, heading + 90, width)
+    _fill_polygon(canvas, [left, _polar(cx, cy, heading, length), right],
+                  "n")
+    _fill_polygon(canvas, [right, _polar(cx, cy, heading + 180, length),
+                           left], "x")
+
+
+def _thick_line(canvas, a, b, char, bend=0.0):
+    """A two pixel wide line from pixel `a` to pixel `b`."""
+    _line(canvas, a, b, char, bend)
+    _line(canvas, (a[0] + 1, a[1]), (b[0] + 1, b[1]), char, bend)
+
+
+def _mitt(canvas, x, y, char, big=True):
+    """A round hand centred on pixel (x, y); a small one is a single
+    pixel."""
+    if big:
+        canvas.put([(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1),
+                    (x + 1, y - 1), (x + 1, y + 1)], char)
+    else:
+        canvas.put([(x, y)], char)
+
+
+# A wave for each waiting heading: the waving hand, from rest out and
+# back, with the side of the motion marks. Each style is a different wave.
+WAVES = {
+    "sweep": {0: (5, 9), 30: (2, 12), 330: (7, 5), 15: (3, 10),
+              345: (6, 7)},
+    "hello": {0: (5, 5), 30: (3, 5), 330: (7, 5), 15: (4, 5), 345: (6, 5)},
+    "flap": {0: (6, 10), 30: (5, 7), 330: (6, 13), 15: (5, 8),
+             345: (6, 12)},
+    "big": {0: (6, 4), 30: (3, 6), 330: (9, 3), 15: (4, 5), 345: (8, 3)},
+}
+
+# The wave of a buddy on a 16 pixel grid: the hand swings out past the
+# body's left edge.
+SMALL_WAVE = {0: (1, 4), 30: (0, 6), 330: (2, 2), 15: (0, 5), 345: (1, 3)}
+
+
+def _buddy_arms(canvas, look, heading, arms, lift):
+    """The arms of a buddy at a heading. `arms` holds the shoulders, the
+    resting hands, the arm letter, the wave style and whether the arms are
+    thick with round hands."""
+    (left, right), (rest_l, rest_r), char, wave, thick = arms
+    draw = _thick_line if thick else _line
+    up = lambda point: (point[0], point[1] - lift)
+    shoulders = (up(left), up(right))
+    if look == "working":
+        bob = _stride(heading)
+        hands = ((rest_l[0], rest_l[1] - bob), (rest_r[0],
+                                                rest_r[1] - 1 + bob))
+    elif look == "done":
+        size = canvas.size
+        hands = ((left[0] - 3, left[1] - 6 - lift),
+                 (right[0] + 3, right[1] - 6 - lift))
+        hands = tuple((min(max(x, 1), size - 2), y) for x, y in hands)
+        if size == GRID:
+            hands = ((1, 6 - lift), (size - 2, 6 - lift))
+    else:
+        table = SMALL_WAVE if canvas.size == GRID else WAVES[wave]
+        x, y = table.get(heading % 360, table[0])
+        hands = ((x, y), (rest_r[0], rest_r[1]))
+        if wave == "flap":
+            drop = 3 if canvas.size == GRID else 0
+            hands = (hands[0], (canvas.size - 1 - x, y + drop))
+        if heading % 360 in (30, 330) and canvas.size == BIG:
+            side = -1 if heading % 360 == 30 else 1
+            mx = x + 3 * side
+            canvas.put([(mx, y - 1), (mx + side, y), (mx, y + 1)], "w")
+    for shoulder, hand in zip(shoulders, hands):
+        draw(canvas, shoulder, hand, char)
+        _mitt(canvas, hand[0], hand[1], char, thick)
+
+
+def _buddy(look, spec):
+    """A buddy of the family from `spec`: grid size, the body drawing, the
+    disc centre and radius, the arms and the face."""
+    size = spec["size"]
+    lift = spec["hop"] if look == "done" else 0
+    under = Canvas(size)
+    spec["body"](under, lift, look)
+    cx, cy, radius = spec["dial"]
+    cy -= lift
+    _map_dial(under, cx, cy, radius, look)
+    if look == "done":
+        x0, x1 = spec["shadow"]
+        under.fill(x0, size - 1, x1, size - 1, "d")
+    eyes, mouth = Canvas(size), Canvas(size)
+    spec["face"](look, eyes, mouth, lift)
+    face = Canvas(size)
+    for part in (eyes, mouth):
+        for x, y in part.painted():
+            face.rows[y][x] = part.get(x, y)
+    arms = spec["arms"]
+
+    def draw_turn(canvas, heading):
+        _buddy_arms(canvas, look, heading, arms, lift)
+        _map_arrow(canvas, cx, cy, radius, heading)
+
+    turn = _turning(draw_turn, size)
+
+    return _with_face({"under": under, "over": Canvas(size), "turn": turn,
+                       "size": size, "hub": (cx, cy),
+                       "dial": (cx, cy, radius), "eyes": eyes,
+                       "mouth": mouth}, face)
+
+
+def _body_bean(under, lift, look):
+    under.ellipse(16, 20 - lift, 7.5, 9.0, "g")
+    under.shade(16, 20 - lift, 5.5, 10, "G", 3)
+    under.ellipse(7.6, 19 - lift, 2.2, 3.0, ".")
+    under.put([(13, 29 - lift), (14, 29 - lift), (18, 29 - lift),
+               (19, 29 - lift)], "G")
+
+
+def _face_bean(look, eyes, mouth, lift):
+    y = 14 - lift
+    if look == "working":
+        eyes.put([(12, y + 1), (13, y + 1), (18, y + 1), (19, y + 1),
+                  (12, y - 1), (13, y), (19, y - 1), (18, y)], "o")
+        mouth.put([(15, y + 3), (16, y + 4), (17, y + 3)], "o")
+    elif look == "done":
+        eyes.put([(11, y + 1), (12, y), (13, y), (14, y + 1), (18, y + 1),
+                  (19, y), (20, y), (21, y + 1)], "o")
+        mouth.put([(14, y + 3), (18, y + 3), (15, y + 4), (16, y + 4),
+                   (17, y + 4)], "o")
+        mouth.put([(15, y + 3), (16, y + 3), (17, y + 3)], "w")
+    else:
+        for x in (12, 18):
+            eyes.fill(x, y, x + 1, y + 1, "o")
+            eyes.put([(x, y)], "w")
+        mouth.put([(16, y + 3), (16, y + 4)], "o")
+
+
+def _body_round(under, lift, look):
+    under.disk(16, 20 - lift, 8.0, "p")
+    under.shade(16, 20 - lift, 5.5, 8.0, "r", 3)
+    under.put([(12, 28 - lift), (13, 28 - lift), (19, 28 - lift),
+               (20, 28 - lift)], "r")
+
+
+def _face_round(look, eyes, mouth, lift):
+    y = 14 - lift
+    if look == "working":
+        eyes.put([(11, y), (12, y + 1), (13, y), (19, y), (20, y + 1),
+                  (21, y)], "o")
+        mouth.put([(14, y + 3), (15, y + 3), (16, y + 3), (17, y + 2)],
+                  "o")
+        mouth.put([(15, y + 4)], "n")
+    elif look == "done":
+        for x in (12, 20):
+            eyes.put([(x, y - 1), (x - 1, y), (x, y), (x + 1, y),
+                      (x, y + 1)], "o")
+        mouth.put([(13, y + 2), (19, y + 2)] + [(x, y + 3)
+                                                for x in range(14, 19)],
+                  "o")
+    else:
+        for x in (11, 19):
+            eyes.fill(x, y - 1, x + 2, y + 1, "o")
+            eyes.put([(x, y - 1)], "w")
+        mouth.put([(15, y + 3), (16, y + 3), (17, y + 3), (15, y + 4),
+                   (17, y + 4), (16, y + 5)], "o")
+
+
+def _body_pear(under, lift, look):
+    under.ellipse(16, 15 - lift, 5.0, 4.6, "v")
+    under.ellipse(16, 22.5 - lift, 8.0, 6.5, "v")
+    under.shade(16, 22.5 - lift, 4.5, 9, "V", 3)
+    under.put([(12, 29 - lift), (13, 29 - lift), (19, 29 - lift),
+               (20, 29 - lift)], "V")
+
+
+def _face_pear(look, eyes, mouth, lift):
+    y = 14 - lift
+    if look == "working":
+        eyes.put([(14, y), (18, y), (13, y - 1), (19, y - 1)], "o")
+        mouth.put([(15, y + 2), (16, y + 2), (17, y + 2)], "o")
+        mouth.put([(16, y + 3)], "n")
+    elif look == "done":
+        eyes.put([(13, y), (14, y - 1), (15, y), (17, y), (18, y - 1),
+                  (19, y)], "o")
+        mouth.put([(15, y + 2), (16, y + 3), (17, y + 2)], "o")
+        mouth.put([(16, y + 2)], "n")
+    else:
+        eyes.fill(14, y - 1, 14, y, "o")
+        eyes.fill(18, y - 1, 18, y, "o")
+        eyes.put([(13, y - 3), (14, y - 3), (18, y - 3), (19, y - 3)], "o")
+        mouth.put([(16, y + 2), (15, y + 3), (17, y + 3), (16, y + 4)],
+                  "o")
+
+
+def _body_legs(under, lift, look):
+    under.disk(16, 18 - lift, 7.5, "s")
+    under.shade(16, 18 - lift, 5, 7.5, "S", 3)
+    for x in (13, 19):
+        under.fill(x, 25 - lift, x, 28 - lift, "S")
+        under.put([(x - 1, 29 - lift), (x, 29 - lift), (x + 1, 29 - lift)],
+                  "S")
+
+
+def _face_legs(look, eyes, mouth, lift):
+    y = 13 - lift
+    if look == "working":
+        eyes.put([(11, y), (12, y), (13, y), (19, y), (20, y), (21, y)], "o")
+        eyes.put([(12, y + 1), (20, y + 1)], "o")
+        mouth.put([(14, y + 3), (15, y + 3), (16, y + 3), (17, y + 3),
+                   (18, y + 3)], "o")
+    elif look == "done":
+        eyes.put([(11, y + 1), (12, y + 1), (13, y + 1), (19, y + 1),
+                  (20, y + 1), (21, y + 1), (11, y), (13, y), (19, y),
+                  (21, y)], "o")
+        mouth.put([(13, y + 3), (14, y + 4), (15, y + 4), (16, y + 4),
+                   (17, y + 4), (18, y + 3)], "o")
+        mouth.put([(15, y + 3), (16, y + 3)], "n")
+    else:
+        for x in (12, 20):
+            eyes.fill(x - 1, y - 1, x, y + 1, "o")
+            eyes.put([(x, y - 1)], "w")
+        mouth.put([(16, y + 3), (15, y + 4), (17, y + 4)], "o")
+
+
+def _body_stubby(under, lift, look):
+    top = 12 - lift
+    under.fill(9, top + 2, 23, top + 15, "y")
+    under.fill(11, top, 21, top + 17, "y")
+    under.fill(10, top + 1, 22, top + 16, "y")
+    under.fill(9, top + 12, 23, top + 15, "Y")
+    under.fill(11, top + 16, 21, top + 17, "Y")
+    under.put([(12, top + 18), (13, top + 18), (19, top + 18),
+               (20, top + 18)], "Y")
+
+
+def _face_stubby(look, eyes, mouth, lift):
+    y = 15 - lift
+    if look == "working":
+        eyes.put([(12, y), (13, y), (18, y), (19, y), (12, y - 2),
+                  (13, y - 2), (18, y - 2), (19, y - 2)], "o")
+        mouth.put([(15, y + 2), (16, y + 2)], "o")
+        mouth.put([(16, y + 3)], "n")
+    elif look == "done":
+        eyes.put([(11, y), (12, y - 1), (13, y - 1), (14, y), (17, y),
+                  (18, y - 1), (19, y - 1), (20, y)], "o")
+        mouth.put([(14, y + 2), (15, y + 2), (16, y + 2), (17, y + 2),
+                   (14, y + 3), (17, y + 3), (15, y + 4), (16, y + 4)],
+                  "o")
+    else:
+        for x in (12, 18):
+            eyes.fill(x, y - 1, x + 1, y, "o")
+            eyes.put([(x + 1, y - 1)], "w")
+            eyes.put([(x - 1, y - 3), (x, y - 3), (x + 1, y - 3),
+                      (x + 2, y - 3)], "o")
+        mouth.put([(14, y + 3), (15, y + 2), (16, y + 2), (17, y + 2),
+                   (18, y + 3)], "o")
+
+
+def _body_antenna(under, lift, look):
+    under.ellipse(16, 20 - lift, 7.0, 8.0, "b")
+    under.shade(16, 20 - lift, 4.5, 8.5, "B", 3)
+    _line(under, (16, 12 - lift), (18, 7 - lift), "B", 1.0)
+    under.disk(18.5, 6.5 - lift, 1.6, _north_cue(look, "y", "n", "B"))
+    under.put([(13, 28 - lift), (14, 28 - lift), (18, 28 - lift),
+               (19, 28 - lift)], "B")
+
+
+def _face_antenna(look, eyes, mouth, lift):
+    y = 15 - lift
+    if look == "working":
+        eyes.put([(12, y), (13, y), (19, y), (20, y), (12, y + 1),
+                  (20, y + 1)], "o")
+        mouth.put([(15, y + 3), (16, y + 3), (17, y + 3), (16, y + 2)],
+                  "o")
+    elif look == "done":
+        eyes.put([(12, y + 1), (13, y), (14, y + 1), (18, y + 1), (19, y),
+                  (20, y + 1)], "o")
+        mouth.put([(14, y + 3), (15, y + 3), (16, y + 3), (17, y + 3),
+                   (18, y + 3), (15, y + 4), (16, y + 4), (17, y + 4)], "o")
+    else:
+        for x in (12, 19):
+            eyes.fill(x, y - 1, x + 1, y + 1, "o")
+            eyes.put([(x, y - 1), (x + 1, y + 1)], "w")
+        mouth.put([(15, y + 3), (16, y + 3), (17, y + 3), (15, y + 4),
+                   (16, y + 4), (17, y + 4)], "o")
+        mouth.put([(16, y + 4)], "n")
+
+
+def _body_mini(under, lift, look):
+    under.disk(8, 9.5 - lift, 6.0, "k")
+    under.shade(8, 9.5 - lift, 4, 6, "K", 2)
+
+
+def _face_mini(look, eyes, mouth, lift):
+    y = 6 - lift
+    if look == "working":
+        eyes.put([(5, y), (6, y), (9, y), (10, y)], "o")
+        mouth.put([(7, y + 2), (8, y + 2), (9, y + 1)], "o")
+    elif look == "done":
+        eyes.put([(4, y), (5, y - 1), (6, y), (9, y), (10, y - 1),
+                  (11, y)], "o")
+        mouth.put([(6, y + 1), (7, y + 2), (8, y + 2), (9, y + 1)], "o")
+        mouth.put([(7, y + 1), (8, y + 1)], "w")
+    else:
+        eyes.put([(5, y - 1), (5, y), (10, y - 1), (10, y)], "o")
+        mouth.put([(7, y + 2), (8, y + 2), (7, y + 1), (8, y + 1)], "n")
+
+
+def _body_mochi(under, lift, look):
+    under.ellipse(8, 11 - lift, 7.0, 5.0, "l")
+    under.shade(8, 11 - lift, 3.5, 7, "V", 3)
+
+
+def _face_mochi(look, eyes, mouth, lift):
+    y = 8 - lift
+    if look == "working":
+        eyes.put([(3, y), (4, y + 1), (12, y), (11, y + 1)], "o")
+        mouth.put([(7, y + 1), (8, y + 2)], "o")
+    elif look == "done":
+        eyes.put([(2, y + 1), (3, y), (4, y), (5, y + 1), (10, y + 1),
+                  (11, y), (12, y), (13, y + 1)], "o")
+        mouth.put([(7, y + 1), (8, y + 1)], "n")
+        mouth.put([(6, y), (9, y)], "o")
+    else:
+        eyes.put([(4, y - 1), (4, y), (11, y - 1), (11, y), (3, y - 2),
+                  (12, y - 2)], "o")
+        mouth.put([(7, y), (8, y), (7, y + 1), (8, y + 1)], "o")
+        mouth.put([(8, y)], "w")
+
+
+BUDDIES = {
+    "buddy_bean": ("Bean", {
+        "size": BIG, "hop": 2, "body": _body_bean, "face": _face_bean,
+        "dial": (16.0, 23.0, 4.6), "shadow": (12, 20),
+        "arms": (((9, 20), (22, 20)), ((6, 24), (25, 24)), "g", "sweep",
+                 True)}),
+    "buddy_round": ("Ball", {
+        "size": BIG, "hop": 3, "body": _body_round, "face": _face_round,
+        "dial": (16.0, 23.5, 4.0), "shadow": (11, 21),
+        "arms": (((9, 21), (22, 21)), ((5, 23), (26, 23)), "p", "big",
+                 True)}),
+    "buddy_pear": ("Pear", {
+        "size": BIG, "hop": 2, "body": _body_pear, "face": _face_pear,
+        "dial": (16.0, 23.0, 4.8), "shadow": (11, 21),
+        "arms": (((9, 21), (22, 21)), ((6, 25), (25, 25)), "v", "hello",
+                 True)}),
+    "buddy_legs": ("Sprinter", {
+        "size": BIG, "hop": 3, "body": _body_legs, "face": _face_legs,
+        "dial": (16.0, 21.5, 3.8), "shadow": (11, 21),
+        "arms": (((10, 18), (21, 18)), ((6, 21), (25, 21)), "S", "sweep",
+                 False)}),
+    "buddy_stubby": ("Brick", {
+        "size": BIG, "hop": 2, "body": _body_stubby, "face": _face_stubby,
+        "dial": (16.0, 24.0, 4.2), "shadow": (10, 22),
+        "arms": (((9, 20), (22, 20)), ((7, 22), (24, 22)), "Y", "flap",
+                 True)}),
+    "buddy_antenna": ("Beeper", {
+        "size": BIG, "hop": 2, "body": _body_antenna, "face": _face_antenna,
+        "dial": (16.0, 24.0, 4.0), "shadow": (12, 20),
+        "arms": (((9, 20), (22, 20)), ((6, 23), (25, 23)), "b", "big",
+                 True)}),
+    "buddy_mini": ("Peanut", {
+        "size": GRID, "hop": 1, "body": _body_mini, "face": _face_mini,
+        "dial": (8.0, 11.5, 3.0), "shadow": (5, 10),
+        "arms": (((3, 10), (12, 10)), ((1, 12), (14, 12)), "K", "sweep",
+                 False)}),
+    "buddy_mochi": ("Mochi", {
+        "size": GRID, "hop": 1, "body": _body_mochi, "face": _face_mochi,
+        "dial": (8.0, 13.0, 2.6), "shadow": (3, 12),
+        "arms": (((2, 11), (13, 11)), ((1, 14), (14, 14)), "V", "flap",
+                 False)}),
+}
+
+
 VARIANTS = {
     "pocket": {"name": "Pocket", "short": "Pocket", "draw": _pocket},
     "hiker": {"name": "Hiker", "short": "Hiker", "draw": _hiker},
@@ -2667,6 +3060,13 @@ PIXEL_ORDER = tuple(key for key, *_ in TOON_DESIGNS
                     if key.startswith("pixel_"))
 TOON_ORDER = tuple(key for key, *_ in TOON_DESIGNS
                    if key.startswith("toon_"))
+for _key, (_name, _spec) in BUDDIES.items():
+    VARIANTS[_key] = {
+        "name": _name, "short": _name, "base": "pixel_buddy",
+        "draw": lru_cache(maxsize=None)(
+            lambda look, spec=_spec: _buddy(look, spec))}
+# The small buddies of the Pixel Buddy family.
+BUDDY_ORDER = tuple(BUDDIES)
 
 
 LAYER_DEFAULTS = {"size": GRID, "hub": (HUB, HUB), "half_width": 0.55,
@@ -2888,7 +3288,8 @@ def choice_picture(order=None, pid="choice"):
     """The done look of each variant in `order` (every variant when None) at
     6x, in rows of five. `pid` names the picture."""
     if order is None:
-        order = (PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER + CHARACTER_ORDER
+        order = (BUDDY_ORDER + PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER
+                 + CHARACTER_ORDER
                  + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER + CHIBI_ORDER
                  + MORE_ORDER)
     cell, row_h, per_row = 150, 150, 5
@@ -3059,7 +3460,7 @@ def preview_page():
     1x (one screen pixel for each grid pixel), 4x and 8x, on the page's dark
     colours."""
     rows = []
-    for variant in (PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER
+    for variant in (BUDDY_ORDER + PIXEL_ORDER + TOON_ORDER + FACE_ROSE_ORDER
                     + CHARACTER_ORDER + ROSE_ORDER + ALL_ORDER + SIMPLE_ORDER
                     + CHIBI_ORDER + MORE_ORDER):
         cells = []
@@ -3088,9 +3489,93 @@ def preview_page():
 # ----- the record and the cards
 
 OVERVIEW = ("You decide which compass character Compass uses on the "
-            "review pages: Pixel with its eyes outside the dial, a "
-            "rubber-hose cartoon compass, or Sunny, Professor or Captain as "
-            "they are.")
+            "review pages: a small buddy of the Pixel Buddy family that "
+            "wears the Map App disc on its belly, or Pixel Buddy itself.")
+
+BUDDY_LINES = [
+    "Each buddy is a small round creature with the Map App disc and arrow "
+    "on its belly and its face on its head above the disc.",
+    "The six larger buddies fill about half of a 32 by 32 grid; Peanut and "
+    "Mochi are drawn on 16 by 16.",
+    "Working: the arrow spins and the arms bob. Done: the arrow points "
+    "north, the disc rim turns blue, arms go up and the buddy hops. "
+    "Waiting: the rim turns amber and a long arm waves past the body, with "
+    "motion marks at each swing.",
+    "Pixel Buddy stays on the page to compare.",
+]
+
+BUDDY_SECTIONS = {
+    "buddy_bean": [
+        "Bean: a green bean with a dent in its side and little feet.",
+        "Working: frowning brows and a small v mouth. Done: closed happy "
+        "eyes and a toothy smile. Waiting: shining eyes, a small open mouth "
+        "and a slow sweeping wave.",
+    ],
+    "buddy_round": [
+        "Ball: a pink ball with tiny feet.",
+        "Working: squinting eyes and a smirk, tongue out. Done: star eyes "
+        "and a wide smile. Waiting: big shining eyes, an open mouth and a "
+        "high wave over its head.",
+    ],
+    "buddy_pear": [
+        "Pear: a violet pear, small on top and wide at the bottom, with "
+        "close set eyes.",
+        "Working: worried brows, a flat mouth and tongue. Done: happy "
+        "eyes and a smile with its tongue out. Waiting: tall eyes, raised "
+        "brows and a side to side wave above its head.",
+    ],
+    "buddy_legs": [
+        "Sprinter: a teal ball on two thin legs with thin arms.",
+        "Working: sleepy lidded eyes and a straight mouth. Done: happy eyes "
+        "and an open grin. Waiting: big shining eyes, a surprised mouth "
+        "and a sweeping wave.",
+    ],
+    "buddy_stubby": [
+        "Brick: a square gold buddy with stubby arms.",
+        "Working: square eyes under flat brows and its tongue out. Done: "
+        "happy eyes and a wide open mouth. Waiting: raised brows, a frown "
+        "and both arms flapping above its head.",
+    ],
+    "buddy_antenna": [
+        "Beeper: a blue buddy with an antenna whose tip lights gold when "
+        "done and red while it waits.",
+        "Working: wide flat eyes and a pursed mouth. Done: happy eyes and a "
+        "big smile. Waiting: shining eyes, an open mouth and a high wave.",
+    ],
+    "buddy_mini": [
+        "Peanut: a khaki buddy drawn on 16 by 16 pixels.",
+        "Working: flat eyes and a small mouth. Done: happy eyes, a toothy "
+        "smile and arms up. Waiting: tall eyes, a red open mouth and a wave "
+        "out past its side.",
+    ],
+    "buddy_mochi": [
+        "Mochi: a soft, wide lilac buddy drawn on 16 by 16 pixels.",
+        "Working: slanted eyes and a small mouth. Done: happy eyes, a "
+        "tongue and arms up. Waiting: eyes up under raised brows, an open "
+        "mouth and both arms flapping.",
+    ],
+}
+
+BUDDY_HEADLINES = {
+    "buddy_bean": "Bean is a small green bean buddy with a slow sweeping "
+                  "wave.",
+    "buddy_round": "Ball is a small pink ball buddy with a high wave.",
+    "buddy_pear": "Pear is a small violet pear buddy that waves side to "
+                  "side.",
+    "buddy_legs": "Sprinter is a small teal buddy on thin legs.",
+    "buddy_stubby": "Brick is a small square gold buddy that flaps both "
+                    "arms.",
+    "buddy_antenna": "Beeper is a small blue buddy with an antenna that "
+                     "lights up.",
+    "buddy_mini": "Peanut is a buddy drawn on 16 by 16 pixels.",
+    "buddy_mochi": "Mochi is a soft wide buddy drawn on 16 by 16 pixels.",
+}
+
+BUDDY_CHOICE_NOTE = ("Beeper is the one to pick: it is small, its high wave "
+                     "reads at once, and its antenna tip lights gold or "
+                     "red with the state.")
+
+BUDDY_RECOMMENDED = "Beeper"
 
 TOON_LINES = [
     "Pixel keeps the Map App disc and arrow and moves its eyes outside the "
@@ -3656,8 +4141,7 @@ def record_text(commit="", branch=""):
     """The page's Markdown record and the lines each card cites."""
     lines = [
         "---",
-        'title: "Compass character: Pixel and cartoon compass '
-        'characters"',
+        'title: "Compass character: the Pixel Buddy family"',
         "type: research",
         "status: draft",
         "confidence: low",
@@ -3666,16 +4150,17 @@ def record_text(commit="", branch=""):
         "prototype]",
         "created: %s" % TODAY,
         "updated: %s" % UPDATED,
-        'summary: "Pixel with its eyes outside the dial, rubber-hose '
-        'cartoon compass characters, the rose faces, the plain roses and '
-        'earlier designs, each with a working, a done and a waiting look '
-        'in plain SVG animation; you pick the one the review pages use"',
+        'summary: "Eight small buddies of the Pixel Buddy family that '
+        'wear the Map App disc on the belly, beside Pixel Buddy, the '
+        'cartoon characters, rose faces, plain roses and earlier designs, '
+        'each with a working, a done and a waiting look in plain SVG '
+        'animation; you pick the one the review pages use"',
         'git_branch: "%s"' % branch,
         'git_commit: "%s"' % commit,
         'author: "builder agent"',
         "---",
         "",
-        "# Compass character: Pixel and cartoon compass characters",
+        "# Compass character: the Pixel Buddy family",
         "",
     ]
     cites = {}
@@ -3687,6 +4172,17 @@ def record_text(commit="", branch=""):
     lines += ["- %s" % line for line in LOOK_LINES]
     cites["looks"] = "%d-%d" % (len(lines) - 2, len(lines))
     lines.append("")
+    lines.append("## Buddy family")
+    first = len(lines) + 1
+    lines += ["- %s" % line for line in BUDDY_LINES]
+    cites["buddies"] = "%d-%d" % (first, len(lines))
+    lines.append("")
+    for key in BUDDY_ORDER:
+        lines.append("### %s" % VARIANTS[key]["name"])
+        first = len(lines) + 1
+        lines += ["- %s" % line for line in BUDDY_SECTIONS[key]]
+        cites[key] = "%d-%d" % (first, len(lines))
+        lines.append("")
     lines.append("## Pixel and cartoon characters")
     first = len(lines) + 1
     lines += ["- %s" % line for line in TOON_LINES]
@@ -3765,6 +4261,7 @@ def record_text(commit="", branch=""):
     question = [
         "## Question",
         "- Which character should Compass use on the review pages?",
+        "- %s" % BUDDY_CHOICE_NOTE,
         "- %s" % TOON_CHOICE_NOTE,
         "- %s" % FACE_CHOICE_NOTE,
         "- %s" % CHARACTER_CHOICE_NOTE,
@@ -3906,37 +4403,36 @@ FACE_HEADLINES = {
 
 
 def cards(cites):
+    order = ("pixel_buddy",) + BUDDY_ORDER
     out = [{
         "id": "c-overview", "part": "overview",
-        "headline": "You decide which compass character the review pages "
-                    "use.",
-        "picture": choice_picture(PAGE_ORDER, "cast"),
+        "headline": "You decide which small buddy the review pages use.",
+        "picture": choice_picture(order, "cast"),
         "text": [
-            "Pixel keeps its disc and arrow and moves its eyes outside the "
-            "dial.",
-            "The cartoon characters are compass heads on rubber-hose arms "
-            "and legs with white gloves and shoes.",
-            "Sunny, Professor and Captain stay as they are.",
+            "Each buddy wears the Map App disc on its belly and has its "
+            "face on its head.",
+            "They are smaller than Pixel Buddy, with their own shapes, "
+            "colours, faces and waves.",
+            "Pixel Buddy is first, to compare.",
         ],
         "lines": cites["overview"],
     }]
-    for key in PIXEL_ORDER + TOON_ORDER:
-        base = VARIANTS[VARIANTS[key]["base"]]["name"]
+    for key in BUDDY_ORDER:
         out.append(_finding(
-            "c-%s" % key.replace("_", "-"), TOON_HEADLINES[key],
+            "c-%s" % key.replace("_", "-"), BUDDY_HEADLINES[key],
             pair_picture(key),
-            "Drew it from %s on 32 by 32 pixels." % base,
-            TOON_SECTIONS[key][1], "The character shows Compass's state.",
+            "Drew it on %d by %d pixels, below Pixel Buddy." % (
+                grid_size(key), grid_size(key)),
+            BUDDY_SECTIONS[key][1], "The buddy shows Compass's state.",
             cites[key]))
     out.append({
         "id": "q-choice", "part": "question",
-        "headline": "Which compass character should Compass use on the "
-                    "review pages?",
-        "picture": choice_picture(PAGE_ORDER),
-        "choices": [VARIANTS[key]["short"] for key in PAGE_ORDER] + ["None"],
-        "recommended": TOON_RECOMMENDED,
-        "text": [TOON_CHOICE_NOTE,
-                 "The other faces, roses and earlier designs stay in the "
+        "headline": "Which buddy should Compass use on the review pages?",
+        "picture": choice_picture(order),
+        "choices": [VARIANTS[key]["short"] for key in order] + ["None"],
+        "recommended": BUDDY_RECOMMENDED,
+        "text": [BUDDY_CHOICE_NOTE,
+                 "The cartoons, faces, roses and earlier designs stay in the "
                  "record.",
                  "Pick one, or say none and tell me what to change."],
         "lines": cites["choice"],
