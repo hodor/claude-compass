@@ -1,0 +1,216 @@
+{
+  "agents": {
+    "builder": {
+      "body_chars": 9090,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "codebase-analyzer": {
+      "body_chars": 2803,
+      "skills": []
+    },
+    "codebase-locator": {
+      "body_chars": 2159,
+      "skills": []
+    },
+    "comment-sicko": {
+      "body_chars": 2623,
+      "skills": []
+    },
+    "debug": {
+      "body_chars": 3641,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "pattern-finder": {
+      "body_chars": 2450,
+      "skills": []
+    },
+    "planner": {
+      "body_chars": 11690,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "pr-describe": {
+      "body_chars": 3739,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "researcher": {
+      "body_chars": 11017,
+      "skills": [
+        "obsidian",
+        "research-methods",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "reviewer": {
+      "body_chars": 7392,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "teacher": {
+      "body_chars": 3258,
+      "skills": [
+        "obsidian",
+        "web-review"
+      ]
+    },
+    "tester": {
+      "body_chars": 8595,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons",
+        "test-design"
+      ]
+    },
+    "validator": {
+      "body_chars": 16368,
+      "skills": [
+        "obsidian",
+        "methodology",
+        "lessons"
+      ]
+    },
+    "vault-analyzer": {
+      "body_chars": 3570,
+      "skills": []
+    },
+    "vault-locator": {
+      "body_chars": 3909,
+      "skills": []
+    }
+  },
+  "commands": [
+    "ablate",
+    "admit-check",
+    "apply-models",
+    "cache",
+    "canvas",
+    "capture-bug",
+    "capture-check",
+    "capture-close",
+    "capture-note",
+    "capture-signal",
+    "capture-stats",
+    "capture-worker",
+    "citations",
+    "clone",
+    "code",
+    "context-check",
+    "conventions",
+    "coverage",
+    "decisions",
+    "deck",
+    "demote",
+    "dispatch",
+    "doctor",
+    "drift",
+    "evidence",
+    "file-bugs",
+    "fix-frontmatter",
+    "graph",
+    "guard",
+    "hot-path",
+    "icons",
+    "idea",
+    "lesson-check",
+    "lesson-coverage",
+    "lessons",
+    "loop",
+    "make-domain",
+    "make-unit",
+    "models",
+    "move",
+    "next-num",
+    "overlay",
+    "placement",
+    "promote",
+    "reach",
+    "requirements",
+    "resolve-model",
+    "retention",
+    "review",
+    "routing",
+    "self-update",
+    "session-state",
+    "sessions",
+    "sizing",
+    "sources",
+    "stations",
+    "sweep",
+    "sync",
+    "terms",
+    "test-checkpoint",
+    "test-smells",
+    "touched",
+    "tree",
+    "unit-check",
+    "usage",
+    "validate"
+  ],
+  "rules": [
+    "compass-agent-patterns.md",
+    "compass-pipeline.md",
+    "session-start.md",
+    "wikilinks.md"
+  ],
+  "skills": [
+    "annotate",
+    "autopilot",
+    "build",
+    "checkup",
+    "clone-old",
+    "consolidate",
+    "consolidate-memory",
+    "control-loop",
+    "conventions",
+    "diagnose",
+    "extract-lessons",
+    "fountain",
+    "guide",
+    "handoff",
+    "index-sync",
+    "learned",
+    "lesson-write",
+    "lessons",
+    "methodology",
+    "no-comments",
+    "obsidian",
+    "papers",
+    "plan",
+    "promote-spec",
+    "report-bug",
+    "research",
+    "research-codebase",
+    "research-methods",
+    "research-papers",
+    "retroactive",
+    "setup",
+    "spec",
+    "specs",
+    "test-design",
+    "update",
+    "validate",
+    "vault-health",
+    "vision",
+    "web-review"
+  ]
+}

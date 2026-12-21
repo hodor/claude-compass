@@ -235,7 +235,7 @@ def test_the_launcher_lists_modules_and_prints_the_folder(tmp_path):
     listing = run_launcher(["code", "--list"], tmp_path)
     assert listing.returncode == 0, listing.stderr
     names = [line.split()[0] for line in listing.stdout.splitlines()]
-    assert names == ["anim", "coldread", "meaning", "privacy", "shot"]
+    assert names == ["anim", "coldread", "meaning", "parts", "privacy", "shot"]
     where = run_launcher(["code", "--where"], tmp_path)
     assert Path(where.stdout.strip()) == API_DIR
 
