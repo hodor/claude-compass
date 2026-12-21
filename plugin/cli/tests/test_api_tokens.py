@@ -402,11 +402,31 @@ def test_a_project_without_a_vault_is_read_from_its_own_folder(world):
 
 # ----- reconciliation with the session's own totals
 
-def cost_state(**per_model):
-    return {"type": "cost-state", "modelUsage": {
+RUN_ORIGIN = NOW - timedelta(days=1)
+
+
+def at(seconds):
+    """A timestamp `seconds` after the origin every run below is measured from."""
+    return (RUN_ORIGIN + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+def cost_state(started=None, lasted=None, **per_model):
+    """A cost-state record; `started` is seconds after the run origin and
+    `lasted` the run length in seconds."""
+    record = {"type": "cost-state", "modelUsage": {
         model: {"inputTokens": c[0], "outputTokens": c[1],
                 "cacheReadInputTokens": c[2], "cacheCreationInputTokens": c[3]}
         for model, c in per_model.items()}}
+    if started is not None:
+        record["startTime"] = int((RUN_ORIGIN.timestamp() + started) * 1000)
+    if lasted is not None:
+        record["totalDuration"] = int(lasted * 1000)
+    return record
+
+
+def rows(reading, *keys):
+    """The reconciliation rows cut down to `keys`."""
+    return [{k: row[k] for k in keys} for row in reading.reconciliation]
 
 
 def test_the_reading_keeps_the_gap_between_a_sessions_own_total_and_the_count(world):
@@ -415,7 +435,7 @@ def test_the_reading_keeps_the_gap_between_a_sessions_own_total_and_the_count(wo
         cost_state(**{SONNET: (10, 20, 300, 40)}),
     ])
     reading = read(world)
-    assert reading.reconciliation == [
+    assert rows(reading, "reported", "counted", "difference") == [
         {"reported": 370, "counted": 370, "difference": 0}]
 
 
@@ -426,7 +446,7 @@ def test_the_counted_side_of_the_gap_includes_the_sessions_subagents(world):
     ])
     subagent(world, "s1", "a", [reply("m2", stamp(1), out=30)])
     reading = read(world)
-    assert reading.reconciliation == [
+    assert rows(reading, "reported", "counted", "difference") == [
         {"reported": 165, "counted": 130, "difference": 35}]
 
 
@@ -449,6 +469,177 @@ def test_a_cost_state_with_a_broken_model_entry_is_read_as_far_as_it_goes(world)
     state["modelUsage"]["junk"] = "text"
     write_lines(world["folder"] / "s1.jsonl", [reply("m1", stamp(1), out=10), state])
     assert read(world).reconciliation[0]["reported"] == 10
+
+
+# ----- reconciliation windows, families and restored totals
+
+def test_a_killed_earlier_run_is_not_counted_against_the_run_that_reported(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("old1", at(0), out=400),
+        reply("old2", at(60), out=500),
+        reply("new1", at(7200), out=30),
+        reply("new2", at(7260), out=20),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 50, 0, 0)}),
+    ])
+    row = read(world).reconciliation
+    assert [(r["reported"], r["counted"], r["difference"]) for r in row] == [(50, 50, 0)]
+    assert row[0]["windowed"] is True and row[0]["restored"] is False
+
+
+def test_each_run_that_wrote_a_cost_state_gets_its_own_row_in_start_order(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=10),
+        reply("b", at(7200), out=20),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 20, 0, 0)}),
+        cost_state(started=0, lasted=100, **{SONNET: (0, 10, 0, 0)}),
+    ])
+    assert rows(read(world), "reported", "counted") == [
+        {"reported": 10, "counted": 10}, {"reported": 20, "counted": 20}]
+
+
+def test_a_run_counts_only_its_own_family_and_a_fork_keeps_the_responses_it_shares(world):
+    shared = [reply("m1", at(10), out=100), reply("m2", at(20), out=200)]
+    write_lines(world["folder"] / "s1.jsonl", [
+        *shared, cost_state(started=0, lasted=60, **{SONNET: (0, 300, 0, 0)})])
+    write_lines(world["folder"] / "s2.jsonl", [
+        *shared, reply("m3", at(30), out=40),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 340, 0, 0)})])
+    reading = read(world)
+    assert rows(reading, "reported", "counted", "restored") == [
+        {"reported": 300, "counted": 300, "restored": False},
+        {"reported": 340, "counted": 340, "restored": False}]
+    assert reading.totals["output"] == 340
+
+
+def test_a_subagent_repeating_its_parents_response_counts_it_once_in_the_family(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("m1", at(10), out=100),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 130, 0, 0)})])
+    subagent(world, "s1", "a", [reply("m1", at(10), out=100), reply("m2", at(20), out=30)])
+    assert rows(read(world), "reported", "counted") == [{"reported": 130, "counted": 130}]
+
+
+@pytest.mark.parametrize("offset,inside", [
+    (-tokens.WINDOW_SLACK.total_seconds(), True),
+    (-tokens.WINDOW_SLACK.total_seconds() - 1, False),
+    (100 + tokens.WINDOW_SLACK.total_seconds(), True),
+    (100 + tokens.WINDOW_SLACK.total_seconds() + 1, False)])
+def test_the_window_reaches_the_slack_on_each_side_and_no_further(world, offset, inside):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("in", at(50), out=10),
+        reply("edge", at(offset), out=7),
+        cost_state(started=0, lasted=100, **{SONNET: (0, 10, 0, 0)})])
+    assert read(world).reconciliation[0]["counted"] == (17 if inside else 10)
+
+
+def test_a_response_with_no_timestamp_is_outside_a_window(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(10), out=10), reply("b", "not-a-time", out=5),
+        cost_state(started=0, lasted=100, **{SONNET: (0, 10, 0, 0)})])
+    assert read(world).reconciliation[0]["counted"] == 10
+
+
+def test_a_cost_state_with_a_start_but_no_length_counts_the_whole_family(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=10), reply("b", at(99999), out=5),
+        cost_state(started=0, **{SONNET: (0, 15, 0, 0)})])
+    row = read(world).reconciliation[0]
+    assert (row["counted"], row["windowed"]) == (15, False)
+
+
+def test_a_resumed_run_that_restored_the_earlier_total_has_it_subtracted(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=100),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 100, 0, 0)}),
+        reply("b", at(7200), out=50),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 150, 0, 0)}),
+    ])
+    first, second = read(world).reconciliation
+    assert (first["reported"], first["restored"], first["restored_base"]) == (100, False, 0)
+    assert (second["reported"], second["counted"], second["difference"]) == (50, 50, 0)
+    assert (second["restored"], second["restored_base"]) == (True, 100)
+    assert second["by_model"][SONNET] == {"reported": 50, "counted": 50, "difference": 0}
+
+
+def test_a_later_run_with_its_own_total_only_is_not_marked_restored(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=100),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 100, 0, 0)}),
+        reply("b", at(7200), out=50),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 50, 0, 0)}),
+    ])
+    second = read(world).reconciliation[1]
+    assert (second["reported"], second["restored"], second["restored_base"]) == (50, False, 0)
+
+
+def test_a_run_resumed_twice_subtracts_only_the_latest_earlier_total(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=100),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 100, 0, 0)}),
+        reply("b", at(7200), out=50),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 150, 0, 0)}),
+        reply("c", at(14400), out=20),
+        cost_state(started=14390, lasted=100, **{SONNET: (0, 170, 0, 0)}),
+    ])
+    third = read(world).reconciliation[2]
+    assert (third["reported"], third["counted"], third["restored_base"]) == (20, 20, 150)
+
+
+def test_a_fork_that_restored_its_parents_total_has_it_subtracted(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("p1", at(0), out=100),
+        cost_state(started=0, lasted=60, **{SONNET: (0, 100, 0, 0)})])
+    write_lines(world["folder"] / "s2.jsonl", [
+        reply("p1", at(0), out=100),
+        reply("f1", at(7200), out=30),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 130, 0, 0)})])
+    parent, fork = read(world).reconciliation
+    assert parent["restored"] is False
+    assert (fork["reported"], fork["counted"], fork["restored"], fork["restored_base"]) == (
+        30, 30, True, 100)
+
+
+def test_the_restored_base_is_taken_away_model_by_model(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), model=OPUS, out=100),
+        cost_state(started=0, lasted=60, **{OPUS: (0, 100, 0, 0)}),
+        reply("b", at(7200), model=SONNET, out=40),
+        reply("c", at(7210), model=OPUS, out=10),
+        cost_state(started=7190, lasted=100,
+                   **{OPUS: (0, 110, 0, 0), SONNET: (0, 40, 0, 0)}),
+    ])
+    second = read(world).reconciliation[1]
+    assert second["by_model"] == {
+        OPUS: {"reported": 10, "counted": 10, "difference": 0},
+        SONNET: {"reported": 40, "counted": 40, "difference": 0}}
+
+
+def test_each_row_breaks_reported_and_counted_down_by_model(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(1), model=OPUS, inp=10, out=90),
+        reply("b", at(2), model=SONNET, out=40),
+        reply("c", at(3), model=UNPRICED, out=7),
+        cost_state(started=0, lasted=60, **{OPUS: (10, 95, 0, 0), SONNET: (0, 40, 0, 0)}),
+    ])
+    row = read(world).reconciliation[0]
+    assert row["by_model"] == {
+        OPUS: {"reported": 105, "counted": 100, "difference": 5},
+        SONNET: {"reported": 40, "counted": 40, "difference": 0},
+        UNPRICED: {"reported": 0, "counted": 7, "difference": -7}}
+    assert (row["reported"], row["counted"], row["difference"]) == (145, 147, -2)
+
+
+def test_the_reconciliation_leaves_the_request_totals_unchanged(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        reply("a", at(0), out=100), reply("b", at(7200), out=50),
+        cost_state(started=7190, lasted=100, **{SONNET: (0, 50, 0, 0)})])
+    assert read(world).totals["output"] == 150
+
+
+def test_the_module_documents_the_shortfall_and_the_runs_with_no_cost_state():
+    doc = " ".join(tokens.__doc__.split())
+    assert "1 to 3%" in doc and "internal calls" in doc
+    assert "wrote no `cost-state` has nothing to reconcile" in doc
 
 
 # ----- scope
