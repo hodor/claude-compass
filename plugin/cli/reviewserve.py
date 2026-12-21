@@ -21,7 +21,9 @@ concurrent starts leave one service.
 Routes (`<i>` is the 0-based position of a listed `.html` document):
 
     GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
-                                       the script that connects them. Each GET
+                                       the script that connects them; the state
+                                       block's `page` is the lowercase hex
+                                       SHA-256 of the page file served. Each GET
                                        is a new page session; the first one of a
                                        review writes `<id>.seen`.
     POST /r/<id>/<i>/<token>/message   one message of the layer (notes, draft,
@@ -34,10 +36,21 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `reviewlib` and answered
                                        `{"type": "saved", "rev"}` once the file is
                                        written and read back.
-    GET  /r/<id>/<i>/<token>/events    a server-sent event stream of the layer's
+    GET  /r/<id>/<i>/<token>/events[?page=<hash>]
+                                       a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
-                                       review's notes file changes.
+                                       review's notes file changes. With
+                                       `page`, the hash the open page was served
+                                       with: once the page file's hash differs
+                                       and Compass is not answering a send, the
+                                       stream sends `{"type": "page-changed"}`
+                                       in place of those messages and ends; the
+                                       page loads again once its last post is
+                                       saved (a page whose last post failed
+                                       stays as it is) and boots from the saved
+                                       state, the words typed in a note or an
+                                       answer included.
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -217,6 +230,7 @@ HOST_SCRIPT = r"""
   var listeners = [];
   var draftRev = 0;
   var turn = Promise.resolve();
+  var unsaved = false;
   var notice = null;
   function showNotice(show) {
     if (show && !notice) {
@@ -259,13 +273,25 @@ HOST_SCRIPT = r"""
           referrerPolicy: "no-referrer"
         }).then(function (response) {
           showNotice(lost(response.status));
+          unsaved = !response.ok;
+          if (!response.ok && message && message.type === "send") {
+            return response.json().catch(function () { return null; }).then(function (refusal) {
+              sendFailed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
+              return null;
+            });
+          }
           return response.ok ? response.json() : null;
         }).then(function (answer) {
           if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer" || message.type === "widget")) deliver(answer);
         });
       }).catch(function () {
+        unsaved = true;
         showNotice(true);
+        if (message && message.type === "send") sendFailed("the review service did not answer");
       });
+      function sendFailed(error) {
+        deliver({ type: "send-failed", n: message.n, error: error });
+      }
     },
     listen: function (handler) {
       listeners.push(handler);
@@ -284,12 +310,30 @@ HOST_SCRIPT = r"""
     closed = false;
   }
   if (closed) return;
-  var source = new EventSource(base + "/events");
+  var served = "";
+  try {
+    served = JSON.parse(document.getElementById("compass-notes-state").textContent).page || "";
+  } catch (e) {
+    served = "";
+  }
+  var source = new EventSource(base + "/events" + (/^[0-9a-f]{64}$/.test(served) ? "?page=" + served : ""));
+  function reloadWhenSaved() {
+    var waited = turn;
+    waited.then(function () {
+      if (turn !== waited) reloadWhenSaved();
+      else if (!unsaved) location.reload();
+    });
+  }
   source.onopen = function () { showNotice(false); };
   source.onerror = function () { showNotice(true); };
   source.onmessage = function (event) {
     try {
       var message = JSON.parse(event.data);
+      if (message && message.type === "page-changed") {
+        source.close();
+        reloadWhenSaved();
+        return;
+      }
       if (message && typeof message === "object") deliver(message);
       if (message && message.type === "finished") source.close();
     } catch (e) {
@@ -601,13 +645,35 @@ class Page:
 class Stream:
     """The state of one open event stream: what it has already sent."""
 
-    def __init__(self, page):
+    def __init__(self, page, document=None, page_sha=None):
         with page.lock:
             self.text = page.text
             self.status = page.status
             self.tour = page.tour
             self.proposals = set(page.proposals)
+        self.document = document
+        self.page_sha = page_sha
         self.sent = {}
+        self.page_stat = None
+        self.stale = False
+
+    def page_changed(self):
+        """Whether the page file `document` now differs from the page `page_sha`
+        names, the hash of the page file the open page was served. The file is
+        hashed again only when its size or time changes; a file that cannot be
+        read keeps the last answer and is read again on the next call."""
+        if self.document is None or self.page_sha is None:
+            return False
+        try:
+            stat = self.document.stat()
+            seen = (stat.st_mtime_ns, stat.st_size)
+            if seen != self.page_stat:
+                digest = hashlib.sha256(self.document.read_bytes()).hexdigest()
+                self.page_stat = seen
+                self.stale = digest != self.page_sha
+        except OSError:
+            pass
+        return self.stale
 
     def next_messages(self, page, body):
         """The host messages the notes `body` calls for (replies, tour, status, move proposals,
@@ -776,7 +842,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_page(service, review_id, index, request_path, request)
         if tail == "message":
             return self.take_message(service, review_id, index, request_path)
-        return self.stream_events(service, review_id, index, request_path)
+        return self.stream_events(service, review_id, index, request_path, request)
 
     def dispatch_bar(self, verb, service, rest):
         """The review bar and the routes behind its buttons: `rest` is the id,
@@ -874,11 +940,13 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the review's documents cannot be placed")
         document = located[1][index][1]
         try:
-            page_text = Path(document).read_bytes().decode("utf-8", errors="replace")
+            page_bytes = Path(document).read_bytes()
+            page_text = page_bytes.decode("utf-8", errors="replace")
             layer = "\n".join(path.read_text(encoding="utf-8") for path in (LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
         state, text, body = service.state_of(request_path, index)
+        state["page"] = hashlib.sha256(page_bytes).hexdigest()
         closed = reviewlib.closed_path(request_path).exists()
         if closed:
             state["finished"] = True
@@ -1189,9 +1257,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
         raise Refusal(400, "an unknown message")
 
-    def stream_events(self, service, review_id, index, request_path):
+    def stream_events(self, service, review_id, index, request_path, request):
         page = service.page(review_id, index)
-        stream = Stream(page)
+        served = parse_qs(urlsplit(self.path).query).get("page", [""])[0]
+        located = reviewlib.locate(service.vault, request)
+        document = Path(located[1][index][1]) if located is not None and _TOKEN.fullmatch(served) else None
+        stream = Stream(page, document, served if document is not None else None)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -1202,6 +1273,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while not service.halted.is_set() and service.review_is_open(request_path):
                 text = read_text(path)
+                if stream.page_changed() and not reviewlib.compass_works(request_path):
+                    self.wfile.write(b'data: {"type": "page-changed"}\n\n')
+                    self.wfile.flush()
+                    return
                 body = parse_notes_text(text) if text is not None and text != stream.text else None
                 if body is not None:
                     stream.text = text

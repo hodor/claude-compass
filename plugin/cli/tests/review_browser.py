@@ -1,0 +1,555 @@
+"""A headless browser and a scratch project for end-to-end tests of the web
+review flow.
+
+`find_chrome` names the Chrome or Edge executable `shotlib` would use, or None.
+`HeadlessBrowser` starts that browser with `--headless=new` (it never draws a
+window), a profile folder of its own and a DevTools port it picks itself, and
+drives one tab over the DevTools Protocol (`cdplib`): it evaluates script in the
+page and in the review bar's page frame, presses the mouse and types keys as a
+person does.
+
+`GardenProject` is an invented garden-planner record with its card list, in a
+git repository under the temporary folder. It builds the review page with
+`compass deck build`, starts the note service on a free port of its own with a
+scratch `COMPASS_HOME`, `HOME` and private denylist, and runs every `compass`
+command as a separate process with `COMPASS_NO_LAUNCH` set, so nothing opens a
+window and nothing touches a service the machine already runs.
+"""
+
+import base64
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CLI = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CLI))
+
+import cdplib  # noqa: E402
+import shotlib  # noqa: E402
+
+COMPASS = CLI / "compass"
+RESERVED_PORTS = frozenset(range(8760, 8800))
+START_SECONDS = 20
+COMMAND_SECONDS = 120
+
+RECORD_REL = ".compass/specs/SPEC-001-garden.md"
+PAGE_REL = ".compass/specs/SPEC-001-garden.html"
+TITLE = "Should the garden planner place tall plants on the north side?"
+
+RECORD_V1 = """# Garden planner layout
+
+## Question
+Should the garden planner place tall plants on the north side of each bed?
+
+## Findings
+Tall plants on the north side shaded 2 of 12 beds in the morning. [guess: the beds face south]
+Tall plants on the south side shaded 9 of 12 beds.
+
+## Ideas
+Add a sun map that shows the shade of each bed by hour.
+
+## Sources
+The planting log of the spring season.
+"""
+
+FINDING_V1 = "Tall plants on the north side shaded 2 of 12 beds in the morning."
+FINDING_V2 = "Tall plants on the north side shaded 1 of 12 beds in the morning."
+RECORD_V2 = RECORD_V1.replace(FINDING_V1, FINDING_V2)
+
+
+def find_chrome():
+    """The Chrome or Edge executable `shotlib` starts, or None."""
+    try:
+        return shotlib.find_executable()
+    except shotlib.ShotError:
+        return None
+
+
+def free_port():
+    """A port on 127.0.0.1 that is free now and lies outside the range the
+    machine's own review services use."""
+    for _ in range(500):
+        port = random.randint(20000, 50000)
+        if port in RESERVED_PORTS:
+            continue
+        sock = socket.socket()
+        try:
+            if sys.platform == "win32":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        finally:
+            sock.close()
+        return port
+    raise RuntimeError("no free port")
+
+
+def picture(pid, label):
+    """A small SVG picture of four shapes with its accessible label."""
+    return (f'<svg id="{pid}" role="img" aria-label="{label}" viewBox="0 0 40 20"><title>{label}</title>'
+            '<rect x="1" y="1" width="12" height="12"/><rect x="26" y="1" width="12" height="12"/>'
+            '<line x1="13" y1="7" x2="26" y2="7"/><circle cx="20" cy="16" r="2"/></svg>')
+
+
+def garden_cards(finding=FINDING_V1):
+    """The card list of the garden-planner page; `finding` is the sentence the
+    finding card leads with."""
+    return {"record": RECORD_REL, "title": "Garden planner layout", "cards": [
+        {"id": "c-overview", "part": "overview",
+         "headline": "You decide where the garden planner places tall plants.",
+         "picture": picture("pic-overview", "Two beds with tall and short plants"),
+         "text": ["This study compares two places for tall plants in each bed.",
+                  "Should the garden planner place tall plants on the north side of each bed?",
+                  finding + " [guess: the beds face south]"],
+         "lines": "3,4,7", "sources": []},
+        {"id": "c-question", "part": "question",
+         "headline": "The study asks whether tall plants go on the north side of each bed.",
+         "picture": picture("pic-question", "A bed with a compass arrow"),
+         "text": ["Should the garden planner place tall plants on the north side of each bed?"],
+         "choices": ["Yes", "No"], "recommended": "Yes",
+         "lines": "3-4", "sources": []},
+        {"id": "c-finding", "part": "finding", "headline": finding,
+         "picture": picture("pic-finding", "North side beds get more sun than south side beds"),
+         "text": [{"label": "What was done.", "text": "We counted the shaded beds for both sides."},
+                  {"label": "What was found.", "text": finding + " The south side shaded 9 of 12 beds."},
+                  {"label": "Why it matters to this project.", "text": "Short plants need the morning sun."}],
+         "lines": "6-8", "sources": []},
+        {"id": "c-idea", "part": "idea",
+         "headline": "A sun map could show the shade of each bed by hour.",
+         "picture": picture("pic-idea", "A grid of beds with sun marks"),
+         "text": ["Add a sun map that shows the shade of each bed by hour."],
+         "lines": "10-11", "sources": []},
+        {"id": "c-sources", "part": "sources",
+         "headline": "The planting log of the spring season holds the counts.",
+         "picture": picture("pic-sources", "A page of planting counts"),
+         "text": ["The log lists one line per bed."], "lines": "13-14", "sources": []},
+    ]}
+
+
+class CommandFailed(AssertionError):
+    pass
+
+
+class GardenProject:
+    """A scratch project holding the garden-planner record and page, its own
+    note service and its own Compass home."""
+
+    def __init__(self):
+        self.base = Path(tempfile.mkdtemp(prefix="compass-e2e-")).resolve()
+        self.root = self.base / "project"
+        self.vault = self.root / ".compass"
+        self.home = self.base / "home"
+        self.launches = self.base / "launches.txt"
+        self.port = None
+        self.secret = None
+        self.stopped = False
+        self.env = self._environment()
+        (self.vault / "specs").mkdir(parents=True)
+        (self.vault / "meta").mkdir()
+        (self.vault / "tmp").mkdir()
+        self.home.mkdir()
+        (self.base / "gitconfig").write_text("", encoding="utf-8")
+        (self.root / ".gitignore").write_text(".compass/tmp/\n", encoding="utf-8")
+        (self.vault / "meta" / "plugin.yaml").write_text("review_editor: web\n", encoding="utf-8")
+        self.write_record(RECORD_V1)
+        self.git("init", "-q")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "tester@example.invalid")
+        self.git("config", "core.autocrlf", "false")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "garden planner record")
+
+    def _environment(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID",)}
+        home = str(self.base / "home")
+        env.update({
+            "COMPASS_HOME": str(self.base / "home" / ".compass"),
+            "COMPASS_PRIVATE_DENYLIST": str(self.base / "home" / "denylist.txt"),
+            "COMPASS_NO_LAUNCH": str(self.launches),
+            "HOME": home, "USERPROFILE": home,
+            "CLAUDE_PROJECT_DIR": str(self.root),
+            "GIT_CEILING_DIRECTORIES": str(self.base),
+            "GIT_CONFIG_GLOBAL": str(self.base / "gitconfig"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONIOENCODING": "utf-8",
+        })
+        return env
+
+    # ----- files and git
+
+    def write_record(self, text):
+        (self.root / RECORD_REL).write_text(text, encoding="utf-8", newline="\n")
+
+    def write_cards(self, cards, name="cards.json"):
+        path = self.vault / "tmp" / name
+        path.write_text(json.dumps(cards, indent=1), encoding="utf-8")
+        return path
+
+    def git(self, *args):
+        done = subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True,
+                              encoding="utf-8", env=self.env)
+        if done.returncode != 0:
+            raise CommandFailed(f"git {' '.join(args)}: {done.stderr}")
+        return done.stdout.strip()
+
+    def commit_all(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    # ----- compass
+
+    def compass(self, *args, check=True, timeout=COMMAND_SECONDS):
+        done = subprocess.run([sys.executable, str(COMPASS), *args], cwd=self.root, capture_output=True,
+                              text=True, encoding="utf-8", env=self.env, timeout=timeout)
+        if check and done.returncode != 0:
+            raise CommandFailed(f"compass {' '.join(args)} exited {done.returncode}\n"
+                                f"stdout: {done.stdout}\nstderr: {done.stderr}")
+        return done
+
+    def start_wait(self, review_id):
+        """`compass review --wait <id>` as a running process."""
+        return subprocess.Popen([sys.executable, str(COMPASS), "review", "--wait", review_id],
+                                cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", env=self.env)
+
+    def build_page(self, cards, since=None):
+        args = ["deck", "build", str(self.write_cards(cards))]
+        if since:
+            args += ["--since", since]
+        return self.compass(*args)
+
+    def serve(self):
+        """Start the note service on a scratch port; returns its address."""
+        self.port = free_port()
+        out = self.compass("review", "--serve", "--detach", "--port", str(self.port)).stdout
+        info = json.loads((self.vault / "tmp" / "review" / "serve.json").read_text(encoding="utf-8"))
+        if info["port"] in RESERVED_PORTS:
+            raise CommandFailed(f"the service took a reserved port: {out}")
+        self.port, self.secret = info["port"], info["secret"]
+        return f"http://127.0.0.1:{self.port}"
+
+    def request_review(self):
+        """`compass review <record> <page> --no-wait`; returns the review id."""
+        out = self.compass("review", RECORD_REL, PAGE_REL, "--title", TITLE, "--no-wait").stdout
+        first = out.splitlines()[0]
+        if not first.startswith("requested "):
+            raise CommandFailed(out)
+        return first.split()[1]
+
+    def bar_url(self, review_id):
+        """The review bar address the service announces for `review_id`."""
+        out = self.compass("review", "--serve", "--port", str(self.port)).stdout
+        for line in out.splitlines():
+            if line.startswith(review_id + " "):
+                return line.rsplit(": ", 1)[1]
+        raise CommandFailed(f"the service names no bar for {review_id}: {out}")
+
+    def stop_service(self):
+        """End the note service this project started; a second call does
+        nothing."""
+        if self.port is not None and not self.stopped:
+            self.stopped = True
+            self.compass("review", "--serve", "--stop", check=False, timeout=30)
+
+    def launched(self):
+        """The launches `COMPASS_NO_LAUNCH` recorded, one line each."""
+        if not self.launches.exists():
+            return []
+        return self.launches.read_text(encoding="utf-8").splitlines()
+
+    def remove(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+
+class HeadlessBrowser:
+    """One headless Chrome or Edge with one tab driven over DevTools."""
+
+    def __init__(self, executable, folder):
+        self.profile = Path(folder) / "browser-profile"
+        self.profile.mkdir(parents=True, exist_ok=True)
+        command = [str(executable), "--headless=new", "--disable-gpu", "--no-first-run",
+                   "--no-default-browser-check", "--window-size=1400,900", "--remote-debugging-port=0",
+                   f"--user-data-dir={self.profile}", "about:blank"]
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if sys.platform == "win32":
+            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            options["start_new_session"] = True
+        self.process = subprocess.Popen(command, **options)
+        self.link = None
+        try:
+            self._connect()
+        except BaseException:
+            self.close()
+            raise
+
+    def _connect(self):
+        deadline = time.monotonic() + START_SECONDS
+        self.port = None
+        while self.port is None or shotlib.read_version(self.port) is None:
+            if self.process.poll() is not None:
+                raise RuntimeError("the headless browser exited before it listened")
+            if time.monotonic() > deadline:
+                raise RuntimeError("the headless browser did not listen in time")
+            time.sleep(0.1)
+            self.port = shotlib.read_port_file(self.profile)
+        pages = [t for t in cdplib.fetch_json(self.port, "/json/list") if t.get("type") == "page"]
+        tab = pages[0] if pages else cdplib.fetch_json(self.port, "/json/new?about:blank", "PUT")
+        self.link = cdplib.Socket(tab["webSocketDebuggerUrl"])
+        self.link.call("Emulation.setDeviceMetricsOverride", {
+            "width": 1400, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.link.call("Page.enable")
+        self.link.call("Runtime.enable")
+
+    def close(self):
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        if self.process.poll() is None:
+            shotlib.terminate(self.process.pid, force=True)
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+
+    # ----- script
+
+    def eval(self, expression, frame=False):
+        """The JSON value of `expression`, run in the top page, or with `frame`
+        in the shown document's page frame (`F` is that frame's window)."""
+        if frame:
+            expression = ("(function(){var f=document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe');"
+                          "if(!f||!f.contentWindow||!f.contentDocument)return null;var F=f.contentWindow;"
+                          "var D=f.contentDocument;return (" + expression + ");})()")
+        answer = self.link.call("Runtime.evaluate", {"expression": expression, "returnByValue": True,
+                                                     "awaitPromise": True})
+        if "exceptionDetails" in answer:
+            raise RuntimeError(f"script failed: {answer['exceptionDetails']}")
+        return answer.get("result", {}).get("value")
+
+    def wait(self, expression, seconds=15, frame=False, what=None):
+        """The first truthy value of `expression` within `seconds`."""
+        deadline = time.monotonic() + seconds
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                last = self.eval(expression, frame)
+            except RuntimeError as error:
+                last = str(error)
+            else:
+                if last not in (None, False, 0, "", []):
+                    return last
+            time.sleep(0.15)
+        raise AssertionError(f"timed out waiting for {what or expression}; last value {last!r}")
+
+    def open(self, url):
+        self.link.call("Page.navigate", {"url": url})
+        self.wait("document.readyState === 'complete'", what="page load")
+
+    def frame_offset(self):
+        """The page frame's top left corner in the top page's coordinates."""
+        box = self.eval("(function(){var f=document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe');"
+                        "var r=f.getBoundingClientRect();return {x:r.left,y:r.top};})()")
+        return box["x"], box["y"]
+
+    # ----- input
+
+    def mouse(self, kind, x, y, buttons=0):
+        self.link.call("Input.dispatchMouseEvent", {
+            "type": kind, "x": x, "y": y, "button": "left" if kind != "mouseMoved" or buttons else "none",
+            "buttons": buttons, "clickCount": 1 if kind != "mouseMoved" else 0})
+
+    def click(self, x, y):
+        self.mouse("mouseMoved", x, y)
+        self.mouse("mousePressed", x, y, 1)
+        self.mouse("mouseReleased", x, y)
+
+    def drag(self, x1, y1, x2, y2, steps=8):
+        self.mouse("mouseMoved", x1, y1)
+        self.mouse("mousePressed", x1, y1, 1)
+        for i in range(1, steps + 1):
+            self.mouse("mouseMoved", x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, 1)
+        self.mouse("mouseReleased", x2, y2)
+
+    def type_text(self, text):
+        self.link.call("Input.insertText", {"text": text})
+
+    def screenshot(self, path):
+        shot = self.link.call("Page.captureScreenshot", {"format": "png"})
+        Path(path).write_bytes(base64.b64decode(shot["data"]))
+
+
+SHOWN_FRAME = "document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe')"
+
+
+class ReviewSession:
+    """One review of the garden-planner page, driven from both sides: the
+    human's side through the headless browser on the review bar, Compass's side
+    through the `compass review` command line."""
+
+    def __init__(self, project, browser):
+        self.project = project
+        self.browser = browser
+        project.build_page(garden_cards())
+        project.commit_all("garden planner page")
+        project.serve()
+        self.review_id = project.request_review()
+        self.request = json.loads((project.vault / "tmp" / "review" / f"{self.review_id}.request.json")
+                                  .read_text(encoding="utf-8"))
+        self.url = project.bar_url(self.review_id)
+        self.waiter = None
+
+    # ----- the human's side
+
+    def open_bar(self):
+        self.browser.open(self.url)
+        self.wait_layer()
+
+    def wait_layer(self, seconds=20):
+        self.browser.wait("!!(D && D.querySelector('.cn-mode') && F.CompassNotes)", seconds=seconds, frame=True,
+                          what="the note layer in the page frame")
+
+    def frame_eval(self, expression):
+        return self.browser.eval(expression, frame=True)
+
+    def frame_wait(self, expression, seconds=15, what=None):
+        return self.browser.wait(expression, seconds=seconds, frame=True, what=what)
+
+    def to_screen(self, rect):
+        x, y = self.browser.frame_offset()
+        return rect[0] + x, rect[1] + y, rect[2], rect[3]
+
+    def rect_of(self, selector):
+        rect = self.frame_eval("(function(){var e=D.querySelector(%s);if(!e)return null;"
+                               "e.scrollIntoView({block:'center'});var r=e.getBoundingClientRect();"
+                               "return [r.left,r.top,r.width,r.height];})()" % json.dumps(selector))
+        if rect is None:
+            raise AssertionError(f"the page shows no {selector}")
+        return self.to_screen(rect)
+
+    def press_frame_button(self, text):
+        """Click the shown button of the page frame whose text is `text`."""
+        rect = self.frame_eval(
+            "(function(){var e=Array.from(D.querySelectorAll('button')).find(function(x){"
+            "return x.textContent.trim()===%s && x.offsetParent!==null;});if(!e)return null;"
+            "var r=e.getBoundingClientRect();return [r.left,r.top,r.width,r.height,e.disabled];})()"
+            % json.dumps(text))
+        if rect is None:
+            raise AssertionError(f"the page shows no button {text!r}")
+        if rect[4]:
+            raise AssertionError(f"the button {text!r} is off")
+        x, y, w, h = self.to_screen(rect)
+        self.browser.click(x + w / 2, y + h / 2)
+
+    def press_bar_button(self, action):
+        rect = self.browser.eval(
+            "(function(){var e=document.querySelector('[role=tabpanel]:not([hidden]) [data-action=%s]')"
+            "||document.querySelector('[data-action=%s]');if(!e)return null;var r=e.getBoundingClientRect();"
+            "return [r.left,r.top,r.width,r.height,e.disabled];})()" % (action, action))
+        if rect is None:
+            raise AssertionError(f"the bar shows no {action} button")
+        if rect[4]:
+            raise AssertionError(f"the bar's {action} button is off")
+        self.browser.click(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+
+    def go_to_card(self, card_id):
+        """Bring the slide holding the card into view through the page's own
+        navigation."""
+        found = self.frame_eval("(function(){var c=D.querySelector('[data-card-id='+JSON.stringify(%s)+']');var s=c&&c.closest('section.slide');"
+                                "if(!s)return false;F.deckGoTo(s.getAttribute('data-slide-id'));return true;})()"
+                                % json.dumps(card_id))
+        if not found:
+            raise AssertionError(f"the page holds no card {card_id}")
+        time.sleep(0.4)
+
+    def draw_note(self, picture_id, text):
+        """Draw a note over a card's picture and type `text` in it, saving
+        nothing: the words stay in the note's field."""
+        before = self.frame_eval("D.querySelectorAll('.cn-field').length")
+        self.press_frame_button("Note")
+        x, y, w, h = self.rect_of("#" + picture_id)
+        self.browser.drag(x + w * 0.2, y + h * 0.2, x + w * 0.6, y + h * 0.6)
+        self.frame_wait("D.querySelectorAll('.cn-field').length > %d" % before, what="a new note")
+        self.frame_wait("D.activeElement && D.activeElement.classList.contains('cn-field')",
+                        what="the new note's field focused")
+        self.browser.type_text(text)
+        time.sleep(0.3)
+
+    def type_in_note(self, note_text_part, text):
+        """Open the note whose thread holds `note_text_part` and type `text` in
+        its field, saving nothing."""
+        rect = self.frame_eval(
+            "(function(){var t=Array.from(D.querySelectorAll('.cn-thread')).find(function(x){"
+            "return x.textContent.indexOf(%s)>=0;});if(!t)return null;var f=t.querySelector('.cn-field');"
+            "if(t.hidden||!f.offsetParent)return 'closed';f.scrollIntoView({block:'center'});"
+            "var r=f.getBoundingClientRect();return [r.left,r.top,r.width,r.height];})()"
+            % json.dumps(note_text_part))
+        if rect in (None, "closed"):
+            raise AssertionError(f"no open note holds {note_text_part!r}: {rect}")
+        x, y, w, h = self.to_screen(rect)
+        self.browser.click(x + w / 2, y + h / 2)
+        self.browser.type_text(text)
+        time.sleep(0.3)
+
+    def send(self):
+        self.press_frame_button("Send to Compass")
+
+    def page_hint(self):
+        return self.frame_eval("(function(){var h=D.querySelector('.cn-hint');return h&&!h.hidden?h.textContent:'';})()")
+
+    # ----- Compass's side
+
+    def start_wait(self):
+        self.waiter = self.project.start_wait(self.review_id)
+        return self.waiter
+
+    def wait_output(self, seconds=30):
+        try:
+            out, err = self.waiter.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            self.waiter.kill()
+            out, err = self.waiter.communicate()
+            raise AssertionError(f"compass review --wait printed nothing in {seconds} s; page hint: "
+                                 f"{self.page_hint()!r}; files: {self.review_files()}")
+        finally:
+            self.waiter = None
+        return out + err
+
+    def review_files(self):
+        return sorted(p.name for p in (self.project.vault / "tmp" / "review").iterdir())
+
+    def compass_round(self, replies, tour, finding=FINDING_V2, record=RECORD_V2, during=None):
+        """Compass answers a send the way the web-review skill says: working,
+        a reply per note, the record revised and committed, the page rebuilt
+        from the saved card list against the reviewed commit, the tour stored,
+        everything committed, then done. `during` runs after the replies,
+        while Compass still works."""
+        rid = self.review_id
+        self.project.compass("review", "--progress", rid, "working", "Answering your notes")
+        for note, text in replies:
+            self.project.compass("review", "--reply", rid, note, text)
+        if during is not None:
+            during()
+        self.project.write_record(record)
+        self.project.commit_all("revise the garden planner record")
+        cards = json.loads(self.project.compass("deck", "cards", PAGE_REL).stdout)
+        cards["cards"] = garden_cards(finding)["cards"]
+        self.project.build_page(cards, since=self.request["commit"])
+        steps = self.project.vault / "tmp" / "tour.json"
+        steps.write_text(json.dumps(tour), encoding="utf-8")
+        self.project.compass("review", "--tour", rid, str(steps))
+        self.project.commit_all("revise the garden planner page")
+        self.project.compass("review", "--progress", rid, "done", "Ready for your review")
+
+    def notes_file(self, index=1):
+        path = self.project.vault / "tmp" / "review" / f"{self.review_id}.notes.{index}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
