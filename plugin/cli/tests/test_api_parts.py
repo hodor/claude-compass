@@ -235,7 +235,7 @@ def test_a_shipped_agent_prompt_is_compass_text_and_the_rest_is_not():
     assert label("agent_prompt", "worker") == (
         parts.GROUP_COMPASS, "agent worker")
     assert label("agent_prompt", "worker", how="rest",
-                 agent="worker") == (parts.GROUP_OTHER, parts.OTHER)
+                 agent="worker") == (parts.GROUP_OTHER, "Claude Code's system prompt")
     assert label("agent_prompt", "general-purpose") == (
         parts.GROUP_OTHER, "your own")
 
@@ -269,7 +269,8 @@ def test_an_agent_outside_the_list_is_all_rest():
     items = parts.split_agent_prompt("general-purpose", 500,
                                      manifest=INVENTED)
     assert [(i.how, i.chars) for i in items] == [("rest", 500)]
-    assert parts.label(items[0], INVENTED) == (parts.GROUP_OTHER, parts.OTHER)
+    assert parts.label(items[0], INVENTED) == (
+        parts.GROUP_OTHER, "Claude Code's system prompt")
 
 
 def test_the_listed_skills_and_body_size_of_an_agent_come_from_the_list():
@@ -389,7 +390,7 @@ def test_a_command_that_runs_a_listed_compass_command_is_compass_text(command):
 ])
 def test_any_other_command_is_not_compass_text(command):
     assert label("command_output", command) == (
-        parts.GROUP_OTHER, parts.OTHER)
+        parts.GROUP_OTHER, "tool results")
 
 
 def test_a_subcommand_outside_the_list_is_your_own():
@@ -412,31 +413,81 @@ def test_the_real_list_names_review_as_a_compass_command():
 
 # ----- work inside agents and the rest
 
-def test_other_text_in_a_compass_agent_session_is_work_inside_its_agents():
+# Text with no Compass name is named by its kind, in plain words.
+PLAIN_PARTS = [
+    ("tool result", "tool results"),
+    ("file read", "file reads"),
+    ("message", "your messages"),
+    ("command", "your messages"),
+    ("text", "the model's own output"),
+    ("response", "the model's own output"),
+    ("compaction summary", "the model's own output"),
+    ("thinking", "the model's thinking"),
+    ("tool call", "tool calls"),
+    ("media", "images and files"),
+]
+
+
+@pytest.mark.parametrize("name,part", PLAIN_PARTS)
+def test_unnamed_text_in_a_compass_agent_session_is_named_by_its_kind(name, part):
     for agent in ("worker", "capture-worker"):
-        assert label("other", "tool result", agent=agent) == (
-            parts.GROUP_AGENTS, parts.OTHER)
-        assert label("command_output", "ls", agent=agent) == (
-            parts.GROUP_AGENTS, parts.OTHER)
+        assert label("other", name, agent=agent) == (parts.GROUP_AGENTS, part)
+    assert label("command_output", "ls", agent="worker") == (
+        parts.GROUP_AGENTS, "tool results")
 
 
-def test_other_text_outside_a_compass_agent_session_is_everything_else():
-    assert label("other", "tool result") == (parts.GROUP_OTHER, parts.OTHER)
-    assert label("other", "tool result", agent="general-purpose") == (
-        parts.GROUP_OTHER, parts.OTHER)
+@pytest.mark.parametrize("name,part", PLAIN_PARTS)
+def test_unnamed_text_outside_a_compass_agent_session_is_named_by_its_kind(name, part):
+    assert label("other", name) == (parts.GROUP_OTHER, part)
+    assert label("other", name, agent="general-purpose") == (
+        parts.GROUP_OTHER, part)
+
+
+@pytest.mark.parametrize("name,part", [
+    ("file", "file reads"),
+    ("edited_text_file", "file reads"),
+    ("compact_file_reference", "file reads"),
+    ("queued_command", "your messages"),
+    ("diagnostics", "tool results"),
+])
+def test_attachments_that_carry_work_are_named_by_what_they_hold(name, part):
+    assert label("other", name) == (parts.GROUP_OTHER, part)
+    assert label("other", name, agent="worker") == (parts.GROUP_AGENTS, part)
 
 
 def test_text_the_host_supplies_is_everything_else_in_any_session():
+    prompt = "Claude Code's system prompt"
     assert label("other", "system prompt", how="host", agent="worker") == (
-        parts.GROUP_OTHER, parts.OTHER)
+        parts.GROUP_OTHER, prompt)
+    assert label("other", "system prompt", how="host") == (
+        parts.GROUP_OTHER, prompt)
     assert label("other", "tool definitions", how="host") == (
-        parts.GROUP_OTHER, parts.OTHER)
+        parts.GROUP_OTHER, "tool definitions")
+    for name in ("instructions", "listing", "invoked skills", "date_change"):
+        assert label("other", name, how="host", agent="worker") == (
+            parts.GROUP_OTHER, "Claude Code notices")
+
+
+def test_a_name_that_is_a_kind_of_work_stays_work_when_the_host_marks_it():
+    assert label("other", "tool result", how="host") == (
+        parts.GROUP_OTHER, "tool results")
 
 
 def test_an_unknown_kind_is_treated_as_other_text():
     assert label("something_new", "x") == (parts.GROUP_OTHER, parts.OTHER)
     assert label("something_new", "x", agent="worker") == (
         parts.GROUP_AGENTS, parts.OTHER)
+    assert label("other", "something_new") == (parts.GROUP_OTHER, parts.OTHER)
+
+
+def test_the_plain_part_names_are_constants_of_the_module():
+    assert parts.TOOL_RESULTS == "tool results"
+    assert parts.FILE_READS == "file reads"
+    assert parts.YOUR_MESSAGES == "your messages"
+    assert parts.MODEL_OUTPUT == "the model's own output"
+    assert parts.MODEL_THINKING == "the model's thinking"
+    assert parts.TOOL_CALLS == "tool calls"
+    assert parts.MEDIA == "images and files"
 
 
 def test_the_item_keeps_its_fields_in_order():
