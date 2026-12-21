@@ -1,0 +1,32 @@
+[
+  {
+    "id": "manimgl-pkg-resources",
+    "pattern": "No module named ['\"]pkg_resources['\"]",
+    "cause": "ManimGL imports pkg_resources, which setuptools 81 and later no longer ships",
+    "fix": "install an older setuptools in the tool environment: python -m pip install \"setuptools<81\""
+  },
+  {
+    "id": "manimgl-pyaudioop",
+    "pattern": "No module named ['\"]pyaudioop['\"]",
+    "cause": "pydub needs the audioop module, which Python 3.13 removed",
+    "fix": "install its replacement in the tool environment: python -m pip install audioop-lts"
+  },
+  {
+    "id": "luma-gl-two-versions",
+    "pattern": "luma\\.gl - multiple versions detected|DECKGL_FILTER_COLOR",
+    "cause": "two WebGL libraries in one install need different luma.gl versions",
+    "fix": "build the library that needs the other luma.gl version from a separate install folder"
+  },
+  {
+    "id": "latex-missing-sty",
+    "pattern": "File [`'\u2018]([^`'\u2019\\s]+?)\\.sty[`'\u2019] not found",
+    "cause": "LaTeX is missing the package file \\1.sty",
+    "fix": "compass code -c \"from compassapi import render; render.setup_latex(add=['\\1'])\""
+  },
+  {
+    "id": "missing-executable",
+    "pattern": "\\[WinError 2\\]|\\[Errno 2\\] No such file or directory",
+    "cause": "an executable is missing: LaTeX when the scene uses MathTex or Tex, else ffmpeg",
+    "fix": "for MathTex or Tex install LaTeX with compass code -c \"from compassapi import render; render.setup_latex()\"; otherwise put ffmpeg on PATH"
+  }
+]
