@@ -4,6 +4,9 @@
 # keeps vault files safe to mount into Linux containers, where CRLF breaks bash.
 * text=auto eol=lf
 
+# Windows batch files need CRLF: cmd.exe misreads labels and blocks in LF files.
+*.cmd text eol=crlf
+
 # Treat these as binary so they are never line-ending normalized.
 *.png binary
 *.jpg binary

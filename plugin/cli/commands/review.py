@@ -206,7 +206,7 @@ the human can take, such as turning community plugins on in Obsidian;
 an open review with the note layer added, so a page opens in any browser with
 its notes saved into the review files and Compass's replies, status and tour
 sent to it as they are written. `--serve [--port N]` runs it in this terminal;
-`--port N` is the first port tried (default 8770, the first free one from it
+`--port N` is the first port tried (default 8770, or `COMPASS_REVIEW_PORT` when set; the first free one from it
 upward is taken). `--serve --detach [--port N]` starts it in a background
 process, with no input or output of its own, and returns once it answers.
 `--serve --stop` ends the running one with its secret. A start prints the
@@ -867,7 +867,7 @@ def _serve(opts):
     import reviewserve
     if opts["stop"]:
         return reviewserve.stop_running(vault)
-    port = opts["port"] if opts["port"] is not None else reviewserve.DEFAULT_PORT
+    port = opts["port"] if opts["port"] is not None else reviewserve.default_port()
     if opts["detach"]:
         return reviewserve.run_detached(vault, port)
     return reviewserve.run_foreground(vault, port)

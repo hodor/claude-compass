@@ -46,16 +46,8 @@ def section_for(type_dir):
 # Vault-root-relative paths `sync` itself writes. An agent's edit of one of
 # these still syncs (the hook fires only on the agent's own tool calls, so
 # sync's writes never re-fire it) but records no capture signal, since the
-# edit is bookkeeping rather than a new artifact. Exact matches only: a
-# nested folder's index.md is an artifact, except the conventions store's,
-# which sync regenerates from the entries.
-GENERATED_OUTPUTS = {
-    "index.md",
-    "conventions/index.md",
-    "meta/tag-index.yaml",
-    "meta/lessons-catalog.yaml",
-    "meta/working-set.yaml",
-}
+# edit is bookkeeping rather than a new artifact.
+GENERATED_OUTPUTS = vaultlib.SYNC_OUTPUTS
 
 INDEX_TOKEN_CAP = 5000
 INDEX_LINE_CAP = 250

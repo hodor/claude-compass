@@ -65,8 +65,11 @@ A child that exits 0 is measured against the declaration it carries: the
 task's own `files:` list in the plan, or a brief run's explicit `files`
 list. `scope_check` reads every changed, added, renamed and deleted path from
 `git status` in the child's worktree. Any path outside the list fails the run
-and is named in the printed header; any deletion under `.compass/` fails it
-whatever the list declares; a task whose list is empty may change nothing. A
+and is named in the printed header, except Compass's own bookkeeping under
+`.compass/` (usage record, capture settings, sync's indexes, run logs, the
+`tmp/` scratch folder), which the child's hooks and CLI calls rewrite on
+their own; any deletion under `.compass/` outside `tmp/` fails it whatever
+the list declares; a task whose list is empty may change nothing. A
 missing plan, a task line that names no files field, and a git command that
 cannot answer all leave the run unmeasured, recorded as `scope: unknown` and
 failed, because passing a run nobody measured is the defect this check
@@ -850,9 +853,34 @@ def _path_key(value):
 
 
 def _is_vault_path(path):
-    """True for a path at or under the vault directory."""
-    path = _normalize_path(path)
+    """True for a path at or under the vault directory, compared by
+    `_path_key`."""
+    path = _path_key(path)
     return path == ".compass" or path.startswith(".compass/")
+
+
+def _vault_rel(path):
+    """The vault-relative part of a repository path under `.compass/`, or
+    None for a path outside the vault."""
+    path = _normalize_path(path)
+    return path[len(".compass/"):] if _is_vault_path(path) and path != ".compass" else None
+
+
+def _is_bookkeeping_path(path):
+    """True for a file under `.compass/` that Compass's hooks and CLI calls
+    write on their own in any session, the child's included."""
+    rel = _vault_rel(path)
+    return rel is not None and vaultlib.is_bookkeeping(rel)
+
+
+def _is_scratch_path(path):
+    """True for a file in one of the vault's runtime scratch folders."""
+    rel = _vault_rel(path)
+    if rel is None:
+        return False
+    if os.name == "nt":
+        rel = rel.casefold()
+    return rel.startswith(vaultlib.BOOKKEEPING_DIRS)
 
 
 def _status_paths(worktree):
@@ -904,7 +932,10 @@ def scope_check(worktree, task, plan=None, files=None):
     when a path is outside the list or a `.compass/` file was deleted, and
     `unknown` when the declaration or the worktree's status cannot be read.
     `paths` is the offending paths on a failure and every changed path on a
-    success. `files` supplies the declaration directly, as a brief run's
+    success. Compass's own bookkeeping under `.compass/` (the files
+    `vaultlib.is_bookkeeping` names, which hooks and CLI calls in the child's
+    session rewrite) is neither declared nor counted, though deleting one
+    outside the scratch folders still fails the run. `files` supplies the declaration directly, as a brief run's
     `--files` list does; otherwise `plan` names the file to read. Never
     raises.
     """
@@ -952,12 +983,15 @@ def scope_check(worktree, task, plan=None, files=None):
         path = _normalize_path(path)
         if not path:
             continue
+        if deleted and _is_vault_path(path) and not _is_scratch_path(path):
+            if path not in vault_deleted:
+                vault_deleted.append(path)
+        if _is_bookkeeping_path(path):
+            continue
         if path not in changed:
             changed.append(path)
         if _path_key(path) not in declared and path not in outside:
             outside.append(path)
-        if deleted and _is_vault_path(path) and path not in vault_deleted:
-            vault_deleted.append(path)
 
     if vault_deleted:
         return {

@@ -108,7 +108,7 @@ elif command -v python >/dev/null 2>&1; then
 fi
 ```
 
-Run as one Bash call. Verify 14 agents, 4 rules files, and that `.claude/cli/compass` exists. If the plugin can't be found, ask the human for the path.
+Run as one Bash call. Verify 14 agents, 4 rules files, and that `.claude/cli/compass` and `.claude/cli/compass.cmd` exist (the `.cmd` lets cmd and PowerShell on Windows run `.claude\cli\compass` directly). If the plugin can't be found, ask the human for the path.
 
 After this, the project is self-contained - anyone who clones gets agents, skills, and rules without installing the plugin.
 

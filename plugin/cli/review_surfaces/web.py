@@ -1312,7 +1312,7 @@ def deliver(context, request_path):
 
     request_path = Path(request_path)
     vault = reviewlib.vault_of_request(request_path)
-    info = reviewserve.start_detached(vault, reviewserve.DEFAULT_PORT)
+    info = reviewserve.start_detached(vault, reviewserve.default_port())
     if info is None:
         sys.stderr.write("compass review: the review service did not start; run compass review --serve\n")
         return
@@ -1339,7 +1339,7 @@ def prepare(compass_vault):
     done."""
     import reviewserve
 
-    info = reviewserve.start_detached(compass_vault, reviewserve.DEFAULT_PORT)
+    info = reviewserve.start_detached(compass_vault, reviewserve.default_port())
     if info is None:
         return "failed: the review service did not start; run compass review --serve"
     return f"the review service answers at {reviewserve.service_address(info)}"
