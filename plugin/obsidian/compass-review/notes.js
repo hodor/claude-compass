@@ -108,7 +108,9 @@
 // move-accepted { note, card_id }.
 // Messages from the host: saved { rev }, replies { notes }, status { status }
 // (a done whose after_send is below the latest send is of an earlier round),
-// tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id }.
+// tour { steps, plan }, tour-at { order } (play the tour from that step), move-proposal { note, card_id },
+// send-failed { n, error } (the host could not save send n: Send turns back on, the page says the
+// send did not go and why, and the next Send saves the notes again before it goes).
 //
 // A tour step is { note?, card?, text }: it shows its text inside the note it names, or, with no
 // note on the page, in the tour bar over the card it names. `tour_plan` lists the document of each
@@ -2569,6 +2571,10 @@
 
     // The answers as last sent: { id: [choice, text] } as JSON, null before the first send of this page.
     let sentAnswers = null;
+    // The answers as sent before the send in flight, put back when the host could not save that send.
+    let answersBeforeSend = null;
+    // True after the host could not save a send: the next Send saves the notes again before it goes.
+    let resaveNotes = false;
 
     function answerValues() {
       const values = {};
@@ -2596,12 +2602,17 @@
     function send() {
       if (finished || busy()) return;
       sayDrafts();
+      if (resaveNotes) {
+        resaveNotes = false;
+        commit();
+      }
       const ids = openNotes().map((n) => n.id);
       if (ids.length === 0 && !answersToSend()) {
         hintEl.textContent = "Nothing to send: no open notes and no changed answers";
         hintEl.hidden = false;
         return;
       }
+      answersBeforeSend = sentAnswers;
       sentAnswers = answerValues();
       hintEl.hidden = true;
       sends += 1;
@@ -2695,11 +2706,12 @@
       if (hit) setBox(tourOutline, hit.card.box);
     }
 
+    // Shows the step's slide through the page's own navigation, also when it is the slide in
+    // view, so a page that covers its slides (the "Since your last review" box) shows the card.
     function showStepSlide(target) {
-      if (target && target !== slide) {
-        viewSlide(target);
-        if (typeof options.goTo === "function") options.goTo(target);
-      }
+      if (!target) return;
+      if (target !== slide) viewSlide(target);
+      if (typeof options.goTo === "function") options.goTo(target);
     }
 
     function showTourStep() {
@@ -2872,6 +2884,16 @@
         numberSteps();
         startTourIfReady();
         if (status && status.state === "done" && !finished) speakRoundEnd();
+      } else if (message.type === "send-failed") {
+        if (finished || !sendPending || message.n !== sends) return;
+        sendPending = false;
+        sends -= 1;
+        sentAnswers = answersBeforeSend;
+        const why = nonEmptyString(message.error) ? `: ${message.error}` : "";
+        hintEl.textContent = `Not sent${why}. Press Send to Compass again.`;
+        hintEl.hidden = false;
+        resaveNotes = true;
+        renderStatus();
       } else if (message.type === "tour-at") {
         tourAt(message.order);
       } else if (message.type === "move-proposal") {

@@ -44,6 +44,11 @@ HIDDEN_EDITORS = {"code", "cursor"}
 REAL_VAULT = Path(__file__).resolve().parents[3] / ".compass"
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "e2e_browser: end-to-end review flow in a headless browser; run alone with -m e2e_browser")
+
+
 @pytest.fixture(autouse=True)
 def no_real_editors(monkeypatch):
     real_which = shutil.which

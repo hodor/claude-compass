@@ -2317,6 +2317,16 @@ describe("layer: the tour", () => {
     assert.equal(stepShown(working), null);
   });
 
+  it("asks the page to show a step's slide even when that slide is already in view", () => {
+    /** Adversarial where: a step on the slide in view skips the page's navigation, so a page that
+     *  covers its slides (the "Since your last review" box) keeps the step's card hidden under it. */
+    const steps = [{ note: "n1", text: "The target moved to 400 ms." }, { note: "n2", text: "The card now names the gate." }];
+    const ctx = startLayer({ options: { ...tourSaved(DONE, steps), sends: 0, seenRound: 0 } });
+    assert.deepEqual(stepShown(ctx).slice(1), ["1", "2"]);
+    assert.equal(ctx.currentSlide, "s1");
+    assert.deepEqual(ctx.goToLog, ["s1"], "the first step's slide went through the page's navigation");
+  });
+
   it("names the tour's closing button End tour, so no button but the bar's reads Done", () => {
     /** Adversarial where: the tour's button reads Done, a word reserved for finishing the review, so a
      *  person (or a test of the bar) takes ending the tour for finishing the review. */
@@ -6904,6 +6914,31 @@ describe("layer: Send carries unsaved note text and changed answers", () => {
     assert.equal(sends.length, 1);
     assert.deepEqual(sends[0].notes, [id]);
     assert.equal(savedNote(ctx, id).messages.pop().text, "typed, never saved");
+  });
+
+  it("turns Send back on after the host could not save a send, says why, and the next Send resaves the notes", () => {
+    /** Adversarial where: a send the service refused leaves the page sent with Send off and nothing
+     *  said, an old send's failure undoes a later send, or the retry goes without the notes the
+     *  service lacked. */
+    const ctx = startLayer();
+    const id = ctx.layer.draw({ cardId: "c1", area: AREA.first, kind: "note" });
+    const n = ctx.doc.querySelectorAll("textarea").filter((t) => !kit.isHidden(t)).pop();
+    kit.type(n, "typed, never saved");
+    sendButton(ctx).click();
+    assert.equal(ctx.host.of("send").length, 1);
+    assert.ok(sendButton(ctx).disabled, "Send is off while the send is out");
+    ctx.layer.receive({ type: "send-failed", n: 7, error: "stale" });
+    assert.ok(sendButton(ctx).disabled, "the failure of a send that is not the latest turned Send on");
+    const notesBefore = ctx.host.of("notes").length;
+    ctx.layer.receive({ type: "send-failed", n: 1, error: "the notes file does not hold it" });
+    assert.ok(!sendButton(ctx).disabled, "Send stayed off after the send failed");
+    assert.match(pageText(ctx), /Not sent: the notes file does not hold it/);
+    sendButton(ctx).click();
+    const sends = ctx.host.of("send");
+    assert.equal(sends.length, 2);
+    assert.equal(sends[1].n, 1, "the retry reuses the number of the send that did not go");
+    assert.deepEqual(sends[1].notes, [id]);
+    assert.ok(ctx.host.of("notes").length > notesBefore, "the retry did not save the notes again");
   });
 
   it("sends when only an answer changed, and not again until an answer changes", () => {
