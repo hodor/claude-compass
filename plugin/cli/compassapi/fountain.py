@@ -1,13 +1,19 @@
-"""`compass fountain-check <file> [--before <path> | --rev <git rev>]` - compare
-a Fountain script with its earlier bytes and report the edits that plain text
-shows to be breaks.
+"""Fountain check: compare a script edit with its earlier bytes and report the breaks that plain text shows.
 
-The earlier version is the file at `--rev` (default `HEAD`, read from git as
-stored bytes with no newline conversion) or the file at `--before`. A script
-with no earlier version needs `--before`.
+`check(path, before=None, rev=None)` returns one sentence per break, or an empty
+list for a clean edit. `report(path, before=None, rev=None)` prints those
+sentences and raises `SystemExit(1)` when there are any, so
+`compass code -c "from compassapi import fountain; fountain.report('pilot.fountain', rev='HEAD')"`
+exits 1 on a break and 0 with no output on a clean edit. A diagnostic
+(`ValueError` from `check`, one stderr line from `report`) names an unusable
+input.
 
-Each break prints as one sentence, `<file>:<line>: <code>: <sentence>`, with the
-1-based line of the checked file the break sits on:
+The earlier version is the file at `rev` (default `HEAD`, read from git as
+stored bytes with no newline conversion) or the file at `before`. A script
+with no earlier version needs `before`. `before` and `rev` exclude each other.
+
+Each break reads `<file>:<line>: <code>: <sentence>`, with the 1-based line of
+the checked file the break sits on:
 
 - `boneyard-unclosed`: a `/*` with no matching `*/`, counting nested pairs;
 - `two-space-line-emptied`: a two-space line of the earlier text is blank or
@@ -23,9 +29,8 @@ Each break prints as one sentence, `<file>:<line>: <code>: <sentence>`, with the
 - `bom-changed`: a byte-order mark was added or removed;
 - `final-newline-changed`: the last line gained or lost its line ending.
 
-Every break of a run is reported; exit 1 on any break or any unusable input
-and 0 with no output on a clean edit. Neither input is written. The parts of
-the text an editor's parser alone decides, such as an uppercase action line
+Every break of a run is reported. Neither input is written. The parts of the
+text an editor's parser alone decides, such as an uppercase action line
 turning into a character cue, are outside the check.
 """
 
@@ -36,20 +41,12 @@ import subprocess
 import sys
 from collections import Counter, namedtuple
 from pathlib import Path
+from typing import Callable, List, Optional, Set
 
 import vaultlib
 
 DEFAULT_REV = "HEAD"
 BOM = b"\xef\xbb\xbf"
-
-USAGE = """usage: compass fountain-check <file> [--before <path> | --rev <git rev>]
-
-Compare a Fountain script with its earlier bytes and report each break, one
-sentence per line: <file>:<line>: <code>: <sentence>. The earlier version is
-the file at --rev (default HEAD) or the file at --before; a script with no
-earlier version needs --before. Exit 0 with no output when the edit is clean,
-1 on any break or unusable input. Neither file is changed.
-"""
 
 Break = namedtuple("Break", "line code message")
 
@@ -67,7 +64,7 @@ TITLE_KEYS = frozenset({
 TITLE_KEY_LINE = re.compile(r"([A-Za-z][A-Za-z ]*?)\s*:")
 
 
-def split_bom(raw, label):
+def _split_bom(raw, label):
     """`(has_bom, text)` for script bytes: an initial byte-order mark is
     encoding, not text. Raises `ValueError` naming `label` for bytes that are
     not UTF-8."""
@@ -80,12 +77,12 @@ def split_bom(raw, label):
         raise ValueError(f"{label} is not valid UTF-8 (first bad byte at offset {offset})")
 
 
-def list_terminators(text):
+def _list_terminators(text):
     """The line ending of each terminated line, in order."""
     return [match.group() for match in LINE_END.finditer(text)]
 
 
-def split_lines(text):
+def _split_lines(text):
     """The lines of `text` without their endings; a closing line ending does
     not start another line."""
     if not text:
@@ -96,16 +93,16 @@ def split_lines(text):
     return lines
 
 
-def is_two_space_line(line):
+def _is_two_space_line(line):
     return len(line) >= 2 and not line.strip(" ")
 
 
-def is_title_key(line):
+def _is_title_key(line):
     match = TITLE_KEY_LINE.match(line)
     return bool(match) and match.group(1).strip().lower() in TITLE_KEYS
 
 
-def find_unclosed_boneyards(lines):
+def _find_unclosed_boneyards(lines):
     """1-based lines of every `/*` left unmatched after pairing each `*/` with
     the nearest open `/*`, so a nested pair is balanced."""
     text = "\n".join(lines)
@@ -118,26 +115,26 @@ def find_unclosed_boneyards(lines):
     return [text.count("\n", 0, start) + 1 for start in stack]
 
 
-def find_lost_two_space_lines(old, new):
+def _find_lost_two_space_lines(old, new):
     """1-based lines of the checked text where a two-space line of the earlier
     text is blank or gone. Lines are aligned first, so text inserted above a
     two-space line does not count as losing it."""
-    if not any(is_two_space_line(line) for line in old):
+    if not any(_is_two_space_line(line) for line in old):
         return []
     lost = []
     matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag in ("equal", "insert"):
             continue
-        before = [i for i in range(i1, i2) if is_two_space_line(old[i])]
-        kept = sum(1 for j in range(j1, j2) if is_two_space_line(new[j]))
+        before = [i for i in range(i1, i2) if _is_two_space_line(old[i])]
+        kept = sum(1 for j in range(j1, j2) if _is_two_space_line(new[j]))
         for i in before[kept:]:
             target = j1 + min(i - i1, max(j2 - j1 - 1, 0))
             lost.append(min(target + 1, max(len(new), 1)))
     return lost
 
 
-def find_plain_notes(lines):
+def _find_plain_notes(lines):
     """`(line, note text)` for each plain `[[note]]`; `[[>target]]` links and
     empty brackets are skipped."""
     found = []
@@ -149,12 +146,12 @@ def find_plain_notes(lines):
     return found
 
 
-def find_added_notes(old, new):
+def _find_added_notes(old, new):
     """The plain notes of the checked text beyond those of the earlier text,
     matched by text so moved or kept notes are not added ones."""
-    remaining = Counter(text for _, text in find_plain_notes(old))
+    remaining = Counter(text for _, text in _find_plain_notes(old))
     added = []
-    for number, text in find_plain_notes(new):
+    for number, text in _find_plain_notes(new):
         if remaining[text] > 0:
             remaining[text] -= 1
         else:
@@ -162,7 +159,7 @@ def find_added_notes(old, new):
     return added
 
 
-def read_note_target(text):
+def _read_note_target(text):
     """The document name a note's text addresses: no alias, no heading, no
     `.md` extension."""
     target = vaultlib.split_link(text)[0].strip()
@@ -171,7 +168,7 @@ def read_note_target(text):
     return target
 
 
-def collect_document_names(script_path):
+def _collect_document_names(script_path):
     """Lowercased names a wikilink may resolve to in the vault holding the
     script: the nearest enclosing Obsidian vault, else the enclosing Compass
     vault. Documents inside dot-folders (`.obsidian`, `.trash`) are plugin and
@@ -191,18 +188,18 @@ def collect_document_names(script_path):
     }
 
 
-def find_displaced_title_page(old, new):
+def _find_displaced_title_page(old, new):
     """The 1-based line the title page moved to (1 when it is gone), or None
     when the earlier text had no title page or the checked text keeps it
     first, as it does when only a title value changed."""
-    if not old or not is_title_key(old[0]):
+    if not old or not _is_title_key(old[0]):
         return None
-    if new and is_title_key(new[0]):
+    if new and _is_title_key(new[0]):
         return None
     return new.index(old[0]) + 1 if old[0] in new else 1
 
 
-def find_byte_breaks(old_bom, new_bom, old_text, new_text, new_lines):
+def _find_byte_breaks(old_bom, new_bom, old_text, new_text, new_lines):
     """Breaks in the bytes around the text: byte-order mark, final line ending
     and line endings."""
     found = []
@@ -216,7 +213,7 @@ def find_byte_breaks(old_bom, new_bom, old_text, new_text, new_lines):
             found.append(Break(max(len(new_lines), 1), "final-newline-changed",
                                "the last line " + ("gained" if new_final else "lost")
                                + " its line ending"))
-    old_ends, new_ends = list_terminators(old_text), list_terminators(new_text)
+    old_ends, new_ends = _list_terminators(old_text), _list_terminators(new_text)
     old_kinds, new_kinds = set(old_ends), set(new_ends)
     if old_kinds and new_kinds and old_kinds != new_kinds:
         line = next((n for n, kind in enumerate(new_ends, start=1) if kind not in old_kinds), 1)
@@ -233,30 +230,35 @@ def find_byte_breaks(old_bom, new_bom, old_text, new_text, new_lines):
     return found
 
 
-def find_breaks(before, after, names=None, label="the script"):
+def find_breaks(
+    before: bytes,
+    after: bytes,
+    names: Optional[Callable[[], Optional[Set[str]]]] = None,
+    label: str = "the script",
+) -> List[Break]:
     """Every break between two script byte strings, sorted by line then code.
     `names` is a callable returning the set of lowercased vault document names
     (None for a script outside any vault, which skips the note check); it is
     called only when a note was added. Raises `ValueError` for bytes that are
     not UTF-8."""
-    old_bom, old_text = split_bom(before, "the earlier version")
-    new_bom, new_text = split_bom(after, label)
-    old, new = split_lines(old_text), split_lines(new_text)
-    found = find_byte_breaks(old_bom, new_bom, old_text, new_text, new)
-    for line in find_unclosed_boneyards(new):
+    old_bom, old_text = _split_bom(before, "the earlier version")
+    new_bom, new_text = _split_bom(after, label)
+    old, new = _split_lines(old_text), _split_lines(new_text)
+    found = _find_byte_breaks(old_bom, new_bom, old_text, new_text, new)
+    for line in _find_unclosed_boneyards(new):
         found.append(Break(line, "boneyard-unclosed",
                            "a /* has no closing */, so it hides the rest of the script"))
-    for line in find_lost_two_space_lines(old, new):
+    for line in _find_lost_two_space_lines(old, new):
         found.append(Break(line, "two-space-line-emptied",
                            "a two-space line that holds dialogue together is empty or gone"))
-    moved = find_displaced_title_page(old, new)
+    moved = _find_displaced_title_page(old, new)
     if moved is not None:
         found.append(Break(moved, "title-page-displaced",
                            "the title page no longer begins the script"))
-    additions = find_added_notes(old, new)
+    additions = _find_added_notes(old, new)
     known = names() if additions and names else None
     for line, text in additions:
-        if known and read_note_target(text).lower() in known:
+        if known and _read_note_target(text).lower() in known:
             found.append(Break(
                 line, "note-names-document",
                 f"the note [[{text}]] names a vault document; a Fountain note is not a link, "
@@ -264,7 +266,7 @@ def find_breaks(before, after, names=None, label="the script"):
     return sorted(found, key=lambda item: (item.line, item.code))
 
 
-def run_git(cwd, *args):
+def _run_git(cwd, *args):
     """Run git in `cwd`; return (returncode, stdout bytes). A missing git
     binary reads as a failed command."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -275,25 +277,25 @@ def run_git(cwd, *args):
     return done.returncode, done.stdout
 
 
-def read_revision_bytes(path, rev, explicit):
+def _read_revision_bytes(path, rev, explicit):
     """The stored bytes of `path` at `rev`. Raises `ValueError` naming what is
     missing: the revision, or an earlier version of the file."""
     folder = os.path.dirname(os.path.abspath(path))
     name = os.path.basename(path)
     no_version = (f"{path} has no earlier version at {rev}; "
-                  "pass --before <path> with a snapshot taken before the edit")
+                  "pass before=<path> with a snapshot taken before the edit")
     if rev.startswith("-"):
         raise ValueError(f"revision {rev} does not name a commit")
-    code, _ = run_git(folder, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    code, _ = _run_git(folder, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
     if code != 0:
         raise ValueError(f"revision {rev} does not name a commit" if explicit else no_version)
-    code, out = run_git(folder, "cat-file", "blob", f"{rev}:./{name}")
+    code, out = _run_git(folder, "cat-file", "blob", f"{rev}:./{name}")
     if code != 0:
         raise ValueError(no_version)
     return out
 
 
-def read_file(path, what):
+def _read_file(path, what):
     """The bytes of `path`; raises `ValueError` naming `what` when the file is
     missing or unreadable."""
     if not os.path.isfile(path):
@@ -305,61 +307,40 @@ def read_file(path, what):
         raise ValueError(f"{what} {path} cannot be read: {exc.strerror or exc}")
 
 
-def parse_args(args):
-    """Return `(path, before, rev)`; `rev` is None when not given. Raises
-    `ValueError` with the usage problem."""
-    path = before = rev = None
-    rest = list(args)
-    while rest:
-        arg = rest.pop(0)
-        name, joined, value = arg.partition("=")
-        if name in ("--before", "--rev"):
-            if not joined:
-                if not rest:
-                    raise ValueError(f"{name} needs a value")
-                value = rest.pop(0)
-            if not value:
-                raise ValueError(f"{name} needs a value")
-            if name == "--before":
-                if before is not None:
-                    raise ValueError("--before given twice")
-                before = value
-            else:
-                if rev is not None:
-                    raise ValueError("--rev given twice")
-                rev = value
-        elif arg.startswith("-"):
-            raise ValueError(f"unknown option {arg}")
-        elif path is None:
-            path = arg
-        else:
-            raise ValueError(f"unexpected argument {arg}")
-    if path is None:
-        raise ValueError("missing script path")
+def check(path: str, before: Optional[str] = None, rev: Optional[str] = None) -> List[str]:
+    """One sentence per break of the script at `path` against its earlier
+    version: the file `before`, or the file at git revision `rev` (default
+    `HEAD`). Each sentence reads `<path>:<line>: <code>: <sentence>`; an empty
+    list is a clean edit. Raises `ValueError` naming the cause for a missing
+    or unreadable file, bytes that are not UTF-8, `before` and `rev` given
+    together, an unknown revision, or a script with no earlier version."""
     if before is not None and rev is not None:
-        raise ValueError("--before and --rev cannot be combined")
-    return path, before, rev
+        raise ValueError("before and rev cannot be combined")
+    if before is not None and not before:
+        raise ValueError("before needs a path")
+    if rev is not None and not rev:
+        raise ValueError("rev needs a git revision")
+    path = os.fspath(path)
+    after = _read_file(path, "script")
+    if before is not None:
+        earlier = _read_file(os.fspath(before), "earlier version")
+    else:
+        earlier = _read_revision_bytes(path, rev or DEFAULT_REV, rev is not None)
+    found = find_breaks(earlier, after, names=lambda: _collect_document_names(path), label=path)
+    return [f"{path}:{item.line}: {item.code}: {item.message}" for item in found]
 
 
-def _fail(message):
-    sys.stderr.write(f"compass fountain-check: {message}\n")
-    return 1
-
-
-def run(args):
+def report(path: str, before: Optional[str] = None, rev: Optional[str] = None) -> None:
+    """Print the sentences of `check` on standard output and raise
+    `SystemExit(1)` when there is a break. A diagnostic prints one line on
+    standard error and also raises `SystemExit(1)`. A clean edit prints
+    nothing and returns."""
     try:
-        path, before, rev = parse_args(args)
+        sentences = check(path, before=before, rev=rev)
     except ValueError as exc:
-        return _fail(f"{exc}\n{USAGE.rstrip()}")
-    try:
-        after = read_file(path, "script")
-        if before is not None:
-            earlier = read_file(before, "earlier version")
-        else:
-            earlier = read_revision_bytes(path, rev or DEFAULT_REV, rev is not None)
-        found = find_breaks(earlier, after, names=lambda: collect_document_names(path), label=path)
-    except ValueError as exc:
-        return _fail(str(exc))
-    for item in found:
-        sys.stdout.write(f"{path}:{item.line}: {item.code}: {item.message}\n")
-    return 1 if found else 0
+        sys.stderr.write(f"compass fountain: {exc}\n")
+        raise SystemExit(1)
+    for sentence in sentences:
+        sys.stdout.write(sentence + "\n")
+    if sentences:
+        raise SystemExit(1)

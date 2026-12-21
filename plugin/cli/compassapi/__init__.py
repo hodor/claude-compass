@@ -12,6 +12,7 @@ Modules:
 
 - anim: Ready-to-embed CSS and SMIL animations for review pages, no library.
 - coldread: Blind reader: judge each card of a review page from the human's own words and the card alone.
+- fountain: Fountain check: compare a script edit with its earlier bytes and report the breaks that plain text shows.
 - meaning: Meaning check: compare each card of a review page with the record lines it cites.
 - privacy: Privacy guard: find private information in text, a staged diff, or commits about to be pushed.
 - render: Build runner: run a build command with stdin closed and a time limit, and read a failure's last lines and known cause.

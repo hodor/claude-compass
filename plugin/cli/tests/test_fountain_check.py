@@ -1,4 +1,5 @@
-"""Tests for `compass fountain-check`.
+"""Tests for `compassapi.fountain`, run through `compass code` as the fountain
+skill runs it.
 
 Adversarial themes: one defect per break code; breaks that only show against
 the right baseline (a shifted two-space line, a CRLF history with an LF
@@ -7,7 +8,7 @@ notes whose target resolves only inside the vault that holds the script
 (Obsidian vault before Compass vault, no vault at all); line endings compared
 as styles so adding or deleting lines is clean; baselines that do not exist
 (untracked script, no commit, unknown revision, file absent at an older
-revision), each answered with a diagnostic that asks for `--before`; bytes
+revision), each answered with a diagnostic that asks for `before`; bytes
 read from git as stored, with no newline conversion; and inputs that stay
 byte-identical after every run.
 
@@ -31,7 +32,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
-from commands import fountain_check  # noqa: E402
+from commands import code as code_command  # noqa: E402
+from compassapi import fountain  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "fountain" / "breaks"
 GIT_IDENTITY = [
@@ -76,28 +78,32 @@ class CheckCase(unittest.TestCase):
         path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
         return path
 
-    def run_check(self, *args, cwd=None):
-        """Run the command through the real entry point; return
+    def run_check(self, path, cwd=None, **options):
+        """Run `fountain.report` through `compass code`, the way the fountain
+        skill does; `options` are the `before` and `rev` arguments. Return
         `(exit code, stdout, stderr)`."""
         os.chdir(cwd or self.root)
+        arguments = {name: str(value) for name, value in options.items()}
+        script = ("from compassapi import fountain\n"
+                  f"fountain.report({str(path)!r}, **{arguments!r})\n")
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = maincli.main(["fountain-check", *[str(a) for a in args]])
+            code = code_command.run(["-c", script])
         return code, out.getvalue(), err.getvalue()
 
     def compare(self, before, after, name="script.fountain", folder=""):
-        """Check `after` against `before` through `--before`; return
+        """Check `after` against `before` through `before`; return
         `(exit code, [(line, code)], stdout, stderr)`."""
         script = self.write(Path(folder) / name, after)
         baseline = self.write("baseline.fountain", before)
-        code, out, err = self.run_check(script, "--before", baseline)
+        code, out, err = self.run_check(script, before=baseline)
         return code, FINDING.findall(out), out, err
 
     def assert_findings(self, before, after, expected, **kwargs):
         code, found, out, err = self.compare(before, after, **kwargs)
         self.assertEqual([(int(n), c) for n, c in found], expected, out + err)
         self.assertEqual(code, 1 if expected else 0, out + err)
-        self.assertNotIn("not implemented", out + err)
+        self.assertNotIn("ModuleNotFoundError", out + err)
         self.assertNotIn("Traceback", out + err)
         if not expected:
             self.assertEqual(out + err, "")
@@ -106,7 +112,7 @@ class CheckCase(unittest.TestCase):
         code, out, err = result
         self.assertEqual(code, 1, out + err)
         self.assertEqual(out, "", "a diagnostic is not a break report")
-        self.assertNotIn("not implemented", err)
+        self.assertNotIn("ModuleNotFoundError", err)
         self.assertNotIn("Traceback", err)
         for needle in needles:
             self.assertIn(needle, err)
@@ -182,7 +188,7 @@ class OneBreakPerCodeTests(CheckCase):
     def test_each_sentence_names_the_file_line_and_code(self):
         script = self.write("pilot.fountain", load_fixture("two-space-emptied.fountain"))
         baseline = self.write("baseline.fountain", BEFORE)
-        code, out, err = self.run_check(script, "--before", baseline)
+        code, out, err = self.run_check(script, before=baseline)
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertEqual(len(lines), 1, out)
@@ -452,17 +458,17 @@ class BaselineSourceTests(GitCase):
         self.assertEqual(self.run_check(script, cwd=self.root), (0, "", ""))
 
     def test_an_older_revision_is_the_baseline_when_named(self):
-        """Adversarial where: --rev is ignored and HEAD is used, which would
+        """Adversarial where: `rev` is ignored and HEAD is used, which would
         report nothing for a loss the older revision shows."""
         repo = self.make_repo()
         self.commit(repo, "pilot.fountain", BEFORE, "first")
         self.commit(repo, "pilot.fountain", load_fixture("two-space-emptied.fountain"), "second")
         script = repo / "pilot.fountain"
         self.assertEqual(self.run_check(script, cwd=repo), (0, "", ""))
-        code, out, err = self.run_check(script, "--rev", "HEAD~1", cwd=repo)
+        code, out, err = self.run_check(script, rev="HEAD~1", cwd=repo)
         self.assertEqual(code, 1, err)
         self.assertEqual(FINDING.findall(out), [("14", "two-space-line-emptied")])
-        _, out, _ = self.run_check(script, "--rev=HEAD~1", cwd=repo)
+        _, out, _ = self.run_check(script, rev="HEAD~1", cwd=repo)
         self.assertEqual(FINDING.findall(out), [("14", "two-space-line-emptied")])
 
     def test_revision_bytes_are_read_as_stored_with_no_newline_conversion(self):
@@ -482,7 +488,7 @@ class BaselineSourceTests(GitCase):
         script = repo / "pilot.fountain"
         script.write_bytes(edit("Late, or lost.", "Late, or drifting."))
         snapshot = self.write("snapshot.fountain", BEFORE)
-        self.assertEqual(self.run_check(script, "--before", snapshot, cwd=repo), (0, "", ""))
+        self.assertEqual(self.run_check(script, before=snapshot, cwd=repo), (0, "", ""))
 
     def test_the_script_may_sit_in_a_subfolder_and_be_named_from_anywhere(self):
         repo = self.make_repo()
@@ -497,95 +503,101 @@ class BaselineSourceTests(GitCase):
         self.commit(repo, "other.txt", b"x\n")
         script = repo / "new.fountain"
         script.write_bytes(BEFORE)
-        self.assert_fails_naming(self.run_check(script, cwd=repo), "new.fountain", "--before")
+        self.assert_fails_naming(self.run_check(script, cwd=repo), "new.fountain", "before=")
 
     def test_a_repository_with_no_commit_needs_before(self):
         repo = self.make_repo()
         script = repo / "new.fountain"
         script.write_bytes(BEFORE)
-        self.assert_fails_naming(self.run_check(script, cwd=repo), "--before")
+        self.assert_fails_naming(self.run_check(script, cwd=repo), "before=")
 
     def test_a_script_outside_any_repository_needs_before(self):
         script = self.write("loose/new.fountain", BEFORE)
-        self.assert_fails_naming(self.run_check(script), "--before")
+        self.assert_fails_naming(self.run_check(script), "before=")
 
     def test_a_file_absent_at_the_named_revision_needs_before(self):
         repo = self.make_repo()
         self.commit(repo, "other.txt", b"x\n", "first")
         self.commit(repo, "pilot.fountain", BEFORE, "second")
         self.assert_fails_naming(
-            self.run_check(repo / "pilot.fountain", "--rev", "HEAD~1", cwd=repo),
-            "HEAD~1", "--before")
+            self.run_check(repo / "pilot.fountain", rev="HEAD~1", cwd=repo),
+            "HEAD~1", "before=")
 
     def test_an_unknown_revision_is_named(self):
         repo = self.make_repo()
         self.commit(repo, "pilot.fountain", BEFORE)
         self.assert_fails_naming(
-            self.run_check(repo / "pilot.fountain", "--rev", "no-such-rev", cwd=repo),
+            self.run_check(repo / "pilot.fountain", rev="no-such-rev", cwd=repo),
             "no-such-rev")
 
     def test_a_revision_that_looks_like_an_option_is_refused(self):
         repo = self.make_repo()
         self.commit(repo, "pilot.fountain", BEFORE)
         self.assert_fails_naming(
-            self.run_check(repo / "pilot.fountain", "--rev=--all", cwd=repo), "--all")
+            self.run_check(repo / "pilot.fountain", rev="--all", cwd=repo), "--all")
 
 
 class ArgumentTests(CheckCase):
-    def test_malformed_invocations_exit_one_and_name_the_problem(self):
+    def test_unusable_arguments_exit_one_and_name_the_problem(self):
         script = self.write("a.fountain", BEFORE)
         baseline = self.write("b.fountain", BEFORE)
         rows = [
-            ("no file", [], "script path"),
-            ("two files", [script, baseline], "unexpected"),
-            ("both baselines", [script, "--before", baseline, "--rev", "HEAD"], "cannot be combined"),
-            ("before without value", [script, "--before"], "--before"),
-            ("rev without value", [script, "--rev"], "--rev"),
-            ("empty before", [script, "--before="], "--before"),
-            ("repeated before", [script, "--before", baseline, "--before", baseline], "twice"),
-            ("repeated rev", [script, "--rev", "HEAD", "--rev", "HEAD"], "twice"),
-            ("unknown option", [script, "--bogus"], "--bogus"),
+            ("both baselines", {"before": baseline, "rev": "HEAD"}, "cannot be combined"),
+            ("empty before", {"before": ""}, "before needs"),
+            ("empty rev", {"rev": ""}, "rev needs"),
         ]
-        for name, args, needle in rows:
+        for name, options, needle in rows:
             with self.subTest(row=name):
-                self.assert_fails_naming(self.run_check(*args), needle)
+                self.assert_fails_naming(self.run_check(script, **options), needle)
 
     def test_missing_files_and_directories_are_named(self):
         script = self.write("a.fountain", BEFORE)
         baseline = self.write("b.fountain", BEFORE)
         self.assert_fails_naming(
-            self.run_check(self.root / "absent.fountain", "--before", baseline), "absent.fountain")
+            self.run_check(self.root / "absent.fountain", before=baseline), "absent.fountain")
         self.assert_fails_naming(
-            self.run_check(script, "--before", self.root / "absent-before.fountain"),
+            self.run_check(script, before=self.root / "absent-before.fountain"),
             "absent-before.fountain")
         self.assert_fails_naming(
-            self.run_check(self.root, "--before", baseline), str(self.root))
+            self.run_check(self.root, before=baseline), str(self.root))
 
     def test_invalid_utf8_in_either_input_is_named(self):
         """Adversarial where: undecodable bytes crash with a traceback or are
         silently replaced and compared."""
         good = self.write("good.fountain", BEFORE)
         bad = self.write("bad.fountain", BEFORE + b"caf\xe9\n")
-        self.assert_fails_naming(self.run_check(bad, "--before", good), "bad.fountain", "UTF-8")
+        self.assert_fails_naming(self.run_check(bad, before=good), "bad.fountain", "UTF-8")
         self.assert_fails_naming(
-            self.run_check(good, "--before", bad), "earlier version", "UTF-8")
+            self.run_check(good, before=bad), "earlier version", "UTF-8")
 
-    def test_before_equals_form_is_accepted(self):
+    def test_a_baseline_given_as_before_is_compared_with_the_script(self):
         script = self.write("a.fountain", load_fixture("bom.fountain"))
         baseline = self.write("b.fountain", BEFORE)
-        code, out, err = self.run_check(script, f"--before={baseline}")
+        code, out, err = self.run_check(script, before=baseline)
         self.assertEqual(FINDING.findall(out), [("1", "bom-changed")], out + err)
 
-    def test_help_prints_the_usage_and_exits_zero(self):
-        code, out, err = self.run_check("--help")
-        self.assertEqual(code, 0)
-        self.assertIn("--before", out)
-        self.assertIn("--rev", out)
+    def test_the_module_is_listed_by_compass_code_and_no_command_is_added(self):
+        """The check is reached through `compass code`; no top-level command
+        carries its name."""
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(code_command.run(["--list"]), 0)
+        listed = {line.split()[0]: line for line in out.getvalue().splitlines()}
+        self.assertIn("fountain", listed)
+        self.assertIn("earlier bytes", listed["fountain"])
+        names = [name for name, _ in maincli.COMMAND_SPECS]
+        self.assertNotIn("fountain-check", names)
+        self.assertNotIn("fountain", names)
 
-    def test_the_command_is_registered_with_a_help_line(self):
-        names = dict(maincli.COMMAND_SPECS)
-        self.assertIn("fountain-check", names)
-        self.assertIn("--before", names["fountain-check"])
+    def test_a_break_leaves_its_sentences_and_exit_code_one_through_compass_code(self):
+        """Adversarial where: a break raises through `compass code` as an
+        error line instead of leaving its sentences and exit code 1."""
+        script = self.write("a.fountain", load_fixture("two-space-emptied.fountain"))
+        baseline = self.write("b.fountain", BEFORE)
+        code, out, err = self.run_check(script, before=baseline)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        self.assertIn("two-space-line-emptied", out)
 
 
 class ReadOnlyTests(GitCase):
@@ -597,7 +609,7 @@ class ReadOnlyTests(GitCase):
                 script = self.write("a.fountain", after)
                 baseline = self.write("b.fountain", BEFORE)
                 sums = (hash_file(script), hash_file(baseline))
-                code, _, _ = self.run_check(script, "--before", baseline)
+                code, _, _ = self.run_check(script, before=baseline)
                 self.assertEqual(code, expected_code)
                 self.assertEqual((hash_file(script), hash_file(baseline)), sums)
 
@@ -623,17 +635,17 @@ class FindBreaksTests(unittest.TestCase):
             calls.append(1)
             return {"lamp-schedule"}
 
-        fountain_check.find_breaks(BEFORE, BEFORE, names=names)
+        fountain.find_breaks(BEFORE, BEFORE, names=names)
         self.assertEqual(calls, [])
         added = edit("[[a note]]", "[[lamp-schedule]]")
-        found = fountain_check.find_breaks(BEFORE, added, names=names)
+        found = fountain.find_breaks(BEFORE, added, names=names)
         self.assertEqual(calls, [1])
         self.assertEqual([(b.line, b.code) for b in found], [(10, "note-names-document")])
 
     def test_a_script_with_no_vault_skips_the_note_check(self):
         added = edit("[[a note]]", "[[lamp-schedule]]")
-        self.assertEqual(fountain_check.find_breaks(BEFORE, added, names=lambda: None), [])
-        self.assertEqual(fountain_check.find_breaks(BEFORE, added), [])
+        self.assertEqual(fountain.find_breaks(BEFORE, added, names=lambda: None), [])
+        self.assertEqual(fountain.find_breaks(BEFORE, added), [])
 
 
 if __name__ == "__main__":
