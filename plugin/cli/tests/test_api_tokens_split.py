@@ -236,7 +236,7 @@ def test_a_part_costs_the_request_cost_times_its_share_of_each_kind(world):
     assert_adds_up(reading)
 
 
-def test_a_rule_present_in_five_requests_is_shared_into_all_five_through_cache_reads(world):
+def test_a_rule_present_in_five_requests_takes_a_share_of_each_cache_read(world):
     lines = [shape("h1", 100), instructions((RULE_PATH, 300), rendered=300)]
     reads = [100, 200, 300, 400, 500]
     for index, amount in enumerate(reads):
@@ -525,4 +525,60 @@ def test_the_dictionary_form_holds_no_path_name_or_message_text(world):
     for secret in (SECRET_TEXT, SECRET_OWN, SECRET_PATH, "invented-user-3318"):
         assert secret not in dumped
     assert '"by_part"' in dumped and '"by_group"' in dumped
+    assert_adds_up(reading)
+
+
+def test_a_skill_body_after_a_skill_call_is_named_by_the_call_without_its_lead_text(world):
+    call = {"skill": "build"}
+    write_lines(world["folder"] / "s1.jsonl", [
+        shape("h1", 10), api_call("q1", "h1"),
+        say("m1", 90, "q1", [tool_use("tu1", "Skill", call)], write=10),
+        {"type": "user", "isMeta": True, "timestamp": stamp(80),
+         "message": {"role": "user", "content": [
+             {"type": "text", "text": "w" * 120}]}},
+        api_call("q2", "h1"),
+        say("m2", 40, "q2", [text(1)], read=10,
+            write=len(json.dumps(call)) + 120)])
+    reading = read(world)
+    assert tokens_of(reading, COMPASS, "skill build")["cache_write"] \
+        == pytest.approx(120)
+    assert_adds_up(reading)
+
+
+def test_a_price_tier_with_other_rates_still_shares_the_whole_cost(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        shape("h1", 100), instructions((RULE_PATH, 300), rendered=300),
+        api_call("q1", "h1"),
+        say("m1", 90, "q1", [text(1)], model="claude-haiku-5-5", inp=500,
+            out=40, read=150_000, write=400),
+        api_call("q2", "h1"),
+        say("m2", 80, "q2", [text(1)], model="claude-haiku-5-5", inp=50,
+            out=40, read=2_000, write=40)])
+    reading = read(world)
+    assert reading.cost_usd is not None
+    assert part_of(reading, COMPASS, "rule compass-pipeline")["cost_usd"] > 0
+    assert_adds_up(reading)
+
+
+def test_records_of_the_wrong_shape_are_skipped_and_the_rest_still_splits(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        shape("h1", 10),
+        {"type": "api-request", "id": "q0", "shapeHash": ["not", "a", "hash"]},
+        {"type": "attachment", "attachment": {"type": "instructions",
+                                              "files": "nonsense"},
+         "rendered": 12},
+        {"type": "attachment", "attachment": ["not a mapping"]},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": ["x"], "content": "r" * 9},
+            "plain string block", {"type": "text", "text": 7}]}},
+        api_call("q1", "h1"),
+        say("m1", 90, "q1", [
+            {"type": "text", "text": 5}, {"type": "tool_use", "id": ["y"],
+                                          "name": "Bash", "input": "oops"},
+            "not a block"], write=10),
+        {"type": "assistant", "message": {"id": "bad", "content": "text",
+                                          "usage": "none"}}])
+    reading = read(world)
+    assert reading.totals["requests"] == 1
+    assert tokens_of(reading, OTHER, parts.OTHER)["cache_write"] == pytest.approx(10)
     assert_adds_up(reading)
