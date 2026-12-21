@@ -251,10 +251,15 @@ def install_tree(args):
     return 0
 
 
-# A hook command that runs Compass's CLI, installed in the project
-# (`.claude/cli/compass`) or run from the plugin (`$CLAUDE_PLUGIN_ROOT/cli/compass`).
+# A hook command that Compass registers: it runs Compass's CLI, installed in
+# the project (`.claude/cli/compass`) or run from the plugin
+# (`$CLAUDE_PLUGIN_ROOT/cli/compass`), with one subcommand and then `--hook`
+# or nothing more. Commands an earlier Compass version registered have this
+# shape, so an update replaces them. A project's own hook that calls the CLI
+# any other way, or runs another script with `--hook`, does not match.
 COMPASS_HOOK_COMMAND = re.compile(
     r"(?:\.claude|CLAUDE_PLUGIN_ROOT\}?)[/\\]+cli[/\\]+compass(?![\w.-])"
+    r"[\"']?\s+[\w-]+(?:\s+--hook(?![\w-])|\s*(?:;|&&|\|\||$))"
 )
 
 
@@ -266,24 +271,36 @@ GIT_SNAPSHOT_KEY = "includeGitInstructions"
 
 
 def merge_settings(project_root, manifest_path):
-    """Register the hooks manifest in `.claude/settings.json`: replace only
-    hook groups whose commands the manifest ships or that run Compass's CLI,
-    preserve every user-owned group and unrelated top-level key, collapse
-    the manifest's three
-    per-tool PostToolUse entries (the groups carrying `if`) into one
-    `Write|Edit|MultiEdit|write|edit` matcher
-    (the lowercase names are dsh's; inert under Claude Code), and strip
-    the `if` field the settings schema does not carry, and set
-    `includeGitInstructions` to false when the settings lack the key, so the
-    host leaves its git snapshot out of every session's first request while
-    a value the project wrote stays as written. Idempotent."""
+    """Register the hooks manifest in `.claude/settings.json`.
+
+    Ownership is per hook: a hook is Compass's when its command is one the
+    manifest ships or has the shape of a Compass hook command
+    (`COMPASS_HOOK_COMMAND`). Every other hook, matcher group and top-level
+    key stays as written and in place, including a project hook inside a
+    group that also holds Compass hooks.
+
+    Per event, each manifest group goes into the existing group with the same
+    matcher that holds Compass hooks: the Compass hooks there are replaced by
+    the manifest's, at the position of the first one, and the group's own
+    hooks and keys stay. A group whose Compass hooks are already exactly the
+    manifest's is left untouched. Compass hooks in a group no manifest group
+    claims are taken out; the group goes only when nothing else is left in
+    it. A manifest group with no existing home is appended to the event.
+
+    The manifest's three per-tool PostToolUse entries (the groups carrying
+    `if`) collapse into one `Write|Edit|MultiEdit|write|edit` matcher (the
+    lowercase names are dsh's; inert under Claude Code), and the `if` field
+    the settings schema does not carry is stripped. `includeGitInstructions`
+    is set to false when the settings lack the key, so the host leaves its
+    git snapshot out of every session's first request; a value the project
+    wrote stays as written. The file is written only when its content
+    changes, so a settings file already current keeps its exact bytes.
+    Idempotent."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))["hooks"]
     settings_path = Path(project_root) / ".claude" / "settings.json"
-    settings = (
-        json.loads(settings_path.read_text(encoding="utf-8"))
-        if settings_path.is_file()
-        else {}
-    )
+    exists = settings_path.is_file()
+    settings = json.loads(settings_path.read_text(encoding="utf-8")) if exists else {}
+    original = json.loads(json.dumps(settings))
     settings.setdefault(GIT_SNAPSHOT_KEY, False)
     hooks = settings.setdefault("hooks", {})
 
@@ -292,13 +309,18 @@ def merge_settings(project_root, manifest_path):
         for groups in manifest.values()
         for g in groups
         for h in g.get("hooks", [])
+        if h.get("command")
     }
 
-    def is_compass_group(group):
-        return any(
-            (h.get("command") or "") in shipped
-            or COMPASS_HOOK_COMMAND.search(h.get("command") or "")
-            for h in group.get("hooks", [])
+    def is_compass_hook(hook):
+        command = hook.get("command") if isinstance(hook, dict) else None
+        if not isinstance(command, str) or not command:
+            return False
+        return command in shipped or bool(COMPASS_HOOK_COMMAND.search(command))
+
+    def has_compass_hook(group):
+        return isinstance(group, dict) and any(
+            is_compass_hook(h) for h in group.get("hooks", []) or []
         )
 
     def clean_group(group, matcher_override=None):
@@ -325,10 +347,74 @@ def merge_settings(project_root, manifest_path):
             translated[event] = [clean_group(g) for g in manifest[event]]
 
     for event, new_groups in translated.items():
-        kept = [g for g in hooks.get(event, []) if not is_compass_group(g)]
-        hooks[event] = kept + new_groups
+        existing = hooks.get(event)
+        if not isinstance(existing, list):
+            existing = []
+        # Pair each manifest group with the first unclaimed existing group of
+        # the same matcher that holds Compass hooks.
+        claims = {}
+        claimed = set()
+        unplaced = []
+        for new in new_groups:
+            home = next(
+                (
+                    i
+                    for i, g in enumerate(existing)
+                    if i not in claimed
+                    and has_compass_hook(g)
+                    and g.get("matcher") == new.get("matcher")
+                ),
+                None,
+            )
+            if home is None:
+                unplaced.append(new)
+            else:
+                claimed.add(home)
+                claims[home] = new
 
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        merged = []
+        for i, group in enumerate(existing):
+            if not has_compass_hook(group):
+                merged.append(group)
+                continue
+            current = group.get("hooks", []) or []
+            ours = [h for h in current if is_compass_hook(h)]
+            new = claims.get(i)
+            if new is not None:
+                if ours == new["hooks"] and all(
+                    group.get(k) == v for k, v in new.items() if k != "hooks"
+                ):
+                    merged.append(group)
+                    continue
+                built = []
+                placed = False
+                for h in current:
+                    if not is_compass_hook(h):
+                        built.append(h)
+                    elif not placed:
+                        built.extend(new["hooks"])
+                        placed = True
+                updated = dict(group)
+                for k, v in new.items():
+                    if k != "hooks":
+                        updated[k] = v
+                updated["hooks"] = built
+                merged.append(updated)
+            else:
+                rest = [h for h in current if not is_compass_hook(h)]
+                if rest:
+                    updated = dict(group)
+                    updated["hooks"] = rest
+                    merged.append(updated)
+        merged.extend(unplaced)
+        hooks[event] = merged
+
+    if exists and settings == original:
+        return
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def _sha256(data):
