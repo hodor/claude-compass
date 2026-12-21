@@ -276,3 +276,8 @@ def test_the_three_shipped_looks_and_the_other_designs_are_unchanged():
     assert set(draw.STATE_LOOKS).isdisjoint(draw.LOOKS)
     assert "pixel_buddy" in draw.VARIANTS
     assert len(draw.sprite("pixel_buddy", "done")) == 32
+
+
+def test_no_two_looks_share_a_name():
+    names = [look.name for look in draw.STATE_LOOKS.values()]
+    assert len(set(names)) == len(names)

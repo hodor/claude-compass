@@ -251,7 +251,7 @@
     function holdStill(total, once) {
       if (!art || typeof art.pauseAnimations !== "function") return;
       if (reduced && reduced.matches) {
-        if (once && typeof art.setCurrentTime === "function") art.setCurrentTime(total / 1000);
+        if (typeof art.setCurrentTime === "function") art.setCurrentTime(once ? total / 1000 : 0);
         art.pauseAnimations();
       } else if (typeof art.unpauseAnimations === "function") art.unpauseAnimations();
     }

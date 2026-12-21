@@ -38,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 import draw
@@ -45,7 +46,7 @@ import export_character
 
 STEM = "PLAN-045-character-looks"
 FOLDER = Path(".compass") / "plans" / "human-surface"
-TODAY = "2026-12-21"
+TODAY = date.today().isoformat()
 PREVIEW_NAME = "character-preview.js"
 LOOKS_PER_CARD = 5
 WORDS_PER_CARD = 54
@@ -166,7 +167,7 @@ def look_of(item):
 def group_record(group, machine, commit="", branch=""):
     """A group's record text and, for each look id, the record lines that
     hold it as a range string."""
-    slug, title, parts = group
+    _, title, parts = group
     lines = [
         "---",
         'title: "Character looks: %s"' % title,
@@ -195,7 +196,7 @@ def group_record(group, machine, commit="", branch=""):
     for part in parts:
         lines += ["## %s" % machine["parts"][part]["label"], ""]
         for kind in ("state", "event"):
-            chosen = [i for k, p, i in items_of(machine, (part,))
+            chosen = [i for k, _, i in items_of(machine, (part,))
                       if k == kind]
             if not chosen:
                 continue
@@ -253,17 +254,14 @@ def main_record(machine, commit="", branch=""):
         "mouth, hands, the colour of the disc rim, a mark in a top corner "
         "and a body tone, with a heading and a motion of the arrow." % total,
     ]
-    cites["made"] = "%d-%d" % (len(lines) - 1, len(lines))
     lines += [
         "A state's look loops. An event's look plays once, holds its last "
         "step and gives way to the look of the state it leads to.",
     ]
-    cites["motion"] = str(len(lines))
     lines += [
         "No two looks are equal, and any two differ in at least two of the "
         "face, hands, rim, mark and body tone.",
     ]
-    cites["apart"] = str(len(lines))
     lines += [
         "",
         "## The records",
@@ -275,7 +273,6 @@ def main_record(machine, commit="", branch=""):
     lines.append("These pairs may mean the same to you. Each look is its own "
                  "until you decide. If you choose Share, both use the look of "
                  "the first of the pair.")
-    cites["pairs"] = str(len(lines))
     names = {item["look"]: item for item in
              machine["states"] + machine["events"]}
     for number, (first, second) in enumerate(machine["proposed_pairs"], 1):
@@ -288,7 +285,6 @@ def main_record(machine, commit="", branch=""):
     lines += ["", "## Adding a state or an event", ""]
     lines.append("A new state or event is one look in the drawing program and "
                  "one message in the state list.")
-    cites["adding"] = str(len(lines))
     return "\n".join(lines) + "\n", cites
 
 
@@ -328,7 +324,7 @@ def _paths(art, rows, at=(0, 0)):
                    for k, v in by_letter.items())
 
 
-def _timed(group, steps, shown, uid):
+def _timed(group, steps, shown):
     values = [1 if shown(s) else 0 for s in steps]
     if all(values):
         return group
@@ -367,7 +363,7 @@ def figure(art, look_id, x, y, size):
             rows = [art["rows"][i] for i in art["poses"][pose][key]]
             found.append(_timed(
                 "<g>%s</g>" % _paths(art, rows), steps,
-                lambda s, pose=pose: s[0] == pose, look_id))
+                lambda s, pose=pose: s[0] == pose))
         layers.append("".join(found))
     arrows, seen = [], set()
     for pose, heading, _ in steps:
@@ -379,7 +375,7 @@ def figure(art, look_id, x, y, size):
         arrows.append(_timed(
             "<g>%s</g>" % _paths(art, art["arrow"][str(heading)], disc),
             steps, lambda s, key=key: (s[1], tuple(
-                art["poses"][s[0]]["disc"])) == key, look_id))
+                art["poses"][s[0]]["disc"])) == key))
     body.append('<g class="cn-live">%s%s%s</g>' % (
         layers[0], "".join(arrows), layers[1]))
     pose, heading, _ = data["steps"][data["still"]]
@@ -466,7 +462,7 @@ def _chunks(entries):
     return out
 
 
-def group_cards(art, machine, group, cites, uid):
+def group_cards(art, machine, group, cites):
     slug, title, parts = group
     items = items_of(machine, parts)
     rows = []
@@ -491,7 +487,7 @@ def group_cards(art, machine, group, cites, uid):
         label = machine["parts"][part]["label"]
         for kind in ("state", "event"):
             chosen = [(i["look"], "%s: %s" % (look_of(i).name, i["message"]),
-                       i) for k, p, i in items_of(machine, (part,))
+                       i) for k, _, i in items_of(machine, (part,))
                       if k == kind]
             for number, run in enumerate(_chunks(
                     [(a, b) for a, b, _ in chosen]), 1):
@@ -518,7 +514,7 @@ def group_cards(art, machine, group, cites, uid):
 def main_cards(art, machine, cites):
     names = {i["look"]: i for i in machine["states"] + machine["events"]}
     rows = []
-    for slug, title, parts in GROUPS:
+    for _, title, parts in GROUPS:
         rows.append((title, sum(len(items_of(machine, (p,)))
                                 for p in parts)))
     cards = [{
@@ -598,7 +594,7 @@ def cards_for(art, machine, cites):
     out = {STEM: main_cards(art, machine, cites[STEM])}
     for group in GROUPS:
         name = "%s-%s" % (STEM, group[0])
-        out[name] = group_cards(art, machine, group, cites[name], name)
+        out[name] = group_cards(art, machine, group, cites[name])
     return out
 
 

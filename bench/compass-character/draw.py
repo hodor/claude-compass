@@ -4725,10 +4725,6 @@ class Look(NamedTuple):
     recipe: str
 
 
-SPIN = tuple(15 * i for i in range(24))
-WOBBLE = (0, 30, -30, 15, -15, 0, 0, 0)
-HEADINGS = {"n": 0, "ne": 45, "e": 90, "se": 135, "s": 180, "sw": 225,
-            "w": 270, "nw": 315}
 STATE_MOVES = ("still", "bob", "blink", "sway", "spin", "slow", "ccw",
                "wobble", "swing", "jitter", "pulse")
 EVENT_MOVES = ("hop", "shake", "blink", "nod", "spin", "swing", "lean",
@@ -4785,10 +4781,10 @@ def _state_steps(pose, heading, move):
     if move == "pulse":
         return [Step(pose, heading, 700),
                 Step(pose._replace(mark="none"), heading, 350)], True
-    paths = {"spin": ([h for h in SPIN], 50),
-             "slow": ([h for h in SPIN], 130),
-             "ccw": ([h for h in reversed(SPIN)], 50),
-             "wobble": (list(WOBBLE), 200),
+    paths = {"spin": (list(SPIN_HEADINGS), 50),
+             "slow": (list(SPIN_HEADINGS), 130),
+             "ccw": (list(reversed(SPIN_HEADINGS)), 50),
+             "wobble": (list(WOBBLE_HEADINGS), 200),
              "swing": ([0, 45, 0, -45], 450),
              "jitter": ([0, 15, -15, 15, -15, 0], 80)}
     sequence, ms = paths[move]
@@ -4819,7 +4815,7 @@ def _event_steps(pose, heading, move):
                 Step(pose, heading, 150),
                 Step(pose._replace(rim="white"), heading, 150), held]
     if move == "spin":
-        return [Step(pose, h, 40) for h in SPIN[::2]] + [held]
+        return [Step(pose, h, 40) for h in SPIN_HEADINGS[::2]] + [held]
     if move == "swing":
         return [Step(pose, h % 360, 150) for h in (0, 45, -45, 30)] + [held]
     return [Step(pose, h % 360, 70) for h in (0, 15, -15, 15)] + [held]
@@ -5006,9 +5002,9 @@ event_look("lifecycle.answer_refused_ended", "Answer too late",
 
 event_look("send.send_pressed", "Send pressed",
            "lookr smile lr white mail@tl", "lean")
-event_look("send.save_with_listener", "Saved, heard",
+event_look("send.save_with_listener", "Saved with listener",
            "star smile front green disk@tr")
-event_look("send.save_without_listener", "Saved, unheard",
+event_look("send.save_without_listener", "Saved, no listener",
            "lookl smile down amber disk@tr", "nod")
 event_look("send.send_failed", "Send failed",
            "worried frown shrug red mail@tr", "shake")
@@ -5032,7 +5028,7 @@ event_look("send.agent_done", "Finished round",
            "wide grin lr green spark@tr", "hop")
 event_look("send.stale_done_ignored", "Old done ignored",
            "lid smirk down grey check@tr", "nod")
-event_look("send.agent_stopped", "Stopped",
+event_look("send.agent_stopped", "Compass stopped",
            "cross frown down red pause@tr", "shake")
 event_look("send.agent_returns", "Back",
            "wide smile wl green play@tl", "hop")
@@ -5083,13 +5079,13 @@ event_look("connection.port_freed", "Address free",
 event_look("connection.service_back", "Service back",
            "star tongue out green link@tr", "hop")
 
-event_look("page.note_typed", "Typing",
+event_look("page.note_typed", "Note typed",
            "lookd smirk cheeks white dots@tl", "nod")
 event_look("page.note_saved", "Note saved",
            "happy smirk lr green disk@tr", "hop")
 event_look("page.page_file_changed", "File changed",
            "wide frown ll amber page@tr", "jitter")
-event_look("page.reload_when_quiet", "Reloading",
+event_look("page.reload_when_quiet", "Reload starts",
            "dizzy grin down amber reload@tr", "spin")
 event_look("page.reload_finished", "Reload done",
            "happy yawn down white reload@tl", "nod")

@@ -193,7 +193,7 @@ def test_a_look_the_table_dropped_is_refused(monkeypatch):
         export_character.looks_art(table)
 
 
-def test_an_event_that_leaves_the_state_as_it_is_settles_into_its_first_origin():
+def test_an_event_that_keeps_the_state_settles_into_its_first_origin():
     event = next(e for e in MACHINE["events"] if e["to"] == "=")
     assert export_character.settle_of(event) == "state_%s_%s" % (
         event["part"], event["from"][0])
