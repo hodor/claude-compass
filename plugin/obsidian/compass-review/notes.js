@@ -32,7 +32,8 @@
 //   options.userAgents the user agent texts that tell the host app, read from the page's window when absent
 //   options.slide      id of the slide in view
 //   options.goTo(id)   the page's own navigation to a slide
-//   options.saved      the notes file as read: { notes, draft, draft_note, status, tour, tour_plan, answers }
+//   options.saved      the notes file as read: { notes, draft, draft_note, drafts, status, tour, tour_plan, answers };
+//                      drafts maps each note id to the words typed in it and not yet sent
 //   options.position   the position of this page's document in the review's list of documents
 //   options.sends      how many sends earlier sessions made
 //   options.seenRound  the highest round whose tour was already shown
@@ -3112,12 +3113,18 @@
     }
     numberSteps();
     relayout();
-    const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
-    if (draftNote && !draftNote.deleted && typeof saved.draft === "string" && saved.draft !== "") {
-      draftNote.view.ta.value = saved.draft;
-      sizeField(draftNote.view.ta);
-      openNote(draftNote, false);
+    const heldDrafts = isObject(saved.drafts) ? { ...saved.drafts } : {};
+    if (nonEmptyString(saved.draft_note) && typeof saved.draft === "string" && saved.draft !== "") {
+      heldDrafts[saved.draft_note] = saved.draft;
     }
+    for (const [noteId, text] of Object.entries(heldDrafts)) {
+      const held = find(noteId);
+      if (!held || held.deleted || !held.view || typeof text !== "string" || text === "") continue;
+      held.view.ta.value = text;
+      sizeField(held.view.ta);
+    }
+    const draftNote = nonEmptyString(saved.draft_note) ? find(saved.draft_note) : null;
+    if (draftNote && !draftNote.deleted && draftNote.view && draftNote.view.ta.value !== "") openNote(draftNote, false);
     startAnswers();
     updateSaveState();
     renderStatus();

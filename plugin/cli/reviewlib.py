@@ -135,7 +135,9 @@ handed on after it closes, by the next waiter.
   confidence as human messages of those words, the latest one counting.
   `draft` is the text the human has typed and not yet sent, and `draft_note`
   the id of the note that draft replies to, absent for a draft of a new
-  note. `status` is null or `{"state": "working"|"done", "text", "step",
+  note; `drafts` maps each note id to the text typed in that note and not
+  yet sent, so a page that loads again gives every note its words back, and
+  `draft` and `draft_note` name the one typed last. `status` is null or `{"state": "working"|"done", "text", "step",
   "of", "after_send"}`, `step` and `of` being integers or null and
   `after_send` the number of the newest send taken when the status was
   written. `tour` is the list of this document's `{"note"?, "card"?, "text"}`
@@ -146,7 +148,8 @@ handed on after it closes, by the next waiter.
   before or after it is on; `tour_stored` true once
   `compass review --tour` stored the tour of this review (a tour seeded from an
   earlier review leaves it absent), and `tour_seen` the highest tour round
-  the human has seen. A note is open when it is
+  the human has seen, with `tour_seen_page` the hash of the page file the
+  tour of that round was shown on. A note is open when it is
   neither resolved nor deleted and its last message is the human's.
   Every write is whole: a temporary file, then a rename. A file that is not
   yet whole JSON reads as absent. Writers of one file take turns through
@@ -2065,29 +2068,46 @@ def save_page_notes(request_path, index, notes, bases, id_map):
 
 
 def save_draft(request_path, index, note_id, text):
-    """Store what is typed and not yet sent on the note `note_id`. An empty
-    text clears the draft unless it belongs to another note."""
+    """Store what is typed and not yet sent on the note `note_id`, beside the
+    drafts of the other notes. An empty text clears that note's draft; `draft`
+    and `draft_note` are cleared only when they name that note."""
     _require(isinstance(note_id, str) and isinstance(text, str), "a draft is a note id and a text")
 
     def change(body):
+        drafts = body.get("drafts") if isinstance(body.get("drafts"), dict) else {}
+        drafts = {k: v for k, v in drafts.items() if isinstance(k, str) and isinstance(v, str) and v}
+        last_note, last_text = body.get("draft_note"), body.get("draft")
+        if isinstance(last_note, str) and isinstance(last_text, str) and last_text and last_note not in drafts:
+            drafts[last_note] = last_text
+        if text:
+            drafts[note_id] = text
+        else:
+            drafts.pop(note_id, None)
+        body["drafts"] = drafts
         if text:
             body.update(draft=text, draft_note=note_id)
-        elif body.get("draft_note") and body["draft_note"] != note_id:
-            return False
-        else:
+        elif not (body.get("draft_note") and body["draft_note"] != note_id):
             body["draft"] = ""
             body.pop("draft_note", None)
 
     return _write_page(request_path, index, change)
 
 
-def mark_tour_seen(request_path, index, round):
-    """Record the highest tour round the page has shown."""
+def mark_tour_seen(request_path, index, round, page=None):
+    """Record the highest tour round the page has shown and, with `page`, the
+    hash of the page file it was shown on."""
     _require(type(round) is int and round >= 1, "a tour round is a whole number from 1")
+    _require(page is None or isinstance(page, str), "a page hash is text")
 
     def change(body):
         seen = body.get("tour_seen")
-        body["tour_seen"] = max(seen if type(seen) is int else 0, round)
+        seen = seen if type(seen) is int else 0
+        body["tour_seen"] = max(seen, round)
+        if round >= seen:
+            if page:
+                body["tour_seen_page"] = page
+            else:
+                body.pop("tour_seen_page", None)
 
     return _write_page(request_path, index, change)
 

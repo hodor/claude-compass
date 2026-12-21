@@ -7273,3 +7273,21 @@ describe("notes in page order: the cases shared with the wait", () => {
     assert.ok(right.x > 0.5 && right.y < 0.25, `the spot ${JSON.stringify(right)} is not on the slide`);
   });
 });
+
+describe("layer: every note's unsent words come back", () => {
+  it("puts the words of each note's draft back in that note's field when the page loads", () => {
+    /** Adversarial where: the page restores one draft only, so a page that loads again shows the words
+     *  of the note typed last and drops the words typed in every other note. */
+    const saved = {
+      notes: [cliNote("n1", "c1", "Latency budget", [msg("human", "too low", 0)]),
+        cliNote("n2", "c3", "Cold start risk", [msg("human", "name the gate", 1)])],
+      draft: "second words", draft_note: "n2",
+      drafts: { n1: "first words", n2: "second words" },
+      status: null, tour: [],
+    };
+    const ctx = startLayer({ options: { saved } });
+    const values = ctx.doc.querySelectorAll("textarea").map((t) => t.value);
+    assert.ok(values.includes("first words"), JSON.stringify(values));
+    assert.ok(values.includes("second words"), JSON.stringify(values));
+  });
+});

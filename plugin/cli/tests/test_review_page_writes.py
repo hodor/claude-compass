@@ -240,8 +240,8 @@ class Untouched(PageProject):
         rid = self.start_review([make_note("n1")])
         rows = {
             "save_page_notes": {"notes"},
-            "save_draft": {"draft", "draft_note"},
-            "mark_tour_seen": {"tour_seen"},
+            "save_draft": {"draft", "draft_note", "drafts"},
+            "mark_tour_seen": {"tour_seen", "tour_seen_page"},
             "accept_move": {"notes"},
         }
         for name, changed in rows.items():

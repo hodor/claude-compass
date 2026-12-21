@@ -63,6 +63,24 @@ FINDING_V1 = "Tall plants on the north side shaded 2 of 12 beds in the morning."
 FINDING_V2 = "Tall plants on the north side shaded 1 of 12 beds in the morning."
 RECORD_V2 = RECORD_V1.replace(FINDING_V1, FINDING_V2)
 
+COMPOST_RECORD_REL = ".compass/specs/SPEC-002-compost.md"
+COMPOST_PAGE_REL = ".compass/specs/SPEC-002-compost.html"
+COMPOST_FINDING_V1 = "A covered compost bin reached 60 degrees in 9 days."
+COMPOST_FINDING_V2 = "A covered compost bin reached 60 degrees in 7 days."
+COMPOST_V1 = """# Compost bin placement
+
+## Question
+Should the garden planner place the compost bin beside the north beds?
+
+## Findings
+A covered compost bin reached 60 degrees in 9 days.
+An open compost bin reached 60 degrees in 16 days.
+
+## Sources
+The compost log of the spring season.
+"""
+COMPOST_V2 = COMPOST_V1.replace(COMPOST_FINDING_V1, COMPOST_FINDING_V2)
+
 
 def find_chrome():
     """The Chrome or Edge executable `shotlib` starts, or None."""
@@ -134,6 +152,28 @@ def garden_cards(finding=FINDING_V1):
     ]}
 
 
+def compost_cards(finding=COMPOST_FINDING_V1):
+    """The card list of the compost page, the second document of a
+    two-document review."""
+    return {"record": COMPOST_RECORD_REL, "title": "Compost bin placement", "cards": [
+        {"id": "k-overview", "part": "overview",
+         "headline": "You decide where the garden planner places the compost bin.",
+         "picture": picture("pic-k-overview", "A compost bin beside two beds"),
+         "text": ["Should the garden planner place the compost bin beside the north beds?"],
+         "lines": "3-4", "sources": []},
+        {"id": "k-finding", "part": "finding", "headline": finding,
+         "picture": picture("pic-k-finding", "A covered bin heats faster than an open bin"),
+         "text": [{"label": "What was done.", "text": "We timed a covered and an open compost bin."},
+                  {"label": "What was found.", "text": finding + " The open bin took 16 days."},
+                  {"label": "Why it matters to this project.", "text": "Warm compost feeds the beds sooner."}],
+         "lines": "6-8", "sources": []},
+        {"id": "k-sources", "part": "sources",
+         "headline": "The compost log of the spring season holds the timings.",
+         "picture": picture("pic-k-sources", "A page of compost timings"),
+         "text": ["The log lists one line per bin."], "lines": "10-11", "sources": []},
+    ]}
+
+
 class CommandFailed(AssertionError):
     pass
 
@@ -160,6 +200,7 @@ class GardenProject:
         (self.root / ".gitignore").write_text(".compass/tmp/\n", encoding="utf-8")
         (self.vault / "meta" / "plugin.yaml").write_text("review_editor: web\n", encoding="utf-8")
         self.write_record(RECORD_V1)
+        self.write_record(COMPOST_V1, COMPOST_RECORD_REL)
         self.git("init", "-q")
         self.git("config", "user.name", "Tester")
         self.git("config", "user.email", "tester@example.invalid")
@@ -185,8 +226,8 @@ class GardenProject:
 
     # ----- files and git
 
-    def write_record(self, text):
-        (self.root / RECORD_REL).write_text(text, encoding="utf-8", newline="\n")
+    def write_record(self, text, rel=RECORD_REL):
+        (self.root / rel).write_text(text, encoding="utf-8", newline="\n")
 
     def write_cards(self, cards, name="cards.json"):
         path = self.vault / "tmp" / name
@@ -237,9 +278,9 @@ class GardenProject:
         self.port, self.secret = info["port"], info["secret"]
         return f"http://127.0.0.1:{self.port}"
 
-    def request_review(self):
-        """`compass review <record> <page> --no-wait`; returns the review id."""
-        out = self.compass("review", RECORD_REL, PAGE_REL, "--title", TITLE, "--no-wait").stdout
+    def request_review(self, files=(RECORD_REL, PAGE_REL)):
+        """`compass review <file>... --no-wait`; returns the review id."""
+        out = self.compass("review", *files, "--title", TITLE, "--no-wait").stdout
         first = out.splitlines()[0]
         if not first.startswith("requested "):
             raise CommandFailed(out)
@@ -396,13 +437,19 @@ class ReviewSession:
     human's side through the headless browser on the review bar, Compass's side
     through the `compass review` command line."""
 
-    def __init__(self, project, browser):
+    def __init__(self, project, browser, compost=False):
+        """`compost` adds the compost record and page as the review's second
+        document."""
         self.project = project
         self.browser = browser
         project.build_page(garden_cards())
-        project.commit_all("garden planner page")
+        files = [RECORD_REL, PAGE_REL]
+        if compost:
+            project.build_page(compost_cards())
+            files += [COMPOST_RECORD_REL, COMPOST_PAGE_REL]
+        project.commit_all("garden planner pages")
         project.serve()
-        self.review_id = project.request_review()
+        self.review_id = project.request_review(files)
         self.request = json.loads((project.vault / "tmp" / "review" / f"{self.review_id}.request.json")
                                   .read_text(encoding="utf-8"))
         self.url = project.bar_url(self.review_id)
@@ -527,28 +574,72 @@ class ReviewSession:
     def review_files(self):
         return sorted(p.name for p in (self.project.vault / "tmp" / "review").iterdir())
 
-    def compass_round(self, replies, tour, finding=FINDING_V2, record=RECORD_V2, during=None):
+    def compass_round(self, replies, tour, finding=FINDING_V2, record=RECORD_V2, during=None,
+                      rebuild_after_done=False, compost=False):
         """Compass answers a send the way the web-review skill says: working,
         a reply per note, the record revised and committed, the page rebuilt
         from the saved card list against the reviewed commit, the tour stored,
         everything committed, then done. `during` runs after the replies,
-        while Compass still works."""
+        while Compass still works. `rebuild_after_done` stores the tour and
+        reports done first and rebuilds the page after. `compost` revises the
+        compost record and page as well."""
         rid = self.review_id
         self.project.compass("review", "--progress", rid, "working", "Answering your notes")
         for note, text in replies:
             self.project.compass("review", "--reply", rid, note, text)
         if during is not None:
             during()
-        self.project.write_record(record)
-        self.project.commit_all("revise the garden planner record")
-        cards = json.loads(self.project.compass("deck", "cards", PAGE_REL).stdout)
-        cards["cards"] = garden_cards(finding)["cards"]
-        self.project.build_page(cards, since=self.request["commit"])
         steps = self.project.vault / "tmp" / "tour.json"
         steps.write_text(json.dumps(tour), encoding="utf-8")
+
+        def rebuild():
+            self.project.write_record(record)
+            if compost:
+                self.project.write_record(COMPOST_V2, COMPOST_RECORD_REL)
+            self.project.commit_all("revise the garden planner records")
+            self.rebuild_page(PAGE_REL, garden_cards(finding))
+            if compost:
+                self.rebuild_page(COMPOST_PAGE_REL, compost_cards(COMPOST_FINDING_V2))
+            self.project.commit_all("revise the garden planner pages")
+
+        if not rebuild_after_done:
+            rebuild()
         self.project.compass("review", "--tour", rid, str(steps))
-        self.project.commit_all("revise the garden planner page")
         self.project.compass("review", "--progress", rid, "done", "Ready for your review")
+        if rebuild_after_done:
+            rebuild()
+
+    def rebuild_page(self, page_rel, fresh):
+        """Rebuild a page from its saved card list, its cards replaced by the
+        cards of `fresh`, against the reviewed commit."""
+        cards = json.loads(self.project.compass("deck", "cards", page_rel).stdout)
+        cards["cards"] = fresh["cards"]
+        self.project.build_page(cards, since=self.request["commit"])
+
+    def show_tab(self, order):
+        """Click the bar's tab number `order`, counted from 0 in the bar."""
+        rect = self.browser.eval("(function(){var t=document.querySelectorAll('[role=tab]')[%d];"
+                                 "if(!t)return null;var r=t.getBoundingClientRect();"
+                                 "return [r.left,r.top,r.width,r.height];})()" % order)
+        if rect is None:
+            raise AssertionError(f"the bar has no tab {order}")
+        self.browser.click(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+        self.wait_tab(order)
+
+    def wait_tab(self, order, seconds=15):
+        """Wait until the bar shows tab number `order` and its page's layer."""
+        self.browser.wait("(function(){var t=document.querySelectorAll('[role=tab]')[%d];"
+                          "return !!t&&!document.getElementById(t.getAttribute('aria-controls')).hidden;})()"
+                          % order, seconds=seconds, what=f"tab {order} shown")
+        self.wait_layer()
+
+    def type_in_bar(self, text):
+        """Type `text` in the shown document's "What should change" box."""
+        rect = self.browser.eval("(function(){var t=document.querySelector("
+                                 "'[role=tabpanel]:not([hidden]) .controls textarea');"
+                                 "var r=t.getBoundingClientRect();return [r.left,r.top,r.width,r.height];})()")
+        self.browser.click(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+        self.browser.type_text(text)
 
     def notes_file(self, index=1):
         path = self.project.vault / "tmp" / "review" / f"{self.review_id}.notes.{index}.json"

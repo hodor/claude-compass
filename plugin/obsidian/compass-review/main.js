@@ -3298,6 +3298,7 @@ class CompassReview extends Plugin {
           notes: body.notes,
           draft: typeof body.draft === "string" ? body.draft : "",
           draft_note: typeof body.draft_note === "string" ? body.draft_note : null,
+          drafts: isPlain(body.drafts) ? body.drafts : {},
           status: isPlain(body.status) ? body.status : null,
           tour: Array.isArray(body.tour) ? body.tour : [],
           tour_plan: tourPlanOf(body),
@@ -3578,17 +3579,25 @@ class CompassReview extends Plugin {
         let kept;
         this.enqueueNotes(rec, () =>
           this.writeNotes(rec, (body) => {
+            const drafts = isPlain(body.drafts) ? { ...body.drafts } : {};
+            if (typeof body.draft_note === "string" && typeof body.draft === "string" && body.draft !== "" &&
+                !(body.draft_note in drafts)) drafts[body.draft_note] = body.draft;
+            if (text === "") delete drafts[note];
+            else drafts[note] = text;
+            body.drafts = drafts;
             if (text === "") {
-              if (body.draft_note && body.draft_note !== note) return false;
-              body.draft = "";
-              delete body.draft_note;
+              if (!(body.draft_note && body.draft_note !== note)) {
+                body.draft = "";
+                delete body.draft_note;
+              }
             } else {
               body.draft = text;
               body.draft_note = note;
             }
             kept = body.draft;
             return true;
-          }, (read) => read.draft === kept)
+          }, (read) => read.draft === kept && (text === "" ? !(isPlain(read.drafts) && note in read.drafts)
+            : isPlain(read.drafts) && read.drafts[note] === text))
         );
       } else if (data.type === "send") {
         const at = data.at;
@@ -3652,7 +3661,9 @@ class CompassReview extends Plugin {
         const round = data.round;
         this.enqueueNotes(rec, () =>
           this.writeNotes(rec, (body) => {
-            body.tour_seen = Math.max(Number.isInteger(body.tour_seen) ? body.tour_seen : 0, round);
+            const seen = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
+            body.tour_seen = Math.max(seen, round);
+            if (round >= seen) delete body.tour_seen_page;
             return true;
           }, (read) => read.tour_seen >= round)
         );

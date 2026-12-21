@@ -799,8 +799,15 @@ BAR_SCRIPT = r"""
   var pollDelay = 3000;
   var lastBar = null;
   var movable = false;
+  // Each look at the bar belongs to one generation; starting a new one (watchSoon) drops the
+  // looks of the older one, so one chain of looks runs at a time.
+  var pollGeneration = 0;
+  function lookAfter(delay) {
+    var generation = pollGeneration;
+    setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
+  }
   function pollAgain() {
-    setTimeout(watch, pollDelay);
+    lookAfter(pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
   function unescapeText(text) {
@@ -858,13 +865,22 @@ BAR_SCRIPT = r"""
       bandOn = false;
     }
   }
+  // After an answer Compass usually starts work at once, so the bar looks again within a second
+  // and then at the first interval.
+  function watchSoon() {
+    pollDelay = 3000;
+    pollGeneration += 1;
+    lookAfter(1000);
+  }
   function moveTo(next) {
     if (/^\/r\/[^\/]+\/[^\/]+$/.test(next)) location.href = next;
   }
   function watch() {
+    var generation = pollGeneration;
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
     }).then(function (text) {
+      if (generation !== pollGeneration) return;
       if (/<body[^>]*data-finished/.test(text) && !document.body.hasAttribute("data-finished")) { reviewClosed(); return; }
       if (lastBar !== null && text !== lastBar) pollDelay = 3000;
       lastBar = text;
@@ -882,7 +898,7 @@ BAR_SCRIPT = r"""
         movable = true;
         pollAgain();
       }
-    }).catch(pollAgain);
+    }).catch(function () { if (generation === pollGeneration) pollAgain(); });
   }
   function failure(i, verdict, result) {
     var status = result ? result.status : 0;
@@ -927,6 +943,7 @@ BAR_SCRIPT = r"""
         markSent(at, verdict);
         say(at, words[verdict] + ". Sent to Compass.", "sent", verdict);
       });
+      watchSoon();
     }, function () { busy(i, false); failure(i, verdict, null); }).catch(function () {
       busy(i, false);
       say(i, words[verdict] + ". Sent to Compass.", "sent", verdict);
