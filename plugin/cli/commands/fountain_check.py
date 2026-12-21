@@ -4,7 +4,7 @@ shows to be breaks.
 
 The earlier version is the file at `--rev` (default `HEAD`, read from git as
 stored bytes with no newline conversion) or the file at `--before`. A script
-with no earlier version needs `--before`; it is never compared with empty text.
+with no earlier version needs `--before`.
 
 Each break prints as one sentence, `<file>:<line>: <code>: <sentence>`, with the
 1-based line of the checked file the break sits on:
@@ -139,7 +139,7 @@ def find_lost_two_space_lines(old, new):
 
 def find_plain_notes(lines):
     """`(line, note text)` for each plain `[[note]]`; `[[>target]]` links and
-    empty brackets are not notes."""
+    empty brackets are skipped."""
     found = []
     for number, line in enumerate(lines, start=1):
         for match in NOTE.finditer(line):
@@ -174,7 +174,9 @@ def read_note_target(text):
 def collect_document_names(script_path):
     """Lowercased names a wikilink may resolve to in the vault holding the
     script: the nearest enclosing Obsidian vault, else the enclosing Compass
-    vault. None when no vault holds the script."""
+    vault. Documents inside dot-folders (`.obsidian`, `.trash`) are plugin and
+    trash files, so their names are left out. None when no vault holds the
+    script."""
     folder = Path(os.path.abspath(script_path)).parent
     root = next((d for d in (folder, *folder.parents) if (d / ".obsidian").is_dir()), None)
     if root is None:
@@ -182,13 +184,17 @@ def collect_document_names(script_path):
             root = vaultlib.find_vault_root(start=folder, honor_env=False)
         except FileNotFoundError:
             return None
-    return {name.lower() for name in vaultlib.resolvable_names_map(root)}
+    mapping = vaultlib.resolvable_names_map(root)
+    return {
+        name.lower() for name, paths in mapping.items()
+        if any(not any(part.startswith(".") for part in path.split("/")) for path in paths)
+    }
 
 
 def find_displaced_title_page(old, new):
     """The 1-based line the title page moved to (1 when it is gone), or None
     when the earlier text had no title page or the checked text keeps it
-    first. A changed title value stays first and is not displacement."""
+    first, as it does when only a title value changed."""
     if not old or not is_title_key(old[0]):
         return None
     if new and is_title_key(new[0]):
@@ -258,7 +264,7 @@ def find_breaks(before, after, names=None, label="the script"):
     return sorted(found, key=lambda item: (item.line, item.code))
 
 
-def _git(cwd, *args):
+def run_git(cwd, *args):
     """Run git in `cwd`; return (returncode, stdout bytes). A missing git
     binary reads as a failed command."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -269,7 +275,7 @@ def _git(cwd, *args):
     return done.returncode, done.stdout
 
 
-def revision_bytes(path, rev, explicit):
+def read_revision_bytes(path, rev, explicit):
     """The stored bytes of `path` at `rev`. Raises `ValueError` naming what is
     missing: the revision, or an earlier version of the file."""
     folder = os.path.dirname(os.path.abspath(path))
@@ -278,20 +284,25 @@ def revision_bytes(path, rev, explicit):
                   "pass --before <path> with a snapshot taken before the edit")
     if rev.startswith("-"):
         raise ValueError(f"revision {rev} does not name a commit")
-    code, _ = _git(folder, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    code, _ = run_git(folder, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
     if code != 0:
         raise ValueError(f"revision {rev} does not name a commit" if explicit else no_version)
-    code, out = _git(folder, "cat-file", "blob", f"{rev}:./{name}")
+    code, out = run_git(folder, "cat-file", "blob", f"{rev}:./{name}")
     if code != 0:
         raise ValueError(no_version)
     return out
 
 
 def read_file(path, what):
+    """The bytes of `path`; raises `ValueError` naming `what` when the file is
+    missing or unreadable."""
     if not os.path.isfile(path):
         raise ValueError(f"{what} {path} not found")
-    with open(path, "rb") as handle:
-        return handle.read()
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise ValueError(f"{what} {path} cannot be read: {exc.strerror or exc}")
 
 
 def parse_args(args):
@@ -345,7 +356,7 @@ def run(args):
         if before is not None:
             earlier = read_file(before, "earlier version")
         else:
-            earlier = revision_bytes(path, rev or DEFAULT_REV, rev is not None)
+            earlier = read_revision_bytes(path, rev or DEFAULT_REV, rev is not None)
         found = find_breaks(earlier, after, names=lambda: collect_document_names(path), label=path)
     except ValueError as exc:
         return _fail(str(exc))

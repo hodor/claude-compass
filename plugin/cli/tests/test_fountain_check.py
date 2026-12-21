@@ -7,9 +7,9 @@ notes whose target resolves only inside the vault that holds the script
 (Obsidian vault before Compass vault, no vault at all); line endings compared
 as styles so adding or deleting lines is clean; baselines that do not exist
 (untracked script, no commit, unknown revision, file absent at an older
-revision) which must fail loudly rather than compare with empty text; bytes
-read from git that must not pass through newline conversion; and inputs that
-must stay byte-identical after every run.
+revision), each answered with a diagnostic that asks for `--before`; bytes
+read from git as stored, with no newline conversion; and inputs that stay
+byte-identical after every run.
 
 Scripts are invented. The fixtures in `fixtures/fountain/breaks/` are one
 baseline and one edited copy per break.
@@ -49,8 +49,8 @@ BEFORE = load_fixture("before.fountain")
 
 
 def edit(old, new, data=BEFORE):
-    """`data` with the first `old` text replaced by `new`; the replacement
-    must find its text, so a typo cannot turn an edit test into a no-op."""
+    """`data` with the first `old` text replaced by `new`; asserts `old` is
+    present."""
     assert old.encode() in data, old
     return data.replace(old.encode(), new.encode(), 1)
 
@@ -314,6 +314,14 @@ class NoteTests(CheckCase):
                 self.assert_findings(
                     BEFORE, self.put_note(note), [(10, "note-names-document")], folder="vault")
 
+    def test_documents_inside_dot_folders_are_not_vault_documents(self):
+        """Adversarial where: a plugin's README under `.obsidian` makes an
+        ordinary note named like it a break."""
+        vault = self.make_obsidian_vault()
+        self.write("vault/.obsidian/plugins/example/README.md", "# plugin\n")
+        self.assertTrue((vault / ".obsidian" / "plugins" / "example" / "README.md").is_file())
+        self.assert_findings(BEFORE, self.put_note("[[README]]"), [], folder="vault")
+
     def test_a_note_already_in_the_earlier_text_is_not_an_added_one(self):
         self.make_obsidian_vault()
         earlier = self.put_note("[[lamp-schedule]]")
@@ -389,7 +397,7 @@ class LineEndingTests(CheckCase):
 
     def test_a_lone_cr_is_not_lf(self):
         after = edit("INES\n", "INES\r")
-        code, found, out, err = self.compare(BEFORE, after)
+        code, _, out, _ = self.compare(BEFORE, after)
         self.assertEqual(code, 1)
         self.assertIn("line-ending-not-lf", out)
         self.assertIn("CR", out)
@@ -454,7 +462,7 @@ class BaselineSourceTests(GitCase):
         code, out, err = self.run_check(script, "--rev", "HEAD~1", cwd=repo)
         self.assertEqual(code, 1, err)
         self.assertEqual(FINDING.findall(out), [("14", "two-space-line-emptied")])
-        code, out, err = self.run_check(script, "--rev=HEAD~1", cwd=repo)
+        _, out, _ = self.run_check(script, "--rev=HEAD~1", cwd=repo)
         self.assertEqual(FINDING.findall(out), [("14", "two-space-line-emptied")])
 
     def test_revision_bytes_are_read_as_stored_with_no_newline_conversion(self):
@@ -465,7 +473,7 @@ class BaselineSourceTests(GitCase):
         self.git(repo, "config", "core.autocrlf", "true")
         script = repo / "pilot.fountain"
         script.write_bytes(BEFORE)
-        code, out, err = self.run_check(script, cwd=repo)
+        _, out, err = self.run_check(script, cwd=repo)
         self.assertEqual(FINDING.findall(out), [("1", "line-ending-changed")], out + err)
 
     def test_a_crlf_commit_is_checked_against_an_lf_snapshot_with_before(self):
