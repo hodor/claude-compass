@@ -67,7 +67,8 @@ once when its review changed, and patches the list of other reviews waiting on
 the human from the difference the answer holds. Nothing in the page repeats on a
 timer while the request is up. A hidden tab reads nothing until its return; the
 request stays open while hidden, so a tab in the background still moves to the
-next review and counts the reviews waiting in its title.
+next review and counts the reviews waiting in its title. A request that fails is
+sent again, hidden or not, after a pause that doubles from 1 to 30 seconds.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
@@ -78,6 +79,7 @@ browser only when no live page of the project took it (`reviewserve.arrive`).
 
 import html
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -223,7 +225,7 @@ BAND_STYLE = """
   pointer-events: none; background-color: #3a66c4; background-color: color-mix(in srgb, #3a66c4 30%, transparent);
   background-image: linear-gradient(90deg, transparent 0, #3a66c4 35%, #9dc0ff 50%, #3a66c4 65%, transparent 100%);
   background-size: 40% 100%; background-repeat: no-repeat; background-position: 50% 0;
-  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out infinite; }
+  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out 3; }
 .review-band span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
   white-space: nowrap; }
 @keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
@@ -383,7 +385,7 @@ button[data-action=close] { display: inline-flex; align-items: center; gap: 6px;
 .review-state[data-state=acting]::before {
   content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
   vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent;
-  border-radius: 50%; animation: review-spin .9s linear infinite; }
+  border-radius: 50%; animation: review-spin .9s linear 6; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
 .review-waiting { margin: 0; padding: 6px 12px; background: #1d2a44; color: #dbe6ff; font-size: 13px; }
@@ -1647,7 +1649,9 @@ __WAITING_SCRIPT__  // The service tells this page when its review changes (`liv
   // return, and a read that failed is tried again, further apart each time.
   var delay = 3000;
   var paused = false;
+  var waiting = 0;
   function look() {
+    if (waiting) { clearTimeout(waiting); waiting = 0; }
     if (document.hidden) { paused = true; return; }
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       if (response.status >= 500) throw new Error("not served");
@@ -1657,13 +1661,14 @@ __WAITING_SCRIPT__  // The service tells this page when its review changes (`liv
       if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
       showWaiting(text);
     }).catch(function () {
-      setTimeout(look, delay);
+      if (waiting) clearTimeout(waiting);
+      waiting = setTimeout(look, delay);
       delay = Math.min(delay * 2, 30000);
     });
   }
   if (!closed) scope.compassChanged = look;
   if (document.addEventListener) document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && paused) { paused = false; look(); }
+    if (!document.hidden && (paused || waiting)) { paused = false; look(); }
   });
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
@@ -1713,14 +1718,16 @@ FOLLOW_SCRIPT = r"""
     if (at) query += "&at=" + at;
     return query;
   }
-  var retry = 5000;
-  var waitingForReturn = false;
-  function again() {
-    if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
+  // A request that failed is sent again, in a hidden tab too, further apart each time, and at once
+  // when the tab comes into view. `waiting` is the timer of that next try.
+  var retry = 1000;
+  var waiting = 0;
+  function sendAgain() {
+    waiting = 0;
     live();
   }
   if (document.addEventListener) document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && waitingForReturn) { waitingForReturn = false; live(); }
+    if (!document.hidden && waiting) { clearTimeout(waiting); sendAgain(); }
   });
   function live() {
     var asked = Date.now();
@@ -1728,7 +1735,7 @@ FOLLOW_SCRIPT = r"""
       if (!response.ok) throw new Error("refused");
       return response.json();
     }).then(function (answer) {
-      retry = 5000;
+      retry = 1000;
       var move = answer && answer.move;
       if (typeof move === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(move)) {
         if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(move);
@@ -1744,8 +1751,7 @@ FOLLOW_SCRIPT = r"""
       }
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
     }).catch(function () {
-      if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
-      setTimeout(again, retry);
+      waiting = setTimeout(sendAgain, retry);
       retry = Math.min(retry * 2, 30000);
     });
   }
@@ -1774,9 +1780,17 @@ def _is_console_browser(browser):
     return name in CONSOLE_BROWSERS
 
 
+_STANDARD_GET = webbrowser.get
+
+
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
     such as a server or a container, or with only a text-mode browser."""
+    # Windows has its own handler for a web address, and `webbrowser.get()`
+    # spends about 0.1 s searching the PATH for named browsers before it
+    # answers with it.
+    if sys.platform == "win32" and webbrowser.get is _STANDARD_GET and not os.environ.get("BROWSER"):
+        return os.startfile
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
@@ -2106,7 +2120,15 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
-def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None):
+def _style_tag(text, asset):
+    return f"<style>{text}</style>" if asset is None else f'<link rel="stylesheet" href="{asset("css", text)}">'
+
+
+def _script_tag(text, asset):
+    return f"<script>{text}</script>" if asset is None else f'<script src="{asset("js", text)}"></script>'
+
+
+def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None, asset=None):
     """The bar of a page to read (see `bar_html`): the title, the tabs, a state
     line that reads "To read: nothing to answer" (or the closed words once the
     review ended), the slide controls of a deck page and Close. It holds no
@@ -2136,16 +2158,16 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
     marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE.replace(BAND_STYLE, "")}</style></head>'
+            f'<title>{html.escape(tab_title)}</title>{_style_tag(BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head>'
             f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
             f'{render_waiting_list(entries_waiting, push, total)}{panels}'
-            f'<script>{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{READ_ONLY_BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None):
+             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None, asset=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -2174,9 +2196,11 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `read_only` draws the bar of a page to read instead: see
     `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
     used.
-    Every text goes through `html.escape`."""
+    With `asset`, the style and the script are not written into the page:
+    `asset(extension, text)` keeps `text` and returns the address the page loads
+    it from. Every text goes through `html.escape`."""
     if read_only:
-        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count)
+        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count, asset)
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
@@ -2218,9 +2242,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     waiting_list = render_waiting_list(entries_waiting, push, total)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
+            f'<title>{html.escape(tab_title)}</title>'
+            f'{_style_tag(BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head><body{marked}>'
             f'{band}<header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
-            f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{layer_script}{chr(10)}{BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')

@@ -151,10 +151,11 @@ def _render(since, rows):
     return "\n".join(lines) + "\n"
 
 
-def record(command):
-    """Bump `command`'s row. Never raises."""
+def record(command, vault_root=None):
+    """Bump `command`'s row in the vault `vault_root` (default: the current
+    project's). Never raises."""
     try:
-        vault_root = vaultlib.find_vault_root()
+        vault_root = vault_root or vaultlib.find_vault_root()
         path = vault_root / RECORD_FILE
         text = vaultlib.read_vault_text(path) if path.is_file() else ""
         since, rows = _parse(text)
