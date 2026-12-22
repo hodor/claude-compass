@@ -20,7 +20,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +31,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 from commands import code as code_command  # noqa: E402
 from compassapi import fountain  # noqa: E402
 
@@ -70,7 +70,7 @@ class CheckCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop("CLAUDE_PROJECT_DIR", None)
         self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(tmplib.remove_tree, self.root)
 
     def write(self, rel, data):
         path = self.root / rel

@@ -20,7 +20,6 @@ There is no worktree setting and no route to running in the checkout.
 import inspect
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dispatchlib  # noqa: E402
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def work_root():
     try:
         yield root
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        tmplib.remove_tree(root)
 
 PLAN = """---
 title: "Fixture plan"

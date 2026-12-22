@@ -47,7 +47,6 @@ and extraction false positives.
 """
 
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +56,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import driftlib  # noqa: E402
+import tmplib  # noqa: E402
 
 KEYS = {
     "file", "line", "ref_path", "ref_start", "ref_end", "base", "class",
@@ -89,7 +89,7 @@ def commit(repo, message, *paths):
 
 def new_repo(case):
     repo = Path(tempfile.mkdtemp())
-    case.addCleanup(shutil.rmtree, repo, True)
+    case.addCleanup(tmplib.remove_tree, repo)
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.invalid")

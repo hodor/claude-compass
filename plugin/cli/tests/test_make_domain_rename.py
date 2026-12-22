@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import tmplib  # noqa: E402
 import vaultlib  # noqa: E402
 from commands import make_domain  # noqa: E402
 
@@ -59,7 +60,7 @@ def spec_body(name):
 class DomainFixture(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         self.project = tmp / "project"
         self.root = self.project / ".compass"
         for sub in ("meta", "specs", "research", "plans", "lessons"):

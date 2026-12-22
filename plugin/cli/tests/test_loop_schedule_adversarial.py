@@ -29,6 +29,7 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import tmplib  # noqa: E402
 from test_loop_command import snapshot  # noqa: E402
 from test_loop_schedule import (  # noqa: E402
     RECONCILED,
@@ -528,7 +529,7 @@ class WorkflowShellTests(ScheduleCase):
         super().setUp()
         self.workflow = self.render()
         base = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, base, True)
+        self.addCleanup(tmplib.remove_tree, base)
         self.base = base
         self.origin = base / "origin.git"
         self.work = base / "work"

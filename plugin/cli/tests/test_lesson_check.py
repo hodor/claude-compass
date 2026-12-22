@@ -14,7 +14,6 @@ the Record section, or that stays jargon when printed.
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +25,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 from commands import lesson_check, validate  # noqa: E402
 
 LESSON_REL = ".compass/lessons/LESSON-probe.md"
@@ -87,7 +87,7 @@ class GitCase(unittest.TestCase):
 
     def make_repo(self):
         repo = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, repo, True)
+        self.addCleanup(tmplib.remove_tree, repo)
         self.git(repo, "init", "-q")
         (repo / ".compass" / "lessons").mkdir(parents=True)
         (repo / ".compass" / "index.md").write_text("# Index\n", encoding="utf-8")
