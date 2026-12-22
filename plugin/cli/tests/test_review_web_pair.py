@@ -154,6 +154,11 @@ class Pairing(WebProject):
 
 
 class OneTab(WebProject):
+    def start(self, *docs, **kw):
+        request = super().start(*docs, **kw)
+        self.answer_questions(request)
+        return request
+
     def put(self, rid, name, body):
         body = {"id": rid, **body, "at": "2026-01-01T00:00:00+00:00"}
         (reviewlib.review_dir(self.vault) / f"{rid}.{name}").write_text(json.dumps(body, indent=2), encoding="utf-8")
@@ -270,6 +275,11 @@ class OneTab(WebProject):
 
 
 class PairAnswers(WebProject):
+    def start(self, *docs, **kw):
+        request = super().start(*docs, **kw)
+        self.answer_questions(request)
+        return request
+
     def test_approving_the_paired_tab_writes_both_documents_in_one_verdict(self):
         """Adversarial where: the answer reaches the record only, so the page
         stays open and the review never settles."""
