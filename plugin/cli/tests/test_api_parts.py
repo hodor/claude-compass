@@ -522,3 +522,113 @@ def test_loading_reads_the_file_at_the_path_it_is_given(tmp_path):
     other = tmp_path / "parts.json"
     other.write_text(json.dumps(INVENTED), encoding="utf-8")
     assert parts.load_manifest(other) == INVENTED
+
+
+# ----- general-purpose agents linked to the Compass skill or agent that started them
+
+def link_of(kind, name, exact=True):
+    return parts.link_to(kind, name, exact, INVENTED)
+
+
+def test_a_link_to_a_shipped_skill_or_agent_names_the_part_from_the_shipped_name():
+    assert parts.link_label(link_of("skill", "build")) == (
+        parts.GROUP_AGENTS, "general-purpose agents started by skill build")
+    assert parts.link_label(link_of("agent", "worker")) == (
+        parts.GROUP_AGENTS, "general-purpose agents started by agent worker")
+    assert parts.link_label(link_of("skill", "build", exact=False)) == (
+        parts.GROUP_OTHER,
+        "general-purpose agents started under skill build (upper bound)")
+
+
+def test_a_link_takes_the_name_with_or_without_the_plugin_prefix():
+    assert link_of("skill", "compass:build") == link_of("skill", "build")
+    assert link_of("agent", "compass:worker") == link_of("agent", "worker")
+
+
+def test_a_name_that_is_not_shipped_gives_no_link():
+    assert link_of("skill", "my-notes") is None
+    assert link_of("agent", "my-agent") is None
+    assert link_of("skill", "worker") is None
+    assert link_of("agent", "build") is None
+    assert link_of("skill", "") is None
+    assert link_of("tool", "build") is None
+
+
+def test_the_lesson_capture_worker_is_an_agent_a_link_can_name():
+    assert parts.link_label(link_of("agent", parts.CAPTURE_WORKER)) == (
+        parts.GROUP_AGENTS,
+        "general-purpose agents started by agent capture-worker")
+
+
+def test_an_upper_bound_part_is_told_from_a_certain_one_by_its_name():
+    exact = parts.link_label(link_of("skill", "build")).part
+    bound = parts.link_label(link_of("skill", "build", exact=False)).part
+    assert parts.is_upper_bound(bound)
+    assert not parts.is_upper_bound(exact)
+    assert not parts.is_upper_bound("skill build")
+    assert not parts.is_upper_bound(parts.TOOL_RESULTS)
+
+
+def linked(kind, name, **fields):
+    return parts.label(Item(kind, name, 10, agent="general-purpose", **fields),
+                       INVENTED, link_of("skill", "build"))
+
+
+def test_a_link_moves_every_item_that_is_not_compass_text_to_its_part():
+    moved = (parts.GROUP_AGENTS, "general-purpose agents started by skill build")
+    assert linked("other", "tool result") == moved
+    assert linked("other", "message") == moved
+    assert linked("other", "response") == moved
+    assert linked("other", "system prompt", how="host") == moved
+    assert linked("other", "tool definitions", how="host") == moved
+    assert linked("agent_prompt", "general-purpose", how="rest") == moved
+    assert linked("command_output", "ls") == moved
+    assert linked("skill_body", "my-notes") == moved
+
+
+def test_a_link_leaves_compass_text_in_its_own_part():
+    assert linked("command_output", "compass review x") == (
+        parts.GROUP_COMPASS, "command review")
+    assert linked("skill_body", "build", how="skill_call") == (
+        parts.GROUP_COMPASS, "skill build")
+    assert linked("skill_list_line", "obsidian") == (
+        parts.GROUP_COMPASS, "skill obsidian")
+    assert linked("rule_file", "/p/.claude/rules/house-rules.md",
+                  how="instructions") == (parts.GROUP_COMPASS, "rule house-rules")
+    assert linked("hook_text", "Compass conventions for x.py") == (
+        parts.GROUP_COMPASS, "hook conventions")
+
+
+def test_a_link_never_labels_text_the_model_never_saw():
+    assert parts.label(Item("hook_success", "x", 5), INVENTED,
+                       link_of("skill", "build")) is None
+
+
+def test_an_upper_bound_link_keeps_the_work_in_everything_else():
+    bound = parts.label(Item("other", "message", 10, agent="general-purpose"),
+                        INVENTED, link_of("skill", "build", exact=False))
+    assert bound == (
+        parts.GROUP_OTHER,
+        "general-purpose agents started under skill build (upper bound)")
+
+
+def test_without_a_link_the_label_is_the_one_of_the_agent_alone():
+    item = Item("other", "message", 10, agent="general-purpose")
+    assert parts.label(item, INVENTED) == (parts.GROUP_OTHER, "your messages")
+    assert parts.label(item, INVENTED, None) == (
+        parts.GROUP_OTHER, "your messages")
+
+
+def test_the_general_purpose_type_is_a_constant_of_the_module():
+    assert parts.GENERAL_PURPOSE == "general-purpose"
+
+
+def test_a_shipped_skill_or_agent_is_found_by_its_bare_or_prefixed_name():
+    assert parts.shipped_skill("compass:build", INVENTED) == "build"
+    assert parts.shipped_skill("/build", INVENTED) == "build"
+    assert parts.shipped_skill("my-notes", INVENTED) is None
+    assert parts.shipped_skill("", INVENTED) is None
+    assert parts.shipped_agent("compass:worker", INVENTED) == "worker"
+    assert parts.shipped_agent(parts.CAPTURE_WORKER, INVENTED) == "capture-worker"
+    assert parts.shipped_agent("general-purpose", INVENTED) is None
+    assert parts.shipped_agent("", INVENTED) is None

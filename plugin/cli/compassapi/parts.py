@@ -46,6 +46,16 @@ session). An unlabelled item in a session of a shipped agent type, or of the
 lesson-capture worker (`CAPTURE_WORKER`), is `GROUP_AGENTS` work, unless its
 `how` is `host` or it is the `rest` of an agent prompt.
 
+A general-purpose agent is a subagent of Claude Code's own type, which Compass
+or anyone can start. A `Link` ties one to the shipped skill or agent behind the
+call that started it, and `label(item, manifest, link)` then gives every item
+of the agent's session that is not Compass text the part of the link: for a
+certain link (`exact`) the part "general-purpose agents started by skill NAME"
+or "... by agent NAME" in `GROUP_AGENTS`; for an upper bound the part
+"general-purpose agents started under skill NAME (upper bound)" in
+`GROUP_OTHER`. Compass text inside the agent keeps its own part. A link is made
+only from a shipped name (`link_to`), so no name a person chose reaches a part.
+
 The shipped names live in `parts.json` beside this file: every skill folder,
 every agent with the skills it preloads and the character count of its body,
 every rule file and every command. `manifest_from_plugin` builds that list from
@@ -78,6 +88,8 @@ SYSTEM_PROMPT = "Claude Code's system prompt"
 TOOL_DEFINITIONS = "tool definitions"
 NOTICES = "Claude Code notices"
 CAPTURE_WORKER = "capture-worker"
+GENERAL_PURPOSE = "general-purpose"
+UPPER_BOUND = " (upper bound)"
 PREFIX = "compass:"
 MANIFEST_PATH = Path(__file__).with_name("parts.json")
 
@@ -122,6 +134,16 @@ class Label(NamedTuple):
 
     group: str
     part: str
+
+
+class Link(NamedTuple):
+    """The shipped skill or agent behind the call that started a
+    general-purpose agent: `kind` is `skill` or `agent`, `name` the bare
+    shipped name, `exact` whether the link is certain."""
+
+    kind: str
+    name: str
+    exact: bool
 
 
 # ----- the shipped list
@@ -229,12 +251,69 @@ def agent_body_chars(agent_type: str,
 
 # ----- labelling
 
-def label(item: Item, manifest: Optional[Manifest] = None) -> Optional[Label]:
+def label(item: Item, manifest: Optional[Manifest] = None,
+          link: Optional[Link] = None) -> Optional[Label]:
     """The `Label` of an item, or `None` for a `hook_success` item, whose text
-    the model never sees. `manifest` replaces the shipped list."""
+    the model never sees. `manifest` replaces the shipped list. With a `link`,
+    an item that is not Compass text takes the part of the link."""
     if item.kind == "hook_success":
         return None
     listed = manifest if manifest is not None else load_manifest()
+    found = _own_label(item, listed)
+    if link is not None and found.group != GROUP_COMPASS:
+        return link_label(link)
+    return found
+
+
+def shipped_skill(name: str, manifest: Optional[Manifest] = None) -> Optional[str]:
+    """The bare name of a shipped skill, given with or without the `compass:`
+    prefix or a leading slash; `None` for any other name."""
+    listed = manifest if manifest is not None else load_manifest()
+    bare = _bare(name)
+    return bare if bare and bare in listed.get("skills", ()) else None
+
+
+def shipped_agent(name: str, manifest: Optional[Manifest] = None) -> Optional[str]:
+    """The bare name of a shipped agent or of the lesson-capture worker
+    (`CAPTURE_WORKER`), given with or without the `compass:` prefix; `None` for
+    any other name."""
+    listed = manifest if manifest is not None else load_manifest()
+    return _bare(name) if _is_compass_agent(name, listed) else None
+
+
+def link_to(kind: str, name: str, exact: bool,
+            manifest: Optional[Manifest] = None) -> Optional[Link]:
+    """A `Link` to the shipped skill (`kind` is `skill`) or agent (`agent`)
+    called `name`, or `None` when `kind` is neither or the name is not
+    shipped."""
+    if kind == "skill":
+        found = shipped_skill(name, manifest)
+    elif kind == "agent":
+        found = shipped_agent(name, manifest)
+    else:
+        found = None
+    return Link(kind, found, bool(exact)) if found else None
+
+
+def link_label(link: Link) -> Label:
+    """The part a link names: `general-purpose agents started by skill NAME`
+    (or `agent NAME`) in `GROUP_AGENTS` for a certain link, and
+    `general-purpose agents started under skill NAME (upper bound)` in
+    `GROUP_OTHER` for one that is not."""
+    if link.exact:
+        return Label(GROUP_AGENTS, "%s agents started by %s %s"
+                     % (GENERAL_PURPOSE, link.kind, link.name))
+    return Label(GROUP_OTHER, "%s agents started under %s %s%s"
+                 % (GENERAL_PURPOSE, link.kind, link.name, UPPER_BOUND))
+
+
+def is_upper_bound(part: str) -> bool:
+    """Whether a part name is the part of a link that is not certain."""
+    return part.startswith(GENERAL_PURPOSE + " agents started") \
+        and part.endswith(UPPER_BOUND)
+
+
+def _own_label(item: Item, listed: Manifest) -> Label:
     handler = _HANDLERS.get(item.kind)
     if handler is not None:
         found = handler(item, listed)
