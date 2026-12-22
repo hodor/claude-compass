@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 from tests.test_review_web import WebProject, serve_module, web_module  # noqa: E402
 from tests.test_review_web_edit_page import HARNESS, RECORD  # noqa: E402
-from tests.test_review_serve import http_request  # noqa: E402
+from tests.test_review_serve import NAVIGATION, http_request, post_call  # noqa: E402
 
 PAGE_A = "pageaaaaaa1"
 PAGE_B = "pagebbbbbb2"
@@ -72,7 +72,7 @@ class FakePage:
             move = json.loads(body)["move"]
             if move is not None:
                 # The move names the `go` route of the page's review; the bar it leads to is kept.
-                status, headers, _ = http_request(self.project.service.port, "GET", move)
+                status, headers, _ = http_request(self.project.service.port, "GET", move, headers=NAVIGATION)
                 move = headers["location"] if status == 303 else f"{status} {move}"
             self.answers.append(move)
             if move is not None and self.after_move == "vanish":
@@ -321,11 +321,11 @@ class Following(WebProject):
         """Adversarial where: a page of the browser can announce a review."""
         first = self.start(self.doc, self.page)["id"]
         port = self.service.port
-        status, _, _ = http_request(port, "POST", "/arrive", body={"secret": "wrong", "review": first})
+        status, _, _ = post_call(port, "w" * 43, "arrive", {"review": first})
         self.assertEqual(status, 403)
-        status, _, _ = http_request(port, "POST", "/arrive", body={"secret": self.secret(), "review": 5})
+        status, _, _ = post_call(port, self.secret(), "arrive", {"review": 5})
         self.assertEqual(status, 400)
-        status, _, _ = http_request(port, "POST", "/arrive", body={"secret": self.secret(), "review": "no-such"})
+        status, _, _ = post_call(port, self.secret(), "arrive", {"review": "no-such"})
         self.assertEqual(status, 404)
 
     def read_service_info(self):

@@ -4,8 +4,8 @@
                                      `ping NUL compass-review NUL <n>`; with no
                                      nonce there is no proof
     /r/<id>/<token>/waiting          ids and titles, no token of another review
-    /r/<id>/<token>?go=<other>       303 to the bar of `<other>`, for the holder
-                                     of the token of `<id>`
+    /r/<id>/<token>?go=<other>       303 to the bar of `<other>`, for a browser
+                                     that navigates with the token of `<id>`
     /r/<id>/<i>/<token>              a page that runs in an origin of its own,
                                      so its script holds no authority of the bar
     web.RELAY_SCRIPT                 the bar's side of a page's messages
@@ -38,7 +38,7 @@ import reviewlib  # noqa: E402
 import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
 from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
-from tests.test_review_serve import http_request  # noqa: E402
+from tests.test_review_serve import NAVIGATION, http_request  # noqa: E402
 from tests.test_review_waiting_list import Waiting  # noqa: E402
 
 NODE = shutil.which("node")
@@ -132,7 +132,7 @@ class Ping(Secure):
 
     def test_an_impostor_that_replays_a_recorded_proof_is_sent_no_secret(self):
         """Adversarial where: the program that takes the freed port replays
-        what the service said and `--stop` or an arrival hands it the secret."""
+        what the service said and is taken for it by `--stop` or an arrival."""
         secret = self.secret()
         _, _, recorded = self.ask(f"/ping?nonce={NONCE}")
         fixed = json.dumps({"service": "compass-review", "proof": hmac.new(
@@ -233,7 +233,7 @@ class Waits(Secure):
         self.assertEqual(move, self.build_bar_path(self.first, f"?go={fresh}"))
 
     def test_the_redirect_leads_to_the_bar_of_the_other_review(self):
-        status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={self.first}"))
+        status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={self.first}"), headers=NAVIGATION)
         self.assertEqual(status, 303)
         self.assertEqual(headers["location"], self.build_bar_path(self.first))
         self.assertEqual(headers["cache-control"], "no-store")
@@ -243,7 +243,7 @@ class Waits(Secure):
         for name, token in (("zeros", "0" * 64), ("the token of the target", self.token(self.first)),
                             ("a short one", self.token(self.third)[:63]), ("none", "")):
             with self.subTest(name):
-                status, headers, _ = self.ask(f"/r/{self.third}/{token}?go={self.first}")
+                status, headers, _ = self.ask(f"/r/{self.third}/{token}?go={self.first}", headers=NAVIGATION)
                 self.assertIn(status, (403, 404))
                 self.assertNotIn("location", headers)
 
@@ -254,7 +254,7 @@ class Waits(Secure):
         for name, target in (("unknown", "20200101T000000-zzzzzz"), ("closed", closed), ("a path", "..%2F..%2Fserve"),
                              ("a line break", "x%0D%0ASet-Cookie:%20a"), ("two parts", f"{self.first}%2Fx")):
             with self.subTest(name):
-                status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={target}"))
+                status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={target}"), headers=NAVIGATION)
                 self.assertEqual((status, headers.get("location")), (303, own))
                 self.assertNotIn("set-cookie", headers)
 
@@ -373,7 +373,8 @@ class Headers(Secure):
             "ping": self.ask("/ping"),
             "waiting": self.ask(self.build_bar_path(self.paged, "/waiting?after=0")),
             "state": self.ask(self.build_bar_path(self.paged, "/state")),
-            "go": self.ask(self.build_bar_path(self.paged, f"?go={self.first}")),
+            "go": self.ask(self.build_bar_path(self.paged, f"?go={self.first}"), headers=NAVIGATION),
+            "go refused": self.ask(self.build_bar_path(self.paged, f"?go={self.first}")),
             "refused": self.ask(f"/r/{self.paged}/{'0' * 64}"),
             "unknown": self.ask("/nothing"),
         }

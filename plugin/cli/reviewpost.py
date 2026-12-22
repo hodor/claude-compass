@@ -1,16 +1,18 @@
 """`compass review --reply` and `--progress`, handed to the project's running
 review service, which holds the review library loaded, so the command costs an
-interpreter and one round trip on the loopback. The module imports only what
+interpreter and two round trips on the loopback. The module imports only what
 the interpreter has built in.
 
 `send(args)` returns the command's exit code, or None when no service of the
 project proves it holds the secret: the command then does the work itself.
 
-The request is `POST /command` with the body `{"args": [...]}` and the header
-`X-Compass-Proof`, `prove(secret, "command", body)`; the secret itself is never
-sent. The answer is `<exit code>\\n<line for stderr>` with the same header over
-`"answer"`, the body asked and the answer's, so only a holder of the secret can
-report a write.
+The secret itself is never sent. `GET /ping?nonce=<n>` answers with a proof
+that the service holds it and with a one-time challenge. The request is `POST
+/command` with the body `{"args": [...]}`, the header `X-Compass-Challenge` and
+the header `X-Compass-Proof`, `prove_call(secret, "command", port, challenge,
+body)`. The answer is `<exit code>\\n<line for stderr>` with `X-Compass-Proof`
+over `"answer"`, the challenge, a NUL, the body asked and the answer's, so only
+a holder of the secret can report a write, and only for this call.
 """
 
 import os
@@ -24,8 +26,10 @@ except ImportError:
     from hashlib import sha256
 
 PROOF_HEADER = "X-Compass-Proof"
+CHALLENGE_HEADER = "X-Compass-Challenge"
 ANSWER_SECONDS = 60
 CONNECT_SECONDS = 1.0
+PING_SECONDS = 3.0
 
 
 def prove(secret, purpose, message):
@@ -36,6 +40,13 @@ def prove(secret, purpose, message):
     key = key.ljust(64, b"\0")
     inner = sha256(bytes(byte ^ 0x36 for byte in key) + purpose.encode("ascii") + b"\0" + message).digest()
     return sha256(bytes(byte ^ 0x5C for byte in key) + inner).hexdigest()
+
+
+def prove_call(secret, name, port, challenge, body):
+    """The proof of one `POST /<name>` to the service on `port`: it holds the
+    service's one-time `challenge` and the body, so it opens that call on that
+    service, once."""
+    return prove(secret, name, f"{port}\0{challenge}\0".encode("ascii") + body)
 
 
 def is_alive(pid):
@@ -116,6 +127,28 @@ def exchange(connection, request):
         answer += data
 
 
+def ask_challenge(port, secret):
+    """The one-time challenge of the service on `port`, once its `/ping` answer
+    proves it holds `secret`; else None."""
+    nonce = os.urandom(16).hex()
+    request = f"GET /ping?nonce={nonce} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+    connection = socket(AF_INET, SOCK_STREAM)
+    try:
+        connection.settimeout(CONNECT_SECONDS)
+        connection.connect(("127.0.0.1", port))
+        connection.settimeout(PING_SECONDS)
+        body = exchange(connection, request).partition(b"\r\n\r\n")[2]
+    except OSError:
+        return None
+    finally:
+        connection.close()
+    proof = prove(secret, "ping", b"compass-review\0" + nonce.encode("ascii"))
+    if f'"proof": "{proof}"'.encode("ascii") not in body:
+        return None
+    challenge = body.partition(b'"challenge": "')[2].partition(b'"')[0]
+    return challenge.decode("ascii") if challenge.isalnum() else None
+
+
 def send(args):
     if not takes(args):
         return None
@@ -123,10 +156,14 @@ def send(args):
     if service is None:
         return None
     port, secret = service
+    challenge = ask_challenge(port, secret)
+    if challenge is None:
+        return None
     body = ('{"args": [' + ", ".join(encode_basestring_ascii(word) for word in args) + "]}").encode("ascii")
     head = (f"POST /command HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
-            f"{PROOF_HEADER}: {prove(secret, 'command', body)}\r\n\r\n").encode("ascii")
+            f"{CHALLENGE_HEADER}: {challenge}\r\n"
+            f"{PROOF_HEADER}: {prove_call(secret, 'command', port, challenge, body)}\r\n\r\n").encode("ascii")
     connection = socket(AF_INET, SOCK_STREAM)
     try:
         connection.settimeout(CONNECT_SECONDS)
@@ -144,7 +181,7 @@ def send(args):
     finally:
         connection.close()
     headers, _, said = answer.partition(b"\r\n\r\n")
-    wanted = f"{PROOF_HEADER}: {prove(secret, 'answer', body + said)}".encode("ascii")
+    wanted = f"{PROOF_HEADER}: {prove(secret, 'answer', challenge.encode('ascii') + bytes(1) + body + said)}".encode("ascii")
     if wanted not in headers.split(b"\r\n"):
         return None
     code, _, message = said.decode("utf-8", "replace").partition("\n")

@@ -725,6 +725,7 @@ const SERVE_FILE = "serve.json";
 const REQUEST_SUFFIX = ".request.json";
 const REVIEW_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const PROBE_MS = 3000;
+const PING_BYTES = 4096;
 const COMPASS_FOLDER = ".compass/";
 
 function listedNames(dir, path, surface) {
@@ -784,15 +785,41 @@ function barAddress(service, id) {
   return `http://127.0.0.1:${service.port}/r/${id}/${token}`;
 }
 
-function serviceAnswers(service) {
+// Whether the program on the service's port proves it holds the project's
+// secret: its `/ping` answers a nonce made for this question with the
+// HMAC-SHA256 that only a holder of the secret can compute.
+function serviceProves(service) {
+  const nonce = require("crypto").randomBytes(32).toString("hex");
   return new Promise((resolve) => {
-    const request = require("http").get({ host: "127.0.0.1", port: service.port, path: "/ping", timeout: PROBE_MS }, (response) => {
-      response.resume();
-      resolve(true);
+    const request = require("http").get({ host: "127.0.0.1", port: service.port, path: `/ping?nonce=${nonce}`, timeout: PROBE_MS }, (response) => {
+      const chunks = [];
+      let length = 0;
+      response.on("data", (chunk) => {
+        length += chunk.length;
+        if (length > PING_BYTES) request.destroy();
+        else chunks.push(chunk);
+      });
+      response.on("end", () => resolve(length <= PING_BYTES && provesService(service, nonce, Buffer.concat(chunks).toString("utf8"))));
+      response.on("error", () => resolve(false));
+      response.on("close", () => resolve(false));
     });
     request.on("timeout", () => request.destroy());
     request.on("error", () => resolve(false));
   });
+}
+
+// Whether `text`, an answer of `/ping?nonce=<nonce>`, holds the service's proof.
+function provesService(service, nonce, text) {
+  let answer;
+  try {
+    answer = JSON.parse(text);
+  } catch (e) {
+    return false;
+  }
+  if (!answer || answer.service !== "compass-review" || typeof answer.proof !== "string") return false;
+  const expected = Buffer.from(require("crypto").createHmac("sha256", Buffer.from(service.secret, "utf8")).update(`ping\0compass-review\0${nonce}`, "utf8").digest("hex"), "utf8");
+  const given = Buffer.from(answer.proof, "utf8");
+  return given.length === expected.length && require("crypto").timingSafeEqual(given, expected);
 }
 
 async function openInBrowser(url) {
@@ -2544,7 +2571,7 @@ class CompassReview extends Plugin {
       if (id === null) continue;
       const serve = `${dir}/${SERVE_FILE}`;
       const service = (await adapter.exists(serve)) ? serviceOf(await adapter.read(serve)) : null;
-      if (service === null || !(await serviceAnswers(service))) {
+      if (service === null || !(await serviceProves(service))) {
         new Notice("Compass Review: the review service is not running");
         return;
       }

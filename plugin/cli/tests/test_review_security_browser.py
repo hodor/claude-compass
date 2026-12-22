@@ -126,6 +126,39 @@ def test_the_note_layer_reaches_the_service_through_the_bar(session):
     assert "human: Tall plants also shade the path." in out, out
 
 
+def send_other_review(session):
+    """A second review of the project, waiting beside the session's."""
+    session.project.build_page(rb.compost_cards())
+    session.project.commit_all("compost page")
+    return session.project.request_review((rb.COMPOST_RECORD_REL, rb.COMPOST_PAGE_REL))
+
+
+def test_the_waiting_list_link_moves_the_browser_to_the_other_review(session):
+    """Adversarial where: the browser's own navigation lacks the headers `?go`
+    asks for, and no link of a bar leads anywhere."""
+    other = send_other_review(session)
+    session.open_bar()
+    session.browser.eval("document.querySelector('.waiting-on-you a').click()")
+    session.browser.wait("location.pathname.indexOf('/r/%s/') === 0" % other, what="the other review's bar")
+
+
+def test_a_frame_sent_to_the_go_address_lands_on_the_other_bar(session):
+    other = send_other_review(session)
+    session.open_bar()
+    session.browser.eval("var f = document.createElement('iframe'); f.id = 'hop';"
+                         "f.src = location.pathname + '?go=%s'; document.body.appendChild(f); 1" % other)
+    session.browser.wait("document.getElementById('hop').contentWindow.location.pathname.indexOf('/r/%s/') === 0"
+                         % other, what="the frame on the other review's bar")
+
+
+def test_a_script_that_fetches_the_go_address_is_refused(session):
+    other = send_other_review(session)
+    session.open_bar()
+    status = session.browser.eval("fetch(location.pathname + '?go=%s', {redirect: 'manual'})"
+                                  ".then(function (r) { return r.status; })" % other)
+    assert status == 403, status
+
+
 def test_a_source_link_of_a_page_still_opens_a_tab(session, browser):
     """Adversarial where: the sandbox blocks popups, so the source links of a
     card do nothing."""

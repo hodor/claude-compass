@@ -86,7 +86,17 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        to the bar of `<id>`. Every
                                        link and move from one bar to another
                                        takes this route, so a bar holds no token
-                                       but its own.
+                                       but its own. Only a browser's navigation
+                                       of a window or a frame is answered
+                                       (`Sec-Fetch-Mode: navigate` with
+                                       `Sec-Fetch-Dest: document` or `iframe`);
+                                       every other request is answered 403 (one
+                                       of a browser that sends no such headers
+                                       too), so a program that holds one review's
+                                       token gets no other review's by asking
+                                       here. A local
+                                       program that writes those headers itself
+                                       runs as the user, which no token stops.
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -171,7 +181,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
     GET  /ping[?nonce=<n>]             `{"service"}`, and with a nonce of 16 to
                                        128 letters and digits `"proof"`, the
                                        `ping_proof` of it, which only a holder of
-                                       the secret can make.
+                                       the secret can make, and `"challenge"`, a
+                                       one-time value for one call.
     GET  /r/<id>/<token>/live?page=<page id>[&seen=<version>&at=<mark>]
                                        the request a review bar keeps open while its
                                        page is shown (`<page id>` is 8 to 40 letters
@@ -189,7 +200,7 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `LIVE_SECONDS`, is live. The route does not
                                        need the review's request file, so a page
                                        whose review was withdrawn stays live.
-    POST /arrive                       `{"secret", "review"}`: the review `review`
+    POST /arrive                       `{"review"}`: the review `review`
                                        opened. A live page whose review is closed or
                                        lists a document the new review lists (for a
                                        page to read, see `Service.leaves_for`) is given
@@ -198,7 +209,7 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        that took the address within
                                        `MOVE_WAIT_SECONDS`>, "here": <live pages
                                        already showing the review>}`.
-    POST /state                        `{"secret", "review"}`: the live parts of the
+    POST /state                        `{"review"}`: the live parts of the
                                        review `review` the service holds, answered
                                        `{"review", "live": {"agent", "connection",
                                        "page", "tab"}, "tabs": <bars showing the
@@ -209,13 +220,19 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        when `review` is not a string.
     POST /command                      `{"args"}`: the words of a `compass review --reply`
                                        or `--progress`, carried out here for the command
-                                       line (`reviewpost`), proved with the secret in the
-                                       `X-Compass-Proof` header in place of the secret.
+                                       line (`reviewpost`).
                                        Answered `<exit code>\n<line for stderr>` with the
                                        proof of the answer.
     GET /static/<digest>.<js|css>      a script or style of the review bar, kept by the
                                        browser (`ETag`, `immutable`).
-    POST /stop                         `{"secret"}` ends the service.
+    POST /stop                         `{}` ends the service.
+
+`/arrive`, `/state`, `/command` and `/stop` are the command line's own calls.
+The secret never crosses the socket: each call carries the `challenge` of a
+`/ping` in `X-Compass-Challenge` and `reviewpost.prove_call` of its name, the
+service's port, that challenge and its body in `X-Compass-Proof`. A challenge
+opens one call within `CHALLENGE_SECONDS` on the service that handed it out, so
+a recorded call opens nothing. A call without such a proof is answered 403.
 
 A review that is a page to read (`reviewlib.is_read_only`) is served without the note
 layer: its pages carry the review state list, the character and one script that draws the
@@ -310,6 +327,7 @@ LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
 PROBE_SECONDS = 3
+CHALLENGE_SECONDS = 30
 LIVE_SECONDS = 3
 # A `live` request is held until there is news; a number of seconds bounds it.
 HOLD_SECONDS = None
@@ -1283,15 +1301,26 @@ class Handler:
             if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
                 raise Refusal(400, "a nonce is 16 to 128 letters and digits")
             body["proof"] = ping_proof(service.secret, nonces[0])
+            body["challenge"] = service.challenges.issue()
         self.answer(200, body)
 
     def take_go(self, service, review_id, target):
         """Send the holder of one review's token on to the bar of another, so a
         list of reviews names them and holds none of their tokens. A link to a
-        review it does not lead to brings the holder back to their own bar."""
+        review it does not lead to brings the holder back to their own bar.
+        Only a browser's navigation is told the address."""
+        if not self.is_navigation():
+            raise Refusal(403, "this address answers a browser's navigation only")
         if not _ID.fullmatch(target) or not service.leads_to(review_id, target):
             target = review_id
         self.answer(303, b"", "text/plain", [("Location", service.bar_address(target))])
+
+    def is_navigation(self):
+        """Whether a browser says this request moves a window or a frame to the
+        address. A script's request cannot say so: a browser sets these headers
+        itself."""
+        return (self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") in ("document", "iframe"))
 
     def document_index(self, request, text):
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -1302,15 +1331,33 @@ class Handler:
             raise Refusal(404, "the review has no such page")
         return index
 
-    def read_secret_body(self, service):
-        """The JSON object of a small body that carries the service's secret."""
+    def check_call(self, service, name, body):
+        """The challenge of the `POST /<name>` that carries `body`, once its
+        headers prove that a holder of the secret sent it to this service; the
+        challenge is spent. A Refusal 403 otherwise."""
+        challenge = self.headers.get(reviewpost.CHALLENGE_HEADER) or ""
+        given = (self.headers.get(reviewpost.PROOF_HEADER) or "").encode("utf-8", "surrogateescape")
+        if not (_NONCE.fullmatch(challenge)
+                and hmac.compare_digest(given, reviewpost.prove_call(
+                    service.secret, name, service.port, challenge, body).encode("ascii"))
+                and service.challenges.spend(challenge)):
+            raise Refusal(403, "a proof of the secret is needed")
+        return challenge
+
+    def read_call(self, service, name):
+        """The JSON object of the small body of a `POST /<name>` that
+        `check_call` accepts."""
         try:
-            body = json.loads(self.read_body(STOP_BODY).decode("utf-8"))
-        except (Refusal, ValueError, UnicodeDecodeError):
-            raise Refusal(403, "the secret is needed")
-        given = body.get("secret") if isinstance(body, dict) else None
-        if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
-            raise Refusal(403, "the secret is needed")
+            data = self.read_body(STOP_BODY)
+        except Refusal:
+            raise Refusal(403, "a proof of the secret is needed")
+        self.check_call(service, name, data)
+        try:
+            body = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            raise Refusal(400, "the body is a JSON object")
         return body
 
     def serve_asset(self, service, name):
@@ -1329,11 +1376,9 @@ class Handler:
 
     def take_command(self, service):
         """Carry out the `review --reply` or `--progress` a command line hands
-        over (`reviewpost`): the body proved with the secret, the answer too."""
+        over (`reviewpost`): the call proved with the secret, the answer too."""
         body = self.read_body(MAX_BODY)
-        given = (self.headers.get(reviewpost.PROOF_HEADER) or "").encode("utf-8")
-        if not hmac.compare_digest(given, reviewpost.prove(service.secret, "command", body).encode("ascii")):
-            raise Refusal(403, "the secret is needed")
+        challenge = self.check_call(service, "command", body)
         try:
             args = json.loads(body.decode("utf-8"))["args"]
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
@@ -1343,24 +1388,24 @@ class Handler:
         usage.record("review", service.vault)
         refused = reviewlib.notes_command(service.vault, args[1], note_action(args))
         said = ("0\n" if refused is None else f"1\ncompass review: {refused}\n").encode("utf-8", "surrogatepass")
-        proof = reviewpost.prove(service.secret, "answer", body + said)
+        proof = reviewpost.prove(service.secret, "answer", challenge.encode("ascii") + bytes(1) + body + said)
         self.connection.write(response_head(200, [("Content-Type", "text/plain"), ("Content-Length", len(said)),
                                                   (reviewpost.PROOF_HEADER, proof)]) + said)
 
     def stop_service(self):
         service = self.service
-        self.read_secret_body(service)
+        self.read_call(service, "stop")
         self.answer(200, {"stopping": True})
         threading.Thread(target=service.stop, daemon=True).start()
 
     def take_arrival(self, service):
-        review_id = self.read_secret_body(service).get("review")
+        review_id = self.read_call(service, "arrive").get("review")
         if not isinstance(review_id, str):
             raise Refusal(400, "the review is an id")
         ArrivalRequest(service, self.connection, service.begin_arrival(review_id)).open()
 
     def take_state_request(self, service):
-        review_id = self.read_secret_body(service).get("review")
+        review_id = self.read_call(service, "state").get("review")
         if not isinstance(review_id, str):
             raise Refusal(400, "the review is an id")
         self.answer(200, service.read_live_state(review_id))
@@ -2101,6 +2146,40 @@ class Hub:
         self.arrivals.discard(held)
 
 
+class Challenges:
+    """The one-time values a service hands out in its `/ping` answers, each
+    for one call. A challenge holds its deadline and a signature under a key of
+    this service alone, so handing one out keeps nothing, and a caller who only
+    pings can neither fill the service nor push out another caller's challenge.
+    `spent` is `{challenge: deadline}` of those used and still in time."""
+
+    def __init__(self):
+        self.key = secrets.token_bytes(32)
+        self.lock = threading.Lock()
+        self.spent = {}
+
+    def sign(self, head):
+        return hmac.new(self.key, head.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+
+    def issue(self):
+        head = f"{secrets.token_hex(16)}{round((time.monotonic() + CHALLENGE_SECONDS) * 1000):016x}"
+        return head + self.sign(head)
+
+    def spend(self, challenge):
+        """Whether this service handed out `challenge`, a word of ascii letters
+        and digits, it is in time and is not spent; it is spent now."""
+        head, signature = challenge[:-32], challenge[-32:]
+        if len(head) != 48 or not hmac.compare_digest(signature.encode("ascii"), self.sign(head).encode("ascii")):
+            return False
+        deadline, now = int(head[32:], 16) / 1000, time.monotonic()
+        with self.lock:
+            self.spent = {used: until for used, until in self.spent.items() if until >= now}
+            if deadline < now or challenge in self.spent:
+                return False
+            self.spent[challenge] = deadline
+        return True
+
+
 class Service:
     """One project's note service. `port` is the first port tried."""
 
@@ -2110,6 +2189,7 @@ class Service:
         self.idle_seconds = idle_seconds
         held = read_info(self.vault)
         self.secret = held["secret"] if held else secrets.token_urlsafe(32)
+        self.challenges = Challenges()
         self.halted = threading.Event()
         # `{name: bytes}` of the scripts and styles the bars it drew load.
         self.assets = {}
@@ -3147,6 +3227,13 @@ def hold_start_lock(compass_vault):
 
 def probe_service(info):
     """Whether the service `info` names answers and proves it holds the secret."""
+    return ask_service_challenge(info) is not None
+
+
+def ask_service_challenge(info):
+    """The one-time challenge the service `info` names hands out with its proof
+    that it holds the secret: None when it does not prove that, "" when it does
+    and hands out no challenge."""
     import http.client
 
     nonce = secrets.token_hex(32)
@@ -3156,13 +3243,51 @@ def probe_service(info):
         response = connection.getresponse()
         body = json.loads(response.read())
     except (OSError, ValueError, http.client.HTTPException):
-        return False
+        return None
     finally:
         connection.close()
     proof = ping_proof(info["secret"], nonce)
-    return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
-            and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
-                                                                              proof.encode("utf-8")))
+    if not (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
+            and isinstance(body.get("proof"), str)
+            and hmac.compare_digest(body["proof"].encode("utf-8"), proof.encode("utf-8"))):
+        return None
+    challenge = body.get("challenge")
+    return challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
+
+
+def post_call(info, name, fields, challenge, timeout):
+    """`(status, body)` of the `POST /<name>` of `fields` to the service `info`
+    names, proved over `challenge`; None when the service does not answer."""
+    import http.client
+
+    body = json.dumps(fields).encode("utf-8")
+    headers = {"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json",
+               reviewpost.CHALLENGE_HEADER: challenge,
+               reviewpost.PROOF_HEADER: reviewpost.prove_call(info["secret"], name, info["port"], challenge, body)}
+    connection = http.client.HTTPConnection(HOST, info["port"], timeout=timeout)
+    try:
+        connection.request("POST", f"/{name}", body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def read_call_answer(info, name, fields, timeout):
+    """The JSON object the service `info` names answers the call `name` with, or
+    None when it does not prove it holds the secret, does not answer or
+    refuses."""
+    challenge = ask_service_challenge(info)
+    answered = post_call(info, name, fields, challenge, timeout) if challenge else None
+    if answered is None or answered[0] != 200:
+        return None
+    try:
+        answer = json.loads(answered[1])
+    except ValueError:
+        return None
+    return answer if isinstance(answer, dict) else None
 
 
 def rotate_log(path, added):
@@ -3405,19 +3530,8 @@ def arrive(info, review_id):
     """How many live pages of the service `info` names took the address of the
     open review `review_id` or already show it; 0 when none did or the service
     does not answer."""
-    import http.client
-
-    connection = http.client.HTTPConnection(HOST, info["port"], timeout=MOVE_WAIT_SECONDS + PROBE_SECONDS)
-    try:
-        connection.request("POST", "/arrive", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
-                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
-        response = connection.getresponse()
-        answer = json.loads(response.read())
-    except (OSError, ValueError, http.client.HTTPException):
-        return 0
-    finally:
-        connection.close()
-    if response.status != 200 or not isinstance(answer, dict):
+    answer = read_call_answer(info, "arrive", {"review": review_id}, MOVE_WAIT_SECONDS + PROBE_SECONDS)
+    if answer is None:
         return 0
     return sum(n for n in (answer.get("moved"), answer.get("here")) if type(n) is int)
 
@@ -3426,41 +3540,23 @@ def request_state(info, review_id):
     """The answer of the service `info` names to a state request for review
     `review_id`, `{"review", "live", "tabs", "pages"}`, or None when the service
     does not answer or refuses."""
-    import http.client
-
-    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
-    try:
-        connection.request("POST", "/state", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
-                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
-        response = connection.getresponse()
-        answer = json.loads(response.read())
-    except (OSError, ValueError, http.client.HTTPException):
-        return None
-    finally:
-        connection.close()
-    return answer if response.status == 200 and isinstance(answer, dict) else None
+    return read_call_answer(info, "state", {"review": review_id}, PROBE_SECONDS)
 
 
 def stop_running(compass_vault):
-    """`compass review --serve --stop`: end the project's service by posting
-    its secret to `/stop`, once the service has proved it holds that secret."""
+    """`compass review --serve --stop`: end the project's service by a proved
+    call to `/stop`, once the service has proved it holds the secret."""
     info = read_info(compass_vault)
-    if info is None or not probe_service(info):
+    challenge = None if info is None else ask_service_challenge(info)
+    if challenge == "":
+        sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
+                         f"end process {info['pid']} to stop it\n")
+        return 1
+    answered = None if challenge is None else post_call(info, "stop", {}, challenge, PROBE_SECONDS)
+    if answered is None:
         print("no review service is running")
         return 0
-    import http.client
-
-    connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
-    try:
-        connection.request("POST", "/stop", body=json.dumps({"secret": info["secret"]}).encode("utf-8"),
-                           headers={"Origin": f"http://{HOST}:{info['port']}", "Content-Type": "application/json"})
-        status = connection.getresponse().status
-    except (OSError, http.client.HTTPException):
-        print("no review service is running")
-        return 0
-    finally:
-        connection.close()
-    if status != 200:
+    if answered[0] != 200:
         sys.stderr.write(f"compass review: the program on port {info['port']} did not accept this project's secret\n")
         return 1
     deadline = time.monotonic() + STOP_SECONDS
