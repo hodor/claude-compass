@@ -312,7 +312,10 @@ def main(argv=None):
                         for r in range(1, args.runs + 1)] for c in contents}
     (work / "results" / "stills.json").write_text(json.dumps(
         {"tokens": still_tokens, "runs": {f"{c}-r{r}": v for (c, r), v in stills.items()}}, indent=2), encoding="utf-8")
-    writing = {name: {c: [None] * args.runs for c in contents} for name in candidates}
+    writing_file = work / "results" / "writing.json"
+    writing = json.loads(read_text(writing_file)) if writing_file.exists() else {}
+    for name in candidates:
+        writing[name] = {c: [None] * args.runs for c in contents}
     with ThreadPoolExecutor(args.workers) as pool:
         jobs = []
         for name in candidates:
@@ -325,7 +328,7 @@ def main(argv=None):
             writing[name][c][r - 1] = future.result()
             print(f"{name} {c} r{r}: built={writing[name][c][r - 1]['built']} "
                   f"rounds={len(writing[name][c][r - 1]['rounds'])}", flush=True)
-    (work / "results" / "writing.json").write_text(json.dumps(writing, indent=2), encoding="utf-8")
+    writing_file.write_text(json.dumps(writing, indent=2), encoding="utf-8")
     return 0
 
 

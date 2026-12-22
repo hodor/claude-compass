@@ -50,6 +50,20 @@ async function shoot(page) {
 
 const same = (a, b) => Buffer.compare(a, b) === 0;
 
+// Waits until two screenshots 700 ms apart are the same: the animation has reached its last step.
+// Returns the settled screenshot and the seconds it took, or null when it never settles in 25 s.
+async function settle(page, limitMs = 25000) {
+  const started = Date.now();
+  let previous = await shoot(page);
+  while (Date.now() - started < limitMs) {
+    await page.waitForTimeout(700);
+    const current = await shoot(page);
+    if (same(previous, current)) return { shot: current, seconds: (Date.now() - started) / 1000 };
+    previous = current;
+  }
+  return null;
+}
+
 function startServer(html, store) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((request, response) => {
@@ -142,14 +156,16 @@ async function measureHost(browser, host, seconds) {
     const stillFrozen = await shoot(page);
     result.pauses = same(frozen, stillFrozen) && !same(first, frozen);
     await page.click("#motion-play");
-    await page.waitForTimeout(Math.round((seconds + 1.5) * 1000));
-    endShot = await shoot(page);
-    await page.click("#motion-replay");
-    await page.waitForTimeout(300);
-    const restarted = await shoot(page);
-    await page.waitForTimeout(Math.round((seconds + 1.5) * 1000));
-    const endAgain = await shoot(page);
-    result.replays = !same(endShot, restarted) && same(endShot, endAgain);
+    const ended = await settle(page);
+    endShot = ended ? ended.shot : null;
+    result.seconds_to_last_step = ended ? Math.round(ended.seconds * 10) / 10 : null;
+    if (endShot) {
+      await page.click("#motion-replay");
+      await page.waitForTimeout(300);
+      const restarted = await shoot(page);
+      const again = await settle(page);
+      result.replays = !same(endShot, restarted) && !!again && same(endShot, again.shot);
+    }
   }
   await context.close();
   if (result.opens && endShot) {
@@ -203,7 +219,7 @@ async function measureNote(browser, url, base, stored, contentId, seconds) {
     const saved = stored.filter((m) => m.type === "notes").flatMap((m) => m.notes);
     note.saves = saved.some((n) => n.anchor && n.anchor.card_id === cardId);
     await page.click("#motion-play");
-    await page.waitForTimeout(Math.round((seconds + 1) * 1000));
+    await settle(page);
     await page.click("#motion-replay");
     await page.waitForTimeout(600);
     const during = await markBox(page);
@@ -231,7 +247,7 @@ async function measureMovingElement(browser, url, base, stored, seconds) {
     const ids = await page.evaluate(() => [...document.querySelectorAll("#compass-motion-root [id^='m-']")].map((e) => e.id));
     if (!ids.length) return null;
     await page.click("#motion-play");
-    await page.waitForTimeout(Math.round((seconds + 1) * 1000));
+    await settle(page);
     const target = ids[0];
     const element = page.locator(`#${target}`);
     const here = await element.boundingBox();
