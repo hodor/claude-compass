@@ -4,7 +4,9 @@ the repair stop rule.
 An engine is a candidate that plays an animation written as code inside one
 page opened from disk. A measurement record per engine holds:
 
-- `engine`, `license`, `open_source` and `editor_only` (true when the
+- `engine`, `kind` ("engine" for a script that plays in the page, "rendered" for the video
+  baseline, which is judged by the same rule but never picked), `license`, `open_source` and
+  `editor_only` (true when the
   animation can only be made in an editor app);
 - `hosts`: for each host, "file" (the page opened from disk) and "served"
   (the page served from 127.0.0.1), and for each content, `opens`,
@@ -157,6 +159,10 @@ def pick_answer(records):
     animation (a tie goes to the name first alphabetically), the cap for small
     flow animations, and the repair cost; or, when no engine passes, a text
     saying rendered video carries motion while the engine path waits."""
+    rendered = [record for record in records if record.get("kind") == "rendered"]
+    records = [record for record in records if record.get("kind") != "rendered"]
+    baseline = [{"engine": record["engine"], "passes": judge_engine(record)["passes"],
+                 "tokens_per_animation": tokens_per_animation(record)} for record in rendered]
     judged = [(record, judge_engine(record)) for record in records]
     passing = sorted(
         ((tokens_per_animation(record), record["engine"], record) for record, result in judged if result["passes"]),
@@ -164,12 +170,12 @@ def pick_answer(records):
     failing = [result["engine"] for _, result in judged if not result["passes"]]
     rows = [{"engine": name, "tokens_per_animation": tokens} for tokens, name, _ in passing]
     if not passing:
-        return {"engine": None, "passing": [], "failing": failing,
+        return {"engine": None, "passing": [], "failing": failing, "rendered_baseline": baseline,
                 "text": "No engine passed the rule, so rendered video carries motion in the first release "
                         "while the engine path waits."}
     tokens, name, record = passing[0]
     return {"engine": name, "tokens_per_animation": tokens, "small_flow_cap": small_flow_cap(record),
-            "repair": repair_cost(record), "passing": rows, "failing": failing,
+            "repair": repair_cost(record), "passing": rows, "failing": failing, "rendered_baseline": baseline,
             "text": f"{name} passes with the fewest tokens per animation ({tokens})."}
 
 

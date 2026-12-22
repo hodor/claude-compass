@@ -47,7 +47,7 @@ def run_probe(work, page, host, content_id, served=None):
 
 def record_for(work, name, writing, stills, licences):
     meta = build_pages.load_candidate(name)
-    record = {"engine": name, "name": meta["name"], "license": (licences.get(name) or {}).get("license"),
+    record = {"engine": name, "kind": "rendered" if meta["kind"] == "video" else "engine", "name": meta["name"], "license": (licences.get(name) or {}).get("license"),
               "licence_detail": licences.get(name), "open_source": meta["open_source"],
               "editor_only": meta["editor_only"], "hosts": {"file": {}, "served": {}}, "note": {}, "writing": {},
               "still_tokens": stills, "pages": {}}

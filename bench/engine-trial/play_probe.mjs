@@ -2,6 +2,8 @@
 //
 //   node play_probe.mjs --work <folder> --check <page.html>
 //       load the page headless, wait for the animation to register, print {registered, errors}
+//   node play_probe.mjs --work <folder> --shots <page.html> --out <prefix>
+//       play the page and write <prefix>-first.png, <prefix>-mid.png and <prefix>-last.png of the animation
 //   node play_probe.mjs --work <folder> --page <page.html> --host file|served --content <id>
 //                       [--served <page.served.html>] [--seconds <animation length>] [--out <file.json>]
 //       measure the page in one host and print the result as JSON
@@ -20,7 +22,7 @@ import { pathToFileURL } from "node:url";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) =>
   value.startsWith("--") ? [...pairs, [value.slice(2), all[index + 1] && !all[index + 1].startsWith("--") ? all[index + 1] : "true"]] : pairs, []));
-if (!args.work || !(args.check || args.page)) {
+if (!args.work || !(args.check || args.page || args.shots)) {
   console.error("usage: node play_probe.mjs --work <folder> (--check <page> | --page <page> --host file|served --content <id>)");
   process.exit(2);
 }
@@ -49,6 +51,18 @@ async function shoot(page) {
 }
 
 const same = (a, b) => Buffer.compare(a, b) === 0;
+
+// Polls the animation every 150 ms for up to 4 s and returns the first screenshot that differs from
+// `base`, or null when the picture never changes (a step may hold still for a second before it moves).
+async function waitForChange(page, base, limitMs = 4000) {
+  const started = Date.now();
+  while (Date.now() - started < limitMs) {
+    await page.waitForTimeout(150);
+    const current = await shoot(page);
+    if (!same(base, current)) return current;
+  }
+  return null;
+}
 
 // Waits until two screenshots 700 ms apart are the same: the animation has reached its last step.
 // Returns the settled screenshot and the seconds it took, or null when it never settles in 25 s.
@@ -104,6 +118,28 @@ async function checkMode() {
   console.log(JSON.stringify({ registered: state.registered, errors: state.errors }));
 }
 
+async function shotsMode() {
+  const browser = await launch();
+  const { context, page } = await openPage(browser, pathToFileURL(path.resolve(args.shots)).href, false, [], null);
+  const state = await waitRegistered(page);
+  if (state.registered) {
+    await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
+    const clip = await page.locator("#compass-motion-root").boundingBox();
+    const write = async (name) => fs.writeFileSync(`${args.out}-${name}.png`, await page.screenshot({ clip }));
+    await write("first");
+    await page.click("#motion-play");
+    await page.waitForTimeout(2200);
+    await write("mid");
+    const ended = await settle(page);
+    await write("last");
+    console.log(JSON.stringify({ registered: true, seconds_to_last_step: ended ? ended.seconds : null }));
+  } else {
+    console.log(JSON.stringify({ registered: false, errors: state.errors }));
+  }
+  await context.close();
+  await browser.close();
+}
+
 async function openPage(browser, url, reduced, requests, base) {
   const context = await browser.newContext({ viewport: { width: 1300, height: 1000 }, reducedMotion: reduced ? "reduce" : "no-preference" });
   const page = await context.newPage();
@@ -146,15 +182,14 @@ async function measureHost(browser, host, seconds) {
     await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
     const first = await shoot(page);
     await page.click("#motion-play");
-    await page.waitForTimeout(700);
-    const moving = await shoot(page);
-    result.plays = !same(first, moving);
+    const moving = await waitForChange(page, first);
+    result.plays = moving !== null;
     await page.click("#motion-pause");
     await page.waitForTimeout(80);
     const frozen = await shoot(page);
     await page.waitForTimeout(700);
     const stillFrozen = await shoot(page);
-    result.pauses = same(frozen, stillFrozen) && !same(first, frozen);
+    result.pauses = moving !== null && same(frozen, stillFrozen) && !same(first, frozen);
     await page.click("#motion-play");
     const ended = await settle(page);
     endShot = ended ? ended.shot : null;
@@ -281,4 +316,4 @@ async function measureMode() {
   if (args.out) fs.writeFileSync(path.resolve(args.out), text); else console.log(text);
 }
 
-if (args.check) await checkMode(); else await measureMode();
+if (args.check) await checkMode(); else if (args.shots) await shotsMode(); else await measureMode();

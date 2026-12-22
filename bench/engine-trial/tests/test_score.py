@@ -239,3 +239,18 @@ def test_repair_cost_is_empty_when_nothing_needed_repair():
 def test_the_pass_rule_text_is_part_of_the_module_so_it_is_fixed_before_any_run():
     assert "no network request" in score.PASS_RULE
     assert "licence" in score.PASS_RULE
+
+
+def test_a_rendered_baseline_is_judged_but_never_picked_as_the_engine():
+    video = engine("manim", tokens=100, kind="rendered")
+    script = engine("theatre", tokens=5000)
+    answer = score.pick_answer([video, script])
+    assert answer["engine"] == "theatre"
+    assert [row["engine"] for row in answer["passing"]] == ["theatre"]
+    assert answer["rendered_baseline"] == [{"engine": "manim", "passes": True, "tokens_per_animation": 100}]
+
+
+def test_when_only_the_rendered_baseline_passes_no_engine_is_picked():
+    answer = score.pick_answer([engine("manim", kind="rendered"), engine("waapi", editor_only=True)])
+    assert answer["engine"] is None
+    assert answer["rendered_baseline"][0]["passes"] is True
