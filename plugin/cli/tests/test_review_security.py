@@ -196,5 +196,41 @@ class Ping(Secure):
         self.assertEqual(status, 403)
 
 
+class Permissions(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.vault = self.base / ".compass"
+        self.info = {"port": 12345, "pid": 1, "secret": "s" * 43}
+
+    def assert_owner_only(self):
+        path = reviewserve.info_path(self.vault)
+        self.assertEqual(reviewserve.read_info(self.vault), self.info)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            return
+        listed = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True,
+                                creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        entries = [line.replace(str(path), "").strip() for line in listed.splitlines()]
+        entries = [line for line in entries if ":(" in line]
+        self.assertEqual(len(entries), 1, listed)
+        self.assertEqual(entries[0].split(":(")[0].split("\\")[-1].lower(), getpass.getuser().lower(), listed)
+        self.assertNotIn("(I)", entries[0])
+
+    def test_serve_json_is_for_its_owner_alone(self):
+        reviewserve.write_info(self.vault, self.info)
+        self.assert_owner_only()
+
+    def test_a_file_others_could_read_is_replaced_by_a_private_one(self):
+        path = reviewserve.info_path(self.vault)
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+        if sys.platform != "win32":
+            path.chmod(0o666)
+        reviewserve.write_info(self.vault, self.info)
+        self.assert_owner_only()
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["serve.json"])
+
+
 if __name__ == "__main__":
     unittest.main()
