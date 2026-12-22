@@ -58,6 +58,7 @@ CATALOG_FIELDS = ("status", "category", "area", "tags", "score", "summary",
 
 SKIPPED_VAULT_DIRS = ("archive", "tmp")
 ZERO_SHA = "0" * 40
+IDEA_TYPE = "idea"
 
 _REF = re.compile(
     r"(?P<path>[\w.\-/@+]+):(?P<spec>\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)"
@@ -692,9 +693,10 @@ def _summary_span(lines):
 
 
 def _read_target(vault, rel, cache):
-    """`(summary or None, span or None)` for a vault-relative document."""
+    """`(summary or None, span or None, type or None)` for a vault-relative
+    document."""
     if rel not in cache:
-        summary, span = None, None
+        summary, span, kind = None, None, None
         try:
             text = vaultlib.read_vault_text(vault / rel)
             with open(vault / rel, "rb") as handle:
@@ -703,11 +705,12 @@ def _read_target(vault, rel, cache):
             text = None
         if text is not None:
             data, _error = vaultlib.parse_frontmatter_text(text)
+            kind = data.get("type")
             value = data.get("summary")
             if isinstance(value, str) and value.strip():
                 summary = value
                 span = _summary_span(_index_lines(raw))
-        cache[rel] = (summary, span)
+        cache[rel] = (summary, span, kind)
     return cache[rel]
 
 
@@ -782,7 +785,9 @@ def scan_index_lines(repo_root, vault_dir):
     against the `summary` of the document its leading wikilink resolves to. Returns records sorted by
     (file, line): `index-drift` (description differs, with `newer` naming the
     side whose last change is later), `no-summary`, `unresolved-link` and
-    `ambiguous-link`. A line that agrees with its target yields no record.
+    `ambiguous-link`. A line that agrees with its target yields no record. An
+    idea document (`type: idea`) carries `words`, not `summary`, so a line over
+    one is never `no-summary`.
     """
     repo = os.fspath(repo_root)
     vault = Path(os.path.abspath(vault_dir))
@@ -816,10 +821,11 @@ def scan_index_lines(repo_root, vault_dir):
                 records.append(_text_record(rel, number, "ambiguous-link", old=desc))
                 continue
             target = _repo_rel(repo, vault / resolved[0])
-            summary, span = _read_target(vault, resolved[0], targets)
+            summary, span, kind = _read_target(vault, resolved[0], targets)
             if summary is None:
-                records.append(_text_record(
-                    rel, number, "no-summary", target, desc))
+                if kind != IDEA_TYPE:
+                    records.append(_text_record(
+                        rel, number, "no-summary", target, desc))
             elif summary != desc:
                 record = _text_record(
                     rel, number, "index-drift", target, desc, summary)

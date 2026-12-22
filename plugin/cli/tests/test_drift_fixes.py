@@ -142,5 +142,44 @@ class HookApplyTests(unittest.TestCase):
         self.assertIn("`src/a.py:5`", dirty.read_text("utf-8"))
 
 
+class IdeaIndexLineTests(unittest.TestCase):
+    def index_repo(self, doc_type, with_summary=False):
+        repo = new_repo(self)
+        head = ["---", "title: \"t\"", f"type: {doc_type}", "status: new"]
+        if doc_type == "idea":
+            head.append('words: "his sentence"')
+        if with_summary:
+            head.append('summary: "what it holds"')
+        write(repo, ".compass/ideas/IDEA-001-x.md", head + ["---", "", "body"])
+        write(repo, ".compass/ideas/index.md", [
+            "---", 'title: "ideas"', "type: domain", "status: active",
+            'summary: "ideas"', "---", "",
+            '- [[IDEA-001-x]] - new - "his sentence"',
+        ])
+        commit(repo, "ideas")
+        return repo
+
+    def test_idea_index_line_is_not_reported_as_no_summary(self):
+        """Adversarial where: an idea document has `words`, never `summary`,
+        so an index line over it reads as a missing summary."""
+        repo = self.index_repo("idea")
+        found = driftlib.scan_index_lines(repo, repo / ".compass")
+        self.assertEqual(classes(found), [])
+
+    def test_a_document_that_is_not_an_idea_still_reports_no_summary(self):
+        """Adversarial where: the idea exemption widens to every document
+        lacking a summary."""
+        repo = self.index_repo("spec")
+        found = driftlib.scan_index_lines(repo, repo / ".compass")
+        self.assertEqual(classes(found), ["no-summary"])
+
+    def test_idea_with_a_summary_is_still_compared(self):
+        """Adversarial where: the idea exemption skips the drift comparison
+        for an idea that does carry a summary."""
+        repo = self.index_repo("idea", with_summary=True)
+        found = driftlib.scan_index_lines(repo, repo / ".compass")
+        self.assertEqual(classes(found), ["index-drift"])
+
+
 if __name__ == "__main__":
     unittest.main()
