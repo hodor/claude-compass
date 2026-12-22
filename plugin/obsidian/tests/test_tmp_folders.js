@@ -8,6 +8,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const { makeTempDir, removeTree } = require("./tmp_folders.js");
@@ -61,29 +62,20 @@ test("a script that throws still removes its folders", () => {
   assert.deepEqual(fs.readdirSync(base), []);
 });
 
-test("the default base is the project temp folder", () => {
+test("the default base lies beside the outermost work tree", () => {
   const env = { ...process.env };
   delete env.COMPASS_TEST_TMP;
   delete env.COMPASS_TEST_RUN_TMP;
-  delete env.GIT_CEILING_DIRECTORIES;
-  const script = `const made = require(${JSON.stringify(HELPER)}).makeTempDir("x-");`
-    + "process.stdout.write(JSON.stringify([made, process.env.GIT_CEILING_DIRECTORIES]))";
+  const script = `process.stdout.write(require(${JSON.stringify(HELPER)}).makeTempDir("x-"))`;
   const done = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
   assert.equal(done.status, 0, done.stderr);
-  const [made, ceiling] = JSON.parse(done.stdout);
-  const base = path.resolve(__dirname, "..", "..", "..", ".tmp-tests");
-  assert.equal(path.relative(base, made).startsWith(".."), false, made);
-  assert.equal(ceiling, base);
-});
-
-test("a project temp base is kept out of git", () => {
-  const base = path.join(makeTempDir("project-"), ".tmp-tests");
-  const env = { ...process.env, COMPASS_TEST_TMP: base };
-  delete env.COMPASS_TEST_RUN_TMP;
-  const done = spawnSync(process.execPath, ["-e", `require(${JSON.stringify(HELPER)})`], { env, encoding: "utf8" });
-  assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(fs.readdirSync(base), [".gitignore"]);
-  assert.equal(fs.readFileSync(path.join(base, ".gitignore"), "utf8"), "*\n");
+  let outermost = path.resolve(__dirname, "..", "..", "..");
+  for (let folder = path.dirname(outermost); folder !== path.dirname(folder) && folder !== os.homedir();
+    folder = path.dirname(folder)) {
+    if (fs.existsSync(path.join(folder, ".git"))) outermost = folder;
+  }
+  const base = path.join(path.dirname(outermost), ".compass-test-runs", path.basename(outermost));
+  assert.equal(path.dirname(path.dirname(done.stdout)), base);
 });
 
 test("removeTree removes a tree of read-only files", () => {
