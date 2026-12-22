@@ -943,3 +943,124 @@ def test_the_command_list_names_all_three_views(capsys):
     assert "usage trial" in listed
     assert "usage tokens" in listed
     assert "commands you have not run" in listed
+
+
+# ----- a state change that stops part way
+
+
+def fail_to_write(*args, **kwargs):
+    raise OSError("the disk is full")
+
+
+@pytest.mark.parametrize("stopped", [
+    "cleaned at once", "the folder is in use", "no cleanup ran",
+    "no cleanup ran and the folder was deleted by hand",
+    "git was killed while it added the folder"])
+def test_a_preparation_that_never_opens_the_run_does_not_block_next(
+        world, monkeypatch, stopped):
+    """Adversarial where: `open_run` fails after the folder is prepared, or the
+    process ends between the two, and the folder or git's record of it makes
+    every later `next` refuse."""
+    import triallib
+
+    with_tasks(world)
+    path = trials.folder(world["project"], the_trial(world)["id"])
+    folder = path / "runs" / "t1-with-1-a1"
+    with monkeypatch.context() as broken:
+        broken.setattr(trials, "open_run", fail_to_write)
+        if stopped == "the folder is in use":
+            broken.setattr(triallib, "remove", lambda found: False)
+        elif stopped != "cleaned at once":
+            broken.setattr(usage_cmd, "_abandon_run", lambda *args: None)
+        refused(*invoke("next"))
+    assert the_trial(world)["open"] is None
+    assert folder.exists() == (stopped != "cleaned at once")
+    if stopped == "git was killed while it added the folder":
+        git(world["project"], "worktree", "lock", str(folder))
+    if stopped in ("no cleanup ran and the folder was deleted by hand",
+                   "git was killed while it added the folder"):
+        shutil.rmtree(folder)
+
+    _, run = open_next(world)
+    assert (run["slot"], Path(run["folder"])) == ("with-1", folder)
+    assert trials.left(the_trial(world)) == []
+    do_the_work(run)
+    ok("done")
+    assert len(the_trial(world)["recorded"]) == 1
+
+
+@pytest.mark.parametrize("in_use", [False, True])
+def test_a_result_that_could_not_be_recorded_is_recorded_by_the_next_done(
+        world, monkeypatch, in_use):
+    """Adversarial where: `finish` removes the folder, the record of its result
+    fails, and the next `done` finds no folder to read, so the run is lost."""
+    import triallib
+
+    ran = world["base"] / "test-runs"
+    script = put(world["base"], "scripts/count.py",
+                 "import pathlib\n"
+                 "with open(%r, 'a') as f:\n    f.write('x')\n" % str(ran))
+    ok("new")
+    add(world, 1, test='%s "%s"' % (PYTHON, script))
+    _, run = open_next(world)
+    folder = Path(run["folder"])
+    do_the_work(run)
+    with monkeypatch.context() as broken:
+        broken.setattr(trials, "record_run", fail_to_write)
+        if in_use:
+            broken.setattr(triallib, "remove", lambda found: False)
+        refused(*invoke("done"))
+    assert folder.exists() == in_use
+    assert the_trial(world)["open"] == run
+
+    said = ok("done")
+    assert re.search(r"620,?000", said), said
+    trial = the_trial(world)
+    assert trial["open"] is None and len(trial["recorded"]) == 1
+    assert ran.read_text() == "x"
+    ok("show")
+    assert not folder.exists() and trials.left(the_trial(world)) == []
+
+
+def test_work_done_after_an_unrecorded_result_is_saved_before_removal(
+        world, monkeypatch):
+    """Adversarial where: the next `done` takes the kept result and removes a
+    folder the person went on working in, with no patch of the later work."""
+    import triallib
+
+    with_tasks(world)
+    _, run = open_next(world)
+    folder = Path(run["folder"])
+    do_the_work(run)
+    with monkeypatch.context() as broken:
+        broken.setattr(trials, "record_run", fail_to_write)
+        broken.setattr(triallib, "remove", lambda found: False)
+        refused(*invoke("done"))
+    put(folder, "later.txt", "more work\n")
+
+    ok("done")
+    assert not folder.exists()
+    later = saved_files(world, "t1-with-1-a1-later.patch")
+    assert "more work" in later[0].read_text(encoding="utf-8")
+
+
+def test_an_incomplete_run_folder_can_be_dropped_and_is_left_as_it_is(world):
+    """Adversarial where: a folder half removed refuses both `done` and
+    `--drop`, so the trial is stuck, or `--drop` deletes work that no patch
+    holds."""
+    with_tasks(world)
+    _, run = open_next(world)
+    folder = Path(run["folder"])
+    do_the_work(run)
+    (folder / ".git").unlink()
+
+    code, out, err = invoke("done")
+    refused(code, out, err)
+    assert "--drop" in err
+    assert "--drop" in ok("next")
+    said = ok("done", "--drop")
+    assert str(folder) not in said
+    ok("show")
+    assert (folder / "task1.txt").is_file()
+    _, retry = open_next(world)
+    assert (retry["slot"], retry["attempt"]) == ("with-1", 2)
