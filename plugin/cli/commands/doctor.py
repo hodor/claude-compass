@@ -15,7 +15,9 @@ no-headless latch was set, when set.
 It also reports the effective session retention (`cleanupPeriodDays`), warning
 when Claude Code would delete sessions after 30 days or fewer, and the state
 of the Compass Review Obsidian plugin in the vault's Obsidian vault, with the
-steps to turn it on when it is off.
+steps to turn it on when it is off. A research keys row reports whether the
+free research API keys the source catalog declares (`key_env`) are set in the
+environment; only the state of each variable prints, never its value.
 
 Claude Code loads hooks only from a settings file's `hooks` key
 (`.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/settings.json`)
@@ -45,9 +47,11 @@ import convlib
 import hostlib
 import iconlib
 import routinglib
+import sourceslib
 import vaultlib
 from compassapi import privacy
 from commands import drift, retention, unit_check
+from commands.sources import KEY_PAGE
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
 STATUS_MEANING = {OK: "passed", WARN: "warning", FAIL: "failed"}
@@ -867,6 +871,36 @@ def _family_checks(vault_root):
     return checks
 
 
+def _research_keys_check():
+    """The research keys row. Each catalog entry carrying `key_env` names a
+    free API key read from the environment; `sourceslib.read_key_state`
+    reports it `set`, `missing` or `malformed`. All set is OK; any other
+    state is WARN naming the variable, with a fix naming the free-key page
+    from the entry's `key_requirement`. A key is optional, so the row never
+    FAILs. The value of a variable is never read into the row."""
+    try:
+        entries = [e for e in sourceslib.load_sources().get("sources", [])
+                   if e.get("key_env")]
+    except Exception as exc:
+        return Check("research keys", WARN,
+                     f"source catalog unreadable: {_one_line(str(exc))}")
+    if not entries:
+        return Check("research keys", OK, "the source catalog declares no keys")
+    states = [(e, sourceslib.read_key_state(e["key_env"])) for e in entries]
+    problems = [(e, state) for e, state in states if state != "set"]
+    if not problems:
+        return Check("research keys", OK,
+                     "; ".join(f"{e['key_env']} set" for e, _ in states))
+    detail = "; ".join(f"{e['key_env']} {state}" for e, state in problems)
+    fixes = []
+    for entry, state in problems:
+        page = KEY_PAGE.search(entry.get("key_requirement", ""))
+        verb = "set" if state == "missing" else "correct"
+        text = f"{verb} {entry['key_env']} in the environment"
+        fixes.append(f"{text}; free key at {page.group(0)}" if page else text)
+    return Check("research keys", WARN, detail, "; ".join(fixes))
+
+
 def _run_checks():
     try:
         vault_root = vaultlib.find_vault_root()
@@ -894,6 +928,7 @@ def _run_checks():
     checks.append(_retention_check())
     checks.append(_check_git_hooks(project_root))
     checks.append(_drift_check(vault_root))
+    checks.append(_research_keys_check())
     checks.extend(_review_surface_checks(vault_root))
     checks.append(_review_editor_check(vault_root))
     checks.extend(_host_checks(vault_root, project_root))
