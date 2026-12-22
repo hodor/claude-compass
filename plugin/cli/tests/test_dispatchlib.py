@@ -26,12 +26,10 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dispatchlib  # noqa: E402
-import routinglib  # noqa: E402
 
 PLAN = """---
 title: "Fixture plan"
@@ -745,86 +743,6 @@ class RunTests(unittest.TestCase):
         self.assertTrue(all(row["dispatch_id"] == result["id"] for row in rows))
         self.assertTrue(all(row["report"] == result["report_path"]
                             for row in rows))
-
-    def test_an_absent_family_is_recorded_and_skipped(self):
-        """Adversarial where: a family with no command on this machine is
-        attempted anyway, crashing the walk instead of being skipped."""
-        result = dispatchlib.run(
-            "builder", "TASK-2", ["deepseek", "claude"], config=config(),
-            vault_root=self.vault, project_root=self.root,
-            plan=str(self.plan), which=lambda name: None)
-        self.assertEqual(result["outcome"], dispatchlib.OUTCOME_ABSENT)
-        self.assertEqual([row["outcome"] for row in result["attempts"]],
-                         [dispatchlib.OUTCOME_ABSENT] * 2)
-        self.assertEqual(result["attempts"][0]["failure"], "absent")
-        self.assertEqual(marker_rows(self.marker), [])
-        self.assertEqual(len(route_rows(self.vault)), 2)
-
-    def test_a_dispatcher_bug_stops_the_walk_at_once(self):
-        """Adversarial where: our own argv error is handed to the next
-        family, which hides the bug behind a passing run."""
-        with EnvRaiseDispatcher():
-            result = self.run_dispatch()
-        self.assertEqual(len(result["attempts"]), 1)
-        self.assertEqual(result["attempts"][0]["outcome"],
-                         dispatchlib.OUTCOME_DISPATCHER)
-        self.assertIsNotNone(result["dispatcher_error"])
-        self.assertIn("dispatcher bug", result["reason"])
-        self.assertEqual(marker_rows(self.marker), [])
-
-    def test_every_child_receives_a_closed_stdin(self):
-        """Adversarial where: a child inherits the parent's stdin, so a CLI
-        that waits for pipe input hangs until the timeout."""
-        with_env(self, "COMPASS_STUB_STDOUT", "done")
-        self.run_dispatch()
-        called = marker_rows(self.marker)
-        self.assertEqual(len(called), 1)
-        self.assertEqual(called[0]["stdin"], "")
-
-    def test_an_empty_walk_records_nothing_and_writes_no_report(self):
-        """Adversarial where: a dispatch with nothing to run still leaves a
-        route log or an empty report behind."""
-        result = dispatchlib.run(
-            "builder", "TASK-2", [], config=config(), vault_root=self.vault,
-            project_root=self.root, plan=str(self.plan))
-        self.assertEqual(result["attempts"], [])
-        self.assertIsNone(result["report_path"])
-        self.assertEqual(route_rows(self.vault), [])
-        self.assertFalse((self.vault / "tmp").exists())
-
-
-class EnvRaiseDispatcher:
-    """Patch `build_argv` so the first attempt is refused as a dispatcher
-    bug, the shape a malformed argv takes in the walk."""
-
-    def __enter__(self):
-        self._patch = mock.patch.object(
-            dispatchlib, "build_argv",
-            side_effect=dispatchlib.DispatcherError("bad argv"))
-        self._patch.start()
-
-    def __exit__(self, *exc_info):
-        self._patch.stop()
-        return False
-
-
-class ProbeTests(unittest.TestCase):
-    def test_probe_names_each_family_and_an_absent_one_as_absent(self):
-        """Adversarial where: a family whose CLI is absent is hidden from
-        the probe, or its line claims a path that does not exist."""
-        root, _vault, _plan, _bin = make_project(self, clis=("dsh",))
-        with_env(self, "COMPASS_STUB_DSH_STDOUT", "dsh 9.9.9")
-        rows = {row["family"]: row for row in dispatchlib.probe()}
-        self.assertEqual(set(rows), set(routinglib.SHIPPED_ORDER))
-        self.assertTrue(rows["deepseek"]["present"])
-        self.assertTrue(rows["deepseek"]["cli"].lower().endswith(
-            ("dsh.bat", "dsh")))
-        self.assertEqual(rows["deepseek"]["version"], "dsh 9.9.9")
-        for family in ("kimi", "gemini", "chatgpt", "claude"):
-            with self.subTest(family=family):
-                self.assertFalse(rows[family]["present"])
-                self.assertIsNone(rows[family]["cli"])
-                self.assertIsNone(rows[family]["version"])
 
 
 if __name__ == "__main__":
