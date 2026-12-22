@@ -648,6 +648,11 @@ def unit_check_doc(type_, deps):
 # The two conventions rows (store and automatic step) that every run carries.
 CONVENTIONS_ROWS = {"conventions store", "conventions automatic step"}
 
+# The row that reports whether the research API keys are set. Its status
+# follows the process environment, so the all-OK baseline sets leave it out
+# and the row helpers skip it by name.
+RESEARCH_KEYS_ROW = "research keys"
+
 # The check names `compass doctor` emits today, established by actually
 # running `doctor.run(["--json"])` against a fully-passing install with an
 # empty `.compass/` (no vault content) before TASK-082 exists: plugin.yaml,
@@ -669,13 +674,16 @@ KNOWN_BASELINE_CHECKS = {
 
 def non_baseline_rows(payload):
     """The rows beyond the baseline set, the two conventions rows, the
-    `drift scan` row and the `privacy check on commit` row. Every install carries
-    the conventions rows, the drift scan row and the git hooks row; the drift
-    scan status depends on a log the fixtures do not write, and the git hooks
-    status on hooks the fixtures do not install."""
+    `drift scan` row, the `privacy check on commit` row and the research keys
+    row. Every install carries the conventions rows, the drift scan row, the
+    git hooks row and the research keys row; the drift scan status depends on
+    a log the fixtures do not write, the git hooks status on hooks the
+    fixtures do not install, and the research keys status on the process
+    environment."""
     return [row for row in payload["checks"]
             if row["check"] not in KNOWN_BASELINE_CHECKS | CONVENTIONS_ROWS
-            and row["check"] not in ("drift scan", "privacy check on commit")]
+            and row["check"] not in ("drift scan", "privacy check on commit",
+                                     RESEARCH_KEYS_ROW)]
 
 
 def git_in(project, *args):
@@ -797,10 +805,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 27 rows: the baseline checks (session retention, the review-surface rows,
+        # 28 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 27)
+        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -829,10 +837,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 27 rows: the baseline checks (session retention, the review-surface rows,
+        # 28 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 27)
+        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -890,10 +898,10 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 27 rows: the baseline checks (session retention, the review-surface rows,
+        # 28 rows: the baseline checks (session retention, the review-surface rows,
         # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row and the privacy check on commit row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 27)
+        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
+        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1035,11 +1043,13 @@ for _family_row in ("family deepseek", "family kimi", "family gemini",
 
 def ledger_rows(payload):
     """The worker-ledger rows: every row outside the baseline set, the
-    `drift scan` row and the `privacy check on commit` row, which every run carries;
+    `drift scan` row, the `privacy check on commit` row and the research keys
+    row, which every run carries;
     `DriftScanRowTests` covers the first."""
     return [row for row in payload["checks"]
             if row["check"] not in PRE_TASK_093_CHECKS | CONVENTIONS_ROWS
-            and row["check"] not in ("drift scan", "privacy check on commit")]
+            and row["check"] not in ("drift scan", "privacy check on commit",
+                                     RESEARCH_KEYS_ROW)]
 
 
 def capture_root(project_root):
@@ -1684,7 +1694,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 27)
+                self.assertEqual(len(payload["checks"]), 28)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1755,7 +1765,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 27)
+                self.assertEqual(len(payload["checks"]), 28)
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1776,7 +1786,7 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 27)
+        self.assertEqual(len(checks), 28)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
@@ -2501,3 +2511,111 @@ class ConventionsStoreRowTests(unittest.TestCase):
         rows = self.read_rows()
         self.assertTrue(rows, "doctor printed no conventions row")
         self.assertEqual(self.find_non_ok(rows), [], rows)
+
+
+OPENALEX_ENV = "OPENALEX_API_KEY"
+SCHOLAR_ENV = "SEMANTIC_SCHOLAR_API_KEY"
+OPENALEX_PAGE = "https://openalex.org/settings/api"
+SCHOLAR_PAGE = "https://www.semanticscholar.org/product/api#api-key-form"
+KEY_SENTINEL_A = "sentinel-key-aaaa-1111"
+KEY_SENTINEL_B = "sentinel-key-bbbb-2222"
+
+
+class ResearchKeysRowTests(unittest.TestCase):
+    """The research keys row reports whether the two free research API keys
+    are set in the environment, names a missing one with its free-key page,
+    and never prints a value."""
+
+    def setUp(self):
+        self.project = make_project(self)
+        with_project_env(self, self.project)
+        build_complete_install(self.project)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(OPENALEX_ENV, None)
+        os.environ.pop(SCHOLAR_ENV, None)
+
+    def read_row(self):
+        code, out = run_doctor(["--json"])
+        rows = [r for r in json.loads(out)["checks"] if r["check"] == RESEARCH_KEYS_ROW]
+        self.assertEqual(len(rows), 1, out)
+        return code, rows[0], out
+
+    def test_both_keys_set_reads_ok_and_prints_no_value(self):
+        os.environ[OPENALEX_ENV] = KEY_SENTINEL_A
+        os.environ[SCHOLAR_ENV] = KEY_SENTINEL_B
+        code, row, out = self.read_row()
+        self.assertEqual(row["status"], "OK")
+        self.assertNotIn("fix", row)
+        self.assertIn(OPENALEX_ENV, row["detail"])
+        self.assertIn(SCHOLAR_ENV, row["detail"])
+        self.assertEqual(code, 0)
+        _, table = run_doctor()
+        for text in (out, table):
+            self.assertNotIn(KEY_SENTINEL_A, text)
+            self.assertNotIn(KEY_SENTINEL_B, text)
+
+    def test_one_missing_key_reads_warn_naming_it_and_its_page(self):
+        cases = (
+            (OPENALEX_ENV, SCHOLAR_ENV, KEY_SENTINEL_B, OPENALEX_PAGE),
+            (SCHOLAR_ENV, OPENALEX_ENV, KEY_SENTINEL_A, SCHOLAR_PAGE),
+        )
+        for missing, present, value, page in cases:
+            with self.subTest(missing=missing):
+                os.environ.pop(missing, None)
+                os.environ[present] = value
+                code, row, out = self.read_row()
+                self.assertEqual(row["status"], "WARN")
+                self.assertIn(missing, row["detail"])
+                self.assertIn(missing, row["fix"])
+                self.assertIn(page, row["fix"])
+                self.assertNotIn(value, out)
+                self.assertEqual(code, 0)
+
+    def test_the_present_key_is_not_named_as_missing(self):
+        os.environ[OPENALEX_ENV] = KEY_SENTINEL_A
+        _, row, _ = self.read_row()
+        self.assertEqual(row["status"], "WARN")
+        self.assertEqual(row["detail"], f"{SCHOLAR_ENV} missing")
+        self.assertNotIn(OPENALEX_ENV, row["fix"])
+        self.assertNotIn(OPENALEX_PAGE, row["fix"])
+
+    def test_both_missing_names_both_with_their_pages(self):
+        _, row, _ = self.read_row()
+        self.assertEqual(row["status"], "WARN")
+        for name, page in ((OPENALEX_ENV, OPENALEX_PAGE), (SCHOLAR_ENV, SCHOLAR_PAGE)):
+            self.assertIn(name, row["detail"])
+            self.assertIn(page, row["fix"])
+
+    def test_a_blank_value_counts_as_missing(self):
+        os.environ[OPENALEX_ENV] = "   "
+        os.environ[SCHOLAR_ENV] = KEY_SENTINEL_B
+        _, row, _ = self.read_row()
+        self.assertEqual(row["status"], "WARN")
+        self.assertIn(OPENALEX_ENV, row["detail"])
+
+    def test_a_malformed_value_reads_warn_and_never_prints(self):
+        bad = KEY_SENTINEL_A + "\nsecond-line-" + KEY_SENTINEL_A
+        os.environ[OPENALEX_ENV] = bad
+        os.environ[SCHOLAR_ENV] = KEY_SENTINEL_B
+        _, row, out = self.read_row()
+        self.assertEqual(row["status"], "WARN")
+        self.assertIn(OPENALEX_ENV, row["detail"])
+        self.assertIn("correct", row["fix"])
+        self.assertNotIn(KEY_SENTINEL_A, out)
+        self.assertNotIn(KEY_SENTINEL_B, out)
+
+    def test_the_fix_shows_in_the_text_table_for_a_missing_key(self):
+        os.environ[SCHOLAR_ENV] = KEY_SENTINEL_B
+        _, table = run_doctor()
+        self.assertIn(RESEARCH_KEYS_ROW, table)
+        fixes = table.split("fixes:", 1)[1]
+        self.assertIn(OPENALEX_PAGE, fixes)
+        self.assertNotIn(KEY_SENTINEL_B, table)
+
+    def test_a_catalog_without_key_entries_reads_ok_in_one_row(self):
+        with mock.patch("sourceslib.load_sources", return_value={"sources": []}):
+            code, row, _ = self.read_row()
+        self.assertEqual(row["status"], "OK")
+        self.assertEqual(code, 0)
