@@ -126,7 +126,9 @@ def _family(requests, path, lines, cut=None):
         limit = tokens._when(stamp)
 
         def is_before(request):
-            if request.file == path:
+            # The reader keys a response with no id by its line, so it is placed
+            # by its time, as a subagent's response is.
+            if request.file == path and not request.response_id.startswith("line-"):
                 return request.response_id in kept
             if limit is None:
                 return False

@@ -169,7 +169,7 @@ def name_source(kind, name, how=""):
         return f"attachment:{_ITEM_ATTACHMENTS[kind]}"
     head, _, detail = name.partition(":")
     if head in _TURN_SOURCES:
-        if how == "meta":
+        if how == "meta" or detail == "meta":
             return "user:meta"
         return f"attachment:{detail}" if detail else _TURN_SOURCES[head]
     if head in ("tool call", "tool result", "file read"):

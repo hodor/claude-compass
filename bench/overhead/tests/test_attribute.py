@@ -218,6 +218,16 @@ def test_a_killed_session_credits_the_turn_after_the_last_stop_to_an_unfinished_
     assert result["agrees"] is True
 
 
+def test_a_finished_response_with_no_id_stays_out_of_the_unfinished_turn(folder):
+    done = assistant("m1", usage(5, 0, 1000, 40), "2026-01-01T00:00:01.000Z")
+    del done["message"]["id"]
+    lost = assistant("m2", usage(2, 100, 0, 10), "2026-01-01T00:00:03.000Z")
+    write_session(folder, SESSION, [user("start"), done, stop("2026-01-01T00:00:02.000Z"), user("next"), lost])
+    result = attribute.reconcile_build(folder, {"weighted": 0, "raw": 0})
+    assert result["causes"][0]["cause"] == attribute.UNFINISHED_TURN
+    assert result["causes"][0]["raw"] == 112
+
+
 def test_a_killed_session_with_no_stop_marker_loses_the_whole_session_to_the_unfinished_turn(folder):
     use = usage(5, 0, 1000, 40)
     write_session(folder, SESSION, [user("start"), assistant("m1", use, "2026-01-01T00:00:01.000Z")])

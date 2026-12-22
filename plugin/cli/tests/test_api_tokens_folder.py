@@ -835,9 +835,10 @@ def test_a_label_function_is_told_which_messages_are_meta(world):
     read_by_folder(world, label=named)
 
     told = {(name, how) for _, name, how in named.seen
-            if name in ("message", "agent message", "system message")}
+            if name.startswith(("message", "agent message", "system message"))}
     assert told == {("message", ""), ("message", "meta"),
-                    ("agent message", "meta"), ("system message", "host")}
+                    ("agent message", "meta"),
+                    ("system message:meta", "host")}
 
 
 # The part rows of the marked session: tokens of each kind.

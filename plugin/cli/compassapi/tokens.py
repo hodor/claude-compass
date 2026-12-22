@@ -148,7 +148,8 @@ in the name after a colon (`tool call:Bash`, `tool result:Grep`, `file read:Read
 or, for the output of a shell call, in `how`; `parts.label` maps each as the name
 without the detail. `how` also holds the path of the file a Read, Write, Edit or
 MultiEdit result belongs to, and `meta` on a meta message that is the person's
-or an agent's text; `parts.label` reads neither. A file whose path is `host` is
+or an agent's text; `parts.label` reads neither. A meta notice of Claude Code's
+own, whose `how` is `host`, comes as `system message:meta`. A file whose path is `host` is
 told with an empty `how`, the word that marks Claude Code's own text. Whether a
 command result is Compass command output, and so measured, does not depend on
 the group of the label a caller gives; a result the caller leaves out (None) has
@@ -1227,7 +1228,9 @@ class _Scan:
             self.pending = None
         else:
             name, how = _written_by(text)
-            if meta and not how:
+            if meta and how:
+                name = _add_detail(name, "meta")
+            elif meta:
                 how = "meta"
             self.context.add("other", name, len(text), how)
 

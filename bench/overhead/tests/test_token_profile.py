@@ -806,6 +806,7 @@ def write_invented_build(folder):
         user_text("<task-notification>" + "n" * 80),
         user_text("<system-reminder>" + "s" * 90),
         user_text("Caveat: " + "c" * 50, meta=True),
+        user_text("<system-reminder>" + "m" * 70, meta=True),
         user_text(make_command_text("compass:plan")),
         user_text(body_start + "p" * 900, meta=True),
         assistant("m1", usage(input_=5, write=4000, output=40), [
@@ -850,50 +851,50 @@ def write_invented_build(folder):
 
 # source: (input, cache_read, cache_write, output) of the invented build.
 INVENTED_SOURCES = {
-    "assistant:text": [0.1, 91.9, 56.5, 0.0],
-    "assistant:thinking": [0.3, 183.9, 113.1, 0.0],
-    "attachment:agent_listing_delta": [0.1, 266.8, 110.5, 0.0],
-    "attachment:edited_text_file": [0.0, 66.7, 27.6, 0.0],
-    "attachment:hook_additional_context": [0.2, 333.4, 138.1, 0.0],
-    "attachment:instructions": [0.6, 1111.5, 460.4, 0.0],
-    "attachment:invoked_skills": [0.2, 444.6, 184.2, 0.0],
-    "attachment:nested_memory": [0.1, 200.1, 82.9, 0.0],
-    "attachment:queued_command": [0.0, 88.9, 36.8, 0.0],
-    "attachment:skill_listing": [0.3, 666.9, 276.2, 0.0],
-    "attachment:todo_reminder": [0.1, 133.4, 55.2, 0.0],
+    "assistant:text": [0.1, 90.6, 56.5, 0.0],
+    "assistant:thinking": [0.3, 181.2, 113.1, 0.0],
+    "attachment:agent_listing_delta": [0.1, 262.5, 108.3, 0.0],
+    "attachment:edited_text_file": [0.0, 65.6, 27.1, 0.0],
+    "attachment:hook_additional_context": [0.2, 328.1, 135.4, 0.0],
+    "attachment:instructions": [0.6, 1093.5, 451.4, 0.0],
+    "attachment:invoked_skills": [0.2, 437.4, 180.5, 0.0],
+    "attachment:nested_memory": [0.1, 196.8, 81.2, 0.0],
+    "attachment:queued_command": [0.0, 87.5, 36.1, 0.0],
+    "attachment:skill_listing": [0.3, 656.1, 270.8, 0.0],
+    "attachment:todo_reminder": [0.1, 131.2, 54.2, 0.0],
     "compaction summary": [0.0, 156.1, 200.0, 0.0],
     "output:build": [0.0, 0.0, 0.0, 18.0],
     "output:compass:plan": [0.0, 0.0, 0.0, 40.0],
     "output:compass:spec": [0.0, 0.0, 0.0, 80.0],
     "output:subagent:builder": [0.0, 0.0, 0.0, 20.0],
-    "prefix:system prompt": [1.2, 1576.3, 576.1, 0.0],
-    "prefix:tool Bash": [0.4, 532.0, 194.4, 0.0],
-    "prefix:tool Skill": [1.0, 1324.1, 483.9, 0.0],
-    "skill body:compass:plan": [1.1, 2065.1, 855.4, 0.0],
-    "skill body:compass:spec": [1.5, 963.9, 592.7, 0.0],
+    "prefix:system prompt": [1.1, 1562.0, 568.8, 0.0],
+    "prefix:tool Bash": [0.4, 527.2, 192.0, 0.0],
+    "prefix:tool Skill": [1.0, 1312.1, 477.8, 0.0],
+    "skill body:compass:plan": [1.0, 2031.8, 838.6, 0.0],
+    "skill body:compass:spec": [1.5, 949.8, 592.7, 0.0],
     "skill body:obsidian": [1.0, 302.3, 302.3, 0.0],
-    "tool call:Bash": [0.0, 12.3, 8.9, 0.0],
-    "tool call:Edit": [0.0, 23.9, 17.3, 0.0],
-    "tool call:Grep": [0.0, 11.6, 8.4, 0.0],
+    "tool call:Bash": [0.0, 12.1, 8.9, 0.0],
+    "tool call:Edit": [0.0, 23.6, 17.3, 0.0],
+    "tool call:Grep": [0.0, 11.4, 8.4, 0.0],
     "tool call:MultiEdit": [0.0, 0.0, 32.7, 0.0],
-    "tool call:Read": [0.1, 58.6, 68.0, 0.0],
-    "tool call:Skill": [0.1, 38.3, 23.6, 0.0],
-    "tool call:Write": [0.1, 112.2, 81.2, 0.0],
-    "tool result:Bash": [0.2, 217.1, 157.3, 0.0],
-    "tool result:Edit project": [0.0, 36.2, 26.2, 0.0],
-    "tool result:Grep": [0.1, 144.7, 104.8, 0.0],
+    "tool call:Read": [0.1, 57.9, 68.0, 0.0],
+    "tool call:Skill": [0.1, 37.8, 23.6, 0.0],
+    "tool call:Write": [0.1, 110.8, 81.2, 0.0],
+    "tool result:Bash": [0.2, 214.4, 157.3, 0.0],
+    "tool result:Edit project": [0.0, 35.7, 26.2, 0.0],
+    "tool result:Grep": [0.1, 142.9, 104.8, 0.0],
     "tool result:MultiEdit .compass/index.md": [0.0, 0.0, 67.3, 0.0],
     "tool result:Read .claude/skills/build/SKILL.md": [0.0, 0.0, 88.7, 0.0],
     "tool result:Read .compass/plans/": [0.9, 0.0, 185.8, 0.0],
-    "tool result:Read .compass/specs/": [0.5, 578.9, 419.3, 0.0],
-    "tool result:Skill": [0.0, 23.0, 14.1, 0.0],
-    "tool result:Write .claude/skills/spec/SKILL.md": [0.0, 28.9, 21.0, 0.0],
-    "tool result:unknown": [0.0, 18.1, 13.1, 0.0],
-    "user:message": [1.3, 1701.5, 790.0, 0.0],
-    "user:meta": [0.1, 128.9, 53.4, 0.0],
-    "user:slash command": [0.1, 200.1, 82.9, 0.0],
-    "user:system reminder": [0.1, 237.9, 98.5, 0.0],
-    "user:task notification": [0.1, 220.1, 91.2, 0.0],
+    "tool result:Read .compass/specs/": [0.5, 571.7, 419.3, 0.0],
+    "tool result:Skill": [0.0, 22.7, 14.1, 0.0],
+    "tool result:Write .claude/skills/spec/SKILL.md": [0.0, 28.6, 21.0, 0.0],
+    "tool result:unknown": [0.0, 17.9, 13.1, 0.0],
+    "user:message": [1.3, 1676.4, 777.3, 0.0],
+    "user:meta": [0.2, 317.1, 130.9, 0.0],
+    "user:slash command": [0.1, 196.8, 81.2, 0.0],
+    "user:system reminder": [0.1, 234.0, 96.6, 0.0],
+    "user:task notification": [0.1, 216.5, 89.4, 0.0],
 }
 
 # phase: output tokens of the invented build.
@@ -902,6 +903,17 @@ INVENTED_PHASES = {
     "compass:plan": 40.0,
     "compass:spec": 80.0,
     "subagent:builder": 20.0,
+}
+
+# source family: share of the builder's weighted tokens in the invented build.
+INVENTED_BUILDER_FAMILIES = {
+    "output": 0.0656,
+    "prefix": 0.1777,
+    "prefix:tool definitions": 0.2092,
+    "skill body": 0.2585,
+    "tool call": 0.0117,
+    "tool result": 0.153,
+    "user": 0.1244,
 }
 
 
@@ -916,6 +928,8 @@ def test_each_text_of_a_build_takes_its_source_name_and_share_of_tokens(folder):
     for name, expected in INVENTED_SOURCES.items():
         assert found[name] == pytest.approx(expected, abs=0.11), name
     assert {phase: kinds["output"] for phase, kinds in summary["by_phase"].items()} == INVENTED_PHASES
+    builder = summary["by_agent"]["subagent:builder"]["families"]
+    assert builder == pytest.approx(INVENTED_BUILDER_FAMILIES, abs=1e-4)
 
 
 def test_a_response_repeated_in_a_resumed_session_and_in_sibling_subagents_counts_once(folder):
@@ -1005,6 +1019,7 @@ def test_a_session_with_no_request_shape_and_an_image_have_sources_of_their_own(
     ("skill_body", "not a name", "command", "skill body:unnamed"),
     ("other", "agent message", "meta", "user:meta"),
     ("other", "system message", "host", "user:system reminder"),
+    ("other", "system message:meta", "host", "user:meta"),
     ("command_output", "compass review", "PowerShell", "tool result:PowerShell"),
 ])
 def test_a_piece_of_text_takes_its_source_name_from_what_the_reader_tells(kind, name, how, expected):
