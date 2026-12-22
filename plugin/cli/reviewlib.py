@@ -12,7 +12,11 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   `project`, the name of the folder holding the vault. `return` asks the
   surface to step aside after the verdict, set when it did not have focus
   as the request was made. `revision` is `true` when an earlier review listed
-  a document of the request, and absent otherwise. `commit` is the full sha of the git HEAD the
+  a document of the request, and absent otherwise. `read_only` is `true` on a
+  page to read (`compass review --read-only`) and absent otherwise; such a
+  request carries no `revisable`, no notes carried over from an earlier review
+  and no changes record, and is answered from the moment it is written (see
+  below). `commit` is the full sha of the git HEAD the
   request was sent at; the changes made during the review are everything that
   differs from it. A document git ignores has no commit of its own, so its
   request still records HEAD and its report simply differs from it in nothing.
@@ -209,6 +213,15 @@ handed on after it closes, by the next waiter.
 A subagent may edit a review's documents from the moment a send is taken until
 a notes file of the review carries `status.state` `"done"`: that is a send
 round (`send_round_open`).
+
+A read-only request (`"read_only": true`) holds a page the human reads and
+nothing to answer. It counts as answered from the moment it is written: no
+document of it waits on the human, `pending` and `list_waiting_reviews` leave
+it out, `answer_document` and `finish` refuse it with reason `read_only`, and
+`review_state` allows no action and marks the state `"read_only": true`. It
+stays open like a revisable review and closes when `<id>.closed` is written
+(`close`), when a later request lists one of its documents, or `REVISE_SECONDS`
+after its request file was written.
 
 A request not yet answered is pending; while it is pending every file it
 lists that the human has not answered belongs to the human, except in a send
@@ -844,7 +857,8 @@ def _unique_note_ids(notes):
 
 
 def write_request(compass_vault, surface, root, document, title=None, step_aside=True, commit=None,
-                  documents=None, session="", project="", changes=b"", revisable=False, carried=None):
+                  documents=None, session="", project="", changes=b"", revisable=False, carried=None,
+                  read_only=False):
     """Write a request for `document` on `surface` (its `NAME`), `file`
     relative to `root`, recording the git `commit` it was sent at; return
     `(request, request_path)`. `documents`, a list of `(path, why)` starting
@@ -858,7 +872,9 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     written whole before the request file, so no page sees the review without
     them.
     `carried`, a `carried_notes` result taken before an older review was
-    withdrawn, is used in place of a fresh lookup."""
+    withdrawn, is used in place of a fresh lookup. `read_only` writes `"read_only":
+    true` in place of `revisable`: a page to read carries no notes of an earlier
+    review and no `revision` mark."""
     rid = new_id()
     request = {"id": rid, "surface": surface, "file": _relative(document, root)}
     if documents:
@@ -866,7 +882,9 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
         request["session"] = session or ""
         request["project"] = project or ""
     request.update({"title": title, "return": bool(step_aside), "commit": commit})
-    if revisable:
+    if read_only:
+        request["read_only"] = True
+    elif revisable:
         request["revisable"] = True
     directory = review_dir(compass_vault)
     directory.mkdir(parents=True, exist_ok=True)
@@ -874,7 +892,9 @@ def write_request(compass_vault, surface, root, document, title=None, step_aside
     path = directory / f"{rid}.request.json"
     record = changes_path(path)
     listed = request_files(request)
-    if carried is None:
+    if read_only:
+        carried = []
+    elif carried is None:
         carried = carried_notes(compass_vault, [p for p, _ in documents] if documents else [document], before=rid)
     if any(earlier is not None for earlier, _, _ in carried[:len(listed)]):
         request["revision"] = True
@@ -1176,8 +1196,9 @@ def moved_indexes(request_path, request):
 
 def waiting_indexes(request_path, request):
     """The positions that still wait on the human: neither answered, in the
-    whole `<id>.verdict.json` or a `<id>.verdict.<n>.json`, nor moved."""
-    if verdict_path(request_path).exists():
+    whole `<id>.verdict.json` or a `<id>.verdict.<n>.json`, nor moved. A page to
+    read has none."""
+    if verdict_path(request_path).exists() or is_read_only(request):
         return set()
     count = len(request_files(request))
     return set(range(count)) - answered_indexes(request_path, request) - moved_indexes(request_path, request)
@@ -1194,8 +1215,9 @@ def answered_indexes(request_path, request):
 
 def is_answered(request_path, request):
     """Whether the request is answered: its `<id>.verdict.json` exists, or the
-    `<id>.verdict.<n>.json` files together cover every listed document."""
-    if verdict_path(request_path).exists():
+    `<id>.verdict.<n>.json` files together cover every listed document. A
+    page to read is answered from the moment it is written."""
+    if verdict_path(request_path).exists() or is_read_only(request):
         return True
     count = len(request_files(request))
     return count > 1 and not waiting_indexes(request_path, request)
@@ -1286,9 +1308,16 @@ def untaken_revisions(request_path, request):
     return {index for index, _, _, path in revisions(request_path, request) if not marker_of(path).exists()}
 
 
+def is_read_only(request):
+    """Whether the request is a page to read: `"read_only": true`, with nothing
+    to answer. A request that could not be read yet is not."""
+    return isinstance(request, dict) and request.get("read_only") is True
+
+
 def is_revisable(request):
-    """Whether the request stays open after every document is answered."""
-    return request.get("revisable") is True
+    """Whether the request stays open after every document is answered: it
+    carries `"revisable": true`, or it is a page to read."""
+    return request.get("revisable") is True or is_read_only(request)
 
 
 def _answer_files(request_path, request):
@@ -1324,6 +1353,19 @@ def last_answered_at(request_path, request):
     """The time of the newest answer or revision of the request, or None."""
     times = [t for t in map(_written_at, _answer_files(request_path, request)) if t is not None]
     return max(times) if times else None
+
+
+def _window_start(request_path, request):
+    """When the `REVISE_SECONDS` window of an answered, revisable review
+    starts: the time of its newest answer or revision, and for a page to read,
+    when its request file was written; seconds since the epoch, None when
+    there is none."""
+    if is_read_only(request):
+        try:
+            return Path(request_path).stat().st_mtime
+        except OSError:
+            return None
+    return last_answered_at(request_path, request)
 
 
 def _later_requests(request_path, request, only=None):
@@ -2459,13 +2501,16 @@ def answer_document(request_path, request, position, word, note=""):
     answer covers every listed document and nothing was answered before, else
     `<id>.verdict.<n>.json`. Positions whose current verdict is the other word
     get the next `<id>.revision.<i>.<k>.json`. Returns the positions written.
-    Raises `AnswerRefused` when the review is closed, when a newer review holds
+    Raises `AnswerRefused` when the review is a page to read (reason
+    `read_only`), when the review is closed, when a newer review holds
     the document, or when every position already holds `word`, and
     `NotesError` when the note cannot be stored. The decision and the writes
     are one step under the review's answer lock."""
     names = request_files(request)
     if word not in VERDICTS or type(position) is not int or not 0 <= position < len(names):
         raise AnswerRefused("invalid", "the answer names a verdict word and a listed document")
+    if is_read_only(request):
+        raise AnswerRefused("read_only", READ_ONLY_REFUSAL)
     turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
     with _turn(turn):
         if is_closed(request_path, request):
@@ -2509,11 +2554,14 @@ def answer_document(request_path, request, position, word, note=""):
 def while_open(request_path):
     """Hold the review's answer lock for the block, so a write made inside it
     and `finish` never interleave: raises `AnswerRefused` with reason `closed`
-    when the review has ended (see `has_ended`), and writes nothing."""
+    when the review has ended (see `has_ended`) and with reason `read_only` when
+    it is a page to read, and writes nothing."""
     turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
     with _turn(turn):
         if has_ended(request_path):
             raise AnswerRefused("closed", "the review is closed")
+        if is_read_only(read_json(request_path)):
+            raise AnswerRefused("read_only", READ_ONLY_REFUSAL)
         yield
 
 
@@ -2650,6 +2698,7 @@ def load_machine(path=None):
     return machine
 
 
+READ_ONLY_REFUSAL = "This page is for reading; there is nothing to answer."
 # The states of the parts a review's files hold, as the table of `machine.js` names them.
 ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
 WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")
@@ -2678,7 +2727,7 @@ def _lifecycle(request_path, request, now, exact):
     answered = is_answered(request_path, request)
     timed_out = False
     if answered and is_revisable(request):
-        newest = last_answered_at(request_path, request)
+        newest = _window_start(request_path, request)
         timed_out = newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
         if timed_out and not exact:
             return "closed"
@@ -2916,6 +2965,10 @@ def review_state(request_path, request=None, now=None, only=None, exact=True):
              "live": {name: "unknown" for name in LIVE_PARTS}}
     if only is None:
         allowed, refused, undecided = _actions(_machine_of(), parts)
+        if is_read_only(request):
+            refused = {action: READ_ONLY_REFUSAL for action in [*allowed, *refused]}
+            allowed = []
+            state["read_only"] = True
         state.update(allowed=allowed, refused=refused, undecided=undecided)
     return state
 
@@ -2944,10 +2997,12 @@ def finish(request_path):
     lists, as `answer_document` also holds, is left as it is. The
     decision, the writes and the marker are one step under the review's answer
     lock. Returns the sorted positions an answer or revision was written for.
-    Raises `AnswerRefused` and writes nothing when the review is closed
-    (reason `closed`) or Compass works on a send (reason `working`; see
-    `compass_works`)."""
+    Raises `AnswerRefused` and writes nothing when the review is a page to read
+    (reason `read_only`), is closed (reason `closed`) or Compass works on a send
+    (reason `working`; see `compass_works`)."""
     request = read_json(request_path)
+    if is_read_only(request):
+        raise AnswerRefused("read_only", READ_ONLY_REFUSAL)
     turn = Path(request_path).with_name(Path(request_path).name.replace(".request.json", ".answer"))
     with _turn(turn):
         if request is None or is_closed(request_path, request):

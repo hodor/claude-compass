@@ -47,6 +47,10 @@ Card rules, each with its reason:
 - Never ship a card without a picture.
 - Ideas come last, after every question and finding, even when questions are added in a later round. Part names are `overview`, `question`, `finding`, `constraint`, `idea` and `sources`.
 
+## A page with nothing to decide
+
+A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line and returns: wait for nothing, and run no `--wait`. Leave the "You decide" box out of the record and the page, because no decision is asked. The bar shows only Close and the line "To read: nothing to answer". Only the browser shows such a page; any other editor gets `not shown`.
+
 ## Waiting for a send
 
 Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note. The review stays open. A send asks for the next version: answer every note, then revise the record and the page as "Answering a send" says, every step, before the next wait. Start a new wait after each round.

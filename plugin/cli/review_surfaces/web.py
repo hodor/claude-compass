@@ -47,6 +47,15 @@ link sends `compass-question-go` to the page. The service refuses an approval or
 that arrives with an open question (409), so a stale page cannot bypass the rule. Needs
 changes stays available.
 
+A review that is a page to read (`reviewlib.is_read_only`, `compass review
+--read-only`) has a bar of its own, drawn by `bar_html(..., read_only=True)`: the
+review's title on a line of its own, the tabs and a state line that reads "To
+read: nothing to answer". It has no Approve this document, Needs changes,
+Finish review, Edit here or note box and loads no note layer; its one control,
+Close, posts to the service's `close` route, which writes `<id>.closed`. The
+bar keeps the slide controls of a deck page, the "Waiting on you" list and the
+`live` request below.
+
 A page also keeps one request to the service's `live` route open, naming itself
 with a random page id (`FOLLOW_SCRIPT`). The service tells a live page, in the
 answer to that request, the address of a review that opened for the same
@@ -108,7 +117,11 @@ STATE_WORDS = {
     "ready": "Next version is ready",
     "saved": "Answer saved. Waiting for Compass to take it.",
     "acting": "Compass took your answer and is acting on it.",
+    "to_read": "To read: nothing to answer",
 }
+UNTITLED_READING = "A page to read"
+CLOSE_LABEL = "Close"
+CLOSE_HINT = "Closes this page. Nothing is answered."
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
 WAITING_POLL_MS = 5000
@@ -354,6 +367,8 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
 .review-state[data-state=acting] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=ready] { color: #6fd39b; background: #12301f; }
 .review-state[data-state=closed] { color: #ffb4b4; background: #3a1a1a; }
+.review-state[data-state=to_read] { color: #b9e8d3; background: #12302a; }
+button[data-action=close] { display: inline-flex; align-items: center; gap: 6px; }
 .review-state[data-state=working]::before, .review-state[data-state=preparing]::before,
 .review-state[data-state=acting]::before {
   content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
@@ -1400,6 +1415,119 @@ __PREVIEW_SCRIPT__
     "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"]).replace(
     "__SAVED_WORDS__", STATE_WORDS["saved"])
 
+READ_ONLY_BAR_SCRIPT = r"""
+(function () {
+  if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
+  var base = location.pathname.replace(/\/+$/, "");
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=tab]'));
+  var closed = document.body.hasAttribute("data-finished");
+  function panel(i) { return document.getElementById("panel-" + i); }
+  var deckNav = document.querySelector(".deck-nav");
+  function shownFrame() {
+    return document.querySelector("[role=tabpanel]:not([hidden]) .stage iframe");
+  }
+  function renderDeck() {
+    if (!deckNav) return;
+    var frame = shownFrame();
+    var seen = frame && frame.deckState;
+    deckNav.hidden = !seen;
+    if (!seen) return;
+    deckNav.querySelector(".deck-count").textContent = seen.sinceOpen ? "" : (seen.count || "");
+    deckNav.querySelector("[data-deck=previous]").disabled = !!(seen.sinceOpen || seen.first);
+    deckNav.querySelector("[data-deck=next]").disabled = !!(!seen.sinceOpen && seen.last);
+    var since = deckNav.querySelector("[data-deck=since]");
+    since.hidden = !seen.since;
+    since.setAttribute("aria-pressed", seen.sinceOpen ? "true" : "false");
+  }
+  function show(i) {
+    tabs.forEach(function (tab) {
+      var on = tab.getAttribute("data-document") === String(i);
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+      panel(tab.getAttribute("data-document")).hidden = !on;
+    });
+    renderDeck();
+  }
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "compass-deck") return;
+    Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
+      if (frame.contentWindow !== event.source) return;
+      frame.deckState = data;
+      if (!data.hosted) event.source.postMessage({ type: "compass-deck-host" }, "*");
+    });
+    renderDeck();
+  });
+  if (deckNav) {
+    Array.prototype.forEach.call(deckNav.querySelectorAll("[data-deck]"), function (button) {
+      button.addEventListener("click", function () {
+        var frame = shownFrame();
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage({ type: "compass-deck-command", command: button.getAttribute("data-deck") }, "*");
+        }
+      });
+    });
+  }
+  tabs.forEach(function (tab, at) {
+    tab.addEventListener("click", function () { show(tab.getAttribute("data-document")); });
+    tab.addEventListener("keydown", function (event) {
+      var to = event.key === "ArrowRight" ? at + 1 : event.key === "ArrowLeft" ? at - 1 : null;
+      if (to === null) return;
+      to = (to + tabs.length) % tabs.length;
+      show(tabs[to].getAttribute("data-document"));
+      tabs[to].focus();
+      event.preventDefault();
+    });
+  });
+  var closeButton = document.querySelector("[data-action=close]");
+  var note = document.querySelector(".done-note");
+  function notClosed() {
+    if (closeButton) closeButton.disabled = false;
+    if (note) note.textContent = "Not closed. Run compass review --serve.";
+  }
+  if (closeButton && !closed) closeButton.addEventListener("click", function () {
+    closeButton.disabled = true;
+    fetch(base + "/close", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      cache: "no-store",
+      referrerPolicy: "no-referrer"
+    }).then(function (response) {
+      if (response.status === 200 || response.status === 410) location.reload(); else notClosed();
+    }).catch(notClosed);
+  });
+  function unescapeText(text) {
+    return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+      .replace(/&#x27;/g, "'").replace(/&amp;/g, "&");
+  }
+  var waitingList = document.querySelector(".waiting-on-you");
+  function showWaiting(text) {
+    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
+    if (!found || !waitingList) return;
+    waitingList.innerHTML = found[2];
+    waitingList.setAttribute("data-count", found[1]);
+    waitingList.hidden = found[1] === "0";
+    var title = /<title>([\s\S]*?)<\/title>/.exec(text);
+    if (title) document.title = unescapeText(title[1]);
+  }
+  // The bar is read again every few seconds: a review closed by time or by a newer request shows
+  // as finished, and a review waiting elsewhere shows in the list.
+  function look() {
+    fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
+      showWaiting(text);
+      setTimeout(look, __WAITING_POLL_MS__);
+    }).catch(function () { setTimeout(look, __WAITING_POLL_MS__); });
+  }
+  if (!closed) setTimeout(look, __WAITING_POLL_MS__);
+  show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
+})();
+""".replace("__WAITING_POLL_MS__", str(WAITING_POLL_MS))
+
+
 FOLLOW_SCRIPT = r"""
 (function () {
   if (typeof fetch !== "function" || typeof location === "undefined") return;
@@ -1772,8 +1900,59 @@ def render_waiting_list(entries):
             f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul></nav>')
 
 
+def _read_only_panel(document, selected):
+    """The tab panel of a page to read: the page's frame, or the document's
+    title when it has no page, and no control."""
+    position = document["position"]
+    title = html.escape(document["title"])
+    if document["page"]:
+        stage = (f'<div class="stage"><iframe src="{html.escape(document["page"])}" '
+                 f'title="{title}"></iframe></div>')
+    else:
+        stage = f'<div class="stage"><div class="decision"><p class="record">{title}</p></div></div>'
+    return (f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
+            f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
+
+
+def _read_only_bar_html(question, documents, finished, project, waiting):
+    """The bar of a page to read (see `bar_html`): the title, the tabs, a state
+    line that reads "To read: nothing to answer" (or the closed words once the
+    review ended), the slide controls of a deck page and Close. It holds no
+    control that answers and loads no note layer."""
+    ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_READING
+    entries = pair_documents(documents)
+    tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
+    panels = "".join(_read_only_panel(d, i == 0) for i, d in enumerate(entries))
+    state = "closed" if finished else "to_read"
+    words = STATE_WORDS[state]
+    banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}">'
+              f'{html.escape(words)}</p>')
+    heading = f'<h1 class="review-title" title="{html.escape(ask)}">{html.escape(ask)}</h1>'
+    note = (f'<p class="finished" role="status">{html.escape(STATE_WORDS["closed"])}</p>' if finished else
+            '<p class="done-note" role="status"></p>')
+    off = " disabled" if finished else ""
+    close = (f'<div class="finish"><button type="button" data-action="close" aria-label="{CLOSE_LABEL}" '
+             f'title="{CLOSE_LABEL}. {CLOSE_HINT}"{off}>{icon_svg("circle-x.svg")}{CLOSE_LABEL}</button>{note}</div>')
+    name = project.strip() if isinstance(project, str) else ""
+    origin = (f'<p class="project" title="Project folder: {html.escape(name)}">{html.escape(name)}</p>'
+              if name else "")
+    tab_title = f"{name} - {ask}" if name else ask
+    entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
+    if entries_waiting:
+        tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
+    marked = " data-finished" if finished else ""
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE.replace(BAND_STYLE, "")}</style></head>'
+            f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
+            f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
+            f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
+            f'{render_waiting_list(entries_waiting)}{panels}'
+            f'<script>{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+
+
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None):
+             waiting=None, answer=None, read_only=False):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1796,7 +1975,12 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `{"title", "url"}`: each becomes a link in the "Waiting on you" list, and
     the tab title opens with their count. The list element is always present
     and hidden when empty, so the polling script can fill it.
+    `read_only` draws the bar of a page to read instead: see
+    `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
+    used.
     Every text goes through `html.escape`."""
+    if read_only:
+        return _read_only_bar_html(question, documents, finished, project, waiting)
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))

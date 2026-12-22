@@ -1,5 +1,6 @@
 """`compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S]
-[--no-wait]` and `compass review --status [<id> [--json]]`, `compass review --wait <id>`,
+[--no-wait]`, `compass review <file>... [--why <path>=<line>]... [--title T]
+--read-only` and `compass review --status [<id> [--json]]`, `compass review --wait <id>`,
 `compass review --cancel <id>`, `compass review --close <id>`,
 `compass review --reply <id> <note> <text>`,
 `compass review --progress <id> working|done <text> [--step K --of M]`,
@@ -76,6 +77,23 @@ request for one of its documents, or 24 hours after the newest answer or
 revision close it (the rule is in `reviewlib`). Sending a request for a
 document writes `<id>.closed` beside every open, fully answered revisable
 request that lists it. A one-file answer handed on gets `<id>.verdict.taken`.
+
+`compass review <file>... --read-only [--why <path>=<line>]... [--title T]` puts a
+page in front of the human that asks nothing: the files follow the same rules,
+the request carries `"read_only": true` and no `revisable`, and the command
+prints the usual `requested <id> <file>` line and exits 0 at once, with no
+waiter, no acknowledgement wait and no `waiting:` line. Only the browser surface
+shows such a page: with another surface selected, or none, nothing is written,
+stderr reads `not shown: a page to read opens in the browser (compass review
+--editor web)` and the exit is 1. The review bar of a page to read has no
+Approve this document, Needs changes, Finish review or Edit here, the page is
+served without the note layer, and its one control, Close, writes `<id>.closed`.
+The review counts as answered from the moment it is written (see `reviewlib`):
+`--status <id>` shows `verdict: none (to read)`, the `--status` list leaves it
+out, and `--wait <id>` on it exits 1. It closes on Close, on `--close <id>`,
+when a later request lists one of its documents, or 24 hours after its request.
+`--read-only` goes with files, `--why` and `--title` only: with `--timeout`,
+`--no-wait` or any separate-run option the command exits 1 with the usage line.
 
 `compass review --wait <id> [--timeout S]` waits on the same request again:
 it prints the next answer or revision not yet handed on, in the same form and
@@ -269,8 +287,10 @@ import vaultlib
 
 POLL_SECONDS = 0.5
 ACK_SECONDS = 60
+NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
 USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S] [--no-wait]\n"
+         "       compass review <file>... [--why <path>=<line>]... [--title T] --read-only\n"
          "       compass review --status [<id> [--json]]\n"
          "       compass review --wait <id> [--timeout S]\n"
          "       compass review --cancel <id>\n"
@@ -291,7 +311,7 @@ def _parse(args):
             "status": False, "status_id": None, "json": False, "install": False, "cancel": None, "rewait": None, "close": None,
             "editor": None, "selected": False, "reply": None, "progress": None,
             "tour": None, "propose": None, "step": None, "of": None,
-            "serve": False, "detach": False, "stop": False, "port": None}
+            "serve": False, "detach": False, "stop": False, "port": None, "read_only": False}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -339,6 +359,8 @@ def _parse(args):
                 raise ValueError(f"{arg} needs a whole number, got {args[i]!r}")
         elif arg in ("--serve", "--detach", "--stop"):
             opts[arg[2:]] = True
+        elif arg == "--read-only":
+            opts["read_only"] = True
         elif arg == "--port":
             if i + 1 >= len(args):
                 raise ValueError("--port needs a port number")
@@ -401,6 +423,8 @@ def _parse(args):
         raise ValueError("--wait takes the request id and --timeout only")
     if opts["selected"] and not opts["install"]:
         raise ValueError("--selected goes with --install")
+    if opts["read_only"] and (any(modes) or opts["timeout"] is not None or not opts["wait"]):
+        raise ValueError("--read-only takes files, --why and --title only")
     if not any(modes) and not opts["files"]:
         raise ValueError("name the file to review")
     return opts
@@ -481,8 +505,11 @@ def _state_lines(state, live, why, service, labels):
     for part in ("lifecycle", "send", "answer", "next"):
         name = state["parts"][part]
         lines.append(f"{part}: {name} ({labels.get(f'{part}.{name}', name)})")
-    for document in state["parts"]["verdict"]:
-        lines.append(f"verdict {document['file']}: {document['state']}")
+    if state.get("read_only"):
+        lines.append("verdict: none (to read)")
+    else:
+        for document in state["parts"]["verdict"]:
+            lines.append(f"verdict {document['file']}: {document['state']}")
     for part, name in live.items():
         if name == "unknown":
             lines.append(f"{part}: unknown: {why.get(part, 'not held by the service')}")
@@ -894,6 +921,9 @@ def _rewait(request_id, timeout):
         sys.stderr.write(f"compass review: no review with id {request_id!r}\n")
         return 1
     request_path, request = found
+    if reviewlib.is_read_only(request):
+        sys.stderr.write(f"compass review: review {request_id!r} is a page to read; there is nothing to wait for\n")
+        return 1
     located = reviewlib.locate(vault, request)
     if located is None:
         sys.stderr.write(f"compass review: cannot place the documents of review {request_id!r}\n")
@@ -1011,27 +1041,35 @@ def _file_root(context):
     return context.get("file_root") or context["root"]
 
 
-def _prepare(given):
+def _prepare(given, read_only=False):
     """Check every file named on the command line, in order, and return
     `(documents, surface, context, vault, root, commit)`; raises
     `reviewlib.GitUnavailable` naming the first file that cannot go out.
     All files must sit in one vault and one git repository and be shown by
-    one surface. Each editor is asked about its add-on once for all files."""
+    one surface. Each editor is asked about its add-on once for all files. A
+    page to read (`read_only`) goes only to the browser surface and raises
+    `NotShown` for any other."""
     with reviewlib.shared_checks():
-        return _check_documents(given)
+        return _check_documents(given, read_only)
 
 
 class NeedsPage(reviewlib.GitUnavailable):
     """A Compass record sent to the browser without its page."""
 
 
-def _check_documents(given):
+class NotShown(reviewlib.GitUnavailable):
+    """A page to read that the selected surface cannot show."""
+
+
+def _check_documents(given, read_only=False):
     documents, first = [], None
     for name in given:
         document = Path(name).resolve()
         if not document.is_file():
             raise reviewlib.GitUnavailable(f"{name} is not a file")
         surface, context, reason = reviewlib.choose(document)
+        if read_only and (reason or not reviewlib.shows_in_browser(surface)):
+            raise NotShown(NOT_SHOWN)
         if reason:
             raise reviewlib.GitUnavailable(reason)
         try:
@@ -1113,9 +1151,12 @@ def run(args):
         return _editor(opts["editor"])
 
     try:
-        documents, surface, context, compass_vault, root, commit = _prepare(given)
+        documents, surface, context, compass_vault, root, commit = _prepare(given, opts["read_only"])
     except NeedsPage as exc:
         print(exc)
+        return 1
+    except NotShown as exc:
+        sys.stderr.write(f"not shown: {exc}\n")
         return 1
     except reviewlib.GitUnavailable as exc:
         print(f"not configured: {exc}")
@@ -1125,7 +1166,8 @@ def run(args):
     # request is withdrawn, and its waiter reports it withdrawn; in a
     # several-document request only that document moves to the new review,
     # and the others stay open.
-    carried = reviewlib.carried_notes(compass_vault, documents)
+    read_only = opts["read_only"]
+    carried = None if read_only else reviewlib.carried_notes(compass_vault, documents)
     for document in documents:
         while (older := reviewlib.under_review(compass_vault, document)) is not None:
             if not _is_last_open_row(compass_vault, older) and reviewlib.move_out(compass_vault, older, document):
@@ -1135,16 +1177,17 @@ def run(args):
         for path, _ in reviewlib.open_answered(compass_vault, document):
             reviewlib.closed_path(path).write_bytes(b"")
     several = len(documents) > 1
-    changes = reviewlib.changes_record(compass_vault, root, documents)
+    changes = b"" if read_only else reviewlib.changes_record(compass_vault, root, documents)
     request, request_path = reviewlib.write_request(
         compass_vault, surface.NAME, _file_root(context), documents[0], opts["title"],
         step_aside=not surface.has_focus(), commit=commit,
         documents=[(d, reasons.get(_key(g))) for d, g in zip(documents, given)] if several else None,
         session=os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
-        project=Path(compass_vault).parent.name, changes=changes, revisable=True, carried=carried)
+        project=Path(compass_vault).parent.name, changes=changes, revisable=not read_only, carried=carried,
+        read_only=read_only)
     surface.deliver(context, request_path)
     print(f"requested {request['id']} {request['file']}", flush=True)
-    if not opts["wait"]:
+    if read_only or not opts["wait"]:
         return 0
     rels = [entry["file"] for entry in request["files"]] if several else [request["file"]]
     return _wait(request, request_path, list(zip(rels, documents)), opts["timeout"], root, compass_vault,

@@ -78,6 +78,11 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        closed. A stream open on the review's page
                                        gets the frame `{"type": "finished"}` and
                                        ends.
+    POST /r/<id>/<token>/close         `{}`: closes a page to read (`reviewlib.close`,
+                                       which writes `<id>.closed`); answered
+                                       `{"type": "closed"}`. A review that is not a
+                                       page to read is answered 409, a closed one
+                                       410.
     POST /r/<id>/<token>/open          `{"document"}`: the record of that listed
                                        position opens through `launch_editor` and
                                        is answered `{"type": "opened", "editor":
@@ -139,6 +144,12 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        Answered 404 for an unknown review and 400
                                        when `review` is not a string.
     POST /stop                         `{"secret"}` ends the service.
+
+A review that is a page to read (`reviewlib.is_read_only`) is served without the note
+layer: its pages carry the review state list, the character and one script that draws the
+character with the words "To read: nothing to answer", and its bar is the read-only bar of
+`review_surfaces.web`. Every write to it (a verdict, Finish review, a note message, a record
+save) is answered 409 and writes nothing.
 
 A request whose Host is not this service's address (`127.0.0.1:<port>` or
 `localhost:<port>`), a POST whose Origin is not this service's origin (the
@@ -469,6 +480,30 @@ def build_page(page_text, layer_source, state):
             f"<script>{script_safe(REDIRECT_SCRIPT)}</script>"
             f"<script>{script_safe(layer_source)}</script>"
             f"<script>{script_safe(HOST_SCRIPT)}</script>")
+    closes = list(re.finditer(r"</body\s*>", mask_inert(page_text), flags=re.IGNORECASE))
+    end = closes[-1].start() if closes else len(page_text)
+    return page_text[:end] + tail + page_text[end:]
+
+
+READ_ONLY_SCRIPT = r"""
+(function () {
+  var made = window.CompassCharacter;
+  if (!made || typeof made.create !== "function" || !document.body) return;
+  var words = "__WORDS__";
+  made.create({ doc: document, root: document.body, look: "state_lifecycle_open", words: function () { return words; } });
+})();
+""".replace("__WORDS__", web.STATE_WORDS["to_read"])
+
+
+def build_read_only_page(page_text, layer_source):
+    """`page_text` for a page to read: the redirect script, `layer_source` (the
+    state list and the character) and the script that draws the character,
+    inserted before the last closing body tag that is real markup. It carries no
+    note layer, no state block and no host script, so nothing on it posts to the
+    service."""
+    tail = (f"<script>{script_safe(REDIRECT_SCRIPT)}</script>"
+            f"<script>{script_safe(layer_source)}</script>"
+            f"<script>{script_safe(READ_ONLY_SCRIPT)}</script>")
     closes = list(re.finditer(r"</body\s*>", mask_inert(page_text), flags=re.IGNORECASE))
     end = closes[-1].start() if closes else len(page_text)
     return page_text[:end] + tail + page_text[end:]
@@ -911,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
         if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("POST", "verdict"),
-                                ("POST", "open"), ("POST", "done"), ("POST", "record")):
+                                ("POST", "open"), ("POST", "done"), ("POST", "close"), ("POST", "record")):
             raise Refusal(404, "not found")
         if tail == "live":
             return self.take_live(service, review_id)
@@ -926,6 +961,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.take_verdict(service, request_path, request)
         if tail == "done":
             return self.take_done(service, request_path, request)
+        if tail == "close":
+            return self.take_close(service, request_path, request)
         return self.open_record(service, request)
 
     def document_index(self, request, text):
@@ -1015,6 +1052,10 @@ class Handler(BaseHTTPRequestHandler):
                               for path in (MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
+        if reviewlib.is_read_only(request):
+            reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
+            return self.answer(200, build_read_only_page(page_text, reading).encode("utf-8"),
+                               "text/html; charset=utf-8")
         state, text, body = service.state_of(request_path, index)
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
@@ -1037,15 +1078,17 @@ class Handler(BaseHTTPRequestHandler):
         located = reviewlib.locate(service.vault, request)
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
-        current = reviewlib.current_verdicts(request_path, request)
-        asked = reviewlib.open_questions(service.vault, request_path, request, range(len(located[1])))
+        read_only = reviewlib.is_read_only(request)
+        current = {} if read_only else reviewlib.current_verdicts(request_path, request)
+        asked = {} if read_only else reviewlib.open_questions(service.vault, request_path, request,
+                                                              range(len(located[1])))
         listed = []
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
                            "rel": rel, "open_questions": asked.get(index, [])})
         closed = reviewlib.has_ended(request_path, request)
-        if not closed:
+        if not closed and not read_only:
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
         working = not closed and reviewlib.compass_works(request_path)
@@ -1061,7 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
                    if _ID.fullmatch(other["id"])]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
-                           waiting=waiting)
+                           waiting=waiting, read_only=read_only)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1094,7 +1137,13 @@ class Handler(BaseHTTPRequestHandler):
         if count:
             raise Refusal(409, reviewlib.open_questions_words(count))
 
+    def refuse_read_only(self, request):
+        """Refuse with 409 a write to a page to read."""
+        if reviewlib.is_read_only(request):
+            raise Refusal(409, reviewlib.READ_ONLY_REFUSAL)
+
     def take_verdict(self, service, request_path, request):
+        self.refuse_read_only(request)
         body = self.read_object({"document", "verdict", "note"})
         position = self.position_in(request, body)
         word = body.get("verdict")
@@ -1111,7 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
-            raise Refusal({"closed": 410, "settled": 409}.get(refused.reason, 400), str(refused))
+            raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except reviewlib.NotesError as error:
@@ -1120,7 +1169,19 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
 
+    def take_close(self, service, request_path, request):
+        """Close a page to read by writing its `<id>.closed`."""
+        self.read_object(set())
+        if not reviewlib.is_read_only(request):
+            raise Refusal(409, "only a page to read closes this way")
+        try:
+            reviewlib.close(service.vault, request["id"])
+        except OSError as error:
+            raise Refusal(503, f"the review files could not be written ({error})")
+        self.answer(200, {"type": "closed"})
+
     def take_done(self, service, request_path, request):
+        self.refuse_read_only(request)
         self.read_object(set())
         current = reviewlib.current_verdicts(request_path, request)
         moved = reviewlib.moved_indexes(request_path, request)
@@ -1130,7 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
-            raise Refusal({"closed": 410, "working": 409}.get(refused.reason, 400), str(refused))
+            raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except reviewlib.NotesError as error:
@@ -1197,6 +1258,7 @@ class Handler(BaseHTTPRequestHandler):
         """Replace the record at the body's `document` with its `text` when its
         bytes still have the hash `base`, then answer the hash of what the disk
         holds."""
+        self.refuse_read_only(request)
         body = self.read_object({"document", "text", "base"}, limit=MAX_BODY, exact=True)
         position = self.position_in(request, body)
         text, base = body["text"], body["base"]
@@ -1223,7 +1285,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refusal(409, "the record changed since this page loaded it")
                 written = write_whole(record, data, held)
         except reviewlib.AnswerRefused as refused:
-            raise Refusal(410, str(refused))
+            raise Refusal(409 if refused.reason == "read_only" else 410, str(refused))
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except OSError as error:
@@ -1231,6 +1293,7 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200, {"type": "saved", "document": position, "hash": written})
 
     def take_message(self, service, review_id, index, request_path):
+        self.refuse_read_only(reviewlib.read_json(request_path))
         raw = self.read_body(MAX_BODY)
         try:
             message = json.loads(raw.decode("utf-8"), parse_constant=refuse_constant)
@@ -1243,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
             with reviewlib.while_open(request_path):
                 rev = self.save_message(page, message, request_path, index)
         except reviewlib.AnswerRefused as refused:
-            raise Refusal(410, str(refused))
+            raise Refusal(409 if refused.reason == "read_only" else 410, str(refused))
         except reviewlib.LockTimeout as error:
             raise Refusal(503, str(error))
         except reviewlib.NotesError as error:
