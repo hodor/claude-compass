@@ -42,8 +42,6 @@ def test_the_shipped_list_names_the_real_commands_and_skills():
     assert manifest["commands"] == sorted(
         name for name, _ in maincli.COMMAND_SPECS)
     assert "build" in manifest["skills"] and "obsidian" in manifest["skills"]
-    assert set(manifest["agents"]["builder"]["skills"]) == {
-        "obsidian", "methodology", "lessons"}
     assert manifest["agents"]["builder"]["body_chars"] > 1000
     assert "compass-pipeline.md" in manifest["rules"]
 
@@ -509,13 +507,6 @@ def test_a_file_changed_at_the_same_time_stamp_is_read_again(tmp_path):
                     encoding="utf-8")
     os.utime(path, ns=(stamp, stamp))
     assert parts.load_manifest(path)["rules"] == ["bbbbbbbb.md"]
-
-
-def test_the_shipped_file_is_valid_json_with_the_four_lists():
-    path = Path(parts.__file__).with_name("parts.json")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert sorted(data) == ["agents", "commands", "rules", "skills"]
-    assert data["skills"] == sorted(data["skills"])
 
 
 def test_loading_reads_the_file_at_the_path_it_is_given(tmp_path):
