@@ -47,6 +47,8 @@ from test_review import ANSWER_WAIT_SECONDS, ReviewProject  # noqa: E402
 ACK = 0.6
 POLL = 0.05
 LINE = r"^waiting: (?P<label>.+?) has not picked up review (?P<id>\S+) yet; (?P<fix>.+)$"
+
+
 class _ThreadStreams:
     """A text stream that keeps what each thread writes in its own buffer."""
 

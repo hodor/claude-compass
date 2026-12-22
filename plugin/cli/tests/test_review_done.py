@@ -55,8 +55,7 @@ for another review's token, a foreign origin or a body carrying a verdict; a
 Done on a review past its revision window; a finished review that still takes a
 note, an answer or a send; a reload that answers 410 where the person expects to
 see the review finished, or that shows an unknown review as finished; a Done
-control that stays on during a round or after the close; a skill that tells the
-agent to close a review the page already closed.
+control that stays on during a round or after the close.
 """
 
 import json

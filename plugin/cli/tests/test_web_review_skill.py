@@ -18,8 +18,8 @@ operands, a progress state `compass review` refuses, a tour example the notes
 layer rejects, `--progress working` placed after the work it announces, a
 revision that builds with `--since` before the card list is read back, a page
 built before its record is committed, a review that lists only one of the two
-files, a rule that appears only as a negation of itself, home paths and
-private names, and a research-run citation a reader of the skill cannot follow.
+files, home paths and private names, and a research-run citation a reader of
+the skill cannot follow.
 
 Cases are rows: each test below is one behaviour of the skill and its
 `subTest` rows are the individual rules.

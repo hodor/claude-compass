@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
 from tests.test_review import ids_ahead  # noqa: E402
-from tests.test_review_web import WebProject, serve_module, web_module  # noqa: E402
+from tests.test_review_web import WebProject, web_module  # noqa: E402
 
 PREPARING = "Compass is preparing the next version"
 READY = "Next version is ready"

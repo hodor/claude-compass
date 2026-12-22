@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from review_surfaces import web  # noqa: E402
 
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the layer")
 class RegistryTypes(unittest.TestCase):
     def test_the_types_are_the_registry_s_even_when_a_source_scan_finds_none(self):

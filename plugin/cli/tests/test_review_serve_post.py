@@ -23,7 +23,6 @@ import threading
 import time
 import tracemalloc
 import unittest
-from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,7 +31,7 @@ import proctree  # noqa: E402
 import reviewlib  # noqa: E402
 import runtmp  # noqa: E402
 from tests.test_review_notes import COMPASS, NotesProject, make_message, make_note  # noqa: E402
-from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, part  # noqa: E402
+from tests.test_review_per_document_verdict import PLAN, SPEC2, part  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
     PAGE_INDEX,
     PAGE_REL,
@@ -40,8 +39,6 @@ from tests.test_review_serve import (  # noqa: E402
     ServeProject,
     free_start_port,
     http_request,
-    kill_pid,
-    pid_alive,
     port_open,
     token_for,
 )

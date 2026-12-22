@@ -20,12 +20,10 @@ report done, and a table that does not carry the states.
 import json
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
-from tests.test_review_per_document_verdict import SPEC1  # noqa: E402
 from tests.test_review_state import StateProject  # noqa: E402
 
 

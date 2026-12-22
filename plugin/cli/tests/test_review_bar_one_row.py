@@ -74,7 +74,7 @@ class OneRow(unittest.TestCase):
         for panel in re.findall(r'<section role="tabpanel".*?</section>', text, re.DOTALL):
             self.assertNotIn('class="review-title"', panel)
 
-    def test_open_state_is_a_dot_whose_words_stay_readable(self):
+    def test_the_open_state_keeps_its_words_and_tooltip(self):
         """Adversarial where: the open state loses its words for screen
         readers and the tooltip."""
         text = paired_bar()

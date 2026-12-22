@@ -8486,8 +8486,7 @@ describe("icons adversarial: the generated region of main.js", () => {
 
 // Adversarial where: the icon rules fix a colour or a pixel size, let a long
 // word squeeze the icon to nothing, place its gap on a physical side that is the
-// wrong side in right-to-left text, or a `compass-dot` rule stays in the
-// stylesheet though nothing draws a dot.
+// wrong side in right-to-left text.
 describe("icons adversarial: the stylesheet of the icons", () => {
   const rules = [...STYLES_TEXT.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
   const iconRules = rules.filter((r) => /\.compass-icon\b/.test(r.selector));
