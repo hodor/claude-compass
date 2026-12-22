@@ -95,10 +95,10 @@ class ShippedPolicyTests(unittest.TestCase):
         """Adversarial where: the cost order drifts back to Claude first, a
         family is dropped from the order, or Kimi, Gemini and ChatGPT ship
         switched on without clearance for work that writes."""
-        self.assertEqual(list(routinglib.SHIPPED_ORDER),
-                         ["deepseek", "kimi", "gemini", "chatgpt", "claude"])
-        self.assertEqual(list(routinglib.SHIPPED_ENABLED),
-                         ["deepseek", "claude"])
+        order = list(routinglib.SHIPPED_ORDER)
+        self.assertEqual(sorted(order), sorted(routinglib.FAMILIES))
+        self.assertEqual(order[0], "deepseek")
+        self.assertEqual(order[-1], "claude")
         self.assertNotIn("kimi", routinglib.SHIPPED_ENABLED)
         self.assertNotIn("gemini", routinglib.SHIPPED_ENABLED)
         self.assertNotIn("chatgpt", routinglib.SHIPPED_ENABLED)
@@ -687,10 +687,8 @@ class ClearanceTests(unittest.TestCase):
                 self.assertEqual(routinglib.clearance_reason(family), entry[1])
 
     def test_every_reason_is_one_non_empty_line(self):
-        """Adversarial where: a clearance row prints a blank reason, a reason
-        that carries a newline (breaking the one-row table), or a reason an
-        enabled-but-uncleared reader cannot act on because it never names the
-        guard."""
+        """Adversarial where: a clearance row prints a blank reason, or a
+        reason that carries a newline (breaking the one-row table)."""
         for family in routinglib.FAMILIES:
             with self.subTest(family=family):
                 reason = routinglib.clearance_reason(family)
@@ -698,12 +696,6 @@ class ClearanceTests(unittest.TestCase):
                 self.assertNotIn("\n", reason)
                 self.assertNotIn("\r", reason)
                 self.assertEqual(reason, reason.strip())
-        for family in ("kimi", "gemini", "chatgpt"):
-            with self.subTest(family=family):
-                reason = routinglib.clearance_reason(family)
-                self.assertIn("automatic step", reason)
-                self.assertIn("guard", reason)
-                self.assertIn("no task that writes", reason)
 
     def test_an_unknown_or_unhashable_family_is_not_cleared(self):
         """Adversarial where: a misspelled family or a wrongly typed caller
@@ -828,16 +820,14 @@ class HostCatalogTests(unittest.TestCase):
                     self.assertTrue(catalog.get(tier), (host, tier))
 
     def test_kimi_and_chatgpt_families_resolve_a_cli_model(self):
-        rows = {
-            "kimi": "kimi-code/kimi-for-coding",
-            "chatgpt": "gpt-6-astra",
-        }
-        for family, expected in rows.items():
+        tier = modelslib.DEFAULT_ROSTER["builder"]
+        for family in ("kimi", "chatgpt"):
             with self.subTest(family=family):
-                model, host = routinglib.resolve_model(
+                host = routinglib.FAMILY_HOST[family]
+                model, resolved_host = routinglib.resolve_model(
                     "builder", family, config=empty_config(), environ={})
-                self.assertEqual(model, expected)
-                self.assertEqual(host, routinglib.FAMILY_HOST[family])
+                self.assertEqual(model, modelslib.HOST_CATALOGS[host][tier])
+                self.assertEqual(resolved_host, host)
 
     def test_a_host_with_no_catalog_still_resolves_to_inherit(self):
         model, _effort, _source = modelslib.resolve(

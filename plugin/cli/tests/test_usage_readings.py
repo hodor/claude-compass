@@ -13,7 +13,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import maincli  # noqa: E402
 from commands import usage as usage_cmd  # noqa: E402
 from compassapi import privacy  # noqa: E402
 from test_usage_tokens import (  # noqa: E402,F401
@@ -342,18 +341,24 @@ def test_a_refused_option_saves_nothing(world, compass_home):
 
 # ----- help and the code-library lines
 
-def test_the_usage_text_names_each_saved_reading_option():
-    for text in ("--save", "--label", "--list", "--compare", "--same-period"):
-        assert text in usage_cmd.USAGE
-    for text in ("--save", "--list", "--compare", "--same-period"):
-        assert text in usage_cmd.TOKENS_USAGE_LINE
-    code, out, _ = invoke("--help")
-    assert code == 0 and out.strip() == usage_cmd.USAGE.strip()
+OPTION_ARGV = {
+    "--days": (["--days", "3"], "days", 3),
+    "--all-compass": (["--all-compass"], "all", True),
+    "--top": (["--top", "2"], "top", 2),
+    "--json": (["--json"], "json", True),
+    "--save": (["--save"], "save", True),
+    "--label": (["--save", "--label", "x"], "label", "x"),
+    "--list": (["--list"], "list", True),
+    "--compare": (["--compare", "latest"], "compare", "latest"),
+    "--same-period": (["--compare", "latest", "--same-period"], "same_period", True),
+}
 
 
-def test_the_command_list_holds_no_command_for_saved_readings():
-    names = [name for name, _ in maincli.COMMAND_SPECS]
-    assert "readings" not in names and "tokens" not in names
+def test_every_option_the_usage_text_names_is_parsed():
+    named = set(re.findall(r"--[a-z][a-z-]*", usage_cmd.USAGE))
+    assert named == set(OPTION_ARGV)
+    for option, (argv, key, value) in OPTION_ARGV.items():
+        assert usage_cmd._parse_tokens(argv)[key] == value, option
 
 
 # ----- privacy

@@ -12,6 +12,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+from commands import retention  # noqa: E402
 
 SKILL = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -23,6 +24,7 @@ SKILL = os.path.join(
 # and never match; capitalised prose ("Compass is", "compass CLI") neither.
 COMMAND_REF = re.compile(r"\bcompass[ \t]+([a-z][a-z0-9-]*)\b")
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
+OFFERED_DAYS = re.compile(r"\bcompass[ \t]+retention[ \t]+--set[ =]([^\s`]+)")
 
 
 def read_skill():
@@ -51,11 +53,14 @@ def command_references(text):
 
 
 class SetupRetentionTests(unittest.TestCase):
-    def test_skill_names_retention_set(self):
-        self.assertIn("compass retention --set", read_skill())
-
-    def test_skill_offers_the_ten_year_value(self):
-        self.assertIn("compass retention --set 3650", read_skill())
+    def test_every_offered_retention_value_is_accepted(self):
+        """Adversarial where: the skill offers a `--set` value the retention
+        command refuses, so the human copies a line that fails."""
+        offered = OFFERED_DAYS.findall(read_skill())
+        self.assertTrue(offered, "setup skill offers no retention value")
+        for raw in offered:
+            with self.subTest(value=raw):
+                self.assertIsNotNone(retention._parse_days(raw))
 
     def test_every_named_command_is_registered(self):
         registered = {name for name, _ in maincli.COMMAND_SPECS}

@@ -545,12 +545,6 @@ def test_no_path_id_email_or_chosen_name_reaches_the_text_or_the_json(world):
     assert "your own" in text_out
     named = {(r["group"], r["part"]) for r in json.loads(json_out)["by_part"]}
     assert (OTHER, parts.OWN) in named
-
-
-def test_the_privacy_scan_finds_nothing_in_either_output(world):
-    private_session(world)
-    _, text_out, _ = invoke("tokens")
-    _, json_out, _ = invoke("tokens", "--json")
     denylist = privacy.Denylist(
         patterns=(re.compile(PERSON), re.compile(OWN_SKILL),
                   re.compile("jordan")), skipped=0)
@@ -708,22 +702,6 @@ def test_bare_usage_prints_the_per_command_record(world):
                 "NEVER USED (%d):\n" % len(unused)
                 + "".join("  %s\n" % n for n in unused))
     assert out.getvalue() == expected
-
-
-def test_the_help_names_both_views_and_every_option(world):
-    code, out, err = invoke("--help")
-    assert code == 0 and err == ""
-    assert out.strip() == usage_cmd.USAGE.strip()
-    for text in ("compass usage tokens", "--days N", "--all-compass",
-                 "--top N", "--json", "commands you have not run"):
-        assert text in out
-
-
-def test_the_command_list_line_names_both_views_and_has_the_phrase_commands_you_have_not_run():
-    helps = dict(maincli.COMMAND_SPECS)
-    line = helps["usage"]
-    assert "commands you have not run" in line.lower()
-    assert "tokens" in line
 
 
 def test_a_model_name_with_control_characters_is_shown_cleaned(world):

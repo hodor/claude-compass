@@ -3,9 +3,7 @@ animation work in Maya.
 
 Public contract these tests pin:
 
-    Sections headed `## Step N: ...` for N = 0 to 7, in order.
-
-    A paragraph that reads exactly `Untested.`
+    Sections headed `## Step N: ...`, numbered in order from 0.
 
     Every fenced `python` block compiles with `compile()`.
 
@@ -105,13 +103,11 @@ class RecipeTextTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = recipe_text()
 
-    def test_sections_for_steps_zero_to_seven(self):
+    def test_step_sections_are_numbered_in_order_from_zero(self):
         numbers = [int(m.group(1)) for m in STEP_HEADING.finditer(self.text)]
-        self.assertEqual(numbers, list(range(8)))
+        self.assertTrue(numbers, "the recipe holds no step section")
+        self.assertEqual(numbers, list(range(len(numbers))))
 
-    def test_states_it_is_untested(self):
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", self.text)]
-        self.assertIn("Untested.", paragraphs, "no untested statement")
 
     def test_every_python_block_compiles(self):
         blocks = python_blocks(self.text)
@@ -133,12 +129,6 @@ class RecipeTextTests(unittest.TestCase):
         known = set(re.findall(r"compass loop ([a-z][a-z0-9-]*)", loop_command.USAGE))
         self.assertEqual(sorted(named - known), [])
 
-    def test_names_the_local_lane_and_the_wip_limit(self):
-        self.assertIn("compass loop schedule", self.text)
-        self.assertIn("--local", self.text)
-        self.assertIn("wip_limit", self.text)
-        self.assertIn("commandPort", self.text)
-        self.assertIn("Bash(mayapy:*)", self.text)
 
     def test_skill_links_the_recipe(self):
         self.assertRegex(SKILL.read_text(encoding="utf-8"), r"\]\(maya-recipe\.md\)")

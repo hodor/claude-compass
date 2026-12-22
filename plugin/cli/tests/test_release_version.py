@@ -17,10 +17,9 @@ class ReleaseVersion(unittest.TestCase):
         self.assertIsNotNone(match, "version %r is not major.minor.patch" % text)
         return tuple(int(part) for part in match.groups())
 
-    def test_version_is_above_the_last_shipped_release(self):
-        self.assertGreater(self.read_version(), LAST_SHIPPED)
-
     def test_minor_number_moved_for_a_release_with_a_new_agent(self):
+        """A minor number above the last shipped one also puts the whole
+        version above the last shipped release."""
         major, minor, _ = self.read_version()
         self.assertGreater((major, minor), LAST_SHIPPED[:2])
 

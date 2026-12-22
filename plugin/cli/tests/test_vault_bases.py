@@ -42,10 +42,6 @@ def referenced_keys(text):
 
 
 class ShippedBases(unittest.TestCase):
-    def test_every_base_file_ships(self):
-        for name in obsidian.BASE_FILES:
-            self.assertTrue((BASES / name).is_file(), name)
-
     def test_bases_parse_with_views(self):
         for name in obsidian.BASE_FILES:
             data = load_yaml((BASES / name).read_text(encoding="utf-8"))

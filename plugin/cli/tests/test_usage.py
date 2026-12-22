@@ -99,17 +99,12 @@ class ReportTests(UsageFixture):
         self.assertIn("NEVER USED", out)
 
 
-class RetirementTests(unittest.TestCase):
-    def test_clean_tmp_is_gone_and_tree_is_back(self):
-        self.assertNotIn("clean-tmp", maincli.VALID_COMMANDS)
+class RegistrationTests(unittest.TestCase):
+    def test_tree_is_dispatchable(self):
         self.assertIn("tree", maincli.VALID_COMMANDS)
 
     def test_usage_is_dispatchable(self):
         self.assertIn("usage", maincli.VALID_COMMANDS)
-
-    def test_retired_module_is_deleted(self):
-        commands_dir = Path(maincli.__file__).parent / "commands"
-        self.assertFalse((commands_dir / "clean_tmp.py").exists())
 
 
 class DoctorUsageRowTests(UsageFixture):

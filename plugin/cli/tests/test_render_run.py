@@ -36,6 +36,7 @@ CLI_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(CLI_DIR))
 
 import renderlib  # noqa: E402
+from commands import code  # noqa: E402
 from compassapi import render  # noqa: E402
 
 LAUNCHER = CLI_DIR / "compass"
@@ -460,12 +461,8 @@ def test_render_is_a_compassapi_module_and_not_a_registered_command():
 
 
 def test_code_list_names_the_render_module():
-    done = subprocess.run(
-        [sys.executable, str(LAUNCHER), "code", "--list"],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert done.returncode == 0, done.stderr
-    assert any(line.split()[0] == "render" for line in done.stdout.splitlines())
+    names = dict(code.list_modules())
+    assert "render" in names and names["render"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a .cmd shim is a Windows file kind")

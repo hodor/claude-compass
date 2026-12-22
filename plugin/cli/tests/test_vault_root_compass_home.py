@@ -11,12 +11,14 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import tmplib  # noqa: E402
 import vaultlib  # noqa: E402
 
 
 class CompassHomeIsNeverAVaultTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(tmplib.remove_tree, self.tmp)
         self.home_store = self.tmp / ".compass"
         (self.home_store / "sessions").mkdir(parents=True)
         self.work = self.tmp / "work" / "nested"

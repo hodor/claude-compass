@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import test_make_domain_rename as base  # noqa: E402
+import tmplib  # noqa: E402
 import vaultlib  # noqa: E402
 
 
@@ -198,6 +199,10 @@ class RenamePathTests(base.DomainFixture):
 
 @unittest.skipIf(shutil.which("git") is None, "git not available")
 class UndoGitTests(base.DomainFixture):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(tmplib.remove_tree, self.project / ".git")
+
     def test_undo_of_a_git_tracked_domain_archives_and_removes_the_folder(self):
         """Adversarial where: `git mv` of the only tracked file takes the
         now-empty folder with it (or leaves it), so the following `rmdir`

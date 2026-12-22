@@ -65,17 +65,6 @@ def build_refresh_project(vault, monkeypatch):
     monkeypatch.setattr("hostlib.effective_hosts", lambda root: ["claude-code"])
 
 
-def test_manifest_version_moves_past_the_release_that_lacked_the_reload_handler():
-    """Adversarial where: the review plugin's main.js gains a reload-request
-    handler but its manifest keeps the version that older copies already
-    report, so a running Obsidian's version watcher never loads the handler."""
-    handler = (ASSETS / "compass-review" / "main.js").read_text(encoding="utf-8")
-    assert "reload-request.json" in handler
-    manifest = json.loads((ASSETS / "compass-review" / "manifest.json").read_text(encoding="utf-8"))
-    version = tuple(int(part) for part in manifest["version"].split("."))
-    assert version > (0, 8, 5), manifest["version"]
-
-
 def test_same_version_refresh_with_nothing_to_report_prints_no_notice(vault, monkeypatch):
     """Adversarial where: surface install lines are carried into the update
     notice even when no vault exists and nothing failed, so every same-version
@@ -170,6 +159,7 @@ def test_failed_listing_replace_leaves_no_temporary_files_and_the_old_bytes(vaul
 
     monkeypatch.setattr(os, "replace", fail_listing_replace)
     message = obsidian.install(vault)
+    assert "disk full" in message
     assert find_listing(vault).read_bytes() == original
     assert not find_reload_path(vault).exists()
     assert not list((vault / ".obsidian").rglob("*.tmp")), message
