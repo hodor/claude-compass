@@ -146,6 +146,30 @@ class Watch(Folder):
             self.assertIn("one", self.names(watch, {"one"}))
 
 
+    def test_a_folder_removed_and_made_again_is_heard_once_it_is_added_again(self):
+        watch = self.watch()
+        other = self.base / "other"
+        other.mkdir()
+        self.assertTrue(watch.add(other))
+        other.rmdir()
+        self.assertEqual(self.names(watch, {None}), {None})
+        other.mkdir()
+        self.assertTrue(watch.add(other))
+        (other / "three").write_text("x", encoding="utf-8")
+        self.assertIn("three", self.names(watch, {"three"}))
+
+    def test_a_folder_under_a_watched_tree_is_named_and_leaves_its_parent_free_to_rename(self):
+        root = self.base / "root"
+        (root / "specs" / "deep").mkdir(parents=True)
+        watch = dirwatch.FolderWatch()
+        self.addCleanup(watch.close)
+        self.assertTrue(watch.add(root, tree=True))
+        self.assertTrue(watch.add(root / "specs" / "deep"))
+        (root / "specs" / "deep" / "page").write_text("x", encoding="utf-8")
+        self.assertIn("page", self.names(watch, {"page"}))
+        os.replace(root / "specs", root / "moved")
+
+
 class Served(Folder):
     def serve(self, idle_seconds=None):
         first = free_start_port(1)
@@ -218,6 +242,19 @@ class Push(Served):
         reviewlib.closed_path(path).write_bytes(b"")
         thread.join(10)
         self.assertNotEqual(json.loads(found[0][2])["changed"], mark)
+
+    def test_a_review_first_seen_while_serving_a_request_still_reaches_the_open_pages(self):
+        self.record_request(self.RID)
+        service = self.serve()
+        thread, found = self.live(service, self.RID, f"&seen={service.index().version}")
+        time.sleep(0.3)
+        with mock.patch.object(service, "on_files", lambda changes: None):
+            self.record_request(self.OTHER, title="The second", file="specs/b.md")
+            time.sleep(0.3)
+            status = http_request(service.port, "GET", service.bar_address(self.RID))[0]
+        self.assertEqual(status, 200)
+        thread.join(10)
+        self.assertEqual(json.loads(found[0][2])["waiting"]["add"][0][1], "The second")
 
 
 class Ports(unittest.TestCase):
