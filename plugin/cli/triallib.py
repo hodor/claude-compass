@@ -5,8 +5,9 @@ Compass or has it taken out, and what one run in it did.
 Claude Code files, puts Compass in or takes it out, and commits that state as
 the run's base. A person then works in the folder with Claude Code. `finish`
 reads the tokens of the folder's sessions, saves the run's changes as a patch,
-runs the test command and removes the folder. `discard` saves the patch and
-removes the folder, and `remove` tries again for a folder that was in use.
+runs the test command, keeps the result as `<name>.result.json` beside the
+patch and removes the folder. `discard` saves the patch and removes the
+folder, and `remove` tries again for a folder that was in use.
 
 A run folder lies outside every checkout of the project, because Claude Code
 reads every `CLAUDE.md` in the folders above its own, and its path is at most
@@ -37,6 +38,7 @@ from compassapi import parts, tokens
 
 ARMS = ("with", "without")
 QUIET_SECONDS = 10
+RESULT_SUFFIX = ".result.json"
 MAX_RUN_FOLDER = 200
 _LONGEST_NAME = len("t99-without-1-a99")
 
@@ -615,14 +617,30 @@ def _run_tests(folder: Path, command: str, output: Path,
             "failed": failed, "timed_out": timed_out}
 
 
+def _keep_result(path: Path, result: Dict[str, Any]) -> None:
+    """Write the result of a run under a temporary name and rename it."""
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_bytes(json.dumps(result).encode("utf-8"))
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise TrialRunError(
+            "the result of the run cannot be kept at %s: %s" % (path, exc))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def finish(folder: Union[str, Path], test: str, base: str,
            out_dir: Union[str, Path], arm: str, name: str,
            timeout: float = 1800) -> Dict[str, Any]:
     """End the run in `folder`: read the tokens of its sessions, save its
     changes, run `test` in it and remove it. Returns `tests`, `reading`,
-    `arm_check`, `compass_changed`, `patch`, `output` and `removed`. Refuses,
-    with the folder left as it is, while its sessions are missing, still being
-    written or hold no request."""
+    `arm_check`, `compass_changed`, `patch`, `output` and `removed`. Before the
+    removal the same result, `removed` false, is written to `out_dir` as
+    `<name>.result.json`, so it outlasts a process that ends while removing.
+    Refuses, with the folder left as it is, while its sessions are missing,
+    still being written or hold no request, or the result cannot be written."""
     if arm not in ARMS:
         raise TrialRunError("the arm is %s, not %r" % (" or ".join(ARMS), arm))
     if _is_link(folder):
@@ -664,9 +682,12 @@ def finish(folder: Union[str, Path], test: str, base: str,
         arm_check = "Compass text in a run without Compass"
     elif arm == "with" and not held:
         arm_check = "no Compass text in a run with Compass"
-    return {"tests": tests, "reading": reading.as_dict(),
-            "arm_check": arm_check, "compass_changed": changed,
-            "patch": patch, "output": output, "removed": remove(folder)}
+    result = {"tests": tests, "reading": reading.as_dict(),
+              "arm_check": arm_check, "compass_changed": changed,
+              "patch": patch, "output": output, "removed": False}
+    _keep_result(out_dir / (name + RESULT_SUFFIX), result)
+    result["removed"] = remove(folder)
+    return result
 
 
 def discard(folder: Union[str, Path], base: str, out_dir: Union[str, Path],

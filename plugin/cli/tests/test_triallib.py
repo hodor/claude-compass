@@ -1144,6 +1144,63 @@ def test_a_session_file_that_vanishes_during_finish_is_a_refusal(
     assert list((root / "out").iterdir()) == []
 
 
+# ----- the kept result
+
+def kept_result(root):
+    return root / "out" / (NAME + ".result.json")
+
+
+def test_the_result_is_on_disk_before_the_run_folder_is_removed(
+        root, monkeypatch):
+    """Adversarial where: the process ends while the folder is being removed,
+    after the tests ran, and nothing holds the result."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    triallib = lib()
+
+    def process_ends(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(triallib, "remove", process_ends)
+    with pytest.raises(KeyboardInterrupt):
+        finish(root, folder, base)
+
+    kept = read_json(kept_result(root))
+    assert kept["arm_check"] == "ok" and kept["removed"] is False
+    assert kept["tests"]["exit"] == 0
+    assert kept["reading"]["totals"]["requests"] == 1
+    assert (kept["patch"], kept["output"], kept["compass_changed"]) == (
+        NAME + ".patch", NAME + ".tests.txt", False)
+
+
+def test_the_kept_result_is_what_finish_returns_before_the_removal(root):
+    """Adversarial where: the file on disk and the returned result differ, so
+    a run recorded from the file is not the run that was measured."""
+    _, folder, base = prepared(root)
+    give_session(folder)
+
+    result = finish(root, folder, base)
+
+    assert result["removed"] is True
+    assert read_json(kept_result(root)) == dict(result, removed=False)
+
+
+def test_a_result_that_cannot_be_kept_leaves_the_run_folder(root):
+    """Adversarial where: the folder is removed although nothing holds the
+    result on disk, so the run cannot be finished again."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    kept_result(root).mkdir()
+    triallib = lib()
+
+    with pytest.raises(triallib.TrialRunError, match="cannot be kept"):
+        finish(root, folder, base)
+
+    assert folder.resolve() in worktrees(project)
+    assert [path.name for path in (root / "out").iterdir()
+            if path.name.endswith(".tmp")] == []
+
+
 # ----- long paths
 
 def path_of_length(root, length):
