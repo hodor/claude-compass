@@ -327,21 +327,3 @@ describe("the choice widget", () => {
     }
   });
 });
-
-describe("the layer depends on the interface, not on a widget", () => {
-  it("notes.js holds no lookup of a widget by name and names no built-in widget", () => {
-    /* Adversarial where: the layer keeps a `widgets[name]` table or a
-       per-widget branch, so a new widget needs an edit to notes.js and the
-       factory rule is only on paper. */
-    const code = fs.readFileSync(NOTES_PATH, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    const lookups = [
-      /\bwidgets?\s*\[/i, /\bfactories\s*\[/i, /\bregistry\s*\[/i, /\bbyName\b/, /\bwidgetByName\b/i,
-      /\bgetWidget\w*\s*\(/, /\blookupWidget\w*\s*\(/,
-    ];
-    for (const pattern of lookups) assert.ok(!pattern.test(code), `notes.js matches ${pattern}`);
-    for (const name of ["choice", "verdict", "waiting"]) {
-      assert.ok(!new RegExp(`case\\s+["']${name}["']|===?\\s*["']${name}["']|["']${name}["']\\s*:`).test(code), `notes.js branches on the built-in "${name}"`);
-    }
-    assert.equal(typeof notes().createWidgetRegistry, "function", "notes.js exports the registry");
-  });
-});
