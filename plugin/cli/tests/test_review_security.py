@@ -331,6 +331,62 @@ class Sandbox(Secure):
         self.assertFalse(list(reviewlib.review_dir(self.vault).glob(f"{self.paged}.verdict*")))
 
 
+class Headers(Secure):
+    """What every answer says about who may frame it, guess its type and learn
+    its address."""
+
+    def setUp(self):
+        super().setUp()
+        self.paged = self.send(str(self.page), "--title", "Page question")["id"]
+
+    def assert_framed_by_the_service_alone(self, headers):
+        directives = [part.strip() for part in headers["content-security-policy"].split(";")]
+        self.assertIn("frame-ancestors 'self'", directives)
+        self.assertEqual(headers["x-frame-options"], "SAMEORIGIN")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertEqual(headers["referrer-policy"], "no-referrer")
+        # Nothing limits where a page's pictures, videos, styles and scripts come from.
+        for directive in directives:
+            self.assertNotIn(directive.split()[0], ("default-src", "script-src", "img-src", "media-src",
+                                                    "style-src", "connect-src", "frame-src"))
+
+    def test_no_other_site_can_frame_the_bar(self):
+        status, headers, _ = self.ask(self.build_bar_path(self.paged))
+        self.assertEqual(status, 200)
+        self.assert_framed_by_the_service_alone(headers)
+        self.assertNotIn("sandbox", headers["content-security-policy"])
+
+    def test_no_other_site_can_frame_a_page_and_the_page_keeps_its_own_origin(self):
+        status, headers, _ = self.ask(self.build_page_path(self.paged))
+        self.assertEqual(status, 200)
+        self.assert_framed_by_the_service_alone(headers)
+        self.assertTrue(headers["content-security-policy"].startswith("sandbox "), headers)
+
+    def test_a_page_to_read_says_the_same(self):
+        """Adversarial where: the read-only routes answer from branches of their
+        own that miss the headers."""
+        code, out, err = self.review(str(self.page), "--read-only", "--title", "To read")
+        self.assertEqual(code, 0, (out, err))
+        rid = re.search(r"\d{8}T\d{6}-[0-9a-f]{6}", out).group(0)
+        for status, headers, _ in (self.ask(self.build_bar_path(rid)), self.ask(self.build_page_path(rid))):
+            self.assertEqual(status, 200)
+            self.assert_framed_by_the_service_alone(headers)
+
+    def test_an_answer_that_is_no_page_is_neither_sniffed_nor_named_to_others(self):
+        answers = {
+            "ping": self.ask("/ping"),
+            "waiting": self.ask(self.build_bar_path(self.paged, "/waiting?after=0")),
+            "state": self.ask(self.build_bar_path(self.paged, "/state")),
+            "go": self.ask(self.build_bar_path(self.paged, f"?go={self.first}")),
+            "refused": self.ask(f"/r/{self.paged}/{'0' * 64}"),
+            "unknown": self.ask("/nothing"),
+        }
+        for name, (_, headers, _) in answers.items():
+            with self.subTest(name):
+                self.assertEqual(headers["x-content-type-options"], "nosniff")
+                self.assertEqual(headers["referrer-policy"], "no-referrer")
+
+
 class Permissions(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())

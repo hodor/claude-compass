@@ -11,8 +11,12 @@ address holds, reaches into the bar, forges a message to it, or opens its page a
 a window of its own to run at the service's origin.
 """
 
+import base64
+import http.server
 import json
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -145,3 +149,67 @@ def test_a_source_link_of_a_page_still_opens_a_tab(session, browser):
         if target.get("url") == address:
             browser.link.call("Target.closeTarget", {"targetId": target["id"]})
     browser.focus()
+
+
+def test_a_page_in_the_bar_still_shows_inline_pictures_and_plays_a_video_it_holds(session):
+    """Adversarial where: a security header of the page's answer blocks inline
+    drawings or a video held in the page itself."""
+    session.open_bar()
+    clip = base64.b64encode((Path(__file__).parent / "fixtures" / "deck" / "clip-short.webm").read_bytes()).decode("ascii")
+    seen = session.frame_eval("""(async function () {
+      var box = D.createElement('div');
+      box.innerHTML = '<svg width="40" height="30"><rect width="40" height="30" fill="red"/></svg>';
+      D.body.appendChild(box);
+      var video = D.createElement('video');
+      video.muted = true;
+      var loaded = new Promise(function (done) { video.onloadeddata = function () { done('loaded'); };
+                                                 video.onerror = function () { done('blocked'); }; });
+      video.src = 'data:video/webm;base64,%s';
+      D.body.appendChild(video);
+      return { video: await loaded, picture: box.querySelector('rect').getBoundingClientRect().width };
+    })()""" % clip)
+    assert seen == {"video": "loaded", "picture": 40}, seen
+
+
+def test_a_page_of_another_site_cannot_frame_the_bar(session, browser):
+    """Adversarial where: another local program shows the bar in a frame of its
+    own page and takes the human's clicks."""
+    body = ('<!doctype html><iframe src="%s"></iframe>' % session.url).encode("utf-8")
+
+    class Framer(http.server.BaseHTTPRequestHandler):
+        def reply(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    Framer.do_GET = Framer.reply
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Framer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    other = rb.open_tab(browser)
+    try:
+        other.open("http://127.0.0.1:%d/" % server.server_address[1])
+        time.sleep(1.0)
+        assert other.eval("document.querySelectorAll('iframe').length") == 1
+        shown = []
+        for target in rb.cdplib.fetch_json(browser.port, "/json/list"):
+            if target.get("type") != "iframe":
+                continue
+            link = rb.cdplib.Socket(target["webSocketDebuggerUrl"])
+            try:
+                shown.append(link.call("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})
+                             ["result"]["value"])
+            finally:
+                link.close()
+        shown += [child["frame"]["url"]
+                  for child in other.link.call("Page.getFrameTree")["frameTree"].get("childFrames", [])]
+        assert session.url not in shown, shown
+    finally:
+        other.close()
+        browser.focus()
+        server.shutdown()
+        server.server_close()

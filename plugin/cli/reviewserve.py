@@ -206,8 +206,11 @@ a number 400. A verdict or open body that is not a JSON object of its own keys,
 names a document that is not a whole number, or gives a verdict that is not
 `approved` or `changes` is answered 400, and a `changes` with no note too; a
 position past the last document is answered 404. Every answer carries
-`Cache-Control: no-store` and `Referrer-Policy: no-referrer` and none carries a
-CORS header.
+`Cache-Control: no-store`, `Referrer-Policy: no-referrer` (the addresses hold
+tokens) and `X-Content-Type-Options: nosniff`, and none carries a CORS header. A
+bar and a page are framed by the service's own pages alone
+(`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options:
+SAMEORIGIN`).
 
 A service started by the command line watches the folders of its own code files
 (`list_code_files`) and, once one of them differs from what it loaded, no ordinary request is
@@ -961,12 +964,12 @@ class Body:
 
 
 def response_head(status, headers):
-    """The status line and headers of an answer. Every answer forbids storing it
-    and sending its address on."""
+    """The status line and headers of an answer. Every answer forbids storing it,
+    sending its address on and reading it as another type than it names."""
     lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
              f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
              *(f"{name}: {value}" for name, value in headers),
-             "Cache-Control: no-store", "Referrer-Policy: no-referrer"]
+             "Cache-Control: no-store", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -1009,11 +1012,17 @@ class Handler:
         self.connection.write(response_head(status, [("Content-Type", content_type),
                                                      ("Content-Length", len(data)), *headers]) + data)
 
+    def answer_html(self, html, policy=()):
+        """Answer a bar or a page, which the service's own pages alone may
+        frame. `policy` holds further Content-Security-Policy directives."""
+        directives = "; ".join((*policy, "frame-ancestors 'self'"))
+        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
+                    [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
+
     def answer_page(self, html):
         """Answer a review's page. It holds what an agent wrote and runs its
         scripts, so it gets an origin of its own however it is opened."""
-        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
-                    [("Content-Security-Policy", f"sandbox {web.PAGE_SANDBOX}")])
+        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"])
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -1322,7 +1331,7 @@ class Handler:
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push, waiting_count=total, read_only=read_only,
                            stalled=stalled)
-        self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
+        self.answer_html(bar)
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
         """The JSON object in the body, holding no key outside `keys` (and,
