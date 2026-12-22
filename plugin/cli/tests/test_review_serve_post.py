@@ -28,6 +28,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import proctree  # noqa: E402
+import reviewfiles  # noqa: E402
 import reviewlib  # noqa: E402
 import runtmp  # noqa: E402
 from tests.test_review_notes import COMPASS, NotesProject, make_message, make_note  # noqa: E402
@@ -336,7 +337,9 @@ class Bytes(ServeProject):
         _, _, body = http_request(service.port, "GET", self.path())
         cut = body.index(b'<script type="application/json" id="compass-notes-state">')
         end = body.rindex(b"</body>")
-        self.assertEqual(body[:cut] + body[end:], original)
+        added = f"<script>{reviewfiles.BASE_SCRIPT}</script>".encode("utf-8")
+        self.assertEqual(body.count(added), 1)
+        self.assertEqual((body[:cut] + body[end:]).replace(added, b""), original)
 
     def test_hostile_unicode_in_a_note_gives_no_5xx_and_leaves_the_notes_file_whole(self):
         """Adversarial where: a lone surrogate, a NUL or a line separator in a note
