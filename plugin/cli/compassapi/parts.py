@@ -31,8 +31,10 @@ The kinds of `Item`, each with the fields `name` and `chars`:
   prompt into these.
 - `hook_text`: name is the first line of text a hook added to the context.
   `hook_success` records are never labelled: the model never sees them.
-- `command_output`: name is the command line of the Bash call. Compass text when
-  the command runs `cli/compass <name>` or `compass <name>` with a listed name.
+- `command_output`: name is the command line of the shell call; `how` is the
+  name of the shell tool (`Bash`, `PowerShell`). The label depends on the
+  command line alone. Compass text when the command runs `cli/compass <name>`
+  or `compass <name>` with a listed name.
 - `other`: any other text; `how` is `host` for text Claude Code supplies. Its
   `name` is the kind of text: `tool result`, `file read`, `message`, `command`,
   `text`, `response`, `compaction summary`, `thinking`, `tool call`, `media`,
@@ -40,6 +42,12 @@ The kinds of `Item`, each with the fields `name` and `chars`:
   notice written into the conversation, with `how` of `host`), the type of an
   attachment, or the remainder of a host attachment (`instructions`,
   `listing`, `invoked skills`).
+
+A name of kind `other` may carry a detail after a colon: `tool call:NAME`,
+`tool result:NAME`, `file read:NAME` and `tool definitions:NAME` hold the tool's
+name, `listing:KIND` and `agent message:KIND` the kind of the attachment the text
+came from. The detail serves a caller that names the text itself; `label` gives
+the item the part of its name without the detail.
 
 `Item.agent` is the agent type of the session the item came from ("" for a main
 session). An unlabelled item in a session of a shipped agent type, or of the
@@ -402,10 +410,17 @@ def _unnamed(item: Item, manifest: Manifest, part: str = OTHER) -> Label:
 def _plain(item: Item, manifest: Manifest) -> Label:
     """The label of text with no Compass name, whose part is the kind of text
     the item's name gives. Host text of an unlisted name is a notice."""
-    part = _PLAIN_PARTS.get(item.name)
+    part = _PLAIN_PARTS.get(_strip_detail(item.name))
     if part is None:
         part = NOTICES if item.how == "host" else OTHER
     return _unnamed(item, manifest, part)
+
+
+def _strip_detail(name: str) -> str:
+    """`name` without the detail after its colon, for the names that carry one
+    (`_DETAILED`); any other name is returned as it is."""
+    head, colon, _ = name.partition(":")
+    return head if colon and head in _DETAILED else name
 
 
 def _skill(item: Item, manifest: Manifest) -> Optional[Label]:
@@ -564,5 +579,8 @@ _PLAIN_PARTS = {
     "system prompt": SYSTEM_PROMPT,
     "tool definitions": TOOL_DEFINITIONS,
 }
+# The names of kind `other` that may carry a detail after a colon.
+_DETAILED = frozenset(("tool call", "tool result", "file read",
+                       "tool definitions", "listing", "agent message"))
 _NAMED_KINDS = {"skill_list_line", "skill_body", "agent_list_line",
                 "agent_prompt", "rule_file", "hook_text"}

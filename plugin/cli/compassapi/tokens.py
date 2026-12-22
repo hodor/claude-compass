@@ -2,7 +2,9 @@
 
 `read_project(project, days=7, all_compass=False)` reads the session files
 Claude Code keeps for a project (its top-level sessions and the subagent files
-beside them) and returns a `Reading`. Nothing leaves the machine and nothing
+beside them) and returns a `Reading`. `read_folder(folder, days=None,
+label=None)` reads one Claude Code project folder (a `projects/<key>/` folder of
+any config folder) by the same rules. Nothing leaves the machine and nothing
 is written.
 
 Counting. One API response is written as several records that share a message
@@ -134,6 +136,31 @@ by an upper bound or not at all.
 A request with no request-shape record in its session cannot be split: its
 system prompt and tools have no known size. Its tokens and cost belong to the
 part `UNSPLIT` of the group "everything else".
+
+Folders and names. `read_folder` keeps every request when `days` is None;
+`read_project` reads each folder it finds through the same code. `label` is a
+function `(kind, name, how)` that names each piece of text, a `parts.Label` or
+None for text to leave out; it takes the place of `parts.label`, so the groups
+and parts of the reading are the caller's. The kinds, names and `how` are those
+of `parts.Item`; where the reader holds a detail beside them, the detail comes
+in the name after a colon (`tool call:Bash`, `tool result:Grep`, `file read:Read`,
+`tool definitions:Bash`, `listing:skill_listing`, `agent message:queued_command`)
+or, for the output of a shell call, in `how`; `parts.label` maps each as the name
+without the detail. Whether a command result is Compass command output, and
+so measured, does not depend on the group of the label a caller gives; a
+result the caller leaves out (None) has no part to measure. A custom label
+function takes no agent or link, so the work of a general-purpose agent is
+named by the caller alone. A request that cannot be split keeps the part
+`UNSPLIT` of the group "everything else".
+
+Each `Request` also holds `session`, the position of its file among the files
+of the reading (a session file and each subagent file count one each, in the
+order they were read), and `skill`, the last skill its session loaded through a
+`Skill` call, a typed command, a preload or a Read of
+`.claude/skills/NAME/SKILL.md` (empty before the first, kept across a
+compaction). Neither is in `Reading.as_dict`. The link of a general-purpose
+agent has its own rule (above): it looks at the last skill since the last
+compaction and ignores Reads.
 """
 
 import json
@@ -142,8 +169,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import (Any, Container, Dict, List, NamedTuple, Optional, Set,
-                    Tuple, Union)
+from typing import (Any, Callable, Container, Dict, List, NamedTuple, Optional,
+                    Set, Tuple, Union)
 
 import pricelib
 import sessionslib
@@ -194,6 +221,8 @@ _LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\-]*)[\s>]")
 _LISTED_NAME = re.compile(
     r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
 _SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
+_SKILL_FILE = re.compile(
+    r"(?:^|[\\/])\.claude[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$")
 # Commands built into Claude Code, typed as `/name` with no plugin prefix. They
 # act on the session and load no skill, so none of them is the last skill.
 BUILTIN_COMMANDS = frozenset((
@@ -235,13 +264,19 @@ _COST_STATE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
                     "cacheCreationInputTokens")
 
 
+# Names a piece of text from its kind, name and how it arrived; None leaves the
+# text out.
+Namer = Callable[[str, str, str], Optional[parts.Label]]
+
+
 @dataclass(frozen=True)
 class Request:
     """One API request with its exact tokens. `cache_write_tokens` holds the
     5-minute cache writes and `cache_write_1h_tokens` the 1-hour ones;
     `cost_usd` is None when the model has no rate. `response_id` and `file`
-    locate the request in its session file and stay out of every printed
-    form."""
+    locate the request in its session file; `session` is the position of that
+    file in the reading and `skill` the last skill its session loaded (empty
+    before the first). None of the four is in any printed form."""
 
     timestamp: datetime
     model: str
@@ -255,6 +290,8 @@ class Request:
     cost_usd: Optional[float]
     response_id: str = field(default="", repr=False, compare=False)
     file: Optional[Path] = field(default=None, repr=False, compare=False)
+    session: int = field(default=0, repr=False, compare=False)
+    skill: str = field(default="", repr=False, compare=False)
 
 
 def _sum_requests(requests: List[Request]) -> Dict[str, int]:
@@ -278,7 +315,7 @@ class Reading:
     """The requests of one reading and what the reader met on the way."""
 
     requests: List[Request] = field(default_factory=list)
-    days: int = 7
+    days: Optional[int] = 7
     projects: int = 1
     period_start: Optional[datetime] = None
     period_end: Optional[datetime] = None
@@ -676,12 +713,14 @@ class _Text(NamedTuple):
 class _Response:
     """A response with the usage of its last record. `context` is the text in
     the context at the request (None when the request cannot be split or is
-    outside the reading). Counting a file's requests drops it."""
+    outside the reading). Counting a file's requests drops it. `skill` is the
+    last skill the session had loaded when the response began."""
 
     when: Optional[datetime]
     model: str
     usage: Tuple[int, int, int, int, int]
     context: Optional[_Text] = None
+    skill: str = ""
 
 
 @dataclass
@@ -730,13 +769,17 @@ def _list_lines(lines: List[str]) -> List[Tuple[str, int]]:
 class _Context:
     """The text in one session's context, as characters summed by label. Text
     added since the last counted request is new, the rest old; the request
-    prefix (system prompt and tool definitions) is held apart."""
+    prefix (system prompt and tool definitions) is held apart. `naming`, the
+    `label` of `read_folder`, names each piece of text in place of
+    `parts.label`."""
 
     def __init__(self, agent: str, manifest: parts.Manifest,
-                 link: Optional[parts.Link] = None) -> None:
+                 link: Optional[parts.Link] = None,
+                 naming: Optional[Namer] = None) -> None:
         self.agent = agent
         self.manifest = manifest
         self.link = link
+        self.naming = naming
         self.old: Dict[parts.Label, int] = {}
         self.new: Dict[parts.Label, int] = {}
         self.old_results: List[_Result] = []
@@ -754,9 +797,12 @@ class _Context:
         if key not in self._labels:
             if len(self._labels) >= _LABEL_CACHE_LIMIT:
                 self._labels.clear()
-            self._labels[key] = parts.label(
-                parts.Item(kind, name, 1, how, self.agent), self.manifest,
-                self.link)
+            if self.naming is not None:
+                self._labels[key] = self.naming(kind, name, how)
+            else:
+                self._labels[key] = parts.label(
+                    parts.Item(kind, name, 1, how, self.agent), self.manifest,
+                    self.link)
         return self._labels[key]
 
     def add(self, kind: str, name: str, chars: int, how: str = "",
@@ -772,12 +818,25 @@ class _Context:
             if not own:
                 self.foreign += 1
 
-    def add_result(self, command: str, chars: int) -> None:
-        """Add the result of a Compass command as new context. The result of a
-        command that is not shipped is text like any other."""
-        found = self.label("command_output", command) if chars > 0 else None
-        if found is None or found.group != parts.GROUP_COMPASS:
-            self.add("command_output", command, chars)
+    def _is_shipped(self, command: str, tool: str,
+                    named: Optional[parts.Label]) -> bool:
+        """Whether a command result is Compass command output: by the label
+        `named` it was given, or by the shipped label when a caller names the
+        text."""
+        found = named
+        if self.naming is not None:
+            found = parts.label(
+                parts.Item("command_output", command, 1, tool, self.agent),
+                self.manifest)
+        return found is not None and found.group == parts.GROUP_COMPASS
+
+    def add_result(self, command: str, chars: int, tool: str = "") -> None:
+        """Add the result of a Compass command, run by the shell tool `tool`,
+        as new context. The result of a command that is not shipped is text
+        like any other."""
+        found = self.label("command_output", command, tool) if chars > 0 else None
+        if found is None or not self._is_shipped(command, tool, found):
+            self.add("command_output", command, chars, tool)
             return
         self.new[found] = self.new.get(found, 0) + chars
         self.new_results.append(_Result(found, chars))
@@ -786,7 +845,7 @@ class _Context:
         """The characters of `items` summed by label."""
         found: Dict[parts.Label, int] = {}
         for item in items:
-            labelled = parts.label(item, self.manifest, self.link)
+            labelled = self.label(item.kind, item.name, item.how)
             if labelled is not None and item.chars > 0:
                 found[labelled] = found.get(labelled, 0) + item.chars
         return found
@@ -858,6 +917,8 @@ class _Scan:
     general-purpose agent: its work takes the part of the link. The file's
     calls that start a subagent are kept in `agent_calls` by tool-use id, with
     the last skill loaded in the session before each (a compaction forgets it).
+    `skill` is the last skill the session loaded, by any of the ways of
+    `Request.skill`, and a compaction leaves it.
     `call_found` is set by the reader when the call that started the file was
     found."""
 
@@ -865,13 +926,15 @@ class _Scan:
                  manifest: Optional[parts.Manifest] = None,
                  cutoff: Optional[datetime] = None,
                  skip: Container[str] = frozenset(),
-                 link: Optional[parts.Link] = None) -> None:
+                 link: Optional[parts.Link] = None,
+                 naming: Optional[Namer] = None) -> None:
         self.path = path
         self.subagent = subagent
         self.link = link
         self.call_found = False
         self.agent_calls: Dict[str, _Call] = {}
         self.last_skill: Optional[str] = None
+        self.skill = ""
         self.attribution: Optional[str] = None
         self.is_capture = False if subagent else _starts_with_capture_prompt(path)
         self.agent = agent if subagent else (CAPTURE_WORKER if self.is_capture else "")
@@ -882,7 +945,7 @@ class _Scan:
         self.cutoff = cutoff
         self.skip = skip
         self.context = _Context(self.agent, manifest if manifest is not None
-                                else parts.load_manifest(), link)
+                                else parts.load_manifest(), link, naming)
         self.shapes: Dict[str, Dict[parts.Label, int]] = {}
         self.requests: Dict[str, str] = {}
         self.calls: Dict[str, Tuple[str, str]] = {}
@@ -972,9 +1035,9 @@ class _Scan:
             tools = shape.get("tools")
             for tool in tools if isinstance(tools, list) else []:
                 if isinstance(tool, dict):
-                    items.append(parts.Item("other", "tool definitions",
-                                            len(json.dumps(tool)), "host",
-                                            self.agent))
+                    items.append(parts.Item(
+                        "other", _add_detail("tool definitions", tool.get("name")),
+                        len(json.dumps(tool)), "host", self.agent))
         return self.context.aggregate(items)
 
     def _assistant(self, record: Dict[str, Any], number: int) -> None:
@@ -999,9 +1062,11 @@ class _Scan:
             when = earlier.when if earlier and earlier.when else _when(record.get("timestamp"))
             if earlier is None:
                 self.responses[key] = _Response(
-                    when, model, usage, self._request_context(record, key, when))
+                    when, model, usage, self._request_context(record, key, when),
+                    self.skill)
             else:
-                self.responses[key] = _Response(when, model, usage, earlier.context)
+                self.responses[key] = _Response(when, model, usage,
+                                                earlier.context, earlier.skill)
         self._response_blocks(message, usage is not None)
 
     def _request_context(self, record: Dict[str, Any], key: str,
@@ -1051,7 +1116,8 @@ class _Scan:
     def _tool_call(self, block: Dict[str, Any], own: bool) -> None:
         name = block.get("name") if isinstance(block.get("name"), str) else ""
         given = block.get("input") if isinstance(block.get("input"), dict) else {}
-        self.context.add("other", "tool call", len(json.dumps(given)), own=own)
+        self.context.add("other", _add_detail("tool call", name),
+                         len(json.dumps(given)), own=own)
         identifier = block.get("id")
         if not isinstance(identifier, str):
             return
@@ -1063,6 +1129,11 @@ class _Scan:
             self.skill_calls[identifier] = given["skill"]
             self.pending = (given["skill"], "skill_call")
             self.last_skill = given["skill"]
+            self.skill = given["skill"]
+        elif name == _READ_TOOL:
+            read = _SKILL_FILE.search(str(given.get("file_path") or ""))
+            if read:
+                self.skill = read.group(1)
         elif name in _AGENT_TOOLS:
             self.agent_calls.setdefault(
                 identifier, _Call(self.attribution, self.last_skill))
@@ -1096,13 +1167,13 @@ class _Scan:
         if size <= 0:
             self.context.foreign += 1
         if name in _SHELL_TOOLS and command:
-            self.context.add_result(command, size)
+            self.context.add_result(command, size, name)
         elif name in _SHELL_TOOLS:
-            self.context.add("command_output", command, size)
+            self.context.add("command_output", command, size, name)
         elif name == _READ_TOOL:
-            self.context.add("other", "file read", size)
+            self.context.add("other", _add_detail("file read", name), size)
         else:
-            self.context.add("other", "tool result", size)
+            self.context.add("other", _add_detail("tool result", name), size)
 
     def _loaded_skill(self, name: str) -> None:
         """Remember `name`, a typed command or a preload, as the last skill
@@ -1110,6 +1181,7 @@ class _Scan:
         last skill as it was."""
         if name.lower().lstrip("/") not in BUILTIN_COMMANDS:
             self.last_skill = name
+            self.skill = name
 
     def _text(self, text: str, meta: bool, source: Any) -> None:
         tag = _COMMAND_NAME.search(text)
@@ -1151,12 +1223,13 @@ class _Scan:
                              size, "nested_memory")
         elif kind == "skill_listing":
             content = attachment.get("content")
-            self._listing("skill_list_line", str(content or "").split("\n"), size)
+            self._listing("skill_list_line", str(content or "").split("\n"),
+                          size, kind)
         elif kind == "agent_listing_delta":
             lines = attachment.get("addedLines")
             self._listing("agent_list_line",
                           [line for line in lines if isinstance(line, str)]
-                          if isinstance(lines, list) else [], size)
+                          if isinstance(lines, list) else [], size, kind)
         elif kind == "invoked_skills":
             self._invoked_skills(attachment, size)
         elif kind == "hook_additional_context":
@@ -1165,8 +1238,8 @@ class _Scan:
             origin = attachment.get("origin")
             origin = origin.get("kind") if isinstance(origin, dict) else None
             self.context.add("other",
-                             "agent message" if origin in _AGENT_ORIGINS else kind,
-                             size)
+                             _add_detail("agent message", kind)
+                             if origin in _AGENT_ORIGINS else kind, size)
         else:
             self.context.add("other", kind, size,
                              "" if kind in _WORK_ATTACHMENTS else "host")
@@ -1184,12 +1257,14 @@ class _Scan:
             used += chars
         self.context.add("other", "instructions", size - used, "host")
 
-    def _listing(self, kind: str, lines: List[str], size: int) -> None:
+    def _listing(self, kind: str, lines: List[str], size: int,
+                 attachment: str) -> None:
         used = 0
         for name, chars in _list_lines(lines):
             self.context.add(kind, name, chars)
             used += chars
-        self.context.add("other", "listing", size - used, "host")
+        self.context.add("other", _add_detail("listing", attachment), size - used,
+                         "host")
 
     def _invoked_skills(self, attachment: Dict[str, Any], size: int) -> None:
         used = 0
@@ -1203,6 +1278,12 @@ class _Scan:
                              chars, "invoked_skills")
             used += chars
         self.context.add("other", "invoked skills", size - used, "host")
+
+
+def _add_detail(name: str, detail: Any) -> str:
+    """`name` with `detail` after a colon, or `name` alone when the detail is
+    not a name."""
+    return "%s:%s" % (name, detail) if isinstance(detail, str) and detail else name
 
 
 def _written_by(text: str) -> Tuple[str, str]:
@@ -1416,10 +1497,12 @@ def _first_when(path: Path) -> Optional[datetime]:
     return None
 
 
-def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[Path, List[Path]]]:
+def _families(folders: List[Path], cutoff: Optional[datetime]
+              ) -> List[Tuple[Path, List[Path]]]:
     """(top-level file, its subagent files) for each session worth reading,
-    earliest first."""
-    keep_after = (cutoff - FILE_AGE_SLACK).timestamp()
+    earliest first; every session when there is no `cutoff`."""
+    keep_after = ((cutoff - FILE_AGE_SLACK).timestamp()
+                  if cutoff is not None else None)
     found = []
     for folder in folders:
         for top in sessionslib.top_level_transcripts(folder):
@@ -1431,7 +1514,7 @@ def _families(folders: List[Path], cutoff: datetime) -> List[Tuple[Path, List[Pa
                 newest = max(p.stat().st_mtime for p in [top, *side])
             except OSError:
                 continue
-            if newest < keep_after:
+            if keep_after is not None and newest < keep_after:
                 continue
             found.append((top, side, _first_when(top)))
     floor = datetime.min.replace(tzinfo=timezone.utc)
@@ -1470,29 +1553,72 @@ def read_project(project: Union[str, Path], days: int = 7,
     claimed: Set[str] = set()
     unpriced: Set[str] = set()
     for folders in groups:
-        earlier_families: List[Tuple[Set[str], List[_Earlier]]] = []
-        for top_path, side_paths in _families(folders, cutoff):
-            top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed)
-            kind = CAPTURE_WORKER if top.is_capture else MAIN
-            _claim(reading, top, kind, None, cutoff, until, claimed, unpriced)
-            starters: Dict[str, _Starter] = {}
-            _register(starters, top)
-            scans = _read_subagents(reading, side_paths, starters, manifest,
-                                    cutoff, until, claimed, unpriced)
-            subagents = list(scans.values())
-            responses = _family_responses(top, subagents)
-            runs = sorted(top.cost_runs.values(),
-                          key=lambda r: -1 if r.start_ms is None else r.start_ms)
-            parent = _fork_parent(responses, earlier_families)
-            own: List[_Earlier] = []
-            for run in runs:
-                reading.reconciliation.append(
-                    _reconcile(run, responses, own + parent))
-                own.append(_Earlier(run.start_ms, _reported_by_model(run.model_usage)))
-            earlier_families.append((set(responses), own))
+        _read_folders(reading, folders, manifest, cutoff, until, claimed,
+                      unpriced, naming=None)
+    return _finish(reading, unpriced)
+
+
+def read_folder(folder: Union[str, Path], days: Optional[int] = None,
+                label: Optional[Namer] = None,
+                now: Optional[datetime] = None) -> Reading:
+    """Read the session files of one Claude Code project folder (a
+    `projects/<key>/` folder of any config folder, with the subagent files
+    beside its sessions) by the rules of `read_project`, and return every
+    request made in the last `days` days, or every request when `days` is None.
+    `label` is a function `(kind, name, how)` that names each piece of text in
+    place of `parts.label` (see the module docstring). `now` fixes the end of
+    the period: when it is given, a request after it is left out."""
+    if days is not None and (isinstance(days, bool)
+                             or not isinstance(days, int) or days < 1):
+        raise ValueError("days must be None or an integer of at least 1")
+    end = now or datetime.now(timezone.utc)
+    until = end if now is not None else None
+    cutoff = end - timedelta(days=days) if days is not None else None
+    reading = Reading(days=days, projects=1, period_start=cutoff,
+                      period_end=end)
+    unpriced: Set[str] = set()
+    _read_folders(reading, [Path(folder)], parts.load_manifest(), cutoff,
+                  until, set(), unpriced, label)
+    return _finish(reading, unpriced)
+
+
+def _finish(reading: Reading, unpriced: Set[str]) -> Reading:
+    """Put the requests of a reading in time order and name its unpriced
+    models."""
     reading.requests.sort(key=lambda r: r.timestamp)
     reading.unpriced_models = sorted(unpriced)
     return reading
+
+
+def _read_folders(reading: Reading, folders: List[Path],
+                  manifest: parts.Manifest, cutoff: Optional[datetime],
+                  until: Optional[datetime], claimed: Set[str],
+                  unpriced: Set[str], naming: Optional[Namer]) -> None:
+    """Read the sessions of the transcript folders of one project into
+    `reading`: each top-level file with its subagent files, in the order of
+    their first records. `claimed` holds the responses an earlier read already
+    counted."""
+    earlier_families: List[Tuple[Set[str], List[_Earlier]]] = []
+    for top_path, side_paths in _families(folders, cutoff):
+        top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed,
+                    naming=naming)
+        kind = CAPTURE_WORKER if top.is_capture else MAIN
+        _claim(reading, top, kind, None, cutoff, until, claimed, unpriced)
+        starters: Dict[str, _Starter] = {}
+        _register(starters, top)
+        scans = _read_subagents(reading, side_paths, starters, manifest,
+                                cutoff, until, claimed, unpriced, naming)
+        subagents = list(scans.values())
+        responses = _family_responses(top, subagents)
+        runs = sorted(top.cost_runs.values(),
+                      key=lambda r: -1 if r.start_ms is None else r.start_ms)
+        parent = _fork_parent(responses, earlier_families)
+        own: List[_Earlier] = []
+        for run in runs:
+            reading.reconciliation.append(
+                _reconcile(run, responses, own + parent))
+            own.append(_Earlier(run.start_ms, _reported_by_model(run.model_usage)))
+        earlier_families.append((set(responses), own))
 
 
 def _register(starters: Dict[str, _Starter], scan: _Scan) -> None:
@@ -1504,8 +1630,9 @@ def _register(starters: Dict[str, _Starter], scan: _Scan) -> None:
 
 def _read_subagents(reading: Reading, paths: List[Path],
                     starters: Dict[str, _Starter], manifest: parts.Manifest,
-                    cutoff: datetime, until: Optional[datetime],
-                    claimed: Set[str], unpriced: Set[str]) -> Dict[Path, _Scan]:
+                    cutoff: Optional[datetime], until: Optional[datetime],
+                    claimed: Set[str], unpriced: Set[str],
+                    naming: Optional[Namer]) -> Dict[Path, _Scan]:
     """Scan and count the subagent files of one session, each general-purpose
     agent after the file that holds the call that started it: the agents of
     other types first, in the order given, then each general-purpose agent whose
@@ -1517,7 +1644,7 @@ def _read_subagents(reading: Reading, paths: List[Path],
 
     def read_one(path: Path, link: Optional[parts.Link], found: bool) -> None:
         agent = metas[path][0]
-        side = _Scan(path, agent, True, manifest, cutoff, claimed, link)
+        side = _Scan(path, agent, True, manifest, cutoff, claimed, link, naming)
         side.call_found = found
         _claim(reading, side, SUBAGENT, agent, cutoff, until, claimed, unpriced)
         _register(starters, side)
@@ -1556,12 +1683,13 @@ def _fork_parent(responses: Dict[str, _Response],
 
 
 def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
-           cutoff: datetime, until: Optional[datetime], claimed: Set[str],
-           unpriced: Set[str]) -> None:
+           cutoff: Optional[datetime], until: Optional[datetime],
+           claimed: Set[str], unpriced: Set[str]) -> None:
     """Add the requests of one file that no earlier file claimed and that fall
-    in the period (after `cutoff`, and not after `until` when it is given),
-    and share each out over the parts of its context."""
+    in the period (after `cutoff` when it is given, and not after `until` when
+    it is given), and share each out over the parts of its context."""
     reading.files += 1
+    session = reading.files - 1
     reading.skipped_lines += scan.skipped
     reading.unknown_records += scan.unknown
     before = len(reading.requests)
@@ -1573,7 +1701,8 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
         if response.when is None:
             reading.undated_requests += 1
             continue
-        if response.when < cutoff or (until is not None and response.when > until):
+        if (cutoff is not None and response.when < cutoff) \
+                or (until is not None and response.when > until):
             continue
         cost = _price(response.model, response.usage)
         if cost is None:
@@ -1583,7 +1712,7 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
             agent_type=agent, input_tokens=inp, output_tokens=out,
             cache_read_tokens=read, cache_write_tokens=write,
             cache_write_1h_tokens=hour, cost_usd=cost, response_id=key,
-            file=scan.path)
+            file=scan.path, session=session, skill=response.skill)
         reading.requests.append(request)
         split = _shares(scan, response, request)
         carried, measured = None, None

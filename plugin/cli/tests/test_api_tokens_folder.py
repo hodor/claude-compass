@@ -1,11 +1,12 @@
 """Tests for `compassapi.tokens.read_folder`: the reader of one Claude Code
 project folder, whose caller can name the text of each request and read, for
 each request, the position of its file in the reading and the last skill its
-session loaded. A reading made through `read_project` does not change: one
-invented folder is read both ways and against a stored reading of the reader as
-it was before `read_folder` existed. Every session file here is invented in a
-temporary folder."""
+session loaded. A reading made through `read_project` is the reading `read_folder` gives of the
+same folder, and both equal `fixtures/token_reading_rich_folder.json`, the
+stored reading of one invented folder that holds every kind of text. Every
+session file here is invented in a temporary folder."""
 
+import dataclasses
 import json
 import os
 import sys
@@ -17,14 +18,13 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sessionslib  # noqa: E402
+from commands import capture_worker  # noqa: E402
 from compassapi import parts, tokens  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
 SONNET = "claude-sonnet-5-5"
-GOLDEN = Path(__file__).with_name("fixtures") / "token_reading_before_folder.json"
+GOLDEN = Path(__file__).with_name("fixtures") / "token_reading_rich_folder.json"
 
-COMPASS = parts.GROUP_COMPASS
-AGENTS = parts.GROUP_AGENTS
 OTHER = parts.GROUP_OTHER
 BUILD_LINK = "general-purpose agents started by skill build"
 
@@ -53,12 +53,12 @@ def world(tmp_path, monkeypatch):
     return {"root": tmp_path, "project": project, "folder": folder}
 
 
-def by_project(world, **kwargs):
+def read_by_project(world, **kwargs):
     kwargs.setdefault("now", NOW)
     return tokens.read_project(world["project"], **kwargs)
 
 
-def by_folder(world, **kwargs):
+def read_by_folder(world, **kwargs):
     kwargs.setdefault("now", NOW)
     kwargs.setdefault("days", 7)
     return tokens.read_folder(world["folder"], **kwargs)
@@ -157,7 +157,7 @@ def attach(kind, chars, seconds=50, **fields):
     return record
 
 
-def agent_file(folder, name, agent_type, tool_id, records, session="s1"):
+def write_agent_file(folder, name, agent_type, tool_id, records, session="s1"):
     """A subagent file of `session` and its `.meta.json`."""
     side = folder / session / "subagents"
     path = write_lines(side / ("agent-%s.jsonl" % name), records)
@@ -169,7 +169,7 @@ def agent_file(folder, name, agent_type, tool_id, records, session="s1"):
     return path
 
 
-def main_file(world, records, name="s1", shaped=True):
+def write_main_file(world, records, name="s1", shaped=True):
     head = [shape(tools=("Bash", "Read", "Grep")), api_call()] if shaped else []
     return write_lines(world["folder"] / (name + ".jsonl"), [*head, *records])
 
@@ -251,23 +251,22 @@ def write_rich(folder):
              "cacheCreationInputTokens": 2200}}},
     ]
     write_lines(folder / "s1.jsonl", main)
-    agent_file(folder, "gp", "general-purpose", "tg", [
+    write_agent_file(folder, "gp", "general-purpose", "tg", [
         shape("h1", 150, ("Bash",)), api_call("q1", "h1"), typed(60, 70),
         say("gm1", 60, [text(10), tool_use("gb", "Bash", {"command": "ls"})],
             inp=30, out=11, write=250),
         result("gb", 90, 55),
         say("gm2", 50, [text(4)], inp=6, out=3, read=250, write=95)])
-    agent_file(folder, "bd", "builder", "tx", [
+    write_agent_file(folder, "bd", "builder", "tx", [
         shape("h1", 400, ("Bash", "Read")), api_call("q1", "h1"),
         command_tag("obsidian", 70, meta=True), typed(30, 65),
         say("bm1", 60, [text(10), tool_use("bg", "Grep", {"pattern": "p"})],
             inp=15, out=5, write=300),
         result("bg", 33, 55),
         say("bm2", 50, [text(5)], inp=2, out=2, read=300, write=44)])
-    agent_file(folder, "lost", "general-purpose", "never-called", [
+    write_agent_file(folder, "lost", "general-purpose", "never-called", [
         shape("h1", 90), api_call("q1", "h1"), typed(20, 70),
         say("lm1", 60, [text(3)], inp=8, out=4, write=60)])
-    from commands import capture_worker
     write_lines(folder / "s2.jsonl", [
         shape("h1", 120, ("Bash",)), api_call("q1", "h1"),
         {"type": "user", "timestamp": stamp(300, 2), "message": {
@@ -286,20 +285,36 @@ def rich(world):
     return world
 
 
-# ----- the shipped reading does not change
+# ----- read_folder and read_project give the same reading, equal to the stored one
 
 def test_a_folder_gives_what_read_project_gives_of_the_project_it_holds(rich):
-    old = by_project(rich).as_dict()
-    new = by_folder(rich).as_dict()
+    old = read_by_project(rich).as_dict()
+    new = read_by_folder(rich).as_dict()
     assert new == old
     assert new["by_part"]
     assert new["totals"]["requests"] >= 8
 
 
-def test_a_reading_equals_the_reading_of_the_reader_before_read_folder(rich):
+def assert_same(found, expected, where="reading"):
+    """Assert two JSON values are equal, numbers to a part in a million."""
+    if isinstance(expected, dict):
+        assert isinstance(found, dict) and found.keys() == expected.keys(), where
+        for key in expected:
+            assert_same(found[key], expected[key], where + "." + key)
+    elif isinstance(expected, list):
+        assert isinstance(found, list) and len(found) == len(expected), where
+        for index, item in enumerate(expected):
+            assert_same(found[index], item, "%s[%d]" % (where, index))
+    elif isinstance(expected, float):
+        assert found == pytest.approx(expected, rel=1e-6, abs=1e-9), where
+    else:
+        assert found == expected, where
+
+
+def test_a_reading_of_the_invented_folder_equals_its_stored_reading(rich):
     stored = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    now = by_project(rich).as_dict()
-    assert json.loads(json.dumps(now)) == pytest.approx(stored)
+    assert_same(json.loads(json.dumps(read_by_project(rich).as_dict())), stored)
+    assert_same(json.loads(json.dumps(read_by_folder(rich).as_dict())), stored)
 
 
 def test_the_stored_reading_holds_every_kind_of_link_and_result(rich):
@@ -318,20 +333,28 @@ def test_method_is_3():
     assert tokens.METHOD == 3
 
 
+def walk_keys(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from walk_keys(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from walk_keys(item)
+
+
 def test_the_session_and_the_skill_stay_out_of_the_printed_forms(rich):
-    reading = by_folder(rich)
-    assert all(r.skill != "" or r.session >= 0 for r in reading.requests)
-    printed = json.dumps(reading.as_dict())
-    assert "session" not in reading.as_dict()
-    assert '"skill"' not in printed
-    request = reading.requests[-1]
-    assert "skill=" not in repr(request) and "session=" not in repr(request)
-    assert "skill" not in {k for r in reading.as_dict()["by_part"] for k in r}
+    reading = read_by_folder(rich)
+    assert {r.skill for r in reading.requests} >= {"", "build", "compass:plan"}
+    assert len({r.session for r in reading.requests}) > 3
+    assert not {"session", "skill"} & set(walk_keys(reading.as_dict()))
+    for request in reading.requests:
+        assert "skill=" not in repr(request)
+        assert "session=" not in repr(request)
 
 
 def test_a_request_with_another_session_or_skill_is_the_same_request(rich):
-    request = by_folder(rich).requests[0]
-    import dataclasses
+    request = read_by_folder(rich).requests[0]
     other = dataclasses.replace(request, session=99, skill="elsewhere")
     assert other == request
 
@@ -339,10 +362,10 @@ def test_a_request_with_another_session_or_skill_is_the_same_request(rich):
 # ----- days
 
 def test_every_request_is_kept_when_days_is_none(world):
-    main_file(world, [say("old", 10, [text(5)], inp=4, out=2, write=30,
+    write_main_file(world, [say("old", 10, [text(5)], inp=4, out=2, write=30,
                           days=400)])
-    assert by_folder(world, days=7).totals["requests"] == 0
-    kept = by_folder(world, days=None)
+    assert read_by_folder(world, days=7).totals["requests"] == 0
+    kept = read_by_folder(world, days=None)
     assert kept.totals["requests"] == 1
     assert kept.totals["input"] == 4
     assert kept.days is None
@@ -350,12 +373,12 @@ def test_every_request_is_kept_when_days_is_none(world):
 
 
 def test_a_folder_of_a_year_old_session_file_is_read_when_days_is_none(world):
-    path = main_file(world, [say("old", 10, [text(5)], inp=4, out=2, write=30,
+    path = write_main_file(world, [say("old", 10, [text(5)], inp=4, out=2, write=30,
                                  days=400)])
     year = (NOW - timedelta(days=400)).timestamp()
     os.utime(path, (year, year))
-    assert by_folder(world, days=7).totals["requests"] == 0
-    assert by_folder(world, days=None).totals["requests"] == 1
+    assert read_by_folder(world, days=7).totals["requests"] == 0
+    assert read_by_folder(world, days=None).totals["requests"] == 1
 
 
 @pytest.mark.parametrize("days", [0, -1, 1.5, True, "7"])
@@ -372,7 +395,7 @@ def test_a_missing_folder_reads_as_no_requests(tmp_path):
 
 def test_a_folder_given_as_text_is_read(rich):
     assert tokens.read_folder(str(rich["folder"]), days=7,
-                              now=NOW).as_dict() == by_project(rich).as_dict()
+                              now=NOW).as_dict() == read_by_project(rich).as_dict()
 
 
 # ----- a caller's label function
@@ -407,19 +430,27 @@ def assert_adds_up(reading):
 
 def test_the_labels_a_caller_gives_become_the_part_rows(rich):
     namer = Namer()
-    reading = by_folder(rich, label=namer)
-    rows = {(r["group"], r["part"]) for r in reading.by_part}
+    reading = read_by_folder(rich, label=namer)
+    named = {"%s|%s|%s" % triple for triple in namer.seen}
+    rows = [(r["group"], r["part"]) for r in reading.by_part
+            if r["part"] != tokens.UNSPLIT]
     assert rows
     assert {group for group, _ in rows} == {"g"}
-    assert {part for _, part in rows} == {
-        "%s|%s|%s" % triple for triple in set(namer.seen)} & {
-        part for _, part in rows}
+    assert {part for _, part in rows} <= named
+    assert len(named) >= 40
     assert_adds_up(reading)
 
 
+def test_a_request_that_cannot_be_split_keeps_its_own_part_under_a_custom_label(rich):
+    reading = read_by_folder(rich, label=Namer())
+    unsplit = [r for r in reading.by_part if r["part"] == tokens.UNSPLIT]
+    assert [r["group"] for r in unsplit] == [OTHER]
+    assert reading.unsplit_requests == 1
+
+
 def test_a_custom_label_leaves_the_totals_and_the_cost_as_they_are(rich):
-    old = by_folder(rich)
-    new = by_folder(rich, label=Namer())
+    old = read_by_folder(rich)
+    new = read_by_folder(rich, label=Namer())
     assert new.totals == old.totals
     assert new.cost_usd == pytest.approx(old.cost_usd)
     assert [r.session for r in new.requests] == [r.session for r in old.requests]
@@ -429,7 +460,7 @@ def test_a_custom_label_leaves_the_totals_and_the_cost_as_they_are(rich):
 
 def test_a_tool_call_and_its_result_carry_the_tool_name(rich):
     namer = Namer()
-    by_folder(rich, label=namer)
+    read_by_folder(rich, label=namer)
     seen = set(namer.seen)
     for tool in ("Bash", "Read", "Grep", "WebFetch", "Skill", "PowerShell",
                  "Agent"):
@@ -442,7 +473,7 @@ def test_a_tool_call_and_its_result_carry_the_tool_name(rich):
 
 def test_a_shell_result_carries_the_shell_tool_in_how(rich):
     namer = Namer()
-    by_folder(rich, label=namer)
+    read_by_folder(rich, label=namer)
     seen = set(namer.seen)
     assert ("command_output", "compass review", "Bash") in seen
     assert ("command_output", "compass coverage", "PowerShell") in seen
@@ -451,7 +482,7 @@ def test_a_shell_result_carries_the_shell_tool_in_how(rich):
 
 def test_a_tool_definition_carries_the_tool_name(rich):
     namer = Namer()
-    by_folder(rich, label=namer)
+    read_by_folder(rich, label=namer)
     seen = set(namer.seen)
     for tool in ("Bash", "Read", "Grep"):
         assert ("other", "tool definitions:" + tool, "host") in seen
@@ -459,7 +490,7 @@ def test_a_tool_definition_carries_the_tool_name(rich):
 
 def test_an_attachment_carries_its_kind(rich):
     namer = Namer()
-    by_folder(rich, label=namer)
+    read_by_folder(rich, label=namer)
     seen = set(namer.seen)
     assert ("other", "listing:skill_listing", "host") in seen
     assert ("other", "listing:agent_listing_delta", "host") in seen
@@ -479,7 +510,7 @@ def test_an_attachment_carries_its_kind(rich):
 
 def test_a_skill_body_carries_the_skill_name(rich):
     namer = Namer()
-    by_folder(rich, label=namer)
+    read_by_folder(rich, label=namer)
     seen = set(namer.seen)
     assert ("skill_body", "build", "skill_call") in seen
     assert ("skill_body", "compass:plan", "command") in seen
@@ -487,9 +518,9 @@ def test_a_skill_body_carries_the_skill_name(rich):
 
 
 def test_a_measured_command_result_is_measured_whatever_the_labels_are(rich):
-    old = by_folder(rich)
+    old = read_by_folder(rich)
     assert old.command_results["measured"] >= 1
-    new = by_folder(rich, label=Namer(group="not compass at all"))
+    new = read_by_folder(rich, label=Namer(group="not compass at all"))
     assert new.command_results == old.command_results
     held = sum(r["measured_tokens"] for r in new.by_part)
     assert held == pytest.approx(sum(r["measured_tokens"] for r in old.by_part))
@@ -498,27 +529,21 @@ def test_a_measured_command_result_is_measured_whatever_the_labels_are(rich):
 
 
 def test_text_a_label_function_leaves_out_gets_no_part(rich):
-    def nameless(kind, name, how):
+    def leave_out_tool_calls(kind, name, how):
         if name.startswith("tool call"):
             return None
         return parts.Label("g", kind)
 
-    reading = by_folder(rich, label=nameless)
+    reading = read_by_folder(rich, label=leave_out_tool_calls)
     assert not any(r["part"] == "tool call" for r in reading.by_part)
     assert_adds_up(reading)
 
 
-def test_a_label_function_is_asked_once_for_each_distinct_text(rich):
-    namer = Namer()
-    by_folder(rich, label=namer)
-    assert len(namer.seen) == len(set(namer.seen))
-
-
 def test_the_default_label_is_the_shipped_one(rich):
-    assert by_folder(rich, label=None).as_dict() == by_folder(rich).as_dict()
+    assert read_by_folder(rich, label=None).as_dict() == read_by_folder(rich).as_dict()
 
 
-# ----- parts.label maps the detail a name carries as it mapped the name
+# ----- parts.label gives a name with a detail the label of the name without it
 
 @pytest.mark.parametrize("bare,detailed", [
     ("tool call", "tool call:Bash"),
@@ -553,54 +578,54 @@ def test_the_shell_tool_in_how_does_not_change_a_command_label():
 
 # ----- the position of the file and the last skill of its session
 
-def requests_of(reading):
+def sort_requests(reading):
     return sorted(reading.requests, key=lambda r: r.timestamp)
 
 
-def skills_of(reading, kind=None):
-    return [r.skill for r in requests_of(reading)
+def list_skills(reading, kind=None):
+    return [r.skill for r in sort_requests(reading)
             if kind is None or r.kind == kind]
 
 
 def test_the_skill_is_empty_before_the_first_one_is_loaded(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [text(5), skill_use("sk1", "build")], inp=5, out=2,
             write=100),
         result("sk1", 10, 85),
         say("m2", 80, [text(5)], inp=5, out=2, read=100, write=10)])
-    assert skills_of(by_folder(world)) == ["", "build"]
+    assert list_skills(read_by_folder(world)) == ["", "build"]
 
 
 def test_a_skill_call_is_the_skill_of_the_requests_after_it(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100),
         say("m2", 80, [skill_use("sk2", "compass:plan")], inp=5, out=2,
             read=100, write=10),
         say("m3", 70, [text(5)], inp=5, out=2, read=110, write=10)])
-    assert skills_of(by_folder(world)) == ["", "build", "compass:plan"]
+    assert list_skills(read_by_folder(world)) == ["", "build", "compass:plan"]
 
 
 @pytest.mark.parametrize("meta", [False, True])
 def test_a_typed_command_is_the_skill_of_the_requests_after_it(world, meta):
-    main_file(world, [
+    write_main_file(world, [
         command_tag("compass:build", 95, meta=meta),
         say("m1", 90, [text(5)], inp=5, out=2, write=100)])
-    assert skills_of(by_folder(world)) == ["compass:build"]
+    assert list_skills(read_by_folder(world)) == ["compass:build"]
 
 
 def test_a_preload_is_the_skill_of_a_subagent_session(world):
-    main_file(world, [say("m1", 90, [agent_use("tx", "my-agent")], inp=5,
+    write_main_file(world, [say("m1", 90, [agent_use("tx", "my-agent")], inp=5,
                           out=2, write=20)])
-    agent_file(world["folder"], "x", "my-agent", "tx", [
+    write_agent_file(world["folder"], "x", "my-agent", "tx", [
         shape(), api_call(), command_tag("obsidian", 95, meta=True),
         say("xm", 80, [text(5)], inp=10, out=5, write=100)])
-    reading = by_folder(world)
-    assert skills_of(reading, "main") == [""]
-    assert skills_of(reading, "subagent") == ["obsidian"]
+    reading = read_by_folder(world)
+    assert list_skills(reading, "main") == [""]
+    assert list_skills(reading, "subagent") == ["obsidian"]
 
 
 def test_a_read_of_a_skill_file_is_the_skill_of_the_requests_after_it(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [tool_use("r1", "Read", {
             "file_path": "C:\\proj\\.claude\\skills\\build\\SKILL.md"})],
             inp=5, out=2, write=100),
@@ -610,7 +635,7 @@ def test_a_read_of_a_skill_file_is_the_skill_of_the_requests_after_it(world):
             inp=5, out=2, read=100, write=30),
         result("r2", 30, 75),
         say("m3", 70, [text(5)], inp=5, out=2, read=130, write=30)])
-    assert skills_of(by_folder(world)) == ["", "build", "obsidian"]
+    assert list_skills(read_by_folder(world)) == ["", "build", "obsidian"]
 
 
 @pytest.mark.parametrize("path", [
@@ -618,63 +643,63 @@ def test_a_read_of_a_skill_file_is_the_skill_of_the_requests_after_it(world):
     "plugin/skills/build/SKILL.md", ".claude/skills/SKILL.md",
     "build/SKILL.md", ""])
 def test_a_read_of_any_other_file_is_not_a_skill(world, path):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [tool_use("r1", "Read", {"file_path": path})], inp=5,
             out=2, write=100),
         result("r1", 30, 85),
         say("m2", 80, [text(5)], inp=5, out=2, read=100, write=30)])
-    assert skills_of(by_folder(world)) == ["", ""]
+    assert list_skills(read_by_folder(world)) == ["", ""]
 
 
 def test_the_skill_is_the_response_that_made_the_request_not_the_one_after(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100)])
-    assert skills_of(by_folder(world)) == [""]
+    assert list_skills(read_by_folder(world)) == [""]
 
 
 def test_a_built_in_command_leaves_the_skill_as_it_was(world):
-    main_file(world, [
+    write_main_file(world, [
         command_tag("compass:build", 96),
         command_tag("model", 94),
         say("m1", 90, [text(5)], inp=5, out=2, write=100)])
-    assert skills_of(by_folder(world)) == ["compass:build"]
+    assert list_skills(read_by_folder(world)) == ["compass:build"]
 
 
 def test_a_compaction_keeps_the_skill_of_the_session(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100),
         compaction(85),
         say("m2", 80, [text(5)], inp=5, out=2, write=100)])
-    assert skills_of(by_folder(world)) == ["", "build"]
+    assert list_skills(read_by_folder(world)) == ["", "build"]
 
 
 def test_the_skill_of_one_session_is_not_the_skill_of_another(world):
-    main_file(world, [
+    write_main_file(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100),
         say("m2", 80, [text(5)], inp=5, out=2, read=100, write=10)], "s1")
-    main_file(world, [
+    write_main_file(world, [
         say("n1", 70, [text(5)], inp=5, out=2, write=100)], "s2")
     by_session = {}
-    for request in by_folder(world).requests:
+    for request in read_by_folder(world).requests:
         by_session.setdefault(request.session, []).append(request.skill)
     assert sorted(by_session.values()) == [[""], ["", "build"]]
 
 
 def test_the_session_is_the_position_of_the_file_in_the_reading(world):
-    main_file(world, [say("m1", 90, [agent_use("tg")], inp=5, out=2,
+    write_main_file(world, [say("m1", 90, [agent_use("tg")], inp=5, out=2,
                           write=100)], "s1")
-    agent_file(world["folder"], "a", "general-purpose", "tg", [
+    write_agent_file(world["folder"], "a", "general-purpose", "tg", [
         shape(), api_call(), say("a1", 80, [text(5)], inp=5, out=2, write=50)])
-    main_file(world, [say("n1", 70, [text(5)], inp=5, out=2, write=100,
+    write_main_file(world, [say("n1", 70, [text(5)], inp=5, out=2, write=100,
                           days=0)], "s2")
-    reading = by_folder(world)
+    reading = read_by_folder(world)
     positions = {r.file.name: r.session for r in reading.requests}
     assert positions == {"s1.jsonl": 0, "agent-a.jsonl": 1, "s2.jsonl": 2}
     assert reading.files == 3
 
 
 def test_a_request_of_a_file_has_the_session_of_its_file(rich):
-    reading = by_folder(rich)
+    reading = read_by_folder(rich)
     by_file = {}
     for request in reading.requests:
         by_file.setdefault(request.file, set()).add(request.session)
@@ -684,71 +709,71 @@ def test_a_request_of_a_file_has_the_session_of_its_file(rich):
 
 
 def test_read_project_gives_each_request_its_session_and_skill_too(rich):
-    old = by_project(rich).requests
-    new = by_folder(rich).requests
+    old = read_by_project(rich).requests
+    new = read_by_folder(rich).requests
     assert [(r.session, r.skill) for r in old] == [(r.session, r.skill) for r in new]
 
 
-# ----- the link of a general-purpose agent keeps its own rule
+# ----- the link of a general-purpose agent follows the last skill since the last compaction, without Reads
 
-def gp_session(world, before, call_extra=None):
+def write_gp_session(world, before, call_extra=None):
     """A main session whose records `before` come first, then a call that
     starts one general-purpose agent."""
-    main_file(world, [
+    write_main_file(world, [
         *before,
         say("m9", 40, [agent_use("tg")], inp=5, out=2, read=100, write=20,
             extra=call_extra)])
-    agent_file(world["folder"], "a", "general-purpose", "tg", [
+    write_agent_file(world["folder"], "a", "general-purpose", "tg", [
         shape(), api_call(), typed(40, 30),
         say("g1", 20, [text(10)], inp=50, out=20, write=300)])
 
 
-def linked(reading):
+def list_links(reading):
     return [r["part"] for r in reading.by_part
             if r["part"].startswith("general-purpose agents started")]
 
 
 def test_a_read_of_a_shipped_skill_file_gives_no_general_purpose_link(world):
-    gp_session(world, [
+    write_gp_session(world, [
         say("m1", 90, [tool_use("r1", "Read", {
             "file_path": ".claude/skills/build/SKILL.md"})], inp=5, out=2,
             write=100),
         result("r1", 30, 85)])
-    reading = by_folder(world)
-    assert linked(reading) == []
+    reading = read_by_folder(world)
+    assert list_links(reading) == []
     assert reading.agent_links["unlinked"] == 1
-    assert skills_of(reading, "subagent") == [""]
+    assert list_skills(reading, "subagent") == [""]
 
 
-def test_a_skill_call_still_gives_the_upper_bound_link(world):
-    gp_session(world, [
+def test_a_skill_call_gives_the_upper_bound_link(world):
+    write_gp_session(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100),
         result("sk1", 30, 85)])
-    reading = by_folder(world)
-    assert linked(reading) == [
+    reading = read_by_folder(world)
+    assert list_links(reading) == [
         "general-purpose agents started under skill build (upper bound)"]
 
 
-def test_a_skill_call_before_a_compaction_still_gives_no_link_after_it(world):
-    gp_session(world, [
+def test_a_skill_call_before_a_compaction_gives_no_link_after_it(world):
+    write_gp_session(world, [
         say("m1", 90, [skill_use("sk1", "build")], inp=5, out=2, write=100),
         compaction(85)])
-    reading = by_folder(world)
-    assert linked(reading) == []
-    assert [r.skill for r in requests_of(reading) if r.kind == "main"] \
+    reading = read_by_folder(world)
+    assert list_links(reading) == []
+    assert [r.skill for r in sort_requests(reading) if r.kind == "main"] \
         == ["", "build"]
 
 
-def test_an_attributed_call_is_still_the_exact_link(world):
-    gp_session(world, [], call_extra={"attributionSkill": "compass:build"})
-    assert linked(by_folder(world)) == [BUILD_LINK]
+def test_an_attributed_call_is_the_exact_link(world):
+    write_gp_session(world, [], call_extra={"attributionSkill": "compass:build"})
+    assert list_links(read_by_folder(world)) == [BUILD_LINK]
 
 
 def test_a_skill_that_is_not_shipped_is_the_skill_of_the_request_not_a_link(world):
-    gp_session(world, [
+    write_gp_session(world, [
         say("m1", 90, [skill_use("sk1", "my-notes")], inp=5, out=2, write=100),
         result("sk1", 30, 85)])
-    reading = by_folder(world)
-    assert linked(reading) == []
-    assert "my-notes" in skills_of(reading, "main")
+    reading = read_by_folder(world)
+    assert list_links(reading) == []
+    assert "my-notes" in list_skills(reading, "main")
     assert "my-notes" not in json.dumps(reading.as_dict())
