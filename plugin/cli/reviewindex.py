@@ -9,6 +9,7 @@ answer from it, so reading one review costs the same beside a thousand others.
 
 import collections
 import contextlib
+import itertools
 import os
 import threading
 import time
@@ -193,14 +194,17 @@ class ReviewIndex:
 
     # ----- reading
 
-    def waiting_list(self, except_id=None):
-        """`[(id, title)]` of the reviews that wait on the human, newest
-        first."""
+    def waiting_page(self, except_id, offset, limit):
+        """`([(id, title)], total)`: `limit` of the reviews other than
+        `except_id` that wait on the human, newest first, from place `offset`,
+        and how many there are."""
         with self.lock:
             if self._listed is None:
                 self._listed = [(rid, entry[1]) for rid, entry in
                                 sorted(self.waiting.items(), key=lambda item: (item[1][0], item[0]), reverse=True)]
-            return [pair for pair in self._listed if pair[0] != except_id]
+            others = (pair for pair in self._listed if pair[0] != except_id)
+            found = list(itertools.islice(others, offset, offset + limit))
+            return found, len(self.waiting) - (except_id in self.waiting)
 
     def waiting_since(self, version):
         """`(added [(id, title)], removed [id])` between `version` of the

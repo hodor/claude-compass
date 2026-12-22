@@ -116,6 +116,8 @@ STATE_WORDS = {
 }
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
+# The reviews of the waiting list a bar shows before it is asked for more.
+WAITING_SHOWN = 20
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300

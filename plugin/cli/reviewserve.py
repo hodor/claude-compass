@@ -1139,7 +1139,8 @@ class Handler:
             if following is not None and following["id"] is not None:
                 following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
         waiting = [{"title": title, "url": service.bar_address(other)}
-                   for other, title in service.index().waiting_list(review_id) if _ID.fullmatch(other)]
+                   for other, title in service.index().waiting_page(review_id, 0, len(service.index().waiting))[0]
+                   if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push)
@@ -1445,6 +1446,12 @@ class Handler:
         EventRequest(service, self.connection, review_id, index, request_path, page, stream).open()
 
 
+def json_answer(body):
+    """The bytes of a whole answer holding `body` as JSON."""
+    data = json.dumps(body).encode("utf-8")
+    return response_head(200, [("Content-Type", "application/json"), ("Content-Length", len(data))]) + data
+
+
 class Held:
     """A request kept open. The service's hub calls `check` when the files of
     its review change."""
@@ -1541,7 +1548,6 @@ class LiveRequest(Held):
         self.timer = None
 
     def open(self):
-        self.connection.write(response_head(200, [("Content-Type", "application/json")]))
         self.service.count_connection(1)
         self.service.hold_page(self.page_id, self.review_id, 1)
         self.keep(on_stop=lambda: self.send({"move": None}))
@@ -1559,7 +1565,7 @@ class LiveRequest(Held):
 
     def send(self, body):
         if not self.done:
-            self.connection.write(json.dumps(body).encode("utf-8"))
+            self.connection.write(json_answer(body))
             self.finish()
 
     def check(self):
@@ -1690,6 +1696,7 @@ class Service:
         self.pruned_at = 0.0
         self.code_folders = None
         self.trims = False
+        self.idle_posted = False
 
     @property
     def address(self):
@@ -1822,17 +1829,34 @@ class Service:
     def waiting_news(self, review_id, seen):
         """What a bar of `review_id` drawn with version `seen` of the waiting
         list has to change, or None."""
+        change = self.waiting_change(seen, review_id)
+        if change is None:
+            return None
+        added, removed, reset, _ = change
+        index = self.index()
+        return {"seen": index.version, "reset": reset, "count": len(index.waiting) - (review_id in index.waiting),
+                "add": added, "remove": removed}
+
+    def waiting_change(self, seen, except_id=None):
+        """`(added [[bar address, title]], removed [bar address], reset, ids
+        named)` of the waiting list since version `seen`, or None when it stands.
+        With `reset`, `added` is the start of the whole list: so is a change of
+        more reviews than a bar shows."""
         index = self.index()
         if index.version == seen:
             return None
         since = index.waiting_since(seen)
-        reset = since is None
-        added, removed = (index.waiting_list(review_id), []) if reset else since
-        added = [[self.bar_address(rid), title] for rid, title in added if rid != review_id and _ID.fullmatch(rid)]
-        removed = [self.bar_address(rid) for rid in removed if rid != review_id]
+        reset = since is None or len(since[0]) > web.WAITING_SHOWN
+        if reset:
+            added, removed = index.waiting_page(except_id, 0, web.WAITING_SHOWN)[0], []
+        else:
+            added, removed = since
+        named = {rid for rid, _ in added} | set(removed)
+        added = [[self.bar_address(rid), title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
+        removed = [self.bar_address(rid) for rid in removed if rid != except_id]
         if not (added or removed or reset):
             return None
-        return {"seen": index.version, "reset": reset, "add": added, "remove": removed}
+        return added, removed, reset, named
 
     def replace_page(self, review_id, index, page):
         with self.lock:
@@ -2039,7 +2063,10 @@ class Service:
     def count_connection(self, change):
         with self.lock:
             self.connections += change
-        if self.httpd is not None:
+            post = self.httpd is not None and not self.idle_posted
+            if post:
+                self.idle_posted = True
+        if post:
             self.httpd.call(self.arm_idle)
 
     @contextlib.contextmanager
@@ -2282,12 +2309,41 @@ class Service:
         for held in told:
             held.check()
         if waiting_changed:
-            for held in list(hub.live - told):
-                held.check_others()
+            self.tell_waiting(hub.live - told)
         with self.lock:
             for key in [key for key in self.pages if key[0] in judged and key[0] not in index.open]:
                 del self.pages[key]
         self.schedule()
+
+    def tell_waiting(self, requests):
+        """Tell every bar of `requests` what the waiting list gained and lost.
+        Bars that saw the same version get the same bytes, built once, and every
+        one is written before any connection is closed."""
+        since, frames, written = {}, {}, []
+        index = self.index()
+        for held in list(requests):
+            viewer = self.viewers.get(held.page_id)
+            if held.seen is None or (viewer is not None and viewer["move"] is not None):
+                held.check_others()
+                continue
+            if held.seen not in since:
+                since[held.seen] = self.waiting_change(held.seen)
+            change = since[held.seen]
+            if change is None:
+                continue
+            added, removed, reset, mentioned = change
+            if held.review_id in mentioned:
+                held.check_others()
+                continue
+            key = held.seen, held.review_id in index.waiting
+            if key not in frames:
+                frames[key] = json_answer({"move": None, "waiting": {
+                    "seen": index.version, "reset": reset, "count": len(index.waiting) - key[1],
+                    "add": added, "remove": removed}})
+            held.connection.write(frames[key])
+            written.append(held)
+        for held in written:
+            held.finish()
 
     def schedule(self):
         """Set the timer of the next review that ends by age, and the idle one."""
@@ -2313,6 +2369,7 @@ class Service:
         """Run the idle timer while, and only while, no page is connected and no
         review is open; a service with no page connected also gives its unused
         memory back, once."""
+        self.idle_posted = False
         if self.stopped:
             return
         hub = self.httpd.hub
