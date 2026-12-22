@@ -57,7 +57,7 @@ bar keeps the slide controls of a deck page, the "Waiting on you" list and the
 `live` request below.
 
 A page also keeps one request to the service's `live` route open, naming itself
-with a random page id (`FOLLOW_SCRIPT`). The service tells a live page, in the
+with a random page id that a reload keeps (`FOLLOW_SCRIPT`). The service tells a live page, in the
 answer to that request, the address of a review that opened for the same
 documents or after the page's review closed, and the page moves there with
 `location.replace`, so one tab follows the human from review to review. A page
@@ -1676,8 +1676,15 @@ FOLLOW_SCRIPT = r"""
   var scope = typeof window !== "undefined" ? window : {};
   var base = location.pathname.replace(/\/+$/, "");
   var letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+  // A reload keeps the page's id, so a move queued for the page reaches it: the id is set down
+  // when the page is left, and the page that loads at this address in the same tab takes it.
+  var slot = "compass-page:" + base;
   var id = "";
+  try { id = sessionStorage.getItem(slot) || ""; sessionStorage.removeItem(slot); } catch (error) {}
   while (id.length < 20) id += letters.charAt(Math.floor(Math.random() * letters.length));
+  if (scope.addEventListener) scope.addEventListener("pagehide", function () {
+    try { sessionStorage.setItem(slot, id); } catch (error) {}
+  });
   var notice = null;
   function offer(address) {
     if (!document.createElement || !document.body) return;
