@@ -1209,10 +1209,12 @@ def read_project(project: Union[str, Path], days: int = 7,
     """Read the sessions of the project holding `project` (any folder under
     its `.compass` vault, or a project folder without one) and return every
     request made in the last `days` days. `all_compass` reads every project on
-    the machine that has a vault. `now` fixes the end of the period."""
+    the machine that has a vault. `now` fixes the end of the period: when it
+    is given, a request after it is left out."""
     if isinstance(days, bool) or not isinstance(days, int) or days < 1:
         raise ValueError("days must be an integer of at least 1")
     end = now or datetime.now(timezone.utc)
+    until = end if now is not None else None
     cutoff = end - timedelta(days=days)
     groups = _project_folders(project, all_compass)
     reading = Reading(days=days, projects=len(groups), period_start=cutoff,
@@ -1225,12 +1227,13 @@ def read_project(project: Union[str, Path], days: int = 7,
         for top_path, side_paths in _families(folders, cutoff):
             top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed)
             kind = CAPTURE_WORKER if top.is_capture else MAIN
-            _claim(reading, top, kind, None, cutoff, claimed, unpriced)
+            _claim(reading, top, kind, None, cutoff, until, claimed, unpriced)
             subagents = []
             for side_path in side_paths:
                 agent = _agent_type(side_path)
                 side = _Scan(side_path, agent, True, manifest, cutoff, claimed)
-                _claim(reading, side, SUBAGENT, agent, cutoff, claimed, unpriced)
+                _claim(reading, side, SUBAGENT, agent, cutoff, until, claimed,
+                       unpriced)
                 subagents.append(side)
             responses = _family_responses(top, subagents)
             runs = sorted(top.cost_runs.values(),
@@ -1260,9 +1263,11 @@ def _fork_parent(responses: Dict[str, _Response],
 
 
 def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
-           cutoff: datetime, claimed: Set[str], unpriced: Set[str]) -> None:
+           cutoff: datetime, until: Optional[datetime], claimed: Set[str],
+           unpriced: Set[str]) -> None:
     """Add the requests of one file that no earlier file claimed and that fall
-    in the period, and share each out over the parts of its context."""
+    in the period (after `cutoff`, and not after `until` when it is given),
+    and share each out over the parts of its context."""
     reading.files += 1
     reading.skipped_lines += scan.skipped
     reading.unknown_records += scan.unknown
@@ -1274,7 +1279,7 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
         if response.when is None:
             reading.undated_requests += 1
             continue
-        if response.when < cutoff:
+        if response.when < cutoff or (until is not None and response.when > until):
             continue
         cost = _price(response.model, response.usage)
         if cost is None:

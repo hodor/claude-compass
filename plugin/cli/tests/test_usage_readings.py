@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import maincli  # noqa: E402
 from commands import usage as usage_cmd  # noqa: E402
 from compassapi import privacy  # noqa: E402
 from test_usage_tokens import (  # noqa: E402,F401
@@ -80,7 +81,7 @@ def test_the_label_is_kept_in_the_saved_file(world, compass_home):
     assert data["label"] == "before the change"
 
 
-def test_save_with_the_equals_form_of_the_label(world, compass_home):
+def test_a_label_given_as_label_equals_value_is_saved_as_typed(world, compass_home):
     plain_session(world)
     save("--label=equals form")
     data = json.loads(saved_files(compass_home)[0].read_text(encoding="utf-8"))
@@ -229,7 +230,7 @@ def test_a_label_with_braces_and_percent_signs_prints_as_typed(world):
     assert "({0} %s %d {x})" in out
 
 
-def test_compare_equals_form(world):
+def test_a_compare_given_as_compare_equals_id_reads_that_reading(world):
     plain_session(world)
     reading_id = save()
     code, _, err = invoke("tokens", "--compare=" + reading_id, "--same-period")
@@ -341,7 +342,7 @@ def test_a_refused_option_saves_nothing(world, compass_home):
 
 # ----- help and the code-library lines
 
-def test_the_usage_text_names_the_new_options(world):
+def test_the_usage_text_names_each_saved_reading_option():
     for text in ("--save", "--label", "--list", "--compare", "--same-period"):
         assert text in usage_cmd.USAGE
     for text in ("--save", "--list", "--compare", "--same-period"):
@@ -350,8 +351,7 @@ def test_the_usage_text_names_the_new_options(world):
     assert code == 0 and out.strip() == usage_cmd.USAGE.strip()
 
 
-def test_there_is_no_new_top_level_command():
-    import maincli
+def test_the_command_list_holds_no_command_for_saved_readings():
     names = [name for name, _ in maincli.COMMAND_SPECS]
     assert "readings" not in names and "tokens" not in names
 

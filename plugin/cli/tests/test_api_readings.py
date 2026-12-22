@@ -1,5 +1,4 @@
-"""Tests for the saved reading: the fields a reading gains so two readings
-compare (`METHOD`, `sessions`, a part's `requests`, `by_day`), and
+"""Tests for the saved reading: the fields that let two readings compare (`METHOD`, `sessions`, a part's `requests`, `by_day`), and
 `compassapi.readings` (save, list, load, compare, read again). Every session
 file is invented in a temporary folder and Compass home is a temporary folder
 too; nothing here opens a window or touches a port."""
@@ -19,10 +18,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sessionslib  # noqa: E402
 from compassapi import parts, privacy, readings, tokens  # noqa: E402
 from test_usage_tokens import (  # noqa: E402,F401
-    COMPASS, AGENTS, OTHER, EMAIL, HOME_PATHS, OWN_SKILL, PERSON, RULE_PATH,
-    SECRET_PROJECT, SESSION_ID, SONNET, UNPRICED, api_call, attach,
-    instructions, plain_session, private_session, say, shape, snapshot,
-    stamp, typed, world, write_lines)
+    COMPASS, AGENTS, OTHER, EMAIL, OWN_SKILL, PERSON, RULE_PATH,
+    SECRET_PROJECT, SESSION_ID, UNPRICED, api_call, instructions,
+    plain_session, private_session, say, shape, snapshot, stamp, typed,
+    world, write_lines)
 
 
 @pytest.fixture(autouse=True)
@@ -73,7 +72,7 @@ def two_day_session(world):
     ])
 
 
-# ----- the fields a reading gains
+# ----- method, sessions, requests per part and by_day
 
 def test_method_is_a_whole_number_and_the_dictionary_carries_it(world):
     plain_session(world)
@@ -135,7 +134,7 @@ def test_each_days_group_figures_add_up_to_that_days_exact_figures(world):
             == pytest.approx(day["cost_usd"])
 
 
-def test_by_day_of_nothing_is_empty(world):
+def test_a_reading_of_no_sessions_has_an_empty_by_day(world):
     assert read(world).as_dict()["by_day"] == []
 
 
@@ -165,7 +164,7 @@ def project_folder(compass_home, world):
     return compass_home / "token-readings" / key
 
 
-def test_a_save_then_a_load_returns_every_value_of_the_reading(world, compass_home):
+def test_a_save_then_a_load_returns_every_value_of_the_reading(world):
     plain_session(world)
     reading = read(world)
     reading_id = readings.save(reading, world["project"], label="first")
@@ -291,6 +290,25 @@ def test_a_damaged_file_lists_as_damaged_and_never_stops_the_listing(
         readings.load(world["project"], "20200101-000000")
 
 
+def test_a_part_row_or_day_row_missing_a_field_lists_as_damaged(world, compass_home):
+    plain_session(world)
+    good = readings.save(read(world), world["project"])
+    source = project_folder(compass_home, world) / (good + ".json")
+    data = json.loads(source.read_text(encoding="utf-8"))
+    broken_part = copy.deepcopy(data)
+    del broken_part["by_part"][0]["part"]
+    broken_day = copy.deepcopy(data)
+    del broken_day["by_day"][0]["day"]
+    for name, body in (("20200201-000000", broken_part),
+                       ("20200202-000000", broken_day)):
+        (source.parent / (name + ".json")).write_text(
+            json.dumps(body), encoding="utf-8")
+    rows = {r["id"]: r for r in readings.listing(world["project"])}
+    assert rows["20200201-000000"]["damaged"] is True
+    assert rows["20200202-000000"]["damaged"] is True
+    assert rows[good]["damaged"] is False
+
+
 def test_latest_skips_a_damaged_newer_file(world, compass_home):
     plain_session(world)
     good = readings.save(read(world), world["project"])
@@ -330,7 +348,8 @@ def test_a_missing_id_and_an_empty_folder_are_refused_without_echoing_the_id(
 def test_an_id_that_is_not_a_reading_id_is_refused(world, bad):
     with pytest.raises(readings.ReadingError) as caught:
         readings.load(world["project"], bad)
-    assert bad not in str(caught.value) or bad == ""
+    assert bad == "" or bad not in str(caught.value)
+    assert "not the id" in str(caught.value)
 
 
 def test_a_label_of_81_characters_or_a_control_character_is_refused(world):
@@ -533,8 +552,8 @@ def test_a_part_in_one_reading_only_shows_as_new_or_gone(world):
     gone = next(r for r in result["parts"] if r["status"] == "gone")
     assert gone["new"] is None and gone["old"]["tokens_per_1000"] > 0
     assert gone["change"]["tokens_per_1000"] < 0
-    fresh = next(r for r in result["parts"] if r["status"] == "new")
-    assert fresh["old"] is None and fresh["change"]["tokens_per_1000"] > 0
+    added = next(r for r in result["parts"] if r["status"] == "new")
+    assert added["old"] is None and added["change"]["tokens_per_1000"] > 0
 
 
 def test_twice_the_requests_at_the_same_cost_per_request_shows_no_change_per_1000(
@@ -697,6 +716,21 @@ def test_reading_the_old_period_again_gives_the_old_totals_when_files_are_unchan
     assert again.as_dict()["period"] == old["period"]
 
 
+def test_reading_the_old_period_again_leaves_out_requests_made_after_it_ended(world):
+    plain_session(world)
+    reading_id = readings.save(read(world), world["project"])
+    old = readings.load(world["project"], reading_id)
+    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    write_lines(world["folder"] / "later.jsonl", [
+        shape("h9", 10), api_call("q9", "h9"),
+        dict(say("late1", 0, "q9", inp=7, out=3),
+             timestamp=later.isoformat().replace("+00:00", "Z"))])
+    again = readings.fresh(old, world["project"], same_period=True)
+    assert again.totals == old["totals"]
+    assert readings.fresh(old, world["project"]).totals["requests"] \
+        == old["totals"]["requests"] + 1
+
+
 def test_a_fresh_reading_without_same_period_ends_now_and_keeps_the_days(world):
     plain_session(world)
     reading_id = readings.save(read(world, days=3), world["project"])
@@ -713,5 +747,5 @@ def test_a_fresh_reading_keeps_the_scope_of_the_old_one(world):
     assert readings.fresh(old, world["project"]).all_compass is True
 
 
-def test_the_module_is_named_in_the_code_library_summary():
+def test_the_module_docstring_opens_with_its_one_line_summary():
     assert readings.__doc__.strip().splitlines()[0].startswith("Saved readings")

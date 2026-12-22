@@ -16,9 +16,9 @@ the saved readings of the project and of every project, oldest first; a file
 that does not parse, lacks a field of the format or has a higher `schema` than
 this module reads lists as damaged and never stops the listing. `load(project,
 id)` returns one reading with its `id`; the id `latest` names the newest that
-is not damaged. `fresh(old, project)` reads the period of a saved reading
-again, with today's method, or its period's end read as the end when
-`same_period` is set.
+is not damaged. `fresh(old, project)` reads the days and scope of a saved
+reading again with the current counting method; with `same_period` the new
+period ends where the old one ended.
 
 `compare(old, new)` sets two readings side by side. For each reading it gives
 the id, label, period, scope, Compass version, method, sessions, requests,
@@ -167,12 +167,21 @@ def _problem(data: Any) -> Optional[str]:
         if not isinstance(data.get(name), kind) \
                 or isinstance(data.get(name), bool):
             return "damaged"
-    if not isinstance(data["totals"].get("requests"), int):
+    requests = data["totals"].get("requests")
+    if not isinstance(requests, int) or isinstance(requests, bool):
         return "damaged"
-    if not all(isinstance(row, dict) and isinstance(row.get("tokens"), dict)
-               for row in data["by_part"]) \
-            or not all(isinstance(row, dict) and isinstance(row.get("groups"), dict)
-                       for row in data["by_day"]):
+    if not all(isinstance(row, dict) and isinstance(row.get("group"), str)
+               and isinstance(row.get("part"), str)
+               and isinstance(row.get("tokens"), dict)
+               for row in data["by_part"]):
+        return "damaged"
+    if not all(isinstance(row, dict) and isinstance(row.get("day"), str)
+               and isinstance(row.get("groups"), dict)
+               for row in data["by_day"]):
+        return "damaged"
+    if not all(isinstance(row, dict) for row in data["by_group"].values()) \
+            or not isinstance(data["period"].get("from", ""), (str, type(None))) \
+            or not isinstance(data["period"].get("to", ""), (str, type(None))):
         return "damaged"
     return None
 
@@ -360,7 +369,7 @@ def _overlap(old: Dict[str, Any], new: Dict[str, Any]) -> Optional[List[str]]:
         return None
     days = []
     day = start.astimezone(timezone.utc).date()
-    last = end.astimezone(timezone.utc).date()
+    last = (end - timedelta(microseconds=1)).astimezone(timezone.utc).date()
     while day <= last:
         days.append(day.isoformat())
         day += timedelta(days=1)
