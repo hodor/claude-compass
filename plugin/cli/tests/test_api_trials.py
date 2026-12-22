@@ -22,7 +22,6 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import sessionslib  # noqa: E402
 from compassapi import parts, privacy, readings, tokens, trials  # noqa: E402
 
 BASE = "ba5e" * 10
@@ -191,8 +190,8 @@ def snapshot_tree(root):
 
 def test_a_new_trial_and_its_task_load_back_key_by_key(project, compass_home):
     """Adversarial where: a prompt with newlines, quotes and non-ASCII text is
-    altered, the folder is not under Compass home by project key, or the id is
-    local time instead of UTC."""
+    altered, the folder is not under Compass home, or the id is local time
+    instead of UTC."""
     prompt = "Fix \"the\" bug\nin caf\u00e9.py \u2713\n\n  keep the indent  "
     command = "python -m pytest -v -k \"a and not b\" 'x y'"
     before = datetime.now(timezone.utc).replace(microsecond=0)
@@ -203,9 +202,10 @@ def test_a_new_trial_and_its_task_load_back_key_by_key(project, compass_home):
     made = datetime.strptime(trial_id[:15], "%Y%m%d-%H%M%S").replace(
         tzinfo=timezone.utc)
     assert before <= made <= after
-    expected = (compass_home / "token-trials"
-                / sessionslib.project_key(project.resolve()) / trial_id)
-    assert trials.folder(project, trial_id) == expected
+    found = trials.folder(project, trial_id)
+    assert found.parent.parent == compass_home / "token-trials"
+    assert found.name == trial_id and (found / "trial.json").is_file()
+    assert re.fullmatch(r"proj-[0-9a-f]{12}", found.parent.name)
 
     assert trials.add_task(project, trial_id, "y" * 40, prompt, command,
                            START) == 1
@@ -224,6 +224,21 @@ def test_a_new_trial_and_its_task_load_back_key_by_key(project, compass_home):
     assert (stored["schema"], stored["id"]) == (1, trial_id)
     unlabelled = trials.new(project)
     assert trials.load(project, unlabelled)["label"] is None
+
+
+def test_the_project_folder_name_is_short_and_tells_whole_paths_apart(
+        tmp_path):
+    """Adversarial where: the name grows with the project's path, so git
+    refuses a run folder below it, or two projects whose folders share a name
+    share their trials."""
+    names = []
+    for parent in ("one", "two"):
+        root = tmp_path / parent / ("a very long project name \u00e9 " + "x" * 40)
+        (root / ".compass").mkdir(parents=True)
+        names.append(trials.folder(root, "20990101-000000").parent.name)
+    assert names[0] != names[1]
+    for name in names:
+        assert re.fullmatch(r"a-very-long-[0-9a-f]{12}", name), name
 
 
 @pytest.mark.parametrize("label", [

@@ -3,11 +3,12 @@
 A trial is a fixed list of tasks, each a label, a prompt, a test command and a
 start commit, run three times each: `with-1` of every task, then `with-2` of
 every task, both with Compass, then `without-1` of every task. It lives in
-`<Compass home>/token-trials/<project key>/<trial id>/`: `trial.json`, the
+`<Compass home>/token-trials/<project name>/<trial id>/`: `trial.json`, the
 `runs/` folder of run folders and each run's saved files. Compass home is
-`sessionslib.compass_home()`, and the project key is the one saved readings
-use, so a subfolder or a linked worktree of the project finds the same trials.
-The id is the UTC creation time `YYYYMMDD-HHMMSS`, with `-2`, `-3` added for
+`sessionslib.compass_home()`. The project name is at most 25 characters: the
+start of the project folder's name and a hash of the main checkout's path, so
+a subfolder or a linked worktree of the project finds the same trials, and a
+run folder is short enough for git whatever that path is. The id is the UTC creation time `YYYYMMDD-HHMMSS`, with `-2`, `-3` added for
 a second trial in the same second.
 
 `new(project, label)` makes a trial, `add_task` adds a task until the first run
@@ -31,6 +32,7 @@ The comparison holds labels, numbers and verdicts, and no prompt, command,
 path or session id.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -49,6 +51,8 @@ SUBDIR = "token-trials"
 FILE = "trial.json"
 LATEST = "latest"
 MAX_TASK_LABEL = 40
+_STEM = 12
+_DIGEST = 12
 
 SLOTS = (("with-1", "with"), ("with-2", "with"), ("without-1", "without"))
 ARM_OK = "ok"
@@ -93,9 +97,19 @@ def _root(project: Union[str, Path]) -> Path:
     return readings._project_root(start)
 
 
+def _project_name(root: Path) -> str:
+    """The folder name of the trials of the project at `root`: at most `_STEM`
+    ASCII letters, digits and dashes of the folder's name, then `_DIGEST` hex
+    digits of a SHA-256 of its whole resolved path."""
+    root = root.resolve()
+    digest = hashlib.sha256(os.path.normcase(str(root)).encode(
+        "utf-8", "surrogatepass")).hexdigest()[:_DIGEST]
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", root.name)[:_STEM].strip("-")
+    return "%s-%s" % (stem, digest) if stem else digest
+
+
 def _trials_dir(project: Union[str, Path]) -> Path:
-    return (sessionslib.compass_home() / SUBDIR
-            / sessionslib.project_key(_root(project)))
+    return sessionslib.compass_home() / SUBDIR / _project_name(_root(project))
 
 
 def folder(project: Union[str, Path], trial_id: str) -> Path:
