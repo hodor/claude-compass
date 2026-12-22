@@ -10,7 +10,9 @@ inside an inline code span or a fenced code block. For each cited line range
 the scan finds a base commit (the commit that last changed the citing line, or
 the commit that added the citing document), diffs the cited path from that
 base to HEAD, and reports how the range fared: unchanged, changed-elsewhere,
-shifted, changed, moved, missing, unclassifiable or malformed.
+shifted, changed, moved, missing, unclassifiable or malformed. A cited path
+that exists nowhere in the repository's history, at base, at HEAD or in the
+working tree belongs to another project and is `foreign`.
 
 A citing document is asked about in the repository that holds it, which is
 the project's or a vault repository nested in the project. A base commit found
@@ -49,7 +51,7 @@ import vaultlib
 
 CLASSES = (
     "unchanged", "changed-elsewhere", "shifted", "changed",
-    "moved", "missing", "unclassifiable", "malformed",
+    "moved", "missing", "unclassifiable", "malformed", "foreign",
 )
 INDEX_CLASSES = ("index-drift", "no-summary", "unresolved-link", "ambiguous-link")
 CATALOG_CLASSES = ("catalog-drift", "missing")
@@ -116,6 +118,7 @@ def scan_refs(repo_root, vault_dir, base_from="blame"):
             _classify(ref, ref["base_commit"], head, diffs, renames, blobs)
             for ref in refs
         ]
+        _mark_foreign(repo, refs, records, head, blobs)
     finally:
         blobs.close()
     records.sort(key=lambda rec: (rec["file"], rec["line"], rec["ref_start"]))
@@ -673,6 +676,30 @@ def _slice(lines, start, end):
     if lines is None:
         return None
     return "\n".join(lines[start - 1:end])
+
+
+def _never_in_history(repo, path, cache):
+    """True when no commit of the repository, on any branch, touches `path`."""
+    if path not in cache:
+        code, out = _git(repo, "log", "--all", "-1", "--format=%H", "--", path)
+        cache[path] = code == 0 and not out.strip()
+    return cache[path]
+
+
+def _mark_foreign(repo, refs, records, head, blobs):
+    """Reclassify as `foreign` each unclassifiable record whose cited path is
+    absent at its base and at HEAD, absent from the working tree and never in
+    the repository's history: a path of some other project."""
+    cache = {}
+    for ref, record in zip(refs, records):
+        if record["class"] != "unclassifiable" or record["base"] is None:
+            continue
+        path = ref["norm"]
+        if (blobs.lines(record["base"], path) is None
+                and blobs.lines(head, path) is None
+                and not os.path.lexists(os.path.join(repo, path))
+                and _never_in_history(repo, path, cache)):
+            record["class"] = "foreign"
 
 
 def _record(ref, base, cls, old=None, current=None, proposal=None):

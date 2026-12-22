@@ -83,7 +83,7 @@ LOCK_TOKEN_ENV = "COMPASS_DRIFT_LOCK_TOKEN"
 COMPASS_SCRIPT = Path(__file__).resolve().parent.parent / "compass"
 KEY_COLUMNS = ("Class", "File", "Line", "Cites")
 CLEAN = "clean"
-NOT_FINDINGS = ("unchanged", "changed-elsewhere")
+NOT_FINDINGS = ("unchanged", "changed-elsewhere", "foreign")
 CLASS_ORDER = (
     "shifted", "changed", "moved", "missing", "unclassifiable", "malformed",
     "index-drift", "no-summary", "unresolved-link", "ambiguous-link",
