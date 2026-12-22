@@ -1599,9 +1599,11 @@ class Held:
         self.hub = service.httpd.hub
         self.done = False
 
-    def keep(self, on_stop=None):
+    def keep(self, on_stop=None, on_gone=None):
+        """Hold the request. `on_gone` (default `close`) runs when its client
+        closes the connection first."""
         self.hub.add(self)
-        self.connection.hold(self.close, on_stop)
+        self.connection.hold(on_gone or self.close, on_stop)
 
     def close(self):
         """Forget the request: its client went or its answer is sent."""
@@ -1686,7 +1688,7 @@ class LiveRequest(Held):
     def open(self):
         self.service.count_connection(1)
         self.service.hold_page(self.page_id, self.review_id, 1)
-        self.keep(on_stop=lambda: self.send({"move": None}))
+        self.keep(on_stop=lambda: self.send({"move": None}), on_gone=self.leave)
         if HOLD_SECONDS is not None:
             self.timer = self.connection.loop.after(HOLD_SECONDS, lambda: self.send({"move": None}))
         self.check()
@@ -1703,6 +1705,13 @@ class LiveRequest(Held):
         if not self.done:
             self.connection.write(build_json_answer(body))
             self.finish()
+
+    def leave(self):
+        """The client closed the request before its answer: the page was
+        navigated away or its tab closed."""
+        if not self.done:
+            self.close()
+            self.service.drop_page(self.page_id)
 
     def check(self):
         """Answer with what is new for this page, its own review included."""
@@ -2066,6 +2075,16 @@ class Service:
             viewer["beat"] = time.monotonic()
         if new:
             self.tell_moved()
+
+    def drop_page(self, page_id):
+        """Forget the page `page_id` unless it holds another request or is on
+        its way to a review, so no new review waits for it."""
+        with self.lock:
+            viewer = self.viewers.get(page_id)
+            if viewer is None or viewer.get("open") or viewer["moving"] is not None:
+                return
+            del self.viewers[page_id]
+        self.tell_moved()
 
     @staticmethod
     def is_live(viewer, now):

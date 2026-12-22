@@ -186,6 +186,25 @@ class Commands(ServeProject):
         self.assertNotIn(secret.encode("ascii"), b"".join(heard))
 
 
+class GonePage(ServeProject):
+    def test_a_page_that_closed_its_request_is_not_waited_for(self):
+        """Adversarial where: a page navigated away still counts as live for a
+        few seconds, and the next review waits for it to take its move."""
+        service = self.serve()
+        address = service.bar_address(self.rid) + "/live?page=abcdefgh12345678"
+        held = socket.create_connection(("127.0.0.1", service.port), timeout=10)
+        held.sendall(f"GET {address} HTTP/1.0\r\nHost: 127.0.0.1:{service.port}\r\n\r\n".encode("ascii"))
+        deadline = time.monotonic() + 5
+        while service.read_live_state(self.rid)["tabs"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(service.read_live_state(self.rid)["tabs"], 1)
+        held.close()
+        deadline = time.monotonic() + 1
+        while service.read_live_state(self.rid)["tabs"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(service.read_live_state(self.rid)["tabs"], 0)
+
+
 class DeadPort(ServeProject):
     def test_a_service_that_is_gone_is_judged_at_once(self):
         """Adversarial where: the start connects to the port of an ended
