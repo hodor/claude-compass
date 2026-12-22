@@ -187,7 +187,7 @@ Go modules, and NuGet packages built with Source Link, record the exact source. 
 
 ### 4. Clone into the project temp folder
 
-`git clone --branch <matched-tag-or-commit> --depth 1 <repo-url> .tmp-tests/codesource/<pkg>`. A plain clone is the zero-quota, full-fidelity path to any code host, unlike a registry API call.
+`git clone --branch <matched-tag-or-commit> --depth 1 <repo-url> <temp>/codesource/<pkg>`, where `<temp>` is what `compass with-tmp --folder` prints. A plain clone is the zero-quota, full-fidelity path to any code host, unlike a registry API call.
 
 ### 5. Read it the way you read this repo
 

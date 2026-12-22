@@ -129,7 +129,7 @@ Pre-build | Post-build
 
 ## Temp folder
 
-Tests and scratch files go in the project temp folder, `.tmp-tests/`. Run each test command as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
+Tests and scratch files go in the project temp folder, `.compass-test-runs/<project>/` beside the project. Run each test command as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
 
 ## Failure modes worth naming
 

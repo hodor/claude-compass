@@ -24,8 +24,9 @@ Read `.compass/meta/plugin.yaml` `repository:`. If `--repository <url>` was pass
 
 ```bash
 REPO="<resolved repository url>"
-mkdir -p .tmp-tests && echo '*' > .tmp-tests/.gitignore
-UPDATE_DIR="$(mktemp -d .tmp-tests/update-XXXXXX)"
+TEST_RUNS_DIR="../.compass-test-runs/$(basename "$PWD")"
+mkdir -p "$TEST_RUNS_DIR"
+UPDATE_DIR="$(mktemp -d "$TEST_RUNS_DIR/update-XXXXXX")"
 git clone --depth=1 "$REPO" "$UPDATE_DIR/clone"
 SRC="$UPDATE_DIR/clone/plugin"
 [ -f "$SRC/.claude-plugin/plugin.json" ] || { echo "ERROR: clone has no plugin at $SRC"; exit 1; }

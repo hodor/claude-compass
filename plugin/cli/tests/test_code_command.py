@@ -20,7 +20,7 @@ from commands import code  # noqa: E402
 
 API_DIR = Path(code.__file__).resolve().parent.parent / "compassapi"
 LAUNCHER = API_DIR.parent / "compass"
-COMMANDS_BEFORE_CODE = 65
+COMMANDS_BEFORE_CODE = 66
 
 
 def run_code(args, capsys, stdin=None, monkeypatch=None):
