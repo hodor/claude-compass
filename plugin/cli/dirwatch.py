@@ -3,10 +3,18 @@
 `FolderWatch` blocks on the operating system's own notification: overlapped
 `ReadDirectoryChangesW` reads on one completion port on Windows, one inotify
 descriptor on Linux. `wait` returns the `(folder, name)` of each file that
-changed, `name` being None when the system dropped names and the whole folder
-has to be read again. A change made between two calls of `wait` is kept and
-answers the next call. On other systems the folders' listings are compared
+changed, `name` being None when the system dropped names and the folder has to
+be read again, and `folder` None as well when any folder may have changed. A
+change made between two calls of `wait` is kept and answers the next call. On
+other systems, and for a folder the system will not watch, listings are compared
 every `FALLBACK_SECONDS`.
+
+A folder added with `tree` stands for everything under it. Windows watches it
+with one handle, so folders inside it can be renamed, removed and made again;
+elsewhere each folder added under it is watched by itself.
+
+A watched folder that is removed is named `(folder, None)` once and forgotten;
+`add` watches it again.
 
 One thread calls `wait`; `add`, `interrupt` and `close` may be called from any
 thread.
@@ -15,6 +23,7 @@ thread.
 import collections
 import contextlib
 import ctypes
+import itertools
 import os
 import select
 import struct
@@ -24,6 +33,8 @@ import time
 
 FALLBACK_SECONDS = 1.0
 BUFFER_BYTES = 64 * 1024
+# The buffers of reads that never completed, kept alive for the system to write into.
+_ABANDONED = []
 
 
 def read_listing(directory):
@@ -39,6 +50,18 @@ def read_listing(directory):
     except OSError:
         return None
     return sorted(found)
+
+
+def give_back_memory():
+    """Return the pages of this process that are not in use to the system
+    (Windows), for a process about to sleep; each comes back when it is next
+    touched."""
+    if sys.platform != "win32":
+        return
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.K32EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+    kernel.K32EmptyWorkingSet(kernel.GetCurrentProcess())
 
 
 def folder_key(directory):
@@ -58,6 +81,7 @@ class _WindowsWatch:
     _FILTER = 0x001 | 0x002 | 0x008 | 0x010  # file name, folder name, size, last write
     _WAKE = 0  # the completion key of a posted wake-up; folders count from 1
     _TIMEOUT = 258
+    trees = True
 
     def __init__(self):
         from ctypes import wintypes
@@ -81,69 +105,112 @@ class _WindowsWatch:
         if not self.port:
             raise OSError(ctypes.get_last_error(), "no completion port")
         self.folders = {}
+        self.numbers = itertools.count(1)
+        self.dropped = []
 
-    def open(self, directory):
-        """A handle of `directory` for `start`, or None when it cannot be watched."""
+    def open(self, directory, tree):
+        """What `start` needs to watch `directory`, or None when it cannot be
+        watched."""
         handle = self.kernel.CreateFileW(str(directory), 0x0001, 0x0007, None, 3, 0x02000000 | 0x40000000, None)
-        return None if handle is None or handle == self.invalid else handle
+        if handle is None or handle == self.invalid:
+            return None
+        return handle, os.path.abspath(directory), tree
 
-    def start(self, key, handle):
-        number = len(self.folders) + 1
+    def start(self, key, held):
+        handle, directory, tree = held
+        number = next(self.numbers)
         if not self.kernel.CreateIoCompletionPort(handle, self.port, number, 0):
             self.kernel.CloseHandle(handle)
+            self.dropped.append(key)
             return
-        folder = self.folders[number] = (key, handle, ctypes.create_string_buffer(BUFFER_BYTES), _Overlapped())
-        self._read(folder)
+        folder = self.folders[number] = (key, handle, ctypes.create_string_buffer(BUFFER_BYTES), _Overlapped(),
+                                         directory, tree)
+        if not self._read(folder):
+            self._drop(number)
 
     def _read(self, folder):
-        _, handle, buffer, overlapped = folder
+        _, handle, buffer, overlapped, _, tree = folder
         ctypes.memset(ctypes.byref(overlapped), 0, ctypes.sizeof(overlapped))
-        self.kernel.ReadDirectoryChangesW(handle, buffer, BUFFER_BYTES, False, self._FILTER, None,
-                                          ctypes.byref(overlapped), None)
+        return self.kernel.ReadDirectoryChangesW(handle, buffer, BUFFER_BYTES, tree, self._FILTER, None,
+                                                 ctypes.byref(overlapped), None)
+
+    def _drop(self, number):
+        """Forget a folder that has no read pending."""
+        folder = self.folders.pop(number)
+        self.kernel.CloseHandle(folder[1])
+        self.dropped.append(folder[0])
+
+    def _completion(self, millis):
+        size, key, overlapped = ctypes.c_uint32(), ctypes.c_size_t(), ctypes.c_void_p()
+        done = self.kernel.GetQueuedCompletionStatus(self.port, ctypes.byref(size), ctypes.byref(key),
+                                                     ctypes.byref(overlapped), millis)
+        return done, size.value, key.value, overlapped.value
 
     def wait(self, timeout):
         """`[(folder key, name or None)]`, empty on a timeout or a posted wake-up."""
-        size, key, overlapped = ctypes.c_uint32(), ctypes.c_size_t(), ctypes.c_void_p()
         millis = 0xFFFFFFFF if timeout is None else max(0, int(timeout * 1000 + 0.999))
-        done = self.kernel.GetQueuedCompletionStatus(self.port, ctypes.byref(size), ctypes.byref(key),
-                                                     ctypes.byref(overlapped), millis)
-        folder = self.folders.get(key.value)
-        if folder is None or (not done and not overlapped.value):
-            if not done and ctypes.get_last_error() != self._TIMEOUT:
+        done, size, number, overlapped = self._completion(millis)
+        folder = self.folders.get(number)
+        if folder is None or (not done and not overlapped):
+            if not done and not overlapped and ctypes.get_last_error() != self._TIMEOUT:
                 time.sleep(FALLBACK_SECONDS)
             return []
-        if not done:
-            del self.folders[key.value]
-            self.kernel.CloseHandle(folder[1])
-            return [(folder[0], None)]
+        key, _, buffer, _, directory, tree = folder
+        if not done or not size or not os.path.isdir(directory):
+            # Names were lost, or the folder is gone: watch what the path holds now.
+            self._drop(number)
+            held = self.open(directory, tree)
+            if held is not None:
+                self.dropped.remove(key)
+                self.start(key, held)
+            return [(None if tree else key, None)]
         found = []
-        raw = folder[2].raw[:size.value]
+        raw = buffer.raw[:size]
         offset = 0
         while offset + 12 <= len(raw):
             following, _, length = struct.unpack_from("<III", raw, offset)
-            found.append((folder[0], raw[offset + 12:offset + 12 + length].decode("utf-16-le", errors="replace")))
+            name = raw[offset + 12:offset + 12 + length].decode("utf-16-le", errors="replace")
+            if tree:
+                inside, name = os.path.split(name)
+                found.append((folder_key(os.path.join(directory, inside)), name))
+            else:
+                found.append((key, name))
             if not following:
                 break
             offset += following
-        self._read(folder)
-        return found or [(folder[0], None)]
+        if not self._read(folder):
+            self._drop(number)
+            found.append((key, None))
+        return found
 
     def post(self):
         self.kernel.PostQueuedCompletionStatus(self.port, 0, self._WAKE, None)
 
     def release(self):
-        for _, handle, _, _ in self.folders.values():
-            self.kernel.CancelIoEx(handle, None)
-            self.kernel.CloseHandle(handle)
+        # A buffer lives until the completion of its cancelled read has arrived.
+        pending = set(self.folders)
+        for number in pending:
+            self.kernel.CancelIoEx(self.folders[number][1], None)
+        deadline = time.monotonic() + FALLBACK_SECONDS * 5
+        while pending and time.monotonic() < deadline:
+            _, _, number, overlapped = self._completion(100)
+            if overlapped:
+                pending.discard(number)
+        for folder in self.folders.values():
+            self.kernel.CloseHandle(folder[1])
+        _ABANDONED.extend(self.folders[number] for number in pending)
         self.kernel.CloseHandle(self.port)
 
 
 class _InotifyWatch:
     """One inotify descriptor beside a pipe that ends the wait."""
 
-    # modify, close after write, moved from, moved to, create, delete
-    _FLAGS = 0x002 | 0x008 | 0x040 | 0x080 | 0x100 | 0x200
+    # modify, close after write, moved from, moved to, create, delete, delete self, move self
+    _FLAGS = 0x002 | 0x008 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
     _OVERFLOW = 0x4000
+    _IGNORED = 0x8000
+    _MOVED = 0x800
+    trees = False
 
     def __init__(self):
         self.libc = ctypes.CDLL(None, use_errno=True)
@@ -152,8 +219,9 @@ class _InotifyWatch:
             raise OSError(ctypes.get_errno(), "inotify is not available")
         self.read_end, self.write_end = os.pipe()
         self.folders = {}
+        self.dropped = []
 
-    def open(self, directory):
+    def open(self, directory, tree):
         number = self.libc.inotify_add_watch(self.queue, os.fsencode(str(directory)), self._FLAGS)
         return None if number < 0 else number
 
@@ -175,7 +243,14 @@ class _InotifyWatch:
                         name = os.fsdecode(raw[offset + 16:offset + 16 + length].rstrip(b"\0"))
                         offset += 16 + length
                         if mask & self._OVERFLOW:
-                            found += [(key, None) for key in self.folders.values()]
+                            found.append((None, None))
+                        elif mask & self._IGNORED:
+                            if number in self.folders:
+                                key = self.folders.pop(number)
+                                self.dropped.append(key)
+                                found.append((key, None))
+                        elif mask & self._MOVED:
+                            self.libc.inotify_rm_watch(self.queue, number)
                         elif number in self.folders:
                             found.append((self.folders[number], name))
         return found
@@ -191,11 +266,14 @@ class _InotifyWatch:
 class _ListingWatch:
     """Each folder's names, times and sizes, compared every `FALLBACK_SECONDS`."""
 
+    trees = False
+
     def __init__(self):
         self.posted = threading.Event()
         self.folders = {}
+        self.dropped = []
 
-    def open(self, directory):
+    def open(self, directory, tree=False):
         return (str(directory), read_listing(directory)) if os.path.isdir(directory) else None
 
     def start(self, key, held):
@@ -241,21 +319,30 @@ class FolderWatch:
         self._turn = threading.Lock()
         self._added = collections.deque()
         self._keys = set()
+        self._trees = set()
+        self._refused = _ListingWatch()
         self.closed = False
 
-    def add(self, directory):
-        """Watch `directory` too; True when it is watched. A change made after
-        this returns is reported."""
+    def add(self, directory, tree=False):
+        """Watch `directory` too, and with `tree` what is under it; True when
+        its changes will be reported. A change made after this returns is."""
         key = folder_key(directory)
         with self._lock:
             if self.closed:
                 return False
-            if key in self._keys:
+            if key in self._keys or any(key.startswith(root + os.sep) for root in self._trees):
                 return True
-            held = self._watch.open(directory)
+            held = self._watch.open(directory, tree and self._watch.trees)
             if held is None:
-                return False
+                listed = self._refused.open(directory)
+                if listed is None:
+                    return False
+                self._refused.start(key, listed)
+                self._watch.post()
+                return True
             self._keys.add(key)
+            if tree and self._watch.trees:
+                self._trees.add(key)
             if self._turn.acquire(blocking=False):
                 self._watch.start(key, held)
                 self._turn.release()
@@ -269,20 +356,39 @@ class FolderWatch:
     def wait(self, timeout=None):
         """The `(folder key, name or None)` of the changes, empty after
         `timeout` seconds without one, after an `interrupt` or once closed."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._turn:
             while not self.closed:
                 self._start_added()
-                found = self._watch.wait(timeout)
-                if found or not self._added:
+                left = None if deadline is None else max(0, deadline - time.monotonic())
+                listed = bool(self._refused.folders)
+                if listed:
+                    left = FALLBACK_SECONDS if left is None else min(left, FALLBACK_SECONDS)
+                found = self._watch.wait(left)
+                if listed:
+                    self._refused.posted.set()
+                    found = found + self._refused.wait(0)
+                self._forget_dropped()
+                timed_out = deadline is not None and time.monotonic() >= deadline
+                if found or (not self._added and (not listed or timed_out)):
                     self._start_added()
                     return found
             return []
+
+    def _forget_dropped(self):
+        if self._watch.dropped:
+            with self._lock:
+                for key in self._watch.dropped:
+                    self._keys.discard(key)
+                    self._trees.discard(key)
+                self._watch.dropped.clear()
 
     def _start_added(self):
         while self._added:
             key, held, started = self._added.popleft()
             self._watch.start(key, held)
             started.set()
+        self._forget_dropped()
 
     def interrupt(self):
         """End the wait in progress, or the next one."""

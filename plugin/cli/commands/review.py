@@ -871,13 +871,8 @@ def _wait_for_news(changes, request_id, until):
 def _revision_end(request, request_path):
     """The monotonic time at which the answered review ends by its age, or
     None."""
-    if not (reviewlib.is_revisable(request) and reviewlib.is_answered(request_path, request)):
-        return None
-    newest = reviewlib.last_answered_at(request_path, request)
-    if newest is None:
-        return None
-    left = newest + reviewlib.REVISE_SECONDS - time.time()
-    return time.monotonic() + left + SETTLE_SECONDS if left > 0 else None
+    left = reviewlib.seconds_until_aged(request_path, request)
+    return None if left is None else time.monotonic() + left + SETTLE_SECONDS
 
 
 def _wait(request, request_path, documents, timeout, root, vault, surface_root, surface):
@@ -886,6 +881,7 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
     deadline = None if timeout is None else started + timeout
     claimed = False
     hinted = False
+    asleep = False
     with contextlib.closing(dirwatch.FolderWatch()) as changes:
         changes.add(Path(request_path).parent)
         while deadline is None or time.monotonic() < deadline:
@@ -908,6 +904,9 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
                           f"yet; {surface.unconfirmed_fix()}", flush=True)
             limits = [deadline, _revision_end(request, request_path),
                       None if claimed or hinted else started + ACK_SECONDS]
+            if not asleep:
+                asleep = True
+                dirwatch.give_back_memory()
             _wait_for_news(changes, request["id"], min((at for at in limits if at is not None), default=None))
     print(f"timeout {request['id']}")
     return 1

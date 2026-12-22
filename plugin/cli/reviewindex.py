@@ -11,6 +11,7 @@ import collections
 import contextlib
 import os
 import threading
+import time
 
 import reviewlib
 
@@ -39,7 +40,10 @@ class ReviewIndex:
         self.open = set()
         self.ends = {}
         self.waiting = {}
-        self.version = 0
+        # Counting from the clock, a version a page holds from before a restart is never a current one.
+        self.version = time.time_ns() // 1_000_000
+        # The reviews judged since `take` was last asked.
+        self.pending = set()
         self.history = collections.deque(maxlen=HISTORY)
         self.synced = None
         self._listed = None
@@ -122,11 +126,21 @@ class ReviewIndex:
                     holders.add(rid)
             for rid in sorted(judged):
                 self._judge(rid)
+            self.pending |= judged
             return judged
 
-    @staticmethod
-    def _documents_of(request):
-        return () if request is None else [(request.get("surface"), name) for name in reviewlib.request_files(request)]
+    def take(self):
+        """The ids of the reviews judged since the last call."""
+        with self.lock:
+            judged, self.pending = self.pending, set()
+            return judged
+
+    def _documents_of(self, request):
+        """The documents of `request` as `reviewlib` compares them: by resolved
+        path, whatever surface named them."""
+        if request is None:
+            return ()
+        return [os.path.normcase(str(path)) for path in reviewlib._placed(request, self.vault)]
 
     def _judge(self, rid):
         request = self.requests.get(rid)
@@ -200,8 +214,10 @@ class ReviewIndex:
                 if at <= version:
                     break
                 changed.append(rid)
-            changed = list(dict.fromkeys(reversed(changed)))
-            return ([(rid, self.waiting[rid][1]) for rid in changed if rid in self.waiting],
+            changed = list(dict.fromkeys(changed))
+            added = sorted((rid for rid in changed if rid in self.waiting),
+                           key=lambda rid: (self.waiting[rid][0], rid), reverse=True)
+            return ([(rid, self.waiting[rid][1]) for rid in added],
                     [rid for rid in changed if rid not in self.waiting])
 
     def names_of(self, rid, prefix, suffix):

@@ -223,6 +223,11 @@ STOP_BODY = 4096
 REQUEST_SECONDS = 15
 # The pause after the last page leaves before the unused memory is given back.
 TRIM_SECONDS = 2
+# Changed files are gathered until none changes for this long, so one save in several files is read
+# once; never longer than the second figure.
+SETTLE_SECONDS = 0.05
+SETTLE_LIMIT_SECONDS = 0.5
+PAGE_WAIT_SECONDS = 0.5
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
@@ -784,9 +789,14 @@ class Stream:
     def next_messages(self, page, body):
         """The host messages the notes `body` calls for (replies, tour, status, move proposals,
         in that order, so a done status finds its tour held), and note what is sent."""
-        with page.lock:
+        # A save that holds the page past this writes the notes file, which asks again.
+        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+            return []
+        try:
             ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
+        finally:
+            page.lock.release()
         notes = frame_notes(ids, body["notes"])
         out = []
         if holds_more(notes, [known, self.sent]):
@@ -850,8 +860,31 @@ def response_head(status, headers):
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
+class Reply:
+    """The answer written away from the loop, handed to its connection by
+    `send`."""
+
+    def __init__(self):
+        self.data = bytearray()
+        self.broken = False
+
+    def write(self, data):
+        self.data += data
+
+    def close(self):
+        self.broken = True
+
+    def send(self, connection):
+        if self.broken:
+            connection.close()
+        else:
+            connection.write(bytes(self.data))
+            connection.finish()
+
+
 class Handler:
-    """One request of `connection`, answered on the loop's thread."""
+    """One request of `connection`, answered on the loop's thread unless it
+    is handled apart."""
 
     def __init__(self, service, connection, request):
         self.service = service
@@ -895,9 +928,28 @@ class Handler:
 
     def handle(self):
         path = self.path.split("?", 1)[0]
+        if self.command == "POST" and path.startswith("/r/"):
+            return self.handle_apart()
         held = path.endswith(("/events", "/live"))
         with contextlib.nullcontext() if held else self.service.count_request():
             self.answer_verb(self.command)
+
+    def handle_apart(self):
+        """Answer on a thread of its own: a post may wait its turn to write a
+        file, and the loop goes on serving meanwhile."""
+        connection, self.connection = self.connection, Reply()
+        connection.hold(None)
+        counted = self.service.count_request()
+        counted.__enter__()
+
+        def work():
+            try:
+                self.answer_verb(self.command)
+            finally:
+                connection.loop.call(self.connection.send, connection)
+                counted.__exit__(None, None, None)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def answer_verb(self, verb):
         try:
@@ -1541,7 +1593,9 @@ class ArrivalRequest(Held):
         self.timer = None
 
     def open(self):
-        self.keep()
+        self.counted = self.service.count_request()
+        self.counted.__enter__()
+        self.keep(on_stop=self.answer)
         self.timer = self.connection.loop.after(MOVE_WAIT_SECONDS, self.answer)
         self.check()
 
@@ -1551,6 +1605,7 @@ class ArrivalRequest(Held):
             if self.timer is not None:
                 self.timer.cancel()
             self.service.end_arrival(self.arrival)
+            self.counted.__exit__(None, None, None)
 
     def check(self):
         if not self.done and self.service.step_arrival(self.arrival):
@@ -1573,6 +1628,7 @@ class Hub:
     def __init__(self, loop):
         self.loop = loop
         self.watch = None
+        self.told_version = None
         self.reviews = {}
         self.pages = {}
         self.live = set()
@@ -1722,13 +1778,21 @@ class Service:
 
     def catch_up(self):
         """Take in files the folder gained or lost that no notice has told of
-        yet."""
-        self.index().sync()
+        yet, and have the requests that wait on them told."""
+        hub = self.httpd.hub if self.httpd is not None else None
+        if hub is not None and hub.watch is not None:
+            self.watch_vault(hub)
+        if self.index().sync() and hub is not None:
+            self.httpd.call(self.tell_news)
+
+    def watch_vault(self, hub):
+        hub.watch.add(self.vault, tree=True)
+        hub.watch.add(reviewlib.review_dir(self.vault))
 
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
+        self.catch_up()
         index = self.index()
-        index.sync()
         with self.lock:
             for key in [key for key in self.pages if key[0] not in index.open]:
                 del self.pages[key]
@@ -2004,8 +2068,15 @@ class Service:
         if baseline is None:
             baseline = read_code_signature(paths)
         folders = self.code_folders = dirwatch.FolderWatch()
-        for folder in {Path(path).parent for path in paths}:
-            folders.add(folder)
+        parents = sorted({str(Path(path).resolve().parent) for path in paths})
+
+        def watch_folders():
+            # One watch of the tree that holds them, so an update can replace a folder inside it.
+            folders.add(os.path.commonpath(parents), tree=True)
+            for folder in parents:
+                folders.add(folder)
+
+        watch_folders()
         read = None
 
         def look():
@@ -2038,6 +2109,7 @@ class Service:
                 folders.wait(interval if held else None)
                 if folders.closed or self.halted.is_set():
                     break
+                watch_folders()
                 held = look()
 
         self.code_watch = threading.Thread(target=watch, daemon=True)
@@ -2071,8 +2143,8 @@ class Service:
                 return
             first = self.port
             own, others = None, set()
-            if first == default_port():
-                held = read_info(self.vault)
+            held = read_info(self.vault)
+            if first == default_port() or (held is not None and first == held["port"]):
                 own = held["port"] if held else None
                 mine = str(self.vault.resolve())
                 others = {port for vault, port in read_reserved_ports().items() if vault != mine}
@@ -2136,9 +2208,10 @@ class Service:
             self.begun = True
         hub = self.httpd.hub
         hub.watch = dirwatch.FolderWatch()
-        hub.watch.add(reviewlib.review_dir(self.vault))
+        self.watch_vault(hub)
         self.index_held = None
-        self.index()
+        self.index().take()
+        hub.told_version = self.index().version
         threading.Thread(target=self.watch_files, args=(hub,), daemon=True).start()
         self.httpd.call(self.schedule)
 
@@ -2146,8 +2219,15 @@ class Service:
         """Sleep until watched files change and hand their names to the loop."""
         while not hub.watch.closed:
             changes = hub.watch.wait(None)
-            if changes:
-                hub.loop.call(self.on_files, changes)
+            if not changes:
+                continue
+            limit = time.monotonic() + SETTLE_LIMIT_SECONDS
+            while time.monotonic() < limit:
+                more = hub.watch.wait(SETTLE_SECONDS)
+                if not more:
+                    break
+                changes += more
+            hub.loop.call(self.on_files, changes)
 
     def on_request(self, connection, request):
         Handler(self, connection, request).handle()
@@ -2162,23 +2242,33 @@ class Service:
         index = self.index()
         hub = self.httpd.hub
         home = dirwatch.folder_key(index.directory)
-        names, pages, rescan = [], set(), False
+        names, pages, rescan = set(), set(), False
         for folder, name in changes:
-            if folder != home:
-                pages.add((folder, None if name is None else os.path.normcase(name)))
-            elif name is None:
+            if folder is None or (folder == home and name is None):
                 rescan = True
+            elif folder == home:
+                names.add(name)
             else:
-                names.append(name)
-        version = index.version
-        judged = index.update(names) if names else set()
+                pages.add((folder, None if name is None else os.path.normcase(name)))
+        if names:
+            index.update(names)
         if rescan:
+            self.watch_vault(hub)
             index.synced = None
-            judged |= index.sync() | set(hub.reviews)
-        self.tell(judged, pages, index.version != version)
+            index.sync()
+            pages |= {(folder, None) for folder, _ in hub.pages}
+        self.tell_news(pages, set(hub.reviews) if rescan else set())
 
-    def tell(self, judged, pages, waiting_changed):
+    def tell_news(self, pages=(), also=()):
+        """Have every request that waits on a review judged since the last
+        call, on one of the page files `pages` or on the waiting list look."""
+        index = self.index()
         hub = self.httpd.hub
+        judged = index.take() | set(also)
+        waiting_changed = index.version != hub.told_version
+        hub.told_version = index.version
+        if not (judged or pages or waiting_changed):
+            return
         told = set()
         for review_id in judged:
             told |= hub.reviews.get(review_id, set())
@@ -2195,7 +2285,7 @@ class Service:
             for held in list(hub.live - told):
                 held.check_others()
         with self.lock:
-            for key in [key for key in self.pages if key[0] in judged and key[0] not in self.index().open]:
+            for key in [key for key in self.pages if key[0] in judged and key[0] not in index.open]:
                 del self.pages[key]
         self.schedule()
 
@@ -2216,9 +2306,8 @@ class Service:
         hub = self.httpd.hub
         hub.age_due = None
         hub.age_timer = None
-        version = index.version
-        judged = index.refresh([rid for rid, end in index.ends.items() if end <= time.time()])
-        self.tell(judged, set(), index.version != version)
+        index.refresh([rid for rid, end in index.ends.items() if end <= time.time()])
+        self.tell_news()
 
     def arm_idle(self):
         """Run the idle timer while, and only while, no page is connected and no
@@ -2240,7 +2329,7 @@ class Service:
 
     def trim(self):
         self.httpd.hub.trim_timer = None
-        give_back_memory()
+        dirwatch.give_back_memory()
 
     def idle_out(self):
         self.httpd.hub.idle_timer = None
@@ -2284,22 +2373,8 @@ class Service:
         with self.lock:
             if self.connections > 0:
                 return True
-        index = self.index()
-        index.sync()
-        return bool(index.open)
-
-
-def give_back_memory():
-    """Return the pages of this process that are not in use to the system
-    (Windows); each comes back when it is next touched."""
-    if sys.platform != "win32":
-        return
-    import ctypes
-
-    kernel = ctypes.WinDLL("kernel32")
-    kernel.GetCurrentProcess.restype = ctypes.c_void_p
-    kernel.K32EmptyWorkingSet.argtypes = [ctypes.c_void_p]
-    kernel.K32EmptyWorkingSet(kernel.GetCurrentProcess())
+        self.catch_up()
+        return bool(self.index().open)
 
 
 def list_code_files():

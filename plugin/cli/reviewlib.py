@@ -1378,6 +1378,18 @@ def _later_listing(request_path, request, only=None):
     return bool(_later_requests(request_path, request, only))
 
 
+def seconds_until_aged(request_path, request):
+    """The seconds until the answered review ends by its age, or None when age
+    ends nothing."""
+    if not (is_revisable(request) and is_answered(request_path, request)):
+        return None
+    newest = last_answered_at(request_path, request)
+    if newest is None:
+        return None
+    left = newest + REVISE_SECONDS - time.time()
+    return left if left > 0 else None
+
+
 def changed_positions(request_path, request):
     """The positions whose current verdict is `changes`."""
     return {i for i, word in current_verdicts(request_path, request).items() if word == "changes"}

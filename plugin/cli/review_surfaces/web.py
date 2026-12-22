@@ -964,7 +964,10 @@ BAR_SCRIPT = r"""
     setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
   }
   function pollAgain() {
-    if (pushed()) return;
+    if (!pushed()) lookAgain();
+  }
+  // A read of the bar that failed is tried again, further apart each time.
+  function lookAgain() {
     lookAfter(pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
@@ -1103,6 +1106,7 @@ BAR_SCRIPT = r"""
   function watch() {
     var generation = pollGeneration;
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      if (response.status >= 500) throw new Error("not served");
       return response.text();
     }).then(function (text) {
       if (generation !== pollGeneration) return;
@@ -1124,7 +1128,7 @@ BAR_SCRIPT = r"""
       if (seen.state === "closed" || seen.state === "ready") return;
       if (seen.state === "working" || seen.state === "preparing") movable = true;
       pollAgain();
-    }).catch(function () { if (generation === pollGeneration) pollAgain(); });
+    }).catch(function () { if (generation === pollGeneration) lookAgain(); });
   }
   function failure(i, verdict, result) {
     var status = result ? result.status : 0;

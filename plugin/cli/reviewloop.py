@@ -199,13 +199,15 @@ class Connection:
         self.on_stop = on_stop
 
     def write(self, data):
+        """Queue `data`. A held connection whose client has left
+        `BACKLOG_BYTES` unread is closed."""
         if self.closed or self.shut:
             return
-        self.outbox += data
-        if len(self.outbox) > BACKLOG_BYTES:
+        if self.held and len(self.outbox) > BACKLOG_BYTES:
             self.close()
-        else:
-            self.flush()
+            return
+        self.outbox += data
+        self.flush()
 
     def flush(self):
         try:
@@ -240,6 +242,8 @@ class Connection:
             self.finishing = True
             self.clear_timer()
             self.flush()
+            if not self.closed and not self.shut:
+                self.timer = self.loop.after(self.loop.request_seconds, self.close)
 
     def close(self):
         if self.closed:
