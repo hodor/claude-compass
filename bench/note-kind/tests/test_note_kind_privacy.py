@@ -156,8 +156,7 @@ def test_a_full_run_writes_only_inside_the_scratch_folder_and_prints_no_note_tex
     repo = str(NOTE_KIND_DIR.parents[1]).lower()
     for call in box.invocations("run"):
         cwd = os.path.realpath(call["cwd"]).lower()
-        assert not cwd.startswith((work, scratch)), cwd
-        assert not cwd.startswith(repo) or cwd.startswith(os.path.join(repo, ".tmp-tests")), cwd
+        assert not cwd.startswith((work, scratch, repo)), cwd
 
 
 def test_an_error_about_a_model_reply_does_not_quote_the_note(tmp_path):

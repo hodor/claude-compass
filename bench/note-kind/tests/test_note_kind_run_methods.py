@@ -345,8 +345,7 @@ def test_model_tools_are_started_so_note_text_is_kept_off_the_disk_outside_the_s
     assert "--ephemeral" in codex_command
     repo = str(load_module("build_sample").REPO_ROOT)
     for kwargs in (claude_kwargs, codex_kwargs):
-        cwd = Path(kwargs["cwd"]).resolve()
-        assert not cwd.is_relative_to(repo) or cwd.is_relative_to(Path(repo) / ".tmp-tests")
+        assert kwargs["cwd"] and not str(kwargs["cwd"]).startswith(repo)
 
 
 def test_each_model_call_removes_its_working_folder_with_read_only_files(monkeypatch):

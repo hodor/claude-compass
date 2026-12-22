@@ -377,10 +377,7 @@ def test_the_model_call_runs_outside_the_repository_with_the_answer_key_unreacha
     restricted = any(
         flag in seen["command"] for flag in ("--tools", "--allowedTools", "--disallowedTools")
     )
-    outside = cwd is not None and (
-        REPO_ROOT.resolve() not in Path(cwd).resolve().parents
-        or Path(cwd).resolve().is_relative_to(REPO_ROOT.resolve() / ".tmp-tests")
-    )
+    outside = cwd is not None and REPO_ROOT.resolve() not in Path(cwd).resolve().parents
     assert outside or (family == "claude" and restricted)
 
 
