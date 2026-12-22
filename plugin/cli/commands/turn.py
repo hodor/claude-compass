@@ -10,7 +10,7 @@ review folder. `--hook` records `running`, `ended` or `closed` for the session
 (`reviewlib.write_turn`); at a prompt it also takes over the open reviews of a
 session that is gone and tells Claude of each answer nobody has taken. The
 hooks of a tool call, a stop and a session end start only for a session with an
-`owners/<session>` mark in the review folder (`reviewlib.mark_owner`), which a
+`tmp/owners/<session>` mark in the vault (`reviewlib.mark_owner`), which a
 session gets when it owns a review and loses once it owns no open one. A turn
 that ends while a subagent, workflow or command of the session still runs in
 the background, other than a `compass review --wait`, is recorded as running.
