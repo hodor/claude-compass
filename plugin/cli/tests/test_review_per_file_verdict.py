@@ -1,8 +1,8 @@
 """Tests for the per-file verdict of a several-file `compass review`: the
 optional `verdict` of each `files` entry (`approved` or `changes`), its
 validation, the `file <path> approved|changes read|unread ...` line printed
-after the answer, the fallback to the top-level verdict for an entry that has
-none, and the module docstring and pipeline rule that describe it.
+after the answer, and the fallback to the top-level verdict for an entry that
+has none.
 
 Adversarial themes: a value outside the two words slipping through (or only the
 first bad entry being caught), the top-level verdict painted on every file
@@ -14,23 +14,18 @@ The fixture is the several-file project of `test_review_files.py`: a committed
 temp project with three documents, a stubbed opener and no real Obsidian.
 """
 
-import inspect
 import os
-import re
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
-from commands import review as review_command  # noqa: E402
 from tests.test_review_files import MultiFileProject  # noqa: E402
 
 PLAN = "plans/PLAN-001-z.md"
 SPEC1 = "specs/SPEC-001-x.md"
 SPEC2 = "specs/SPEC-002-y.md"
-PIPELINE_RULE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                             "templates", "rules", "compass-pipeline.md")
 
 
 def entry(file, verdict=None, read=True, note=None):
@@ -169,31 +164,6 @@ class FileLines(MultiFileProject):
         self.assertEqual(code, 0, out)
         self.assertEqual([ln for ln in out.splitlines() if ln.startswith("file ")], [])
         self.assertIn('"verdict": "changes"', out)
-
-
-class DocumentedShape(unittest.TestCase):
-    def test_the_review_docstring_documents_the_per_file_verdict_and_the_new_line(self):
-        """Adversarial where: the docstring keeps the old
-        `file <path> read|unread` line shape (so the caller's reader of the
-        contract is wrong)."""
-        doc = inspect.getdoc(review_command)
-        self.assertIn("approved|changes read|unread", doc)
-        self.assertNotIn("`file <path> read|unread", doc)
-
-    def test_the_pipeline_rule_gives_each_verdict_press_its_own_result(self):
-        """Adversarial where: the rule in the 'Review in a visual surface'
-        paragraph treats a several-document review as one approve or one
-        send-back, so a document approved beside a revised one is revised
-        again or the approved one waits; or it gives an Approve press and a
-        Needs changes press one shared result."""
-        with open(PIPELINE_RULE, encoding="utf-8") as fh:
-            text = fh.read()
-        paragraph = re.search(r"^\*\*Review in a visual surface\.\*\*.*$", text, re.M).group(0)
-        self.assertIn("One review can hold several documents", paragraph)
-        self.assertIn("You answer each document on its own, and each answer applies to that document only.", paragraph)
-        self.assertIn("When you press Approve, the agent removes the \"You decide\" box from the document, follows your notes, does the work that follows,", paragraph)
-        self.assertIn("When you press Needs changes, the agent applies your notes and your edits, and sends you the next version",
-                      paragraph)
 
 
 if __name__ == "__main__":

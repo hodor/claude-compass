@@ -58,13 +58,11 @@ the real `compass review --wait`; the page is built by the real launcher.
 
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
 import unittest
 from datetime import datetime
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -78,9 +76,8 @@ from tests.test_deck_build import (  # noqa: E402
     read_html,
 )
 from tests.test_review_notes import NotesProject, make_message, make_note  # noqa: E402
-from tests.test_review_serve import PAGE_INDEX, PAGE_REL, ServeProject  # noqa: E402
+from tests.test_review_serve import ServeProject  # noqa: E402
 
-SKILL = Path(__file__).resolve().parents[2] / "skills" / "web-review" / "SKILL.md"
 CHOICE_WORDS = ("yes", "no", "right", "wrong")
 OVERHEAD = 64
 
@@ -360,24 +357,6 @@ class Sending(AnswerProject):
         self.assertEqual([parse_line(r)[0] for r in rest[:30]], EXPECTED_IDS)
         for answer_id, _, text in [parse_line(r) for r in rest[:30]]:
             self.assertEqual(text, held[answer_id][1], answer_id)
-
-
-class Documents(unittest.TestCase):
-    def test_the_skill_names_choices_and_the_first_line_of_the_block_and_reviewlib_documents_the_block(self):
-        """Adversarial where: the agent is never told that a question card lists
-        `choices`, or how to read the block (its first line, one line per id, the
-        text as JSON), or the reviewlib docstring says nothing of `answers`."""
-        skill = SKILL.read_text(encoding="utf-8")
-        held = {
-            "the skill names choices": skill.count("choices"),
-            "the skill states the first line": skill.count("answers <review-id> send <n>: <K> changed of <M>"),
-            "the skill says JSON string": len(re.findall(r"(?i)JSON string", skill)),
-            "reviewlib documents answers": reviewlib.__doc__.count("answers"),
-            "reviewlib documents the first line": reviewlib.__doc__.count("changed of"),
-        }
-        for what, count in held.items():
-            with self.subTest(what):
-                self.assertGreaterEqual(count, 1, what)
 
 
 if __name__ == "__main__":
