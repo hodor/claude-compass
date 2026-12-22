@@ -49,7 +49,7 @@ h2{font-size:1.05rem;margin:1.6rem 0 .5rem}
 .cells{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center;margin:.35rem 0}
 .cell{background:#f1f5f9;border-radius:4px;padding:.1rem .45rem;white-space:nowrap}
 .warn{background:#fef3c7;border-left:4px solid #b45309;padding:.35rem .6rem;margin:.35rem 0}
-.row{display:grid;grid-template-columns:minmax(10rem,19rem) 1fr auto auto auto;gap:.5rem;align-items:center;margin:.2rem 0}
+.row{display:grid;grid-template-columns:minmax(10rem,19rem) minmax(5rem,1fr) auto auto auto;gap:.5rem;align-items:center;margin:.2rem 0}
 .day{display:grid;grid-template-columns:7rem 1fr 5rem;gap:.5rem;align-items:center;margin:.15rem 0}
 .pair{display:block;margin:.6rem 0}
 .line{display:grid;grid-template-columns:3rem 1fr 9rem;gap:.5rem;align-items:center;margin:.1rem 0}
@@ -59,14 +59,14 @@ h2{font-size:1.05rem;margin:1.6rem 0 .5rem}
 """
 
 
-def kind(data: Dict[str, Any]) -> str:
+def detect_kind(data: Dict[str, Any]) -> str:
     """`compare` for the dictionary of a comparison, else `reading`."""
     return COMPARE if "old" in data and "new" in data else READING
 
 
-def title(data: Dict[str, Any]) -> str:
+def get_title(data: Dict[str, Any]) -> str:
     """The heading of the page of `data`, also the title of its review."""
-    return TITLES[kind(data)]
+    return TITLES[detect_kind(data)]
 
 
 def write(data: Dict[str, Any], vault: Union[str, Path],
@@ -75,20 +75,20 @@ def write(data: Dict[str, Any], vault: Union[str, Path],
     the `.compass` folder `vault` and return `(record, page)`. `text` is the
     record's text; without it the text of `compass usage tokens` is drawn from
     `data`."""
-    what = kind(data)
+    what = detect_kind(data)
     if text is None:
         text = (report.compare_text(data) if what == COMPARE
                 else report.report_text(data))
-    body = _compare_body(data) if what == COMPARE else _reading_body(data)
-    record, page = _names(Path(vault) / "tmp" / SUBDIR, what)
+    body = _draw_compare_body(data) if what == COMPARE else _draw_reading_body(data)
+    record, page = _pick_names(Path(vault) / "tmp" / SUBDIR, what)
     record.parent.mkdir(parents=True, exist_ok=True)
     vaultlib.write_text_lf(record, "# %s\n\n```text\n%s```\n"
                            % (TITLES[what], text))
-    vaultlib.write_text_lf(page, _document(TITLES[what], body))
+    vaultlib.write_text_lf(page, _draw_document(TITLES[what], body))
     return record, page
 
 
-def _names(folder: Path, what: str) -> Tuple[Path, Path]:
+def _pick_names(folder: Path, what: str) -> Tuple[Path, Path]:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     number = 1
     while True:
@@ -100,7 +100,7 @@ def _names(folder: Path, what: str) -> Tuple[Path, Path]:
         number += 1
 
 
-def _document(heading: str, body: str) -> str:
+def _draw_document(heading: str, body: str) -> str:
     return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
             "<title>%s</title>\n<style>\n%s</style>\n</head>\n<body>\n<main>\n"
@@ -111,35 +111,35 @@ def _document(heading: str, body: str) -> str:
 # ----- pieces
 
 
-def _section(name: str, heading: str, inner: Sequence[str]) -> str:
+def _draw_section(name: str, heading: str, inner: Sequence[str]) -> str:
     head = "<h2>%s</h2>\n" % escape(heading) if heading else ""
     return '<section id="%s">%s%s</section>\n' % (name, head, "\n".join(inner))
 
 
-def _cell(text: str, colour: str = "") -> str:
+def _draw_cell(text: str, colour: str = "") -> str:
     style = ' style="border-left:.7rem solid %s"' % colour if colour else ""
     return '<span class="cell"%s>%s</span>' % (style, escape(text))
 
 
-def _cells(*items: str) -> str:
+def _draw_cells(*items: str) -> str:
     return '<p class="cells">%s</p>' % " ".join(items)
 
 
-def _warning(text: str) -> str:
+def _draw_warning(text: str) -> str:
     return '<p class="warn">%s</p>' % escape(text)
 
 
-def _rect(css: str, x: float, width: float, colour: str) -> str:
+def _draw_rect(css: str, x: float, width: float, colour: str) -> str:
     return ('<rect class="%s" x="%.2f" y="0" width="%.2f" height="10" '
             'fill="%s"/>' % (css, x, width, colour))
 
 
-def _svg(*rects: str) -> str:
+def _draw_svg(*rects: str) -> str:
     return ('<svg class="bar" viewBox="0 0 100 10" preserveAspectRatio="none" '
             'aria-hidden="true">%s</svg>' % "".join(rects))
 
 
-def _length(value: Optional[float], whole: float) -> float:
+def _measure_length(value: Optional[float], whole: float) -> float:
     """`value` as a length of a bar whose full length, 100, stands for
     `whole`."""
     if not value or whole <= 0:
@@ -147,143 +147,143 @@ def _length(value: Optional[float], whole: float) -> float:
     return max(0.0, min(100.0, value / whole * 100.0))
 
 
-def _bar(css: str, value: Optional[float], whole: float, colour: str) -> str:
-    return _svg(_rect(css, 0, _length(value, whole), colour))
+def _draw_bar(css: str, value: Optional[float], whole: float, colour: str) -> str:
+    return _draw_svg(_draw_rect(css, 0, _measure_length(value, whole), colour))
 
 
-def _percent(share: Optional[float]) -> str:
+def _format_percent(share: Optional[float]) -> str:
     return "{:.1f}%".format((share or 0.0) * 100)
 
 
 # ----- the reading page
 
 
-def _reading_body(data: Dict[str, Any]) -> str:
+def _draw_reading_body(data: Dict[str, Any]) -> str:
     priced = data.get("cost_usd") is not None
     view = report.reading_view(data)
     return "".join((
-        _reading_head(data), _group_bar(data, priced),
-        _part_bars(data, priced), _day_bars(data),
-        _reading_notes(data, view, priced)))
+        _draw_reading_head(data), _draw_group_bar(data, priced),
+        _draw_part_bars(data, priced), _draw_day_bars(data),
+        _draw_reading_notes(data, view, priced)))
 
 
-def _reading_head(data: Dict[str, Any]) -> str:
+def _draw_reading_head(data: Dict[str, Any]) -> str:
     totals = data["totals"]
     requests = totals["requests"]
     if not requests:
-        return _section("head", "", [_cells(_cell(
+        return _draw_section("head", "", [_draw_cells(_draw_cell(
             "no requests in the last %s" % report.plural(data["days"], "day")))])
     period = data.get("period") or {}
     tokens = sum(totals[key] for key in (
         "input", "output", "cache_read", "cache_write", "cache_write_1h"))
     items = [
-        _cell("%s to %s" % ((period.get("from") or "?")[:10],
+        _draw_cell("%s to %s" % ((period.get("from") or "?")[:10],
                             (period.get("to") or "?")[:10])),
-        _cell(report.plural(data["sessions"], "session")),
-        _cell(report.plural(requests, "request")),
-        _cell("{:,} tokens, exact".format(tokens)),
-        _cell("%s at list price, not a charge"
+        _draw_cell(report.plural(data["sessions"], "session")),
+        _draw_cell(report.plural(requests, "request")),
+        _draw_cell("{:,} tokens, exact".format(tokens)),
+        _draw_cell("%s at list price, not a charge"
               % report.money(data.get("cost_usd")))]
     if data.get("projects", 1) > 1:
-        items.insert(2, _cell(report.plural(data["projects"], "project")))
-    inner = [_cells(*items)]
+        items.insert(2, _draw_cell(report.plural(data["projects"], "project")))
+    inner = [_draw_cells(*items)]
     for model in data.get("unpriced_models") or []:
-        inner.append(_warning(
+        inner.append(_draw_warning(
             "No price for model %s; its tokens are counted and add no cost."
             % report.printable(model)))
     if data.get("unsplit_requests"):
-        inner.append(_warning(
+        inner.append(_draw_warning(
             "%s could not be split (their session has no request shape) and "
             "show as one part."
             % report.plural(data["unsplit_requests"], "request")))
-    return _section("head", "", inner)
+    return _draw_section("head", "", inner)
 
 
-def _group_bar(data: Dict[str, Any], priced: bool) -> str:
+def _draw_group_bar(data: Dict[str, Any], priced: bool) -> str:
     key = "cost_share" if priced else "token_share"
     rects, legend, start = [], [], 0.0
     for name, row in data["by_group"].items():
-        width = _length(row.get(key), 1.0)
+        width = _measure_length(row.get(key), 1.0)
         colour = _GROUP_COLOURS.get(name, _OLD_COLOUR)
-        rects.append(_rect("group", start, width, colour))
-        legend.append(_cell("%s %s" % (name, _percent(row.get(key))), colour))
+        rects.append(_draw_rect("group", start, width, colour))
+        legend.append(_draw_cell("%s %s" % (name, _format_percent(row.get(key))), colour))
         start += width
-    return _section("groups", "Share of %s by group"
+    return _draw_section("groups", "Share of %s by group"
                     % ("cost" if priced else "tokens"),
-                    [_svg(*rects), _cells(*legend)])
+                    [_draw_svg(*rects), _draw_cells(*legend)])
 
 
-def _amount(row: Dict[str, Any], priced: bool) -> float:
+def _pick_amount(row: Dict[str, Any], priced: bool) -> float:
     return (row["cost_usd"] or 0.0) if priced else row["tokens"]["total"]
 
 
-def _part_bars(data: Dict[str, Any], priced: bool) -> str:
+def _draw_part_bars(data: Dict[str, Any], priced: bool) -> str:
     rows = data["by_part"]
     shown, rest = rows[:TOP], rows[TOP:]
     drawn = [("part", "%s / %s" % (r["group"], r["part"]),
-              _GROUP_COLOURS.get(r["group"], _OLD_COLOUR), _amount(r, priced),
+              _GROUP_COLOURS.get(r["group"], _OLD_COLOUR), _pick_amount(r, priced),
               r["tokens"]["total"], r["cost_usd"]) for r in shown]
     if rest:
         costs = [r["cost_usd"] for r in rest if r["cost_usd"] is not None]
         drawn.append((
             "rest", "other (%s)" % report.plural(len(rest), "more part"),
-            "#cbd5e1", sum(_amount(r, priced) for r in rest),
+            "#cbd5e1", sum(_pick_amount(r, priced) for r in rest),
             sum(r["tokens"]["total"] for r in rest),
             sum(costs) if costs else None))
-    whole = sum(_amount(r, priced) for r in rows)
+    whole = sum(_pick_amount(r, priced) for r in rows)
     longest = max((entry[3] for entry in drawn), default=0.0)
     inner = []
     for css, name, colour, amount, tokens, cost in drawn:
         inner.append(
             '<div class="row"><span class="name">%s</span>%s%s%s%s</div>' % (
-                escape(name), _bar(css, amount, longest, colour),
-                _cell(_percent(amount / whole if whole else 0.0)),
-                _cell("{:,} tokens".format(round(tokens))),
-                _cell(report.money(cost))))
+                escape(name), _draw_bar(css, amount, longest, colour),
+                _draw_cell(_format_percent(amount / whole if whole else 0.0)),
+                _draw_cell("{:,} tokens".format(round(tokens))),
+                _draw_cell(report.money(cost))))
     heading = "Top %d parts by estimated %s" % (
         len(shown), "cost" if priced else "tokens")
-    return _section("parts", heading, inner)
+    return _draw_section("parts", heading, inner)
 
 
-def _day_share(day: Dict[str, Any]) -> float:
+def _compute_day_share(day: Dict[str, Any]) -> float:
     key = "tokens" if day.get("cost_usd") is None else "cost_usd"
     whole = sum((g.get(key) or 0.0) for g in day["groups"].values())
     mine = (day["groups"].get(parts.GROUP_COMPASS) or {}).get(key) or 0.0
     return mine / whole if whole > 0 else 0.0
 
 
-def _day_bars(data: Dict[str, Any]) -> str:
-    shares = [(day["day"], _day_share(day)) for day in data["by_day"]]
+def _draw_day_bars(data: Dict[str, Any]) -> str:
+    shares = [(day["day"], _compute_day_share(day)) for day in data["by_day"]]
     largest = max((share for _, share in shares), default=0.0)
     colour = _GROUP_COLOURS[parts.GROUP_COMPASS]
     inner = ['<div class="day"><span>%s</span>%s%s</div>' % (
-        escape(day), _bar("day", share, largest, colour),
-        _cell(_percent(share))) for day, share in shares]
-    return _section("days", "Compass text share by day", inner)
+        escape(day), _draw_bar("day", share, largest, colour),
+        _draw_cell(_format_percent(share))) for day, share in shares]
+    return _draw_section("days", "Compass text share by day", inner)
 
 
-def _reading_notes(data: Dict[str, Any], view: Any, priced: bool) -> str:
+def _draw_reading_notes(data: Dict[str, Any], view: Any, priced: bool) -> str:
     lines: List[str] = []
     if data["totals"]["requests"]:
         lines.append(report.measured_line(view))
         lines.extend(report.bound_lines(view, priced))
     lines.append("%s Counting method %d." % (report.SHARES_NOTE,
                                              data["method"]))
-    return _section("notes", "", [
+    return _draw_section("notes", "", [
         '<p class="note">%s</p>' % escape(line) for line in lines])
 
 
 # ----- the comparison page
 
 
-def _compare_body(data: Dict[str, Any]) -> str:
+def _draw_compare_body(data: Dict[str, Any]) -> str:
     return "".join((
-        _compare_head(data), _group_pairs(data), _part_pairs(data),
-        _bands(data),
+        _draw_compare_head(data), _draw_group_pairs(data), _draw_part_pairs(data),
+        _draw_bands(data),
         '<p class="note">%s</p>\n' % escape(report.COMPARE_NOTE)))
 
 
-def _reading_cells(name: str, head: Dict[str, Any], fresh_name: str,
+def _draw_reading_cells(name: str, head: Dict[str, Any], fresh_name: str,
                    colour: str) -> str:
     what = head.get("id") or fresh_name
     if head.get("label"):
@@ -291,29 +291,29 @@ def _reading_cells(name: str, head: Dict[str, Any], fresh_name: str,
     total = head["totals"]
     tokens = sum(total[key] for key in (
         "input", "output", "cache_read", "cache_write", "cache_write_1h"))
-    return _cells(
-        _cell("%s: %s" % (name, what), colour),
-        _cell("last %s to %s" % (report.plural(head["days"], "day"),
+    return _draw_cells(
+        _draw_cell("%s: %s" % (name, what), colour),
+        _draw_cell("last %s to %s" % (report.plural(head["days"], "day"),
                                  (head["period"].get("to") or "?")[:10])),
-        _cell(head["scope"]),
-        _cell("Compass %s" % (head.get("version") or "unknown")),
-        _cell("method %d" % head["method"]),
-        _cell(report.plural(head["sessions"], "session")),
-        _cell(report.plural(head["requests"], "request")),
-        _cell("{:,} tokens".format(tokens)),
-        _cell(report.money(head.get("cost_usd"))))
+        _draw_cell(head["scope"]),
+        _draw_cell("Compass %s" % (head.get("version") or "unknown")),
+        _draw_cell("method %d" % head["method"]),
+        _draw_cell(report.plural(head["sessions"], "session")),
+        _draw_cell(report.plural(head["requests"], "request")),
+        _draw_cell("{:,} tokens".format(tokens)),
+        _draw_cell(report.money(head.get("cost_usd"))))
 
 
-def _compare_head(data: Dict[str, Any]) -> str:
+def _draw_compare_head(data: Dict[str, Any]) -> str:
     fresh_name = "same period read again" if data.get("same_period") \
         else "fresh reading"
-    inner = [_reading_cells("Old", data["old"], "reading", _OLD_COLOUR),
-             _reading_cells("New", data["new"], fresh_name, _NEW_COLOUR)]
-    inner.extend(_warning(w["text"]) for w in data["warnings"])
-    return _section("readings", "", inner)
+    inner = [_draw_reading_cells("Old", data["old"], "reading", _OLD_COLOUR),
+             _draw_reading_cells("New", data["new"], fresh_name, _NEW_COLOUR)]
+    inner.extend(_draw_warning(w["text"]) for w in data["warnings"])
+    return _draw_section("readings", "", inner)
 
 
-def _pair(key: str, label: str, sides: Sequence[Tuple[str, Optional[float]]],
+def _draw_pair(key: str, label: str, sides: Sequence[Tuple[str, Optional[float]]],
           whole: float, kind_of: str) -> str:
     """One labelled pair of bars; `sides` names each side to draw, `old` or
     `new`, with its value."""
@@ -321,13 +321,13 @@ def _pair(key: str, label: str, sides: Sequence[Tuple[str, Optional[float]]],
     for side, value in sides:
         colour = _OLD_COLOUR if side == "old" else _NEW_COLOUR
         lines.append('<span class="line"><span>%s</span>%s%s</span>' % (
-            side, _bar(side, value, whole, colour),
-            _cell(report.number(value, kind_of))))
+            side, _draw_bar(side, value, whole, colour),
+            _draw_cell(report.number(value, kind_of))))
     return ('<div class="pair" data-pair="%s"><span class="name">%s</span>%s'
             "</div>" % (escape(key), escape(label), "".join(lines)))
 
 
-def _group_pairs(data: Dict[str, Any]) -> str:
+def _draw_group_pairs(data: Dict[str, Any]) -> str:
     inner = []
     for metric, unit, kind_of in (("tokens_per_1000", "tokens", "count"),
                                   ("cost_per_1000", "cost", "money")):
@@ -335,14 +335,14 @@ def _group_pairs(data: Dict[str, Any]) -> str:
                        for group in data["groups"].values()
                        for side in ("old", "new")), default=0.0)
         for name, group in data["groups"].items():
-            inner.append(_pair(
+            inner.append(_draw_pair(
                 "%s:%s" % (name, unit), "%s, %s" % (name, unit),
                 [(side, group[side].get(metric)) for side in ("old", "new")],
                 longest, kind_of))
-    return _section("groups", "Groups, per 1,000 requests", inner)
+    return _draw_section("groups", "Groups, per 1,000 requests", inner)
 
 
-def _part_pairs(data: Dict[str, Any]) -> str:
+def _draw_part_pairs(data: Dict[str, Any]) -> str:
     shown = data["parts"][:TOP]
 
     def value(part: Dict[str, Any], side: str, metric: str) -> Optional[float]:
@@ -359,45 +359,45 @@ def _part_pairs(data: Dict[str, Any]) -> str:
         tag = "" if part["status"] == "changed" else " (%s)" % part["status"]
         sides = [(side, value(part, side, metric)) for side in ("old", "new")
                  if part.get(side) is not None]
-        inner.append(_pair(name, name + tag, sides, longest,
+        inner.append(_draw_pair(name, name + tag, sides, longest,
                            "money" if priced else "count"))
     heading = "Top %d of %d parts by change in %s per 1,000 requests" % (
         len(shown), data.get("parts_total", len(data["parts"])),
         "cost" if priced else "tokens")
-    return _section("parts", heading, inner)
+    return _draw_section("parts", heading, inner)
 
 
-def _overall_share(data: Dict[str, Any], side: str) -> float:
+def _pick_overall_share(data: Dict[str, Any], side: str) -> float:
     group = (data["groups"].get(parts.GROUP_COMPASS) or {}).get(side) or {}
     share = group.get("cost_share")
     return (group.get("token_share") if share is None else share) or 0.0
 
 
-def _bands(data: Dict[str, Any]) -> str:
+def _draw_bands(data: Dict[str, Any]) -> str:
     sides = [(side, data["days"][side]) for side in ("old", "new")]
     tops = [entry["high"]["share"] for _, entry in sides if entry]
-    tops.extend(_overall_share(data, side) for side, _ in sides)
+    tops.extend(_pick_overall_share(data, side) for side, _ in sides)
     scale = min(1.0, max(tops, default=0.0) * 1.1) or 1.0
     inner = []
     for side, entry in sides:
         if entry is None:
-            inner.append(_cells(_cell("%s: no days" % side)))
+            inner.append(_draw_cells(_draw_cell("%s: no days" % side)))
             continue
         low, high = entry["low"], entry["high"]
-        overall = _overall_share(data, side)
-        start = _length(low["share"], scale)
-        width = max(_length(high["share"], scale) - start, 1.0)
+        overall = _pick_overall_share(data, side)
+        start = _measure_length(low["share"], scale)
+        width = max(_measure_length(high["share"], scale) - start, 1.0)
         inner.append('<span class="line"><span>%s</span>%s%s</span>' % (
             side,
-            _svg(_rect("band", min(start, 100.0 - width), width, _BAND_COLOUR),
-                 _rect("mark", min(_length(overall, scale), 99.0), 1.0,
+            _draw_svg(_draw_rect("band", min(start, 100.0 - width), width, _BAND_COLOUR),
+                 _draw_rect("mark", min(_measure_length(overall, scale), 99.0), 1.0,
                        _MARK_COLOUR)),
-            _cell("whole period %s" % _percent(overall))))
-        inner.append(_cells(
-            _cell("lowest %s on %s" % (_percent(low["share"]), low["day"])),
-            _cell("highest %s on %s" % (_percent(high["share"]), high["day"]))))
-    inner.append(_cells(
-        _cell("band: lowest to highest day", _BAND_COLOUR),
-        _cell("line: the whole period", _MARK_COLOUR),
-        _cell("full width is %s" % _percent(scale))))
-    return _section("days", "Daily range of the Compass text share", inner)
+            _draw_cell("whole period %s" % _format_percent(overall))))
+        inner.append(_draw_cells(
+            _draw_cell("lowest %s on %s" % (_format_percent(low["share"]), low["day"])),
+            _draw_cell("highest %s on %s" % (_format_percent(high["share"]), high["day"]))))
+    inner.append(_draw_cells(
+        _draw_cell("band: lowest to highest day", _BAND_COLOUR),
+        _draw_cell("line: the whole period", _MARK_COLOUR),
+        _draw_cell("full width is %s" % _format_percent(scale))))
+    return _draw_section("days", "Daily range of the Compass text share", inner)

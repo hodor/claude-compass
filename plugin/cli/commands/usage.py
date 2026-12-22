@@ -542,7 +542,7 @@ def _send_page(data, text):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         code = review.run([str(record), str(page), "--read-only",
-                           "--title", usagepage.title(data)])
+                           "--title", usagepage.get_title(data)])
     said = (err.getvalue() + out.getvalue()).strip()
     requested = re.search(r"^requested (\S+) ", out.getvalue(), re.M)
     if code == 0 and requested and "did not start" not in said:
