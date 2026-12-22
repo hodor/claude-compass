@@ -55,6 +55,17 @@ REAL_VAULT = Path(__file__).resolve().parents[3] / ".compass"
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "e2e_browser: end-to-end review flow in a headless browser; run alone with -m e2e_browser")
+    config.addinivalue_line("markers", "load: a thousand reviews against one service; run alone with -m load")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Load tests run only when `-m` asks for them."""
+    if "load" in (config.getoption("markexpr") or ""):
+        return
+    skip = pytest.mark.skip(reason="load test; run with -m load")
+    for item in items:
+        if item.get_closest_marker("load") is not None:
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)

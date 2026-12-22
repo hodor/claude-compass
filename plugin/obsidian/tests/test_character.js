@@ -227,6 +227,40 @@ describe("the shipped character module", () => {
   });
 });
 
+describe("a hidden tab", () => {
+  it("holds the picture while the document is hidden and plays it again on the return", () => {
+    /** Adversarial where: the animation runs on in a background tab, a look drawn while hidden
+     *  plays, the return leaves it still, or dispose leaves the listener behind. */
+    const proto = Object.getPrototypeOf(new kit.FakeDocument().createElementNS(SVG_NS, "svg"));
+    const had = { pause: proto.pauseAnimations, unpause: proto.unpauseAnimations };
+    proto.pauseAnimations = function () { this.paused = true; };
+    proto.unpauseAnimations = function () { this.paused = false; };
+    try {
+      const listeners = new Set();
+      const doc = new kit.FakeDocument();
+      doc.hidden = false;
+      doc.addEventListener = (type, f) => { if (type === "visibilitychange") listeners.add(f); };
+      doc.removeEventListener = (type, f) => { if (type === "visibilitychange") listeners.delete(f); };
+      const root = doc.createElement("div");
+      doc.body.appendChild(root);
+      const made = character().create({ doc, root, look: "state_send_working", timer: timer() });
+      doc.hidden = true;
+      for (const f of listeners) f();
+      assert.equal(svgOf(made).paused, true, "hidden: paused");
+      made.setState("state_send_sending");
+      assert.equal(svgOf(made).paused, true, "a look drawn while hidden is paused too");
+      doc.hidden = false;
+      for (const f of listeners) f();
+      assert.equal(svgOf(made).paused, false, "visible again: playing");
+      made.dispose();
+      assert.equal(listeners.size, 0, "dispose removes the listener");
+    } finally {
+      proto.pauseAnimations = had.pause;
+      proto.unpauseAnimations = had.unpause;
+    }
+  });
+});
+
 describe("its message", () => {
   it("is a polite status region that shows the words, closes on a click and leaves the figure", () => {
     /** Adversarial where: the words appear in a plain element a screen reader never announces,

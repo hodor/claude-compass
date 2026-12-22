@@ -228,6 +228,7 @@ import posixpath
 import re
 import secrets
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1094,6 +1095,31 @@ def read_json(path):
     return value if isinstance(value, dict) else None
 
 
+_LISTING = threading.local()
+
+
+@contextlib.contextmanager
+def listed_by(directory, listing):
+    """While the block runs, this thread's searches for a review's files in
+    `directory` are answered by `listing(prefix, suffix)`, a list of names, in
+    place of reading the folder."""
+    held = getattr(_LISTING, "held", None)
+    _LISTING.held = (Path(directory), listing)
+    try:
+        yield
+    finally:
+        _LISTING.held = held
+
+
+def _beside(directory, prefix, suffix):
+    """The files of `directory` whose names start with `prefix` and end with
+    `suffix`."""
+    held = getattr(_LISTING, "held", None)
+    if held is not None and held[0] == directory:
+        return [directory / name for name in held[1](prefix, suffix)]
+    return directory.glob(glob.escape(prefix) + "*" + suffix)
+
+
 def verdict_path(request_path):
     name = Path(request_path).name.replace(".request.json", ".verdict.json")
     return Path(request_path).with_name(name)
@@ -1147,7 +1173,7 @@ def partial_verdicts(request_path, request):
     well-formed answer is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".verdict.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _PARTIAL_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".verdict." != prefix:
             continue
@@ -1259,7 +1285,7 @@ def revisions(request_path, request):
     prefix = Path(request_path).name.replace(".request.json", ".revision.")
     answered = answer_verdicts(request_path, request)
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _REVISION_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".revision." != prefix:
             continue
@@ -1336,7 +1362,7 @@ def _later_requests(request_path, request, only=None):
     if not mine:
         return []
     found = []
-    for other in sorted(Path(request_path).parent.glob("*.request.json")):
+    for other in sorted(_beside(Path(request_path).parent, "", ".request.json")):
         if other.name[:STAMP] <= stamp:
             continue
         later = read_json(other)
@@ -1350,6 +1376,18 @@ def _later_listing(request_path, request, only=None):
     of this request's documents; with `only`, a set of positions, one of those
     documents."""
     return bool(_later_requests(request_path, request, only))
+
+
+def seconds_until_aged(request_path, request):
+    """The seconds until the answered review ends by its age, or None when age
+    ends nothing."""
+    if not (is_revisable(request) and is_answered(request_path, request)):
+        return None
+    newest = last_answered_at(request_path, request)
+    if newest is None:
+        return None
+    left = newest + REVISE_SECONDS - time.time()
+    return left if left > 0 else None
 
 
 def changed_positions(request_path, request):
@@ -1464,10 +1502,20 @@ def list_waiting_reviews(compass_vault, except_id=None):
     closed, withdrawn or replaced. A review with no title is named by the file name of its
     first document, and a title is one line. `except_id` leaves one review out."""
     directory = review_dir(compass_vault)
-    if not directory.is_dir():
+    try:
+        with os.scandir(directory) as entries:
+            names = {entry.name for entry in entries}
+    except OSError:
         return []
     found = []
-    for path in directory.glob("*.request.json"):
+    for name in names:
+        if not name.endswith(".request.json"):
+            continue
+        # A closed marker or a whole verdict means the review no longer waits, so it is not read.
+        stem = name[: -len(".request.json")]
+        if f"{stem}.closed" in names or f"{stem}.verdict.json" in names:
+            continue
+        path = directory / name
         request = read_json(path)
         review_id = request.get("id") if isinstance(request, dict) else None
         if not isinstance(review_id, str) or review_id == except_id:
@@ -1580,7 +1628,7 @@ def notes_files(request_path):
     file, by index ascending."""
     prefix = Path(request_path).name.replace(".request.json", ".notes.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _NOTES_NAME.search(path.name)
         if named and path.name[: -len(named.group(0))] + ".notes." == prefix:
             found.append((int(named.group(1)), path))
@@ -3090,7 +3138,7 @@ def send_files(request_path):
     `n` or `index` is not an integer, is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".send.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _SEND_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".send." != prefix:
             continue
