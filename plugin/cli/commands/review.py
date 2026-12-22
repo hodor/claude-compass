@@ -292,8 +292,11 @@ import dirwatch
 import reviewlib
 import vaultlib
 
-# The pause after a change, so a burst of saves is read once.
-SETTLE_SECONDS = 0.2
+# The time past a review's age at which the waiter looks at it again.
+AGE_MARGIN_SECONDS = 0.2
+# The files of a review that hold nothing for its waiter: claims, locks and
+# files still being written.
+QUIET_SUFFIXES = (".seen", ".lock", ".tmp")
 ACK_SECONDS = 60
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
@@ -904,16 +907,27 @@ def _hand_send(request, request_path, documents):
     return True
 
 
+def _is_news(name, request_id):
+    """Whether a change of the file `name` of the review folder (None: names
+    were lost) can change what the waiter of `request_id` prints."""
+    if name is None:
+        return True
+    return ((name.startswith(f"{request_id}.") or name.endswith(".request.json"))
+            and not name.endswith(QUIET_SUFFIXES))
+
+
 def _wait_for_news(changes, request_id, until):
     """Sleep until a file of review `request_id` or a request changes, or until
-    the monotonic time `until` (None: no time limit)."""
+    the monotonic time `until` (None: no time limit). Changes already noticed
+    are taken with it."""
     while not changes.closed:
         left = None if until is None else until - time.monotonic()
         if left is not None and left <= 0:
             return
-        if any(name is None or name.startswith(f"{request_id}.") or name.endswith(".request.json")
-               for _, name in changes.wait(left)):
-            time.sleep(SETTLE_SECONDS)
+        if any(_is_news(name, request_id) for _, name in changes.wait(left)):
+            for _ in range(64):
+                if not changes.wait(0):
+                    break
             return
 
 
@@ -921,7 +935,7 @@ def _revision_end(request, request_path):
     """The monotonic time at which the answered review ends by its age, or
     None."""
     left = reviewlib.seconds_until_aged(request_path, request)
-    return None if left is None else time.monotonic() + left + SETTLE_SECONDS
+    return None if left is None else time.monotonic() + left + AGE_MARGIN_SECONDS
 
 
 def _wait(request, request_path, documents, timeout, root, vault, surface_root, surface):
@@ -1009,16 +1023,11 @@ def _notes_command(request_id, action):
     except FileNotFoundError:
         sys.stderr.write("compass review: no .compass vault found\n")
         return 1
-    found = reviewlib.find_request(vault, request_id)
-    if found is None:
-        sys.stderr.write(f"compass review: no review with id {request_id!r}\n")
-        return 1
-    try:
-        action(found[0])
-    except (reviewlib.NotesError, OSError) as exc:
-        sys.stderr.write(f"compass review: {exc}\n")
-        return 1
-    return 0
+    refused = reviewlib.notes_command(vault, request_id, action)
+    if refused is None:
+        return 0
+    sys.stderr.write(f"compass review: {refused}\n")
+    return 1
 
 
 def _is_last_open_row(compass_vault, request):

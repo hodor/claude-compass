@@ -1905,6 +1905,19 @@ def reply(request_path, note_id, text):
     _change_notes(_locate_note(request_path, note_id), change)
 
 
+def notes_command(compass_vault, request_id, action):
+    """Run `action(request_path)` on the review `request_id`. None when it was
+    carried out, else why it could not be."""
+    found = find_request(compass_vault, request_id)
+    if found is None:
+        return f"no review with id {request_id!r}"
+    try:
+        action(found[0])
+    except (NotesError, OSError) as exc:
+        return str(exc)
+    return None
+
+
 def progress_path(request_path):
     """The `<id>.progress.json` file beside a request file."""
     name = Path(request_path).name.replace(".request.json", ".progress.json")

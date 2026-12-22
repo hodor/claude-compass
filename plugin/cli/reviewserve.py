@@ -167,6 +167,12 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        the service cannot know reads `unknown`.
                                        Answered 404 for an unknown review and 400
                                        when `review` is not a string.
+    POST /command                      `{"args"}`: the words of a `compass review --reply`
+                                       or `--progress`, carried out here for the command
+                                       line (`reviewpost`), proved with the secret in the
+                                       `X-Compass-Proof` header in place of the secret.
+                                       Answered `<exit code>\n<line for stderr>` with the
+                                       proof of the answer.
     POST /stop                         `{"secret"}` ends the service.
 
 A review that is a page to read (`reviewlib.is_read_only`) is served without the note
@@ -224,6 +230,8 @@ import launchguard
 import reviewindex
 import reviewlib
 import reviewloop
+import reviewpost
+from commands import usage
 from review_surfaces import obsidian, vscode, web
 
 DEFAULT_PORT = 8770
@@ -245,8 +253,8 @@ TRIM_SECONDS = 2
 BUILD_SECONDS = 0.01
 # The pause between tries to watch a removed folder of an open page.
 REWATCH_SECONDS = 1
-# Changed files are gathered until none changes for this long, so one save in several files is read
-# once; never longer than the second figure.
+# A changed file of a page folder is gathered with those after it until none changes for this long,
+# so a page is read once it is whole; never longer than the second figure.
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
@@ -928,6 +936,23 @@ class Reply:
             connection.finish()
 
 
+def claim_review(request_path):
+    """Write the review's `.seen` claim, once: a claim already there is left
+    as it is, so showing a review again changes no file."""
+    claim = reviewlib.seen_path(request_path)
+    if not claim.exists():
+        claim.touch()
+
+
+def note_action(args):
+    """What `review --reply` or `--progress` with the words `args` does to a
+    request path."""
+    if args[0] == "--reply":
+        return lambda path: reviewlib.reply(path, args[2], args[3])
+    numbers = {flag: int(value) for flag, value in zip(args[4::2], args[5::2])}
+    return lambda path: reviewlib.set_progress(path, args[2], args[3], numbers.get("--step"), numbers.get("--of"))
+
+
 class Handler:
     """One request of `connection`, answered on the loop's thread unless it
     is handled apart."""
@@ -976,6 +1001,8 @@ class Handler:
         path = self.path.split("?", 1)[0]
         if self.command == "POST" and path.startswith("/r/"):
             return self.handle_apart()
+        if self.command == "POST" and path == "/command":
+            return self.handle_apart()
         held = path.endswith(("/events", "/live"))
         with contextlib.nullcontext() if held else self.service.count_request():
             self.answer_verb(self.command)
@@ -1017,6 +1044,8 @@ class Handler:
             return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
         if path == "/stop" and verb == "POST":
             return self.stop_service()
+        if path == "/command" and verb == "POST":
+            return self.take_command(service)
         if path == "/arrive" and verb == "POST":
             return self.take_arrival(service)
         if path == "/state" and verb == "POST":
@@ -1092,6 +1121,26 @@ class Handler:
         if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
             raise Refusal(403, "the secret is needed")
         return body
+
+    def take_command(self, service):
+        """Carry out the `review --reply` or `--progress` a command line hands
+        over (`reviewpost`): the body proved with the secret, the answer too."""
+        body = self.read_body(MAX_BODY)
+        given = (self.headers.get(reviewpost.PROOF_HEADER) or "").encode("utf-8")
+        if not hmac.compare_digest(given, reviewpost.prove(service.secret, "command", body).encode("ascii")):
+            raise Refusal(403, "the secret is needed")
+        try:
+            args = json.loads(body.decode("utf-8"))["args"]
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            raise Refusal(400, "a command is a list of words")
+        if not (isinstance(args, list) and all(isinstance(word, str) for word in args) and reviewpost.takes(args)):
+            raise Refusal(400, "the service does not carry out this command")
+        usage.record("review", service.vault)
+        refused = reviewlib.notes_command(service.vault, args[1], note_action(args))
+        said = ("0\n" if refused is None else f"1\ncompass review: {refused}\n").encode("utf-8", "surrogatepass")
+        proof = reviewpost.prove(service.secret, "answer", body + said)
+        self.connection.write(response_head(200, [("Content-Type", "text/plain"), ("Content-Length", len(said)),
+                                                  (reviewpost.PROOF_HEADER, proof)]) + said)
 
     def stop_service(self):
         service = self.service
@@ -1169,7 +1218,7 @@ class Handler:
         html = build_page(page_text, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
-                reviewlib.seen_path(request_path).touch()
+                claim_review(request_path)
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def serve_bar(self, service, review_id, token, request_path, request):
@@ -1196,7 +1245,7 @@ class Handler:
         closed = reviewlib.has_ended(request_path, request)
         if not closed and not read_only:
             with contextlib.suppress(OSError):
-                reviewlib.seen_path(request_path).touch()
+                claim_review(request_path)
         working = not closed and reviewlib.compass_works(request_path)
         answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
@@ -2400,12 +2449,20 @@ class Service:
             if not changes:
                 continue
             limit = time.monotonic() + SETTLE_LIMIT_SECONDS
+            home = dirwatch.folder_key(reviewlib.review_dir(self.vault))
             while time.monotonic() < limit:
-                more = hub.watch.wait(SETTLE_SECONDS)
+                # The files of the review folder are replaced whole, so their
+                # names are passed on as they are; a page folder's file may
+                # still be half written, and settles first.
+                page_changed = any(folder != home for folder, _ in changes)
+                more = hub.watch.wait(SETTLE_SECONDS if page_changed else 0)
                 if not more:
                     break
                 changes += more
-            hub.loop.call(self.on_files, changes)
+            changes = [(folder, name) for folder, name in changes
+                       if folder != home or name is None or not name.endswith((".lock", ".tmp"))]
+            if changes:
+                hub.loop.call(self.on_files, changes)
 
     def on_request(self, connection, request):
         Handler(self, connection, request).handle()
@@ -2742,9 +2799,11 @@ def default_port():
 
 
 def find_running(compass_vault):
-    """`serve.json` of the project's service when it answers, else None."""
+    """`serve.json` of the project's service when it answers, else None. A
+    service whose process has ended is not asked: a connection to its port is
+    refused only after about two seconds on Windows."""
     info = read_info(compass_vault)
-    return info if info is not None and probe_service(info) else None
+    return info if info is not None and reviewpost.is_alive(info["pid"]) and probe_service(info) else None
 
 
 def name_review(request):
