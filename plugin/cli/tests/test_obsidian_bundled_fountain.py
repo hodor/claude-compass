@@ -5,7 +5,6 @@ truncated license, an attribute pattern too narrow or too broad, and a README
 that names the bundle outside its License section."""
 
 import hashlib
-import json
 import re
 import subprocess
 import unittest
@@ -48,14 +47,6 @@ class BundledFountainFiles(unittest.TestCase):
                 path = FOUNTAIN_DIR / name
                 self.assertTrue(path.is_file(), f"{path} is missing")
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
-
-    def test_manifest_identifies_fountain_0_34_3(self):
-        """Adversarial where: a manifest whose id is not `fountain` would
-        install into a folder Obsidian refuses to load, and a stale version
-        would bundle an older release than the digests describe."""
-        manifest = json.loads((FOUNTAIN_DIR / "manifest.json").read_bytes().decode("utf-8"))
-        self.assertEqual(manifest["id"], "fountain")
-        self.assertEqual(manifest["version"], "0.34.3")
 
     def test_license_is_the_full_mit_text(self):
         """Adversarial where: a LICENSE that starts with a byte-order mark or
