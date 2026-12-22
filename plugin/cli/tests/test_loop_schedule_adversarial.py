@@ -420,28 +420,44 @@ class ReconcileDamagedInputTests(ReconcileCase):
         self.assertEqual(len([r for r in rows if r.get("type") == "run"]), 3)
         self.assertIn(CLOSED_GUIDANCE, (self.folder / "feedback.md").read_text(encoding="utf-8"))
 
-    def test_a_list_of_tens_of_thousands_is_decided_correctly(self):
-        """Adversarial where: per-entry rescans of the ledger or of the list
-        make a repository with a long pull request history (`--limit 200`
-        grows) quadratic, or the one real decision is lost among the skipped
-        entries."""
-        unknown = [self.pr(1000 + i, f"RUN-2025{i:08d}Z", "MERGED", "2026-01-01T00:00:00Z") for i in range(30000)]
+    def decide_a_long_list(self, count):
+        """Reconcile a list of `count` pull requests around the two that
+        decide a run, check the decisions, and return the seconds taken."""
+        unknown_count = count * 3 // 5
+        unknown = [self.pr(1000 + i, f"RUN-2025{i:08d}Z", "MERGED", "2026-01-01T00:00:00Z")
+                   for i in range(unknown_count)]
         other = [
             {"number": 90000 + i, "headRefName": f"feature/{i}", "state": "OPEN", "mergedAt": None}
-            for i in range(20000)
+            for i in range(count - unknown_count)
         ]
         payload = unknown + other + [
             self.pr(99001, RUN_MERGED, "MERGED", "2026-10-16T21:43:26Z"),
             self.pr(99002, RUN_CLOSED, "CLOSED"),
         ]
-        started = time.monotonic()
-        code, out, err = self.reconcile(self.write_prs(payload))
-        elapsed = time.monotonic() - started
+        source = self.write_prs(payload)
+        started = time.perf_counter()
+        code, out, err = self.reconcile(source)
+        elapsed = time.perf_counter() - started
         self.assertEqual(code, 0, err)
-        self.assertLess(elapsed, 60)
         reviews = {r["run_id"]: r["decision"] for r in self.reviews()}
         self.assertEqual(reviews, {RUN_MERGED: "accept", RUN_CLOSED: "reject"})
-        self.assertGreaterEqual(len(out.splitlines()), 30000)
+        self.assertGreaterEqual(len(out.splitlines()), unknown_count)
+        return elapsed
+
+    def test_a_long_list_is_decided_correctly_in_linear_time(self):
+        """Adversarial where: per-entry rescans of the ledger or of the list
+        make a repository with a long pull request history (`--limit 200`
+        grows) quadratic, or the one real decision is lost among the skipped
+        entries. A list ten times longer must take well under the hundred
+        times longer a quadratic scan needs."""
+        saved = {name: (self.folder / name).read_bytes()
+                 for name in ("ledger.jsonl", "feedback.md")}
+        short = []
+        for _ in range(3):
+            short.append(self.decide_a_long_list(300))
+            self.restore(saved)
+        long = self.decide_a_long_list(3000)
+        self.assertLess(long, 30 * max(min(short), 0.01), (short, long))
 
 
 class LastRunDamagedLedgerTests(ScheduleCase):

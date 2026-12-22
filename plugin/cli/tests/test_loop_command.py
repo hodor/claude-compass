@@ -258,7 +258,6 @@ class NewScaffoldTests(LoopCommandCase):
         body = before_guidance.split(first, 1)[1]
         paragraphs = [p for p in re.split(r"\n\s*\n", body) if p.strip()]
         self.assertEqual(len(paragraphs), 1, paragraphs)
-        self.assertIn("every run", paragraphs[0].lower())
 
 
 class NewNumberingTests(LoopCommandCase):

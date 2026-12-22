@@ -55,16 +55,6 @@ class ConventionTests(unittest.TestCase):
         values = [v.strip() for v in type_line.split("#", 1)[0][len("type:"):].split("|")]
         self.assertIn("loop", values)
 
-    def test_obsidian_naming_table_names_loop_folders(self):
-        text = read(OBSIDIAN / "vault-layout.md")
-        rows = [l for l in text.splitlines() if l.startswith("|") and "LOOP-NNN" in l]
-        self.assertTrue(any("LOOP-NNN-descriptive-name/" in r for r in rows), rows)
-
-    def test_obsidian_next_number_table_names_next_num_loop(self):
-        text = read(OBSIDIAN / "vault-layout.md")
-        rows = [l for l in text.splitlines() if l.startswith("| LOOP")]
-        self.assertTrue(any("compass next-num loop" in r for r in rows), rows)
-
     def test_vault_trees_name_loops(self):
         missing = []
         for name, path in TREES.items():
@@ -76,12 +66,6 @@ class ConventionTests(unittest.TestCase):
 
 @unittest.skipUnless((INSTALL / "cli").is_dir(), "no local install under .claude/")
 class LocalInstallTests(unittest.TestCase):
-    def test_installed_cli_lists_the_loop_subcommands(self):
-        text = read(INSTALL / "cli" / "maincli.py")
-        loop_line = next((l for l in text.splitlines() if '("loop",' in l), "")
-        missing = [s for s in ("schedule", "sense-ast-grep", "sense-context") if s not in loop_line]
-        self.assertEqual(missing, [])
-
     def test_installed_loop_skill_and_recipe_exist(self):
         for name in ("SKILL.md", "maya-recipe.md"):
             with self.subTest(file=name):

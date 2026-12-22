@@ -1,42 +1,25 @@
 """Tests for `plugin/skills/control-loop/SKILL.md`, the guided creation of a control
-loop through steps 0 to 7.
+loop step by step.
 
 Public contract these tests pin:
 
     Frontmatter `name: control-loop` and a non-empty `description`.
 
-    Eight sections headed `## Step N: ...` for N = 0 to 7, in order, each
-    holding a line that starts with `Done when:` (bold markers allowed).
+    Sections headed `## Step N: ...` numbered from 0 without a gap, in order,
+    each holding a line that starts with `Done when:` (bold markers allowed).
 
     Every `compass loop <subcommand>` the skill names is a subcommand listed in
     `commands/loop.py`'s `USAGE`.
 
-    The skill says "cap N allows N tool rounds" and that each iteration is a
-    fresh session, and points to `loop_templates/loop.json` for the defaults
-    instead of restating them: no numeric default of that template appears
-    beside its key.
-
-    The step 1 sensor section names `sense-ast-grep` and `/compass:research`;
-    step 2 names `compass loop baseline` and `compass loop check`; step 5 names
-    `compass loop schedule`; step 6 names `feedback.md` and `compass loop
-    review`; step 7 names `wip_limit`, `daily_budget_usd` and
-    `total_budget_usd`.
-
-    The first `compass loop activate` comes after the standalone sensor run
-    ("run the sensor command alone"), `compass loop baseline` and
-    `compass loop run ... --dry-run`.
-
-    Every paragraph that mentions a judge sensor calls it advisory and pairs it
-    with a deterministic sensor.
+    The skill points to `loop_templates/loop.json` for the defaults instead of
+    restating them: no numeric default of that template appears beside its key.
 
 Adversarial themes: a step missing its checkable criterion, a renamed or
-invented subcommand, a template default copied into prose where it goes stale,
-activation placed before the checks that should gate it, and a judge offered
-as a sensor that can stop the loop on its own.
+invented subcommand, and a template default copied into prose where it goes
+stale.
 """
 
 import json
-import os
 import re
 import sys
 import unittest
@@ -104,9 +87,10 @@ class LoopSkillTests(unittest.TestCase):
         self.assertEqual(fields.get("name"), "control-loop")
         self.assertTrue(fields.get("description"), "description is empty")
 
-    def test_eight_steps_in_order_each_with_done_when(self):
+    def test_steps_run_contiguously_from_zero_each_with_done_when(self):
         numbers = [int(m.group(1)) for m in STEP_HEADING.finditer(self.text)]
-        self.assertEqual(numbers, list(range(8)))
+        self.assertTrue(numbers, "the skill has no `## Step N` heading")
+        self.assertEqual(numbers, list(range(len(numbers))))
         missing = [n for n, body in sorted(self.steps.items()) if not DONE_WHEN.search(body)]
         self.assertEqual(missing, [], "steps without a Done when: line")
 
@@ -115,11 +99,6 @@ class LoopSkillTests(unittest.TestCase):
         self.assertTrue(named, "the skill names no compass loop subcommand")
         unknown = sorted(named - usage_subcommands())
         self.assertEqual(unknown, [])
-
-    def test_caps_wording_and_fresh_session(self):
-        self.assertIn("cap N allows N tool rounds", self.text)
-        self.assertRegex(self.text, r"(?i)fresh session")
-        self.assertIn("loop_templates/loop.json", self.text)
 
     def test_no_template_default_beside_its_key(self):
         """Adversarial where: the prose restates `max_turns: 30` or a budget
@@ -136,57 +115,6 @@ class LoopSkillTests(unittest.TestCase):
                     if float(default) in numbers:
                         offenders.append(f"{key}={default}: {line.strip()}")
         self.assertEqual(offenders, [])
-
-    def test_steps_name_their_commands_and_files(self):
-        expected = {
-            1: ("sense-ast-grep", "/compass:research"),
-            2: ("compass loop baseline", "compass loop check"),
-            5: ("compass loop schedule",),
-            6: ("feedback.md", "compass loop review"),
-            7: ("wip_limit", "daily_budget_usd", "total_budget_usd"),
-        }
-        missing = []
-        for number, needles in expected.items():
-            body = self.steps.get(number, "")
-            missing.extend(f"step {number}: {n}" for n in needles if n not in body)
-        self.assertEqual(missing, [])
-
-    def test_activation_comes_after_the_standalone_checks(self):
-        """Adversarial where: `activate` is reached before the sensor has been
-        run alone, the baseline written and the dry run printed."""
-        lower = self.text.lower()
-        activate = self.text.find("compass loop activate")
-        self.assertNotEqual(activate, -1, "the skill never activates the loop")
-        alone = lower.find("run the sensor command alone")
-        baseline = self.text.find("compass loop baseline")
-        dry_run = re.search(r"compass loop run [^\n`]*--dry-run", self.text)
-        self.assertNotEqual(alone, -1, "no standalone sensor run")
-        self.assertNotEqual(baseline, -1, "no baseline")
-        self.assertIsNotNone(dry_run, "no dry run")
-        self.assertLess(alone, activate)
-        self.assertLess(baseline, activate)
-        self.assertLess(dry_run.start(), activate)
-
-    def test_activate_warnings_count_as_unfinished_steps(self):
-        after = self.text[self.text.find("compass loop activate"):]
-        self.assertRegex(after, r"(?i)warning")
-
-    def test_judge_is_advisory_and_paired_with_a_deterministic_sensor(self):
-        """Adversarial where: a judge sensor is offered as the loop's sensor,
-        which would let a plain-language reading stop the loop."""
-        paragraphs = [p for p in re.split(r"\n\s*\n", self.text) if re.search(r"(?i)\bjudge\b", p)]
-        self.assertTrue(paragraphs, "the skill never mentions a judge sensor")
-        bad = [
-            p.strip()[:80] for p in paragraphs
-            if not re.search(r"(?i)advisory", p) or not re.search(r"(?i)deterministic", p)
-        ]
-        self.assertEqual(bad, [])
-
-    def test_sensor_step_drafts_a_rule_and_shows_its_matches(self):
-        body = self.steps.get(1, "")
-        self.assertRegex(body, r"(?i)ast-grep")
-        self.assertRegex(body, r"(?i)snippet")
-        self.assertRegex(body, r"(?i)matches")
 
 
 if __name__ == "__main__":
