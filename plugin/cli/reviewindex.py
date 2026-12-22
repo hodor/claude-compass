@@ -241,7 +241,7 @@ class ReviewIndex:
 
     # ----- reading
 
-    def waiting_page(self, except_id, offset, limit):
+    def read_waiting_page(self, except_id, offset, limit):
         """`([(id, title)], total)`: `limit` of the reviews other than
         `except_id` that wait on the human, newest first, from place `offset`,
         and how many there are."""

@@ -304,7 +304,7 @@ class _ListingWatch:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             found = []
-            for key, held in self.folders.items():
+            for key, held in list(self.folders.items()):
                 now = read_listing(held[0])
                 if now != held[1]:
                     before = {entry[0]: entry for entry in held[1] or ()}
@@ -353,6 +353,13 @@ class FolderWatch:
                 return False
             if key in self._keys or any(key.startswith(root + os.sep) for root in self._trees):
                 return True
+            try:
+                self._added.remove((key, None, None))
+            except ValueError:
+                pass
+            else:
+                self._keys.add(key)
+                return True
             held = self._watch.open(directory, tree and self._watch.trees)
             if held is None:
                 listed = self._refused.open(directory)
@@ -380,13 +387,10 @@ class FolderWatch:
         with self._lock:
             if self.closed:
                 return
-            self._refused.stop(key)
-            if key not in self._keys:
-                return
             self._keys.discard(key)
             self._trees.discard(key)
             if self._turn.acquire(blocking=False):
-                self._watch.stop(key)
+                self._stop(key)
                 self._turn.release()
             else:
                 self._added.append((key, None, None))
@@ -422,11 +426,16 @@ class FolderWatch:
                     self._trees.discard(key)
                 self._watch.dropped.clear()
 
+    def _stop(self, key):
+        """Stop watching `key`; the thread that holds `_turn` calls this."""
+        self._refused.stop(key)
+        self._watch.stop(key)
+
     def _start_added(self):
         while self._added:
             key, held, started = self._added.popleft()
             if held is None:
-                self._watch.stop(key)
+                self._stop(key)
             else:
                 self._watch.start(key, held)
                 started.set()

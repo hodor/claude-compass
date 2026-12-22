@@ -23,6 +23,7 @@ What they pin.
                       ends.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -482,6 +483,13 @@ class HiddenBar(unittest.TestCase):
         self.assertEqual((len(shown["links"]), shown["more"], shown["title"]), (20, True, "(22 waiting) Review"))
         self.assertEqual((len(asked["links"]), asked["more"]), (22, False))
 
+    def test_the_newest_of_the_list_takes_the_order_it_is_sent_in(self):
+        first = {"reset": True, "count": 3, "remove": [], "add": [["/r/3/t", "C"], ["/r/2/t", "B"], ["/r/1/t", "A"]]}
+        then = {"reset": False, "count": 3, "remove": ["/r/3/t"],
+                "add": [["/r/2/t", "B"], ["/r/4/t", "D"], ["/r/1/t", "A"]]}
+        _, _, shown = self.run_bar([{"run": 6}, {"waiting": first}, {"waiting": then}], pushed=True)
+        self.assertEqual([address for address, _ in shown["links"]], ["/r/2/t", "/r/4/t", "/r/1/t"])
+
 
 class Paging(Served):
     def test_a_bar_stays_the_same_size_however_many_reviews_wait_and_hands_out_the_rest(self):
@@ -506,11 +514,11 @@ class Startup(Served):
             self.request(rid, file="specs/b.md")
         real = reviewlib.read_json
 
-        def slow(path):
+        def read_slowly(path):
             time.sleep(0.02)
             return real(path)
 
-        with mock.patch.object(reviewlib, "read_json", slow):
+        with mock.patch.object(reviewlib, "read_json", read_slowly):
             began = time.monotonic()
             service = self.serve()
             self.assertEqual(http_request(service.port, "GET", "/ping")[0] // 100, 2)
@@ -587,6 +595,73 @@ class UnrelatedWrites(Served):
         except OSError:
             return False
         return True
+
+
+class ListOrder(Served):
+    def test_a_review_that_leaves_sends_the_newest_twenty_and_a_new_one_only_itself(self):
+        rids = [f"20260101T0000{n:02d}-aaaaaa" for n in range(30)]
+        for rid in rids[:-1]:
+            self.request(rid, file="specs/b.md")
+        service = self.serve()
+        self.assertTrue(wait_for(lambda: service.index().ready))
+        seen = service.index().version
+        self.request(rids[-1], file="specs/b.md")
+        service.catch_up()
+        added, removed, reset, _ = service.find_waiting_change(seen)
+        self.assertEqual((len(added), removed, reset), (1, [], False))
+        seen = service.index().version
+        (reviewlib.review_dir(self.vault) / f"{rids[-1]}.closed").write_text("{}", encoding="utf-8")
+        service.catch_up()
+        added, removed, reset, _ = service.find_waiting_change(seen)
+        self.assertEqual((len(added), len(removed), reset), (web.WAITING_SHOWN, 1, False))
+
+
+class ReplacedFolders(Served):
+    def test_a_code_folder_swapped_for_another_restarts_the_service(self):
+        cli = self.base / ".claude" / "cli"
+        code = [cli / "a.py", cli / "surfaces" / "b.py"]
+        for path in code:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n", encoding="utf-8")
+        fresh = cli.parent / "fresh"
+        fresh.mkdir()
+        (fresh / "b.py").write_text("x = 22\n", encoding="utf-8")
+        service = self.serve()
+        restarts = []
+        service.watch_code(code, restart=lambda: restarts.append(1),
+                           baseline=reviewserve.read_code_signature(code))
+        time.sleep(0.5)
+        os.replace(cli / "surfaces", cli.parent / "old")
+        os.replace(fresh, cli / "surfaces")
+        self.assertTrue(wait_for(lambda: restarts))
+
+    def test_the_folder_of_an_open_page_is_watched_again_once_it_is_made_again(self):
+        folder = self.vault / "specs" / "deep"
+        folder.mkdir(parents=True)
+        page = folder / "p.html"
+        page.write_text("<html><body>x</body></html>", encoding="utf-8")
+        rid = "20260101T000000-aaaaaa"
+        self.request(rid, file="specs/deep/p.html")
+        service = self.serve()
+        served = reviewserve.hashlib.sha256(page.read_bytes()).hexdigest()
+        stream = socket.create_connection(("127.0.0.1", service.port), timeout=10)
+        self.addCleanup(stream.close)
+        stream.sendall(f"GET /r/{rid}/0/{reviewserve.token_for(service.secret, rid)}/events?page={served} "
+                       f"HTTP/1.0\r\nHost: 127.0.0.1:{service.port}\r\n\r\n".encode("ascii"))
+        self.assertIn(b"200", stream.recv(1024))
+        watched = dirwatch.folder_key(folder)
+        self.assertTrue(wait_for(lambda: watched in service.httpd.hub.watch._keys))
+        shutil.rmtree(folder)
+        self.assertTrue(wait_for(lambda: watched not in service.httpd.hub.watch._keys))
+        time.sleep(1.5)
+        stream.settimeout(0.2)
+        with contextlib.suppress(socket.timeout):
+            while stream.recv(4096):
+                pass
+        folder.mkdir()
+        page.write_text("<html><body>new</body></html>", encoding="utf-8")
+        stream.settimeout(10)
+        self.assertIn(b"data:", stream.recv(4096))
 
 
 class Screenshots(unittest.TestCase):
