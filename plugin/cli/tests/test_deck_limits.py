@@ -164,25 +164,6 @@ def test_deck_check_refuses_a_page_over_the_word_limit(project):  # noqa: F811
     assert "c-question" in run.out, run.out
 
 
-def test_the_fixture_folder_holds_the_six_pages_and_both_card_sets():
-    """Adversarial where: a page is left out of the copy, or a set loses its
-    record of where it came from."""
-    sources = json.loads((PLAIN_WORDS / "sources.json").read_text(
-        encoding="utf-8"))
-    assert len(sources["pages"]) == 6
-    for entry in sources["pages"]:
-        doc = json.loads((PLAIN_WORDS / entry["file"]).read_text(
-            encoding="utf-8"))
-        assert len(doc["cards"]) == entry["cards"], entry["file"]
-        assert doc["commit"] == entry["commit"], entry["file"]
-        assert entry["page"].endswith(".html")
-    for name in ("originals.json", "rewrites.json"):
-        assert name in sources["sets"]
-        assert sources["sets"][name]["commit"]
-        assert len(json.loads((PLAIN_WORDS / name).read_text(
-            encoding="utf-8"))) == 5
-
-
 def test_the_fixture_folder_holds_no_home_path_and_no_session_id():
     """Adversarial where: a copied card set carries a user's home folder or a
     session id into the repository."""

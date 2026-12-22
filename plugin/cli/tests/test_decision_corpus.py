@@ -58,9 +58,18 @@ CORPUS = [
 
 
 class DecisionCorpusTests(unittest.TestCase):
-    def test_fixture_set_matches_corpus_table(self):
-        on_disk = {p.name for p in FIXTURES.glob("*.md")}
-        self.assertEqual(on_disk, {name for name, _, _ in CORPUS})
+    def test_every_fixture_file_is_used_by_a_test(self):
+        """Adversarial where: a fixture document sits in the folder, of any
+        type or in a subfolder, and no test module names it, so its sample
+        shape is never parsed and a parser regression on it passes."""
+        sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in Path(__file__).parent.glob("test_*.py"))
+        fixtures = [path for path in FIXTURES.rglob("*") if path.is_file()]
+        self.assertTrue(fixtures, "the decision fixture folder is empty")
+        unused = sorted(path.relative_to(FIXTURES).as_posix()
+                        for path in fixtures if path.name not in sources)
+        self.assertEqual(unused, [])
 
     def test_every_corpus_document(self):
         for filename, expected_outcome, expected_ids in CORPUS:

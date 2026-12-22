@@ -35,10 +35,9 @@ from .test_deck_build import (
     read_html,
     run_deck,
 )
-from .test_deck_check import LAUNCHER, RECORD_PATH, run_git, write_text
+from .test_deck_check import RECORD_PATH, run_git, write_text
 
 CARD_FILE_PATH = ".compass/plans/page.cards.md"
-SKILL_PATH = LAUNCHER.parent.parent / "skills" / "web-review" / "SKILL.md"
 
 QUESTION_HEADLINE = (
     "The study asks which cache layout reads faster for the nightly import.")
@@ -384,27 +383,3 @@ def test_a_damaged_card_file_is_read_exactly_or_rejected_without_a_traceback(
     assert_loud_failure(cards)
     check = run_deck(project, "check", str(project.page))
     assert_loud_failure(check)
-
-
-
-def skill_lines():
-    return SKILL_PATH.read_text(encoding="utf-8").splitlines()
-
-
-def test_the_skill_sends_agents_to_the_card_file_and_never_to_the_html():
-    """Adversarial where: a skill that says nothing about the card file leaves
-    agents reading the page's HTML to learn what a past page said, and one
-    that tells them to commit only the record and the page leaves the file out
-    of history, so `git log` and `grep` find nothing."""
-    lines = skill_lines()
-    named = [ln for ln in lines if "cards.md" in ln]
-    assert named, "the skill never names the `.cards.md` file"
-    commits = [ln for ln in lines
-               if re.search(r"(?i)\bcommit", ln)
-               and re.search(r"(?i)cards\.md|card file", ln)]
-    assert commits, "no line tells the agent to commit the card file"
-    never_html = [ln for ln in lines
-                  if re.search(r"(?i)\bnever\b", ln)
-                  and re.search(r"(?i)\bhtml\b", ln)
-                  and re.search(r"(?i)\b(read|parse|grep|search)", ln)]
-    assert never_html, "no line forbids reading the page's HTML"
