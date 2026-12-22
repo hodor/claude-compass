@@ -2,12 +2,12 @@
 
 What they pin.
 
-    `bar_html` puts everything above the document on one row,
-    `<header class="top">`, in this order: the state line
-    (`p.review-state`, a dot while open, its words in `title`), the tabs, the
-    review's question (`p.ask`, only when a record and its page share a tab;
-    none inside a panel), the slide controls (`div.deck-nav`, hidden until a
-    page reports itself) and Finish review.
+    `bar_html` puts everything above the document in one element,
+    `<header class="top">`, in this order: the review's question
+    (`h1.review-title`, only when a record and its page share a tab; none
+    inside a panel), the state line (`p.review-state`, a dot while open, its
+    words in `title`), the tabs, the slide controls (`div.deck-nav`, hidden
+    until a page reports itself) and Finish review.
 
     The bar script and a deck page talk through `postMessage`:
       - the page, framed, posts `{type: "compass-deck", count, since,
@@ -57,11 +57,11 @@ class OneRow(unittest.TestCase):
         self.assertIsNotNone(found, "the header is not the first element of the body")
         return found.group(1)
 
-    def test_state_tabs_question_slide_controls_and_finish_share_one_row_in_order(self):
-        """Adversarial where: a piece left as its own row above or below the
-        header, or the order changed so the question sits before the tabs."""
+    def test_title_state_tabs_slide_controls_and_finish_share_one_header_in_order(self):
+        """Adversarial where: a piece left as its own element above or below
+        the header, or the order changed so the question sits among the tabs."""
         head = self.header(paired_bar())
-        marks = ['class="review-state"', 'role="tablist"', 'class="ask"', 'class="deck-nav"',
+        marks = ['class="review-title"', 'class="review-state"', 'role="tablist"', 'class="deck-nav"',
                  'data-action="done"']
         at = [head.find(m) for m in marks]
         self.assertNotIn(-1, at, dict(zip(marks, at)))
@@ -71,9 +71,9 @@ class OneRow(unittest.TestCase):
         """Adversarial where: the question is drawn twice, once in the header
         and again as a row over the page."""
         text = paired_bar()
-        self.assertEqual(text.count('class="ask"'), 1)
+        self.assertEqual(text.count('class="review-title"'), 1)
         for panel in re.findall(r'<section role="tabpanel".*?</section>', text, re.DOTALL):
-            self.assertNotIn('class="ask"', panel)
+            self.assertNotIn('class="review-title"', panel)
 
     def test_open_state_is_a_dot_whose_words_stay_readable(self):
         """Adversarial where: the open state loses its words for screen
@@ -106,7 +106,7 @@ class OneRow(unittest.TestCase):
             {"title": "Plan", "page": "/p", "verdict": None, "rel": "a.md"},
             {"title": "Plan", "page": "/p", "verdict": None, "rel": "a.html"}])
         self.assertIn(f'title="{" ".join(question.split())}"', text)
-        rule = re.search(r'\.top \.ask \{([^}]*)\}', web_module().BAR_STYLE).group(1)
+        rule = re.search(r'\.top \.review-title \{([^}]*)\}', web_module().BAR_STYLE).group(1)
         for part in ("white-space: nowrap", "text-overflow: ellipsis", "min-width: 0"):
             self.assertIn(part, rule)
 
