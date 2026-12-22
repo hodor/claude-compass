@@ -22,6 +22,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+import reviewserve  # noqa: E402
 from compassapi import parts, privacy, readings, tokens, usagepage  # noqa: E402
 from review_surfaces import web  # noqa: E402
 from tests.test_usage_tokens import (  # noqa: E402,F401
@@ -343,6 +344,17 @@ def test_page_sends_the_record_and_the_page_as_a_page_to_read(shown):
         records[0].name, pages[0].name]
     assert last_line(out) == "page: " + request["id"]
     assert plain in records[0].read_text(encoding="utf-8")
+
+
+def test_page_prints_the_address_of_the_review_bar(shown, monkeypatch):
+    info = {"port": 1, "secret": "invented"}
+    monkeypatch.setattr(reviewserve, "find_running", lambda vault: info)
+    plain_session(shown)
+    code, out, err = invoke("tokens", "--page")
+    assert code == 0, err
+    review_id = json.loads(shown["delivered"][0].read_text(encoding="utf-8"))["id"]
+    assert last_line(out) == "page: %s http://127.0.0.1:1/r/%s/%s" % (
+        review_id, review_id, reviewserve.token_for(info["secret"], review_id))
 
 
 def test_page_goes_with_a_comparison(shown):

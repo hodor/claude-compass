@@ -49,7 +49,7 @@ Card rules, each with its reason:
 
 ## A page with nothing to decide
 
-A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line and returns: wait for nothing, and run no `--wait`. Leave the "You decide" box out of the record and the page, because no decision is asked. The bar shows only Close and the line "To read: nothing to answer". Only the browser shows such a page; any other editor gets `not shown`.
+A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line, `requested <id> <file> <address>`, and returns: give the human the address, wait for nothing, and run no `--wait`. `compass review --status` prints a `reading <id> <file> <address>` line for each such page that is still open. Leave the "You decide" box out of the record and the page, because no decision is asked. The bar shows only Close and the line "To read: nothing to answer". Only the browser shows such a page; any other editor gets `not shown`.
 
 ## Waiting for a send
 
