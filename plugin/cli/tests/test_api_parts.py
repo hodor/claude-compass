@@ -159,7 +159,48 @@ def test_writing_the_list_round_trips_and_is_stable(tree, tmp_path):
 def test_a_folder_with_nothing_gives_an_empty_list(tmp_path):
     manifest = parts.manifest_from_plugin(tmp_path, commands=[])
     assert manifest == {"skills": [], "agents": {}, "rules": [],
-                        "commands": []}
+                        "commands": [], "slash_commands": []}
+
+
+# ----- slash commands
+
+def test_the_shipped_list_names_every_slash_command_file():
+    """Adversarial where: a run without Compass removes the slash commands of
+    this list, so a shipped file missing from it stays in that run."""
+    shipped = sorted(
+        path.name for path in (PLUGIN / "templates" / "commands").glob("*.md"))
+    assert "tree.md" in shipped
+    assert parts.load_manifest().get("slash_commands") == shipped
+
+
+def test_the_list_takes_the_markdown_files_of_the_commands_folder(tree):
+    """Adversarial where: a name is listed with its `.md`, another file of the
+    folder is not a slash command, and a command of the CLI stays apart."""
+    folder = tree / "templates" / "commands"
+    folder.mkdir()
+    for name in ("sync.md", "draw.md", "notes.txt"):
+        (folder / name).write_text("x", encoding="utf-8")
+    manifest = parts.manifest_from_plugin(tree, commands=["guard"])
+    assert manifest.get("slash_commands") == ["draw.md", "sync.md"]
+    assert manifest["commands"] == ["guard"]
+
+
+@pytest.mark.parametrize("listed,present,differs", [
+    (["draw.md"], ["draw.md", "extra.md"], "extra.md"),
+    (["draw.md", "gone.md"], ["draw.md"], "gone.md")],
+    ids=["not-listed", "no-longer-ships"])
+def test_a_slash_command_that_differs_from_the_list_is_reported(
+        tree, listed, present, differs):
+    """Adversarial where: the check must compare this list too, in both
+    directions, or a new slash command ships unnoticed."""
+    folder = tree / "templates" / "commands"
+    folder.mkdir()
+    for name in present:
+        (folder / name).write_text("x", encoding="utf-8")
+    manifest = parts.manifest_from_plugin(tree, commands=[])
+    manifest["slash_commands"] = listed
+    problems = parts.check_manifest(manifest, tree, commands=[])
+    assert len(problems) == 1 and differs in problems[0], problems
 
 
 # ----- groups and the item

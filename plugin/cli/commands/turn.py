@@ -8,7 +8,10 @@
 Both read the hook's event on stdin and do nothing where the project has no
 review folder. `--hook` records `running`, `ended` or `closed` for the session
 (`reviewlib.write_turn`); at a prompt it also takes over the open reviews of a
-session that is gone and tells Claude of each answer nobody has taken. A turn
+session that is gone and tells Claude of each answer nobody has taken. The
+hooks of a tool call, a stop and a session end start only for a session with an
+`tmp/owners/<session>` mark in the vault (`reviewlib.mark_owner`), which a
+session gets when it owns a review and loses once it owns no open one. A turn
 that ends while a subagent, workflow or command of the session still runs in
 the background, other than a `compass review --wait`, is recorded as running.
 
@@ -86,10 +89,14 @@ def _record(directory, session, event):
         reviewlib.settle(directory, session)
     if name == "UserPromptSubmit":
         reviewlib.adopt_orphans(directory, session)
-        lines = [_build_take_line(path, request) for path, request in reviewlib.list_reviews_of(directory, session)
+        owned = reviewlib.list_reviews_of(directory, session)
+        reviewlib.mark_owner(directory, session, bool(owned))
+        lines = [_build_take_line(path, request) for path, request in owned
                  if not reviewlib.has_live_waiter(path) and any(reviewlib.count_pending_hand_on(path, request))]
         if lines:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": "\n".join(lines)}}))
+    if name in ("Stop", "SessionEnd") and not reviewlib.list_reviews_of(directory, session):
+        reviewlib.mark_owner(directory, session, False)
     return 0
 
 
@@ -143,12 +150,15 @@ def _wake(directory, session):
                 waiter.unlink()
 
 
-def run(args):
+def run(args, data=None):
+    """`compass turn` with the words `args`; `data` is the event already read
+    from stdin."""
     if "--hook" not in args:
         print(USAGE)
         return 0
     try:
-        event = json.loads(sys.stdin.buffer.read().decode("utf-8", errors="replace"))
+        data = sys.stdin.buffer.read() if data is None else data
+        event = json.loads(data.decode("utf-8", errors="replace"))
         session = event.get("session_id")
         start = os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd")
         directory = reviewlib.review_dir(vaultlib.find_vault_root(start))

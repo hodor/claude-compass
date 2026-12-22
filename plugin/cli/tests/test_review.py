@@ -266,7 +266,9 @@ class Request(ReviewProject):
         self.assertFalse(waiter.is_alive(), "the older waiter is still waiting")
         older_code, older_out, _ = holder["result"]
         self.assertEqual(older_code, 1)
-        self.assertRegex(older_out.splitlines()[-1], r"^withdrawn ")
+        # The two commands share `sys.stdout`, so the older one, which answers at once,
+        # may print into the capture of the newer.
+        self.assertRegex(older_out + out, r"(?m)^withdrawn ")
         self.assertEqual(sorted(r["id"] for r in reviewlib.pending(self.vault)), sorted([keep, "20991231T235959-ffffff"]))
 
     # Adversarial where: CLAUDE_PROJECT_DIR names another project, so the
