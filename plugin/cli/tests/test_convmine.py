@@ -38,7 +38,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,6 +50,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 
 def make_project(test_case):
@@ -64,7 +64,7 @@ def make_project(test_case):
     root = base / uuid.uuid4().hex
     project = root / "project"
     (project / ".compass").mkdir(parents=True)
-    test_case.addCleanup(shutil.rmtree, root, True)
+    test_case.addCleanup(tmplib.remove_tree, root)
     return root
 
 

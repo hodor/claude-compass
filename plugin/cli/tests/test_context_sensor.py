@@ -31,6 +31,7 @@ count, a path built with the platform separator, a shrunk file losing its
 identity, and a failure that exits non-zero or prints no JSON.
 """
 
+import io
 import json
 import os
 import shutil
@@ -38,12 +39,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
+from commands import loop  # noqa: E402
 
 COMPASS = os.path.join(CLI_DIR, "compass")
 REAL_PLUGIN = Path(CLI_DIR).parent
@@ -76,7 +80,7 @@ AGENT_FIELDS = {
 class ContextSensorCase(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         self.tmp = tmp
         self.project = tmp / "project"
         self.project.mkdir()
@@ -106,6 +110,18 @@ class ContextSensorCase(unittest.TestCase):
         return path
 
     def sense(self, *args):
+        """Run `loop sense-context <args>` in this process through the loop
+        command's dispatcher. Returns (exit code, parsed stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = loop.run([SUBCOMMAND, *args])
+        try:
+            reading = json.loads(out.getvalue())
+        except ValueError:
+            reading = None
+        return code, reading, err.getvalue()
+
+    def sense_process(self, *args):
         """Run `python compass loop sense-context <args>` as a real process.
         Returns (exit code, parsed stdout, stderr)."""
         env = dict(os.environ)
@@ -321,7 +337,7 @@ class ExitCodeTests(ContextSensorCase):
         ]
         for name, args in paths:
             with self.subTest(case=name):
-                code, reading, err = self.sense(*args)
+                code, reading, err = self.sense_process(*args)
                 self.assertEqual(code, 0, f"exit {code}: {err}")
                 self.assertIsInstance(reading, dict, "stdout is not one JSON object")
                 self.assertTrue({"valid", "value", "items"} <= set(reading), reading)

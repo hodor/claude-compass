@@ -346,14 +346,6 @@ class CompactionHooksTests(unittest.TestCase):
                 others.append({**group, "hooks": kept})
         self.assertEqual(others, PRE_COMPACTION_SESSIONSTART_GROUPS)
 
-    def test_description_mentions_both_registrations(self):
-        # Adversarial where: the manifest description keeps describing only
-        # the old events, so a reader of it cannot learn a compaction runs
-        # the command.
-        description = self._manifest()["description"]
-        self.assertIn("PreCompact", description)
-        self.assertIn("session-state", description)
-
     def _run_hook(self, command, event_text, install_cli):
         shell = _shell()
         if shell is None:

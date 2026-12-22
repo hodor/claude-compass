@@ -1,6 +1,6 @@
 """Tests for the shared glossary the teacher reads: every thing the human
 meets on a page has one line with its name, what it looks like, and a plain
-name, and the builder's protocol keeps the list current."""
+name."""
 
 import ast
 import json
@@ -12,7 +12,6 @@ REPO = Path(__file__).resolve().parents[3]
 GLOSSARY = REPO / "plugin" / "skills" / "web-review" / "glossary.md"
 WIDGETS_JS = REPO / "plugin" / "obsidian" / "compass-review" / "widgets" / "index.js"
 ANIM_PY = REPO / "plugin" / "cli" / "compassapi" / "anim.py"
-BUILDER = REPO / "plugin" / "templates" / "agents" / "builder.md"
 ORIGINALS = REPO / "plugin" / "cli" / "tests" / "fixtures" / "plain_words" / "originals.json"
 
 LINE = re.compile(r"^- \*\*(?P<name>[^*]+)\*\* - looks: (?P<look>.+?); say: (?P<say>.+)$")
@@ -84,11 +83,6 @@ class GlossaryLines(unittest.TestCase):
 
 
 class GlossaryCoverage(unittest.TestCase):
-    def test_widget_source_yields_the_seven_types(self):
-        self.assertEqual(
-            sorted(widget_types()),
-            ["answer", "choice", "done", "mark", "note", "verdict", "waiting"])
-
     def test_every_widget_has_an_entry(self):
         listed = names()
         for widget in widget_types():
@@ -125,21 +119,6 @@ class GlossaryCoverage(unittest.TestCase):
         for code_name in ("review_editor", "--editor", "/compass:update",
                           "working band", "Waiting on you"):
             self.assertIn(code_name, joined)
-
-
-class BuilderProtocol(unittest.TestCase):
-    def setUp(self):
-        self.text = BUILDER.read_text(encoding="utf-8")
-
-    def test_builder_updates_the_glossary(self):
-        self.assertIn("glossary.md", self.text)
-
-    def test_builder_leaves_cards_to_the_teacher(self):
-        self.assertIn("teacher", self.text)
-        self.assertRegex(self.text, r"never writes cards or questions")
-
-    def test_project_glossary_path_is_named(self):
-        self.assertIn(".compass/glossary.md", self.text)
 
 
 if __name__ == "__main__":

@@ -595,16 +595,16 @@ def test_probe_output_parses_on_utf8_and_on_cp437(encoding):
     """Adversarial where: on cp437 the unencodable candidates are written as
     `?` or raise, so the lines can no longer be told apart, or the exit code
     is not 0. Rows: a child process whose stdout is UTF-8 and one whose
-    stdout is cp437; each exits 0 with no traceback and prints seven
-    distinct barred lines; the cp437 text holds no `?` between a pair of
-    bars."""
+    stdout is cp437; each exits 0 with no traceback and prints one distinct
+    barred line per probe candidate; the cp437 text holds no `?` between a
+    pair of bars."""
     done = run_launcher(["icons", "probe"], encoding)
     err = done.stderr.decode("utf-8", "replace")
     assert done.returncode == 0, err
     assert "Traceback" not in err
     rows = barred(done.stdout.decode(encoding, "replace").replace("\r\n", "\n"))
-    assert len(rows) == 7
-    assert len({between for _, between in rows}) == 7
+    assert len(rows) == len(iconlib.PROBE_CANDIDATES)
+    assert len({between for _, between in rows}) == len(iconlib.PROBE_CANDIDATES)
     assert all("?" not in between for _, between in rows)
 
 

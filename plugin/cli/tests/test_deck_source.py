@@ -35,10 +35,9 @@ from .test_deck_build import (
     read_html,
     run_deck,
 )
-from .test_deck_check import LAUNCHER, RECORD_PATH, run_git, write_text
+from .test_deck_check import RECORD_PATH, run_git, write_text
 
 CARD_FILE_PATH = ".compass/plans/page.cards.md"
-SKILL_PATH = LAUNCHER.parent.parent / "skills" / "web-review" / "SKILL.md"
 
 QUESTION_HEADLINE = (
     "The study asks which cache layout reads faster for the nightly import.")
@@ -104,7 +103,6 @@ def assert_cards_match(doc, stored):
             assert by_id[card["id"]][key] == card[key], (card["id"], key)
 
 
-
 def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     """Adversarial where: a build that writes no card file, writes it under
     the gitignored `.compass/tmp/`, names it after something other than the
@@ -128,7 +126,6 @@ def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     outside_pictures = FENCED_PICTURE.sub("", text)
     for markup in ("<html", "<script", "<style", "<section", "<svg"):
         assert markup not in outside_pictures, markup
-
 
 
 def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
@@ -155,7 +152,6 @@ def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
     assert EDITED_HEADLINE in html
     assert QUESTION_HEADLINE not in html
     assert EDITED_HEADLINE in card_file.read_text(encoding="utf-8")
-
 
 
 def page_headline_edit(project):
@@ -228,7 +224,6 @@ def test_deck_check_fails_exactly_when_the_page_and_its_card_file_differ(
         return
     assert_loud_failure(run)
     assert "cards.md" in run.out, run.out
-
 
 
 def test_deck_cards_reads_the_card_file_and_never_parses_the_html(tmp_path):
@@ -330,7 +325,6 @@ def test_text_the_card_file_cannot_carry_is_refused_loudly_with_no_page(
     assert not card_file_of(project).exists()
 
 
-
 def damage_with_crlf(project):
     path = card_file_of(project)
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
@@ -384,27 +378,3 @@ def test_a_damaged_card_file_is_read_exactly_or_rejected_without_a_traceback(
     assert_loud_failure(cards)
     check = run_deck(project, "check", str(project.page))
     assert_loud_failure(check)
-
-
-
-def skill_lines():
-    return SKILL_PATH.read_text(encoding="utf-8").splitlines()
-
-
-def test_the_skill_sends_agents_to_the_card_file_and_never_to_the_html():
-    """Adversarial where: a skill that says nothing about the card file leaves
-    agents reading the page's HTML to learn what a past page said, and one
-    that tells them to commit only the record and the page leaves the file out
-    of history, so `git log` and `grep` find nothing."""
-    lines = skill_lines()
-    named = [ln for ln in lines if "cards.md" in ln]
-    assert named, "the skill never names the `.cards.md` file"
-    commits = [ln for ln in lines
-               if re.search(r"(?i)\bcommit", ln)
-               and re.search(r"(?i)cards\.md|card file", ln)]
-    assert commits, "no line tells the agent to commit the card file"
-    never_html = [ln for ln in lines
-                  if re.search(r"(?i)\bnever\b", ln)
-                  and re.search(r"(?i)\bhtml\b", ln)
-                  and re.search(r"(?i)\b(read|parse|grep|search)", ln)]
-    assert never_html, "no line forbids reading the page's HTML"

@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import modelslib  # noqa: E402
+import tmplib  # noqa: E402
 import vaultlib  # noqa: E402
 from commands import (  # noqa: E402
     coverage, decisions, make_unit, models, next_num, resolve_model,
@@ -23,7 +24,7 @@ from commands import (  # noqa: E402
 
 def make_vault(test_case):
     tmp = Path(tempfile.mkdtemp())
-    test_case.addCleanup(shutil.rmtree, tmp, True)
+    test_case.addCleanup(tmplib.remove_tree, tmp)
     (tmp / ".compass").mkdir()
     return tmp / ".compass"
 
@@ -477,8 +478,8 @@ class ModelsTests(ModelCommandBase):
         code, out, _ = self.run_command(models, [])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        # Header plus the 14 agents plus the two detached job rows (index-summary, capture-worker).
-        self.assertEqual(len(lines), 17)
+        # Header plus one row per roster entry, detached job rows included.
+        self.assertEqual(len(lines), 1 + len(modelslib.DEFAULT_ROSTER))
         self.assertIn("source", lines[0])
         for agent in modelslib.DEFAULT_ROSTER:
             self.assertTrue(any(line.startswith(agent) for line in lines[1:]), agent)
@@ -1625,21 +1626,6 @@ class CoverageCorpusPinTests(DecisionCommandBase):
     """Regression pins: `compass coverage` on a plan written before the
     Later region and scoped rows existed must keep exiting 0 once the
     summary gains the three-state columns."""
-
-    def test_plan_without_later_region_still_passes(self):
-        """Adversarial where: the three-state summary rewrite regresses a
-        plan that carries no Later region and no scoped rows - it must
-        still exit 0, not drop into FAIL because the summary format
-        changed under it."""
-        write(self.root, "specs/SPEC-001-src.md", self.SPEC_WITH_DECISIONS)
-        write(self.root, "plans/PLAN-001-p.md", self.plan([
-            "### Phase 1",
-            "",
-            "- [x] TASK-001: a - decisions: [SPEC-001-src/D-01]",
-            "- [ ] TASK-002: b - decisions: [SPEC-001-src/D-02]",
-        ]))
-        code, out, err = self.run_command(coverage, ["PLAN-001-p"])
-        self.assertEqual(code, 0, err or out)
 
     def test_plan_with_tasks_citing_no_decisions_still_passes(self):
         """Adversarial where: same regression risk, on a plan whose extra

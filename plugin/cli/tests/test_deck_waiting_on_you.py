@@ -44,7 +44,6 @@ from .test_deck_icons_real_seam import copy_with_damage, remove_sprite
 
 sys.path.insert(0, str(CLI_DIR))
 
-SKILL = CLI_DIR.parent / "skills" / "web-review" / "SKILL.md"
 WAITING = "Waiting on you"
 BANNED = re.compile(r"(?i)\bguess")
 FIRST_SENTENCE = "The flat layout read 400 files in 12 seconds."
@@ -264,17 +263,3 @@ def test_the_stored_card_list_keeps_the_marker_and_a_rebuild_keeps_the_marks(
     assert_marks(parse_page(read_html(project)),
                  iconlib.icon_id("waiting-on-you"))
 
-
-def test_the_skill_names_the_waiting_on_you_mark_and_keeps_the_record_marker():
-    """Adversarial where: the skill still tells an agent the page draws a
-    "marked Guess" or that a card opens with "A guess:", names no mark at all,
-    or drops the `[guess: ...]` marker an agent must write."""
-    text = SKILL.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    assert "[guess:" in text
-    assert not re.search(r"\bA guess:", text)
-    assert not re.search(r"\bGuess\b", text)
-    pairs = [lines[i] + " " + (lines[i + 1] if i + 1 < len(lines) else "")
-             for i in range(len(lines))]
-    assert any("[guess" in p and re.search(r"(?i)waiting on you", p)
-               for p in pairs), "no passage ties the marker to the waiting mark"

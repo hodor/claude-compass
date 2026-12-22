@@ -354,24 +354,34 @@ class TestFoldOnOddLedgers(unittest.TestCase):
         """Adversarial where: a hand-edited ledger row whose run_id, outcome
         or item is a list or number parses as JSON but makes fold raise
         TypeError (unhashable value or str/int comparison), taking the gate
-        down on a file the reader promised never to be fatal on."""
+        down on a file the reader promised never to be fatal on, or counts the
+        wrong-typed row instead of skipping it."""
+        # (name, ledger, expected wip, expected held items, skipped row indexes)
         rows = [
             (
                 "list run_id on a review",
                 [run("a", "helpful", "x"), {"type": "review", "run_id": ["a"]}],
+                1, ["x"], [1],
             ),
-            ("list outcome", [run("a", ["helpful"], "x")]),
-            ("list run_id on a run", [run(["a"], "helpful", "x")]),
+            ("list outcome", [run("a", ["helpful"], "x")], 0, [], [0]),
+            ("list run_id on a run", [run(["a"], "helpful", "x")], 0, [], [0]),
             (
                 "mixed item types",
                 [run("a", "helpful", 7), run("b", "helpful", "x")],
+                2, [7, "x"], [],
             ),
-            ("list item", [run("a", "helpful", ["x"]), run("b", "neutral", "y")]),
+            (
+                "list item",
+                [run("a", "helpful", ["x"]), run("b", "neutral", "y")],
+                1, ["y"], [0],
+            ),
         ]
-        for name, ledger in rows:
+        for name, ledger, wip, held, skipped in rows:
             with self.subTest(name=name):
                 counters = looplib.fold(ledger)
-                self.assertIn("wip", counters)
+                self.assertEqual(counters["wip"], wip)
+                self.assertEqual(counters["held_items"], held)
+                self.assertEqual([r["index"] for r in counters["skipped_rows"]], skipped)
 
 
 class TestLockFiles(LoopDirTestCase):
@@ -404,7 +414,9 @@ class TestLockFiles(LoopDirTestCase):
         looplib.acquire_lock(self.lock_path, 523, NOW - 10**7)
         os.utime(self.lock_path, (NOW - 10**7, NOW - 10**7))
         self.assertFalse(looplib.is_stale(self.lock_path, 0, NOW))
+        self.assertFalse(looplib.is_stale(self.lock_path, 0.001, NOW))
         self.assertFalse(looplib.is_stale(self.lock_path, 523, NOW + 10**7))
+        self.assertFalse(looplib.is_stale(self.lock_path, 523))
 
     def test_recover_with_a_live_lock_refuses_and_changes_nothing(self):
         """Adversarial where: recover meets a held lock and either crashes

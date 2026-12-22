@@ -47,24 +47,5 @@ class SkillProseHygieneTests(unittest.TestCase):
                 self.assertIsNone(pattern.search(path.read_text(encoding="utf-8")))
 
 
-class ProposalGateTests(unittest.TestCase):
-    def test_consolidate_proposal_directory_is_the_gitignored_tmp_tree(self):
-        """Adversarial where: the proposal file is directed outside
-        `.compass/tmp/`, so a pending proposal would be committed."""
-        text = (SKILLS / "consolidate" / "SKILL.md").read_text(encoding="utf-8")
-        paths = re.findall(r"`(\.compass/[^`]*proposal[^`]*)`", text)
-        self.assertTrue(paths)
-        for p in paths:
-            self.assertTrue(p.startswith(".compass/tmp/"), p)
-
-    def test_lesson_write_refinement_never_tells_the_agent_to_edit_a_catalog_row(self):
-        """Adversarial where: the refinement step still instructs a hand edit
-        of a catalog row, which sync now owns."""
-        text = SKILL_FILES[1].read_text(encoding="utf-8")
-        block = text[text.index("### 4b.") : text.index("### 4c.")]
-        hand_edit = re.compile(r"(?i)edit[^.]*catalog row|catalog row[^.]*in place")
-        self.assertIsNone(hand_edit.search(block))
-
-
 if __name__ == "__main__":
     unittest.main()

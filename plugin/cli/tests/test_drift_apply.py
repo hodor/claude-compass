@@ -34,7 +34,6 @@ import contextlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +43,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 DOC = ".compass/specs/s.md"
 INDEX = ".compass/index.md"
@@ -87,7 +87,7 @@ def commit(repo, message, *paths, at=None):
 
 def new_repo(case, autocrlf="false"):
     repo = Path(tempfile.mkdtemp())
-    case.addCleanup(shutil.rmtree, repo, True)
+    case.addCleanup(tmplib.remove_tree, repo)
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.invalid")

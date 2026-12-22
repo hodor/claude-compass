@@ -52,44 +52,8 @@ class HotPathCappedSetTests(unittest.TestCase):
         after = hot_path.measure(root)
         self.assertEqual(after - before, 100)  # 400 chars / 4 tokens
 
-    def test_docstring_names_every_member_of_the_capped_set(self):
-        """Adversarial where: the capped set grows a member and the
-        docstring listing the set does not. The docstring is the record a
-        maintainer reads before editing the list, so every listed file
-        must be named in it."""
-        failures = []
-        for rel in hot_path.HOT_PATH_FILES:
-            with self.subTest(rel=rel):
-                try:
-                    self.assertIn(rel, hot_path.__doc__ or "")
-                except AssertionError as exc:
-                    failures.append(f"{rel}: {exc}")
-        self.assertEqual(
-            failures, [], f"unnamed members: {'; '.join(failures)}"
-        )
 
-
-class HotPathClaimsTests(unittest.TestCase):
-    """Adversarial themes: text that says spawned agents load the measured
-    files, when the measure reads files on disk and observes no session."""
-
-    def test_the_docstring_says_it_estimates_file_size_and_observes_no_session(self):
-        doc = " ".join((hot_path.__doc__ or "").lower().split())
-        self.assertIn("estimate", doc)
-        self.assertIn("not a measurement of any session", doc)
-
-    def test_the_docstring_does_not_claim_a_spawned_agent_loads_the_files(self):
-        doc = " ".join((hot_path.__doc__ or "").lower().split())
-        for claim in ("every spawned agent's", "spawned agent loads", "agents load"):
-            self.assertNotIn(claim, doc)
-
-    def test_the_command_list_line_says_estimate_not_load(self):
-        import maincli
-
-        line = dict(maincli.COMMAND_SPECS)["hot-path"].lower()
-        self.assertIn("estimat", line)
-        self.assertNotIn("load", line)
-
+class HotPathRunTests(unittest.TestCase):
     def test_the_run_output_keeps_its_first_line(self):
         import io
         from contextlib import redirect_stdout

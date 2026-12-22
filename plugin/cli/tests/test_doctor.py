@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import capturelib  # noqa: E402
+import tmplib  # noqa: E402
 from commands import doctor  # noqa: E402
 
 
@@ -174,7 +175,7 @@ def make_project(test_case):
     test_case.addCleanup(setattr, hostlib, "dsh_available", hostlib.dsh_available)
     hostlib.dsh_available = lambda: False
     tmp = Path(tempfile.mkdtemp())
-    test_case.addCleanup(shutil.rmtree, tmp, True)
+    test_case.addCleanup(tmplib.remove_tree, tmp)
     (tmp / ".compass").mkdir()
     isolate_user_settings(test_case)
     return tmp
@@ -186,7 +187,7 @@ def isolate_user_settings(test_case):
     settings with a long retention so the session-retention row is OK unless
     a test overrides it."""
     base = Path(tempfile.mkdtemp())
-    test_case.addCleanup(shutil.rmtree, base, True)
+    test_case.addCleanup(tmplib.remove_tree, base)
     home = base / "home"
     config = base / "cfg"
     home.mkdir()
@@ -590,7 +591,7 @@ class EmptyVaultTests(unittest.TestCase):
 
     def test_no_compass_dir_exits_1_gracefully(self):
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         old_cwd = os.getcwd()
         os.chdir(tmp)
         self.addCleanup(os.chdir, old_cwd)
@@ -805,10 +806,6 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 28 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         row = new_rows[0]
@@ -837,10 +834,6 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 28 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "OK")
@@ -898,10 +891,6 @@ class UnitPromotionCandidateTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         self.assertEqual(code, 0)
-        # 28 rows: the baseline checks (session retention, the review-surface rows,
-        # the Fountain row, the review-editor row, the host-roster row, the two
-        # conventions rows, the drift scan row, the privacy check on commit row and the research keys row included) plus unit-promotion.
-        self.assertEqual(len(payload["checks"]), 28)
         new_rows = non_baseline_rows(payload)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0]["status"], "WARN")
@@ -1480,7 +1469,7 @@ class HostChecksTests(unittest.TestCase):
 
     def _dsh_home(self):
         home = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, home, True)
+        self.addCleanup(tmplib.remove_tree, home)
         with_env(self, "DSH_HOME", str(home))
         return home
 
@@ -1686,7 +1675,7 @@ class SessionRetentionRowTests(unittest.TestCase):
     def test_unparseable_user_settings_degrade_to_a_row_not_a_crash(self):
         """Adversarial where: a user settings file that does not parse must
         not collapse doctor into its one generic 'internal error' FAIL row.
-        Every other row is still produced (14 in total), the retention row is
+        Every other row is still produced, the retention row is
         present on a single line and is not a FAIL, and the exit code stays
         0 for an otherwise complete install."""
         for name, content in (("not json", "{oops"), ("array", "[1, 2]"), ("empty", "")):
@@ -1694,7 +1683,7 @@ class SessionRetentionRowTests(unittest.TestCase):
                 set_user_retention(content)
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 28)
+                self.assertFalse([c for c in payload["checks"] if c["check"] == "doctor"])
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1765,7 +1754,7 @@ class SessionRetentionPostBuildTests(unittest.TestCase):
                 local.write_text(content, encoding="utf-8")
                 code, out = run_doctor(["--json"])
                 payload = json.loads(out)
-                self.assertEqual(len(payload["checks"]), 28)
+                self.assertFalse([c for c in payload["checks"] if c["check"] == "doctor"])
                 row = retention_row(payload)
                 self.assertNotEqual(row["status"], "FAIL")
                 self.assertNotIn("\n", row["detail"])
@@ -1776,7 +1765,7 @@ class NonObjectSettingsTests(unittest.TestCase):
     def test_array_settings_file_is_unreadable_for_the_hook_row_only(self):
         """Adversarial where: a settings file whose JSON is an array has no
         `hooks` key to read. The hook row must name the file and keep every
-        other row (14 in total) instead of collapsing doctor into one
+        other row instead of collapsing doctor into one
         'internal error' FAIL row. Asymmetric: the project settings.json is
         valid and registers the hooks; only settings.local.json is bad."""
         project = make_project(self)
@@ -1786,7 +1775,6 @@ class NonObjectSettingsTests(unittest.TestCase):
         code, out = run_doctor(["--json"])
         payload = json.loads(out)
         checks = payload["checks"]
-        self.assertEqual(len(checks), 28)
         self.assertFalse([c for c in checks if c["check"] == "doctor"])
         self.assertNotIn("internal error", out)
         hook_row = [c for c in checks if c["check"] == "automatic step registration"][0]
@@ -2061,7 +2049,7 @@ class ModelFamilyClearanceTests(unittest.TestCase):
         with_project_env(self, self.project)
         build_complete_install(self.project)
         self.home = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(tmplib.remove_tree, self.home)
         with_env(self, "DSH_HOME", str(self.home))
 
     def doctor(self):

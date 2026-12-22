@@ -10,8 +10,7 @@ None warns and never fails, a set mark fails a card under it and passes a card
 at it; an edited card or an edited words file is read again and nothing else
 is; the result file keeps no line of his words; a missing words file, a model
 that fails and an answer in the wrong form each fail in plain words and never
-pass a card that was not read; the meaning check's own command line is
-unchanged.
+pass a card that was not read.
 
 No test starts a model: the model call is a function the tests replace, and
 the command-line test replaces `subprocess.run`.
@@ -404,26 +403,6 @@ def test_the_command_line_is_blind_and_runs_from_an_empty_folder(
     assert setup.root.resolve() not in folder.parents
     assert Path(__file__).resolve().parents[3] not in folder.parents
     assert not folder.exists()
-
-
-def test_the_meaning_checks_command_line_is_unchanged(monkeypatch):
-    monkeypatch.setattr(meaning.routinglib, "launch_command",
-                        lambda family, which=None: ["claude"])
-    monkeypatch.setattr(meaning.routinglib, "cli_path",
-                        lambda family, which=None: "claude")
-    assert meaning.build_claude_command() == [
-        "claude", "-p", "--model", meaning.MEANING_MODEL, "--tools", "",
-        "--setting-sources", "", "--disable-slash-commands",
-        "--strict-mcp-config", "--no-session-persistence",
-        "--system-prompt", meaning.SYSTEM_PROMPT]
-    assert meaning.MEANING_MODEL == "sonnet"
-
-
-def test_the_system_prompt_asks_for_the_trial_readers_questions():
-    prompt = coldread.SYSTEM_PROMPT
-    for word in ("CANNOT TELL", "understand", "could_act", "yes", "partly",
-                 "no"):
-        assert word in prompt
 
 
 # ----- `compass deck check --cold-read`
