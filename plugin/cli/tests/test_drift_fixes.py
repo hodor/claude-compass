@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import driftlib  # noqa: E402
 import maincli  # noqa: E402
-from commands import drift  # noqa: E402
+from commands import drift, validate  # noqa: E402
 
 DRIFT_DIR = ".compass/archive/drift"
 LOG = f"{DRIFT_DIR}/log.jsonl"
@@ -436,6 +436,200 @@ class ForeignPathTests(unittest.TestCase):
         commit(repo, "later")
         record = only(driftlib.scan_refs(repo, repo / ".compass"))
         self.assertEqual(record["class"], "unchanged")
+
+
+def typed_doc(doc_type, cite, git_commit=None):
+    head = ["---", 'title: "d"', f"type: {doc_type}", "status: draft",
+            'summary: "s"']
+    if git_commit:
+        head.append(f'git_commit: "{git_commit}"')
+    return head + ["---", "", cite]
+
+
+class RecordOfItsDateTests(unittest.TestCase):
+    def changed_repo(self, rel, lines):
+        """A repo whose document `rel` cites `src/a.py:3`, a line changed
+        after the document was committed."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, rel, lines)
+        commit_at(repo, "doc and code", 100)
+        edited = source("A")
+        edited[2] = "A3 edited"
+        write(repo, "src/a.py", edited)
+        commit_at(repo, "edit", 200)
+        return repo
+
+    def klass(self, repo, rel):
+        found = [r for r in driftlib.scan_refs(repo, repo / ".compass")
+                 if r["file"] == rel]
+        return only(found)["class"]
+
+    def test_research_document_is_a_record_of_its_date(self):
+        """Adversarial where: a research note that quoted code correctly on
+        its day is reported as an open finding once the code moves on."""
+        rel = ".compass/specs/r.md"
+        repo = self.changed_repo(rel, typed_doc("research", "See `src/a.py:3`."))
+        self.assertEqual(self.klass(repo, rel), "record")
+
+    def test_handoff_and_review_types_are_records(self):
+        """Adversarial where: only `research` is recognised among the record
+        types."""
+        for kind in ("handoff", "review"):
+            with self.subTest(kind=kind):
+                rel = f".compass/specs/{kind}.md"
+                repo = self.changed_repo(rel, typed_doc(kind, "See `src/a.py:3`."))
+                self.assertEqual(self.klass(repo, rel), "record")
+
+    def test_documents_under_research_and_handoffs_folders_are_records(self):
+        """Adversarial where: the folder rule is applied to the first path
+        segment only, or only to `research/`."""
+        for rel in (".compass/research/topic/r.md", ".compass/handoffs/h.md",
+                    ".compass/unit/research/r.md"):
+            with self.subTest(rel=rel):
+                repo = self.changed_repo(rel, typed_doc("spec", "See `src/a.py:3`."))
+                self.assertEqual(self.klass(repo, rel), "record")
+
+    def test_living_documents_are_still_checked_against_today(self):
+        """Adversarial where: the record rule widens to every document, so a
+        plan or spec citing moved code goes unreported."""
+        for kind in ("spec", "plan", "decision"):
+            with self.subTest(kind=kind):
+                rel = f".compass/specs/{kind}.md"
+                repo = self.changed_repo(rel, typed_doc(kind, "See `src/a.py:3`."))
+                self.assertEqual(self.klass(repo, rel), "changed")
+
+    def test_a_folder_named_like_a_record_folder_only_by_prefix_is_living(self):
+        """Adversarial where: the folder test is a substring match."""
+        rel = ".compass/researchers/r.md"
+        repo = self.changed_repo(rel, typed_doc("spec", "See `src/a.py:3`."))
+        self.assertEqual(self.klass(repo, rel), "changed")
+
+    def test_record_document_is_judged_at_its_git_commit_even_when_older(self):
+        """Adversarial where: the written-at commit of a record is dropped
+        when it is older than the base, so code that changed between the two
+        reads as the record's own drift."""
+        project, vault = nested_vault(self)
+        write(project, "src/a.py", source("A"))
+        old = commit_at(project, "add", 100)
+        edited = source("A")
+        edited[2] = "A3 edited"
+        write(project, "src/a.py", edited)
+        commit_at(project, "edit", 200)
+        write(vault, "research/r.md", typed_doc("research", "See `src/a.py:3`.", old[:10]))
+        commit_at(vault, "doc", 300)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], old)
+        self.assertEqual(record["class"], "record")
+
+    def test_unchanged_citation_in_a_record_stays_unchanged(self):
+        """Adversarial where: every citation of a record is relabelled."""
+        rel = ".compass/research/r.md"
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, rel, typed_doc("research", "See `src/a.py:3`."))
+        commit_at(repo, "doc and code", 100)
+        self.assertEqual(self.klass(repo, rel), "unchanged")
+
+    def test_apply_leaves_a_record_document_alone(self):
+        """Adversarial where: `--apply` rewrites a shifted reference inside a
+        record, falsifying what the document said on its date."""
+        rel = ".compass/research/r.md"
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, rel, typed_doc("research", "See `src/a.py:5`."))
+        commit_at(repo, "doc and code", 100)
+        write(repo, "src/a.py", ["new top"] + source("A"))
+        commit_at(repo, "shift", 200)
+        before = (Path(repo) / rel).read_bytes()
+        run_drift(repo, "--apply")
+        self.assertEqual((Path(repo) / rel).read_bytes(), before)
+
+
+class RecordBucketTests(unittest.TestCase):
+    def mixed_repo(self):
+        """One open finding (a spec) and one record (a research note), both
+        citing code edited after they were written."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, ".compass/specs/s.md", typed_doc("spec", "See `src/a.py:3`."))
+        write(repo, ".compass/research/r.md", typed_doc("research", "See `src/a.py:4`."))
+        commit_at(repo, "docs and code", 100)
+        edited = source("A")
+        edited[2], edited[3] = "A3 edited", "A4 edited"
+        write(repo, "src/a.py", edited)
+        commit_at(repo, "edit", 200)
+        return repo
+
+    def rows(self, repo):
+        return [json.loads(line) for line in
+                (Path(repo) / LOG).read_text("utf-8").splitlines() if line.strip()]
+
+    def test_records_get_their_own_section_and_are_not_counted_as_findings(self):
+        """Adversarial where: the record bucket is folded into the findings
+        table or its count."""
+        repo = self.mixed_repo()
+        code, out, _err = run_drift(repo, "--print")
+        self.assertEqual(code, 0)
+        self.assertIn("## Counts (1 findings)", out)
+        self.assertIn("- record of its date: 1", out)
+        self.assertIn("## Record of its date (1)", out)
+        findings, _sep, dated = out.partition("## Record of its date")
+        self.assertIn(".compass/specs/s.md", findings)
+        self.assertNotIn(".compass/research/r.md", findings)
+        self.assertIn(".compass/research/r.md", dated)
+
+    def test_log_row_counts_only_open_findings_and_names_the_records(self):
+        """Adversarial where: the log row sums the record bucket into the
+        counts that `compass validate` reads."""
+        repo = self.mixed_repo()
+        run_drift(repo)
+        row = self.rows(repo)[-1]
+        self.assertEqual(sum(row["counts"].values()), 1)
+        self.assertEqual(row["record"], 1)
+        path = Path(repo) / DRIFT_DIR / row["report"]
+        report = path.read_text("utf-8")
+        self.assertEqual(len(drift._report_keys(str(path))), 1)
+        self.assertIn("Record of its date", report)
+
+    def test_only_records_write_no_report_and_clear_the_validate_warning(self):
+        """Adversarial where: a vault whose only drift is in records keeps a
+        `drift_open` warning alive."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, ".compass/research/r.md", typed_doc("research", "See `src/a.py:3`."))
+        commit_at(repo, "doc and code", 100)
+        edited = source("A")
+        edited[2] = "A3 edited"
+        write(repo, "src/a.py", edited)
+        commit_at(repo, "edit", 200)
+        code, out, _err = run_drift(repo)
+        self.assertEqual(code, 0)
+        self.assertIn("clean", out)
+        self.assertEqual(self.rows(repo)[-1]["report"], "clean")
+        self.assertEqual(self.rows(repo)[-1]["record"], 1)
+        self.assertEqual(list((Path(repo) / DRIFT_DIR).glob("DRIFT-*.md")), [])
+        _errors, warnings = validate.check_vault(repo / ".compass")
+        self.assertEqual([w for w in warnings if w.startswith("drift_open")], [])
+
+    def test_validate_warning_counts_open_findings_only(self):
+        """Adversarial where: the validate warning reads two findings when one
+        is open and one is a record."""
+        repo = self.mixed_repo()
+        run_drift(repo)
+        _errors, warnings = validate.check_vault(repo / ".compass")
+        found = [w for w in warnings if w.startswith("drift_open")]
+        self.assertEqual(len(found), 1)
+        self.assertIn("1 finding(s)", found[0])
+
+    def test_an_identical_record_set_does_not_defeat_the_report_dedupe(self):
+        """Adversarial where: the record table is read back as findings, so a
+        rerun with the same open findings writes a second report."""
+        repo = self.mixed_repo()
+        run_drift(repo)
+        run_drift(repo)
+        self.assertEqual(len(list((Path(repo) / DRIFT_DIR).glob("DRIFT-*.md"))), 1)
+        self.assertTrue(self.rows(repo)[-1].get("same"))
 
 
 if __name__ == "__main__":

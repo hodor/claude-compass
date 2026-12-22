@@ -12,7 +12,11 @@ the commit that added the citing document), diffs the cited path from that
 base to HEAD, and reports how the range fared: unchanged, changed-elsewhere,
 shifted, changed, moved, missing, unclassifiable or malformed. A cited path
 that exists nowhere in the repository's history, at base, at HEAD or in the
-working tree belongs to another project and is `foreign`.
+working tree belongs to another project and is `foreign`. A citation in a
+record of its date (a research, review or handoff document, by `type` or by a
+`research/` or `handoffs/` folder) is judged at the commit the document was
+written at, its frontmatter `git_commit` or else its base; a citation whose
+code changed since then is `record`.
 
 A citing document is asked about in the repository that holds it, which is
 the project's or a vault repository nested in the project. A base commit found
@@ -51,8 +55,11 @@ import vaultlib
 
 CLASSES = (
     "unchanged", "changed-elsewhere", "shifted", "changed",
-    "moved", "missing", "unclassifiable", "malformed", "foreign",
+    "moved", "missing", "unclassifiable", "malformed", "foreign", "record",
 )
+RECORD_TYPES = ("research", "review", "handoff")
+RECORD_FOLDERS = ("research", "handoffs")
+DATED_FROM = ("shifted", "changed", "moved", "missing")
 INDEX_CLASSES = ("index-drift", "no-summary", "unresolved-link", "ambiguous-link")
 CATALOG_CLASSES = ("catalog-drift", "missing")
 CATALOG_FIELDS = ("status", "category", "area", "tags", "score", "summary",
@@ -119,6 +126,9 @@ def scan_refs(repo_root, vault_dir, base_from="blame"):
             for ref in refs
         ]
         _mark_foreign(repo, refs, records, head, blobs)
+        for record in records:
+            if record["class"] in DATED_FROM and docs[record["file"]]["record"]:
+                record["class"] = "record"
     finally:
         blobs.close()
     records.sort(key=lambda rec: (rec["file"], rec["line"], rec["ref_start"]))
@@ -312,9 +322,19 @@ def _git_commit_of(data):
     return None
 
 
+def _is_record_document(vault_dir, path, data):
+    """True for a research, review or handoff document: by frontmatter `type`
+    or by sitting under a `research/` or `handoffs/` folder of the vault."""
+    if data.get("type") in RECORD_TYPES:
+        return True
+    parts = Path(os.path.relpath(path, vault_dir)).parts[:-1]
+    return any(part in RECORD_FOLDERS for part in parts)
+
+
 def _collect_refs(repo, vault_dir, tops):
     """`(refs, docs)`: every code reference under `vault_dir` and, per citing
-    document, the commit its frontmatter names."""
+    document, the commit its frontmatter names and whether it is a record of
+    its date."""
     refs, docs = [], {}
     for path in _vault_documents(vault_dir):
         try:
@@ -326,7 +346,8 @@ def _collect_refs(repo, vault_dir, tops):
         found = _document_refs(rel, text, tops)
         if found:
             data, _error = vaultlib.parse_frontmatter_text(text)
-            docs[rel] = {"git_commit": _git_commit_of(data)}
+            docs[rel] = {"git_commit": _git_commit_of(data),
+                         "record": _is_record_document(vault_dir, path, data)}
             refs.extend(found)
     return refs, docs
 
@@ -443,18 +464,21 @@ def _is_ancestor(repo, older, newer, cache):
 
 def _prefer_written_commits(repo, docs, bases):
     """Replace, in `bases`, the base of each citing line of a document whose
-    frontmatter `git_commit` resolves to a project commit later than that
-    base: the document was written against the named commit. Returns the set
-    of `(document, line)` keys replaced."""
+    frontmatter `git_commit` resolves to a project commit: always for a
+    record of its date, which is read at the commit it was written at, and
+    for any other document when the named commit is later than the base.
+    Returns the set of `(document, line)` keys replaced."""
     resolved, ancestry, pinned = {}, {}, set()
     for key, base in list(bases.items()):
-        sha = (docs.get(key[0]) or {}).get("git_commit")
+        info = docs.get(key[0]) or {}
+        sha = info.get("git_commit")
         if sha is None:
             continue
         if sha not in resolved:
             resolved[sha] = _rev_parse(repo, sha)
         full = resolved[sha]
-        if full is not None and _is_ancestor(repo, base, full, ancestry):
+        if full is not None and (
+                info["record"] or _is_ancestor(repo, base, full, ancestry)):
             bases[key] = full
             pinned.add(key)
     return pinned

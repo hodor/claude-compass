@@ -5,7 +5,13 @@ Three scans run against the vault of the current project (`driftlib`): code
 references (`path:N`) against git history, index lines against the `summary`
 of the document each links, and lesson-catalog rows against their lesson
 files. Every record the scans return is a finding except the classes
-`unchanged` and `changed-elsewhere`.
+`unchanged`, `changed-elsewhere` and `foreign` (a cited path of another
+project). A citation in a research, review or handoff document is read at the
+commit the document was written at; one whose code changed since is class
+`record`, a record of its date. Records are listed under their own
+`## Record of its date` heading and in the log row's `record` count, and are not
+open findings: they are absent from `counts`, from the finding total and from
+the `compass validate` warning.
 
 A run with findings writes `.compass/archive/drift/DRIFT-<UTC>.md`: a count
 per class followed by one table row per finding (citing file, line, base
@@ -84,6 +90,7 @@ COMPASS_SCRIPT = Path(__file__).resolve().parent.parent / "compass"
 KEY_COLUMNS = ("Class", "File", "Line", "Cites")
 CLEAN = "clean"
 NOT_FINDINGS = ("unchanged", "changed-elsewhere", "foreign")
+RECORD = "record"
 CLASS_ORDER = (
     "shifted", "changed", "moved", "missing", "unclassifiable", "malformed",
     "index-drift", "no-summary", "unresolved-link", "ambiguous-link",
@@ -182,6 +189,8 @@ def _report_keys(path):
     index = {name: n for n, name in enumerate(COLUMNS)}
     keys = set()
     for line in lines[lines.index("## Findings") + 4:]:
+        if line.startswith("## "):
+            break
         if not line.startswith("| "):
             continue
         cells = [c[1:-1] if len(c) >= 2 else c
@@ -318,9 +327,27 @@ def _skipped_section(skipped):
     return lines
 
 
-def render_report(findings, counts, head, stamp, applied=(), skipped=()):
+def _record_section(dated):
+    lines = [
+        "",
+        f"## Record of its date ({len(dated)})",
+        "",
+        "Citations in research, review and handoff documents whose code changed "
+        "after the document was written. They are not open findings.",
+        "",
+        "| " + " | ".join(COLUMNS) + " |",
+        "|" + "---|" * len(COLUMNS),
+    ]
+    for row in dated:
+        lines.append("| " + " | ".join(_cell(row[c]) for c in COLUMNS) + " |")
+    return lines
+
+
+def render_report(findings, counts, head, stamp, applied=(), skipped=(),
+                  dated=()):
     """The report text: a count per class, the applied rewrites and skipped
-    documents of an `--apply` run, then one table row per finding."""
+    documents of an `--apply` run, one table row per finding, then the
+    citations that are records of their date."""
     short = head[:7] if head else "no commit"
     lines = [
         f"# Drift report {stamp}",
@@ -331,6 +358,8 @@ def render_report(findings, counts, head, stamp, applied=(), skipped=()):
         "",
     ]
     lines += [f"- {name}: {n}" for name, n in counts.items()]
+    if dated:
+        lines.append(f"- record of its date: {len(dated)}")
     if applied:
         lines += _applied_section(applied)
     if skipped:
@@ -344,6 +373,8 @@ def render_report(findings, counts, head, stamp, applied=(), skipped=()):
     ]
     for row in findings:
         lines.append("| " + " | ".join(_cell(row[c]) for c in COLUMNS) + " |")
+    if dated:
+        lines += _record_section(dated)
     return "\n".join(lines) + "\n"
 
 
@@ -552,14 +583,15 @@ def _run_scan(args):
         applied, skipped = driftlib.apply_fixes(repo, records)
         done = {id(item["record"]) for item in applied}
         records = [r for r in records if id(r) not in done]
-    findings = [_finding(r) for r in records]
+    dated = [_finding(r) for r in records if r["class"] == RECORD]
+    findings = [_finding(r) for r in records if r["class"] != RECORD]
     counts = count_classes(findings)
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%d %H:%M:%S")
-    text = render_report(findings, counts, head, stamp, applied, skipped)
+    text = render_report(findings, counts, head, stamp, applied, skipped, dated)
 
     if print_only:
-        sys.stdout.write(text if findings else f"compass drift: {CLEAN}\n")
+        sys.stdout.write(text if findings or dated else f"compass drift: {CLEAN}\n")
         return 0
     folder = drift_folder(vault)
     same = False
@@ -573,6 +605,8 @@ def _run_scan(args):
         "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "head": head,
         "counts": counts, "report": report,
     }
+    if dated:
+        row["record"] = len(dated)
     if same:
         row["same"] = True
     if apply:
@@ -585,5 +619,6 @@ def _run_scan(args):
             f"compass drift: {len(findings)} finding(s){extra}, report "
             f"{'/'.join(DRIFT_DIR)}/{report}\n")
     else:
-        sys.stdout.write(f"compass drift: {CLEAN}\n")
+        extra = f", {len(dated)} in records of their date" if dated else ""
+        sys.stdout.write(f"compass drift: {CLEAN}{extra}\n")
     return 0
