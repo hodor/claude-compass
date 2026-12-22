@@ -5041,7 +5041,7 @@ event_look("send.stale_done_ignored", "Old done ignored",
            "lid smirk down grey check@tr", "nod")
 event_look("send.agent_stopped", "Compass stopped",
            "cross frown down red pause@tr", "shake")
-event_look("send.agent_hands_off", "Handed on",
+event_look("send.agent_hands_off", "Passed on",
            "wink smirk ll amber link@tl", "swing")
 event_look("send.agent_returns", "Back",
            "wide smile wl green play@tl", "hop")

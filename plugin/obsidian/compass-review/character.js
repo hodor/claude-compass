@@ -1464,7 +1464,7 @@
       "event_send_agent_done": {"kind": "event", "name": "Finished round", "loop": false, "still": 2, "steps": [["p111", 0, 160], ["p112", 0, 200], ["p112", 0, 700]], "settle": "state_send_done"},
       "event_send_stale_done_ignored": {"kind": "event", "name": "Old done ignored", "loop": false, "still": 1, "steps": [["p113", 0, 180], ["p114", 0, 700]], "settle": "state_send_saved_waiting"},
       "event_send_agent_stopped": {"kind": "event", "name": "Compass stopped", "loop": false, "still": 4, "steps": [["p115", 0, 80], ["p116", 0, 80], ["p115", 0, 80], ["p116", 0, 80], ["p117", 0, 700]], "settle": "state_send_stopped"},
-      "event_send_agent_hands_off": {"kind": "event", "name": "Handed on", "loop": false, "still": 4, "steps": [["p118", 0, 150], ["p118", 45, 150], ["p118", 315, 150], ["p118", 30, 150], ["p118", 0, 700]], "settle": "state_send_handed_off"},
+      "event_send_agent_hands_off": {"kind": "event", "name": "Passed on", "loop": false, "still": 4, "steps": [["p118", 0, 150], ["p118", 45, 150], ["p118", 315, 150], ["p118", 30, 150], ["p118", 0, 700]], "settle": "state_send_handed_off"},
       "event_send_agent_returns": {"kind": "event", "name": "Back", "loop": false, "still": 2, "steps": [["p119", 0, 160], ["p120", 0, 200], ["p120", 0, 700]], "settle": "state_send_working"},
       "event_send_tour_starts": {"kind": "event", "name": "Tour starts", "loop": false, "still": 4, "steps": [["p121", 0, 150], ["p121", 45, 150], ["p121", 315, 150], ["p121", 30, 150], ["p121", 0, 700]], "settle": "state_send_touring"},
       "event_send_tour_ends": {"kind": "event", "name": "Tour ends", "loop": false, "still": 1, "steps": [["p122", 0, 180], ["p123", 0, 700]], "settle": "state_send_done"},
