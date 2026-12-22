@@ -471,9 +471,9 @@ class HiddenBar(unittest.TestCase):
         add = {"reset": False, "add": [["b", "Beta"], ["a", "Alpha"]], "remove": []}
         drop = {"reset": False, "add": [], "remove": ["b"]}
         quiet, added, dropped = self.run_bar([{"run": 6}, {"waiting": add}, {"waiting": drop}], hidden=True)
-        self.assertEqual(added["links"], [["/r/abc/tok?go=b", "Beta"], ["/r/abc/tok?go=a", "Alpha"]])
+        self.assertEqual(added["links"], [["/r/abc/tok?go=b#first-question", "Beta"], ["/r/abc/tok?go=a#first-question", "Alpha"]])
         self.assertEqual(added["title"], "(2 waiting) Review")
-        self.assertEqual(dropped["links"], [["/r/abc/tok?go=a", "Alpha"]])
+        self.assertEqual(dropped["links"], [["/r/abc/tok?go=a#first-question", "Alpha"]])
         self.assertEqual(dropped["title"], "(1 waiting) Review")
         self.assertEqual(dropped["fetches"], quiet["fetches"])
 
@@ -503,7 +503,7 @@ class HiddenBar(unittest.TestCase):
         then = {"reset": False, "count": 3, "remove": ["3"], "add": [["2", "B"], ["4", "D"], ["1", "A"]]}
         _, _, shown = self.run_bar([{"run": 6}, {"waiting": first}, {"waiting": then}], pushed=True)
         self.assertEqual([address for address, _ in shown["links"]],
-                         ["/r/abc/tok?go=2", "/r/abc/tok?go=4", "/r/abc/tok?go=1"])
+                         ["/r/abc/tok?go=2#first-question", "/r/abc/tok?go=4#first-question", "/r/abc/tok?go=1#first-question"])
 
 
 class Paging(Served):

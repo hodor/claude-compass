@@ -83,7 +83,7 @@ class Markup(unittest.TestCase):
         """Adversarial where: the entries come out sorted again, the title is
         not the link text, or the url is not the link target."""
         page = build_bar(waiting=[TWO, ONE])
-        self.assertEqual(read_links(page), [(TWO["url"], TWO["title"]), (ONE["url"], ONE["title"])])
+        self.assertEqual(read_links(page), [(TWO["url"] + "#first-question", TWO["title"]), (ONE["url"] + "#first-question", ONE["title"])])
         self.assertIn('data-count="2"', find_list(page).group(1))
         self.assertNotIn("hidden", find_list(page).group(1))
 
@@ -225,8 +225,8 @@ class Served(Waiting):
         self.rid = c
         status, _, text = self.bar()
         self.assertEqual(status, 200)
-        self.assertEqual(read_links(text), [(f"/r/{c}/{self.token(c)}?go={b}", "Spec question"),
-                                       (f"/r/{c}/{self.token(c)}?go={a}", "Plan question")])
+        self.assertEqual(read_links(text), [(f"/r/{c}/{self.token(c)}?go={b}#first-question", "Spec question"),
+                                       (f"/r/{c}/{self.token(c)}?go={a}#first-question", "Plan question")])
         self.assertTrue(read_tab_title(text).startswith(f"(3 waiting) {self.vault.resolve().parent.name} - "))
         project = self.vault.resolve().parent
         for local in (str(project), project.as_posix(), str(self.vault), self.vault.as_posix()):
@@ -257,7 +257,7 @@ class Served(Waiting):
         two = self.send(str(self.plan), str(self.spec2), "--title", "Two documents")["id"]
         self.rid = self.send(str(self.doc), "--title", "Spec question")["id"]
         self.assertEqual(self.verdict(0, "approved", rid=two), 200)
-        link = (f"/r/{self.rid}/{self.token(self.rid)}?go={two}", "Two documents")
+        link = (f"/r/{self.rid}/{self.token(self.rid)}?go={two}#first-question", "Two documents")
         self.assertEqual(read_links(self.bar()[2]), [link])
         self.assertEqual(self.verdict(1, "approved", rid=two), 200)
         self.assertEqual(read_links(self.bar()[2]), [])
@@ -284,7 +284,7 @@ class Served(Waiting):
         self.assertEqual(self.verdict(0, "approved", rid=a), 200)
         self.assertEqual([t for _, t in read_links(self.bar()[2])], ["Spec question"])
         fresh = self.send(str(self.page), "--title", "Page question")["id"]
-        self.assertIn(f"/r/{c}/{self.token(c)}?go={fresh}", [u for u, _ in read_links(self.bar()[2])])
+        self.assertIn(f"/r/{c}/{self.token(c)}?go={fresh}#first-question", [u for u, _ in read_links(self.bar()[2])])
 
     def test_a_closed_review_still_lists_the_ones_that_wait(self):
         """Adversarial where: the list is dropped from a finished bar, so a
