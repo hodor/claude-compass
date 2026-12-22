@@ -116,6 +116,25 @@ class ServedStateProject(StateFiles, ServeProject):
 
 
 class FileStates(StateProject):
+    # answer
+
+    def test_reads_answer_idle(self):
+        rid = self.start()
+        self.see(rid)
+        self.assertEqual(self.part(rid, "answer"), "idle")
+
+    def test_reads_answer_saved_waiting(self):
+        rid = self.start()
+        self.see(rid)
+        self.answer_whole(rid)
+        self.assertEqual(self.part(rid, "answer"), "saved_waiting")
+
+    def test_reads_answer_taken(self):
+        rid = self.start()
+        self.see(rid)
+        reviewlib.marker_of(self.answer_whole(rid)).write_bytes(b"")
+        self.assertEqual(self.part(rid, "answer"), "taken")
+
     # lifecycle
 
     def test_reads_lifecycle_requested(self):
@@ -378,7 +397,7 @@ class FileStates(StateProject):
         rid = self.start()
         self.save_send(rid)
         state = self.state(rid)
-        for name in ("lifecycle", "send", "next"):
+        for name in ("lifecycle", "send", "answer", "next"):
             self.assertIn(state["parts"][name], machine["parts"][name]["states"])
         for entry in state["parts"]["verdict"]:
             self.assertIn(entry["state"], machine["parts"]["verdict"]["states"])

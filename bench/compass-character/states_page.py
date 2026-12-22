@@ -59,7 +59,7 @@ GROUPS = (
     ("send", "Sending", ("send",)),
     ("agent-tab", "Agent and tabs", ("agent", "tab")),
     ("connection-page", "Connection and page", ("connection", "page")),
-    ("verdict-next", "Answers and next", ("verdict", "next")),
+    ("verdict-next", "Answers and next", ("answer", "verdict", "next")),
 )
 
 EYES_PLAIN = {
@@ -392,7 +392,8 @@ def figure(art, look_id, x, y, size):
 PART_SHORT = {"lifecycle": "The review", "send": "Send round",
               "agent": "The agent", "connection": "Connection",
               "page": "The page", "tab": "Browser tabs",
-              "verdict": "One answer", "next": "Next version"}
+              "verdict": "One answer", "next": "Next version",
+              "answer": "Your answer"}
 STYLE = ("<style>.cn-still{display:none}@media (prefers-reduced-motion:"
          "reduce){.cn-live{display:none}.cn-still{display:inline}}</style>")
 

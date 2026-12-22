@@ -43,6 +43,11 @@
 //                      (boot passes the page's CompassWidgets)
 //   host.ackFinished  true when the host keeps the page drawn after the review finished: the layer then posts
 //                      { type: "finished-seen" } once the finished words are closed
+//   options.answer     the state of the human's answer when the page loads: "idle", "saved_waiting" (an answer is
+//                      written and Compass has not taken it) or "taken" (Compass took it and is acting)
+//   options.answers    how many answer files the review holds
+//   options.machine    the review state list (machine.js, boot passes the page's CompassMachine): the layer
+//                      reads the look and the words of the states it shows from it
 //   options.character  the character module (character.js; boot passes the page's CompassCharacter): the
 //                      layer draws the character in the look of the review's state and gives it its words
 //
@@ -100,6 +105,12 @@
 // { type: "finished" } sent to an open page, draws "Review finished", switches Send, the
 // Note / Good / Bad modes, the thread controls and the answer fields off, and posts nothing
 // more. The notes stay drawn and readable.
+//
+// The state the character shows beyond those looks: a finished review ("Review finished"), a page
+// that is about to reload, an answer saved and not taken, an answer taken and being acted on. Each
+// takes the base look and the message of its state in the review state list. The host messages
+// { type: "answer-state", state, answers? } and { type: "page-state", state: "reloading" } move them;
+// a done status that does not count the newest answer is ignored.
 //
 // The character: working while Compass works, done once Compass reports done, waiting at every
 // other moment the review is open, since then the review waits on the reader. Each change of look
@@ -975,10 +986,13 @@
     return out + (cut ? "..." : "");
   }
 
+  const ANSWER_STATES = ["idle", "saved_waiting", "taken"];
+
   function validStatus(raw) {
     if (!isObject(raw) || (raw.state !== "working" && raw.state !== "done")) return null;
-    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null };
+    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null, afterAnswers: null };
     if (Number.isInteger(raw.after_send) && raw.after_send >= 0) out.afterSend = raw.after_send;
+    if (Number.isInteger(raw.after_answers) && raw.after_answers >= 0) out.afterAnswers = raw.after_answers;
     if (Number.isInteger(raw.step) && Number.isInteger(raw.of) && raw.step >= 1 && raw.of >= raw.step) {
       out.step = raw.step;
       out.of = raw.of;
@@ -1095,6 +1109,11 @@
     let disposed = false;
     let finished = options.finished === true;
     let character = null;
+    let answerState = ANSWER_STATES.includes(options.answer) ? options.answer : "idle";
+    let answerCount = Number.isInteger(options.answers) && options.answers > 0 ? options.answers : 0;
+    let pageReloading = false;
+    let shownKey = null;
+    const machineApi = options.machine === undefined ? (typeof CompassMachine !== "undefined" ? CompassMachine : null) : options.machine;
     let spoken = null;
     let finishedSaid = false;
     const dismissed = new Set();
@@ -2108,8 +2127,34 @@
       openNote(n, true);
     }
 
+    function answerOpen() {
+      return !finished && answerState !== "idle";
+    }
+
+    // The state the character shows for the review's own condition, or null when the send round and
+    // the status decide.
+    function shownState() {
+      if (finished) return "lifecycle.closed";
+      if (pageReloading) return "page.reloading";
+      if (answerState === "saved_waiting") return "answer.saved_waiting";
+      if (answerState === "taken") return "answer.taken";
+      return null;
+    }
+
+    // `{ look, words }` of the state `key`: its base look and message in the state list.
+    function faceOf(key) {
+      const table = machineApi && machineApi.MACHINE;
+      const state = table && table.states.find((s) => `${s.part}.${s.id}` === key);
+      if (state) {
+        const base = table.looks && table.looks[state.look] ? table.looks[state.look].base : null;
+        return { look: ["working", "done", "waiting"].includes(base) ? base : "working", words: state.message };
+      }
+      return key === "lifecycle.closed" ? { look: "done", words: "Review finished" } : null;
+    }
+
     function characterLook() {
-      if (finished) return "done";
+      const face = faceOf(shownState());
+      if (face) return face.look;
       if (sendPending) return "working";
       if (!status) return "waiting";
       return status.state === "working" ? "working" : "done";
@@ -2173,6 +2218,7 @@
     }
 
     function speakRoundEnd() {
+      if (answerOpen()) return;
       const words = doneWords();
       if (words === spoken) return;
       spoken = words;
@@ -2201,22 +2247,38 @@
       return ["Got it:" + (parts.length ? ` ${parts.join(", ")}.` : ""), ...chosen].join(" ");
     }
 
+    // Says the words of the state shown when it changes; leaving one hides its words.
+    function sayShownState() {
+      const key = shownState();
+      if (key === shownKey) return;
+      const left = shownKey;
+      shownKey = key;
+      const face = faceOf(key);
+      if (face) speak(face.words);
+      else if (left !== null) character.dismiss();
+    }
+
     function renderStatus() {
       sendBtn.disabled = finished || busy();
-      if (character) character.setLook(characterLook());
+      if (character) {
+        character.setLook(characterLook());
+        sayShownState();
+      }
       if (status && status.state === "working" && !finished) {
         if (!bandEl.parentNode) layerEl.appendChild(bandEl);
       } else bandEl.remove();
       if (finished) statusEl.setAttribute("data-finished", "true");
       else statusEl.removeAttribute("data-finished");
-      if (!status) {
+      const answering = answerOpen() ? faceOf(shownState()) : null;
+      if (!status && !answering) {
         statusEl.hidden = true;
         statusEl.textContent = "";
         statusEl.removeAttribute("data-state");
         return;
       }
       let text;
-      if (status.state === "done") text = "Compass is done: ready for your review";
+      if (answering) text = answering.words;
+      else if (status.state === "done") text = "Compass is done: ready for your review";
       else {
         text = "Compass is working";
         if (status.text) text += `: ${status.text}`;
@@ -2224,10 +2286,11 @@
       }
       const mark = el("span", "cn-status-mark");
       mark.setAttribute("aria-hidden", "true");
-      const markIcon = iconFor(status.state === "done" ? "ready" : "current");
+      const settled = !answering && status.state === "done";
+      const markIcon = iconFor(settled ? "ready" : "current");
       if (markIcon) mark.appendChild(markIcon);
       statusEl.replaceChildren(mark, el("span", "cn-status-words", text));
-      statusEl.setAttribute("data-state", status.state);
+      statusEl.setAttribute("data-state", settled ? "done" : "working");
       statusEl.hidden = false;
     }
 
@@ -3033,6 +3096,21 @@
       renderStatus();
     }
 
+    function receiveAnswerState(message) {
+      if (finished || !ANSWER_STATES.includes(message.state)) return;
+      if (message.local === true) {
+        if (answerState !== "idle") return;
+      } else if (Number.isInteger(message.answers) && message.answers >= 0) answerCount = message.answers;
+      const before = answerState;
+      answerState = message.state;
+      if (before === answerState) return;
+      renderStatus();
+      if (answerState === "idle" && status && status.state === "done") {
+        spoken = null;
+        speakRoundEnd();
+      }
+    }
+
     function receive(message) {
       if (!isObject(message)) return;
       if (message.type === "finished") {
@@ -3057,8 +3135,10 @@
         else {
           const next = validStatus(message.status);
           if (!next) return;
-          // A done written before the latest send belongs to an earlier round.
+          // A done written before the latest send belongs to an earlier round, and one written before the
+          // newest answer was handed on does not answer it.
           if (next.state === "done" && next.afterSend !== null && next.afterSend < sends) return;
+          if (next.state === "done" && next.afterAnswers !== null && next.afterAnswers < answerCount) return;
           status = next;
           if (next.state === "done") sendPending = false;
         }
@@ -3075,6 +3155,12 @@
         numberSteps();
         startTourIfReady();
         if (status && status.state === "done" && !finished) speakRoundEnd();
+      } else if (message.type === "answer-state") {
+        receiveAnswerState(message);
+      } else if (message.type === "page-state") {
+        if (message.state !== "reloading" || finished || pageReloading) return;
+        pageReloading = true;
+        renderStatus();
       } else if (message.type === "send-failed") {
         if (finished || !sendPending || message.n !== sends) return;
         sendPending = false;
@@ -3258,6 +3344,9 @@
       seenRound: state.seen_round || 0,
       position: state.document,
       finished: state.finished === true,
+      answer: state.answer,
+      answers: state.answers,
+      machine: typeof CompassMachine !== "undefined" ? CompassMachine : null,
       widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
       character: window.CompassCharacter || null,
     });

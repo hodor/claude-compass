@@ -247,6 +247,9 @@ PATHS = {
     ("send", "working"): [ReviewWorld.send, ReviewWorld.take, lambda w: w.progress("working")],
     ("send", "done"): [ReviewWorld.send, ReviewWorld.take, lambda w: w.progress("done")],
     ("send", "stranded"): [ReviewWorld.send, ReviewWorld.cancel],
+    ("answer", "idle"): [],
+    ("answer", "saved_waiting"): [ReviewWorld.claim, lambda w: w.answer(0, "approved")],
+    ("answer", "taken"): [ReviewWorld.claim, lambda w: w.answer(0, "approved"), ReviewWorld.hand_on],
     ("verdict", "unanswered"): [],
     ("verdict", "approved"): [lambda w: w.answer(0, "approved")],
     ("verdict", "changes"): [lambda w: w.answer(0, "changes", "rework it")],
@@ -364,6 +367,10 @@ DRIVERS = {
     "changes_pressed": Driver(lambda w: w.answer(0, "changes", "rework it")),
     "same_answer_again": Driver(_then(lambda w: None, lambda w: w.answer(0, "approved"))),
     "finish_approves": Driver(lambda w: w.finish()),
+    "answer_written": Driver(lambda w: w.answer(1, "approved")),
+    "waiter_takes_answer": Driver(lambda w: w.hand_on()),
+    "agent_done_with_answer": Driver(lambda w: w.progress("done")),
+    "answer_ends_with_review": Driver(lambda w: w.finish()),
     "answer_refused_working": Driver(_answer_while_working),
     "changes_pending": Driver(lambda w: w.answer(0, "changes", "rework it")),
     "next_exists": Driver(lambda w: w.newer()),
@@ -474,7 +481,7 @@ class TableModel:
         self.machine = machine
         self.events = {event["id"]: event for event in machine["events"]}
         self.states = {(state["part"], state["id"]): state for state in machine["states"]}
-        self.parts = {name: machine["parts"][name]["initial"] for name in ("lifecycle", "send", "next")}
+        self.parts = {name: machine["parts"][name]["initial"] for name in ("lifecycle", "send", "answer", "next")}
         self.verdicts = [machine["parts"]["verdict"]["initial"]] * documents
         self.holes = set(holes)
         self.reached = set()
@@ -532,7 +539,7 @@ class TableModel:
         return any(part in FILE_PARTS for part in self.machine["actions"][action]["parts"])
 
     def expected_parts(self):
-        return {"lifecycle": self.parts["lifecycle"], "send": self.parts["send"],
+        return {"lifecycle": self.parts["lifecycle"], "send": self.parts["send"], "answer": self.parts["answer"],
                 "verdict": list(self.verdicts), "next": self.parts["next"]}
 
 
@@ -578,6 +585,7 @@ def make_machine(gap_pairs, holes, documents=2):
             self.world = ReviewWorld(documents)
             self.model = TableModel(machine, documents, holes)
             self.calls = 0
+            self.untaken = 0
 
         def teardown(self):
             type(self).reached |= self.model.reached
@@ -601,6 +609,12 @@ def make_machine(gap_pairs, holes, documents=2):
         def strand(self):
             if self.model.send in OUTSTANDING_SENDS:
                 self.model.fire("send_stranded")
+            self.end_answers()
+
+        def end_answers(self):
+            """A review that ended holds no answer waiting on Compass."""
+            if self.model.parts["answer"] != "idle":
+                self.model.fire("answer_ends_with_review")
 
         def pick(self, action, choice):
             eligible = [i for i, v in enumerate(self.model.verdicts)
@@ -628,7 +642,10 @@ def make_machine(gap_pairs, holes, documents=2):
             elif model.lifecycle == "all_answered":
                 model.fire("answer_revised")
             self.settle_next()
+            if model.parts["answer"] != "saved_waiting":
+                model.fire("answer_written")
             self.world.answer(document, word, "rework it" if word == "changes" else "")
+            self.untaken += 1
 
         @precondition(lambda self: self.model.lifecycle == "requested" and can(self.model, "page_claims"))
         @rule()
@@ -683,12 +700,18 @@ def make_machine(gap_pairs, holes, documents=2):
         def report_done(self):
             self.calls += 1
             self.model.fire("agent_done")
+            if self.model.parts["answer"] == "taken":
+                self.model.fire("agent_done_with_answer")
             self.world.progress("done")
 
         @precondition(lambda self: self.model.lifecycle != "withdrawn")
         @rule()
         def hand_on(self):
             self.calls += 1
+            if self.model.parts["answer"] == "saved_waiting":
+                self.untaken -= 1
+                if self.untaken == 0:
+                    self.model.fire("waiter_takes_answer")
             self.world.hand_on()
 
         @precondition(lambda self: self.settled() and self.model.lifecycle in OPEN_LIFECYCLES
@@ -701,6 +724,7 @@ def make_machine(gap_pairs, holes, documents=2):
                 if verdict != "approved":
                     model.fire("finish_approves", document)
             self.settle_next()
+            self.end_answers()
             self.world.finish()
 
         @precondition(lambda self: self.settled() and self.model.lifecycle == "all_answered"
@@ -756,8 +780,8 @@ def make_machine(gap_pairs, holes, documents=2):
             model = self.model
             parts = state["parts"]
             assert all(entry["moved"] is False for entry in parts["verdict"]), "a document was read as moved"
-            read = {"lifecycle": parts["lifecycle"], "send": parts["send"], "verdict": verdict_states(parts),
-                    "next": parts["next"]}
+            read = {"lifecycle": parts["lifecycle"], "send": parts["send"], "answer": parts["answer"],
+                    "verdict": verdict_states(parts), "next": parts["next"]}
             assert read == model.expected_parts()
             assert state["allowed"] == model.allowed()
             assert sorted(state["refused"]) == sorted(a for a in model.machine["actions"]

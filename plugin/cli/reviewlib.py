@@ -107,7 +107,8 @@ handed on after it closes, by the next waiter.
 - `<id>.progress.json`, Compass's status of the whole review, written whole by
   `compass review --progress` for a review with no notes file, such as one
   answered with changes whose next version is being prepared: `{"state":
-  "working"|"done", "text", "step", "of", "after_send"}`, as in `status` below.
+  "working"|"done", "text", "step", "of", "after_send", "after_answers"}`, as in `status`
+  below.
   A review with notes files holds the status in each of them instead, and a
   status there outranks this file.
 
@@ -138,9 +139,10 @@ handed on after it closes, by the next waiter.
   note; `drafts` maps each note id to the text typed in that note and not
   yet sent, so a page that loads again gives every note its words back, and
   `draft` and `draft_note` name the one typed last. `status` is null or `{"state": "working"|"done", "text", "step",
-  "of", "after_send"}`, `step` and `of` being integers or null and
+  "of", "after_send", "after_answers"}`, `step` and `of` being integers or null,
   `after_send` the number of the newest send taken when the status was
-  written. `tour` is the list of this document's `{"note"?, "card"?, "text"}`
+  written and `after_answers` the number of answer and revision files handed on
+  (their `.taken` markers exist) when it was written. `tour` is the list of this document's `{"note"?, "card"?, "text"}`
   steps, each naming a note, a card of the document's page, or both, and
   holding one or two sentences; `tour_plan` lists, for each step of the whole
   review's tour in order, the position of the document that holds it, so a
@@ -1826,7 +1828,7 @@ def _has_notes(files):
 def set_progress(request_path, state, text, step=None, of=None):
     """Store Compass's status in every notes file of the review; a review with
     no notes file yet takes it, in `<id>.progress.json`, only once a document
-    holds the verdict `changes`."""
+    holds the verdict `changes` or any document is answered."""
     if state not in PROGRESS_STATES:
         raise NotesError(f"the state is one of {', '.join(PROGRESS_STATES)}, got {state!r}")
     if (step is None) != (of is None) or any(v is not None and v < 1 for v in (step, of)):
@@ -1834,7 +1836,7 @@ def set_progress(request_path, state, text, step=None, of=None):
     files = notes_files(request_path)
     if not files:
         request = read_json(request_path)
-        if request is None or not changed_positions(request_path, request):
+        if request is None or not current_verdicts(request_path, request):
             raise NotesError("this review has no notes file yet")
     elif state == "done" and is_revision(request_path) and _has_notes(files) and not any(
             (read_notes(path) or {}).get("tour_stored") is True for _, path in files):
@@ -1842,7 +1844,10 @@ def set_progress(request_path, state, text, step=None, of=None):
             "this review revises a document an earlier review listed, and no tour is stored for it: write one tour "
             "step for each change, naming what changed and why, add a step saying what stayed the same, "
             "then store it with `compass review --tour <id> <steps.json>` before reporting done")
-    status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path)}
+    request = read_json(request_path)
+    handed = _taken_answers(request_path, request) if request is not None else 0
+    status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path),
+              "after_answers": handed}
     if files:
         _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
     else:
@@ -2606,7 +2611,7 @@ def load_machine(path=None):
 ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
 WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")
 OPEN_ROUND_SENDS = ("taken", "working")
-FILE_PARTS = ("lifecycle", "send", "verdict", "next")
+FILE_PARTS = ("lifecycle", "send", "answer", "verdict", "next")
 LIVE_PARTS = ("agent", "connection", "page", "tab")
 
 
@@ -2647,14 +2652,18 @@ def _lifecycle(request_path, request, now, exact):
 
 
 def _statuses(request_path):
-    """`[(notes path, status)]` for each notes file of the review that holds a
-    status object."""
+    """`[(path, status)]` for each notes file of the review that holds a status
+    object, and for `<id>.progress.json` when it is whole."""
     found = []
     for _, path in notes_files(request_path):
         body = read_notes(path)
         status = body.get("status") if body else None
         if isinstance(status, dict):
             found.append((path, status))
+    progress = progress_path(request_path)
+    status = read_json(progress)
+    if isinstance(status, dict):
+        found.append((progress, status))
     return found
 
 
@@ -2702,6 +2711,49 @@ def _send_state(request_path, lifecycle):
     if round_open:
         return "working" if after("working", handed) else "taken"
     return "saved_waiting" if works else "done"
+
+
+def _taken_answers(request_path, request):
+    """How many answer and revision files of the review a waiter handed on."""
+    return sum(1 for path in _answer_files(request_path, request) if marker_of(path).exists())
+
+
+def _status_covers_answers(path, status, total, newest_marker):
+    """Whether the `done` status read from `path` was written after every one of
+    the `total` answer files was handed on: its `after_answers` is `total` or
+    more; a status without the field counts when its file is no older than the
+    newest marker."""
+    if status.get("state") != "done":
+        return False
+    seen = status.get("after_answers")
+    if isinstance(seen, int) and not isinstance(seen, bool):
+        return seen >= total
+    try:
+        return Path(path).stat().st_mtime_ns >= newest_marker
+    except OSError:
+        return False
+
+
+def _answer_state(request_path, request, lifecycle):
+    """The answer state of a review read from its files: `idle` with no answer
+    file, once the review has ended, or once a `done` status covers every
+    answer; `saved_waiting` while an answer or revision file has no `.taken`
+    marker; `taken` when every one has its marker and no `done` status covers
+    them."""
+    if request is None or lifecycle in ENDED_LIFECYCLES:
+        return "idle"
+    files = _answer_files(request_path, request)
+    if not files:
+        return "idle"
+    markers = [marker_of(path) for path in files]
+    if not all(marker.exists() for marker in markers):
+        return "saved_waiting"
+    try:
+        newest = max(marker.stat().st_mtime_ns for marker in markers)
+    except OSError:
+        return "taken"
+    covered = any(_status_covers_answers(path, status, len(files), newest) for path, status in _statuses(request_path))
+    return "idle" if covered else "taken"
 
 
 def _verdict_states(request_path, request):
@@ -2783,7 +2835,7 @@ def review_state(request_path, request=None, now=None, only=None, exact=True):
     the files beside it: `{"id", "parts", "live"}` and, when every file part is
     read, `"allowed"`, `"refused"` and `"undecided"`.
 
-    `parts` maps `lifecycle`, `send` and `next` to a state of the table in
+    `parts` maps `lifecycle`, `send`, `answer` and `next` to a state of the table in
     `machine.js` and `verdict` to one `{"index", "file", "state", "moved"}` per
     listed document. `live` maps each part only a running service, page or agent
     holds (`agent`, `connection`, `page`, `tab`) to `unknown`. `allowed` lists
@@ -2804,6 +2856,8 @@ def review_state(request_path, request=None, now=None, only=None, exact=True):
             parts[name] = lifecycle
         elif name == "send":
             parts[name] = _send_state(request_path, lifecycle)
+        elif name == "answer":
+            parts[name] = _answer_state(request_path, request, lifecycle)
         elif name == "verdict":
             parts[name] = _verdict_states(request_path, request) if request is not None else []
         elif name == "next":

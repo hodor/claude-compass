@@ -4916,6 +4916,13 @@ state_look("send.touring", "Touring",
 state_look("send.stranded", "Left unanswered",
            "lookl o shrug amber ques@tr h=180")
 
+state_look("answer.idle", "No answer waits",
+           "shut flat out grey none")
+state_look("answer.saved_waiting", "Answer saved",
+           "wide smile cheeks amber disk@tl h=270", "sway")
+state_look("answer.taken", "Answer taken",
+           "dot smile ll blue dots@tl", "slow")
+
 state_look("agent.listening", "Listening",
            "dot smile wl green signal@tr", "wobble")
 state_look("agent.not_listening", "Not listening",
@@ -5042,6 +5049,15 @@ event_look("send.send_refused_nothing", "Nothing to send",
            "dot flat shrug white excl@tr", "nod")
 event_look("send.reload_keeps_send", "Reload kept it",
            "wink o cheeks green disk@tl", "blink")
+
+event_look("answer.answer_written", "Answer written",
+           "star smile shrug white mail@tl h=45", "nod")
+event_look("answer.waiter_takes_answer", "Answer taken up",
+           "star smile lr green play@tr", "hop")
+event_look("answer.agent_done_with_answer", "Answer done",
+           "wide smile wl white check@tc", "hop")
+event_look("answer.answer_ends_with_review", "Answer dropped",
+           "lid flat shrug amber stop@tr h=270", "nod")
 
 event_look("agent.wait_started", "Wait started",
            "star grin ll green signal@tl", "hop")
