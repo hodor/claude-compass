@@ -25,6 +25,9 @@
 //
 // The answer of a question (not of a marked guess) and the choice between options always offer
 // Other, recorded as `other`, which the text field explains.
+//
+// A choice whose markup holds data-sync="yes" plays its videos in step: they carry no controls of
+// their own, and one play, pause and seek control drives them all.
 
 (function (root, factory) {
   const builtIns = factory();
@@ -300,7 +303,7 @@
     };
   }
 
-  function optionBody(doc, option) {
+  function optionBody(doc, option, synced) {
     const label = typeof option.label === "string" ? option.label : "";
     const body = make(doc, "div", "cw-body");
     const media = make(doc, "div", "cw-media");
@@ -309,7 +312,10 @@
       medium.setAttribute("src", String(option.src || ""));
       if (option.kind === "picture") medium.setAttribute("alt", label);
       else {
-        medium.setAttribute("controls", "");
+        if (synced) {
+          medium.setAttribute("preload", "auto");
+          medium.setAttribute("playsinline", "");
+        } else medium.setAttribute("controls", "");
         medium.setAttribute("aria-label", label);
       }
       media.setAttribute("class", "cw-media cw-media-visual");
@@ -332,6 +338,117 @@
     return { shown: usable.filter((option) => option !== listed).concat(other), listedAs: listed ? listed.id : null };
   }
 
+  // How far in seconds a video may run from the leading one before it is moved back to it.
+  const DRIFT = 0.1;
+  // How near its end in seconds a video counts as finished.
+  const END = 0.05;
+
+  const lengthOf = (video) => (Number.isFinite(video.duration) ? video.duration : 0);
+  const heldTo = (video, at) => (lengthOf(video) ? Math.min(at, lengthOf(video)) : at);
+  const finished = (video, at) => lengthOf(video) > 0 && at >= lengthOf(video) - END;
+  const clock = (seconds) => Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+
+  // One play, pause and seek control for the videos given to attach(). The longest video leads:
+  // its timeupdate events move the others back to it, so nothing runs while the videos are paused.
+  function syncedPlayer(doc) {
+    const bar = make(doc, "div", "cw-sync");
+    const play = make(doc, "button", "cw-play", "Play");
+    play.setAttribute("type", "button");
+    const seek = make(doc, "input", "cw-seek");
+    seek.setAttribute("type", "range");
+    seek.setAttribute("min", "0");
+    seek.setAttribute("max", "0");
+    seek.setAttribute("step", "any");
+    seek.setAttribute("aria-label", "Seek all videos");
+    const time = make(doc, "span", "cw-time");
+    for (const part of [play, seek, time]) bar.appendChild(part);
+    let videos = [];
+    let playing = false;
+
+    const leader = () => videos.reduce((best, v) => (lengthOf(v) > lengthOf(best) ? v : best), videos[0]);
+
+    function paint() {
+      const lead = leader();
+      if (!lead) return;
+      const at = lead.currentTime || 0;
+      play.textContent = playing ? "Pause" : "Play";
+      seek.setAttribute("max", String(lengthOf(lead)));
+      seek.value = String(at);
+      time.textContent = clock(at) + " / " + clock(lengthOf(lead));
+    }
+
+    function moveAll(at, tolerance, but) {
+      for (const v of videos) {
+        const target = heldTo(v, at);
+        if (v !== but && Math.abs(v.currentTime - target) > tolerance) v.currentTime = target;
+      }
+    }
+
+    function halt() {
+      playing = false;
+      for (const v of videos) v.pause();
+      const lead = leader();
+      if (lead) moveAll(lead.currentTime, 0, lead);
+      paint();
+    }
+
+    // play() on an ended video starts it from the beginning, so an ended one is left alone.
+    function start(video, at) {
+      if (video.ended || finished(video, at)) return;
+      const started = video.play();
+      // A pause cuts a pending start short; any other refusal stops every video.
+      if (started && started.catch) started.catch((e) => { if (!e || e.name !== "AbortError") halt(); });
+    }
+
+    play.addEventListener("click", () => {
+      if (playing) return halt();
+      const lead = leader();
+      if (!lead) return;
+      if (finished(lead, lead.currentTime)) moveAll(0, 0);
+      else moveAll(lead.currentTime, 0, lead);
+      playing = true;
+      for (const v of videos) start(v, lead.currentTime);
+      paint();
+    });
+
+    seek.addEventListener("input", () => {
+      moveAll(Number(seek.value), 0);
+      paint();
+    });
+
+    function follow(video) {
+      const lead = leader();
+      if (video !== lead) return;
+      if (playing) {
+        const at = lead.currentTime;
+        moveAll(at, DRIFT, lead);
+        for (const v of videos) if (v !== lead && v.paused) start(v, at);
+      }
+      paint();
+    }
+
+    return {
+      root: bar,
+      attach(list) {
+        videos = list;
+        playing = false;
+        videos.forEach((video, i) => {
+          // One sound track is heard: the first video's.
+          if (i > 0) video.muted = true;
+          video.addEventListener("loadedmetadata", paint);
+          video.addEventListener("timeupdate", () => follow(video));
+          video.addEventListener("ended", () => {
+            if (playing && video === leader()) halt();
+          });
+          video.addEventListener("pause", () => {
+            if (playing && video.paused && !video.ended && video === leader()) halt();
+          });
+        });
+        paint();
+      },
+    };
+  }
+
   const CHOICE_CSS = [
     ".cw-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:var(--gap,1rem);margin:0 0 .75rem}",
     ".cw-option{position:relative;display:flex;flex-direction:column;box-sizing:border-box;min-width:0;overflow:hidden;cursor:pointer;",
@@ -351,6 +468,17 @@
     "box-shadow:inset 0 0 0 .2rem var(--bg,#12161c)}",
     ".cw-choice .cw-text,.cw-text{display:block;width:100%;box-sizing:border-box;min-height:4.5rem;padding:.6rem .75rem;resize:vertical;",
     "border:1px solid var(--border,#46546a);border-radius:8px;background:var(--surface,#1b212a);color:var(--fg,#f1f4f8);font:inherit}",
+    ".cw-synced{grid-column:1/-1;min-width:0}",
+    ".cw-synced .cw-options{grid-template-columns:repeat(var(--cw-videos,2),minmax(0,1fr))}",
+    ".cw-synced .cw-option:not([data-media=video]){grid-column:1/-1}",
+    ".cw-synced .cw-media video{object-fit:contain}",
+    ".cw-sync{display:flex;align-items:center;gap:.75rem;margin:0 0 .75rem}",
+    ".cw-play{min-width:6rem;padding:.4rem .9rem;cursor:pointer;font:inherit;border:1px solid var(--border,#46546a);border-radius:8px;",
+    "background:var(--surface-2,#252e3a);color:var(--fg,#f1f4f8)}",
+    ".cw-play:hover{border-color:var(--accent,#82c4ff)}",
+    ".cw-seek{flex:1 1 auto;min-width:0;accent-color:var(--accent,#82c4ff)}",
+    ".cw-time{font-size:var(--fs-small,1.05rem);font-variant-numeric:tabular-nums;color:var(--muted,#b9c3d0)}",
+    "@media (max-width:40rem){.cw-synced .cw-options{grid-template-columns:minmax(0,1fr)}}",
   ].join("");
   const styled = new WeakSet();
 
@@ -371,11 +499,15 @@
       for (const child of Array.from(element.childNodes)) if (child.localName !== "legend") element.removeChild(child);
     }
     rootEl.setAttribute("data-widget", CHOICE.name);
+    const synced = !!element && element.getAttribute("data-sync") === "yes";
+    const player = synced ? syncedPlayer(doc) : null;
+    if (synced) rootEl.setAttribute("class", ((rootEl.getAttribute("class") || "") + " cw-synced").trim());
     const group = make(doc, "div", "cw-options");
     group.setAttribute("role", "radiogroup");
     group.setAttribute("aria-label", "Options");
     const ta = field(doc, "Your words", (text) => change({ text }));
     ta.setAttribute("placeholder", "Why (optional)");
+    if (player) rootEl.appendChild(player.root);
     rootEl.appendChild(group);
     rootEl.appendChild(ta);
     const explain = explainer(ta);
@@ -396,6 +528,7 @@
         const { shown, listedAs } = withOtherOption(data.options);
         // A pick stored under the card's own id for Other is Other.
         if (data.picked !== null && data.picked === listedAs) data.picked = OTHER;
+        const videos = [];
         for (const option of shown) {
           const r = radio(doc, option.id, (picked) => {
             if (ta.disabled) return;
@@ -407,8 +540,16 @@
           });
           r.appendChild(make(doc, "span", "cw-dot"));
           r.lastChild.setAttribute("aria-hidden", "true");
-          r.appendChild(optionBody(doc, option));
+          r.appendChild(optionBody(doc, option, synced));
+          if (option.kind === "video") {
+            r.setAttribute("data-media", "video");
+            videos.push(r.querySelector("video"));
+          }
           group.appendChild(r);
+        }
+        if (player) {
+          group.setAttribute("style", "--cw-videos:" + videos.length);
+          player.attach(videos);
         }
         ta.value = data.text;
         paint();

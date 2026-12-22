@@ -1702,6 +1702,13 @@ def _check_card_shape(card, position):
         if choices is not None:
             raise DeckError("%s: a card lists choices or options, not both"
                             % where)
+    sync = card.get("sync")
+    if sync is not None:
+        if sync is not True:
+            raise DeckError("%s: sync is true or absent" % where)
+        if sum(o["kind"] == "video" for o in options or []) < 2:
+            raise DeckError("%s: sync needs at least two video options"
+                            % where)
     recommended = card.get("recommended")
     if options is not None:
         offered = [o["id"] for o in options]
@@ -1947,15 +1954,16 @@ def _render_options(card):
     """A card's choice between options: an answer whose radio values are the
     option ids. The `data-options` attribute holds the options for the review
     layer, which draws them with the choice widget; the radios and the text
-    field are what a page without the layer shows."""
+    field are what a page without the layer shows. `data-sync` tells the layer
+    to play the video options in step."""
     options = card["options"]
     return _render_answer(
         card["id"], card["headline"], "Pick one", [o["id"] for o in options],
-        (), card.get("recommended"), options=options)
+        (), card.get("recommended"), options=options, sync=card.get("sync"))
 
 
 def _render_answer(answer_id, about, legend, choices, defaults,
-                   recommended=None, options=None):
+                   recommended=None, options=None, sync=None):
     """One answer: a group of radio choices and a text field, in a fieldset
     named by `data-answer-id`; `about` holds the words answered. The choice
     `recommended` is named by `data-recommended` as the radio's value."""
@@ -1970,6 +1978,8 @@ def _render_answer(answer_id, about, legend, choices, defaults,
     widget = (' data-widget="choice" data-options="%s"' % html.escape(
         json.dumps(options, ensure_ascii=False, separators=(",", ":")),
         quote=True) if options else "")
+    if sync:
+        widget += ' data-sync="yes"'
     wanted = (' data-recommended="%s"' % html.escape(
         _choice_value(recommended, defaults), quote=True)
         if recommended else "")
@@ -2299,7 +2309,7 @@ def _compose(doc, root, record, commit, record_lines, previous, since,
         card.setdefault("text", [])
         if card.get("sources") is None:
             card["sources"] = []
-        for key in ("picture", "choices", "options", "recommended",
+        for key in ("picture", "choices", "options", "sync", "recommended",
                     "ask_guesses"):
             if key in card and card[key] is None:
                 del card[key]

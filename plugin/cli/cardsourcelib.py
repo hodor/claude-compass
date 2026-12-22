@@ -33,11 +33,12 @@ A page is built from a card list. The list is kept beside the page as
 The front block holds `record`, `title`, `round`, `commit` and `used_ids` in
 that order, then `since` (the commit of the last review) when the page opens
 with the "Since your last review" slide. Each `##` heading opens a card whose headline it holds. A block of
-key lines (`id`, `part`, `lines`, `choice`, `option`, `source`, `recommended`,
-`ask_guesses`, `order`) follows. An `option` line holds one JSON object on one line, an option of
+key lines (`id`, `part`, `lines`, `choice`, `option`, `sync`, `source`,
+`recommended`, `ask_guesses`, `order`) follows. An `option` line holds one JSON object on one line, an option of
 the card's choice between pictures, texts or videos: `id`, `kind` (`picture`,
 `text` or `video`), `src` for a picture or a video, `text` for a text, and an
-optional `label`. Each other block is one paragraph of text, its lines joined with
+optional `label`. A `sync: yes` line is the card's `sync` field, true: its
+video options play in step. Each other block is one paragraph of text, its lines joined with
 newlines; a block that is a single `###` line labels the paragraph after it;
 a fenced `svg` block is the picture. `order` names the card's keys when they are not in the usual order.
 
@@ -51,14 +52,15 @@ import json
 import re
 
 KEY_LINE = re.compile(
-    r"^(id|part|lines|recommended|ask_guesses|choice|option|source|order): ?(.*)$")
+    r"^(id|part|lines|recommended|ask_guesses|choice|option|sync|source|order): ?(.*)$")
 OPTION_KINDS = ("picture", "text", "video")
 FRONT_KEYS = ("record", "title", "round", "commit", "used_ids")
 OPTIONAL_FRONT_KEYS = ("since",)
 DOCUMENT_KEYS = FRONT_KEYS + ("cards",)
 DOCUMENT_KEYS_SINCE = FRONT_KEYS + OPTIONAL_FRONT_KEYS + ("cards",)
 CARD_KEYS = ("id", "part", "headline", "picture", "text", "lines",
-             "sources", "choices", "options", "recommended", "ask_guesses")
+             "sources", "choices", "options", "sync", "recommended",
+             "ask_guesses")
 REQUIRED_CARD_KEYS = ("id", "part", "headline", "text", "sources")
 FENCE_LINES = ("```", "```svg")
 WHOLE_NUMBER = re.compile(r"[0-9]+")
@@ -186,6 +188,10 @@ def _card_blocks(card):
         if not isinstance(card["options"], list) or not card["options"]:
             raise ValueError("%s has no options to write" % where)
         keys.extend(_option_line(o, where) for o in card["options"])
+    if "sync" in card:
+        if card["sync"] is not True:
+            raise ValueError("%s: sync is not true" % where)
+        keys.append("sync: yes")
     if not isinstance(card["sources"], list):
         raise ValueError("%s: sources is not a list" % where)
     keys.extend(_source_line(s, where) for s in card["sources"])
@@ -297,6 +303,10 @@ class _CardReader:
                 card["#order"] = value.split(" ")
             elif name in card:
                 raise ValueError("a card holds two %s lines" % name)
+            elif name == "sync":
+                if value != "yes":
+                    raise ValueError("a sync line reads \"sync: yes\"")
+                card[name] = True
             else:
                 card[name] = value
 

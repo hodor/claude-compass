@@ -1136,10 +1136,20 @@
         if (typeof console !== "undefined" && console.warn) console.warn("[compass-review] a widget was not registered", e);
       }
     }
+    // `record` as it is saved: an inline video option keeps the head of its `data:` address. The page
+    // lists the options whole, and the bytes of a video are past what a review service takes.
+    function withoutInlineVideo(record) {
+      if (!Array.isArray(record.options)) return record;
+      const options = record.options.map((o) => (isObject(o) && o.kind === "video" && /^data:/i.test(o.src || "")
+        ? { ...o, src: o.src.split(",")[0] }
+        : o));
+      return { ...record, options };
+    }
+
     function saveWidget(record, view) {
       rev += 1;
       if (view) view.rev = rev;
-      post({ type: "widget", record, rev });
+      post({ type: "widget", record: withoutInlineVideo(record), rev });
       updateSaveState();
       reportQuestions();
     }
