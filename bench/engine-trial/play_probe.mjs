@@ -1,0 +1,268 @@
+// Drives the installed Edge or Chrome through Playwright and measures one animation page.
+//
+//   node play_probe.mjs --work <folder> --check <page.html>
+//       load the page headless, wait for the animation to register, print {registered, errors}
+//   node play_probe.mjs --work <folder> --page <page.html> --host file|served --content <id>
+//                       [--served <page.served.html>] [--seconds <animation length>] [--out <file.json>]
+//       measure the page in one host and print the result as JSON
+//
+// Measured per host: whether it opens, the network requests it makes, whether it plays, replays
+// and pauses, the seconds to the first frame, and whether reduced motion leaves the last step
+// still. The served host also runs the note check: a note drawn on the card saves with the
+// card's id and its mark stays inside the card through a replay and a resize; a note placed on a
+// moving element is recorded apart. The browser is Edge or Chrome because Playwright's own
+// Chromium has no H.264 decoder for the video baseline. Ports 8770 to 8969 are never used.
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) =>
+  value.startsWith("--") ? [...pairs, [value.slice(2), all[index + 1] && !all[index + 1].startsWith("--") ? all[index + 1] : "true"]] : pairs, []));
+if (!args.work || !(args.check || args.page)) {
+  console.error("usage: node play_probe.mjs --work <folder> (--check <page> | --page <page> --host file|served --content <id>)");
+  process.exit(2);
+}
+const { chromium } = createRequire(path.join(path.resolve(args.work), "package.json"))("playwright-core");
+const REGISTER_WAIT_MS = 20000;
+const FORBIDDEN_PORTS = [8770, 8969];
+
+async function launch() {
+  for (const channel of ["msedge", "chrome"]) {
+    try { return await chromium.launch({ channel, headless: true }); } catch (error) { /* try the next browser */ }
+  }
+  throw new Error("neither Edge nor Chrome could be started");
+}
+
+async function waitRegistered(page) {
+  try {
+    await page.waitForFunction(() => window.__motion && (window.__motion.registered || window.__motion.errors.length), null, { timeout: REGISTER_WAIT_MS });
+  } catch (error) { /* the state read below says what happened */ }
+  try { await page.waitForFunction(() => window.__motion && (window.__motion.firstFrameAt !== null || !window.__motion.registered), null, { timeout: 3000 }); } catch (error) { /* no first frame */ }
+  return page.evaluate(() => window.__motion ? { registered: window.__motion.registered, errors: window.__motion.errors.slice(), firstFrameAt: window.__motion.firstFrameAt } : { registered: false, errors: ["the page runtime did not load"], firstFrameAt: null });
+}
+
+async function shoot(page) {
+  const box = await page.locator("#compass-motion-root").boundingBox();
+  return page.screenshot({ clip: box, animations: "allow" });
+}
+
+const same = (a, b) => Buffer.compare(a, b) === 0;
+
+function startServer(html, store) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((request, response) => {
+      const pathname = request.url.split("?")[0];
+      if (pathname === "/p/doc") { response.writeHead(200, { "content-type": "text/html; charset=utf-8" }); return response.end(html); }
+      if (pathname === "/p/doc/events") { response.writeHead(200, { "content-type": "text/event-stream" }); return response.write(": open\n\n"); }
+      if (pathname === "/p/doc/message" && request.method === "POST") {
+        let body = "";
+        request.on("data", (chunk) => { body += chunk; });
+        request.on("end", () => {
+          const message = JSON.parse(body);
+          store.push(message);
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ type: "saved", rev: message.rev }));
+        });
+        return undefined;
+      }
+      if (pathname !== "/favicon.ico") store.stray = (store.stray || 0) + 1;
+      response.writeHead(404);
+      return response.end();
+    });
+    const tryPort = (attempt) => {
+      const port = 9100 + Math.floor(Math.random() * 800);
+      server.once("error", () => (attempt < 20 ? tryPort(attempt + 1) : reject(new Error("no free port"))));
+      server.listen(port, "127.0.0.1", () => resolve({ server, port }));
+    };
+    tryPort(0);
+  });
+}
+
+async function checkMode() {
+  const browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
+  page.on("pageerror", (error) => page.evaluate((m) => window.__motion && window.__motion.errors.push(m), String(error)).catch(() => {}));
+  await page.goto(pathToFileURL(path.resolve(args.check)).href);
+  const state = await waitRegistered(page);
+  await browser.close();
+  console.log(JSON.stringify({ registered: state.registered, errors: state.errors }));
+}
+
+async function openPage(browser, url, reduced, requests, base) {
+  const context = await browser.newContext({ viewport: { width: 1300, height: 1000 }, reducedMotion: reduced ? "reduce" : "no-preference" });
+  const page = await context.newPage();
+  page.on("request", (request) => {
+    const target = request.url();
+    if (/^(data|blob|about):/.test(target)) return;
+    if (base === null) { if (!target.startsWith("file:")) requests.push(target); return; }
+    if (target.startsWith(base) || target.endsWith("/favicon.ico")) return;
+    requests.push(target);
+  });
+  page.on("pageerror", (error) => page.evaluate((m) => window.__motion && window.__motion.errors.push(m), String(error)).catch(() => {}));
+  await page.goto(url);
+  return { context, page };
+}
+
+async function measureHost(browser, host, seconds) {
+  const requests = [];
+  const stored = [];
+  let server = null;
+  let url;
+  let base = null;
+  if (host === "served") {
+    const html = fs.readFileSync(path.resolve(args.served || args.page), "utf8");
+    const started = await startServer(html, stored);
+    server = started.server;
+    if (started.port >= FORBIDDEN_PORTS[0] && started.port <= FORBIDDEN_PORTS[1]) throw new Error("a forbidden port was chosen");
+    base = `http://127.0.0.1:${started.port}/p/doc`;
+    url = base;
+  } else {
+    url = pathToFileURL(path.resolve(args.page)).href;
+  }
+  const result = { opens: false, network_requests: 0, plays: false, replays: false, pauses: false, first_frame_seconds: null, reduced_motion_last_step: false };
+  const { context, page } = await openPage(browser, url, false, requests, base);
+  const state = await waitRegistered(page);
+  result.opens = state.registered && state.errors.length === 0;
+  result.errors = state.errors;
+  if (state.firstFrameAt !== null) result.first_frame_seconds = Math.round(state.firstFrameAt) / 1000;
+  let endShot = null;
+  if (result.opens) {
+    await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
+    const first = await shoot(page);
+    await page.click("#motion-play");
+    await page.waitForTimeout(700);
+    const moving = await shoot(page);
+    result.plays = !same(first, moving);
+    await page.click("#motion-pause");
+    await page.waitForTimeout(80);
+    const frozen = await shoot(page);
+    await page.waitForTimeout(700);
+    const stillFrozen = await shoot(page);
+    result.pauses = same(frozen, stillFrozen) && !same(first, frozen);
+    await page.click("#motion-play");
+    await page.waitForTimeout(Math.round((seconds + 1.5) * 1000));
+    endShot = await shoot(page);
+    await page.click("#motion-replay");
+    await page.waitForTimeout(300);
+    const restarted = await shoot(page);
+    await page.waitForTimeout(Math.round((seconds + 1.5) * 1000));
+    const endAgain = await shoot(page);
+    result.replays = !same(endShot, restarted) && same(endShot, endAgain);
+  }
+  await context.close();
+  if (result.opens && endShot) {
+    const reduced = await openPage(browser, url, true, [], base);
+    const rState = await waitRegistered(reduced.page);
+    if (rState.registered) {
+      await reduced.page.waitForTimeout(500);
+      const one = await shoot(reduced.page);
+      await reduced.page.waitForTimeout(900);
+      const two = await shoot(reduced.page);
+      result.reduced_motion_last_step = same(one, two) && same(one, endShot);
+    }
+    await reduced.context.close();
+  }
+  result.network_requests = requests.length;
+  if (requests.length) result.network_urls = requests.slice(0, 5);
+  if (stored.stray) { result.network_requests += stored.stray; }
+  if (host === "served" && result.opens) result.note = await measureNote(browser, url, base, stored, args.content, seconds);
+  if (server) server.close();
+  return result;
+}
+
+const overlap = (inner, outer) => {
+  const width = Math.min(inner.x + inner.width, outer.x + outer.width) - Math.max(inner.x, outer.x);
+  const height = Math.min(inner.y + inner.height, outer.y + outer.height) - Math.max(inner.y, outer.y);
+  return width > 0 && height > 0 ? (width * height) / (outer.width * outer.height) : 0;
+};
+const inside = (inner, outer) => inner.x >= outer.x - 2 && inner.y >= outer.y - 2 &&
+  inner.x + inner.width <= outer.x + outer.width + 2 && inner.y + inner.height <= outer.y + outer.height + 2;
+
+async function markBox(page) {
+  return page.evaluate(() => { const m = document.querySelector(".cn-mark"); if (!m) return null; const r = m.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; });
+}
+
+async function measureNote(browser, url, base, stored, contentId, seconds) {
+  const note = { saves: false, stays_on_card: false, stays_on_moving_element: null };
+  const cardId = `c-${contentId}`;
+  const { context, page } = await openPage(browser, url, false, [], base);
+  try {
+    const state = await waitRegistered(page);
+    if (!state.registered) return note;
+    await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
+    const box = await page.locator("#compass-motion-root").boundingBox();
+    await page.getByRole("button", { name: "Note", exact: true }).click();
+    await page.mouse.move(box.x + 60, box.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 220, box.y + 170, { steps: 5 });
+    await page.mouse.up();
+    await page.locator("textarea").first().fill("A note on this card");
+    await page.waitForTimeout(900);
+    const saved = stored.filter((m) => m.type === "notes").flatMap((m) => m.notes);
+    note.saves = saved.some((n) => n.anchor && n.anchor.card_id === cardId);
+    await page.click("#motion-play");
+    await page.waitForTimeout(Math.round((seconds + 1) * 1000));
+    await page.click("#motion-replay");
+    await page.waitForTimeout(600);
+    const during = await markBox(page);
+    await page.setViewportSize({ width: 900, height: 900 });
+    await page.waitForTimeout(500);
+    const after = await markBox(page);
+    const card = await page.locator(`[data-card-id="${cardId}"]`).boundingBox();
+    note.stays_on_card = !!(during && after && card && inside(after, card) && saved.length > 0);
+    note.mark_box_after_resize = after;
+    note.card_box_after_resize = card;
+  } catch (error) {
+    note.error = String(error).slice(0, 300);
+  }
+  await context.close();
+  try { note.stays_on_moving_element = await measureMovingElement(browser, url, base, stored, seconds); } catch (error) { note.moving_error = String(error).slice(0, 300); }
+  return note;
+}
+
+async function measureMovingElement(browser, url, base, stored, seconds) {
+  const { context, page } = await openPage(browser, url, false, [], base);
+  try {
+    const state = await waitRegistered(page);
+    if (!state.registered) return null;
+    await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
+    const ids = await page.evaluate(() => [...document.querySelectorAll("#compass-motion-root [id^='m-']")].map((e) => e.id));
+    if (!ids.length) return null;
+    await page.click("#motion-play");
+    await page.waitForTimeout(Math.round((seconds + 1) * 1000));
+    const target = ids[0];
+    const element = page.locator(`#${target}`);
+    const here = await element.boundingBox();
+    if (!here) return null;
+    await page.getByRole("button", { name: "Select", exact: true }).click();
+    await page.mouse.move(here.x + here.width / 2, here.y + here.height / 2);
+    await page.waitForTimeout(200);
+    await page.mouse.click(here.x + here.width / 2, here.y + here.height / 2);
+    await page.waitForTimeout(600);
+    const hasNote = await page.evaluate(() => !!document.querySelector(".cn-mark"));
+    if (!hasNote) return null;
+    await page.click("#motion-replay");
+    await page.waitForTimeout(Math.round(seconds * 500));
+    await page.click("#motion-pause");
+    await page.setViewportSize({ width: 900, height: 900 });
+    await page.waitForTimeout(500);
+    const mark = await markBox(page);
+    const now = await element.boundingBox();
+    return !!(mark && now && overlap(mark, now) >= 0.5);
+  } finally {
+    await context.close();
+  }
+}
+
+async function measureMode() {
+  const browser = await launch();
+  const seconds = Number(args.seconds || 5);
+  const out = await measureHost(browser, args.host || "file", seconds);
+  await browser.close();
+  const text = JSON.stringify(out, null, 2);
+  if (args.out) fs.writeFileSync(path.resolve(args.out), text); else console.log(text);
+}
+
+if (args.check) await checkMode(); else await measureMode();

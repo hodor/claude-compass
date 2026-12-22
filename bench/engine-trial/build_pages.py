@@ -154,6 +154,7 @@ def build_base_page(work, content_id, still_svg):
     (project / ".compass").mkdir(parents=True, exist_ok=True)
     if not (project / ".git").exists():
         run_git(project, "init", "-q", ".")
+        run_git(project, "config", "core.autocrlf", "false")
     record = project / ".compass" / f"{content_id}.md"
     text = "\n".join(content["record"]) + "\n"
     if not record.exists() or record.read_text(encoding="utf-8") != text:
@@ -236,8 +237,34 @@ VIDEO_GLUE = """
 """
 
 
-def check_deck(page):
-    """The problems and warnings `compass deck check` reports for a page."""
+def build_served_page(work, page):
+    """The page with PLAN-043's note layer in it, as the review service serves
+    it, written beside the page as `<name>.served.html`."""
+    import hashlib
+
+    import reviewserve
+
+    page = Path(page)
+    page_bytes = page.read_bytes()
+    layer = "\n".join(path.read_text(encoding="utf-8") for path in (
+        reviewserve.MACHINE_FILE, reviewserve.LAYER_FILE, reviewserve.WIDGETS_FILE, reviewserve.CHARACTER_FILE))
+    state = {"saved": {"notes": [], "draft": "", "draft_note": None, "drafts": {}, "status": None, "tour": [],
+                       "tour_plan": [], "answers": {}, "widgets": []},
+             "sends": 0, "seen_round": 0, "document": 0, "page": hashlib.sha256(page_bytes).hexdigest()}
+    text = reviewserve.build_page(page_bytes.decode("utf-8", errors="replace"), layer, state)
+    out = page.with_name(page.stem + ".served.html")
+    out.write_text(text, encoding="utf-8", newline="\n")
+    return out
+
+
+def check_deck(page, work=None, content_id=None):
+    """The problems and warnings `compass deck check` reports for a page. The
+    page is checked from a copy beside its record, since the check reads the
+    record next to the page."""
+    if work is not None and content_id is not None:
+        beside = Path(work) / "projects" / content_id / ".compass" / f"_check-{Path(page).stem}-{Path(page).parent.name}.html"
+        shutil.copyfile(page, beside)
+        page = beside
     result = decklib.check_page(page)
     return {"problems": result["problems"], "warnings": result["warnings"], "size": result["size"]}
 
@@ -269,7 +296,7 @@ def build_and_check(work, engine, content_id, run, base_page, code=None, video=N
             return {"page": None, "ok": False, "error": "syntax error: " + " | ".join(message[:4])[:500],
                     "page_bytes": None, "deck": None}
     page = assemble_page(work, engine, content_id, run, base_page, code=code, video=video)
-    deck = check_deck(page)
+    deck = check_deck(page, work, content_id)
     loaded = probe_check(work, page)
     errors = list(loaded.get("errors", []))
     if not loaded.get("registered") and not errors:
