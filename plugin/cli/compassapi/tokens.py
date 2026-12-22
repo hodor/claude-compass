@@ -4,8 +4,8 @@
 Claude Code keeps for a project (its top-level sessions and the subagent files
 beside them) and returns a `Reading`. `read_folder(folder, days=None,
 label=None)` reads one Claude Code project folder (a `projects/<key>/` folder of
-any config folder) by the same rules. Nothing leaves the machine and nothing
-is written.
+any config folder) by the same rules, and can hand a caller each request with
+its shares. Nothing leaves the machine and nothing is written.
 
 Counting. One API response is written as several records that share a message
 id; it is one request, with the tokens of its last record that holds any, and
@@ -146,12 +146,21 @@ of `parts.Item`; where the reader holds a detail beside them, the detail comes
 in the name after a colon (`tool call:Bash`, `tool result:Grep`, `file read:Read`,
 `tool definitions:Bash`, `listing:skill_listing`, `agent message:queued_command`)
 or, for the output of a shell call, in `how`; `parts.label` maps each as the name
-without the detail. Whether a command result is Compass command output, and
+without the detail. `how` also holds the path of the file a Read, Write, Edit or
+MultiEdit result belongs to, and `meta` on a meta message that is the person's
+or an agent's text; `parts.label` reads neither. A file whose path is `host` is
+told with an empty `how`, the word that marks Claude Code's own text. Whether a command result is Compass command output, and
 so measured, does not depend on the group of the label a caller gives; a
 result the caller leaves out (None) has no part to measure. A custom label
 function takes no agent or link, so the work of a general-purpose agent is
 named by the caller alone. A request that cannot be split keeps the part
 `UNSPLIT` of the group "everything else".
+
+`on_request` of `read_folder` is a function `(request, shares)` called once for
+each request of the reading, in the order the files are read. `shares` holds the
+tokens of that request by label, `[input, output, cache read, cache write]` with
+the 1-hour writes in the cache write, and adds up to the exact tokens of the
+request; the part rows of the reading are the sum of them.
 
 Each `Request` also holds `session`, the position of its file among the files
 of the reading (a session file and each subagent file count one each, in the
@@ -237,6 +246,8 @@ BUILTIN_COMMANDS = frozenset((
 # Tool calls that start a subagent.
 _AGENT_TOOLS = frozenset(("Agent", "Task"))
 _READ_TOOL = "Read"
+# Tool calls on one file, whose result a label function is told the path of.
+_FILE_TOOLS = frozenset((_READ_TOOL, "Write", "Edit", "MultiEdit"))
 _LABEL_CACHE_LIMIT = 5000
 # Attachments that carry the person's or an agent's own material; every other
 # attachment is text Claude Code supplies.
@@ -294,6 +305,11 @@ class Request:
     skill: str = field(default="", repr=False, compare=False)
 
 
+# The tokens of one request by label `[input, output, cache read, cache write]`.
+Shares = Dict[parts.Label, List[float]]
+Listener = Callable[[Request, Shares], None]
+
+
 def _sum_requests(requests: List[Request]) -> Dict[str, int]:
     return {
         "requests": len(requests),
@@ -341,6 +357,8 @@ class Reading:
         default_factory=dict, repr=False)
     _rate_cache: Dict[Tuple[str, Optional[float]], Optional[Tuple[Optional[float], ...]]] = field(
         default_factory=dict, repr=False)
+    _on_request: Optional[Listener] = field(
+        default=None, repr=False, compare=False)
 
     @property
     def totals(self) -> Dict[str, int]:
@@ -1122,6 +1140,8 @@ class _Scan:
         if not isinstance(identifier, str):
             return
         detail = ""
+        if name in _FILE_TOOLS:
+            detail = _file_path(given)
         if name in _SHELL_TOOLS:
             command = parts.compass_command(str(given.get("command") or ""))
             detail = "compass " + command if command else ""
@@ -1161,19 +1181,21 @@ class _Scan:
 
     def _tool_result(self, block: Dict[str, Any]) -> None:
         identifier = block.get("tool_use_id")
-        name, command = self.calls.pop(identifier, ("", "")) \
+        name, detail = self.calls.pop(identifier, ("", "")) \
             if isinstance(identifier, str) else ("", "")
         size = _chars(block.get("content"))
         if size <= 0:
             self.context.foreign += 1
-        if name in _SHELL_TOOLS and command:
-            self.context.add_result(command, size, name)
+        if name in _SHELL_TOOLS and detail:
+            self.context.add_result(detail, size, name)
         elif name in _SHELL_TOOLS:
-            self.context.add("command_output", command, size, name)
+            self.context.add("command_output", detail, size, name)
         elif name == _READ_TOOL:
-            self.context.add("other", _add_detail("file read", name), size)
+            self.context.add("other", _add_detail("file read", name), size,
+                             detail)
         else:
-            self.context.add("other", _add_detail("tool result", name), size)
+            self.context.add("other", _add_detail("tool result", name), size,
+                             detail)
 
     def _loaded_skill(self, name: str) -> None:
         """Remember `name`, a typed command or a preload, as the last skill
@@ -1205,6 +1227,8 @@ class _Scan:
             self.pending = None
         else:
             name, how = _written_by(text)
+            if meta and not how:
+                how = "meta"
             self.context.add("other", name, len(text), how)
 
     def _attachment(self, record: Dict[str, Any]) -> None:
@@ -1284,6 +1308,13 @@ def _add_detail(name: str, detail: Any) -> str:
     """`name` with `detail` after a colon, or `name` alone when the detail is
     not a name."""
     return "%s:%s" % (name, detail) if isinstance(detail, str) and detail else name
+
+
+def _file_path(given: Dict[str, Any]) -> str:
+    """The file a file tool's input names, or an empty string when it names none
+    or names one `host`, the `how` of Claude Code's own text."""
+    path = given.get("file_path") or given.get("path")
+    return path if isinstance(path, str) and path != "host" else ""
 
 
 def _written_by(text: str) -> Tuple[str, str]:
@@ -1560,14 +1591,16 @@ def read_project(project: Union[str, Path], days: int = 7,
 
 def read_folder(folder: Union[str, Path], days: Optional[int] = None,
                 label: Optional[Namer] = None,
-                now: Optional[datetime] = None) -> Reading:
+                now: Optional[datetime] = None,
+                on_request: Optional[Listener] = None) -> Reading:
     """Read the session files of one Claude Code project folder (a
     `projects/<key>/` folder of any config folder, with the subagent files
     beside its sessions) by the rules of `read_project`, and return every
     request made in the last `days` days, or every request when `days` is None.
     `label` is a function `(kind, name, how)` that names each piece of text in
-    place of `parts.label` (see the module docstring). `now` fixes the end of
-    the period: when it is given, a request after it is left out."""
+    place of `parts.label` and `on_request` is called with each request and its
+    shares (see the module docstring). `now` fixes the end of the period: when
+    it is given, a request after it is left out."""
     if days is not None and (isinstance(days, bool)
                              or not isinstance(days, int) or days < 1):
         raise ValueError("days must be None or an integer of at least 1")
@@ -1575,7 +1608,7 @@ def read_folder(folder: Union[str, Path], days: Optional[int] = None,
     until = end if now is not None else None
     cutoff = end - timedelta(days=days) if days is not None else None
     reading = Reading(days=days, projects=1, period_start=cutoff,
-                      period_end=end)
+                      period_end=end, _on_request=on_request)
     unpriced: Set[str] = set()
     _read_folders(reading, [Path(folder)], parts.load_manifest(), cutoff,
                   until, set(), unpriced, label)
@@ -1731,6 +1764,8 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
                 else:
                     reading.results_measured += 1
         reading.add_shares(request, shares, carried, measured)
+        if reading._on_request is not None:
+            reading._on_request(request, shares)
     for response in scan.responses.values():
         response.context = None
     if (scan.subagent and scan.agent == parts.GENERAL_PURPOSE

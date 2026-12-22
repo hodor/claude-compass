@@ -467,7 +467,7 @@ def test_a_tool_call_and_its_result_carry_the_tool_name(rich):
         assert ("other", "tool call:" + tool, "") in seen
     assert ("other", "tool result:Grep", "") in seen
     assert ("other", "tool result:WebFetch", "") in seen
-    assert ("other", "file read:Read", "") in seen
+    assert ("other", "file read:Read", ".claude/skills/build/SKILL.md") in seen
     assert ("other", "tool result:Skill", "") in seen
 
 
@@ -777,3 +777,159 @@ def test_a_skill_that_is_not_shipped_is_the_skill_of_the_request_not_a_link(worl
     assert list_links(reading) == []
     assert "my-notes" in list_skills(reading, "main")
     assert "my-notes" not in json.dumps(reading.as_dict())
+
+
+# ----- what a caller's label function is told beside the name
+
+FILE_CALLS = (("Read", {"file_path": "proj/.compass/specs/SPEC-1.md"}),
+              ("Write", {"file_path": "proj/.claude/skills/x/SKILL.md"}),
+              ("Edit", {"file_path": "src/main.py"}),
+              ("MultiEdit", {"path": "src/other.py"}),
+              ("Read", {"file_path": "host"}),
+              ("Grep", {"pattern": "p", "path": "src"}))
+
+
+def meta_text(body, seconds=0):
+    return {"type": "user", "isMeta": True, "timestamp": stamp(seconds),
+            "message": {"role": "user", "content": body}}
+
+
+def write_marked(world):
+    """A session with a result of each file tool, a Grep result and a plain,
+    a meta, an agent's meta and a notice's meta message."""
+    calls = [tool_use("f%d" % index, name, given)
+             for index, (name, given) in enumerate(FILE_CALLS)]
+    sizes = (40, 50, 60, 70, 80, 90)
+    write_main_file(world, [
+        typed(200, 90),
+        say("m1", 80, calls, inp=10, out=20, write=900),
+        *[result("f%d" % index, size, 70) for index, size in enumerate(sizes)],
+        meta_text("m" * 110, 60),
+        meta_text("<task-notification>" + "n" * 120, 55),
+        meta_text("<system-reminder>" + "s" * 130, 50),
+        say("m2", 40, [text(10)], inp=7, out=5, read=900, write=800),
+        say("m3", 30, [text(3)], inp=3, out=2, read=1700, write=40),
+    ])
+
+
+def test_a_label_function_is_told_the_path_of_a_file_tools_result(world):
+    write_marked(world)
+    named = Namer()
+
+    read_by_folder(world, label=named)
+
+    told = {(name, how) for _, name, how in named.seen
+            if name.startswith(("file read", "tool result"))}
+    assert told == {("file read:Read", "proj/.compass/specs/SPEC-1.md"),
+                    ("tool result:Write", "proj/.claude/skills/x/SKILL.md"),
+                    ("tool result:Edit", "src/main.py"),
+                    ("tool result:MultiEdit", "src/other.py"),
+                    ("file read:Read", ""),
+                    ("tool result:Grep", "")}
+
+
+def test_a_label_function_is_told_which_messages_are_meta(world):
+    write_marked(world)
+    named = Namer()
+
+    read_by_folder(world, label=named)
+
+    told = {(name, how) for _, name, how in named.seen
+            if name in ("message", "agent message", "system message")}
+    assert told == {("message", ""), ("message", "meta"),
+                    ("agent message", "meta"), ("system message", "host")}
+
+
+# The part rows of the marked session: tokens of each kind.
+SHIPPED_PARTS = {
+    (OTHER, "Claude Code notices"):
+        [1.046796, 0.000000, 172.582873, 119.633774],
+    (OTHER, "Claude Code's system prompt"):
+        [2.150538, 0.000000, 310.951702, 193.548387],
+    (OTHER, "file reads"):
+        [0.854527, 0.000000, 140.883978, 97.660224],
+    (OTHER, "task and agent messages"):
+        [0.989827, 0.000000, 163.190608, 113.123093],
+    (OTHER, "the model's own output"):
+        [3.000000, 27.000000, 0.000000, 40.000000],
+    (OTHER, "tool calls"):
+        [1.402848, 0.000000, 231.284530, 160.325534],
+    (OTHER, "tool definitions"):
+        [3.548387, 0.000000, 513.070308, 319.354839],
+    (OTHER, "tool results"):
+        [1.922686, 0.000000, 316.988950, 219.735504],
+    (OTHER, "your messages"):
+        [5.084392, 0.000000, 751.047050, 476.618646],
+}
+
+
+def test_paths_and_meta_marks_leave_the_shipped_reading_unchanged(world):
+    write_marked(world)
+
+    rows = read_by_folder(world).by_part
+
+    found = {(row["group"], row["part"]): [
+        row["tokens"][kind]
+        for kind in ("input", "output", "cache_read", "cache_write")]
+        for row in rows}
+    assert found.keys() == SHIPPED_PARTS.keys()
+    for key, expected in SHIPPED_PARTS.items():
+        assert found[key] == pytest.approx(expected, abs=1e-5), key
+
+
+# ----- a caller's view of each request
+
+def heard(world, **kwargs):
+    calls = []
+    reading = read_by_folder(
+        world, on_request=lambda request, shares: calls.append((request, shares)),
+        **kwargs)
+    return reading, calls
+
+
+def test_a_listener_hears_each_request_of_the_reading_once(rich):
+    reading, calls = heard(rich)
+
+    assert sorted(request.response_id for request, _ in calls) == sorted(
+        request.response_id for request in reading.requests)
+    assert reading.unsplit_requests >= 1
+
+
+def test_the_shares_a_listener_hears_add_up_to_each_requests_exact_tokens(rich):
+    _, calls = heard(rich)
+
+    for request, shares in calls:
+        summed = [sum(kinds[index] for kinds in shares.values())
+                  for index in range(4)]
+        assert summed == pytest.approx([
+            request.input_tokens, request.output_tokens,
+            request.cache_read_tokens,
+            request.cache_write_tokens + request.cache_write_1h_tokens]), request
+
+
+def test_the_shares_a_listener_hears_add_up_to_the_part_rows(rich):
+    reading, calls = heard(rich, label=Namer())
+
+    summed = {}
+    for _, shares in calls:
+        for label, kinds in shares.items():
+            total = summed.setdefault((label.group, label.part), [0.0] * 4)
+            for index, value in enumerate(kinds):
+                total[index] += value
+    rows = {(row["group"], row["part"]): [
+        row["tokens"][kind]
+        for kind in ("input", "output", "cache_read", "cache_write")]
+        for row in reading.by_part}
+    assert summed.keys() == rows.keys()
+    for key in rows:
+        assert summed[key] == pytest.approx(rows[key]), key
+
+
+def test_a_listener_hears_nothing_of_a_request_outside_the_period(world):
+    write_main_file(world, [
+        say("old", 10, [text(5)], inp=4, out=2, write=30, days=400),
+        say("new", 10, [text(5)], inp=4, out=2, write=30)])
+
+    _, calls = heard(world)
+
+    assert [request.response_id for request, _ in calls] == ["new"]
