@@ -967,6 +967,25 @@ def _git(root, *args):
         raise GitUnavailable(f"git cannot be run ({exc})")
 
 
+def _git_together(root, *commands):
+    """`_git(root, *command)` of each of `commands`, all running side by side."""
+    running = []
+    try:
+        for command in commands:
+            running.append(subprocess.Popen(["git", *command], cwd=root, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE))
+    except OSError as exc:
+        for process in running:
+            process.kill()
+            process.communicate()
+        raise GitUnavailable(f"git cannot be run ({exc})")
+    done = []
+    for process in running:
+        out, err = process.communicate()
+        done.append(subprocess.CompletedProcess(process.args, process.returncode, out, err))
+    return done
+
+
 def _text(data):
     return data.decode("utf-8", errors="replace")
 
@@ -1099,9 +1118,13 @@ def changes_since(root, commit, show=(), skip=None):
     line."""
     lines = [f"--- changes since {commit[:SHORT_SHA]} ---"]
     failure = None
+    commands = [("-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", commit),
+                ("ls-files", "--others", "--exclude-standard", "-z")]
     if show:
-        diff = _git(root, "--literal-pathspecs", "-c", "color.ui=never", "diff", "--no-ext-diff",
-                    "--no-renames", commit, "--", *show)
+        commands.append(("--literal-pathspecs", "-c", "color.ui=never", "diff", "--no-ext-diff", "--no-renames",
+                         commit, "--", *show))
+    changed, others, *diffs = _git_together(root, *commands)
+    for diff in diffs:
         if diff.returncode == 0:
             body = _text(diff.stdout).split("\n")
             if body and body[-1] == "":
@@ -1114,14 +1137,12 @@ def changes_since(root, commit, show=(), skip=None):
             lines.append(failure)
     hidden = _inside(root, skip) if skip else None
     shown = {os.path.normcase(path) for path in show}
-    changed = _git(root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", commit)
     if changed.returncode == 0:
         names = [name for name in _text(changed.stdout).split("\0") if name]
         lines.extend(f"changed {name}" for name in names
                      if os.path.normcase(name) not in shown and not (hidden and name.startswith(hidden)))
     elif failure is None:
         lines.append(f"(git diff failed: {_text(changed.stderr).strip()})")
-    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
     if others.returncode == 0:
         names = [name for name in _text(others.stdout).split("\0") if name]
         lines.extend(f"untracked {name}" for name in names if not (hidden and name.startswith(hidden)))
