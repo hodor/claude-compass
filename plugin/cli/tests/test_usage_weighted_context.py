@@ -44,6 +44,7 @@ sys.path.insert(0, CLI_DIR)
 
 import maincli  # noqa: E402
 import sensorlib  # noqa: E402
+import tmplib  # noqa: E402
 from commands import loop as loop_command  # noqa: E402
 
 COMPASS = os.path.join(CLI_DIR, "compass")
@@ -176,12 +177,21 @@ class ScanKeyTests(Workspace):
         }
         for name, (blocks, expected) in rows.items():
             with self.subTest(name):
-                shutil.rmtree(self.projects)
+                tmplib.remove_tree(self.projects)
                 self.projects.mkdir()
                 self.write_session("p1", "s1.jsonl", [assistant(*blocks)])
-                data = self.scan_ok()
-                self.assertEqual(data["loads"], expected)
-                self.assertEqual(data["sessions"], 1)
+                sessions, loads, _skipped = sensorlib.scan_usage(
+                    self.projects, self.scan_plugin)
+                self.assertEqual(loads, expected)
+                self.assertEqual(sessions, 1)
+
+    def test_the_cli_writes_the_loads_the_scan_counts(self):
+        """Adversarial where: the in-process count is right but the
+        `compass loop usage-scan` launcher path writes other loads."""
+        self.write_session("p1", "s1.jsonl", [assistant(tool_use("Skill", skill="compass:build"))])
+        data = self.scan_ok()
+        self.assertEqual(data["loads"], {"skills/build/SKILL.md": 1})
+        self.assertEqual(data["sessions"], 1)
 
     def test_prefixed_and_bare_skill_calls_in_two_sessions_share_one_key(self):
         """Adversarial where: `compass:build` and `build` keyed separately,
@@ -661,15 +671,13 @@ class ScanFeedsSensorTests(SensorCase):
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_help_line_and_usage_text_name_usage_scan_beside_the_existing_modes(self):
-        """Adversarial where: `usage-scan` missing from the `loop` help line
-        or from the USAGE text, or added by replacing `sense-context`."""
-        line = dict(maincli.COMMAND_SPECS)["loop"]
-        for text in (line, loop_command.USAGE):
-            for mode in ("usage-scan", "sense-context"):
-                with self.subTest(mode=mode, where=text[:20]):
-                    self.assertIn(mode, text)
-        self.assertIn("--usage", loop_command.USAGE)
+    def test_loop_dispatches_usage_scan_beside_sense_context(self):
+        """Adversarial where: `usage-scan` is missing from the `loop`
+        dispatch table, or added by replacing `sense-context`."""
+        self.assertIn("loop", maincli.VALID_COMMANDS)
+        for mode in ("usage-scan", "sense-context"):
+            with self.subTest(mode=mode):
+                self.assertTrue(callable(loop_command.COMMANDS.get(mode)))
 
 
 if __name__ == "__main__":

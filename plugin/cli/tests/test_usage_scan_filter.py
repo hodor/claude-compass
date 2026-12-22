@@ -24,6 +24,11 @@ from pathlib import Path
 CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMPASS = os.path.join(CLI_DIR, "compass")
 
+sys.path.insert(0, CLI_DIR)
+
+import sensorlib  # noqa: E402
+import tmplib  # noqa: E402
+
 PRIVATE_SKILL = "acme-client-deploy"
 PRIVATE_AGENT = "acme-reviewer"
 
@@ -159,10 +164,17 @@ class ScanFilterTests(unittest.TestCase):
         }
         for name, (blocks, expected) in rows.items():
             with self.subTest(name):
-                shutil.rmtree(self.projects, ignore_errors=True)
+                tmplib.remove_tree(self.projects)
                 self.session(*blocks)
-                _, data = self.scan()
-                self.assertEqual(data["sessions"], expected)
+                sessions, _loads, _skipped = sensorlib.scan_usage(self.projects, self.plugin)
+                self.assertEqual(sessions, expected)
+
+    def test_the_cli_counts_a_session_that_calls_compass(self):
+        """Adversarial where: the in-process count is right but the
+        `compass loop usage-scan` launcher path writes a different total."""
+        self.session(tool_use("Bash", command="cd /w && compass sync"))
+        _, data = self.scan()
+        self.assertEqual(data["sessions"], 1)
 
     def test_a_hook_that_runs_the_cli_marks_a_session_and_other_hooks_do_not(self):
         """Adversarial where: hook entries are ignored, or any hook whose
