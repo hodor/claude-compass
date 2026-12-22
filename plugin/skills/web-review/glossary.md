@@ -54,3 +54,6 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **Waiting on you** - looks: a small warning icon with the words Waiting on you, drawn next to a point Compass did not check; say: the Waiting on you mark
 - **answer saved line** - looks: the top line of the review bar holding the words "Answer saved. Waiting for Compass to take it." in a yellow pill; the buddy shows its own look with the same words; say: the answer is saved line
 - **answer taken line** - looks: the top line of the review bar holding the words "Compass took your answer and is acting on it." in a blue pill with a turning ring; the buddy shows its own look with the same words; say: the answer is taken line
+- **to read line** - looks: the top line of the review bar of a page to read, the words "To read: nothing to answer" in a green pill; the page shows the buddy in its calm look with the same words; say: the to read line
+- **Close button** - looks: the only control on the bar of a page to read, a circle with a cross and the word Close at the right end of the top row; it closes the page and answers nothing; say: the Close button
+- **--read-only** - looks: a word typed after the review command that opens a page with nothing to answer: no Approve, no Needs changes, no notes, only Close; say: the read-only option

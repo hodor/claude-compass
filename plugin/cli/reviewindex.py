@@ -5,7 +5,7 @@ each one holds.
 The index is built by one listing of the review folder and kept by the names of
 the files that change. A `lazy` index lists the names at once and reads the
 requests as `step` is called, newest first; until every one is read it judges no
-answered review, offers no change of the waiting list and leaves `reviewlib` to
+answered review and no page to read, offers no change of the waiting list and leaves `reviewlib` to
 search the folder itself. `reading(<id>)` makes `reviewlib`'s directory searches
 answer from it, so reading one review costs the same beside a thousand others.
 """
@@ -51,8 +51,8 @@ class ReviewIndex:
         self.history = collections.deque(maxlen=HISTORY)
         self.synced = None
         self._listed = None
-        # The ids whose request is still to be read, the newest last, and the answered reviews
-        # that wait for all of them to be read before they are judged.
+        # The ids whose request is still to be read, the newest last, and the answered reviews and
+        # pages to read that wait for all of them to be read before they are judged.
         self.unread = []
         self.unjudged = set()
         self.ready = not lazy
@@ -192,8 +192,9 @@ class ReviewIndex:
         names = self.names.get(rid, ())
         waiting, unended, ends = None, False, None
         if request is not None and f"{rid}.closed" not in names:
-            if any(name.startswith((f"{rid}.verdict.", f"{rid}.revision.")) and name.endswith(".json")
-                   for name in names):
+            if reviewlib.is_read_only(request) or any(
+                    name.startswith((f"{rid}.verdict.", f"{rid}.revision.")) and name.endswith(".json")
+                    for name in names):
                 if self.unread:
                     self.unjudged.add(rid)
                     return
@@ -203,7 +204,7 @@ class ReviewIndex:
                     lifecycle = state["parts"]["lifecycle"]
                     unended = lifecycle not in reviewlib.ENDED_LIFECYCLES
                     if unended and reviewlib.is_revisable(request) and reviewlib.is_answered(path, request):
-                        newest = reviewlib.last_answered_at(path, request)
+                        newest = reviewlib._window_start(path, request)
                         ends = None if newest is None else newest + reviewlib.REVISE_SECONDS
             else:
                 unended, lifecycle = True, "open"
