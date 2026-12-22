@@ -14,10 +14,6 @@ Adversarial themes: quoting of paths with spaces and `&`, a shortcut or task
 command that does not start what it names, a clean-up that removes too much or
 too little, a second run over a finished one, and a run that goes on after
 nothing was installed.
-
-A test of a known fault raises `DefectShown` as soon as the faulty state shows
-and is marked `xfail(raises=DefectShown, strict=True)`: once the fault is gone
-the strict mark reports it, and the mark is removed.
 """
 
 import ctypes
@@ -114,14 +110,6 @@ with open(home / "notifications.jsonl", "a", encoding="utf-8") as handle:
                              "script": args[-1]}) + "\n")
 print("shown, setting Enabled")
 '''
-
-
-class DefectShown(AssertionError):
-    """A fault of a probe, observed."""
-
-
-def known_fault(reason):
-    return pytest.mark.xfail(raises=DefectShown, strict=True, reason=reason)
 
 
 # ----- the scratch machine
@@ -336,7 +324,6 @@ def test_a_second_run_over_an_installed_probe_changes_nothing(machine):
     assert machine.link.read_bytes() == b"an earlier run" and not machine.state.exists()
 
 
-@known_fault("`--run` tells the person to sign out when neither route was made")
 def test_run_does_not_ask_for_a_sign_out_when_nothing_was_installed(machine, capsys):
     """Adversarial where: both routes are refused, and the run still ends with
     code 0 and the request to sign out, which then measures nothing."""
@@ -345,11 +332,33 @@ def test_run_does_not_ask_for_a_sign_out_when_nothing_was_installed(machine, cap
     code = install(machine)
     out = capsys.readouterr().out
     assert machine.read_state()["made"] == {"task": False, "startup": False}
-    if "NOW: sign out" in out:
-        raise DefectShown(f"no route was made, exit {code}, and the run asks for a sign-out")
+    assert code != 0
+    assert "Neither route could be made" in out and "NOW: sign out" not in out
 
 
-@known_fault("a `quit` no child read stays on disk and ends the child of the next sign-in")
+@pytest.mark.parametrize("refusal", ["refuse", "refuse-shortcut"])
+def test_run_asks_for_a_sign_out_when_one_route_was_made(machine, capsys, refusal):
+    """Adversarial where: one refused route ends the run as if both were."""
+    (machine.home / refusal).write_text("", encoding="utf-8")
+    assert install(machine) == 0
+    assert "NOW: sign out" in capsys.readouterr().out
+
+
+def test_run_leaves_no_command_for_a_child_that_does_not_read_it(machine, monkeypatch):
+    """Adversarial where: a child that started does not end in time, and the
+    `quit` it never read stays for the next one."""
+    monkeypatch.setattr(probe_start, "QUIT_SECONDS", 0.5)
+    deaf = subprocess.Popen(SLEEPER)
+    try:
+        row = {"pid": deaf.pid, "at": creation_time(deaf.pid)}
+        monkeypatch.setattr(probe_start, "running_child", lambda *args: row)
+        assert install(machine) == 0
+    finally:
+        deaf.kill()
+        deaf.wait(10)
+    assert not list(machine.state.glob("*.command"))
+
+
 def test_a_route_that_starts_late_is_still_running_after_the_start_at_sign_in(machine, monkeypatch):
     """Adversarial where: a child does not log its start in time during
     `--run`; the command that was to end it stays, and the child started at the
@@ -358,14 +367,14 @@ def test_a_route_that_starts_late_is_still_running_after_the_start_at_sign_in(ma
     machine.shortcut_starts_nothing = True
     (machine.home / "starts-nothing").write_text("", encoding="utf-8")
     assert install(machine) == 0
+    assert not list(machine.state.glob("*.command"))
     (machine.home / "starts-nothing").unlink()
     machine.shortcut_starts_nothing = False
     machine.open_shortcut(machine.link)
     assert wait_until(lambda: machine.rows("startup.child"))
     time.sleep(2)
-    if not machine.running():
-        ended = [row["event"] for row in machine.rows("startup.child")]
-        raise DefectShown(f"the child started at sign-in ended at once: {ended}")
+    assert [row["event"] for row in machine.rows("startup.child")] == ["start"]
+    assert len(machine.running()) == 2, "the keeper and its child"
 
 
 # ----- probe_start: the keeper, the processes and their figures
@@ -482,6 +491,10 @@ def test_report_measures_both_routes_after_a_sign_in_and_removes_the_probe(machi
     assert ["/delete", "/tn", NAME, "/f"] in machine.scheduler_calls()
     assert wait_until(lambda: not machine.running())
 
+    figures = (machine.state / "results.json").read_bytes()
+    assert probe_start.run_report(probe_start.Steps(False)) == 2
+    assert (machine.state / "results.json").read_bytes() == figures
+
 
 def test_report_with_nothing_installed_reads_and_removes_nothing(machine, capsys):
     """Adversarial where: an empty state is measured, or cleaned, anyway."""
@@ -518,8 +531,7 @@ def test_report_of_a_partial_state_says_what_was_not_made_or_not_tested(machine,
     assert "| startup | no | - | - | - | - |" in out
 
 
-@known_fault("a second `--report` measures the removed probe and overwrites `results.json`")
-def test_a_second_report_keeps_the_figures_of_the_first(machine, monkeypatch):
+def test_a_second_report_keeps_the_figures_of_the_first(machine, monkeypatch, capsys):
     """Adversarial where: `state.json` outlives the clean-up, so a report run
     again measures a probe that is gone and replaces the figures the sign-out
     paid for."""
@@ -530,9 +542,45 @@ def test_a_second_report_keeps_the_figures_of_the_first(machine, monkeypatch):
     monkeypatch.setattr(probe_start, "START_SECONDS", 1)
     monkeypatch.setattr(probe_start, "SIGN_IN_SECONDS", 1)
     machine.shortcut_starts_nothing = True
-    code = probe_start.run_report(probe_start.Steps(False))
-    if "by the first report" not in results.read_text(encoding="utf-8"):
-        raise DefectShown(f"exit {code}; results.json is now {results.read_text(encoding='utf-8')}")
+    assert probe_start.run_report(probe_start.Steps(False)) == 2
+    assert json.loads(results.read_text(encoding="utf-8")) == {"measured": "by the first report"}
+    assert "figures kept" in capsys.readouterr().out
+
+
+def test_a_report_that_could_not_remove_the_probe_is_not_measured_again(machine, monkeypatch, capsys):
+    """Adversarial where: the probe is still installed after the report, so a
+    second report measures what the clean-up half removed."""
+    machine.link.write_bytes(b"installed")
+    machine.write_state({"installed_at": time.time(), "install_session": "0:0",
+                         "made": {"task": False, "startup": False}, "create_output": {}})
+    monkeypatch.setattr(probe_start, "run_undo", lambda steps: 1)
+    assert probe_start.run_report(probe_start.Steps(False)) == 1
+    results = machine.state / "results.json"
+    results.write_text(json.dumps({"measured": "by the first report"}), encoding="utf-8")
+    capsys.readouterr()
+    assert probe_start.run_report(probe_start.Steps(False)) == 2
+    assert json.loads(results.read_text(encoding="utf-8")) == {"measured": "by the first report"}
+    assert "figures kept" in capsys.readouterr().out
+
+
+def test_report_after_an_interrupted_run_says_a_route_was_not_tried(machine, monkeypatch, capsys):
+    """Adversarial where: `--run` is stopped between the two routes, and the
+    one it never reached is reported as refused for lack of rights."""
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(probe_start, "powershell", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        install(machine)
+    machine.write_state({**machine.read_state(), "install_session": "0:0"})
+    for name in ("START_SECONDS", "SIGN_IN_SECONDS", "RESTART_SECONDS"):
+        monkeypatch.setattr(probe_start, name, 1)
+    capsys.readouterr()
+    assert probe_start.run_report(probe_start.Steps(False)) == 0
+    results = json.loads((machine.state / "results.json").read_text(encoding="utf-8"))
+    assert results["startup"] == {"tried": False}
+    assert results["task"]["made_without_admin"] is True
+    assert "| startup | not tried | - | - | - | - |" in capsys.readouterr().out
 
 
 def test_undo_removes_the_probe_and_its_processes_and_nothing_else(machine):

@@ -14,8 +14,8 @@ the child ends with a code other than 0.
 The child of both routes is this file's copy in the state folder, run with
 `--child`: it writes its start time to a log and waits for a command. The state
 folder is `%LOCALAPPDATA%/compass-probe-start`; its logs and `results.json`
-stay after `--undo`. A process is stopped by the process id it logged, and
-only when its creation time matches that log line.
+stay after `--undo`. One install is reported once. A process is stopped by the
+process id it logged, and only when its creation time matches that log line.
 """
 
 import json
@@ -517,10 +517,17 @@ def run_install(steps):
         row = running_child(steps, folder, route)
         if not steps.dry:
             steps.say(f"  `{route}` " + ("started its child" if row else "did NOT start its child"))
-        command_child(steps, folder, route, "quit")
-        steps.wait_for(f"the child of `{route}` to end", QUIT_SECONDS,
-                       lambda: True if row is None or not is_running(row) else None)
+        if steps.dry or row is not None:
+            command_child(steps, folder, route, "quit")
+            steps.wait_for(f"the child of `{route}` to end", QUIT_SECONDS,
+                           lambda: True if not is_running(row) else None)
+        # A command no child read would end the child started at the next sign-in.
+        steps.remove(folder / f"{route}.command")
     steps.say("")
+    if not steps.dry and not any(state["made"].values()):
+        steps.say("Neither route could be made with no administrator rights, so a sign-out would measure "
+                  f"nothing. The output of each is in {folder / 'state.json'}.")
+        return 1
     steps.say("NOW: sign out of Windows (Start, your name, Sign out) and sign in again.")
     steps.say("Then run: python " + str(Path(__file__).resolve()) + " --report")
     return 0
@@ -594,7 +601,8 @@ def table(results):
     for route in ROUTES:
         found = results.get(route, {})
         if not found.get("made_without_admin"):
-            lines.append(f"| {route} | no | - | - | - | - |")
+            made = "not tried" if found.get("tried") is False else "no"
+            lines.append(f"| {route} | {made} | - | - | - | - |")
             continue
         keeper = found.get("keeper_memory")
         extra = (f"keeper, {keeper['private_mb']} MB private, {keeper['working_set_mb']} MB working set"
@@ -608,7 +616,8 @@ def run_report(steps):
     folder = state_folder()
     steps.say("Measure both routes in this sign-in, write the results, then remove the probe.")
     steps.say(f"  read: {folder / 'state.json'}")
-    steps.say("  check: this shell is not elevated and this is a later sign-in than the one of --run")
+    steps.say("  check: this shell is not elevated, this is a later sign-in than the one of --run "
+              "and the install was not measured before")
     if steps.dry:
         state = {"installed_at": 0, "install_session": None, "made": {"task": True, "startup": True}}
     else:
@@ -623,14 +632,24 @@ def run_report(steps):
         if logon_session() == state["install_session"]:
             steps.say("No sign-out and sign-in since --run: nothing measured, nothing removed.")
             return 2
+        figures = folder / "results.json"
+        # Figures with no probe left to measure are as final as a finished report.
+        if state.get("reported") or figures.exists() and not (shortcut_path().exists() or task_exists()):
+            steps.say(f"Nothing measured, figures kept: {figures} holds those of this install. "
+                      "--undo removes anything left.")
+            return 2
     results = {}
     for route in ROUTES:
         if state["made"][route]:
             results[route] = measure_route(steps, folder, route, state)
+        elif route in state["create_output"]:
+            results[route] = {"made_without_admin": False, "output": state["create_output"][route]}
         else:
-            results[route] = {"made_without_admin": False, "output": state["create_output"].get(route)}
+            results[route] = {"tried": False}
         steps.write(folder / "results.json", f"<the measured figures up to `{route}`>" if steps.dry
                     else json.dumps(results, indent=1))
+    steps.write(folder / "state.json", "<the state, marked as reported>" if steps.dry
+                else json.dumps({**state, "reported": True}, indent=1))
     if not steps.dry:
         steps.say("")
         steps.say(table(results))
