@@ -221,6 +221,8 @@ BAR_BODY = 1024 * 1024
 STOP_BODY = 4096
 # The longest a client may take to send its request.
 REQUEST_SECONDS = 15
+# The pause after the last page leaves before the unused memory is given back.
+TRIM_SECONDS = 2
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
@@ -1576,6 +1578,7 @@ class Hub:
         self.live = set()
         self.arrivals = set()
         self.idle_timer = None
+        self.trim_timer = None
         self.age_timer = None
         self.age_due = None
 
@@ -1630,6 +1633,7 @@ class Service:
         self.index_held = None
         self.pruned_at = 0.0
         self.code_folders = None
+        self.trims = False
 
     @property
     def address(self):
@@ -2218,16 +2222,25 @@ class Service:
 
     def arm_idle(self):
         """Run the idle timer while, and only while, no page is connected and no
-        review is open."""
-        if self.idle_seconds is None or self.stopped:
+        review is open; a service with no page connected also gives its unused
+        memory back, once."""
+        if self.stopped:
             return
         hub = self.httpd.hub
+        if self.trims and not self.connections and hub.trim_timer is None:
+            hub.trim_timer = self.httpd.after(TRIM_SECONDS, self.trim)
+        if self.idle_seconds is None:
+            return
         if self.is_busy():
             if hub.idle_timer is not None:
                 hub.idle_timer.cancel()
                 hub.idle_timer = None
         elif hub.idle_timer is None:
             hub.idle_timer = self.httpd.after(self.idle_seconds, self.idle_out)
+
+    def trim(self):
+        self.httpd.hub.trim_timer = None
+        give_back_memory()
 
     def idle_out(self):
         self.httpd.hub.idle_timer = None
@@ -2274,6 +2287,19 @@ class Service:
         index = self.index()
         index.sync()
         return bool(index.open)
+
+
+def give_back_memory():
+    """Return the pages of this process that are not in use to the system
+    (Windows); each comes back when it is next touched."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.K32EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+    kernel.K32EmptyWorkingSet(kernel.GetCurrentProcess())
 
 
 def list_code_files():
@@ -2465,6 +2491,7 @@ def run_foreground(compass_vault, port):
         announce(compass_vault, running)
         return 0
     announce(compass_vault, {"port": service.port, "secret": service.secret})
+    service.trims = True
     service.watch_code(list_code_files(), baseline=LOADED_SIGNATURE)
     try:
         service.serve_forever()
