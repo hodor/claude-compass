@@ -920,17 +920,13 @@ def _is_news(name, request_id):
 
 def _wait_for_news(changes, request_id, until):
     """Sleep until a file of review `request_id` or a request changes, or until
-    the monotonic time `until` (None: no time limit). The changes noticed within
-    `SETTLE_SECONDS` of it are taken with it."""
+    the monotonic time `until` (None: no time limit)."""
     while not changes.closed:
         left = None if until is None else until - time.monotonic()
         if left is not None and left <= 0:
             return
         if any(_is_news(name, request_id) for _, name in changes.wait(left)):
             time.sleep(SETTLE_SECONDS)
-            for _ in range(64):
-                if not changes.wait(0):
-                    break
             return
 
 
