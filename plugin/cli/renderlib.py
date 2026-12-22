@@ -15,6 +15,12 @@ has an `id`, a regular expression `pattern` searched in the output, the
 The settings file `meta/render.json` in the Compass system folder
 (`COMPASS_HOME`, default `~/.compass`) holds the defaults `timeout_seconds`
 and `last_lines`.
+
+The tool folder, `tools/` in the Compass system folder, holds the Python
+environment of the render tools (`venvs/render`) and a TinyTeX LaTeX
+(`tinytex`). This module knows their layout, the pinned versions, the TinyTeX
+release address of a platform, the environment a tool command runs in, and
+the download and unpack steps; `compassapi.render` decides what to run.
 """
 
 import json
@@ -24,6 +30,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import urllib.request
 from pathlib import Path
 from typing import NamedTuple
 
@@ -34,6 +42,33 @@ SETTINGS_KEYS = ("timeout_seconds", "last_lines")
 LINE_END = re.compile(r"\r\n|\r|\n")
 # Seconds to wait for the pipe to drain after the process tree is ended.
 DRAIN_SECONDS = 10
+
+MANIM_VERSION = "0.22.1"
+MIN_PYTHON = (3, 11)
+INSTALL_TIMEOUT_SECONDS = 900
+TINYTEX_VERSION = "2026.12.04"
+TINYTEX_RELEASES = "https://github.com/rstudio/tinytex-releases/releases/download"
+# The LaTeX packages Manim's own documentation lists for a minimal LaTeX, and
+# dvisvgm, which turns the LaTeX output into the SVG Manim draws.
+LATEX_PACKAGES = (
+    "amsmath babel-english cbfonts-fd cm-super count1to ctex doublestroke dvisvgm everysel "
+    "fontspec frcursive fundus-calligra gnu-freefont jknapltx latex-bin "
+    "mathastext microtype multitoc physics preview prelim2e ragged2e relsize rsfs "
+    "setspace standalone tipa wasy wasysym xcolor xetex xkeyval"
+).split()
+# Per platform: the folder an unpacked archive leaves, the folder of its
+# programs inside it, and the package manager's file name.
+TINYTEX_LAYOUT = {
+    "Windows": ("TinyTeX", "bin/windows", "tlmgr.bat"),
+    "Linux": (".TinyTeX", "bin/x86_64-linux", "tlmgr"),
+    "Darwin": (".TinyTeX", "bin/universal-darwin", "tlmgr"),
+}
+TINYTEX_MARKER = "compass-latex.json"
+TOOLS = ("manim",)
+# Prints "<major>.<minor>" of the interpreter that runs it.
+PYTHON_VERSION_PROBE = "import sys; print('%d.%d' % sys.version_info[:2])"
+# Prints the installed version of Manim, and fails when it is not installed.
+MANIM_VERSION_PROBE = "import importlib.metadata as m; print(m.version('manim'))"
 
 
 class ProcessResult(NamedTuple):
@@ -49,6 +84,102 @@ def find_compass_home():
     """The Compass system folder: `COMPASS_HOME` when set, else `~/.compass`."""
     configured = os.environ.get("COMPASS_HOME", "").strip()
     return Path(configured) if configured else Path.home() / ".compass"
+
+
+def find_tool_folder(home=None):
+    """`tools/` inside the Compass system folder."""
+    return (find_compass_home() if home is None else Path(home)) / "tools"
+
+
+def find_venv_interpreter(venv, system):
+    """The interpreter of the environment at `venv`: `Scripts/python.exe` on
+    Windows, `bin/python` elsewhere."""
+    return Path(venv) / ("Scripts/python.exe" if system == "Windows" else "bin/python")
+
+
+def find_render_venv(home=None):
+    """The folder of the render tools' Python environment."""
+    return find_tool_folder(home) / "venvs" / "render"
+
+
+def find_tinytex_dir(home=None):
+    """The folder TinyTeX is unpacked into."""
+    return find_tool_folder(home) / "tinytex"
+
+
+def find_tinytex_bin(tinytex_dir):
+    """The folder holding `tlmgr` inside an unpacked TinyTeX, or None."""
+    for pattern in ("*/bin/*/tlmgr", "*/bin/*/tlmgr.bat"):
+        for found in sorted(Path(tinytex_dir).glob(pattern)):
+            return found.parent
+    return None
+
+
+def find_tinytex_asset(system, machine):
+    """`(file name, address)` of the TinyTeX release archive for a platform,
+    or None for a platform TinyTeX does not ship. `system` is
+    `platform.system()` and `machine` is `platform.machine()`."""
+    if system == "Windows":
+        key, extension = "windows", "exe"
+    elif system == "Darwin":
+        key, extension = "darwin", "tar.xz"
+    elif system == "Linux" and machine.lower() in ("x86_64", "amd64"):
+        key, extension = "linux-x86_64", "tar.xz"
+    elif system == "Linux" and machine.lower() in ("aarch64", "arm64"):
+        key, extension = "linux-arm64", "tar.xz"
+    else:
+        return None
+    name = f"TinyTeX-1-{key}-v{TINYTEX_VERSION}.{extension}"
+    return name, f"{TINYTEX_RELEASES}/v{TINYTEX_VERSION}/{name}"
+
+
+def build_tool_environment(tool, system, home=None, base=None):
+    """The environment for a command of `tool`: the process environment with
+    the tool environment's program folder first on PATH, TinyTeX's program
+    folder after it when TinyTeX is installed, and `VIRTUAL_ENV` set. None
+    when the tool environment does not exist. `base` is the environment to
+    extend, `os.environ` by default."""
+    if tool not in TOOLS:
+        raise ValueError(f"tool must be one of {', '.join(TOOLS)}, not {tool!r}")
+    venv = find_render_venv(home)
+    interpreter = find_venv_interpreter(venv, system)
+    if not interpreter.exists():
+        return None
+    env = dict(os.environ if base is None else base)
+    path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    folders = [str(interpreter.parent)]
+    tex_bin = find_tinytex_bin(find_tinytex_dir(home))
+    if tex_bin is not None:
+        folders.append(str(tex_bin))
+    env[path_key] = os.pathsep.join(folders + [env.get(path_key, "")])
+    env["VIRTUAL_ENV"] = str(venv)
+    return env
+
+
+def fetch_file(url, dest):
+    """Download `url` to `dest` through a `.part` file, so a failed download
+    leaves no half file under the final name; the next download overwrites
+    the `.part` file."""
+    dest = Path(dest)
+    part = dest.with_name(dest.name + ".part")
+    request = urllib.request.Request(url, headers={"User-Agent": "compass-render-setup"})
+    with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as handle:
+        shutil.copyfileobj(response, handle, 1 << 20)
+    os.replace(part, dest)
+
+
+def unpack_tar(archive, target):
+    """Unpack a tar archive into `target`. A member that would land outside
+    `target` stops the unpack."""
+    target = Path(target).resolve()
+    with tarfile.open(archive) as handle:
+        for member in handle.getmembers():
+            if not (target / member.name).resolve().is_relative_to(target):
+                raise ValueError(f"{archive} holds {member.name}, which lies outside {target}")
+        if hasattr(tarfile, "data_filter"):
+            handle.extractall(target, filter="data")
+        else:
+            handle.extractall(target)
 
 
 def _is_positive_int(value):
@@ -166,19 +297,19 @@ def _decode(data):
     return (data or b"").decode("utf-8", errors="replace")
 
 
-def run_process(argv, timeout):
-    """Run `argv` with standard input closed and `timeout` seconds to finish.
-    A command that cannot start comes back as exit status 1 with the
-    operating system's message as its output. The program name is looked up on
-    PATH first, so a Windows `.cmd` shim such as `npx` starts like any other
-    program."""
+def run_process(argv, timeout, env=None):
+    """Run `argv` with standard input closed and `timeout` seconds to finish,
+    in the process environment `env` (this process's own when None). A command
+    that cannot start comes back as exit status 1 with the operating system's
+    message as its output. The program name is looked up on PATH first, so a
+    Windows `.cmd` shim such as `npx` starts like any other program."""
     resolved = shutil.which(argv[0]) if argv else None
     command = [resolved, *argv[1:]] if resolved else list(argv)
     try:
         process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            **_build_popen_options(),
+            env=env, **_build_popen_options(),
         )
     except OSError as exc:
         return ProcessResult(1, f"{type(exc).__name__}: {exc}\n")

@@ -1,0 +1,9 @@
+{
+  "engine": "lottie",
+  "name": "lottie-web",
+  "package": "lottie-web",
+  "version": "5.13.0",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "script"
+}

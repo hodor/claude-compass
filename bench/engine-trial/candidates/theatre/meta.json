@@ -1,0 +1,9 @@
+{
+  "engine": "theatre",
+  "name": "Theatre.js core",
+  "package": "@theatre/core",
+  "version": "0.7.2",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "script"
+}

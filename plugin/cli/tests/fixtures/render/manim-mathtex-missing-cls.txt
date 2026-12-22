@@ -1,0 +1,146 @@
+Manim Community v0.22.1
+
+
+[12/21/26 20:54:02] ERROR    LaTeX compilation error:   tex_file_writing.py:320
+                             LaTeX Error: File                                 
+                             `standalone.cls' not                              
+                             found.                                            
+                                                                               
+                    ERROR    Context of error:          tex_file_writing.py:354
+                             ->                                                
+                             \documentclass[preview]{st                        
+                             andalone}                                         
+                             \usepackage[english]{babel                        
+                             }                                                 
+                             \usepackage{amsmath}                              
+                             \usepackage{amssymb}                              
+                                                                               
+                    INFO     You do not have package    tex_file_writing.py:364
+                             standalone.cls installed.                         
+                    INFO     Install standalone.cls it  tex_file_writing.py:364
+                             using your LaTeX package                          
+                             manager, or check for                             
+                             typos.                                            
+                    ERROR    LaTeX compilation error:   tex_file_writing.py:320
+                             Emergency stop.                                   
+                                                                               
+                    ERROR    Context of error:          tex_file_writing.py:354
+                             ->                                                
+                             \documentclass[preview]{st                        
+                             andalone}                                         
+                             \usepackage[english]{babel                        
+                             }                                                 
+                             \usepackage{amsmath}                              
+                             \usepackage{amssymb}                              
+                                                                               
++--------------------- Traceback (most recent call last) ---------------------+
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\cli\render\commands.p |
+| y:122 in render                                                             |
+|                                                                             |
+|   119                     scene = SceneClass()                              |
+|   120                     # Attach explicitly, but preserve custom Scene.re |
+|   121                     Manager(scene)                                    |
+| > 122                     scene.render()                                    |
+|   123     except Exception:                                                 |
+|   124         error_console.print_exception()                               |
+|   125         sys.exit(1)                                                   |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\scene\scene.py:320 in |
+| render                                                                      |
+|                                                                             |
+|    317         bool                                                         |
+|    318             Whether an interactive rerun was requested.              |
+|    319         """                                                          |
+| >  320         return self._get_manager().render(preview)                   |
+|    321                                                                      |
+|    322     def _get_manager(self) -> Manager[Self]:                         |
+|    323         """Return this scene's manager, creating it for legacy entry |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\manager.py:155 in     |
+| render                                                                      |
+|                                                                             |
+|   152                                                                       |
+|   153         self.setup()                                                  |
+|   154         try:                                                          |
+| > 155             self.construct()                                          |
+|   156         except EndSceneEarlyException:                                |
+|   157             # Reaching the configured animation boundary ends the sce |
+|   158             pass                                                      |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\manager.py:193 in     |
+| construct                                                                   |
+|                                                                             |
+|   190                                                                       |
+|   191     def construct(self) -> None:                                      |
+|   192         """Run the managed scene's :meth:`~manim.scene.scene.Scene.co |
+| > 193         self.scene.construct()                                        |
+|   194                                                                       |
+|   195     def post_construct(self) -> None:                                 |
+|   196         """Finalize output after scene construction and tear-down.    |
+|                                                                             |
+| C:\Users\user\.compass\tmp\manim-check\scene.py:6 in construct                          |
+|                                                                             |
+|   3                                                                         |
+|   4 class Formula(Scene):                                                   |
+|   5     def construct(self):                                                |
+| > 6         self.add(MathTex(r"e^{i\pi} + 1 = 0"))                          |
+|   7                                                                         |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\mobject\text\tex_mobj |
+| ect.py:329 in __init__                                                      |
+|                                                                             |
+|   326                         """,                                          |
+|   327                     ),                                                |
+|   328                 )                                                     |
+| > 329             raise compilation_error                                   |
+|   330         self.set_color_by_tex_to_color_map(self.tex_to_color_map)     |
+|   331                                                                       |
+|   332         if self.organize_left_to_right:                               |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\mobject\text\tex_mobj |
+| ect.py:306 in __init__                                                      |
+|                                                                             |
+|   303             joined_string = self._join_tex_strings_with_unique_delimi |
+|   304                 self.tex_strings, self.substrings_to_isolate          |
+|   305             )                                                         |
+| > 306             super().__init__(                                         |
+|   307                 joined_string,                                        |
+|   308                 tex_environment=self.tex_environment,                 |
+|   309                 tex_template=self.tex_template,                       |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\mobject\text\tex_mobj |
+| ect.py:81 in __init__                                                       |
+|                                                                             |
+|    78         self.tex_template: TexTemplate = tex_template                 |
+|    79                                                                       |
+|    80         self.tex_string = tex_string                                  |
+| >  81         file_name = tex_to_svg_file(                                  |
+|    82             self._get_modified_expression(tex_string),                |
+|    83             environment=self.tex_environment,                         |
+|    84             tex_template=self.tex_template,                           |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\utils\tex_file_writin |
+| g.py:65 in tex_to_svg_file                                                  |
+|                                                                             |
+|    62     if svg_file.exists():                                             |
+|    63         return svg_file                                               |
+|    64                                                                       |
+| >  65     dvi_file = compile_tex(                                           |
+|    66         tex_file,                                                     |
+|    67         tex_template.tex_compiler,                                    |
+|    68         tex_template.output_format,                                   |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\utils\tex_file_writin |
+| g.py:218 in compile_tex                                                     |
+|                                                                             |
+|   215             if cp.returncode != 0:                                    |
+|   216                 log_file = tex_file.with_suffix(".log")               |
+|   217                 print_all_tex_errors(log_file, compiler, tex_file)    |
+| > 218                 raise ValueError(                                     |
+|   219                     f"{compiler} error converting to"                 |
+|   220                     f" {output_format[1:]}. See log output above or"  |
+|   221                     f" the log file: {log_file}",                     |
++-----------------------------------------------------------------------------+
+ValueError: latex error converting to dvi. See log output above or the log 
+file: C:\Users\user\.compass\tmp\manim-check\media\Tex\19212586e39f4a4a.log
+
