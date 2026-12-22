@@ -225,7 +225,7 @@ REQUEST_SECONDS = 15
 TRIM_SECONDS = 2
 # Changed files are gathered until none changes for this long, so one save in several files is read
 # once; never longer than the second figure.
-SETTLE_SECONDS = 0.05
+SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
 LOCK_SECONDS = 30
