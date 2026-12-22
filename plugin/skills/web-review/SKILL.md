@@ -21,7 +21,7 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.
 7. Send both in one review: `compass review <record> <page> --title "<the question>"`. One review holds both files, and one verdict covers them.
 
-The card file `<record>.cards.md` is the page's text source: read and edit it, search it with `grep` and `git log -S`, never read the page's HTML; `compass deck check <page>` fails when they differ. Its format: `plugin/skills/web-review/card-format.md`.
+The card file `<record>.cards.md` is the page's text source: read and edit it, search it with `grep` and `git log -S`, never read the page's HTML; `compass deck check <page>` fails when they differ. Its format: `card-format.md`.
 
 The card list is JSON with `record` and `cards`, one object per card with `id`, `part`, `headline`, `picture`, `text`, `sources` and `lines`; its shape: `card-format.md`.
 
@@ -37,7 +37,7 @@ Card rules, each with its reason:
 - Convert the content into the picture: sentences placed inside boxes are still text. Numbers are drawn as bars.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
 - Never ask the human to download, save or move a file; the page saves each answer.
-- Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`.
+- Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`. Changing the character: `changing-the-character.md`.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
 - A picture on a claim sits with its source, because pictures raise belief more than understanding.
@@ -106,24 +106,11 @@ A widget is a control made by one factory registered with one type; the layer ne
 - Write the factory `(host) => widget`; `host` is `{ doc, save(record) }`.
 - The widget has `draw(parent)`, `state()`, `save()` giving `{ type, ...state() }` and `restore(record)`; it calls `host.save(widget.save())` after each change, its one way to save.
 - Register each type once; a factory with no type or a taken type is refused. A saved record of an unregistered type stays in the file, drawn as a `data-widget-missing` marker.
-- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `plugin/skills/web-review/widget-example.md`.
+- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `widget-example.md`.
 
 ```js
 CompassNotes.createWidgetRegistry().register({ name: "example-counter", fields: ["id", "count"] }, factory);
 ```
-
-## Changing the character
-
-The character on a review page shows the look and says the words of the state the page is in, and plays the look of an event once when it happens. Hover over the character: its title is the look id, such as `state_send_working` (a state, which loops) or `event_send_send_failed` (an event, which plays once and then settles into a state). That id names the thing to change. Run these commands in the Compass repository.
-
-- **Words.** Open `plugin/obsidian/compass-review/machine.js` and search for `"look": "<look id>"`. On that line, edit `"message"`. Keep it plain ASCII, with no dash, at most 80 characters and different from every other message. No command is needed. Reload the page to see it.
-- **Look.** Open `bench/compass-character/draw.py` and find the one entry for the id: `state_look("<part>.<state>", ...)` or `event_look("<part>.<event>", ...)`. The key is the id without its `state_` or `event_` prefix and with the first underscore turned into a dot, so `state_send_working` is `state_look("send.working", ...)`. The entry is a name, a recipe and a move:
-  - The recipe is `eyes mouth arms rim mark` and then optional `tone=`, `lift=`, `lean=` and `h=` (the arrow's heading in degrees). A mark may carry a corner as `mark@tl`, `@tc` or `@tr`.
-  - Each word comes from a table in `draw.py`: `EYES`, `MOUTHS`, `ARMS`, `RIMS`, `MARKS` and `TONES`.
-  - The move is one of `STATE_MOVES` for a state and `EVENT_MOVES` for an event.
-- **Export.** After a look change run `python bench/compass-character/export_character.py`. It writes `plugin/obsidian/compass-review/character.js` and `plugin/cli/compassapi/character_looks.json`. `python bench/compass-character/export_character.py --check` exits 1 and names each file that no longer matches `draw.py` and `machine.js`. Run `python bench/compass-character/export_character.py --out <file>` to write a copy of `character.js` for a look-only test.
-- **Check.** Run `python -m pytest bench/compass-character/tests -q` and `node --test plugin/obsidian/tests/*.js`. They refuse two looks that are equal and two states that share words.
-- Use `plugin/skills/web-review/glossary.md` for what each name looks like.
 
 ## Failure modes worth naming
 

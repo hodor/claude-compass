@@ -1,19 +1,25 @@
-"""The "Changing the character" section of the web-review skill tells the human exactly which line
+"""The "Changing the character" guide of the web-review skill tells the human exactly which line
 to edit and which command to run; each file, table and command it names exists."""
 import re
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-SKILL = (REPO / "plugin" / "skills" / "web-review" / "SKILL.md").read_text(encoding="utf-8")
+SKILL_DIR = REPO / "plugin" / "skills" / "web-review"
+SKILL = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+GUIDE = (SKILL_DIR / "changing-the-character.md").read_text(encoding="utf-8")
 sys.path.insert(0, str(REPO / "bench" / "compass-character"))
 
 import draw  # noqa: E402
 
 
 def section():
-    start = SKILL.index("## Changing the character")
-    return SKILL[start:SKILL.index("\n## ", start + 5)]
+    return GUIDE
+
+
+def test_the_skill_points_to_the_guide():
+    """Adversarial where: the guide exists but the skill never mentions it, so nobody finds it."""
+    assert "`changing-the-character.md`" in SKILL
 
 
 def test_the_section_names_the_words_file_the_looks_file_and_both_commands():
