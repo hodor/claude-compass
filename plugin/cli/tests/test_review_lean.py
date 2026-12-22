@@ -26,6 +26,7 @@ What they pin.
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -519,6 +520,73 @@ class Startup(Served):
             thread.join(20)
         news = json.loads(found[0][2])["waiting"]
         self.assertEqual((news["reset"], news["count"], len(news["add"])), (True, 149, web.WAITING_SHOWN))
+
+
+class UnrelatedWrites(Served):
+    def churn(self, folders, seconds=1.5):
+        until = time.monotonic() + seconds
+        turn = 0
+        while time.monotonic() < until:
+            turn += 1
+            for folder in folders:
+                (folder / f"log{turn % 7}.txt").write_text(str(turn), encoding="utf-8")
+            time.sleep(0.01)
+
+    def test_writes_beside_the_reviews_and_beside_the_code_wake_nothing(self):
+        install = self.base / ".claude"
+        code = [install / "cli" / "a.py", install / "cli" / "surfaces" / "b.py", install / "layer" / "c.js"]
+        for path in code:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n", encoding="utf-8")
+        elsewhere = [install / "worktrees" / "one", self.vault / "tmp", self.vault / "specs",
+                     self.vault / "research"]
+        for folder in elsewhere:
+            folder.mkdir(parents=True, exist_ok=True)
+        service = self.serve()
+        restarts = []
+        service.watch_code(code, restart=lambda: restarts.append(1),
+                           baseline=reviewserve.read_code_signature(code))
+        time.sleep(0.5)
+        stamps = self.count_calls(reviewserve, "read_code_stamp")
+        polls = []
+        real = service.httpd.poller.poll
+        service.httpd.poller.poll = lambda timeout: polls.append(timeout) or real(timeout)
+        began = time.process_time()
+        self.churn(elsewhere)
+        spent = time.process_time() - began
+        self.assertEqual((len(stamps), len(polls), restarts), (0, 0, []))
+        began = time.process_time()
+        self.churn(elsewhere)
+        self.assertLess(min(spent, time.process_time() - began), 0.6)
+        code[1].write_text("x = 22\n", encoding="utf-8")
+        self.assertTrue(wait_for(lambda: restarts))
+
+    def test_the_folder_of_a_page_is_watched_only_while_the_page_is_open(self):
+        folder = self.vault / "specs" / "deep"
+        folder.mkdir(parents=True)
+        page = folder / "p.html"
+        page.write_text("<html><body>x</body></html>", encoding="utf-8")
+        rid = "20260101T000000-aaaaaa"
+        self.request(rid, file="specs/deep/p.html")
+        service = self.serve()
+        served = reviewserve.hashlib.sha256(page.read_bytes()).hexdigest()
+        stream = socket.create_connection(("127.0.0.1", service.port), timeout=10)
+        stream.sendall(f"GET /r/{rid}/0/{reviewserve.token_for(service.secret, rid)}/events?page={served} "
+                       f"HTTP/1.0\r\nHost: 127.0.0.1:{service.port}\r\n\r\n".encode("ascii"))
+        self.assertIn(b"200", stream.recv(1024))
+        watched = dirwatch.folder_key(folder)
+        self.assertTrue(wait_for(lambda: watched in service.httpd.hub.watch._keys))
+        stream.close()
+        self.assertTrue(wait_for(lambda: watched not in service.httpd.hub.watch._keys))
+        self.assertTrue(wait_for(lambda: self.renames(self.vault / "specs", self.vault / "moved")))
+
+    @staticmethod
+    def renames(old, new):
+        try:
+            os.replace(old, new)
+        except OSError:
+            return False
+        return True
 
 
 class Screenshots(unittest.TestCase):

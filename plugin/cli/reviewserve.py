@@ -1654,6 +1654,7 @@ class Hub:
     def __init__(self, loop):
         self.loop = loop
         self.watch = None
+        self.home = None
         self.told_version = None
         self.reviews = {}
         self.pages = {}
@@ -1680,6 +1681,10 @@ class Hub:
                 holders.discard(held)
                 if not holders:
                     del table[key]
+        watched = getattr(held, "watched", None)
+        if (watched is not None and self.watch is not None and watched[0] != self.home
+                and not any(folder == watched[0] for folder, _ in self.pages)):
+            self.watch.remove(watched[0])
         self.live.discard(held)
         self.arrivals.discard(held)
 
@@ -1810,13 +1815,16 @@ class Service:
         yet, and have the requests that wait on them told."""
         hub = self.httpd.hub if self.httpd is not None else None
         if hub is not None and hub.watch is not None:
-            self.watch_vault(hub)
+            self.watch_reviews(hub)
         if self.index().sync() and hub is not None:
             self.httpd.call(self.tell_news)
 
-    def watch_vault(self, hub):
-        hub.watch.add(self.vault, tree=True)
+    def watch_reviews(self, hub):
+        """Watch the review folder. The folder of a page file is watched while
+        a page of it is open, so writes elsewhere in the vault wake nothing."""
         hub.watch.add(reviewlib.review_dir(self.vault))
+        for folder, _ in list(hub.pages):
+            hub.watch.add(folder)
 
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
@@ -2119,13 +2127,34 @@ class Service:
         if baseline is None:
             baseline = read_code_signature(paths)
         folders = self.code_folders = dirwatch.FolderWatch()
-        parents = sorted({str(Path(path).resolve().parent) for path in paths})
+        parents = sorted({dirwatch.folder_key(Path(path).resolve().parent) for path in paths})
+        files = {(dirwatch.folder_key(Path(path).resolve().parent), os.path.normcase(Path(path).name))
+                 for path in paths}
+        # A folder of code inside another is covered by the other's tree, so an update can replace it.
+        # Writes beside these folders wake nothing.
+        tops = [folder for folder in parents
+                if not any(folder.startswith(other + os.sep) for other in parents)]
+
+        # The entry of each of those in the folder above it, watched alone, tells of one removed
+        # and made again.
+        entries = {(dirwatch.folder_key(Path(top).parent), os.path.normcase(Path(top).name)): top for top in tops}
 
         def watch_folders():
-            # One watch of the tree that holds them, so an update can replace a folder inside it.
-            folders.add(os.path.commonpath(parents), tree=True)
+            for folder, _ in entries:
+                folders.add(folder)
+            for folder in tops:
+                folders.add(folder, tree=True)
             for folder in parents:
                 folders.add(folder)
+
+        def is_code(changes):
+            found = False
+            for folder, name in changes:
+                entry = None if name is None else (folder, os.path.normcase(name))
+                if entry in entries:
+                    folders.remove(entries[entry])
+                found = found or entry is None or entry in entries or entry in files
+            return found
 
         watch_folders()
         read = None
@@ -2157,11 +2186,12 @@ class Service:
         def watch():
             held = look()
             while not self.halted.is_set():
-                folders.wait(interval if held else None)
+                changes = folders.wait(interval if held else None)
                 if folders.closed or self.halted.is_set():
                     break
-                watch_folders()
-                held = look()
+                if held or is_code(changes):
+                    watch_folders()
+                    held = look()
 
         self.code_watch = threading.Thread(target=watch, daemon=True)
         self.code_watch.start()
@@ -2259,7 +2289,8 @@ class Service:
             self.begun = True
         hub = self.httpd.hub
         hub.watch = dirwatch.FolderWatch()
-        self.watch_vault(hub)
+        hub.home = dirwatch.folder_key(reviewlib.review_dir(self.vault))
+        self.watch_reviews(hub)
         self.index_held = reviewindex.ReviewIndex(self.vault, lazy=True)
         hub.told_version = self.index_held.version
         threading.Thread(target=self.watch_files, args=(hub,), daemon=True).start()
@@ -2317,7 +2348,7 @@ class Service:
         if names:
             index.update(names)
         if rescan:
-            self.watch_vault(hub)
+            self.watch_reviews(hub)
             index.synced = None
             index.sync()
             pages |= {(folder, None) for folder, _ in hub.pages}
