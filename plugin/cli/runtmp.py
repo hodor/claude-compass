@@ -13,9 +13,10 @@ left there: any run folder older than one day goes.
 
 The run folder becomes `tempfile.tempdir` and the value of `TEMP`, `TMP` and
 `TMPDIR`, so child processes (the compass CLI, git, node) write there too.
-`COMPASS_REAL_TEMP` keeps the folder `TEMP` named before. Under pytest-xdist
-the controller owns the run folder and every worker, which inherits the
-controller's environment, makes its own folder inside it. A run removes its
+`COMPASS_REAL_TEMP` keeps the folder `TEMP` named before. A process a run
+started, such as a pytest-xdist worker or a `multiprocessing` worker, makes
+its folder inside the folder of that run, so the run removes it also when the
+process is killed. A run removes its
 folder with a handler that clears the read-only bit and retries, which a git
 repository's object files on Windows need. `COMPASS_TEST_KEEP=1` keeps the
 folder after the run.
@@ -93,12 +94,11 @@ def sweep_stale_runs(base, now=None):
 
 
 def _create_run_folder():
-    """A new run folder: inside the controller's folder for an xdist worker,
-    else under the base, after the base is swept of stale runs."""
+    """A new run folder: inside the folder of the run that started this
+    process, else under the base, after the base is swept of stale runs."""
     inherited = os.environ.get(RUN_ENV, "").strip()
-    is_worker = bool(os.environ.get(XDIST_ENV)) and inherited and Path(inherited).is_dir()
     os.environ.setdefault(REAL_TEMP_ENV, tempfile.gettempdir())
-    if is_worker:
+    if inherited and Path(inherited).is_dir():
         return Path(tempfile.mkdtemp(prefix=WORKER_PREFIX, dir=inherited))
     return new_run_folder(base_folder())
 
