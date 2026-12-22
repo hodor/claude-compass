@@ -363,6 +363,30 @@ def test_a_refused_prepare_changes_nothing(root, case):
     assert not folder.exists() or list(folder.iterdir()) == []
 
 
+@pytest.mark.parametrize("given,place", [
+    (".", "project/runs"), (".", "project/.claude/worktrees"),
+    ("src", "project/runs"), (".", "linked/runs")],
+    ids=["main-checkout", "below-claude", "project-given-as-subfolder",
+         "linked-worktree"])
+def test_a_run_folder_inside_the_project_is_refused_and_changes_nothing(
+        root, given, place):
+    """Adversarial where: a run folder below any checkout of the project reads
+    that checkout's `CLAUDE.md` in both arms, also when the project is given as
+    one of its subfolders."""
+    project = make_project(root)
+    linked = root / "linked"
+    git(project, "worktree", "add", "-q", "--detach", str(linked))
+    folder = root / place / NAME
+    before = tree_bytes(project), tree_bytes(linked), worktrees(project)
+    triallib = lib()
+    with pytest.raises(triallib.TrialRunError, match="inside the project"):
+        triallib.prepare(project / given, folder,
+                         git(project, "rev-parse", "HEAD"), "with")
+    assert not folder.exists()
+    assert (tree_bytes(project), tree_bytes(linked),
+            worktrees(project)) == before
+
+
 # ----- prepare: the base commit and the project
 
 @pytest.mark.parametrize("arm", ["with", "without"])

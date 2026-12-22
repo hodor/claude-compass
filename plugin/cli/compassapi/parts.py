@@ -66,7 +66,8 @@ only from a shipped name (`link_to`), so no name a person chose reaches a part.
 
 The shipped names live in `parts.json` beside this file: every skill folder,
 every agent with the skills it preloads and the character count of its body,
-every rule file and every command. `manifest_from_plugin` builds that list from
+every rule file, every command of the CLI and every slash command file
+(`slash_commands`). `manifest_from_plugin` builds that list from
 the `plugin/` folder, `check_manifest` reports where it differs from the files,
 and `write_manifest` saves it:
 
@@ -186,8 +187,9 @@ def manifest_from_plugin(plugin_dir: Union[str, Path],
                          commands: Optional[Iterable[str]] = None) -> Manifest:
     """The list of names the `plugin/` folder ships: each skill folder holding
     a `SKILL.md`, each agent of `templates/agents` with the skills it preloads
-    and the character count of its body, each file of `templates/rules`, and
-    each command (`maincli.COMMAND_SPECS` unless `commands` is given)."""
+    and the character count of its body, each file of `templates/rules`, each
+    command (`maincli.COMMAND_SPECS` unless `commands` is given) and each slash
+    command file of `templates/commands`."""
     root = Path(plugin_dir)
     skills_dir = root / "skills"
     skills = sorted(path.name for path in skills_dir.iterdir()
@@ -203,11 +205,14 @@ def manifest_from_plugin(plugin_dir: Union[str, Path],
     rules_dir = root / "templates" / "rules"
     rules = sorted(path.name for path in rules_dir.glob("*.md")) \
         if rules_dir.is_dir() else []
+    slash_dir = root / "templates" / "commands"
+    slash_commands = sorted(path.name for path in slash_dir.glob("*.md")) \
+        if slash_dir.is_dir() else []
     if commands is None:
         import maincli
         commands = [name for name, _ in maincli.COMMAND_SPECS]
     return {"skills": skills, "agents": agents, "rules": rules,
-            "commands": sorted(commands)}
+            "commands": sorted(commands), "slash_commands": slash_commands}
 
 
 def check_manifest(manifest: Manifest, plugin_dir: Union[str, Path],
@@ -219,7 +224,8 @@ def check_manifest(manifest: Manifest, plugin_dir: Union[str, Path],
     shipped = manifest_from_plugin(plugin_dir, commands)
     problems = []  # type: List[str]
     for key, noun in (("skills", "skill"), ("agents", "agent"),
-                      ("rules", "rule"), ("commands", "command")):
+                      ("rules", "rule"), ("commands", "command"),
+                      ("slash_commands", "slash command")):
         listed = set(manifest.get(key, ()))
         found = set(shipped[key])
         for name in sorted(found - listed):
