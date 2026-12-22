@@ -149,6 +149,20 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `text` (or one of only spaces) and a `text` or `base` that is not a
                                        string are answered 400; a refusal writes
                                        nothing.
+    GET  /r/<id>/<i>/<token>/files/<relative path>
+                                       a file inside the folder of the listed page
+                                       at `<i>`, after `..` and symlinks are
+                                       resolved, of a type `reviewfiles.TYPES`
+                                       holds; nothing inside the review folder.
+                                       Streamed, with its Content-Type, `nosniff`,
+                                       an ETag (304 on If-None-Match),
+                                       `Cache-Control: no-cache` and one byte range
+                                       (206, or 416 past the end). Everything else
+                                       is 404. A script in the served
+                                       page adds a `<base href>` naming this
+                                       route, so its relative addresses reach
+                                       it; a page that sets a `<base href>` of
+                                       its own keeps it.
     GET  /ping[?nonce=<n>]             `{"service"}`, and with a nonce of 16 to
                                        128 letters and digits `"proof"`, the
                                        `ping_proof` of it, which only a holder of
@@ -217,9 +231,9 @@ names a document that is not a whole number, or gives a verdict that is not
 `approved` or `changes` is answered 400, and a `changes` with no note too; a
 position past the last document is answered 404. Every answer carries
 `Referrer-Policy: no-referrer` (the addresses hold tokens) and
-`X-Content-Type-Options: nosniff`, every answer but a `/static` file
-`Cache-Control: no-store`, and none a CORS header. A bar and a page are framed
-by the service's own pages alone
+`X-Content-Type-Options: nosniff`, every answer `Cache-Control: no-store` (a
+`/static` file is kept by the browser, a page's file is `no-cache`), and none a
+CORS header. A bar and a page are framed by the service's own pages alone
 (`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options:
 SAMEORIGIN`).
 
@@ -255,6 +269,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 import dirwatch
 import proctree
 import launchguard
+import reviewfiles
 import reviewindex
 import reviewlib
 import reviewloop
@@ -1036,7 +1051,7 @@ def response_head(status, headers, cache="no-store"):
     unless `cache` says otherwise."""
     lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
              f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
-             *(f"{name}: {value}" for name, value in headers),
+             *(f"{name}: {value}" for name, value in headers if name != "X-Content-Type-Options"),
              f"Cache-Control: {cache}", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
@@ -1201,6 +1216,8 @@ class Handler:
         if len(rest) < 3:
             raise Refusal(403, "a page address carries its token")
         review_id = self.check_token(service, rest[0], rest[2])
+        if verb == "GET" and len(rest) > 4 and rest[3] == "files":
+            return self.serve_file(service, review_id, rest[1], rest[4:])
         tail = rest[3] if len(rest) == 4 else ("" if len(rest) == 3 else None)
         if (verb, tail) not in (("GET", ""), ("POST", "message"), ("GET", "events")):
             raise Refusal(404, "not found")
@@ -1364,6 +1381,26 @@ class Handler:
         LiveRequest(service, self.connection, page_id, review_id,
                     int(seen) if _LENGTH.fullmatch(seen) else None, mark or None).open()
 
+    def serve_file(self, service, review_id, index_text, relative):
+        """A file beside the page at position `index_text`, streamed from disk."""
+        _, request = service.open_review(review_id, read_only=True)
+        index = self.document_index(request, index_text)
+        located = reviewlib.locate(service.vault, request)
+        if located is None:
+            raise Refusal(404, "the review's documents cannot be placed")
+        target = reviewfiles.find(located[1][index][1].parent, reviewlib.review_dir(service.vault), relative)
+        if target is None:
+            raise Refusal(404, "not found")
+        try:
+            status, headers, source = reviewfiles.answer(target, self.headers)
+        except OSError:
+            raise Refusal(404, "not found")
+        head = response_head(status, headers, "no-cache")
+        if source is None:
+            self.connection.write(head)
+        else:
+            self.connection.send_file(head, source)
+
     def serve_page(self, service, review_id, index, request_path, request):
         located = reviewlib.locate(service.vault, request)
         if located is None:
@@ -1380,9 +1417,10 @@ class Handler:
                               for path in (MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE))
         except OSError:
             raise Refusal(404, "the page or the note layer cannot be read")
+        shown = reviewfiles.with_base(page_text, mask_inert(page_text))
         if reviewlib.is_read_only(request):
             reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
-            return self.answer_page(build_read_only_page(page_text, reading))
+            return self.answer_page(build_read_only_page(shown, reading))
         state, text, body = service.state_of(request_path, index)
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
         state["channel"] = make_channel_key(service.secret, review_id, index)
@@ -1396,7 +1434,7 @@ class Handler:
             page = Page(body, text)
             service.replace_page(review_id, index, page)
             page.fields = reviewlib.page_fields(page_text)
-        html = build_page(page_text, layer, state)
+        html = build_page(shown, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
                 claim_review(request_path)
@@ -2977,11 +3015,12 @@ class Service:
 
 def list_code_files():
     """The files a running service is stale without: this module, the review
-    library, the loop, the index, the folder watch, the launch guard, the
+    library, the loop, the index, the page's files, the folder watch, the launch guard, the
     process helper, the review surfaces it imports and the four layer files."""
     here = Path(__file__).resolve()
     surfaces = [Path(module.__file__).resolve() for module in (web, obsidian, vscode)]
     return [here, here.with_name("reviewlib.py"), here.with_name("reviewloop.py"), here.with_name("reviewindex.py"),
+            here.with_name("reviewfiles.py"),
             here.with_name("dirwatch.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
             *surfaces, MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
 

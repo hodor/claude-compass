@@ -27,6 +27,9 @@ LINE_BYTES = 64 * 1024
 HEADER_LINES = 100
 BACKLOG_BYTES = 16 * 1024 * 1024
 LINGER_SECONDS = 5
+FILE_CHUNK = 256 * 1024
+# A client that takes no byte of a file for this long is closed.
+STALL_SECONDS = 300
 VERBS = ("GET", "POST", "OPTIONS")
 
 
@@ -173,11 +176,12 @@ class Timer:
 
 
 class Connection:
-    """One client. `write` queues bytes; `hold` keeps the connection after its
-    request is handled; `finish` closes it once the queue is sent."""
+    """One client. `write` queues bytes and `send_file` a file after them; `hold`
+    keeps the connection after its request is handled; `finish` closes it once
+    the queue is sent."""
 
     __slots__ = ("loop", "sock", "fd", "inbox", "outbox", "request", "held", "finishing", "shut", "closed",
-                 "timer", "on_close", "on_stop", "writing")
+                 "timer", "on_close", "on_stop", "writing", "source")
 
     def __init__(self, loop, sock):
         self.loop = loop
@@ -190,6 +194,7 @@ class Connection:
         self.timer = None
         self.on_close = None
         self.on_stop = None
+        self.source = None
 
     def hold(self, on_close, on_stop=None):
         """Keep the connection open after its request. `on_close` runs when it
@@ -209,20 +214,42 @@ class Connection:
         self.outbox += data
         self.flush()
 
+    def send_file(self, head, source):
+        """Queue `head`, then the bytes of `source` (`read(count)`, `close()`),
+        read one chunk each time the socket has taken the one before."""
+        if self.closed or self.shut:
+            source.close()
+            return
+        self.source = source
+        self.write(head)
+
+    def drop_source(self):
+        source, self.source = self.source, None
+        if source is not None:
+            source.close()
+
     def flush(self):
         try:
+            if self.source is not None and not self.outbox:
+                self.outbox += self.source.read(FILE_CHUNK)
+                if not self.outbox:
+                    self.drop_source()
             while self.outbox:
-                del self.outbox[: self.sock.send(self.outbox)]
+                sent = self.sock.send(self.outbox)
+                del self.outbox[:sent]
+                if self.source is not None:
+                    self.clear_timer()
+                    self.timer = self.loop.after(STALL_SECONDS, self.close)
         except BlockingIOError:
             pass
         except OSError:
             self.close()
             return
-        wanted = bool(self.outbox)
+        wanted = bool(self.outbox) or self.source is not None
         if wanted != self.writing:
             self.writing = wanted
             self.loop.poller.want_write(self.fd, wanted)
-        if self.finishing and not self.outbox and not self.shut:
+        if self.finishing and not wanted and not self.shut:
             self.shut = True
             with contextlib.suppress(OSError):
                 self.sock.shutdown(socket.SHUT_WR)
@@ -242,7 +269,7 @@ class Connection:
             self.finishing = True
             self.clear_timer()
             self.flush()
-            if not self.closed and not self.shut:
+            if not self.closed and not self.shut and self.source is None:
                 self.timer = self.loop.after(self.loop.request_seconds, self.close)
 
     def close(self):
@@ -250,6 +277,7 @@ class Connection:
             return
         self.closed = True
         self.clear_timer()
+        self.drop_source()
         self.loop.drop(self)
         with contextlib.suppress(OSError):
             self.sock.close()
