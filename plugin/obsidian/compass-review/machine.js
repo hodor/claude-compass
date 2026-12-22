@@ -28,10 +28,16 @@
 //              own look.
 //   priority   the states the character can show, loudest first; the first one present in a
 //              combination of part states is the one shown. `rest` is the last of them.
+//   stall_seconds, turn_quiet_seconds, wake_grace_seconds
+//              how long a claim that Compass works stands with nothing to back it, how long a
+//              turn reads as running with no hook event, and how long a woken session does.
 //
 //   problems(machine) -> [text]  the broken references, missing reasons and repeated names
 //   shown(combo)      -> "part.state" | null   the state shown for { part: state }
 //   can(action, combo) -> { ok, reason, by }   whether the action is allowed beside these states
+//   judgeFacts(facts) -> [state, again]   what Compass is doing on a review, from its facts
+//   statusWords(status) -> text | null    the words of a status that waits on the human
+//   readShown(io, requestPath, now)       the judged status of a review, read from its files
 //   error             -> text | null   the problems of the table in this file
 
 (function (root, factory) {
@@ -87,7 +93,7 @@
     {"id": "taken", "part": "send", "label": "Picked up", "read": "files", "quiet": false, "final": false, "look": "state_send_taken", "message": "Compass has your notes.", "allows": [], "found_in": ["research-8", "run-1", "run-2"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "working", "part": "send", "label": "Compass working", "read": "files", "quiet": false, "final": false, "look": "state_send_working", "message": "Compass is working on your notes.", "allows": [], "found_in": ["research-8", "decision-4"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "stopped", "part": "send", "label": "Stopped without finishing", "read": "files", "quiet": false, "final": false, "look": "state_send_stopped", "message": "Compass stopped.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["run-1", "fault-stuck-working"], "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
-  {"id": "handed_off", "part": "send", "label": "Waiting on another review", "read": "files", "quiet": false, "final": false, "look": "state_send_handed_off", "message": "Waiting for your answer in another review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["fault-stuck-working"], "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "handed_off", "part": "send", "label": "Waiting on another review", "read": "files", "quiet": false, "final": false, "look": "state_send_handed_off", "message": "Waiting for your answer in another review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["fault-stuck-working"], "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "done", "part": "send", "label": "Done", "read": "files", "quiet": false, "final": false, "look": "state_send_done", "message": "All done. Ready for your review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"]},
     {"id": "touring", "part": "send", "label": "Touring the changes", "read": "live", "quiet": false, "final": false, "look": "state_send_touring", "message": "Here is what changed.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"], "live_in": "page memory"},
     {"id": "stranded", "part": "send", "label": "Send left without an answer", "read": "files", "quiet": false, "final": true, "look": "state_send_stranded", "message": "This send got no answer because the review ended.", "allows": [], "found_in": ["run-1", "run-2"], "refusal": "The review ended before this send was answered.", "only_with": {"lifecycle": ["closed", "withdrawn", "replaced"]}},
@@ -150,7 +156,7 @@
     {"id": "stale_done_ignored", "part": "send", "from": ["saved_waiting", "saved_unheard"], "to": "=", "by": "files", "when": "a done status of an earlier round is held while the new send is untaken", "kind": "keeps", "look": "event_send_stale_done_ignored", "message": "The earlier round's finish was ignored for your new send.", "found_in": ["run-1"]},
     {"id": "agent_stopped", "part": "send", "from": ["idle", "taken", "working"], "to": "stopped", "by": "files", "when": "the turn of the owning session ends with the work unfinished, or with no turn record a working status goes stall_seconds with no progress and no waiting command", "kind": "change", "look": "event_send_agent_stopped", "message": "Compass stopped without finishing.", "found_in": ["run-1"]},
     {"id": "agent_hands_off", "part": "send", "from": ["idle", "taken", "working", "stopped"], "to": "handed_off", "by": "files", "when": "after a changes answer the same session asks for another review that waits on the human and no newer review lists these documents", "kind": "change", "look": "event_send_agent_hands_off", "message": "Compass put this off until you answer another review.", "found_in": ["fault-stuck-working"]},
-  {"id": "agent_returns", "part": "send", "from": ["stopped", "handed_off"], "to": "working", "by": "files", "when": "a turn of the owning session runs again, or a working status is written, once no other review is waited on", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
+    {"id": "agent_returns", "part": "send", "from": ["stopped", "handed_off"], "to": "working", "by": "files", "when": "a turn of the owning session runs again, or a working status is written, once no other review is waited on", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
     {"id": "tour_starts", "part": "send", "from": ["done"], "to": "touring", "by": "page", "when": "a tour of the changes is stored and not yet seen", "kind": "change", "look": "event_send_tour_starts", "message": "The tour of changes starts.", "found_in": ["research-8"]},
     {"id": "tour_ends", "part": "send", "from": ["touring"], "to": "done", "by": "page", "when": "the tour is ended or finished", "kind": "change", "look": "event_send_tour_ends", "message": "The tour of changes ended.", "found_in": ["research-8"]},
     {"id": "send_stranded", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped", "handed_off"], "to": "stranded", "by": "files", "when": "the review is withdrawn or replaced while the send is outstanding", "kind": "change", "look": "event_send_send_stranded", "message": "The review ended with your send unanswered.", "found_in": ["run-1", "run-2"]},
@@ -385,7 +391,7 @@
     const running = !!turn && turn.running && now - turn.at < m.turn_quiet_seconds;
     const pending = facts.newest_send > facts.taken_send || facts.answers > facts.taken_answers;
     if (!pending && status && status.state === "done" && covers(status, facts)) return [null, null];
-    if (facts.handoff) return ["handed_off", RECHECK_SECONDS];
+    if (facts.handoff && !pending) return ["handed_off", RECHECK_SECONDS];
     if (pending) {
       if (!turn || facts.waiter) return [null, turn ? RECHECK_SECONDS : null];
       if (turn.gone) return ["session_gone", null];
@@ -420,7 +426,7 @@
 
   // What a page says of a status that waits on the human (stopped,
   // session_gone, handed_off or unheard), or null for any other. The same
-  // words as `status_words` in plugin/cli/reviewlib.py.
+  // words as `word_status` in plugin/cli/reviewlib.py.
   function statusWords(status, m = MACHINE) {
     const key = status && Object.prototype.hasOwnProperty.call(WAITING_STATES, status.state)
       ? WAITING_STATES[status.state] : null;
@@ -438,7 +444,7 @@
   // seconds. `io` reads the files, with paths separated by "/": read(path) and
   // list(folder) (the file paths) reject for what is not there, mtime(path)
   // gives milliseconds or null, alive(pid) tells whether a process runs.
-  // `review_facts` and `judge_status` in plugin/cli/reviewlib.py read the same.
+  // `gather_facts` and `judge_status` in plugin/cli/reviewlib.py read the same.
   async function readShown(io, requestPath, now, m = MACHINE) {
     const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
     const json = async (path) => {
@@ -487,19 +493,48 @@
       return known.length ? Math.max(...known) : null;
     };
 
-    const sends = numbered("send");
+    // A file counts when it is a well-formed send or answer of its review, as `reviewlib` reads it.
+    const isWord = (word) => word === "approved" || word === "changes";
+    const isMark = (e) => isObject(e) && typeof e.file === "string" && typeof e.read === "boolean"
+      && (e.note === undefined || e.note === null || typeof e.note === "string") && (!("verdict" in e) || isWord(e.verdict));
+    const isAnswer = (body, req) => isObject(body) && body.id === req.id && isWord(body.verdict)
+      && ["comments", "edited", "files"].every((key) => body[key] === undefined || Array.isArray(body[key]))
+      && (body.files || []).every(isMark);
+    const isPartial = (body, req) => {
+      if (!isAnswer(body, req) || !body.files || !body.files.length) return false;
+      const indexes = body.files.map((e) => e.index);
+      const count = listed(req).length;
+      return indexes.every((i) => Number.isInteger(i) && i >= 0 && i < count) && new Set(indexes).size === indexes.length;
+    };
+
+    const sends = [];
+    for (const e of numbered("send").filter((x) => x.order.length === 1)) {
+      const body = await json(at(e.name));
+      if (body && Number.isInteger(body.n) && Number.isInteger(body.index)) sends.push(e);
+    }
     const takenSends = sends.filter((s) => held.has(taken(s.name)));
     const answers = [];
-    if (held.has(`${id}.verdict.json`)) answers.push({ name: `${id}.verdict.json`, kind: "whole" });
-    for (const e of numbered("verdict")) answers.push({ name: e.name, kind: "partial" });
-    for (const e of numbered("revision")) answers.push({ name: e.name, kind: "revision", index: e.order[0] });
-    for (const a of answers) a.body = await json(at(a.name));
     const words = new Map();
-    for (const a of answers.filter((x) => x.body)) {
-      const entries = Array.isArray(a.body.files) ? a.body.files : [];
-      if (a.kind === "whole") files.forEach((f, i) => words.set(i, (entries[i] || {}).verdict || a.body.verdict));
-      else if (a.kind === "revision") words.set(a.index, (entries[0] || {}).verdict || a.body.verdict);
-      else for (const entry of entries) if (!words.has(entry.index)) words.set(entry.index, entry.verdict || a.body.verdict);
+    const keep = (name, body) => answers.push({ name, body });
+    const whole = held.has(`${id}.verdict.json`) ? await json(at(`${id}.verdict.json`)) : null;
+    if (isAnswer(whole, request)) {
+      keep(`${id}.verdict.json`, whole);
+      files.forEach((f, i) => words.set(i, ((whole.files || [])[i] || {}).verdict || whole.verdict));
+    }
+    for (const e of numbered("verdict").filter((x) => x.order.length === 1)) {
+      const body = await json(at(e.name));
+      if (!isPartial(body, request)) continue;
+      keep(e.name, body);
+      for (const entry of body.files) if (!words.has(entry.index)) words.set(entry.index, entry.verdict || body.verdict);
+    }
+    const answered = new Set(words.keys());
+    for (const e of numbered("revision").filter((x) => x.order.length === 2)) {
+      const [index, number] = e.order;
+      const body = await json(at(e.name));
+      if (number < 1 || !answered.has(index) || !isPartial(body, request) || body.files.length !== 1
+        || body.files[0].index !== index) continue;
+      keep(e.name, body);
+      words.set(index, body.files[0].verdict || body.verdict);
     }
     if (!sends.length && !answers.length) return null;
 
@@ -521,12 +556,14 @@
     const stamp = id.slice(0, 15);
     const others = [];
     for (const name of names) {
-      if (!name.endsWith(suffix) || name === `${id}${suffix}`) continue;
+      // Only a review asked for no earlier than this one can take it over or be waited for.
+      if (!name.endsWith(suffix) || name === `${id}${suffix}` || name.slice(0, 15) < stamp) continue;
       const other = await json(at(name));
       if (other) others.push({ id: name.slice(0, -suffix.length), request: other });
     }
     const mine = new Set(files);
-    if (others.some((o) => o.id.slice(0, 15) > stamp && listed(o.request).some((f) => mine.has(f)))) return null;
+    if (others.some((o) => o.id.slice(0, 15) > stamp && o.request.read_only !== true
+      && listed(o.request).some((f) => mine.has(f)))) return null;
 
     const ownerOf = async (reviewId, req) => {
       let session = "";
@@ -548,16 +585,17 @@
         const written = await mtime(`${other.id}${suffix}`);
         if (written === null || written < answeredAt || other.request.read_only) continue;
         if ((await ownerOf(other.id, other.request)) !== session) continue;
-        if (held.has(`${other.id}.closed`) || held.has(`${other.id}.verdict.json`)) continue;
-        const count = listed(other.request).length;
+        if (held.has(`${other.id}.closed`)) continue;
+        if (held.has(`${other.id}.verdict.json`) && isAnswer(await json(at(`${other.id}.verdict.json`)), other.request)) continue;
         const covered = new Set();
         for (const name of names.filter((n) => n.startsWith(`${other.id}.verdict.`) && n.endsWith(".json"))) {
           const body = await json(at(name));
-          for (const entry of (body && body.files) || []) covered.add(entry.index);
+          if (isPartial(body, other.request)) for (const entry of body.files) covered.add(entry.index);
         }
-        if (covered.size >= count) continue;
+        if (covered.size >= listed(other.request).length) continue;
+        const first = listed(other.request).find((f) => typeof f === "string");
         const title = typeof other.request.title === "string" && other.request.title.trim()
-          ? other.request.title : listed(other.request)[0].split("/").pop();
+          ? other.request.title : first ? first.split("/").pop() : other.id;
         handoff = { id: other.id, title: title.split(/\s+/).filter(Boolean).join(" ") };
         break;
       }

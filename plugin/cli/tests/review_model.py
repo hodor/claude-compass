@@ -211,8 +211,8 @@ class ReviewWorld:
         path.write_text(json.dumps(body), encoding="utf-8")
 
     def stop(self):
-        """The session ends its turn with a `changes` answer it took and no
-        newer review."""
+        """The session ends its turn with its work unfinished: a taken send, or
+        with no send a `changes` answer it took, and no newer review."""
         if not reviewlib.send_files(self.path):
             self.answer(0, "changes", "rework it")
             self.hand_on()

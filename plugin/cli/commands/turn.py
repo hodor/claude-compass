@@ -40,14 +40,14 @@ def records_usage(args):
     return False
 
 
-def _take_line(path, request):
+def _build_take_line(path, request):
     review_id = path.name[: -len(".request.json")]
-    title = reviewlib.review_title(request, review_id)
+    title = reviewlib.read_review_title(request, review_id)
     return (f"Compass review {review_id} ({title}) holds an answer from the human that nobody has taken. "
             f"Run `compass review --wait {review_id}` in the background to take it.")
 
 
-def _busy_in_background(event):
+def _has_background_work(event):
     tasks = event.get("background_tasks")
     for task in tasks if isinstance(tasks, list) else []:
         if not isinstance(task, dict) or task.get("status") not in (None, "running", "pending"):
@@ -59,6 +59,17 @@ def _busy_in_background(event):
     return False
 
 
+def _find_claude(directory, session, event_name):
+    """The Claude Code process of the session: the one its turn record names
+    while that runs, else the one found above this hook. A prompt looks again."""
+    path = reviewlib.turn_path(directory, session)
+    body = reviewlib.read_json(path) if path else None
+    pid = body.get("pid") if isinstance(body, dict) else None
+    if event_name != "UserPromptSubmit" and type(pid) is int and pid > 0 and proctree.is_running(pid):
+        return pid
+    return proctree.find_ancestor_pid("claude")
+
+
 def _record(directory, session, event):
     name = event.get("hook_event_name")
     state = _RECORDS.get(name)
@@ -66,25 +77,25 @@ def _record(directory, session, event):
         return 0
     last = ""
     if name == "Stop":
-        if _busy_in_background(event):
+        if _has_background_work(event):
             state = "running"
         said = event.get("last_assistant_message")
         last = " ".join(said.split())[: reviewlib.LAST_WORDS_CHARS] if isinstance(said, str) else ""
-    reviewlib.write_turn(directory, session, state, pid=proctree.ancestor_pid("claude"), last=last)
+    reviewlib.write_turn(directory, session, state, pid=_find_claude(directory, session, name), last=last)
     if name == "Stop" and state == "ended":
         reviewlib.settle(directory, session)
     if name == "UserPromptSubmit":
         reviewlib.adopt_orphans(directory, session)
-        lines = [_take_line(path, request) for path, request in reviewlib.reviews_of(directory, session)
-                 if not reviewlib.has_live_waiter(path) and any(reviewlib.pending_hand_on(path, request))]
+        lines = [_build_take_line(path, request) for path, request in reviewlib.list_reviews_of(directory, session)
+                 if not reviewlib.has_live_waiter(path) and any(reviewlib.count_pending_hand_on(path, request))]
         if lines:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": "\n".join(lines)}}))
     return 0
 
 
-def _unwoken(path, request):
+def _find_unwoken(path, request):
     """The mark of the answer on `path` that waits and has woken nobody, or None."""
-    send, answers = reviewlib.pending_hand_on(path, request)
+    send, answers = reviewlib.count_pending_hand_on(path, request)
     if not send and not answers:
         return None
     mark = f"{send} {reviewlib.answer_count(path, request) if answers else 0}"
@@ -97,29 +108,29 @@ def _unwoken(path, request):
 
 def _wake(directory, session):
     me = os.getpid()
-    claude = proctree.ancestor_pid("claude")
+    claude = proctree.find_ancestor_pid("claude")
     mine = {}
     try:
         with contextlib.closing(dirwatch.FolderWatch()) as changes:
             changes.add(directory)
             while True:
                 found = []
-                for path, request in reviewlib.reviews_of(directory, session):
+                for path, request in reviewlib.list_reviews_of(directory, session):
                     if reviewlib.has_live_waiter(path, but=me):
                         continue
                     if path not in mine:
                         mine[path] = reviewlib.waiter_path(path, me)
                         mine[path].write_bytes(b"")
-                    mark = _unwoken(path, request)
+                    mark = _find_unwoken(path, request)
                     if mark:
                         found.append((path, request, mark))
                 if found:
                     for path, request, mark in found:
                         path.with_name(path.name.replace(".request.json", ".woke")).write_bytes(mark.encode("ascii"))
                     reviewlib.write_turn(directory, session, "woken")
-                    sys.stderr.write("\n".join(_take_line(path, request) for path, request, _ in found) + "\n")
+                    sys.stderr.write("\n".join(_build_take_line(path, request) for path, request, _ in found) + "\n")
                     return WAKE_EXIT
-                open_now = {path for path, _ in reviewlib.reviews_of(directory, session)
+                open_now = {path for path, _ in reviewlib.list_reviews_of(directory, session)
                             if not reviewlib.has_live_waiter(path, but=me)}
                 for path in [path for path in mine if path not in open_now]:
                     mine.pop(path).unlink(missing_ok=True)
@@ -127,9 +138,9 @@ def _wake(directory, session):
                     return 0
                 changes.wait(SESSION_CHECK_SECONDS)
     finally:
-        for mark in mine.values():
+        for waiter in mine.values():
             with contextlib.suppress(OSError):
-                mark.unlink()
+                waiter.unlink()
 
 
 def run(args):

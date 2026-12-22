@@ -95,7 +95,7 @@ class Stalls:
         return reviewlib.review_state(self.request_file(rid), only=("send",))["parts"]["send"]
 
     def shown(self, rid=None, **options):
-        return reviewlib.shown_status(self.request_file(rid), **options)
+        return reviewlib.read_shown_status(self.request_file(rid), **options)
 
 
 class StoppedAfterAVerdict(Stalls, ServeProject):
@@ -183,7 +183,7 @@ class StoppedAfterAVerdict(Stalls, ServeProject):
         before = time.time()
         reviewlib.set_progress(path, "working", "Writing the record again")
         status = self.read_notes(self.rid, 1)["status"]
-        stamp = reviewlib.datetime.fromisoformat(status["at"]).timestamp()
+        stamp = datetime.fromisoformat(status["at"]).timestamp()
         self.assertGreaterEqual(stamp, before - 1)
         self.assertEqual(self.shown()["state"], "working")
 
@@ -207,7 +207,7 @@ class NoStallWithoutAVerdict(NotesProject):
         path = self.request_path(rid)
         reviewlib.set_progress(path, "working", "Answering the note")
         later = time.time() + 5 * HOUR
-        self.assertEqual(reviewlib.shown_status(path, now=later)["state"], "working")
+        self.assertEqual(reviewlib.read_shown_status(path, now=later)["state"], "working")
         self.assertTrue(reviewlib.send_round_open(path))
 
 
@@ -276,7 +276,7 @@ class TurnOfTheSession(Turns, ServeProject):
         with ids_ahead(1), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
             request = self.send(str(self.spec2))
         path = self.request_file(request["id"])
-        self.assertEqual(reviewlib.owner_of(path), SESSION)
+        self.assertEqual(reviewlib.read_owner(path), SESSION)
         self.assertNotIn("session", request)
 
     def test_a_running_turn_reads_working_however_old_the_status_is(self):
@@ -292,7 +292,7 @@ class TurnOfTheSession(Turns, ServeProject):
         self.record("running")
         self.assertEqual(self.send_part(), "working")
 
-    def test_a_turn_that_ended_after_a_changes_answer_reads_stopped_at_once_with_the_last_words(self):
+    def test_a_turn_that_ended_after_a_changes_answer_reads_stopped_at_once_with_the_progress_text(self):
         self.owned()
         self.record("ended", last="Waiting for the seeds")
         self.assertEqual(self.send_part(), "stopped")
@@ -402,6 +402,13 @@ class HandedOff(Turns, ServeProject):
         self.assertEqual(reviewlib.review_state(path, only=("send",))["parts"]["send"], "handed_off")
         self.assertFalse(reviewlib.compass_works(path))
 
+    def test_a_send_made_while_waiting_elsewhere_is_not_put_off(self):
+        self.owned()
+        self.newer_review()
+        self.record("ended")
+        self.send_note()
+        self.assertEqual(self.send_part(), "saved_unheard")
+
     def test_another_sessions_review_is_not_waited_for(self):
         self.owned()
         self.newer_review(OTHER)
@@ -448,6 +455,12 @@ class TurnHook(Turns, ServeProject):
             {"type": "shell", "status": "running", "command": f"python compass review --wait {self.rid}"}])
         self.assertFalse(self.recorded()["running"])
 
+    def test_a_stop_recorded_beside_a_wake_leaves_the_session_woken(self):
+        self.owned()
+        self.record("woken")
+        self.hook("Stop")
+        self.assertTrue(self.recorded()["running"])
+
     def test_the_end_of_the_session_is_recorded(self):
         self.owned()
         self.hook("SessionEnd")
@@ -475,18 +488,21 @@ class TurnHook(Turns, ServeProject):
         self.send_note()
         self.record("closed")
         _, out, _ = self.hook("UserPromptSubmit", session=OTHER)
-        self.assertEqual(reviewlib.owner_of(path), OTHER)
+        self.assertEqual(reviewlib.read_owner(path), OTHER)
         self.assertIn(self.rid, out)
 
     def test_a_prompt_in_a_new_session_leaves_the_reviews_of_one_that_lives(self):
         path = self.owned()
         self.record("ended")
         self.hook("UserPromptSubmit", session=OTHER)
-        self.assertEqual(reviewlib.owner_of(path), SESSION)
+        self.assertEqual(reviewlib.read_owner(path), SESSION)
 
     def test_a_hook_with_unreadable_input_stays_silent(self):
-        with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"not json"), encoding="utf-8")):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"not json"), encoding="utf-8")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(turn.run(["--hook"]), 0)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
 
     def test_the_background_hook_wakes_for_an_untaken_send_and_leaves_it_untaken(self):
         self.owned()
@@ -622,6 +638,29 @@ class TheEditorReadsTheSameFiles(Turns, ServeProject):
         library = shown if shown and shown.get("judged") else None
         self.assertEqual(editor, library, step)
         return library and library["state"]
+
+    def test_files_that_are_no_send_or_answer_count_in_neither(self):
+        self.owned()
+        self.record("ended")
+        folder = self.request_file().parent
+        (folder / f"{self.rid}.send.7.json").write_text(json.dumps({"n": "7", "index": 0}), encoding="utf-8")
+        for name in ("verdict.json", "verdict.2.json", "revision.0.1.json"):
+            (folder / f"{self.rid}.{name}").write_text(
+                json.dumps({"id": "another", "verdict": "changes"}), encoding="utf-8")
+        self.assertIsNone(self.assert_same("malformed files"))
+
+    def test_a_later_page_to_read_takes_nothing_over_in_either(self):
+        self.owned()
+        self.send_note()
+        self.send_taken_path(self.rid).write_bytes(b"")
+        self.record("ended", ago=-5)
+        other = self.newer_review()
+        path = self.request_file().with_name(f"{other}.request.json")
+        request = json.loads(path.read_text(encoding="utf-8"))
+        listed = json.loads(self.request_file().read_text(encoding="utf-8"))
+        request.update(read_only=True, file=listed["file"], files=listed.get("files"))
+        path.write_text(json.dumps({k: v for k, v in request.items() if v is not None}), encoding="utf-8")
+        self.assertEqual(self.assert_same("a page to read"), "stopped")
 
     def test_every_step_of_a_review_reads_the_same_in_both(self):
         self.owned()

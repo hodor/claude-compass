@@ -11479,7 +11479,7 @@ describe("the status of a review no one reports on", () => {
   const seed = () => ({
     [`${PLUGIN_DIR}/machine.js`]: fs.readFileSync(path.join(__dirname, "..", "compass-review", "machine.js"), "utf8"),
     [`${PG_DIR}/1.owner`]: OWNER,
-    [`${PG_DIR}/1.verdict.1.json`]: JSON.stringify({ id: "1", verdict: "changes", files: [{ index: 1, file: PG_PAGE, verdict: "changes" }], at: new Date().toISOString() }),
+    [`${PG_DIR}/1.verdict.1.json`]: JSON.stringify({ id: "1", verdict: "changes", files: [{ index: 1, file: PG_PAGE, read: true, verdict: "changes" }], at: new Date().toISOString() }),
     [`${PG_DIR}/1.verdict.1.taken`]: "",
     [turnFile]: turn("running"),
   });

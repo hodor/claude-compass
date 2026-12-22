@@ -932,7 +932,7 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
     hinted = False
     asleep = False
     reviewlib.set_owner(request_path, os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
-    with reviewlib.waiting_command(request_path), contextlib.closing(dirwatch.FolderWatch()) as changes:
+    with reviewlib.mark_waiting(request_path), contextlib.closing(dirwatch.FolderWatch()) as changes:
         changes.add(Path(request_path).parent)
         while deadline is None or time.monotonic() < deadline:
             if _hand_on(request, request_path, documents, root, vault, surface_root):

@@ -358,7 +358,7 @@ def is_running(pid):
         kernel32.CloseHandle(handle)
 
 
-def ancestor_pid(program):
+def find_ancestor_pid(program):
     """The id of the nearest ancestor of this process whose program name is
     `program` or `program.exe`, or None."""
     names = (program, f"{program}.exe")

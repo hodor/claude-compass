@@ -36,14 +36,14 @@ function standalone(look) {
   return { doc, made, shown, line, changes };
 }
 
-function layer() {
+function layer(options = {}) {
   const doc = new kit.FakeDocument();
   const root = doc.createElement("div");
   doc.body.appendChild(root);
   const host = kit.makeHost();
   const clock = kit.makeClock(Date.UTC(2026, 11, 19, 12, 0, 0), 1000);
   const page = { slides: [{ id: "s1", title: "Budget", number: 1, cards: [] }] };
-  const mounted = notes.mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character, machine });
+  const mounted = notes.mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character, machine, ...options });
   const shown = () => named(doc.body, "cn-character-message").filter((e) => !kit.isHidden(e));
   const line = () => (shown().length ? kit.visibleText(shown()[0]) : null);
   return { layer: mounted, shown, line };
@@ -174,6 +174,13 @@ describe("the line on the review layer", () => {
     const { layer: l, line } = layer();
     l.receive({ type: "status", status: { state: "handed_off", title: "The planting plan", judged: true, after_send: 0 } });
     assert.equal(line(), "Waiting for your answer in The planting plan.");
+  });
+
+  it("promises no pickup of a send once nothing is left to do", () => {
+    /** Adversarial where: a rest status falls through to a send that waits to be picked up. */
+    const { layer: l, line } = layer({ sends: 1 });
+    l.receive({ type: "status", status: { state: "rest", judged: true, after_send: 1, after_answers: 1 } });
+    assert.notEqual(line(), WORDS.state_send_saved_waiting);
   });
 
   it("returns to the open review's words when the status is cleared", () => {

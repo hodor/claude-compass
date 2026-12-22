@@ -84,7 +84,7 @@ The page has two levels of answer. In each document's panel, "Approve this docum
 
 Work in this order. Each step needs the one before it.
 
-1. To say what you are doing, run `compass review --progress <id> working "<what you are doing>"`. For long work add the count: `compass review --progress <id> working "<text>" --step <K> --of <M>`. The page shows that you are working and turns Send off with or without it.
+1. At the start of each round, say what you are doing with `compass review --progress <id> working "<what you are doing>"`. For long work add the count: `compass review --progress <id> working "<text>" --step <K> --of <M>`. The page shows that you are working and turns Send off with or without it.
 2. Reply in each open note, as Compass: `compass review --reply <id> <note> "<text>"`. One reply for each note, in the note's own thread, never one answer for several. Sign nothing with a model's name.
 3. Propose ideas that follow from the notes inside the note that sparked them. Never apply an idea unasked.
 4. Revise the record first and commit it. A decision the human marked on a card goes into the record's "Decisions from the review" section.
@@ -104,7 +104,7 @@ A send that carries changed answers ends its lines with one block, after the `no
 
 The lines follow page order. A send with no changed answer has no block. A verdict prints the block `answers <review-id> verdict: <M> of <M>` with every answer. Act on each answer line as you act on an open note: reply where the answer calls for it, revise the record first, and rebuild the page.
 
-After a `changes` verdict, send the revised document as a new review. The old page shows that you are working while your turn runs, with the text of `--progress <id> working "<what you revise>"` when you give one, then links to the new review and moves there. When the next version has to wait for an answer in another review, send that review: the old page says that it waits there and links to it. A turn that ends with neither shows the old page as stopped, with your last words, so make the last words say what comes next. The new review starts with the old review's notes, replies and tour for each document, marked as from the last version.
+After a `changes` verdict, send the revised document as a new review. The old page shows that you are working while your turn runs, with the text of `--progress <id> working "<what you revise>"` when you give one, then links to the new review and moves there. When the next version has to wait for an answer in another review, send that review: the old page says that it waits there and links to it. A turn that ends with neither shows the old page as stopped, with your last words. In that case, say in your last words what comes next. The new review starts with the old review's notes, replies and tour for each document, marked as from the last version.
 
 ## The tour
 

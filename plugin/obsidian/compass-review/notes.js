@@ -2236,6 +2236,7 @@
       if (status && status.state === "working") return "working";
       if (status && status.state === "taken" && sentBefore(status) && sends > 0) return "taken";
       if (doneCurrent()) return tourActive ? "touring" : "done";
+      if (status && status.state === "rest" && sentBefore(status)) return "idle";
       return sends > 0 ? "saved_waiting" : "idle";
     }
 
@@ -3320,13 +3321,13 @@
           if (next.state === "done" && next.afterSend !== null && next.afterSend < sends) return;
           // A done written before the newest answer was handed on does not answer it.
           if (next.state === "done" && next.afterAnswers !== null && next.afterAnswers < answerCount) return;
-          const came = !!status && !!WAITING_SEND[status.state];
+          const wasWaiting = !!status && !!WAITING_SEND[status.state];
           status = next;
           // Compass no longer answers the newest send: the human can send again.
           if (next.state === "done" || (next.judged && WAITING_SEND[next.state] && sentBefore(next))) sendPending = false;
           sendPosting = false;
           eventHint = next.state === "done" ? "agent_done" : next.state === "handed_off" ? "agent_hands_off"
-            : WAITING_SEND[next.state] ? "agent_stopped" : came ? "agent_returns" : "agent_working";
+            : WAITING_SEND[next.state] ? "agent_stopped" : wasWaiting ? "agent_returns" : "agent_working";
         }
         renderStatus();
         startTourIfReady();

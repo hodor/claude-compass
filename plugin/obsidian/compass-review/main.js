@@ -3671,7 +3671,7 @@ class CompassReview extends Plugin {
     this.post(rec, { type: "status", status });
   }
 
-  // Posts the replies, tour and status of the notes file to the page. A file
+  // Posts the replies and tour of the notes file and the status to the page. A file
   // that is not whole, or is the one the page already has, posts nothing, and a
   // read that began before a newer read was posted is dropped.
   async pushNotes(rec, force) {
