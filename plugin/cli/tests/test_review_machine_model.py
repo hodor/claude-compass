@@ -317,7 +317,7 @@ def test_a_missing_hypothesis_fails_with_the_name_of_the_requirements_file():
 def test_random_calls_leave_the_files_reading_as_the_table_says():
     review_model.require_hypothesis()
     machine = review_model.make_machine(CODE_GAPS, set(TABLE_HOLES))
-    review_model.run_machine(machine, examples=40, steps=30)
+    review_model.run_machine(machine, examples=60, steps=30)
     assert RANDOM_LAYER_REACHES <= machine.reached, sorted(RANDOM_LAYER_REACHES - machine.reached)
     assert not machine.reached & CODE_GAPS
 
