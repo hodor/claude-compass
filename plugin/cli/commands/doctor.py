@@ -871,7 +871,7 @@ def _family_checks(vault_root):
     return checks
 
 
-def _research_keys_check():
+def _check_research_keys():
     """The research keys row. Each catalog entry carrying `key_env` names a
     free API key read from the environment; `sourceslib.read_key_state`
     reports it `set`, `missing` or `malformed`. All set is OK; any other
@@ -928,7 +928,7 @@ def _run_checks():
     checks.append(_retention_check())
     checks.append(_check_git_hooks(project_root))
     checks.append(_drift_check(vault_root))
-    checks.append(_research_keys_check())
+    checks.append(_check_research_keys())
     checks.extend(_review_surface_checks(vault_root))
     checks.append(_review_editor_check(vault_root))
     checks.extend(_host_checks(vault_root, project_root))
