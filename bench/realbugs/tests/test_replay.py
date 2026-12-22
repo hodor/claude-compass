@@ -77,7 +77,7 @@ never a real model.
 
 import json
 import os
-import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -86,6 +86,9 @@ import uuid
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "plugin" / "cli"))
+import tmplib  # noqa: E402
 
 TESTS_DIR = Path(__file__).resolve().parent
 REALBUGS_DIR = TESTS_DIR.parent
@@ -177,6 +180,7 @@ entry = {
     "responded": False,
 }
 if stall_at and invocation == stall_at:
+    entry["pid"] = os.getpid()
     if log_path:
         with open(log_path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry) + "\\n")
@@ -330,7 +334,12 @@ def scratch():
     try:
         yield path
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        gone = tmplib.remove_tree(path)
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+        assert gone, "scratch folder left behind: %s" % path
 
 
 def require_clean_temp(tmp_path):
@@ -759,6 +768,12 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
         process.kill()
     stdout, stderr = process.communicate(timeout=60)
     entries = read_fake_log(log) if log.is_file() else []
+    for entry in entries:
+        if entry.get("pid"):
+            try:
+                os.kill(entry["pid"], signal.SIGTERM)
+            except OSError:
+                pass
     assert entries, (
         "the run died at startup before any fixture session ran; the module is "
         "missing or the run refused to start\nstdout=%s\nstderr=%s" % (stdout, stderr)

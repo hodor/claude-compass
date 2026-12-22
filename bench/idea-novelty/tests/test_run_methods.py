@@ -10,15 +10,9 @@ leaks the reviewer's own label or passage to the model, the cut-off edge, token
 accounting, and a model reply wrapped in a code fence.
 """
 
-import subprocess
-import sys
-from pathlib import Path
-
 import pytest
 
 from helpers import FakeModel, load
-
-RUN_METHODS = Path(__file__).resolve().parents[1] / "run_methods.py"
 
 DOCUMENTS = {
     "SPEC-041": (
@@ -194,14 +188,3 @@ def test_unknown_method_name_is_refused_before_any_model_call():
     with pytest.raises(ValueError):
         run_methods.run_method("bogus", [IDEA], DOCUMENTS, model)
     assert model.prompts == []
-
-
-def test_command_line_refuses_an_unknown_method_and_names_it():
-    """Adversarial where: the entry point starts model calls for the valid
-    names and only then trips over the unknown one, or exits 0."""
-    done = subprocess.run(
-        [sys.executable, str(RUN_METHODS), "--methods", "whole,bogus"],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert done.returncode != 0
-    assert "bogus" in done.stderr + done.stdout

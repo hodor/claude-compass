@@ -131,6 +131,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sessionslib  # noqa: E402
+import tmplib  # noqa: E402
 
 try:
     from commands import clone
@@ -352,7 +353,7 @@ class CloneHarness(unittest.TestCase):
 
     def setUp(self):
         self.base = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.base, True)
+        self.addCleanup(lambda: self.assertTrue(tmplib.remove_tree(self.base), self.base))
         self.project = self.base / "proj"
         (self.project / ".compass").mkdir(parents=True)
         self.cfg = self.base / "cfg"

@@ -108,32 +108,20 @@ def test_a_line_year_the_crossref_record_lists_only_as_a_secondary_date_is_flagg
 @pytest.mark.parametrize("line_venue, record_venue", [
     ("Nature", "Nature Communications"),
     ("Epidemiology", "Journal of Clinical Epidemiology"),
-], ids=["journal name that begins the record's", "journal name that ends the "
-        "record's"])
-def test_a_line_venue_that_is_a_word_group_inside_the_record_venue_is_flagged(
-        tmp_path, line_venue, record_venue):
-    """Adversarial where: a venue held inside the other as whole words counts
-    as the same venue, so a different journal whose name is part of the
-    record's journal name passes."""
-    paper = build_crossref_paper(venue=record_venue)
-    line = build_line(paper, venue=line_venue)
-    code, out, _ = check_line(tmp_path, line, paper)
-    assert list_mismatches(out, "venue"), out
-    assert code == 1, out
-
-
-@pytest.mark.parametrize("line_venue, record_venue", [
     ("IEEE TCG", "IEEE Transactions on Visualization and Computer Graphics"),
     ("ESE", "2011 International Symposium on Empirical Software Engineering "
             "and Measurement"),
-], ids=["acronym that skips a word in the middle", "acronym that stops before "
-        "the last word"])
-def test_a_line_acronym_that_spells_only_some_words_of_the_record_venue_is_flagged(
+], ids=["journal name that begins the record's", "journal name that ends the "
+        "record's", "acronym that skips a word in the middle", "acronym that "
+        "stops before the last word"])
+def test_a_line_venue_that_names_only_part_of_the_record_venue_is_flagged(
         tmp_path, line_venue, record_venue):
-    """Adversarial where: an acronym passes when its letters start words of
-    the record's venue in order with any words left out between them, so a
-    different venue whose letters are a subsequence of the right one's words
-    passes."""
+    """Adversarial where: a venue held inside the other as whole words counts
+    as the same venue, so a different journal whose name is part of the
+    record's journal name passes; or an acronym passes when its letters start
+    words of the record's venue in order with any words left out between
+    them, so a different venue whose letters are a subsequence of the right
+    one's words passes."""
     paper = build_crossref_paper(venue=record_venue)
     line = build_line(paper, venue=line_venue)
     code, out, _ = check_line(tmp_path, line, paper)

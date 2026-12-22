@@ -24,7 +24,9 @@ def test_dry_run_lists_every_planned_call_and_writes_nothing_outside_the_work_fo
     assert not work.exists()
     assert before == after
     lines = [line for line in done.stdout.splitlines() if line.startswith(("baseline", "still", "animation"))]
-    assert len(lines) == 1 + 3 * 2 + 6 * 3 * 2
+    runs = 2
+    contents = len(write_animation.CONTENTS)
+    assert len(lines) == 1 + contents * runs + len(write_animation.CANDIDATES) * contents * runs
     assert any("candidate=manim" in line and "content=flow" in line and "run=2" in line for line in lines)
 
 

@@ -152,7 +152,7 @@ def test_the_pair_cards_ask_share_or_separate_and_recommend_share(lists):
     cards, _ = lists
     pairs = [c for c in cards[states_page.STEM]
              if c["id"].startswith("q-pair-")]
-    assert len(pairs) == len(MACHINE["decided_pairs"]) == 5
+    assert len(pairs) == len(MACHINE["decided_pairs"])
     for card in pairs:
         assert card["choices"] == ["Share", "Separate"]
         assert card["recommended"] == "Share"

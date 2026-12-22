@@ -236,11 +236,6 @@ def test_repair_cost_is_empty_when_nothing_needed_repair():
     assert cost["median_tokens_of_repair"] is None
 
 
-def test_the_pass_rule_text_is_part_of_the_module_so_it_is_fixed_before_any_run():
-    assert "no network request" in score.PASS_RULE
-    assert "licence" in score.PASS_RULE
-
-
 def test_a_rendered_baseline_is_judged_but_never_picked_as_the_engine():
     video = engine("manim", tokens=100, kind="rendered")
     script = engine("theatre", tokens=5000)

@@ -86,11 +86,11 @@ def test_every_note_slide_has_one_comment_box_labelled_optional_and_the_page_kee
     chosen, page = build(tmp_path, notes)
     boxes = BoxParser(page)
     assert boxes.stray == 0
-    assert len(boxes.cards) == 30
+    assert len(boxes.cards) == len(chosen)
     for card in boxes.cards:
         assert len(card["boxes"]) == 1
         assert card["label"] == PLAIN_LABEL
-    assert page.count("<textarea") == 30
+    assert page.count("<textarea") == len(chosen)
     assert not re.search(r"<textarea[^>]*>[^<]", page)
     assert page.count("<script") == 1
     assert not [a for a in parse(page).attrs if a[1].startswith("on")]

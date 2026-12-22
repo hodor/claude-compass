@@ -525,13 +525,16 @@ def test_the_by_agent_flag_prints_only_the_per_agent_table(tmp_path, capsys, mon
     (plugin / "agents").mkdir(parents=True)
     (plugin / "agents" / "builder.md").write_text("x", encoding="utf-8")
 
+    assert token_profile.main([str(project), "--private-root", str(root)]) == 0
+    full = {line for line in capsys.readouterr().out.splitlines() if line.strip() and not line.startswith("|---")}
     code = token_profile.main([str(project), "--private-root", str(root), "--by-agent", "--plugin-root", str(plugin)])
 
     out = capsys.readouterr().out
     assert code == 0
     assert "subagent:builder" in out
-    assert "Weighted tokens:" not in out
-    assert "Active skill" not in out
+    shown = [line for line in out.splitlines() if line.strip()]
+    assert shown and all(line.startswith("|") for line in shown), shown
+    assert not full & set(shown)
 
 
 def write_child(folder, parent_session, agent_id, agent_type, usages, parent_agent_id=None, meta=True):

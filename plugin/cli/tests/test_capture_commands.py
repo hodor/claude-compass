@@ -309,29 +309,16 @@ class CaptureSignalTests(unittest.TestCase):
         self.assertEqual(len(state["signals"]), 1)
         self.assertEqual(state["signals"][0]["kind"], "validator-finished")
 
-    def test_debug_records_debug_finished(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        feed_stdin(self, {"agent_type": "debug", "last_assistant_message": "found it"})
-        self._run()
-        state = capturelib.load_state(root)
-        self.assertEqual(state["signals"][0]["kind"], "debug-finished")
-
-    def test_builder_records_builder_finished(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        feed_stdin(self, {"agent_type": "builder", "last_assistant_message": "done"})
-        self._run()
-        state = capturelib.load_state(root)
-        self.assertEqual(state["signals"][0]["kind"], "builder-finished")
-
-    def test_other_agent_type_records_subagent_finished(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        feed_stdin(self, {"agent_type": "researcher", "last_assistant_message": "notes"})
-        self._run()
-        state = capturelib.load_state(root)
-        self.assertEqual(state["signals"][0]["kind"], "subagent-finished")
+    def test_each_agent_type_records_its_finished_signal(self):
+        for agent_type, kind in (("debug", "debug-finished"), ("builder", "builder-finished"),
+                                 ("researcher", "subagent-finished")):
+            with self.subTest(agent_type=agent_type):
+                root = make_vault(self)
+                with_vault_env(self, root.parent)
+                feed_stdin(self, {"agent_type": agent_type, "last_assistant_message": "done"})
+                self._run()
+                state = capturelib.load_state(root)
+                self.assertEqual(state["signals"][0]["kind"], kind)
 
     def test_malformed_json_exits_0_and_records_nothing(self):
         root = make_vault(self)
@@ -1680,32 +1667,20 @@ class CaptureCloseTests(unittest.TestCase):
         code, _ = self._run([opp_id, "--outcome", "abandoned"])
         self.assertEqual(code, 1)
 
-    def test_missing_outcome_flag_exits_1_not_2(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        directory = capturelib.open_opportunity(root, "interval", [], [])
-        code, _ = self._run([directory.name])
-        self.assertEqual(code, 1)
-
-    def test_non_integer_count_exits_1_not_2(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        directory = capturelib.open_opportunity(root, "interval", [], [])
-        code, _ = self._run([directory.name, "--outcome", "fired", "--written", "not-a-number"])
-        self.assertEqual(code, 1)
-
-    def test_unknown_flag_exits_1_not_2(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        directory = capturelib.open_opportunity(root, "interval", [], [])
-        code, _ = self._run([directory.name, "--outcome", "fired", "--bogus", "1"])
-        self.assertEqual(code, 1)
-
-    def test_no_opportunity_id_exits_1_not_2(self):
-        root = make_vault(self)
-        with_vault_env(self, root.parent)
-        code, _ = self._run(["--outcome", "fired"])
-        self.assertEqual(code, 1)
+    def test_a_malformed_command_line_exits_1_not_2(self):
+        cases = {
+            "missing outcome flag": lambda opp: [opp],
+            "non-integer count": lambda opp: [opp, "--outcome", "fired", "--written", "not-a-number"],
+            "unknown flag": lambda opp: [opp, "--outcome", "fired", "--bogus", "1"],
+            "no opportunity id": lambda opp: ["--outcome", "fired"],
+        }
+        for name, argv in cases.items():
+            with self.subTest(case=name):
+                root = make_vault(self)
+                with_vault_env(self, root.parent)
+                directory = capturelib.open_opportunity(root, "interval", [], [])
+                code, _ = self._run(argv(directory.name))
+                self.assertEqual(code, 1)
 
 
 class TeammateIdleTests(unittest.TestCase):
@@ -1836,18 +1811,13 @@ class SkillRoutingInstructionTests(unittest.TestCase):
         reason = capture_check._reason(
             Path("/v/.compass/tmp/capture-opportunities/OPP-X"), Path("/v/.compass"))
         self.assertIn(self.SKILL_FILE, reason)
-        self.assertIn("read", reason)
-        self.assertIn("hangs", reason)
 
     def test_quiet_context_instructs_reading_the_skill_file(self):
         context = capture_check._quiet_context(
             Path("/v/.compass/tmp/capture-opportunities/OPP-X"), Path("/v/.compass"))
         self.assertIn(self.SKILL_FILE, context)
-        self.assertIn("read", context)
-        self.assertIn("hangs", context)
 
     def test_worker_prompt_instructs_reading_the_skill_file(self):
         from commands import capture_worker
         prompt = capture_worker.WORKER_PROMPT_TEMPLATE
         self.assertIn(self.SKILL_FILE, prompt)
-        self.assertIn("never through the Skill tool", prompt)

@@ -495,11 +495,12 @@ def _github_reachable():
         return False
 
 
-@pytest.mark.skipif(not _github_reachable(), reason="GitHub is unreachable")
 def test_setup_online_downloads_samples_and_makes_crlf_copies(tmp_path):
     """Adversarial where: an online setup skips a sample, saves a download
     already converted, or makes the CRLF copy without CRLF (or with mixed
     endings), so the CRLF round-trip check runs on LF bytes."""
+    if not _github_reachable():
+        pytest.skip("GitHub is unreachable")
     target = tmp_path / "scratch"
     res = run(tmp_path, "setup", target, timeout=180)
     assert res.rc == 0, res.text

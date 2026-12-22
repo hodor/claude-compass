@@ -30,6 +30,8 @@ parse failure, exit 1 read as a failure, duplicate matches collapsed into one,
 `sg` picked up from PATH, and a failure that exits non-zero or prints no JSON.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -354,15 +356,11 @@ class HelpLineTests(unittest.TestCase):
         """Adversarial where: the subcommand is wired in but its name is left
         off the `loop` line of `compass --help` or off the usage text that
         `compass loop` prints, so it is undiscoverable."""
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        shown = {}
-        for label, args in (("help line", ["--help"]), ("usage", ["loop"])):
-            proc = subprocess.run(
-                [sys.executable, COMPASS, *args],
-                capture_output=True, text=True, encoding="utf-8", env=env,
-                timeout=120,
-            )
-            shown[label] = "".join((proc.stdout + proc.stderr).split())
+        from commands import loop
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(loop.run([]), 1)
+        shown = {"usage": "".join(stderr.getvalue().split())}
         loop_help = "".join(maincli.build_parser().format_help().split())
         missing = [label for label, text in shown.items() if SUBCOMMAND not in text]
         if SUBCOMMAND not in loop_help:

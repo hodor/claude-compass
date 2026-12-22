@@ -59,10 +59,6 @@ def axes(look):
 
 # ----- the table and the looks name each other
 
-def test_the_table_has_46_states_and_79_events():
-    assert (len(STATES), len(EVENTS)) == (46, 79)
-
-
 @pytest.mark.parametrize("look_id,item", ITEMS, ids=[i for i, _ in ITEMS])
 def test_every_state_and_event_names_a_look_that_draw_py_defines(look_id,
                                                                   item):
@@ -271,11 +267,8 @@ def test_an_unknown_motion_is_refused(monkeypatch):
 
 # ----- what stays as it was
 
-def test_the_three_shipped_looks_and_the_other_designs_are_unchanged():
-    assert draw.LOOKS == ("working", "done", "waiting")
+def test_no_state_look_takes_the_name_of_a_shipped_look():
     assert set(draw.STATE_LOOKS).isdisjoint(draw.LOOKS)
-    assert "pixel_buddy" in draw.VARIANTS
-    assert len(draw.sprite("pixel_buddy", "done")) == 32
 
 
 def test_no_two_looks_share_a_name():

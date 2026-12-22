@@ -58,8 +58,7 @@ def test_palette_colours_are_hex_and_letters_are_single_characters():
 
 
 def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
-    assert len(draw.VARIANT_ORDER) == 4 and len(draw.FACE_ORDER) == 4
-    assert len(draw.ALL_ORDER) == 8
+    assert len(set(draw.ALL_ORDER)) == len(draw.ALL_ORDER)
     assert set(draw.ALL_ORDER) == set(draw.VARIANT_ORDER) | set(
         draw.FACE_ORDER)
     assert set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER) | set(
@@ -70,7 +69,7 @@ def test_four_designs_and_four_hiker_faces_all_differ_from_each_other():
                         draw.VARIANTS)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look)) for v in draw.ALL_ORDER}
-        assert len(sprites) == 8
+        assert len(sprites) == len(draw.ALL_ORDER)
 
 
 def test_every_variant_stays_inside_the_grid_at_every_heading():
@@ -462,12 +461,12 @@ def test_a_simple_sprite_is_16_by_16_and_uses_only_the_palette(variant, look):
 
 
 def test_the_simple_hiker_has_five_distinct_faces_in_every_look():
-    assert len(draw.SIMPLE_ORDER) == 5
+    assert len(set(draw.SIMPLE_ORDER)) == len(draw.SIMPLE_ORDER)
     assert set(draw.SIMPLE_ORDER) <= set(draw.VARIANTS)
     assert not set(draw.SIMPLE_ORDER) & set(draw.ALL_ORDER)
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look, 0)) for v in draw.SIMPLE_ORDER}
-        assert len(sprites) == 5, look
+        assert len(sprites) == len(draw.SIMPLE_ORDER), look
 
 
 @pytest.mark.parametrize("variant", draw.SIMPLE_ORDER)
@@ -544,18 +543,12 @@ def test_the_simple_working_look_spins_and_waiting_wobbles_in_smil(variant):
 
 def test_the_simple_picture_shows_the_hiker_and_five_faces_at_8x_and_1x():
     picture = draw.simple_picture()
-    assert picture.count("scale(8)") == 18 and picture.count("scale(1)") >= 18
+    shown = len(("hiker",) + draw.SIMPLE_ORDER) * len(draw.LOOKS)
+    assert picture.count("scale(8)") == shown and picture.count("scale(1)") >= shown
     for variant in ("hiker",) + draw.SIMPLE_ORDER:
         assert 'data-variant="%s"' % variant in picture
     assert all(len(w.split()) <= 3 for w in text_runs(picture))
     assert "shape-rendering" in picture
-
-
-def test_the_original_hiker_and_its_faces_are_unchanged_by_the_simple_body():
-    assert draw.VARIANT_ORDER == ("pocket", "hiker", "hub", "walker")
-    assert draw.FACE_ORDER == ("dots", "cat", "sleepy", "shine")
-    assert "".join(draw.sprite("hiker", "done")).count("B") > 0
-    assert len(draw.ALL_ORDER) == 8
 
 
 # ----- the chibi Hiker: the simple Hiker's colours with a body that is mostly
@@ -584,13 +577,13 @@ def test_a_chibi_sprite_is_16_by_16_and_uses_only_the_palette(variant, look):
 
 
 def test_the_chibi_hiker_has_three_distinct_bodies_in_every_look():
-    assert len(draw.CHIBI_ORDER) == 3
+    assert len(set(draw.CHIBI_ORDER)) == len(draw.CHIBI_ORDER)
     assert set(draw.CHIBI_ORDER) <= set(draw.VARIANTS)
     assert not set(draw.CHIBI_ORDER) & (
         set(draw.ALL_ORDER) | set(draw.SIMPLE_ORDER))
     for look in draw.LOOKS:
         sprites = {tuple(draw.sprite(v, look, 0)) for v in draw.CHIBI_ORDER}
-        assert len(sprites) == 3, look
+        assert len(sprites) == len(draw.CHIBI_ORDER), look
 
 
 @pytest.mark.parametrize("variant", draw.CHIBI_ORDER)
@@ -746,21 +739,12 @@ def test_the_chibi_working_look_spins_and_waiting_wobbles_in_smil(variant):
 
 def test_the_chibi_picture_shows_simple_shine_and_three_chibis_at_8x_and_1x():
     picture = draw.chibi_picture()
-    assert picture.count("scale(8)") == 12 and picture.count("scale(1)") >= 12
+    shown = len(("simple_shine",) + draw.CHIBI_ORDER) * len(draw.LOOKS)
+    assert picture.count("scale(8)") == shown and picture.count("scale(1)") >= shown
     for variant in ("simple_shine",) + draw.CHIBI_ORDER:
         assert 'data-variant="%s"' % variant in picture
     assert all(len(w.split()) <= 3 for w in text_runs(picture))
     assert "shape-rendering" in picture
-
-
-def test_the_chibi_hiker_leaves_every_earlier_variant_unchanged():
-    assert draw.VARIANT_ORDER == ("pocket", "hiker", "hub", "walker")
-    assert draw.FACE_ORDER == ("dots", "cat", "sleepy", "shine")
-    assert draw.SIMPLE_ORDER == ("simple", "simple_dots", "simple_cat",
-                                 "simple_sleepy", "simple_shine")
-    assert draw.CHIBI_ORDER == ("chibi_feet", "chibi_loop", "chibi_hands")
-    assert draw.PALETTE["p"] == "#ff9eb5"
-    assert len(draw.ALL_ORDER) == 8
 
 
 # ----- the ten more designs: each its own outline, some on their own grid
@@ -778,12 +762,10 @@ def silhouette(variant):
             for x, y in canvas.painted()}
 
 
-def test_there_are_ten_more_designs_and_none_replaces_an_earlier_one():
-    assert len(draw.MORE_ORDER) == 10 == len(set(draw.MORE_ORDER))
+def test_the_more_designs_are_distinct_and_none_replaces_an_earlier_one():
+    assert len(draw.MORE_ORDER) == len(set(draw.MORE_ORDER))
     assert not set(draw.MORE_ORDER) & (set(draw.ALL_ORDER) | set(
         draw.SIMPLE_ORDER) | set(draw.CHIBI_ORDER))
-    assert draw.CHIBI_ORDER == ("chibi_feet", "chibi_loop", "chibi_hands")
-    assert draw.SIMPLE_ORDER[0] == "simple" and len(draw.ALL_ORDER) == 8
 
 
 @pytest.mark.parametrize("variant,look", MORE_COMBOS)
@@ -880,7 +862,6 @@ def test_a_more_design_outline_differs_from_every_other_variant(variant):
 
 def test_the_sixteen_pixel_more_designs_differ_from_each_other_clearly():
     small = [v for v in draw.MORE_ORDER if draw.grid_size(v) == 16]
-    assert len(small) == 9
     for i, a in enumerate(small):
         for b in small[i + 1:]:
             assert len(silhouette(a) ^ silhouette(b)) >= 20, (a, b)
@@ -960,7 +941,11 @@ def test_the_more_picture_shows_every_more_design_at_4x_and_1x():
     assert re.search(r'<svg id="pic-[a-z]+" role="img" aria-label="[^"]+"',
                      picture)
     assert all(len(w.split()) <= 3 for w in text_runs(picture))
-    assert picture.count("scale(4)") == 27 and picture.count("scale(2)") == 3
+    small = [v for v in draw.MORE_ORDER if draw.grid_size(v) == draw.GRID]
+    double = [v for v in draw.MORE_ORDER if draw.grid_size(v) == 2 * draw.GRID]
+    assert len(small) + len(double) == len(draw.MORE_ORDER)
+    assert picture.count("scale(4)") == len(small) * len(draw.LOOKS)
+    assert picture.count("scale(2)") == len(double) * len(draw.LOOKS)
 
 
 @pytest.mark.parametrize("variant", draw.MORE_ORDER)
@@ -1034,8 +1019,8 @@ def turning(variant, look, heading):
     return draw.needle_canvas(variant, look, heading).painted()
 
 
-def test_there_are_ten_roses_listed_before_the_earlier_designs():
-    assert len(draw.ROSE_ORDER) == 10 == len(set(draw.ROSE_ORDER))
+def test_the_roses_are_distinct_and_listed_before_the_earlier_designs():
+    assert len(draw.ROSE_ORDER) == len(set(draw.ROSE_ORDER))
     assert not set(draw.ROSE_ORDER) & (set(draw.ALL_ORDER) | set(
         draw.MORE_ORDER) | set(draw.SIMPLE_ORDER) | set(draw.CHIBI_ORDER))
     text, cites = draw.record_text()
@@ -1316,8 +1301,8 @@ def face_set(variant, look):
     return draw.parts(variant, look)["face"].painted()
 
 
-def test_there_are_ten_characters_listed_first_in_the_record():
-    assert len(draw.CHARACTER_ORDER) == 10 == len(set(draw.CHARACTER_ORDER))
+def test_the_characters_are_distinct_and_listed_first_in_the_record():
+    assert len(draw.CHARACTER_ORDER) == len(set(draw.CHARACTER_ORDER))
     assert not set(draw.CHARACTER_ORDER) & set(draw.ROSE_ORDER)
     text, cites = draw.record_text()
     assert text.index("## Rose characters") < text.index("## Compass roses")

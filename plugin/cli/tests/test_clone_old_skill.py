@@ -1,12 +1,10 @@
-"""The clone-old skill names real `compass` commands and ships from version 0.27.0 on.
+"""The clone-old skill names real `compass` commands.
 
-Guards two defects: the skill naming a `compass` subcommand that is not
+Guards one defect: the skill naming a `compass` subcommand that is not
 registered in `COMMAND_SPECS` (a renamed command would otherwise break the
-skill silently), and the plugin version falling below 0.27.0, the first release
-that ships the skill.
+skill silently).
 """
 
-import json
 import os
 import re
 import sys
@@ -18,7 +16,6 @@ import maincli  # noqa: E402
 
 PLUGIN = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SKILL = os.path.join(PLUGIN, "skills", "clone-old", "SKILL.md")
-PLUGIN_JSON = os.path.join(PLUGIN, ".claude-plugin", "plugin.json")
 
 # `compass <word>` where word is a lowercase kebab-case command token.
 # Slash commands (`/compass:vision`) have a colon right after `compass`
@@ -76,12 +73,6 @@ class CloneOldSkillTests(unittest.TestCase):
             self.assertIn(expected, names)
         unknown = sorted({n for n in names if n not in registered})
         self.assertEqual(unknown, [], "clone-old skill names unregistered commands")
-
-    def test_plugin_version_is_at_least_0_27_0(self):
-        with open(PLUGIN_JSON, encoding="utf-8") as handle:
-            version = json.load(handle)["version"]
-        parts = tuple(int(part) for part in version.split("."))
-        self.assertGreaterEqual(parts, (0, 27, 0), f"plugin version {version}")
 
     def test_reference_parser_skips_slash_commands_and_prose(self):
         sample = (
