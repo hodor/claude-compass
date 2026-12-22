@@ -77,6 +77,11 @@ class StateFiles:
             os.utime(path, (then, then))
         return path
 
+    def take_answers(self, rid):
+        """Mark every answer of review `rid` as handed on."""
+        for path in reviewlib._answer_files(self.path_of(rid), json.loads(self.path_of(rid).read_text("utf-8"))):
+            reviewlib.marker_of(path).write_bytes(b"")
+
     def revise(self, rid, word, number=1, index=0):
         path = reviewlib.revision_path(self.path_of(rid), index, number)
         path.write_text(json.dumps(answer_body(rid, [part(SPEC1, index, word)], revision=number)), encoding="utf-8")
@@ -178,11 +183,33 @@ class FileStates(StateProject):
         answer or not at all, or the boundary is off by hours."""
         old = self.start()
         self.answer_whole(old, hours_ago=25)
+        self.take_answers(old)
         self.assertEqual(self.part(old, "lifecycle"), "closed")
         self.assertTrue(reviewlib.is_closed(self.path_of(old), json.loads(self.path_of(old).read_text("utf-8"))))
         recent = self.start(self.spec2)
         self.answer_whole(recent, hours_ago=23)
         self.assertEqual(self.part(recent, "lifecycle"), "all_answered")
+
+    def test_an_answer_reported_done_stays_done_while_compass_works_on_a_later_send(self):
+        """Adversarial where: the `working` status of the send replaces the
+        `done` one, and the handled answer reads as waiting on Compass again."""
+        rid = self.start()
+        path = self.path_of(rid)
+        self.answer_whole(rid)
+        self.take_answers(rid)
+        self.save_send(rid, 1)
+        self.take_send(rid, 1)
+        reviewlib.set_progress(path, "done", "Applied")
+        self.save_send(rid, 2)
+        self.take_send(rid, 2)
+        for state in ("working", "working"):
+            reviewlib.set_progress(path, state, "On your notes")
+            self.assertEqual(self.part(rid, "answer"), "idle")
+        self.revise(rid, "changes")
+        self.assertEqual(self.part(rid, "answer"), "saved_waiting")
+        self.take_answers(rid)
+        reviewlib.set_progress(path, "working", "On your answer")
+        self.assertEqual(self.part(rid, "answer"), "taken")
 
     def test_a_request_that_is_not_revisable_reads_closed_once_answered(self):
         """Adversarial where: an old request written before the flag existed
@@ -614,6 +641,7 @@ class OldHelpersAgree(StateProject):
     def test_the_helpers_agree_for_a_review_answered_a_day_ago_and_for_one_a_newer_review_replaced(self):
         old = self.start(self.spec2)
         self.answer_whole(old, hours_ago=25)
+        self.take_answers(old)
         self.agree(old, "answered 25 hours ago")
         first = self.start()
         self.answer_whole(first)
@@ -679,6 +707,7 @@ class OnlyParts(StateProject):
         """Adversarial where: the boundary second is counted as still open."""
         rid = self.start()
         path = self.answer_whole(rid)
+        self.take_answers(rid)
         request = json.loads(self.path_of(rid).read_text("utf-8"))
         then = path.stat().st_mtime
         self.assertFalse(reviewlib.is_closed(self.path_of(rid), request, now=then + reviewlib.REVISE_SECONDS - 1))
@@ -696,6 +725,7 @@ class ServiceEnds(ServedStateProject):
         path.write_text(json.dumps(one_answer(self.rid)), encoding="utf-8")
         then = time.time() - 25 * 3600
         os.utime(path, (then, then))
+        reviewlib.marker_of(path).write_bytes(b"")
         self.assertFalse(reviewlib.closed_path(self.request_path(self.rid)).exists())
         self.assertFalse(service.review_is_open(self.request_path(self.rid)))
         status, _, text = self.get_page(service)

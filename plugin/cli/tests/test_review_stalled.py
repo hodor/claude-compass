@@ -133,6 +133,7 @@ class StoppedAfterAVerdict(Stalls, ServeProject):
 
     def test_the_table_and_the_library_hold_the_same_wait(self):
         self.assertEqual(reviewlib.load_machine()["stall_seconds"], reviewlib.STALL_SECONDS)
+        self.assertEqual(reviewlib.load_machine()["revise_seconds"], reviewlib.REVISE_SECONDS)
 
     def test_a_verdict_handed_on_a_moment_ago_gives_an_old_status_ten_more_minutes(self):
         path = self.stuck()
@@ -236,11 +237,16 @@ class Turns(Stalls):
     def turns_dir(self):
         return reviewlib.review_dir(self.vault)
 
-    def record(self, state, ago=0, session=SESSION, pid=None, last=""):
+    def record(self, state, ago=0, session=SESSION, pid=None, last="", started_ago=None, ended_ago=None,
+               prior_ago=None):
         path = reviewlib.turn_path(self.turns_dir(), session)
         path.parent.mkdir(parents=True, exist_ok=True)
-        at = time.time() - ago
-        path.write_text(json.dumps({"state": state, "at": at, "ended_at": None if state == "running" else at,
+        now = time.time()
+        at = now - ago
+        ended = now - ended_ago if ended_ago is not None else None if state == "running" else at
+        path.write_text(json.dumps({"state": state, "at": at, "ended_at": ended,
+                                    "started_at": None if started_ago is None else now - started_ago,
+                                    "prior_started_at": None if prior_ago is None else now - prior_ago,
                                     "pid": pid, "last": last}), encoding="utf-8")
 
     def owned(self, **options):
@@ -338,12 +344,16 @@ class TurnOfTheSession(Turns, ServeProject):
         self.record("running")
         self.assertEqual(self.send_part(), "done")
 
-    def test_a_round_left_unfinished_reads_working_again_when_a_turn_runs(self):
-        self.owned()
+    def test_a_round_left_unfinished_reads_stopped_in_a_later_turn_until_compass_writes_progress(self):
+        """Adversarial where: any later work of the session reads as work on this review."""
+        path = self.owned()
         self.send_note(taken=True)
         self.record("ended")
         reviewlib.settle(self.turns_dir(), SESSION)
-        self.record("running")
+        self.record("running", ended_ago=0, started_ago=0)
+        self.assertEqual(self.send_part(), "stopped")
+        time.sleep(0.05)
+        reviewlib.set_progress(path, "working", "Back on the note")
         self.assertEqual(self.send_part(), "working")
 
     def test_a_send_that_no_turn_and_no_waiter_can_take_reads_unheard(self):
@@ -385,6 +395,129 @@ class TurnOfTheSession(Turns, ServeProject):
         self.assertEqual(self.send_part(), "saved_unheard")
 
 
+class WorkingIsOfTheReview(Turns, ServeProject):
+    """`working` needs activity on the review: a `working` status Compass wrote
+    in the running turn, or a running turn that began after the newest answer
+    and is the first since the answer was handed on."""
+
+    def test_an_old_answer_reads_stopped_while_the_session_runs_on_other_work(self):
+        """Adversarial where: an answer of eleven hours ago reads as worked on
+        because its session is busy."""
+        self.owned(answered=datetime.fromtimestamp(time.time() - 11 * HOUR, timezone.utc).isoformat())
+        self.quiet(11 * HOUR)
+        self.record("running", ended_ago=2 * HOUR, started_ago=60)
+        self.assertEqual(self.shown()["state"], "stopped")
+        self.assertEqual(self.send_part(), "stopped")
+
+    def test_the_turn_that_an_answer_woke_reads_working_with_no_progress_written(self):
+        """Adversarial where: the turn on the answer reads as idle until its
+        first progress write."""
+        self.owned()
+        self.quiet()
+        self.taken_ago(5)
+        self.record("running", ended_ago=4 * HOUR, started_ago=10)
+        self.assertEqual(self.shown()["state"], "working")
+
+    def test_a_turn_that_began_before_the_answer_reads_taken_until_it_writes_progress(self):
+        """Adversarial where: a long turn on other work claims an answer that
+        arrived in its middle, or reads stopped while the answer is in its hands."""
+        path = self.owned(answered=datetime.fromtimestamp(time.time() - 60, timezone.utc).isoformat())
+        self.quiet()
+        self.taken_ago(5)
+        self.record("running", ended_ago=4 * HOUR, started_ago=HOUR)
+        self.assertEqual(self.shown()["state"], "taken")
+        reviewlib.set_progress(path, "working", "Rewriting")
+        self.assertEqual(self.shown()["state"], "working")
+
+    def turn_field(self, name):
+        return reviewlib.read_turn(self.turns_dir(), SESSION)[name]
+
+    def move(self, state, **options):
+        time.sleep(0.05)
+        reviewlib.write_turn(self.turns_dir(), SESSION, state, **options)
+
+    def test_a_turn_begins_when_the_session_stops_being_idle_and_anew_when_woken(self):
+        """Adversarial where: every tool event moves the start of the turn, or a
+        wake during a running turn makes that turn a new one."""
+        self.move("running")
+        first = self.turn_field("started_at")
+        self.assertIsNotNone(first)
+        self.move("running")
+        self.move("woken")
+        self.assertEqual(self.turn_field("started_at"), first)
+        self.move("running")
+        self.move("ended")
+        self.move("woken")
+        woken = self.turn_field("started_at")
+        self.assertGreater(woken, first)
+        self.assertEqual(self.turn_field("prior_started_at"), first)
+        self.move("running")
+        self.assertEqual(self.turn_field("started_at"), woken)
+
+    def test_a_prompt_after_a_turn_that_left_background_work_begins_a_new_turn(self):
+        """Adversarial where: the turn that stopped with a server still running
+        and every later prompt read as one turn."""
+        self.move("running")
+        first = self.turn_field("started_at")
+        self.move("running", stopped=True)
+        self.assertEqual(self.turn_field("started_at"), first)
+        self.assertIsNone(self.turn_field("ended_at"))
+        self.move("running", prompted=True)
+        self.assertGreater(self.turn_field("started_at"), first)
+        self.assertGreater(self.turn_field("ended_at"), first)
+        self.assertEqual(self.turn_field("prior_started_at"), first)
+
+    def test_a_prompt_typed_into_a_running_turn_leaves_the_turn_as_it_was(self):
+        self.move("running")
+        first = self.turn_field("started_at")
+        self.move("running", prompted=True)
+        self.assertEqual(self.turn_field("started_at"), first)
+        self.assertIsNone(self.turn_field("ended_at"))
+
+    def test_the_first_turn_begun_after_an_answer_reads_working_though_another_ended_since(self):
+        """Adversarial where: the turn that was running when the answer came
+        ends, and the one that does the work reads as stopped."""
+        self.owned(answered=datetime.fromtimestamp(time.time() - 60, timezone.utc).isoformat())
+        self.quiet()
+        self.taken_ago(30)
+        self.record("running", ended_ago=10, started_ago=5, prior_ago=HOUR)
+        self.assertEqual(self.shown()["state"], "working")
+        self.record("running", ended_ago=10, started_ago=5, prior_ago=20)
+        self.assertEqual(self.shown()["state"], "stopped")
+
+
+class AnEndedReviewNeverReadsWorking(Turns, ServeProject):
+    def close(self):
+        reviewlib.closed_path(self.request_file()).write_bytes(b"")
+
+    def assert_not_working(self, path):
+        shown = self.shown()
+        self.assertNotEqual((shown or {}).get("state"), "working", shown)
+        self.assertFalse(reviewlib.compass_works(path))
+
+    def test_a_closed_review_whose_session_runs_does_not_read_working(self):
+        path = self.owned()
+        self.record("running")
+        self.assertEqual(self.shown()["state"], "working")
+        self.close()
+        self.assert_not_working(path)
+
+    def test_a_closed_review_with_no_turn_record_does_not_read_its_stored_working_status(self):
+        """Adversarial where: the status file is passed on as it stands."""
+        path = self.owned()
+        self.close()
+        self.assert_not_working(path)
+
+    def test_a_replaced_review_does_not_read_working(self):
+        path = self.owned()
+        self.record("running")
+        files = reviewlib.request_files(json.loads(path.read_text(encoding="utf-8")))
+        with ids_ahead(1), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
+            self.send(*[str(self.vault / name) for name in files])
+        self.assertEqual(reviewlib.review_state(path, only=("lifecycle",))["parts"]["lifecycle"], "replaced")
+        self.assert_not_working(path)
+
+
 class HandedOff(Turns, ServeProject):
     def answer_review(self, rid):
         path = self.request_file(rid)
@@ -401,6 +534,18 @@ class HandedOff(Turns, ServeProject):
         self.assertTrue(shown["title"])
         self.assertEqual(reviewlib.review_state(path, only=("send",))["parts"]["send"], "handed_off")
         self.assertFalse(reviewlib.compass_works(path))
+
+    def test_a_later_partly_answered_review_is_both_listed_and_waited_for(self):
+        """Adversarial where: the judged state and the waiting list disagree on
+        which review waits on the human."""
+        self.owned()
+        with ids_ahead(1), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
+            other = self.send(str(self.spec2), str(self.plan))["id"]
+        later = self.request_file(other)
+        reviewlib.answer_document(later, json.loads(later.read_text(encoding="utf-8")), 0, "approved")
+        self.assertIn(other, [w["id"] for w in reviewlib.list_waiting_reviews(self.vault)])
+        self.record("ended")
+        self.assertEqual(self.shown()["waiting_on"], other)
 
     def test_a_send_made_while_waiting_elsewhere_is_not_put_off(self):
         self.owned()
@@ -662,6 +807,31 @@ class TheEditorReadsTheSameFiles(Turns, ServeProject):
         path.write_text(json.dumps({k: v for k, v in request.items() if v is not None}), encoding="utf-8")
         self.assertEqual(self.assert_same("a page to read"), "stopped")
 
+    def test_work_of_another_turn_and_an_ended_review_read_the_same_in_both(self):
+        path = self.owned()
+        self.quiet()
+        self.taken_ago(5)
+        def take_over():
+            other = self.request_file(self.newer_review())
+            request = json.loads(other.read_text(encoding="utf-8"))
+            listed = json.loads(path.read_text(encoding="utf-8"))
+            request.update(file=listed["file"], files=listed.get("files"))
+            other.write_text(json.dumps({k: v for k, v in request.items() if v is not None}), encoding="utf-8")
+
+        states = []
+        for name, change in (
+            ("a turn that began before the answer",
+             lambda: self.record("running", ended_ago=4 * HOUR, started_ago=4 * HOUR - 1)),
+            ("the turn that took it", lambda: self.record("running", ended_ago=4 * HOUR, started_ago=1)),
+            ("a later turn", lambda: self.record("running", ended_ago=0, started_ago=0)),
+            ("that turn writes progress", lambda: (time.sleep(0.05), reviewlib.set_progress(path, "working", "Back"))),
+            ("the review is closed", lambda: reviewlib.closed_path(path).write_bytes(b"")),
+            ("a newer review takes it over", take_over),
+        ):
+            change()
+            states.append(self.assert_same(name))
+        self.assertEqual(states, ["working", "working", "stopped", "working", "rest", "rest"])
+
     def test_every_step_of_a_review_reads_the_same_in_both(self):
         self.owned()
         steps = []
@@ -698,11 +868,14 @@ def fact_cases(count=4000):
             "answers": pick([0, 1]), "taken_answers": pick([0, 1]),
             "verdict": pick([None, "changes", "approved"]),
             "answered_at": pick(times), "send_taken_at": pick(times), "answer_taken_at": pick(times),
+            "asked_at": pick(times), "ended": pick([False, False, True]),
             "open_notes": pick([True, False]), "followed": pick([False, False, True]),
             "settled": pick([False, False, True]), "handoff": pick([False, False, True]),
             "waiter": pick([True, False]),
             "turn": pick([None, {"running": pick([True, False]), "at": pick(times[1:]),
-                                 "ended_at": pick(times), "gone": pick([False, False, True])}]),
+                                 "started_at": pick(times), "ended_at": pick(times),
+                                 "prior_started_at": pick(times),
+                                 "gone": pick([False, False, True])}]),
         }
 
 

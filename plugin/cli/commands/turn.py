@@ -75,13 +75,14 @@ def _record(directory, session, event):
     state = _RECORDS.get(name)
     if state is None:
         return 0
-    last = ""
+    last, stopped = "", False
     if name == "Stop":
         if _has_background_work(event):
-            state = "running"
+            state, stopped = "running", True
         said = event.get("last_assistant_message")
         last = " ".join(said.split())[: reviewlib.LAST_WORDS_CHARS] if isinstance(said, str) else ""
-    reviewlib.write_turn(directory, session, state, pid=_find_claude(directory, session, name), last=last)
+    reviewlib.write_turn(directory, session, state, pid=_find_claude(directory, session, name), last=last,
+                         prompted=name == "UserPromptSubmit", stopped=stopped)
     if name == "Stop" and state == "ended":
         reviewlib.settle(directory, session)
     if name == "UserPromptSubmit":

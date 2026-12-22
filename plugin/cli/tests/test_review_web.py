@@ -515,6 +515,7 @@ class Verdicts(WebProject):
         body = json.loads(path.read_text(encoding="utf-8"))
         body["at"] = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
         path.write_text(json.dumps(body), encoding="utf-8")
+        reviewlib.marker_of(path).write_bytes(b"")
         before = self.snapshot()
         self.assertEqual(self.verdict(0, "changes", "too late"), 410)
         self.assertEqual(self.snapshot(), before)

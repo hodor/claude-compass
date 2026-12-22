@@ -72,11 +72,12 @@ with an answer or revision not handed on); once the review is closed and
 everything is handed on, no `still open` line follows.
 
 Every request `compass review` writes without `--read-only` carries `"revisable": true`, so the
-review stays open after every document is answered, until `--close`, a later
-request for one of its documents, or 24 hours after the newest answer or
-revision close it (the rule is in `reviewlib`). Sending a request for a
-document writes `<id>.closed` beside every open, fully answered revisable
-request that lists it. A one-file answer handed on gets `<id>.verdict.taken`.
+review stays open after every document is answered, until `--close`, later
+requests for all of its documents, or 24 hours after the newest answer or
+revision, once every answer is taken, close it (the rule is in `reviewlib`).
+Sending a request for a document writes `<id>.closed` beside every open, fully
+answered revisable request that lists it and whose other documents are all
+approved and taken. A one-file answer handed on gets `<id>.verdict.taken`.
 
 `compass review <file>... --read-only [--why <path>=<line>]... [--title T]` puts a
 page in front of the human that asks nothing: the files follow the same rules,
@@ -1228,8 +1229,9 @@ def run(args):
                 continue
             if not reviewlib.cancel(compass_vault, older.get("id")):
                 break
-        for path, _ in reviewlib.open_answered(compass_vault, document, read_only):
-            reviewlib.closed_path(path).write_bytes(b"")
+        for path, older in reviewlib.open_answered(compass_vault, document, read_only):
+            if read_only or not reviewlib.holds_work_beside(path, older, documents):
+                reviewlib.closed_path(path).write_bytes(b"")
     several = len(documents) > 1
     changes = b"" if read_only else reviewlib.changes_record(compass_vault, root, documents)
     request, request_path = reviewlib.write_request(

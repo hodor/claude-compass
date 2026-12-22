@@ -81,11 +81,14 @@ its request file is removed (withdrawn) or `<id>.closed` exists. A request
 that is neither revisable nor a page to read also closes once every listed document is
 answered (the request is answered). A request with `"revisable": true`, which
 `compass review` writes, stays open after every document is answered and
-closes when a later request (one whose id starts with a later timestamp, the
-first `STAMP` characters) lists one of its documents and every document of it
-is answered, or `REVISE_SECONDS` (24 hours) after its newest answer or
-revision, timed by that file's `at` when it is an ISO time, else by the
-file's modification time. While a review is open the human may revise any
+closes once every document of it is answered and either later requests (ids
+starting with a later timestamp, the first `STAMP` characters) hold every one
+of its documents, or `REVISE_SECONDS` (24 hours) have passed since its newest
+answer or revision, timed by that file's `at` when it is an ISO time, else by
+the file's modification time, with every answer and send taken by a waiter. A
+later request for some of its documents takes those over and leaves the others
+with their own state; `compass review` writes `<id>.closed` on sending it when
+every other document is approved and taken. While a review is open the human may revise any
 verdict he sent, except on a document a later request lists; once it closes
 no revision is written. Answers and revisions written before it closed are
 handed on after it closes, by the next waiter.
@@ -122,14 +125,17 @@ handed on after it closes, by the next waiter.
   turn of that session finished.
 
 - `<vault>/tmp/turns/<session>.json`, the turn of a session as its hooks
-  record it: `{"state": "running"|"woken"|"ended"|"closed", "at", "ended_at",
-  "pid", "last"}`.
+  record it: `{"state": "running"|"woken"|"ended"|"closed", "at",
+  "started_at", "prior_started_at", "ended_at", "stopped_at", "pid", "last"}`.
+  A turn begins when an idle session starts to run; `stopped_at` marks one that
+  ended and left background work running, after which a prompt begins another.
 
 - `<id>.progress.json`, Compass's status of the whole review, written whole by
   `compass review --progress` for a review with no notes file, such as one
   answered with changes whose next version is being prepared: `{"state":
   "working"|"done", "text", "step", "of", "after_send", "after_answers", "at"}`, as in `status`
-  below.
+  below. A `working` status written over a `done` one keeps that one's
+  `after_answers` as `answers_done`.
   A review with notes files holds the status in each of them instead, and a
   status there outranks this file.
 
@@ -1593,7 +1599,101 @@ def list_pages_to_read(compass_vault):
     return found
 
 
-WAITING_LIFECYCLES = ("requested", "open")
+# The lifecycle states in which a document of the review has no answer.
+WAITING_LIFECYCLES = ("requested", "open", "part_answered")
+
+
+def taken_over_positions(request_path, request):
+    """The positions a newer review holds: moved there, or listed by a later
+    request, itself or as the record or page paired with it."""
+    taken = moved_indexes(request_path, request)
+    if _later_listing(request_path, request):
+        taken |= {i for i in range(len(request_files(request)))
+                  if _later_listing(request_path, request, set(unit_positions(request, i)))}
+    return taken
+
+
+def _is_replaced(request_path, request):
+    """Whether later requests list the review's documents and newer reviews
+    hold every one of them. A page to read is replaced by a later listing of any
+    of its documents."""
+    return (_later_listing(request_path, request)
+            and (is_read_only(request)
+                 or len(taken_over_positions(request_path, request)) == len(request_files(request))))
+
+
+def _list_answering(request_path, request, answers, positions):
+    """The files of `answers` that answer one of `positions`."""
+    whole, everything = verdict_path(request_path), set(range(len(request_files(request))))
+    return [path for path in answers
+            if (everything if path == whole else covered_indexes(read_json(path) or {"files": []})) & positions]
+
+
+def list_remaining(request_path, request):
+    """`(positions, answers, sends)` of the documents no newer review holds:
+    their positions, the answer and revision files that answer one of them,
+    and the sends made on one of them as `(n, path)`, by `n` ascending."""
+    left = set(range(len(request_files(request)))) - taken_over_positions(request_path, request)
+    answers = _list_answering(request_path, request, _answer_files(request_path, request), left)
+    sends = [(n, path) for n, path, body in send_files(request_path) if body["index"] in left]
+    return left, answers, sends
+
+
+def _has_untaken(answers, sends):
+    """Whether no waiter has handed on one of `answers`, or the newest of
+    `sends`."""
+    return bool(sends) and not marker_of(sends[-1][1]).exists() or any(
+        not marker_of(path).exists() for path in answers)
+
+
+def holds_untaken(request_path, request):
+    """Whether an answer or a send of the review is one nobody has taken."""
+    return _has_untaken(_answer_files(request_path, request),
+                        [(n, path) for n, path, _ in send_files(request_path)])
+
+
+def _holds_open_note(request_path, positions):
+    """Whether a note on one of the documents at `positions` waits on Compass."""
+    return any(is_open_note(note) for i, path in notes_files(request_path) if i in positions
+               for note in (read_notes(path) or {}).get("notes", []))
+
+
+def holds_work_beside(request_path, request, documents):
+    """Whether the answered review holds a document, outside `documents` and
+    those a newer review holds, that is not done with: its verdict is not
+    `approved`, a question or a note on it is open, or nobody has taken an
+    answer or a send on it. A page to read holds no work."""
+    if is_read_only(request):
+        return False
+    vault = vault_of_request(request_path)
+    targets = [Path(d).resolve() for d in documents]
+    everything = set(range(len(request_files(request))))
+    listed = {i for i in everything
+              if any(_same_path(a, b) for a in _placed(request, vault, {i}) for b in targets)}
+    left, answers, sends = list_remaining(request_path, request)
+    left -= {j for i in listed for j in unit_positions(request, i)}
+    current = current_verdicts(request_path, request)
+    if (any(current.get(i) != "approved" for i in left) or _holds_open_note(request_path, left)
+            or open_questions(vault, request_path, request, sorted(left))):
+        return True
+    mine = [(n, path) for n, path in sends if (read_json(path) or {}).get("index") in left]
+    return _has_untaken(_list_answering(request_path, request, answers, left), mine)
+
+
+def waits_on_human(request_path, request, lifecycle=None):
+    """Whether the review waits on the human: a document of it has no answer,
+    or, with every document answered and the review not over, a document no
+    newer review took over holds an open question. `lifecycle` is its state
+    when the caller has read it. A page to read never waits."""
+    if is_read_only(request):
+        return False
+    if lifecycle is None:
+        lifecycle = review_state(request_path, request, only=("lifecycle",))["parts"]["lifecycle"]
+    if lifecycle != "all_answered":
+        return lifecycle in WAITING_LIFECYCLES
+    taken_over = taken_over_positions(request_path, request)
+    positions = [i for i in range(len(request_files(request))) if i not in taken_over]
+    return bool(open_questions(vault_of_request(request_path), request_path, request, positions))
 
 
 def read_review_title(request, review_id):
@@ -1608,10 +1708,9 @@ def read_review_title(request, review_id):
 
 def list_waiting_reviews(compass_vault, except_id=None):
     """`[{"id", "title"}]` for each review of the vault that waits on the
-    human, newest request first: its lifecycle in `review_state` is
-    `requested` or `open`, so no document has an answer and the review is not
-    closed, withdrawn or replaced. A review with no title is named by the file name of its
-    first document, and a title is one line. `except_id` leaves one review out."""
+    human (see `waits_on_human`), newest request first. A review with no title
+    is named by the file name of its first document, and a title is one line.
+    `except_id` leaves one review out."""
     directory = review_dir(compass_vault)
     try:
         with os.scandir(directory) as entries:
@@ -1622,16 +1721,20 @@ def list_waiting_reviews(compass_vault, except_id=None):
     for name in names:
         if not name.endswith(".request.json"):
             continue
-        # A closed marker or a whole verdict means the review no longer waits, so it is not read.
+        # A closed review never waits, so it is not read.
         stem = name[: -len(".request.json")]
-        if f"{stem}.closed" in names or f"{stem}.verdict.json" in names:
+        if f"{stem}.closed" in names:
             continue
         path = directory / name
         request = read_json(path)
         review_id = request.get("id") if isinstance(request, dict) else None
         if not isinstance(review_id, str) or review_id == except_id:
             continue
-        if review_state(path, request, only=("lifecycle",))["parts"]["lifecycle"] not in WAITING_LIFECYCLES:
+        # With every document answered at once, only a page can still hold a question.
+        if f"{stem}.verdict.json" in names and not any(
+                file.lower().endswith(".html") for file in request_files(request)):
+            continue
+        if not waits_on_human(path, request):
             continue
         try:
             sent = path.stat().st_mtime_ns
@@ -2061,7 +2164,10 @@ def turn_path(directory, session):
 
 def read_turn(directory, session, now=None):
     """What the hooks of a session last recorded, as `{"running", "at",
-    "ended_at", "gone", "last"}`, or None with no record. A `woken` record reads
+    "started_at", "prior_started_at", "ended_at", "gone", "last"}`, or None
+    with no record. `started_at` is when the running turn began and
+    `prior_started_at` when the one before it began, None where the record has
+    no such time. A `woken` record reads
     as running for `WAKE_GRACE_SECONDS`. `gone` is True once the session ended or
     its process no longer runs; `last` is the assistant's last words of the turn
     that ended."""
@@ -2073,18 +2179,20 @@ def read_turn(directory, session, now=None):
     gone = state == "closed" or (type(pid) is int and pid > 0 and not proctree.is_running(pid))
     running = state == "running" or (
         state == "woken" and (time.time() if now is None else now) - at < WAKE_GRACE_SECONDS)
-    ended = body.get("ended_at")
-    return {"running": running, "at": at, "gone": gone,
-            "ended_at": float(ended) if isinstance(ended, (int, float)) else None,
+    times = {name: float(body[name]) if isinstance(body.get(name), (int, float)) else None
+             for name in ("started_at", "prior_started_at", "ended_at")}
+    return {"running": running, "at": at, "gone": gone, **times,
             "last": body.get("last") if isinstance(body.get("last"), str) else ""}
 
 
-def write_turn(directory, session, state, pid=None, last=""):
+def write_turn(directory, session, state, pid=None, last="", prompted=False, stopped=False):
     """Record the turn of a session: `state` is `running`, `woken`, `ended` or
     `closed`, `pid` the Claude Code process when it is known, `last` the
     assistant's last words of a turn that ended. A change of state is also
     written to `<id>.turn` of each review the session owns, so that whatever
-    watches the review folder reads the review again."""
+    watches the review folder reads the review again. `stopped` marks a turn
+    that ended and left background work running; `prompted` marks a prompt of
+    the human, which after such a turn begins a new one."""
     path = turn_path(directory, session)
     if path is None:
         return
@@ -2094,8 +2202,21 @@ def write_turn(directory, session, state, pid=None, last=""):
     if (state == "ended" and before.get("state") == "woken" and isinstance(before.get("at"), (int, float))
             and now - before["at"] < SAME_STOP_SECONDS):
         return
-    body = {"state": state, "at": now, "ended_at": before.get("ended_at") if state in ("running", "woken") else now,
-            "pid": pid if pid else before.get("pid"), "last": last or before.get("last") or ""}
+    busy = state in ("running", "woken")
+    started, prior = before.get("started_at"), before.get("prior_started_at")
+    ended = before.get("ended_at") if busy else now
+    stopped_at = now if stopped else before.get("stopped_at") if busy else None
+    # A turn begins when the session stops being idle. A session whose turn ended and left
+    # background work running is idle too.
+    over = prompted and stopped_at is not None
+    if busy and (before.get("state") not in ("running", "woken") or over
+                 or (state == "woken" and stopped_at is not None)):
+        if over:
+            ended = stopped_at
+        started, prior, stopped_at = now, started, None
+    body = {"state": state, "at": now, "started_at": started, "prior_started_at": prior, "ended_at": ended,
+            "stopped_at": stopped_at, "pid": pid if pid else before.get("pid"),
+            "last": last or before.get("last") or ""}
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomic(path, json.dumps(body).encode("utf-8"))
@@ -2146,7 +2267,7 @@ def count_pending_hand_on(request_path, request):
 def find_handoff(request_path, request, answered_at):
     """`(review id, title)` of the review this one waits behind, or None: the
     newest review that the same session asked for after the answer at
-    `answered_at` and that still waits on the human."""
+    `answered_at` and that holds a document with no answer."""
     session = read_owner(request_path, request)
     if not session or answered_at is None:
         return None
@@ -2168,7 +2289,7 @@ def find_handoff(request_path, request, answered_at):
         with listed_by(other_path.parent, lambda prefix, suffix: (
                 path.name for path in other_path.parent.glob(glob.escape(prefix) + "*" + suffix))):
             lifecycle = _lifecycle(other_path, other, None, True)
-        if lifecycle not in WAITING_LIFECYCLES + ("part_answered",):
+        if lifecycle not in WAITING_LIFECYCLES:
             continue
         review_id = other_path.name[: -len(".request.json")]
         return review_id, read_review_title(other, review_id)
@@ -2192,10 +2313,10 @@ def gather_facts(request_path, request, now=None, held=None):
     if held:
         status = {"state": held[1].get("state"), "at": _read_status_time(*held),
                   "after_send": held[1].get("after_send"), "after_answers": held[1].get("after_answers")}
-    sends = send_files(request_path)
-    taken = [(n, path) for n, path, _ in sends if marker_of(path).exists()]
-    answers = _answer_files(request_path, request)
-    words = current_verdicts(request_path, request).values() if answers else []
+    left, answers, sends = list_remaining(request_path, request)
+    taken = [(n, path) for n, path in sends if marker_of(path).exists()]
+    words = ([word for i, word in current_verdicts(request_path, request).items() if i in left]
+             if answers else [])
     facts = {
         "now": time.time() if now is None else now,
         "status": status,
@@ -2205,10 +2326,13 @@ def gather_facts(request_path, request, now=None, held=None):
         "taken_answers": sum(1 for path in answers if marker_of(path).exists()),
         "verdict": ("changes" if "changes" in words else "approved") if answers else None,
         "answered_at": max((t for t in map(_written_at, answers) if t is not None), default=None),
+        "asked_at": max((t for t in map(_written_at, answers + [path for _, path in sends[-1:]])
+                         if t is not None), default=None),
+        "ended": has_ended(request_path, request, now),
         "send_taken_at": _find_newest_marker([path for _, path in taken]),
         "answer_taken_at": _find_newest_marker(answers),
         "open_notes": False,
-        "followed": False,
+        "followed": not left,
         "settled": False,
         "handoff": False,
         "waiter": False,
@@ -2219,11 +2343,7 @@ def gather_facts(request_path, request, now=None, held=None):
         extra.update(step=held[1].get("step"), of=held[1].get("of"))
     if not sends and not answers:
         return facts, extra
-    facts["followed"] = _later_listing(request_path, request)
-    if facts["followed"]:
-        return facts, extra
-    facts["open_notes"] = any(is_open_note(note) for _, path in notes_files(request_path)
-                              for note in (read_notes(path) or {}).get("notes", []))
+    facts["open_notes"] = _holds_open_note(request_path, left)
     facts["waiter"] = has_live_waiter(request_path)
     mark = read_json(settled_path(request_path))
     facts["settled"] = bool(mark) and all(
@@ -2245,8 +2365,40 @@ def judge(facts):
     `gather_facts`): `working`, `taken`, `done`, `stopped`, `handed_off`,
     `session_gone`, `unheard` or `rest` (nothing left to do), or None where the
     status file says it all; `again` is the seconds after which the passing of
-    time alone may change the answer. `judgeFacts` in `machine.js` is the same
-    rule."""
+    time alone may change the answer. A review that is over never reads
+    `working`: it reads `rest` in its place. `judgeFacts` in `machine.js` is
+    the same rule."""
+    state, again = _judge_work(facts)
+    status = facts["status"]
+    claims = state == "working" or (state is None and bool(status) and status["state"] == "working")
+    if facts["ended"] and claims:
+        return "rest", None
+    return state, again
+
+
+def _turn_works_on(facts, taken_at):
+    """Whether the running turn of the owning session works on this review:
+    Compass wrote a `working` status during the turn, or the turn is the first
+    one begun after the newest answer or send. Where the record does not say
+    which turn is the first, it is a turn begun after them with no turn ended
+    since they were handed on."""
+    status, turn = facts["status"], facts["turn"]
+    ended, started = turn["ended_at"], turn["started_at"]
+    since = ended if started is None else started
+    if status and status["state"] == "working" and (
+            since is None or (status["at"] is not None and status["at"] >= since)):
+        return True
+    asked, prior = facts["asked_at"], turn["prior_started_at"]
+    if started is not None and asked is not None:
+        if started < asked:
+            return False
+        if prior is not None:
+            return prior < asked
+    return taken_at is None or ended is None or ended < taken_at
+
+
+def _judge_work(facts):
+    """`(state, again)` of `judge` for a review whether or not it is over."""
     now, status, turn = facts["now"], facts["status"], facts["turn"]
     if facts["followed"] or (not facts["newest_send"] and not facts["answers"]):
         return None, None
@@ -2276,12 +2428,14 @@ def judge(facts):
         return (None, RECHECK_SECONDS) if facts["waiter"] else ("stopped", None)
     if turn["gone"]:
         return (None, RECHECK_SECONDS) if facts["waiter"] else ("session_gone", None)
-    if running:
+    if running and _turn_works_on(facts, taken_at):
         return "working", RECHECK_SECONDS
     if taken_at is None:
-        return None, None
-    ended = turn["at"] if turn["running"] else turn["ended_at"]
+        return None, RECHECK_SECONDS if running else None
+    ended = turn["at"] if turn["running"] and not running else turn["ended_at"]
     if ended is None or ended < taken_at:
+        if running:
+            return "taken", RECHECK_SECONDS
         left = taken_at + STALL_SECONDS - now
         return ("taken", left) if left > 0 else ("stopped", None)
     if (facts["answer_taken_at"] or 0) >= (facts["send_taken_at"] or 0):
@@ -2369,8 +2523,14 @@ def read_shown_status(request_path, request=None, now=None, held=None):
 
 def working_text(request_path):
     """The text of Compass's `working` status of the review, `""` when it has
-    none, or None when Compass reports no work under way."""
-    status = read_shown_status(request_path)
+    none, or None when Compass reports no work under way. A review that is over
+    gives the text of its stored status, which its bar shows while it waits for
+    the next version."""
+    if has_ended(request_path):
+        held = read_held_status(request_path)
+        status = held[1] if held else None
+    else:
+        status = read_shown_status(request_path)
     if not status or status.get("state") != "working":
         return None
     return read_status_text(status)
@@ -2405,6 +2565,9 @@ def set_progress(request_path, state, text, step=None, of=None):
     handed = _taken_answers(request_path, request) if request is not None else 0
     status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path),
               "after_answers": handed, "at": datetime.now(timezone.utc).isoformat()}
+    done = [count for count in (_count_answers_done(held) for _, held in _statuses(request_path)) if count]
+    if state == "working" and done:
+        status["answers_done"] = max(done)
     if files:
         _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
     else:
@@ -3232,10 +3395,11 @@ LIVE_PARTS = ("agent", "connection", "page", "tab")
 def _lifecycle(request_path, request, now, exact):
     """The lifecycle state of a review read from its files: `withdrawn` when
     the request file is gone (a request file that cannot be read yet is read as
-    `open`); `replaced` when a later request lists one of its
-    documents and the review is closed or answered and revisable; `closed` on
-    the `<id>.closed` marker, an answer to a request that is not revisable, or
-    `REVISE_SECONDS` after the newest answer; `all_answered`, `part_answered`,
+    `open`); `replaced` when newer reviews hold every one of its documents
+    and the review is closed or answered and revisable; `closed` on the
+    `<id>.closed` marker, an answer to a request that is not revisable, or
+    `REVISE_SECONDS` after the newest answer once every answer and send is
+    taken; `all_answered`, `part_answered`,
     `open` (its `<id>.seen` exists) or `requested` otherwise. With `exact` False
     a closed marker is `closed` without looking for a later request, so a
     caller that asks only whether the review ended reads fewer files."""
@@ -3250,11 +3414,12 @@ def _lifecycle(request_path, request, now, exact):
     timed_out = False
     if answered and is_revisable(request):
         newest = _window_start(request_path, request)
-        timed_out = newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
+        timed_out = (newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
+                     and not holds_untaken(request_path, request))
         if timed_out and not exact:
             return "closed"
     if marker or (answered and is_revisable(request)):
-        if _later_listing(request_path, request):
+        if _is_replaced(request_path, request):
             return "replaced"
         if marker or timed_out:
             return "closed"
@@ -3335,6 +3500,11 @@ def _round_state(request_path, lifecycle):
     nobody has handed on that no `done` status answers; `stranded` for either
     once the review has ended; `done` when the newest send is answered."""
     sends = send_files(request_path)
+    if sends and lifecycle not in ENDED_LIFECYCLES:
+        request = read_json(request_path)
+        if request is not None:
+            gone = taken_over_positions(request_path, request)
+            sends = [sent for sent in sends if sent[2]["index"] not in gone]
     if not sends:
         return "idle"
     newest = sends[-1][0]
@@ -3365,16 +3535,25 @@ def _taken_answers(request_path, request):
     return sum(1 for path in _answer_files(request_path, request) if marker_of(path).exists())
 
 
+def _count_answers_done(status):
+    """How many answer files a `done` status of the review has covered: the
+    `after_answers` of a `done` status, the `answers_done` a later `working`
+    status keeps from it, else None."""
+    count = status.get("after_answers" if status.get("state") == "done" else "answers_done")
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
 def _status_covers_answers(path, status, total, newest_marker):
     """Whether the `done` status read from `path` was written after every one of
     the `total` answer files was handed on: its `after_answers` is `total` or
     more; a status without the field counts when its file is no older than the
-    newest marker."""
+    newest marker. A `working` status covers the answers its `answers_done`
+    counts."""
+    seen = _count_answers_done(status)
+    if seen is not None:
+        return seen >= total
     if status.get("state") != "done":
         return False
-    seen = status.get("after_answers")
-    if isinstance(seen, int) and not isinstance(seen, bool):
-        return seen >= total
     try:
         return Path(path).stat().st_mtime_ns >= newest_marker
     except OSError:
@@ -3410,7 +3589,7 @@ def _verdict_states(request_path, request):
     if is_read_only(request):
         return []
     current = current_verdicts(request_path, request)
-    moved = moved_indexes(request_path, request)
+    moved = taken_over_positions(request_path, request)
     return [{"index": i, "file": name, "state": current.get(i, "unanswered"), "moved": i in moved}
             for i, name in enumerate(request_files(request))]
 

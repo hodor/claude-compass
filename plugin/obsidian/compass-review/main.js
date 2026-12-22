@@ -548,44 +548,89 @@ async function lastAnsweredAt(adapter, requestPath) {
   return known.length > 0 ? Math.max(...known) : null;
 }
 
-// Whether a request with a later timestamp (the first STAMP characters of its
-// file name) in the same folder lists one of `files`.
-async function laterListing(adapter, requestPath, files) {
+// The files listed by the requests with a later timestamp (the first STAMP
+// characters of the file name) in the same folder. A page to read is later
+// only for a page to read.
+async function laterFiles(adapter, requestPath, request) {
   const slash = requestPath.lastIndexOf("/");
   const dir = slash < 0 ? "" : requestPath.slice(0, slash);
   const stamp = requestPath.slice(slash + 1, slash + 1 + STAMP);
-  const mine = new Set(files.map((f) => f.file));
+  const found = new Set();
   let names = [];
   try {
     names = (await adapter.list(dir)).files;
   } catch (e) {
-    return false;
+    return found;
   }
   for (const full of names) {
     const name = full.slice(full.lastIndexOf("/") + 1);
     if (!name.endsWith(".request.json") || name.slice(0, STAMP) <= stamp) continue;
     try {
       const later = JSON.parse(await adapter.read(full));
-      if (later && filesOf(later).some((f) => mine.has(f.file))) return true;
+      if (later && (request.read_only === true || later.read_only !== true)) for (const f of filesOf(later)) found.add(f.file);
     } catch (e) {
       // a request still being written is read on the next look
     }
   }
-  return false;
+  return found;
+}
+
+// Whether two file names are a record and the page paired with it.
+function isPair(a, b) {
+  const stem = (name) => name.replace(/\.(md|html)$/i, "");
+  return stem(a) === stem(b) && ((/\.md$/i.test(a) && /\.html$/i.test(b)) || (/\.html$/i.test(a) && /\.md$/i.test(b)));
+}
+
+// The positions a newer review holds: moved there, or listed by a later
+// request (`later`), itself or as the record or page paired with it.
+async function takenOverPositions(adapter, requestPath, files, later) {
+  const taken = await movedPositions(adapter, requestPath, files.length);
+  files.forEach((f, i) => {
+    if (later.has(f.file) || files.some((g) => later.has(g.file) && isPair(f.file, g.file))) taken.add(i);
+  });
+  return taken;
+}
+
+// Whether no waiter has handed on an answer or revision of the request, or
+// its newest send.
+async function holdsUntaken(adapter, requestPath) {
+  const slash = requestPath.lastIndexOf("/");
+  const stem = requestPath.slice(slash + 1).replace(/\.request\.json$/, ".");
+  let names = [];
+  try {
+    names = (await adapter.list(slash < 0 ? "" : requestPath.slice(0, slash))).files;
+  } catch (e) {
+    return false;
+  }
+  const untaken = async (path) => !(await adapter.exists(path.replace(/\.json$/, ".taken")));
+  let newest = null;
+  for (const full of names) {
+    const name = full.slice(full.lastIndexOf("/") + 1);
+    const named = name.startsWith(stem) && /^(verdict(?:\.\d+)?|revision\.\d+\.\d+|send\.(\d+))\.json$/.exec(name.slice(stem.length));
+    if (!named) continue;
+    if (named[2] === undefined) {
+      if (await untaken(full)) return true;
+    } else if (!newest || Number(named[2]) > newest.n) newest = { n: Number(named[2]), path: full };
+  }
+  return newest !== null && (await untaken(newest.path));
 }
 
 // Whether a review is closed: its request file is gone or `<id>.closed`
 // exists; a request without `revisable: true` once it is answered; a
-// revisable one once it is answered and a later request lists one of its
-// documents or REVISE_MS have passed since its newest answer or revision.
+// revisable one once it is answered and either newer reviews hold every one of
+// its documents, or REVISE_MS have passed since its newest answer or revision
+// with every answer and send handed on.
 async function isClosed(adapter, requestPath, request, now = Date.now()) {
   if (!(await adapter.exists(requestPath)) || (await adapter.exists(closedPathFor(requestPath)))) return true;
   const files = filesOf(request);
   const answered = await isAnswered(adapter, requestPath, files.length);
   if (request.revisable !== true || !answered) return answered;
-  if (await laterListing(adapter, requestPath, files)) return true;
+  const later = await laterFiles(adapter, requestPath, request);
+  const gone = await takenOverPositions(adapter, requestPath, files, later);
+  const listed = files.some((f) => later.has(f.file));
+  if (listed && (request.read_only === true || gone.size >= files.length)) return true;
   const newest = await lastAnsweredAt(adapter, requestPath);
-  return newest !== null && now - newest >= REVISE_MS;
+  return newest !== null && now - newest >= REVISE_MS && !(await holdsUntaken(adapter, requestPath));
 }
 
 function baseName(path) {
@@ -2523,8 +2568,8 @@ class CompassReview extends Plugin {
 
   // A newer request that lists any file of an older one replaces the older one,
   // whose request file `compass review` has already removed.
-  // A revisable review whose every row is sent and that lists a file of the
-  // newer one is closed by it and leaves.
+  // A revisable review whose every row is sent and whose files the newer one all
+  // lists is closed by it and leaves.
   track(request, path) {
     const files = filesOf(request);
     const replaced = [];
@@ -2535,7 +2580,7 @@ class CompassReview extends Plugin {
       if (shared) {
         replaced.push(entry);
         this.dropReview(id);
-      } else if (this.settled(entry) && files.some((f) => entry.states.has(f.file))) {
+      } else if (this.settled(entry) && entry.files.every((mine) => files.some((f) => f.file === mine.file))) {
         this.dropReview(id);
       }
     }
