@@ -10678,8 +10678,18 @@ const opToken = (secret, id) => require("node:crypto").createHmac("sha256", Buff
 const opBar = (port, id, secret = OP_SECRET) => `http://127.0.0.1:${port}/r/${id}/${opToken(secret, id)}`;
 const opSameAddress = (a, b) => new URL(a).href === new URL(b).href;
 
-async function opStandInService(t) {
-  const server = require("node:http").createServer((rq, rs) => { rs.writeHead(200, { "content-type": "text/html" }); rs.end("<html></html>"); });
+const opPingProof = (secret, nonce) => require("node:crypto").createHmac("sha256", Buffer.from(secret, "utf8")).update(`ping\0compass-review\0${nonce}`, "utf8").digest("hex");
+const opHonestPing = (secret, nonce) => JSON.stringify({ service: "compass-review", proof: opPingProof(secret, nonce) });
+
+// The note service stand-in proves it holds `secret` as the service's `/ping` does;
+// `answer(secret, nonce)` is the body of every answer and `asked` collects the paths.
+async function opStandInService(t, secret = OP_SECRET, answer = opHonestPing, asked = []) {
+  const server = require("node:http").createServer((rq, rs) => {
+    asked.push(rq.url);
+    const nonce = new URL(rq.url, "http://127.0.0.1").searchParams.get("nonce");
+    rs.writeHead(200, { "content-type": "application/json" });
+    rs.end(answer(secret, nonce));
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => {
     if (server.closeAllConnections) server.closeAllConnections();
@@ -11059,7 +11069,7 @@ test("a service record whose service has ended opens nothing and says so in one 
 // service computes (another digest, upper case, a key or message in another
 // encoding, the two swapped).
 test("the opened token equals the one the Python service computes", async (t) => {
-  const port = await opStandInService(t);
+  const port = await opStandInService(t, OP_GOLDEN_SECRET);
   const { app, commands, opened } = await opLoaded(t, {
     "specs/a.md": "x",
     "tmp/review/serve.json": JSON.stringify({ port, pid: 1, secret: OP_GOLDEN_SECRET }),
@@ -11068,6 +11078,65 @@ test("the opened token equals the one the Python service computes", async (t) =>
   app.active = mdFile("specs/a.md");
   await opRun(opCommandOf(commands));
   assert.deepEqual(opened.map((u) => new URL(u).href), [`http://127.0.0.1:${port}/r/${OP_GOLDEN_ID}/${OP_GOLDEN_TOKEN}`]);
+});
+
+// Adversarial where: any answer on the port counts as the service, so a program
+// that took the port is handed the review's token in the address the browser opens:
+// a page, a proof recorded from an earlier question, a proof under another secret,
+// the right proof under another name, a body that is no object, or one without end.
+test("a program on the port that does not prove it holds the secret is handed no address", async (t) => {
+  const recorded = opPingProof(OP_SECRET, "0".repeat(64));
+  const ping = (body) => () => JSON.stringify(body);
+  const rows = {
+    "a page": () => "<html></html>",
+    "an empty answer": () => "",
+    "JSON null": () => "null",
+    "the service name with no proof": ping({ service: "compass-review" }),
+    "a recorded proof": ping({ service: "compass-review", proof: recorded }),
+    "a proof under another secret": (secret, nonce) => opHonestPing("some-other-secret-of-the-same-length-000000", nonce),
+    "a proof that is a list": (secret, nonce) => JSON.stringify({ service: "compass-review", proof: [opPingProof(secret, nonce)] }),
+    "a proof cut short": (secret, nonce) => JSON.stringify({ service: "compass-review", proof: opPingProof(secret, nonce).slice(0, 63) }),
+    "the proof under another service's name": (secret, nonce) => JSON.stringify({ service: "other", proof: opPingProof(secret, nonce) }),
+    "the proof after a megabyte": (secret, nonce) => " ".repeat(1 << 20) + opHonestPing(secret, nonce),
+  };
+  for (const [name, answer] of Object.entries(rows)) {
+    await t.test(name, async (sub) => {
+      const port = await opStandInService(sub, OP_SECRET, answer);
+      const { app, commands, opened } = await opLoaded(sub, {
+        "specs/a.md": "x",
+        "tmp/review/serve.json": opServe(port),
+        [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+      });
+      app.active = mdFile("specs/a.md");
+      const before = notices.length;
+      await opRun(opCommandOf(commands));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.deepEqual(opened, [], "opened an address");
+      assert.equal(notices.slice(before).length, 1, `notices: ${JSON.stringify(notices.slice(before))}`);
+    });
+  }
+});
+
+// Adversarial where: the nonce is fixed, so one recorded proof answers every later question, or the secret travels in the question.
+test("each question the plugin asks carries a nonce of its own and never the secret", async (t) => {
+  const asked = [];
+  const port = await opStandInService(t, OP_SECRET, opHonestPing, asked);
+  const { app, commands, opened } = await opLoaded(t, {
+    "specs/a.md": "x",
+    "tmp/review/serve.json": opServe(port),
+    [`tmp/review/${OP_ID_A}.request.json`]: opRequest(OP_ID_A, ["specs/a.md"]),
+  });
+  app.active = mdFile("specs/a.md");
+  await opRun(opCommandOf(commands));
+  await opRun(opCommandOf(commands));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(opened.length, 2, `opened: ${JSON.stringify(opened)}`);
+  assert.equal(asked.length, 2);
+  assert.notEqual(asked[0], asked[1]);
+  for (const path of asked) {
+    assert.match(path, /^\/ping\?nonce=[A-Za-z0-9]{16,128}$/);
+    assert.ok(!path.includes(OP_SECRET));
+  }
 });
 
 // Adversarial where: the address is opened only through Electron's shell, so a

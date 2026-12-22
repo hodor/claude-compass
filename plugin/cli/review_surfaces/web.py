@@ -58,7 +58,8 @@ relays, and says it is not saved when no bar does. A page's script changes the
 document on screen only from the page on screen.
 
 The "Waiting on you" list, the next version and every move link another review
-through the bar's own address with `?go=<id>`, so a bar holds no token but its
+through the bar's own address with `?go=<id>`, which the service answers to a
+browser's navigation only, so a bar holds no token but its
 own.
 
 A review that is a page to read (`reviewlib.is_read_only`, `compass review

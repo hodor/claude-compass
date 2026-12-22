@@ -65,8 +65,9 @@ The interface these tests hold the builder to.
            layer's host messages as the files change: `{"type": "replies",
            "notes"}`, `{"type": "status", "status"}`, `{"type": "tour",
            "steps"}` and `{"type": "move-proposal", "note", "card_id"}`.
-      POST /stop                        the body `{"secret": <secret>}` ends the
-           service; any other body is answered 403 and the service goes on.
+      POST /stop                        a call that proves it holds the secret
+           (`build_call`) ends the service; any other is answered 403 and the
+           service goes on. The secret is in no body.
     A request whose Host is not `127.0.0.1:<port>` (or `localhost:<port>`), or
     that has no Host, is answered 403. A POST whose Origin is missing or is not
     `http://127.0.0.1:<port>` (or `http://localhost:<port>`) is answered 403. A
@@ -85,7 +86,7 @@ The interface these tests hold the builder to.
     full address of each of its `.html` pages (`.../r/<id>/<i>/<token>`), in any
     line layout. A start that finds a running service starts nothing and prints
     the same. `--detach` returns once the service answers, with the child's
-    input and output closed. `--stop` sends the secret to `/stop`; it never
+    input and output closed. `--stop` proves the secret to `/stop`; it never
     ends a process by the pid in `serve.json` alone.
 
 Adversarial themes: a page that any program on the machine can read or write
@@ -114,6 +115,7 @@ import os
 import queue
 import random
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -240,6 +242,30 @@ def hold(port, reuse):
     sock.bind(("127.0.0.1", port))
     sock.listen(5)
     return sock
+
+
+# The headers a browser sends when it navigates a window to an address.
+NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+
+def ask_challenge(port):
+    """A one-time challenge of the service on `port`."""
+    return json.loads(http_request(port, "GET", "/ping?nonce=" + secrets.token_hex(16))[2])["challenge"]
+
+
+def build_call(port, secret, name, body, challenge):
+    """`(body bytes, headers)` of a proved `POST /<name>`, as the contract defines
+    them, computed without the module under test."""
+    data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    message = name.encode("ascii") + b"\0" + f"{port}\0{challenge}\0".encode("ascii") + data
+    proof = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return data, {"X-Compass-Challenge": challenge, "X-Compass-Proof": proof}
+
+
+def post_call(port, secret, name, body, **options):
+    """A proved `POST /<name>` over a challenge of its own."""
+    data, headers = build_call(port, secret, name, body, ask_challenge(port))
+    return http_request(port, "POST", f"/{name}", body=data, headers=headers, **options)
 
 
 def http_request(port, method, path, body=None, headers=None, host="auto", origin="auto"):
@@ -687,17 +713,19 @@ class Refusals(ServeProject):
         self.assertEqual(stream.headers.get("cache-control"), "no-store")
         self.assertEqual(stream.headers.get("referrer-policy"), "no-referrer")
 
-    def test_the_stop_route_needs_the_secret_and_a_pid_or_a_token_is_not_the_secret(self):
+    def test_the_stop_route_needs_a_proof_of_the_secret_and_a_pid_or_a_token_is_no_proof(self):
         """Adversarial where: the service ends on any POST to its stop route, on
         the pid in serve.json, or on a review's token, which a page that holds one
         review could then use to end the service."""
         service = self.serve()
         port = service.port
-        wrong = [{}, {"secret": ""}, {"secret": "x" * 40}, {"pid": os.getpid()}, {"secret": self.token()},
-                 {"secret": self.secret()[:-1]}]
-        for body in wrong:
+        for body in ({}, {"secret": self.secret()}, {"pid": os.getpid()}):
             with self.subTest(body=sorted(body)):
                 self.assertEqual(http_request(port, "POST", "/stop", body=body)[0], 403)
+        for name, key in (("empty", ""), ("another", "x" * 40), ("a review's token", self.token()),
+                          ("the secret cut short", self.secret()[:-1])):
+            with self.subTest(name):
+                self.assertEqual(post_call(port, key, "stop", {})[0], 403)
         self.assertEqual(self.get_page(service)[0], 200)
 
 

@@ -41,10 +41,19 @@ test.after(() => { setTimeout(() => process.exit(process.exitCode || 0), 2000).u
 
 const tokenFor = (secret, id) => crypto.createHmac("sha256", Buffer.from(secret, "utf8")).update(id, "utf8").digest("hex");
 
-// ---- the note service stand-in: answers every request, remembers none of it ----
+// ---- the note service stand-in: proves it holds `secret` as the service's `/ping` does ----
 
-async function standInService(t) {
-  const server = http.createServer((rq, rs) => { rs.writeHead(200, { "content-type": "text/html" }); rs.end("<html></html>"); });
+const pingProof = (secret, nonce) => crypto.createHmac("sha256", Buffer.from(secret, "utf8")).update(`ping\0compass-review\0${nonce}`, "utf8").digest("hex");
+const honestPing = (secret, nonce) => JSON.stringify({ service: "compass-review", proof: pingProof(secret, nonce) });
+
+// `answer(secret, nonce)` is the body of every answer; `asked` collects the paths asked.
+async function standInService(t, secret = SECRET, answer = honestPing, asked = []) {
+  const server = http.createServer((rq, rs) => {
+    asked.push(rq.url);
+    const nonce = new URL(rq.url, "http://127.0.0.1").searchParams.get("nonce");
+    rs.writeHead(200, { "content-type": "application/json" });
+    rs.end(answer(secret, nonce));
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => {
     if (server.closeAllConnections) server.closeAllConnections();
@@ -312,7 +321,7 @@ test("with one open review listing the document, the command opens that review's
     });
   }
   await t.test("a review in the second workspace folder opens with that folder's service", async (sub) => {
-    const port = await standInService(sub);
+    const port = await standInService(sub, "harbor-secret-Qm3-88-unlike-the-first");
     const env = await begin(sub, { folders: ["orchard", "harbor"] });
     const harbor = env.dirs[1];
     env.show(".compass/specs/a.md", harbor);
@@ -606,7 +615,7 @@ test("a service record whose service has ended opens nothing and says so in one 
 // service computes (another digest, upper case, a key or message in another
 // encoding, the two swapped).
 test("the opened token equals the one the Python service computes", async (t) => {
-  const port = await standInService(t);
+  const port = await standInService(t, GOLDEN_SECRET);
   const env = await begin(t);
   env.show(".compass/specs/a.md");
   env.request(GOLDEN_ID, [".compass/specs/a.md"]);
@@ -633,4 +642,60 @@ test("a request's file is read against the root of the surface it names", async 
     setup: (env, port) => { env.show(".compass/specs/a.md"); rawRequest(env, ID_A, { id: ID_A, surface: "vscode", file: "specs/a.md", files: [{ file: "specs/a.md", why: null }] }); env.serve(port); },
     expect: null,
   }));
+});
+
+// Adversarial where: any answer on the port counts as the service, so a program
+// that took the port is handed the review's token in the address the browser opens:
+// a page, a proof recorded from an earlier question, a proof under another secret,
+// the right proof under another name, a body that is no object, or one without end.
+test("a program on the port that does not prove it holds the secret is handed no address", async (t) => {
+  const recorded = pingProof(SECRET, "0".repeat(64));
+  const ping = (body) => () => JSON.stringify(body);
+  const rows = {
+    "a page": () => "<html></html>",
+    "an empty answer": () => "",
+    "JSON null": () => "null",
+    "the service name with no proof": ping({ service: "compass-review" }),
+    "a recorded proof": ping({ service: "compass-review", proof: recorded }),
+    "a proof under another secret": (secret, nonce) => honestPing("some-other-secret-of-the-same-length-000000", nonce),
+    "a proof that is a list": (secret, nonce) => JSON.stringify({ service: "compass-review", proof: [pingProof(secret, nonce)] }),
+    "a proof cut short": (secret, nonce) => JSON.stringify({ service: "compass-review", proof: pingProof(secret, nonce).slice(0, 63) }),
+    "the proof under another service's name": (secret, nonce) => JSON.stringify({ service: "other", proof: pingProof(secret, nonce) }),
+    "the proof after a megabyte": (secret, nonce) => " ".repeat(1 << 20) + honestPing(secret, nonce),
+  };
+  for (const [name, answer] of Object.entries(rows)) {
+    await t.test(name, async (sub) => {
+      const port = await standInService(sub, SECRET, answer);
+      const env = await begin(sub);
+      env.show(".compass/specs/a.md");
+      env.request(ID_A, [".compass/specs/a.md"]);
+      env.serve(port);
+      await activated(env);
+      await env.run();
+      await sleep(200);
+      assert.deepEqual(env.host.opened, [], "opened an address");
+      assert.equal(env.host.messages.length, 1, `messages: ${JSON.stringify(env.host.messages)}`);
+    });
+  }
+});
+
+// Adversarial where: the nonce is fixed, so one recorded proof answers every later question, or the secret travels in the question.
+test("each question carries a nonce of its own and never the secret", async (t) => {
+  const asked = [];
+  const port = await standInService(t, SECRET, honestPing, asked);
+  const env = await begin(t);
+  env.show(".compass/specs/a.md");
+  env.request(ID_A, [".compass/specs/a.md"]);
+  env.serve(port);
+  await activated(env);
+  await env.run();
+  await env.run();
+  await sleep(100);
+  assert.equal(env.host.opened.length, 2, `opened: ${JSON.stringify(env.host.opened)}`);
+  assert.equal(asked.length, 2);
+  assert.notEqual(asked[0], asked[1]);
+  for (const path of asked) {
+    assert.match(path, /^\/ping\?nonce=[A-Za-z0-9]{16,128}$/);
+    assert.ok(!path.includes(SECRET));
+  }
 });

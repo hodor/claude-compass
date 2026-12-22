@@ -88,6 +88,7 @@ const CONTAINER_COMMAND = "workbench.view.extension.compassReview";
 const REVEAL_COMMAND = "compassReview.reveal";
 const OPEN_PAGE_COMMAND = "compassReview.openPage";
 const SERVE_FILE = "serve.json";
+const PING_BYTES = 4096;
 const REVIEW_PARTS = [".compass", "tmp", "review"];
 const REQUEST_SUFFIX = ".request.json";
 const SURFACES = new Set(["vscode", "cursor"]);
@@ -327,16 +328,41 @@ function barAddress(service, id) {
   return `http://127.0.0.1:${service.port}/r/${id}/${token}`;
 }
 
-// Whether something answers on the service's port.
-function serviceAnswers(service) {
+// Whether the program on the service's port proves it holds the project's
+// secret: its `/ping` answers a nonce made for this question with the
+// HMAC-SHA256 that only a holder of the secret can compute.
+function serviceProves(service) {
+  const nonce = crypto.randomBytes(32).toString("hex");
   return new Promise((resolve) => {
-    const request = http.get({ host: "127.0.0.1", port: service.port, path: "/ping", timeout: PROBE_MS }, (response) => {
-      response.resume();
-      resolve(true);
+    const request = http.get({ host: "127.0.0.1", port: service.port, path: `/ping?nonce=${nonce}`, timeout: PROBE_MS }, (response) => {
+      const chunks = [];
+      let length = 0;
+      response.on("data", (chunk) => {
+        length += chunk.length;
+        if (length > PING_BYTES) request.destroy();
+        else chunks.push(chunk);
+      });
+      response.on("end", () => resolve(length <= PING_BYTES && provesService(service, nonce, Buffer.concat(chunks).toString("utf8"))));
+      response.on("error", () => resolve(false));
+      response.on("close", () => resolve(false));
     });
     request.on("timeout", () => request.destroy());
     request.on("error", () => resolve(false));
   });
+}
+
+// Whether `text`, an answer of `/ping?nonce=<nonce>`, holds the service's proof.
+function provesService(service, nonce, text) {
+  let answer;
+  try {
+    answer = JSON.parse(text);
+  } catch (e) {
+    return false;
+  }
+  if (!answer || answer.service !== "compass-review" || typeof answer.proof !== "string") return false;
+  const expected = Buffer.from(crypto.createHmac("sha256", Buffer.from(service.secret, "utf8")).update(`ping\0compass-review\0${nonce}`, "utf8").digest("hex"), "utf8");
+  const given = Buffer.from(answer.proof, "utf8");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
 class CompassReview {
@@ -402,7 +428,7 @@ class CompassReview {
       return;
     }
     const service = serviceOf(folder);
-    if (service === null || !(await serviceAnswers(service))) {
+    if (service === null || !(await serviceProves(service))) {
       vscode.window.showInformationMessage("Compass Review: the review service is not running");
       return;
     }

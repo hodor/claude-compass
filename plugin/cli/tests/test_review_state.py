@@ -32,7 +32,7 @@ import reviewlib  # noqa: E402
 from tests.test_review_notes import NotesProject, make_note  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, answer_body, part  # noqa: E402
 from tests.test_review_revisable import one_answer  # noqa: E402
-from tests.test_review_serve import ServeProject, free_start_port, http_request  # noqa: E402
+from tests.test_review_serve import ServeProject, free_start_port, http_request, post_call  # noqa: E402
 
 DAY = 24 * 3600
 
@@ -731,14 +731,14 @@ class ServiceEnds(ServedStateProject):
 
 
 class LiveState(ServedStateProject):
-    def ask(self, service, body):
-        return http_request(service.port, "POST", "/state", body=body)
+    def ask(self, service, body, **options):
+        return post_call(service.port, self.secret(), "state", body, **options)
 
     def test_the_service_answers_a_state_request_with_the_live_parts_it_holds(self):
         """Adversarial where: the answer claims a part the service cannot know,
         or counts a page of another review."""
         service = self.serve()
-        status, _, raw = self.ask(service, {"secret": self.secret(), "review": self.rid})
+        status, _, raw = self.ask(service, {"review": self.rid})
         self.assertEqual(status, 200)
         none = json.loads(raw)
         self.assertEqual(none["review"], self.rid)
@@ -747,7 +747,7 @@ class LiveState(ServedStateProject):
         self.get_page(service)
         service.beat("abcdefgh1234", self.rid)
         service.beat("zzzzzzzz9999", "20260101T000000-ffffff")
-        _, _, raw = self.ask(service, {"secret": self.secret(), "review": self.rid})
+        _, _, raw = self.ask(service, {"review": self.rid})
         held = json.loads(raw)
         self.assertEqual((held["tabs"], held["pages"]), (1, 1))
         self.assertEqual(held["live"]["connection"], "connected")
@@ -758,17 +758,18 @@ class LiveState(ServedStateProject):
         """Adversarial where: any page of the machine can read a review's live
         parts, or an unknown id is answered as an empty review."""
         service = self.serve()
-        for body in ({"review": self.rid}, {"secret": "x" * 40, "review": self.rid}, {"secret": 3}, b"not json"):
+        for body in ({"review": self.rid}, {"secret": self.secret(), "review": self.rid}, b"not json"):
             with self.subTest(body):
-                self.assertEqual(self.ask(service, body)[0], 403)
-        self.assertEqual(self.ask(service, {"secret": self.secret(), "review": "no-such-review"})[0], 404)
-        self.assertEqual(self.ask(service, {"secret": self.secret(), "review": 5})[0], 400)
+                self.assertEqual(http_request(service.port, "POST", "/state", body=body)[0], 403)
+        self.assertEqual(post_call(service.port, "x" * 43, "state", {"review": self.rid})[0], 403)
+        self.assertEqual(self.ask(service, b"not json")[0], 400)
+        self.assertEqual(self.ask(service, {"review": "no-such-review"})[0], 404)
+        self.assertEqual(self.ask(service, {"review": 5})[0], 400)
         self.assertEqual(http_request(service.port, "GET", "/state")[0], 404)
 
     def test_a_state_request_from_another_origin_is_refused(self):
         service = self.serve()
-        status, _, _ = http_request(service.port, "POST", "/state", body={"secret": self.secret(), "review": self.rid},
-                                    origin="http://evil.example")
+        status, _, _ = self.ask(service, {"review": self.rid}, origin="http://evil.example")
         self.assertEqual(status, 403)
 
 
