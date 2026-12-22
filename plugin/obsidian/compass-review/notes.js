@@ -1685,12 +1685,17 @@
       if (finished) return 0;
       let set = 0;
       for (const view of answerViews.values()) {
-        if (chosenOf(view) !== null) continue;
         const listed = view.set.getAttribute("data-recommended");
+        if (!nonEmptyString(listed)) continue;
         const want = isOtherChoice(listed) ? "other" : listed;
-        const radio = nonEmptyString(want) ? view.radios.find((r) => r.value === want) : null;
-        if (!radio) continue;
-        view.widget.restore({ ...view.widget.save(), choice: radio.value });
+        const record = view.widget.save();
+        // A pick between options is drawn as tiles, the other answers as radios.
+        let patch = null;
+        if (Array.isArray(record.options)) {
+          if (!nonEmptyString(record.picked) && record.options.some((o) => isObject(o) && o.id === want)) patch = { picked: want };
+        } else if (chosenOf(view) === null && view.radios.some((r) => r.value === want)) patch = { choice: want };
+        if (!patch) continue;
+        view.widget.restore({ ...record, ...patch });
         saveWidget(view.widget.save(), view);
         set += 1;
       }

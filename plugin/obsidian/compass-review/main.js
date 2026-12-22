@@ -2004,13 +2004,16 @@ function unescapeAttribute(value) {
     .replace(/&amp;/g, "&");
 }
 
-// Whether a choice word is Other, which every question offers and only its text explains.
+// The choice every question offers, and only its text explains.
+const OTHER_CHOICE = "other";
+// The answer of a marked guess is named `<card id>.g<number>`.
+const GUESS_ANSWER_ID = /\.g\d+$/;
+
 function isOtherChoice(word) {
-  return typeof word === "string" && word.trim().toLowerCase() === "other";
+  return typeof word === "string" && word.trim().toLowerCase() === OTHER_CHOICE;
 }
 
-// Answer id -> { about: the fieldset's `data-about`, choices: its radio values, and `other` for a
-// question, the answer of a marked guess being named `<card id>.g<number>` }.
+// Answer id -> { about: the fieldset's `data-about`, choices: its radio values, and Other for a question }.
 function pageAnswerFields(pageText) {
   const fields = new Map();
   for (const tag of pageText.matchAll(/<fieldset\b[^>]*>/gi)) {
@@ -2026,7 +2029,7 @@ function pageAnswerFields(pageText) {
       if (/\btype="radio"/i.test(input[0]) && value) choices.push(unescapeAttribute(value[1]));
     }
     const answerId = unescapeAttribute(id[1]);
-    if (!/\.g\d+$/.test(answerId) && !choices.includes("other")) choices.push("other");
+    if (!GUESS_ANSWER_ID.test(answerId) && !choices.includes(OTHER_CHOICE)) choices.push(OTHER_CHOICE);
     fields.set(answerId, { about: words ? unescapeAttribute(words[1]) : "", choices });
   }
   return fields;

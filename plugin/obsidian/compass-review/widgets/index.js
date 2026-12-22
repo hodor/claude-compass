@@ -65,7 +65,7 @@
 
   const OTHER = "other";
   const OTHER_WORDS = "Other";
-  const isOther = (word) => typeof word === "string" && word.trim().toLowerCase() === OTHER;
+  const isOtherChoice = (word) => typeof word === "string" && word.trim().toLowerCase() === OTHER;
   // The answer of a marked guess is named `<card id>.g<number>`.
   const GUESS_ID = /\.g\d+$/;
 
@@ -217,7 +217,7 @@
       rootEl.appendChild(ta);
       const explain = explainer(ta);
       function paint() {
-        const other = offersOther() && isOther(data.choice);
+        const other = offersOther() && isOtherChoice(data.choice);
         const chosen = other ? OTHER : data.choice;
         for (const r of group.children) r.setAttribute("aria-checked", r.getAttribute("data-option") === chosen ? "true" : "false");
         explain(other);
@@ -227,10 +227,11 @@
         sync() {
           let shownWords = words.slice();
           if (data.choice && data.choice !== "-" && !shownWords.includes(data.choice)) shownWords.push(data.choice);
-          if (offersOther()) shownWords = shownWords.filter((word) => !isOther(word)).concat(OTHER);
+          if (offersOther()) shownWords = shownWords.filter((word) => !isOtherChoice(word)).concat(OTHER);
           group.replaceChildren();
           for (const word of shownWords) {
             const r = radio(doc, word, (picked) => {
+              if (ta.disabled) return;
               change({ choice: picked });
               paint();
               if (offersOther() && picked === OTHER) ta.focus();
@@ -245,40 +246,42 @@
     };
   }
 
-  // The page's radios with Other among them: the one the card lists, else one added after the last.
+  // The page's radios with Other last: the one the card lists, moved there, else one added.
   function withOtherRadio(doc, radios) {
-    const listed = radios.find((r) => isOther(r.value));
-    if (listed) {
-      listed.setAttribute("value", OTHER);
-      listed.value = OTHER;
-      return radios;
-    }
+    const holderOf = (r) => (r.parentNode.localName === "label" ? r.parentNode : r);
     const last = radios[radios.length - 1];
-    const beside = last.parentNode.localName === "label" ? last.parentNode : last;
-    const label = make(doc, "label", (beside !== last && beside.getAttribute("class")) || "choice");
-    const input = make(doc, "input");
-    input.setAttribute("type", "radio");
-    if (last.getAttribute("name")) input.setAttribute("name", last.getAttribute("name"));
-    input.setAttribute("value", OTHER);
-    input.value = OTHER;
-    input.checked = false;
-    label.appendChild(input);
-    label.appendChild(make(doc, "span", "", OTHER_WORDS));
-    const siblings = Array.from(beside.parentNode.childNodes);
-    beside.parentNode.insertBefore(label, siblings[siblings.indexOf(beside) + 1] || null);
-    return radios.concat(input);
+    const beside = holderOf(last);
+    let other = radios.find((r) => isOtherChoice(r.value));
+    let holder = other ? holderOf(other) : null;
+    if (!other) {
+      holder = make(doc, "label", (beside !== last && beside.getAttribute("class")) || "choice");
+      other = make(doc, "input");
+      other.setAttribute("type", "radio");
+      if (last.getAttribute("name")) other.setAttribute("name", last.getAttribute("name"));
+      other.checked = false;
+      holder.appendChild(other);
+      holder.appendChild(make(doc, "span", "", OTHER_WORDS));
+    }
+    other.setAttribute("value", OTHER);
+    other.value = OTHER;
+    if (holder !== beside) {
+      const siblings = Array.from(beside.parentNode.childNodes);
+      beside.parentNode.insertBefore(holder, siblings[siblings.indexOf(beside) + 1] || null);
+    }
+    return radios.filter((r) => r !== other).concat(other);
   }
 
   function adoptWords(data, change, element, radios, area) {
     const explain = explainer(area);
     const otherRadio = radios.find((r) => r.value === OTHER);
-    const otherChosen = () => !!otherRadio && isOther(data.choice);
+    const otherChosen = () => !!otherRadio && isOtherChoice(data.choice);
     // An arrow key moves through a radio group by picking each radio it passes; the cursor stays on
     // the radios then, so the keys can go on past Other.
     let arrowing = false;
     for (const r of radios) {
       r.addEventListener("keydown", (ev) => { arrowing = String(ev.key).startsWith("Arrow"); });
       r.addEventListener("keyup", () => { arrowing = false; });
+      (r.parentNode.localName === "label" ? r.parentNode : r).addEventListener("pointerdown", () => { arrowing = false; });
       r.addEventListener("change", () => {
         change({ choice: r.value });
         explain(otherChosen());
@@ -290,7 +293,7 @@
       root: element,
       adopted: true,
       sync() {
-        for (const r of radios) r.checked = r === otherRadio ? isOther(data.choice) : r.value === data.choice;
+        for (const r of radios) r.checked = r === otherRadio ? isOtherChoice(data.choice) : r.value === data.choice;
         area.value = data.text;
         explain(otherChosen());
       },
@@ -320,18 +323,13 @@
   }
 
 
-  // The options to draw, the card's own with Other among them: the one whose id, label or text says
-  // so, else one added at the end.
+  // The options to draw, with Other last: the card's own option whose id, label or text says so, else
+  // one added. `listedAs` is the id the card gives its own.
   function withOtherOption(options) {
-    let found = false;
-    const shown = (Array.isArray(options) ? options : [])
-      .filter((option) => option && typeof option.id === "string")
-      .map((option) => {
-        if (found || ![option.id, option.label, option.text].some(isOther)) return option;
-        found = true;
-        return Object.assign({}, option, { id: OTHER });
-      });
-    return found ? shown : shown.concat({ id: OTHER, kind: "text", text: OTHER_WORDS });
+    const usable = (Array.isArray(options) ? options : []).filter((option) => option && typeof option.id === "string");
+    const listed = usable.find((option) => [option.id, option.label, option.text].some(isOtherChoice));
+    const other = listed ? Object.assign({}, listed, { id: OTHER }) : { id: OTHER, kind: "text", text: OTHER_WORDS };
+    return { shown: usable.filter((option) => option !== listed).concat(other), listedAs: listed ? listed.id : null };
   }
 
   const CHOICE_CSS = [
@@ -382,7 +380,7 @@
     rootEl.appendChild(ta);
     const explain = explainer(ta);
     function paint() {
-      const picked = isOther(data.picked) ? OTHER : data.picked;
+      const picked = isOtherChoice(data.picked) ? OTHER : data.picked;
       for (const r of group.children) {
         const on = r.getAttribute("data-option") === picked;
         r.setAttribute("aria-checked", on ? "true" : "false");
@@ -395,8 +393,12 @@
       adopted: !!element,
       sync() {
         group.replaceChildren();
-        for (const option of withOtherOption(data.options)) {
+        const { shown, listedAs } = withOtherOption(data.options);
+        // A pick stored under the card's own id for Other is Other.
+        if (data.picked !== null && data.picked === listedAs) data.picked = OTHER;
+        for (const option of shown) {
           const r = radio(doc, option.id, (picked) => {
+            if (ta.disabled) return;
             if (data.picked !== picked) {
               change({ picked });
               paint();

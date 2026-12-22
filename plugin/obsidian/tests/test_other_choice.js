@@ -138,14 +138,23 @@ describe("Other on a one-word question", () => {
   });
 
   for (const listed of ["Other", "OTHER", "other"]) {
-    it(`is the listed ${listed} when the card names it, recorded as other`, () => {
+    it(`is the listed ${listed} when the card names it, moved last and recorded as other`, () => {
       const ctx = start([words("q1", ["Flat", listed, "Nested"])]);
-      assert.deepEqual(radiosOf(ctx, "q1").map((r) => r.value), ["Flat", "other", "Nested"]);
+      assert.deepEqual(radiosOf(ctx, "q1").map((r) => r.value), ["Flat", "Nested", "other"]);
       choose(ctx, "q1", "other");
       assert.equal(lastRecord(ctx, "q1").choice, "other");
       assert.deepEqual(openIds(ctx), ["q1"]);
     });
   }
+
+  it("takes the cursor on a press after an arrow key that picked nothing", () => {
+    const ctx = start([words("q1")]);
+    const radios = radiosOf(ctx, "q1");
+    kit.key(radios[2], "ArrowRight");
+    radios[3].parentNode.dispatchEvent({ type: "pointerdown", bubbles: true });
+    choose(ctx, "q1", "other");
+    assert.equal(ctx.doc.activeElement, areaOf(ctx, "q1"));
+  });
 
   it("is not added to a marked guess", () => {
     const ctx = start([words("q1"), words("q1.g1", ["right", "wrong", "not-sure"])]);
@@ -199,14 +208,47 @@ describe("Other on a pick between options", () => {
     ["label", { id: "opt-z", kind: "picture", src: "z.png", label: "OTHER" }],
     ["text", { id: "opt-z", kind: "text", text: "other" }],
   ]) {
-    it(`is the listed option when its ${label} is Other, and there is only one`, () => {
+    it(`is the listed option when its ${label} is Other, moved last, and there is only one`, () => {
       const ctx = start([options("c-q", [listed, ...OPTIONS])]);
-      assert.deepEqual(tilesOf(ctx, "c-q").map((t) => t.getAttribute("data-option")), ["other", "opt-flat", "opt-keep"]);
-      tilesOf(ctx, "c-q")[0].click();
+      assert.deepEqual(tilesOf(ctx, "c-q").map((t) => t.getAttribute("data-option")), ["opt-flat", "opt-keep", "other"]);
+      tilesOf(ctx, "c-q")[2].click();
       assert.equal(lastRecord(ctx, "c-q").picked, "other");
       assert.deepEqual(openIds(ctx), ["c-q"]);
     });
   }
+});
+
+describe("a pick between options and the rest of the review", () => {
+  it("shows a pick stored under the card's own id for Other as Other", () => {
+    const listed = { id: "opt-z", kind: "text", text: "Other" };
+    const ctx = start([options("c-q", [listed, ...OPTIONS])], { answers: { "c-q": { choice: "opt-z", text: "", about: "x" } } });
+    assert.deepEqual(tilesOf(ctx, "c-q").map((t) => t.getAttribute("aria-checked")), ["false", "false", "true"]);
+    assert.deepEqual(openIds(ctx), ["c-q"]);
+  });
+
+  it("takes the recommended option with Go with recommended and leaves a picked one", () => {
+    const recommending = (doc) => {
+      const set = optionsFieldset(doc, "c-q", OPTIONS);
+      set.setAttribute("data-recommended", "opt-keep");
+      return set;
+    };
+    const ctx = start([recommending]);
+    assert.equal(ctx.layer.goWithRecommended(), 1);
+    assert.equal(lastRecord(ctx, "c-q").picked, "opt-keep");
+    assert.deepEqual(openIds(ctx), []);
+    tilesOf(ctx, "c-q")[0].click();
+    assert.equal(ctx.layer.goWithRecommended(), 0);
+    assert.equal(lastRecord(ctx, "c-q").picked, "opt-flat");
+  });
+
+  it("takes no pick on a tile once the review is finished", () => {
+    const ctx = start([options("c-q")]);
+    ctx.layer.receive({ type: "finished" });
+    const before = ctx.host.of("widget").length;
+    tilesOf(ctx, "c-q")[2].click();
+    assert.equal(ctx.host.of("widget").length, before);
+    assert.deepEqual(tilesOf(ctx, "c-q").map((t) => t.getAttribute("aria-checked")), ["false", "false", "false"]);
+  });
 });
 
 describe("Other in a widget drawn without page markup", () => {
