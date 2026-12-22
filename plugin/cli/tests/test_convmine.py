@@ -38,7 +38,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,20 +50,19 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 
 def make_project(test_case):
-    """A throwaway pair of directories under `.compass/tmp/fixtures/`: the
-    git repository to mine and the project whose vault receives the drafts
-    and the pack. A plain unique directory is used instead of
-    `tempfile.mkdtemp()` because some hosts deny child processes any write
-    under a temp-created root; the cleanup removes it."""
-    base = Path(__file__).resolve().parents[3] / ".compass" / "tmp" / "fixtures"
-    base.mkdir(parents=True, exist_ok=True)
-    root = base / uuid.uuid4().hex
+    """A throwaway pair of directories in the temp folder: the git repository
+    to mine and the project whose vault receives the drafts and the pack. A
+    plain unique directory is used instead of `tempfile.mkdtemp()` because
+    some hosts deny child processes any write under a temp-created root; the
+    cleanup removes it, git's read-only objects included."""
+    root = Path(tempfile.gettempdir()) / f"convmine-{uuid.uuid4().hex}"
     project = root / "project"
     (project / ".compass").mkdir(parents=True)
-    test_case.addCleanup(shutil.rmtree, root, True)
+    test_case.addCleanup(tmplib.remove_tree, root)
     return root
 
 
