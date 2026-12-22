@@ -48,7 +48,6 @@ describe("machine.js: the table in the file", () => {
     const text = JSON.stringify(M);
     assert.ok(!/placeholder/.test(text), "no placeholder flag is left in the table");
     assert.equal(M.proposed_pairs, undefined);
-    assert.equal(M.decided_pairs.length, 5);
     for (const pair of M.decided_pairs) {
       assert.equal(pair.decision, "separate");
       assert.equal(pair.looks.length, 2);

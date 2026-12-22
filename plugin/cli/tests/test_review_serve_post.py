@@ -23,7 +23,6 @@ import threading
 import time
 import tracemalloc
 import unittest
-from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,7 +31,7 @@ import proctree  # noqa: E402
 import reviewlib  # noqa: E402
 import runtmp  # noqa: E402
 from tests.test_review_notes import COMPASS, NotesProject, make_message, make_note  # noqa: E402
-from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, part  # noqa: E402
+from tests.test_review_per_document_verdict import PLAN, SPEC2, part  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
     PAGE_INDEX,
     PAGE_REL,
@@ -40,8 +39,6 @@ from tests.test_review_serve import (  # noqa: E402
     ServeProject,
     free_start_port,
     http_request,
-    kill_pid,
-    pid_alive,
     port_open,
     token_for,
 )
@@ -256,8 +253,9 @@ class Streams(ServeProject):
             time.sleep(0.2)
         self.assertLessEqual(threading.active_count(), gone, "threads of vanished clients are still there after 15 s")
         reviewlib.closed_path(self.request_path(self.rid)).write_bytes(b"")
-        time.sleep(3)
-        time.sleep(1)
+        deadline = time.monotonic() + 15
+        while threading.active_count() > base and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertLessEqual(threading.active_count(), base, "threads are left after every stream ended")
 
     def test_stop_returns_while_streams_are_open(self):

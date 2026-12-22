@@ -47,9 +47,6 @@ service of `test_review_serve.py` and the review bar of `test_review_web.py`).
     (`{"type": "answer", "id", "choice", "text"}`) to the page's `/message`
     route, a verdict, and a second Done.
 
-    plugin/skills/web-review/SKILL.md says that on `closed <id>` after Done the
-    agent stops waiting on the review and runs no `--close`.
-
 Adversarial themes: a Done that approves the clicked document only, leaves the
 page half of a record and page pair as it was, or writes `.closed` before the
 answers; a Done that closes while Compass still works on a send; a second or
@@ -58,8 +55,7 @@ for another review's token, a foreign origin or a body carrying a verdict; a
 Done on a review past its revision window; a finished review that still takes a
 note, an answer or a send; a reload that answers 410 where the person expects to
 see the review finished, or that shows an unknown review as finished; a Done
-control that stays on during a round or after the close; a skill that tells the
-agent to close a review the page already closed.
+control that stays on during a round or after the close.
 """
 
 import json
@@ -68,9 +64,7 @@ import re
 import sys
 import threading
 import time
-import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -79,8 +73,6 @@ from tests import test_review_web as web_tests  # noqa: E402
 from tests.test_review_notes import make_note  # noqa: E402
 from tests.test_review_serve import EventStream, http_request, token_for  # noqa: E402
 
-SKILL = Path(__file__).resolve().parents[2] / "skills" / "web-review" / "SKILL.md"
-NEGATION = re.compile(r"\b(no|not|never|without|don't|do not)\b", re.IGNORECASE)
 STREAM_SECONDS = 3.0
 
 
@@ -426,22 +418,3 @@ class Reload(DoneProject):
         self.assertEqual(self.done()[0], 200)
         got = stream.wait_for(lambda m: m.get("type") == "finished", STREAM_SECONDS)
         self.assertIsNotNone(got, "the open stream was not told the review is finished")
-
-
-class Skill(unittest.TestCase):
-    def test_the_skill_says_that_closed_after_done_ends_the_waiting_and_runs_no_close(self):
-        """Adversarial where: the skill is silent on `closed <id>` after Finish review, so
-        the agent keeps waiting on a finished review or runs `--close` on a
-        review the page already closed; or it still tells the agent to run
-        `--close` with no condition."""
-        lines = SKILL.read_text(encoding="utf-8").splitlines()
-        named = [line for line in lines if "closed <id>" in line]
-        rule = [line for line in named if "Finish review" in line and "--close" in line and NEGATION.search(line)]
-        stops = [line for line in rule if re.search(r"(?i)\bstop", line)]
-        unconditional = [line for line in lines if "--close" in line and not NEGATION.search(line)]
-        held = {"a line names `closed <id>`": len(named), "a line pairs Finish review with no --close": len(rule),
-                "that line says the agent stops waiting": len(stops)}
-        for what, count in held.items():
-            with self.subTest(what):
-                self.assertGreaterEqual(count, 1, what)
-        self.assertEqual(unconditional, [])

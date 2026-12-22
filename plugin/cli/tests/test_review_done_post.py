@@ -18,13 +18,12 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+from tests.test_review import ids_ahead  # noqa: E402
 from tests.test_review_done import DoneProject  # noqa: E402
 from tests.test_review_notes import make_note  # noqa: E402
 from tests.test_review_serve import EventStream, http_request, token_for  # noqa: E402
@@ -312,8 +311,8 @@ class Finishing(DoneProject):
             request = self.start(self.plan, self.spec2)
             old = self.rid
             self.assertEqual(self.verdict(0, "changes", "rework", rid=old), 200)
-            time.sleep(1.1)  # a request id's stamp has a one second resolution
-            self.start(self.plan)
+            with ids_ahead(1):
+                self.start(self.plan)
             self.assertEqual(self.verdict(0, "approved", rid=old), 409)
             status, answer = self.done(rid=old)
             self.assertEqual(status, 200, answer)

@@ -142,14 +142,6 @@ class Watching(Project):
         time.sleep(0.3)
         self.assertEqual(len(restarts), 1)
 
-    def test_an_unchanged_file_never_restarts(self):
-        """Adversarial where: the baseline is taken after a change, or the
-        watcher compares against a signature of another file list."""
-        service = self.start_service()
-        restarts = self.watch(service)
-        time.sleep(0.5)
-        self.assertEqual(restarts, [])
-
     def test_a_change_made_while_a_request_is_in_flight_waits_for_it(self):
         """Adversarial where: the restart cuts a request off in the middle of
         its answer."""

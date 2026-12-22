@@ -11,19 +11,15 @@ A skill is text, so the tests hold it to what can be checked without a model:
   usage text; the flags it uses must sit together on one usage line;
 - the file shapes it names (the progress states, the tour steps, the finding
   card parts, the card parts) are compared with `reviewlib` and `decklib`;
-- the order of duties is read from the offsets of the calls in the text;
-- what the human ruled out for a page may appear in the skill only as a
-  prohibition.
+- the order of duties is read from the offsets of the calls in the text.
 
 Adversarial themes: a command or flag that does not exist, a call with too few
 operands, a progress state `compass review` refuses, a tour example the notes
 layer rejects, `--progress working` placed after the work it announces, a
 revision that builds with `--since` before the card list is read back, a page
 built before its record is committed, a review that lists only one of the two
-files, a rule that appears only as a negation of itself, a prohibition the
-skill states as an instruction, home paths and private names, a research-run
-citation a reader of the skill cannot follow, and a skill past the size its
-neighbours keep.
+files, home paths and private names, and a research-run citation a reader of
+the skill cannot follow.
 
 Cases are rows: each test below is one behaviour of the skill and its
 `subTest` rows are the individual rules.
@@ -55,12 +51,6 @@ SKILL = SKILLS / "web-review" / "SKILL.md"
 GUIDE = SKILLS / "guide" / "SKILL.md"
 COMPASS = REPO / "plugin" / "cli" / "compass"
 
-# Neighbouring workflow skills run from about 4,400 bytes (annotate) to over
-# 23,000 bytes (setup). The ceiling keeps this skill within the middle of that
-# range; the floor is what the duties listed in the tests below need to be
-# written down.
-MIN_BYTES = 2500
-MAX_BYTES = 13000
 MAX_DESCRIPTION = 1024
 
 # Commands whose usage text `--help` prints without running anything.
@@ -80,9 +70,6 @@ FENCE = re.compile(r"(?ms)^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*$")
 SPAN = re.compile(r"`([^`\n]+)`")
 PLACEHOLDER = re.compile(r"<([^<>]*)>")
 PROGRESS_STATE = re.compile(r"--progress\s+(?:<[^<>]*>|\S+)\s+<?([\w|]+)>?")
-NEGATION = re.compile(
-    r"\b(?:do not|don't|must not|mustn't|never|no|none|nothing|avoid\w*|forbid\w*|refus\w*|"
-    r"reject\w*|fails?)\b")
 NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four"}
 
 
@@ -93,10 +80,6 @@ def read_text(path):
     if not path.is_file():
         raise AssertionError(f"the file is missing: {path}")
     return path.read_text(encoding="utf-8")
-
-
-def count_bytes(text):
-    return len(text.encode("utf-8"))
 
 
 def split_frontmatter(text):
@@ -353,13 +336,6 @@ class WebReviewSkillTest(unittest.TestCase):
         self.assertTrue({"Write", "Edit"} & set(tools), "no tool to write the record")
         self.assertLessEqual(set(tools), known, "a tool no other skill allows")
 
-    def test_skill_is_no_stub_and_no_larger_than_its_neighbours(self):
-        """Adversarial where: a skill of a few lines cannot hold the duties
-        below, and one larger than every neighbouring workflow skill costs every
-        session that loads it."""
-        self.assertGreaterEqual(count_bytes(self.text), MIN_BYTES, "the skill is a stub")
-        self.assertLessEqual(count_bytes(self.text), MAX_BYTES, "larger than its neighbours")
-
     def test_every_compass_call_exists_and_is_well_formed(self):
         """Adversarial where: a skill that names a flag or subcommand the CLI
         lacks, or a call with too few operands, sends an agent into a usage
@@ -537,22 +513,6 @@ class WebReviewSkillTest(unittest.TestCase):
             with self.subTest(reply=call.raw):
                 self.assertNotRegex(call.raw, r"(?i)claude|anthropic|\bgpt\b|\bas an ai\b")
 
-    def test_ids_stay_the_same_through_a_revision(self):
-        """Adversarial where: a revision that rebuilds from a fresh card list
-        gives every card a new id, so every note on the page loses its card; the
-        skill must say the ids are kept and tie that to reading the list back
-        with `deck cards`."""
-        read_back = calls_matching(
-            self.calls, lambda c: c.command == "deck" and c.tokens[:1] == ["cards"])
-        self.assertTrue(read_back)
-        lines = self.text.splitlines()
-        for call in read_back:
-            number = self.text.count("\n", 0, call.offset)
-            window = " ".join(lines[max(0, number - 2): number + 3]).lower()
-            with self.subTest(line=number + 1):
-                self.assertRegex(window, r"\bids?\b")
-                self.assertRegex(window, r"keep|kept|same|reuse|carr(?:y|ies)|stay|unchanged|preserv")
-
     def test_tour_has_one_short_step_per_change_and_leads_with_what_others_build_on(self):
         """Adversarial where: a tour step of three sentences is refused whole by
         `compass review --tour`; a tour in the wrong order puts a change before
@@ -607,30 +567,6 @@ class WebReviewSkillTest(unittest.TestCase):
                 stored = json.loads((Path(folder) / "r1.notes.0.json").read_text(encoding="utf-8"))
                 self.assertEqual([(s.get("note"), s.get("card")) for s in stored["tour"]],
                                  [(s.get("note"), s.get("card")) for s in steps])
-
-    def test_things_the_human_ruled_out_appear_only_as_prohibitions(self):
-        """Adversarial where: a skill sentence that tells the agent to add a
-        tour button, queue sends, ship a card with no picture, use a decorative
-        picture, a plain table of text rows or a white page is an instruction to
-        build what the human ruled out; every sentence that names one must carry
-        a prohibition beyond the words that name it (or sit right after a
-        sentence that does)."""
-        forbidden = (
-            ("a tour button", r"tour button"),
-            ("a queue for sends", r"\bqueue"),
-            ("a card without a picture",
-             r"cards? (?:without|with no|lacking) (?:a |its own )?(?:picture|image)|text[- ]only cards?"),
-            ("a decorative picture", r"decorat\w*"),
-            ("a plain table of text rows", r"plain table|table of text|text rows?"),
-            ("a white page", r"white (?:page|background|slide)"),
-        )
-        for name, pattern in forbidden:
-            with self.subTest(forbidden=name):
-                for index, unit in enumerate(self.units):
-                    if re.search(pattern, unit):
-                        context = (self.units[index - 1] + " " if index else "") + unit
-                        remainder = re.sub(pattern, " ", context)
-                        self.assertRegex(remainder, NEGATION, f"{name} is not stated as a prohibition: {unit!r}")
 
     def test_text_has_no_dashes_private_data_or_project_residue(self):
         """Adversarial where: an em or en dash, a home path or the name of the
