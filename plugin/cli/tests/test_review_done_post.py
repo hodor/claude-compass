@@ -167,18 +167,19 @@ class PageScripts(unittest.TestCase):
         return run_node(BAR_HARNESS, {"script": web_module().BAR_SCRIPT, "responses": responses,
                                       "doneDisabled": done_disabled, "finished": finished})
 
-    def test_the_bar_polls_until_done_turns_on_or_the_review_closes_and_never_polls_a_closed_bar(self):
+    def test_the_bar_polls_until_the_review_closes_and_never_polls_a_closed_bar(self):
         """Adversarial where: the 3 s poll of a bar left open during a round
         runs for ever once the review is closed from another tab or by the
         agent (a closed bar's Done stays off, so the poll never sees it turn on),
-        a finished or enabled bar polls at all, or the poll goes on after Done
-        turns on."""
+        a finished bar polls at all, or the poll stops when Done turns on, so an
+        answer taken or a round finished elsewhere never shows."""
         working, enabled, closed = self.bar(working=True), self.bar(), self.bar(finished=True)
+        finished = self.poll([working, enabled])
+        self.assertGreater(finished["fetches"], 2, finished)
+        self.assertEqual((finished["pending"], finished["doneDisabled"]), (1, False), finished)
         rows = {
-            "Compass finishes the round": (self.poll([working, enabled]), 2, False),
             "the review closes while the bar waits": (self.poll([working, closed]), 2, True),
             "the bar was served closed": (self.poll([closed], finished=True), 0, True),
-            "the bar was served with Done on": (self.poll([enabled], done_disabled=False), 0, False),
         }
         for name, (got, fetches, disabled) in rows.items():
             with self.subTest(name):

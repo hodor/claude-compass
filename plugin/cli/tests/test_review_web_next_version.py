@@ -454,7 +454,8 @@ class PageScript(NextVersion):
         acting = self.bar(answer="taken")
         idle = self.bar()
         out = self.run_script("acting", [acting, idle], 4, start_text="Compass took your answer and is acting on it.")
-        self.assertEqual(out["rounds"][0]["fetched"], 1)
+        self.assertEqual(out["rounds"][0]["fetched"], 0, "the first look is planned, not made at load")
+        self.assertEqual(out["rounds"][1]["state"], "acting")
         self.assertEqual(out["rounds"][3]["state"], "open")
         self.assertEqual(out["rounds"][3]["text"], "Ready for you")
 
