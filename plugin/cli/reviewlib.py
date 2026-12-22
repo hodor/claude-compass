@@ -1464,10 +1464,20 @@ def list_waiting_reviews(compass_vault, except_id=None):
     closed, withdrawn or replaced. A review with no title is named by the file name of its
     first document, and a title is one line. `except_id` leaves one review out."""
     directory = review_dir(compass_vault)
-    if not directory.is_dir():
+    try:
+        with os.scandir(directory) as entries:
+            names = {entry.name for entry in entries}
+    except OSError:
         return []
     found = []
-    for path in directory.glob("*.request.json"):
+    for name in names:
+        if not name.endswith(".request.json"):
+            continue
+        # A closed marker or a whole verdict means the review no longer waits, so it is not read.
+        stem = name[: -len(".request.json")]
+        if f"{stem}.closed" in names or f"{stem}.verdict.json" in names:
+            continue
+        path = directory / name
         request = read_json(path)
         review_id = request.get("id") if isinstance(request, dict) else None
         if not isinstance(review_id, str) or review_id == except_id:
