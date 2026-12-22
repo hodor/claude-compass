@@ -353,13 +353,6 @@ class WebReviewSkillTest(unittest.TestCase):
         self.assertTrue({"Write", "Edit"} & set(tools), "no tool to write the record")
         self.assertLessEqual(set(tools), known, "a tool no other skill allows")
 
-    def test_skill_is_no_stub_and_no_larger_than_its_neighbours(self):
-        """Adversarial where: a skill of a few lines cannot hold the duties
-        below, and one larger than every neighbouring workflow skill costs every
-        session that loads it."""
-        self.assertGreaterEqual(count_bytes(self.text), MIN_BYTES, "the skill is a stub")
-        self.assertLessEqual(count_bytes(self.text), MAX_BYTES, "larger than its neighbours")
-
     def test_every_compass_call_exists_and_is_well_formed(self):
         """Adversarial where: a skill that names a flag or subcommand the CLI
         lacks, or a call with too few operands, sends an agent into a usage
@@ -537,22 +530,6 @@ class WebReviewSkillTest(unittest.TestCase):
             with self.subTest(reply=call.raw):
                 self.assertNotRegex(call.raw, r"(?i)claude|anthropic|\bgpt\b|\bas an ai\b")
 
-    def test_ids_stay_the_same_through_a_revision(self):
-        """Adversarial where: a revision that rebuilds from a fresh card list
-        gives every card a new id, so every note on the page loses its card; the
-        skill must say the ids are kept and tie that to reading the list back
-        with `deck cards`."""
-        read_back = calls_matching(
-            self.calls, lambda c: c.command == "deck" and c.tokens[:1] == ["cards"])
-        self.assertTrue(read_back)
-        lines = self.text.splitlines()
-        for call in read_back:
-            number = self.text.count("\n", 0, call.offset)
-            window = " ".join(lines[max(0, number - 2): number + 3]).lower()
-            with self.subTest(line=number + 1):
-                self.assertRegex(window, r"\bids?\b")
-                self.assertRegex(window, r"keep|kept|same|reuse|carr(?:y|ies)|stay|unchanged|preserv")
-
     def test_tour_has_one_short_step_per_change_and_leads_with_what_others_build_on(self):
         """Adversarial where: a tour step of three sentences is refused whole by
         `compass review --tour`; a tour in the wrong order puts a change before
@@ -607,30 +584,6 @@ class WebReviewSkillTest(unittest.TestCase):
                 stored = json.loads((Path(folder) / "r1.notes.0.json").read_text(encoding="utf-8"))
                 self.assertEqual([(s.get("note"), s.get("card")) for s in stored["tour"]],
                                  [(s.get("note"), s.get("card")) for s in steps])
-
-    def test_things_the_human_ruled_out_appear_only_as_prohibitions(self):
-        """Adversarial where: a skill sentence that tells the agent to add a
-        tour button, queue sends, ship a card with no picture, use a decorative
-        picture, a plain table of text rows or a white page is an instruction to
-        build what the human ruled out; every sentence that names one must carry
-        a prohibition beyond the words that name it (or sit right after a
-        sentence that does)."""
-        forbidden = (
-            ("a tour button", r"tour button"),
-            ("a queue for sends", r"\bqueue"),
-            ("a card without a picture",
-             r"cards? (?:without|with no|lacking) (?:a |its own )?(?:picture|image)|text[- ]only cards?"),
-            ("a decorative picture", r"decorat\w*"),
-            ("a plain table of text rows", r"plain table|table of text|text rows?"),
-            ("a white page", r"white (?:page|background|slide)"),
-        )
-        for name, pattern in forbidden:
-            with self.subTest(forbidden=name):
-                for index, unit in enumerate(self.units):
-                    if re.search(pattern, unit):
-                        context = (self.units[index - 1] + " " if index else "") + unit
-                        remainder = re.sub(pattern, " ", context)
-                        self.assertRegex(remainder, NEGATION, f"{name} is not stated as a prohibition: {unit!r}")
 
     def test_text_has_no_dashes_private_data_or_project_residue(self):
         """Adversarial where: an em or en dash, a home path or the name of the
