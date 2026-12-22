@@ -350,11 +350,18 @@ def test_the_post_tester_patch_removes_the_post_build_and_post_merge_spawns_and_
         assert build_after.index("\n---\n", 4) == build_before.index("\n---\n", 4)
 
 
-def test_making_the_shipped_variant_of_this_repository_leaves_master_plugin_untouched(tmp_path):
+def test_making_the_shipped_variant_of_this_repository_leaves_master_plugin_untouched(tmp_path, monkeypatch):
     """Adversarial where: the variant built in place (editing this checkout's
     plugin/), or a worktree registration left behind in this repository after
     discard; master's plugin/ must show no diff and no extra worktree remains."""
     vroot = tmp_path / "variant-roots"
+    # The deepest fixture path of the repository, checked out under the
+    # pytest temp folder, passes the 260-character Windows path limit; git
+    # reads it only with long paths on, and the isolated home holds no global
+    # git config that would turn them on.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.longpaths")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
     registered = worktrees(REPO_ROOT)
     parent_head = run_git(REPO_ROOT, "rev-parse", "HEAD")
 
