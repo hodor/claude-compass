@@ -327,8 +327,9 @@ class HookStatusTests(unittest.TestCase):
                         (event, group.get("matcher"), hook.get("statusMessage"), hook)
                     )
 
-    def status_for(self, event, matcher):
-        found = [s for e, m, s, _ in self.entries if e == event and m == matcher]
+    def status_for(self, event, matcher, command=""):
+        found = [s for e, m, s, hook in self.entries
+                 if e == event and m == matcher and command in hook.get("command", "")]
         self.assertEqual(len(found), 1, f"{event}/{matcher}: {found}")
         return found[0]
 
@@ -340,14 +341,14 @@ class HookStatusTests(unittest.TestCase):
         MultiEdit runs the same sync, so it reads the same as Write and
         Edit."""
         rows = [
-            ("PostToolUse", "Write|write", "Updating the document index"),
-            ("PostToolUse", "Edit|edit", "Updating the document index"),
-            ("PostToolUse", "MultiEdit", "Updating the document index"),
-            ("Stop", None, "Checking whether a lesson is worth recording"),
+            ("PostToolUse", "Write|write", "", "Updating the document index"),
+            ("PostToolUse", "Edit|edit", "", "Updating the document index"),
+            ("PostToolUse", "MultiEdit", "", "Updating the document index"),
+            ("Stop", None, "capture-check", "Checking whether a lesson is worth recording"),
         ]
-        for event, matcher, expected in rows:
+        for event, matcher, command, expected in rows:
             with self.subTest(event=event, matcher=matcher):
-                self.assertEqual(self.status_for(event, matcher), expected)
+                self.assertEqual(self.status_for(event, matcher, command), expected)
 
     def test_status_texts_hold_no_coined_term(self):
         """Adversarial where: a sweep over the status texts leaves one coined

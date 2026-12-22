@@ -162,7 +162,8 @@
             "async": true,
             "asyncRewake": true,
             "timeout": 86400,
-            "command": "[ -f \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" ] || exit 0; [ -f \"$CLAUDE_PROJECT_DIR/.claude/cli/commands/turn.py\" ] || exit 0; o=\"$CLAUDE_PROJECT_DIR/.compass/tmp/owners\"; set -- \"$o\"/*; [ -f \"$1\" ] || exit 0; if [ -n \"$BASH_VERSION\" ]; then IFS= read -r -n 512 -d '' head || :; else head=$(dd bs=512 count=1 2>/dev/null); fi; s=${head#*'\"session_id\"'}; s=${s#*'\"'}; [ -f \"$o/${s%%'\"'*}\" ] || exit 0; export COMPASS_HOOK_HEAD=\"$head\"; if command -v python3 >/dev/null 2>&1; then exec python3 \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" turn --wake --hook; else python \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" turn --wake --hook; fi"
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" ] || exit 0; [ -f \"$CLAUDE_PROJECT_DIR/.claude/cli/commands/turn.py\" ] || exit 0; o=\"$CLAUDE_PROJECT_DIR/.compass/tmp/owners\"; set -- \"$o\"/*; [ -f \"$1\" ] || exit 0; if [ -n \"$BASH_VERSION\" ]; then IFS= read -r -n 512 -d '' head || :; else head=$(dd bs=512 count=1 2>/dev/null); fi; s=${head#*'\"session_id\"'}; s=${s#*'\"'}; [ -f \"$o/${s%%'\"'*}\" ] || exit 0; export COMPASS_HOOK_HEAD=\"$head\"; if command -v python3 >/dev/null 2>&1; then exec python3 \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" turn --wake --hook; else python \"$CLAUDE_PROJECT_DIR/.claude/cli/compass\" turn --wake --hook; fi",
+            "statusMessage": "Watching for your review answers"
           }
         ]
       }
