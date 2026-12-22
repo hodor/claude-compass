@@ -1156,7 +1156,8 @@ class Handler:
             self.answer(refusal.status, {"error": refusal.text})
         except OSError:
             self.connection.close()
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            self.service.log(f"a request failed ({reviewloop.describe_error(error)})")
             self.answer(500, {"error": "the service could not handle this request"})
 
     def dispatch(self, verb):
@@ -1810,7 +1811,8 @@ class EventRequest(Held):
         try:
             with self.service.index().reading(self.review_id):
                 self._send_news()
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            self.service.log(f"a page's event stream failed ({reviewloop.describe_error(error)})")
             self.finish()
 
     def _send_news(self):
@@ -2610,7 +2612,8 @@ class Service:
                 listener.close()
                 raise
             reserve_port(self.vault, self.port)
-            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY)
+            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY,
+                                         log=self.log)
             self.httpd.hub = Hub(self.httpd)
 
     def take_held_port(self, port):

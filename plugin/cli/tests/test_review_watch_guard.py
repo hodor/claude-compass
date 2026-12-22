@@ -305,6 +305,44 @@ class ServiceThreads(Watched):
             code.write_text("x = 22\n", encoding="utf-8")
             self.assertTrue(wait_for(lambda: restarts))
 
+    def test_a_change_the_service_fails_to_take_in_leaves_a_line_in_its_log(self):
+        real = reviewserve.Service.on_files
+        raised = []
+
+        def fail_once(service, changes):
+            if not raised:
+                raised.append(True)
+                raise RuntimeError("first\nsecond")
+            real(service, changes)
+
+        with mock.patch.object(reviewserve.Service, "on_files", fail_once):
+            service = self.serve()
+            self.record_request("lost")
+            self.assertTrue(wait_for(self.read_log))
+            self.record_request("later")
+            self.assertTrue(wait_for(lambda: "later" in service.index().open))
+        lines = self.read_log()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("RuntimeError: first second", lines[0])
+
+
+class SwallowedErrors(unittest.TestCase):
+    ERROR = RuntimeError("first\nsecond")
+
+    def test_an_event_stream_that_closes_on_an_error_leaves_a_line_in_the_service_log(self):
+        held = mock.MagicMock()
+        held._send_news.side_effect = self.ERROR
+        reviewserve.EventRequest.check(held)
+        held.finish.assert_called_once_with()
+        held.service.log.assert_called_once_with("a page's event stream failed (RuntimeError: first second)")
+
+    def test_a_request_answered_as_not_handled_leaves_a_line_in_the_service_log(self):
+        handler = mock.MagicMock()
+        handler.dispatch.side_effect = self.ERROR
+        reviewserve.Handler.answer_verb(handler, "GET")
+        self.assertEqual(handler.answer.call_args.args[0], 500)
+        handler.service.log.assert_called_once_with("a request failed (RuntimeError: first second)")
+
 
 if __name__ == "__main__":
     unittest.main()
