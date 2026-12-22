@@ -24,7 +24,10 @@ A project keeps one port, so the address of a review holds across restarts. A
 start asked for the default port takes the port its `serve.json` names; a
 project that has none takes the first free port from the default upward that
 `<compass home>/review-ports.json` (`{vault folder: port}`) reserves for no
-other project. A start asked for another port searches from that one.
+other project, and a reserved one only when no other is free. A start asked for
+another port searches from that one. Every service on the machine writes that
+record, each while it holds `review-ports.lock` beside it, and a project's entry
+stays until its folder is known to be gone.
 
 `<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
@@ -280,6 +283,14 @@ IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 PORTS_NAME = "review-ports.json"
+PORTS_LOCK_NAME = "review-ports.lock"
+# The longest a write of the port record waits for the writes before it.
+PORTS_LOCK_SECONDS = 5
+# The longest a read or a write of the port record waits while Windows refuses it
+# because another process has the file open.
+PORTS_BUSY_SECONDS = 1.0
+# What `GetDriveTypeW` answers for a disk fixed in the machine.
+DRIVE_FIXED = 3
 # How long a start waits for its project's own port, which the closing
 # connections of the service before it can hold for a moment.
 HELD_PORT_SECONDS = 2.0
@@ -497,25 +508,122 @@ def ports_path():
     return Path(os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass") / PORTS_NAME
 
 
+def retry_while_open(action):
+    """The result of `action`, run again for `PORTS_BUSY_SECONDS` while it meets
+    a PermissionError: Windows refuses to move a file over one that is open, and
+    to open one that is being replaced."""
+    deadline = time.monotonic() + PORTS_BUSY_SECONDS
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
+def read_ports(target):
+    """The whole object of the port record `target`, `{}` when there is none.
+    OSError when it cannot be read, ValueError when it holds no JSON object."""
+    try:
+        text = retry_while_open(lambda: target.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    body = json.loads(text)
+    if not isinstance(body, dict):
+        raise ValueError(f"{target.name} holds no JSON object")
+    return body
+
+
+def write_ports(target, held):
+    """Replace the port record whole, so a reader meets the old record or the
+    new one."""
+    draft = target.with_name(f"{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        draft.write_text(json.dumps(held, indent=2), encoding="utf-8")
+        retry_while_open(lambda: os.replace(draft, target))
+    finally:
+        draft.unlink(missing_ok=True)
+
+
+def stamp_file(path):
+    """What changes when the file at `path` is replaced or rewritten, or None
+    when there is no file to read."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return found.st_ino, found.st_mtime_ns, found.st_size
+
+
+def is_local_path(path):
+    """Whether testing `path` on disk stays on this machine: on Windows a path
+    on a fixed disk, elsewhere any path not written as `//server/share`."""
+    text = os.fspath(path)
+    if text.startswith(("\\\\", "//")):
+        return False
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(text)[0] + "\\") == DRIVE_FIXED
+
+
+def is_known_gone(compass_vault):
+    """Whether the project of the vault folder `compass_vault` is deleted or
+    moved: the vault is absent while the folder that held the project is there.
+    A path that is not local is never tested, and one that cannot be tested is
+    not known to be gone."""
+    path = Path(compass_vault)
+    if not is_local_path(path):
+        return False
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return os.path.isdir(path.parent.parent)
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def read_reserved_ports():
-    """`{vault folder: port}` of the projects that keep a port, a project whose
-    `serve.json` is gone left out."""
-    body = reviewlib.read_json(ports_path()) or {}
+    """`{vault folder: port}` of the projects that keep a port, a project known
+    to be gone left out. A record that cannot be read reserves nothing."""
+    try:
+        body = read_ports(ports_path())
+    except (OSError, ValueError):
+        return {}
     return {vault: port for vault, port in body.items()
-            if type(port) is int and info_path(Path(vault)).is_file()}
+            if type(port) is int and not is_known_gone(vault)}
 
 
 def reserve_port(compass_vault, port):
-    """Record that the project of `compass_vault` keeps `port`. A record that
-    cannot be written costs only the reservation."""
-    held = read_reserved_ports()
-    held[str(Path(compass_vault).resolve())] = port
+    """Record that the project of `compass_vault` keeps `port`, and drop the
+    projects known to be gone. Every other entry stays. A project is tested for
+    before the lock is taken and dropped only when the record was not written
+    since, so an entry written meanwhile stays. A record that holds no JSON
+    object is kept beside the new one as `.unreadable`. A record that cannot be
+    written costs only the reservation."""
+    mine = str(Path(compass_vault).resolve())
     target = ports_path()
-    draft = target.with_name(f"{PORTS_NAME}.{os.getpid()}.tmp")
     with contextlib.suppress(OSError):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        draft.write_text(json.dumps(held, indent=2), encoding="utf-8")
-        os.replace(draft, target)
+        stamp = stamp_file(target)
+        try:
+            seen = read_ports(target)
+        except ValueError:
+            seen = {}
+        # Tested before the lock is taken, so no other service waits on a disk.
+        gone = [vault for vault in seen if vault != mine and is_known_gone(vault)]
+        with hold_file_lock(target.with_name(PORTS_LOCK_NAME), PORTS_LOCK_SECONDS):
+            try:
+                held = read_ports(target)
+            except ValueError:
+                aside = target.with_name(f"{target.name}.{time.time_ns()}.unreadable")
+                retry_while_open(lambda: os.replace(target, aside))
+                held = {}
+            for vault in gone if stamp_file(target) == stamp else ():
+                held.pop(vault, None)
+            held[mine] = port
+            write_ports(target, held)
 
 
 def mask_inert(text):
@@ -2483,9 +2591,7 @@ class Service:
                 others = {port for vault, port in read_reserved_ports().items() if vault != mine}
             listener, last = self.take_held_port(own)
             searched = range(first, min(first + PORT_TRIES, 65536))
-            for candidate in searched if listener is None else ():
-                if candidate in others:
-                    continue
+            for candidate in sorted(searched, key=others.__contains__) if listener is None else ():
                 try:
                     listener = open_listener(candidate)
                     break
@@ -2868,13 +2974,13 @@ def free_file_lock(handle):
 
 
 @contextlib.contextmanager
-def hold_start_lock(compass_vault):
-    """Hold the operating system's lock on `serve.lock` while a start decides and
-    binds. The lock ends with the holder's process."""
-    directory = reviewlib.review_dir(compass_vault)
-    directory.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + LOCK_SECONDS
-    handle = os.open(directory / LOCK_NAME, os.O_CREAT | os.O_RDWR)
+def hold_file_lock(path, seconds):
+    """Hold the operating system's lock on the file `path`, made when absent;
+    OSError when another holder keeps it for `seconds`. The lock ends with the
+    holder's process, so the file a dead holder leaves is free to take."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + seconds
+    handle = os.open(path, os.O_CREAT | os.O_RDWR)
     try:
         while True:
             try:
@@ -2882,7 +2988,7 @@ def hold_start_lock(compass_vault):
                 break
             except OSError:
                 if time.monotonic() > deadline:
-                    raise OSError(f"another start holds {LOCK_NAME}")
+                    raise OSError(f"another process holds {path.name}")
                 time.sleep(0.05)
         try:
             yield
@@ -2891,6 +2997,11 @@ def hold_start_lock(compass_vault):
                 free_file_lock(handle)
     finally:
         os.close(handle)
+
+
+def hold_start_lock(compass_vault):
+    """Hold `serve.lock` while a start decides and binds."""
+    return hold_file_lock(reviewlib.review_dir(compass_vault) / LOCK_NAME, LOCK_SECONDS)
 
 
 def probe_service(info):
