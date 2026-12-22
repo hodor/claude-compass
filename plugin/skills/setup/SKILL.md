@@ -326,6 +326,24 @@ fi
 
 It writes `review_editor` into `.compass/meta/plugin.yaml`, with `review_prefers: markdown` beside it for an editor, and installs what the choice needs. For Obsidian it also creates `.compass/.obsidian/` when no vault holds the project and enables the plugin. When its last line is a step for the human ("In Obsidian: Open folder as vault, ..."), give it to the human as it is: Obsidian lists a vault only after he opens it once, and Compass does not edit Obsidian's own vault list.
 
+Then install the bundled Obsidian plugins, whatever the answer:
+
+```bash
+if command -v python3 >/dev/null 2>&1; then
+  python3 .claude/cli/compass review --install --selected
+else
+  python .claude/cli/compass review --install --selected
+fi
+```
+
+A project that holds an Obsidian vault receives Fountain (the screenplay plugin, with its license) in `.obsidian/plugins/fountain/` even when the browser, VS Code or Cursor opens its reviews. `--selected` installs the VS Code or Cursor extension only for the project's own editor. On a first install Fountain is listed as enabled, unless the listing is unreadable or another plugin owns `.fountain`; a later install leaves it off after the human switches it off.
+
+Give the human the steps the command prints, as printed. They mean:
+
+- **First open:** Obsidian asks whether to trust the vault's author. He picks "Trust author and enable plugins", and Fountain loads.
+- **Obsidian running:** when the install added a plugin to an open Obsidian that already runs Compass Review, the automatic app reload runs once the editor and review notes are saved, so no plugin switch comes first.
+- **Fallback:** when Compass Review is off, restricted mode is on or the reload is unavailable, he trusts the vault or turns on community plugins, runs "Reload app without saving" before touching any plugin switch, and, if the entry was dropped, switches Fountain on in Settings > Community plugins.
+
 ### 5. Verify with `compass doctor`
 
 ```bash

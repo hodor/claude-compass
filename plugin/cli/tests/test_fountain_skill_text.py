@@ -1,9 +1,12 @@
-"""Text contracts for byte-safe Fountain editing and vault navigation.
+"""Text contracts for byte-safe Fountain editing, vault navigation and the
+setup and update guidance that installs Fountain.
 
 Adversarial cases include formatting that changes screenplay meaning, checking
 against a CRLF baseline, misleading link behavior, and a pointer outside the
 Obsidian link table. Related instructions must occur together, so isolated
-syntax examples cannot satisfy the editing rules.
+syntax examples cannot satisfy the editing rules. The install guidance must
+keep the Fountain WARN the human clears apart from the one that needs a
+printed repair, and Obsidian's reload apart from the live agent refresh.
 """
 
 import re
@@ -14,6 +17,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 FOUNTAIN = REPO / "plugin" / "skills" / "fountain" / "SKILL.md"
 OBSIDIAN = REPO / "plugin" / "skills" / "obsidian" / "SKILL.md"
+SETUP = REPO / "plugin" / "skills" / "setup" / "SKILL.md"
+VERIFY = REPO / "plugin" / "skills" / "setup" / "verify.md"
+UPDATE = REPO / "plugin" / "skills" / "update" / "SKILL.md"
 
 
 def read(path):
@@ -299,6 +305,160 @@ class ObsidianFountainPointerTest(unittest.TestCase):
         self.assertRegex(row, r"read|writ|edit|script work")
         for character in (chr(0x2013), chr(0x2014)):
             self.assertNotIn(character, row)
+
+
+def read_section(text, heading):
+    """The lines from the `###` heading starting with `heading` to the next
+    heading of the same or a higher level."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(f"### {heading}"))
+    end = next(
+        (i for i in range(start + 1, len(lines)) if re.match(r"#{1,3} ", lines[i])),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+def find_block_indexes(text, *patterns):
+    """Indexes of the paragraphs in which every pattern matches."""
+    return [
+        index
+        for index, block in enumerate(blocks(text))
+        if all(re.search(pattern, block) for pattern in patterns)
+    ]
+
+
+class FountainInstallGuidanceTest(unittest.TestCase):
+    """Setup, its verification side file and update describe how Fountain
+    reaches a project and which `obsidian fountain` WARN needs the human."""
+
+    def setUp(self):
+        self.setup = read(SETUP)
+        self.verify = read(VERIFY)
+        self.update = read(UPDATE)
+        self.choice = read_section(self.setup, "4b.")
+
+    def test_setup_installs_bundled_plugins_after_the_editor_choice_and_before_doctor(self):
+        editor = re.search(r"compass review --editor <answer>", self.choice)
+        install = re.search(r"compass review --install --selected", self.choice)
+        self.assertIsNotNone(editor, "step 4b must run the editor choice command")
+        self.assertIsNotNone(install, "step 4b must run the selected install")
+        self.assertLess(editor.start(), install.start(), "the install follows the editor choice")
+        self.assertNotRegex(
+            self.choice.replace("--install --selected", ""),
+            r"compass review --install\b",
+            "a bare install would add the VS Code and Cursor extensions for every editor",
+        )
+        self.assertGreater(
+            self.setup.index("### 5."), self.setup.index(install.group(0)),
+            "the install must run before doctor verifies the result",
+        )
+        self.assertTrue(
+            has_block(
+                self.choice, r"fountain", r"obsidian vault", r"even when|whichever|whatever|regardless",
+                r"browser|vs code|cursor|another editor|other editor",
+            ),
+            "the step must say a vault gets Fountain whichever editor opens reviews",
+        )
+
+    def test_setup_names_the_trust_step_the_automatic_reload_and_the_fallback(self):
+        self.assertTrue(
+            has_block(
+                self.choice, r"first", r"open", r"trust", r"fountain|plugins?",
+                r"trust author and enable plugins|community plugins",
+            ),
+            "the first-open trust step must be named",
+        )
+        self.assertTrue(
+            has_block(
+                self.choice, r"automatic", r"reload", r"obsidian",
+                r"before|first|without", r"plugin switch|switch",
+            ),
+            "the automatic app reload and its place before any plugin switch must be named",
+        )
+        self.assertTrue(
+            has_block(
+                self.choice, r"compass review is off|restricted mode|reload is unavailable",
+                r"reload app without saving", r"before", r"plugin switch",
+                r"settings\s*(?:>|\u2192|->)\s*community plugins", r"fountain",
+            ),
+            "the fallback sequence must carry the reload command, its order and the switch",
+        )
+        self.assertTrue(
+            has_block(self.choice, r"human", r"as it is|as printed|as the command prints|unchanged"),
+            "the printed steps go to the human as they are",
+        )
+
+    def test_verify_separates_warns_the_human_clears_from_warns_that_need_a_repair(self):
+        human = find_block_indexes(
+            self.verify, r"`obsidian fountain`", r"warn", r"only the human|only him|human",
+            r"off|pending|reload|trust", r"relay|give|as it is|as they are|as printed",
+        )
+        repair = find_block_indexes(
+            self.verify, r"`obsidian fountain`", r"warn", r"missing|incomplete",
+            r"unreadable", r"conflict|owner", r"repair|fix", r"printed",
+        )
+        self.assertTrue(human, "verify.md must name the Fountain WARN the human clears")
+        self.assertTrue(repair, "verify.md must name the Fountain WARN that needs the printed repair")
+        self.assertTrue(
+            any(h != r for h in human for r in repair),
+            "the two kinds of WARN must not share one paragraph",
+        )
+
+    def test_verify_distinguishes_live_agent_refresh_from_obsidian_reload(self):
+        self.assertTrue(
+            has_block(
+                self.verify, r"agents?", r"hooks?", r"live|hot", r"obsidian",
+                r"reload", r"separate|different|not the same|apart|distinct|only",
+            ),
+            "verify.md must separate the live agent and hook refresh from Obsidian's reload",
+        )
+
+    def test_update_hands_fountain_human_steps_over_like_the_review_row(self):
+        report = read_section(self.update, "7.")
+        self.assertTrue(
+            has_block(
+                report, r"`obsidian review`", r"`obsidian fountain`", r"warn",
+                r"only (?:the human|him)|lets only", r"relay", r"as they are",
+            ),
+            "an obsidian fountain WARN the human clears is relayed like the review row",
+        )
+
+    def test_update_does_not_present_a_fountain_repair_as_a_human_step(self):
+        report = read_section(self.update, "7.")
+        self.assertTrue(
+            has_block(
+                report, r"`obsidian fountain`", r"missing|incomplete", r"unreadable",
+                r"conflict|owner", r"fix command|printed|repair", r"name the failing check",
+            ),
+            "missing files, unreadable settings and extension conflicts are named with the printed repair",
+        )
+
+    def test_update_restart_wording_separates_live_refresh_from_obsidian_reload(self):
+        text = read_section(self.update, "8.")
+        self.assertTrue(
+            has_block(text, r"hooks?", r"agents?", r"live|hot", r"without restart"),
+            "the live agent and hook refresh stays described",
+        )
+        self.assertTrue(
+            has_block(
+                text, r"obsidian", r"app reload|reload (?:the )?app|reloads? obsidian",
+                r"automatic", r"separate|different|not the same|apart|distinct|only",
+                r"reload app without saving",
+            ),
+            "Obsidian's reload is a separate step with its own fallback",
+        )
+        self.assertNotRegex(
+            re.search(r"### 8\.[^\n]*", self.update).group(0).lower(),
+            r"nothing to restart",
+            "a heading that says nothing restarts hides Obsidian's reload",
+        )
+
+    def test_guidance_uses_no_long_dashes(self):
+        for name, text in (("setup", self.setup), ("verify", self.verify), ("update", self.update)):
+            for character in (chr(0x2013), chr(0x2014)):
+                with self.subTest(file=name, character=hex(ord(character))):
+                    self.assertNotIn(character, text)
 
 
 if __name__ == "__main__":
