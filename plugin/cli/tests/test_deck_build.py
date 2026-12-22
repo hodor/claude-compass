@@ -46,7 +46,6 @@ import re
 import shutil
 import subprocess
 import sys
-import traceback
 from collections import namedtuple
 from html.parser import HTMLParser
 from pathlib import Path
@@ -150,8 +149,8 @@ def run_deck(project, *args, launcher=None):
     """`compass deck <args>` with the project as working folder and vault.
     With no `launcher` the command runs in this process, under the same
     environment the launcher gets; an exception that escapes the command
-    counts as exit 1 with its traceback on stderr, as the launcher shows it.
-    With a `launcher` it runs in a child process through that file."""
+    exits 1 with the one-line message `maincli.main` prints for it. With a
+    `launcher` it runs in a child process through that file."""
     if launcher is not None:
         return run_deck_process(project, *args, launcher=launcher)
     saved_env = dict(os.environ)
@@ -167,8 +166,8 @@ def run_deck(project, *args, launcher=None):
                 code = deck.run(list(args))
             except SystemExit as stop:
                 code = stop.code if isinstance(stop.code, int) else 1
-            except Exception:  # noqa: BLE001 - shown as the launcher shows it
-                err.write(traceback.format_exc())
+            except Exception as exc:  # noqa: BLE001 - reported as maincli.main reports it
+                err.write("compass deck: %s\n" % exc)
                 code = 1
     finally:
         os.chdir(saved_cwd)
