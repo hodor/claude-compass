@@ -107,7 +107,8 @@ over the old text, a measured result takes its measured tokens and the rest of
 the count is shared over the unmeasured text by characters; measured tokens
 larger than the count they sit in are scaled down to it and the unmeasured text
 gets none. `command_results` counts, over the results that entered the context
-of a request in the reading, those measured and those estimated by characters;
+of a request of the reading that could be split, those measured and those
+estimated by characters, each result once;
 a part row's `measured_tokens` are the tokens it holds from measured results.
 
 A request with no request-shape record in its session cannot be split: its
@@ -607,6 +608,9 @@ class _Result:
     label: parts.Label
     chars: int
     tokens: Optional[float] = None
+    # Set when a response claimed by an earlier file replayed the result: the
+    # earlier file already counted it.
+    replayed: bool = False
 
 
 class _Text(NamedTuple):
@@ -922,6 +926,8 @@ class _Scan:
         context as it is; a request with no known prefix cannot be split."""
         if key in self.skip:
             self.last_request = None
+            for result in self.context.new_results:
+                result.replayed = True
             return None
         reference = record.get("requestRef")
         shape_key = self.requests.get(reference) if isinstance(reference, str) else None
@@ -998,6 +1004,8 @@ class _Scan:
         name, command = self.calls.pop(identifier, ("", "")) \
             if isinstance(identifier, str) else ("", "")
         size = _chars(block.get("content"))
+        if size <= 0:
+            self.context.foreign += 1
         if name in _SHELL_TOOLS and command:
             self.context.add_result(command, size)
         elif name in _SHELL_TOOLS:
@@ -1418,6 +1426,8 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
             text = response.context
             carried = set(text.old) | set(text.new)
             for result in text.new_results:
+                if result.replayed:
+                    continue
                 if result.tokens is None:
                     reading.results_estimated += 1
                 else:

@@ -245,12 +245,14 @@ def test_the_measured_size_differs_from_the_share_by_characters(world):
 
 
 def test_a_measured_result_takes_exactly_its_tokens_as_cache_read_in_each_later_request(world):
-    step_session(world, after=followers(3))
-    reading = read(world)
-    command = tokens_of(reading, COMPASS, REVIEW)
-    assert command["cache_read"] == pytest.approx(3 * MEASURED)
-    assert command["input"] + command["cache_write"] == pytest.approx(MEASURED)
-    assert_adds_up(reading)
+    reads = []
+    for count in range(4):
+        step_session(world, after=followers(count))
+        reading = read(world)
+        reads.append(tokens_of(reading, COMPASS, REVIEW)["cache_read"])
+        assert_adds_up(reading)
+    # request 2 reads only the prompt; each request after it adds the measure
+    assert reads == [pytest.approx(MEASURED * count) for count in range(4)]
 
 
 def test_the_unmeasured_text_shares_the_rest_of_a_later_read_by_characters(world):
@@ -269,6 +271,7 @@ def test_the_unmeasured_text_shares_the_rest_of_a_later_read_by_characters(world
 def test_the_row_of_a_measured_part_carries_its_measured_tokens(world):
     step_session(world, after=followers(2))
     reading = read(world)
+    assert_adds_up(reading)
     rows = {(r["group"], r["part"]): r for r in reading.as_dict()["by_part"]}
     assert rows[(COMPASS, REVIEW)]["measured_tokens"] == pytest.approx(
         MEASURED * 3)
@@ -279,7 +282,9 @@ def test_the_row_of_a_measured_part_carries_its_measured_tokens(world):
 
 def test_the_reading_counts_measured_and_estimated_results(world):
     step_session(world, after=followers(2))
-    assert results_of(read(world)) == {"measured": 1, "estimated": 0}
+    reading = read(world)
+    assert results_of(reading) == {"measured": 1, "estimated": 0}
+    assert_adds_up(reading)
 
 
 def test_the_counting_method_number_is_two(world):
@@ -290,7 +295,9 @@ def test_the_counting_method_number_is_two(world):
 
 def test_a_measured_result_is_counted_once_however_many_requests_carry_it(world):
     step_session(world, after=followers(3))
-    assert results_of(read(world)) == {"measured": 1, "estimated": 0}
+    reading = read(world)
+    assert results_of(reading) == {"measured": 1, "estimated": 0}
+    assert_adds_up(reading)
 
 
 # ----- steps that are not measurable
@@ -508,3 +515,39 @@ def test_the_parts_of_a_session_with_several_steps_add_up_to_the_totals(world):
     data = reading.as_dict()
     assert data["totals"]["requests"] == 4
     assert data["unsplit_requests"] == 0
+
+
+# ----- results replayed by another file, empty results, unsplit requests
+
+def test_a_result_replayed_by_a_forked_file_is_counted_once(world):
+    step_session(world)
+    parent = [json.loads(line) for line in
+              (world["folder"] / "s1.jsonl").read_text(encoding="utf-8").splitlines()]
+    replay = [line for line in parent if line.get("type") != "assistant"
+              or line["message"]["id"] in ("m1", "m2")]
+    write_lines(world["folder"] / "s2.jsonl", replay + [
+        api_call("q3", "h1"),
+        say("m3", 70, "q3", [text(1)], out=1, read=237, write=3)])
+    reading = read(world)
+    assert results_of(reading) == {"measured": 1, "estimated": 0}
+    assert_adds_up(reading)
+
+
+def test_an_empty_second_tool_result_keeps_the_share_by_characters(world):
+    step_session(world, between=[result("g1", 0, 84)],
+                 extra_calls=[tool_use("g1", "Grep", SEARCH_CALL)])
+    reading = read(world)
+    assert results_of(reading) == {"measured": 0, "estimated": 1}
+    assert_adds_up(reading)
+
+
+def test_a_result_in_a_request_that_cannot_be_split_is_not_counted(world):
+    write_lines(world["folder"] / "s1.jsonl", [
+        say("m1", 90, "none", [tool_use("c1", "Bash", CALL)],
+            out=FIRST_OUT, write=FIRST_PROMPT),
+        result("c1", RESULT_CHARS, 85),
+        say("m2", 80, "none", [text(1)], out=3, **SECOND)])
+    reading = read(world)
+    assert reading.unsplit_requests == 2
+    assert results_of(reading) == {"measured": 0, "estimated": 0}
+    assert_adds_up(reading)
