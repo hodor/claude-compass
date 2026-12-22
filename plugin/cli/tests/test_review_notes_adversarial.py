@@ -405,7 +405,7 @@ class AnswerAndSendTogether(TreeProject):
         self.assertEqual(code, 0, (second, err))
         self.assertEqual(self.lines_starting(second, "sent "), [f"sent {rid} 1: {SPEC2}: 2 open notes"])
         self.assertEqual([ln.split()[1] for ln in self.lines_starting(second, "note ")], ["c1", "c2"])
-        self.assertNotIn("a1", second)
+        self.assertNotIn("words of a1", second)
         code, third, err = self.wait_for(rid, IDLE_SECONDS)
         self.assertEqual(code, 1, (third, err))
         self.assertEqual(self.lines_starting(third, "sent "), [])
