@@ -841,11 +841,16 @@ def make_machine(gap_pairs, holes, documents=2):
             self.world.newer()
 
         @precondition(lambda self: self.settled() and self.model.lifecycle == "all_answered"
-                      and can(self.model, "time_closes")
-                      and self.world.answers_all_taken() and self.world.newest_send_taken())
+                      and can(self.model, "time_closes"))
         @rule()
         def let_a_day_pass(self):
             model = self.model
+            if not (self.world.answers_all_taken() and self.world.newest_send_taken()):
+                # An answer or send nobody took keeps the review open through the day.
+                self.world.age()
+                self.the_review_reads_as_the_table_says()
+                self.world.age(0)
+                return
             model.fire("time_closes")
             self.strand()
             if model.parts["next"] == "preparing":

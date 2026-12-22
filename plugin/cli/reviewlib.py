@@ -1575,7 +1575,8 @@ def changed_positions(request_path, request):
 def next_version(request_path, request, now=None):
     """What follows a review whose human asked for changes: None when no
     document holds the verdict `changes`, or when `REVISE_SECONDS` have passed
-    since the newest answer with no later request; else `{"id": <id>}` of the
+    since the newest answer with no later request, unless the review is open
+    and holds an answer or send nobody took; else `{"id": <id>}` of the
     newest later request that lists one of the documents asked to change, or
     `{"id": None}` while there is none. The state is read from the files
     beside the requests, so it holds across a restart of the review service."""
@@ -1587,7 +1588,8 @@ def next_version(request_path, request, now=None):
         if isinstance(body.get("id"), str) and body["id"]:
             return {"id": body["id"]}
     newest = last_answered_at(request_path, request)
-    if newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS:
+    if (newest is not None and (time.time() if now is None else now) - newest >= REVISE_SECONDS
+            and (closed_path(request_path).exists() or not holds_untaken(request_path, request))):
         return None
     return {"id": None}
 
@@ -1612,10 +1614,11 @@ def _placed(request, compass_vault, only=None):
 def is_closed(request_path, request, now=None):
     """Whether the review is closed (see the protocol above): its request file
     is gone or `<id>.closed` exists; a request that is not revisable once it
-    is answered; a revisable one once it is answered and a later request
-    lists one of its documents or `REVISE_SECONDS` have passed since its
-    newest answer or revision. No revision is written once it is closed. The
-    answer is the `lifecycle` part of `review_state`."""
+    is answered; a revisable one once it is answered and either newer reviews
+    hold every one of its documents, or `REVISE_SECONDS` have passed since its
+    newest answer or revision with every answer and send taken. No revision is
+    written once it is closed. The answer is the `lifecycle` part of
+    `review_state`."""
     return has_ended(request_path, request, now)
 
 
@@ -3704,11 +3707,14 @@ def _answer_state(request_path, request, lifecycle):
 def _verdict_states(request_path, request):
     """`[{"index", "file", "state", "moved"}]`, one per listed document: its
     current verdict as `unanswered`, `approved` or `changes`; `moved` is True
-    for a document a newer review took over. A page to read has no entry."""
+    for a document a newer review took over while this one still holds another,
+    or one marked `<id>.moved.<i>`. A page to read has no entry."""
     if is_read_only(request):
         return []
     current = current_verdicts(request_path, request)
-    moved = taken_over_positions(request_path, request)
+    moved = moved_indexes(request_path, request)
+    if not _is_replaced(request_path, request):
+        moved = taken_over_positions(request_path, request)
     return [{"index": i, "file": name, "state": current.get(i, "unanswered"), "moved": i in moved}
             for i, name in enumerate(request_files(request))]
 

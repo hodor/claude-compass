@@ -324,6 +324,8 @@ class FileStates(StateProject):
         other = {"id": later, "surface": "obsidian", "file": "specs/SPEC-900-other.md", "title": None,
                  "return": True, "commit": self.commit, "revisable": True}
         self.path_of(later).write_text(json.dumps(other), encoding="utf-8")
+        # A file time can trail the clock by a tick, which would read as asked before the answer.
+        os.utime(self.path_of(later), (time.time() + 1,) * 2)
         reviewlib.set_owner(self.path_of(later), "s-1")
         self.assertEqual(self.part(rid, "send"), "handed_off")
 
@@ -440,6 +442,7 @@ class FileStates(StateProject):
         a day after the answer."""
         rid = self.start()
         self.answer_whole(rid, "changes", hours_ago=25)
+        self.take_answers(rid)
         self.assertEqual(self.part(rid, "next"), "no_next")
 
     # the table

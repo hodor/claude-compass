@@ -73,6 +73,9 @@ class LeftBehind(PerDocument):
     def lifecycle(self, rid):
         return reviewlib.review_state(self.request_path(rid), only=("lifecycle",))["parts"]["lifecycle"]
 
+    def part(self, rid, name):
+        return reviewlib.review_state(self.request_path(rid), only=(name,))["parts"][name]
+
     def end_turn(self):
         reviewlib.write_turn(reviewlib.review_dir(self.vault), SESSION, "ended")
 
@@ -104,6 +107,15 @@ class AnAnswerNobodyTook(LeftBehind):
         self.take(rid)
         self.assertEqual(self.lifecycle(rid), "closed")
         self.assertFalse(self.listed(rid))
+
+    def test_the_next_version_of_an_old_untaken_answer_is_still_being_prepared(self):
+        """Adversarial where: the review stays open while its next version is
+        dropped by age."""
+        rid = self.ask(self.doc)
+        self.answer(rid, 0, "changes", ago=2 * DAY)
+        self.assertEqual(self.part(rid, "next"), "preparing")
+        self.take(rid)
+        self.assertEqual(self.part(rid, "next"), "no_next")
 
     def test_closing_the_review_ends_an_untaken_answer(self):
         rid = self.ask(self.doc)
@@ -179,9 +191,6 @@ class ANewerReviewOfOneDocument(LeftBehind):
         self.ask(self.spec2)
         self.assertFalse(reviewlib.closed_path(self.request_path(rid)).exists())
         self.assertTrue(self.listed(rid))
-
-    def part(self, rid, name):
-        return reviewlib.review_state(self.request_path(rid), only=(name,))["parts"][name]
 
     def test_an_untaken_answer_on_the_document_taken_over_still_keeps_the_review_listed(self):
         """Adversarial where: the age rule looks only at the documents that
