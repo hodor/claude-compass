@@ -408,7 +408,8 @@ def _groups(reading, priced):
 def _bound_lines(reading, priced):
     """The line for general-purpose agents linked to a Compass skill only by
     the last skill their session loaded: their share of the reading, which the
-    groups count in everything else. None when no such part holds any."""
+    groups count in everything else. An empty list when no such part holds any
+    cost (or tokens, for a reading with no price)."""
     from compassapi import parts
 
     rows = reading.by_part

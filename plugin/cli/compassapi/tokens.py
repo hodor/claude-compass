@@ -1461,7 +1461,7 @@ def read_project(project: Union[str, Path], days: int = 7,
             _register(starters, top)
             scans = _read_subagents(reading, side_paths, starters, manifest,
                                     cutoff, until, claimed, unpriced)
-            subagents = [scans[path] for path in side_paths]
+            subagents = list(scans.values())
             responses = _family_responses(top, subagents)
             runs = sorted(top.cost_runs.values(),
                           key=lambda r: -1 if r.start_ms is None else r.start_ms)
@@ -1492,7 +1492,8 @@ def _read_subagents(reading: Reading, paths: List[Path],
     agent after the file that holds the call that started it: the agents of
     other types first, in the order given, then each general-purpose agent whose
     call is known, until none is left that can be linked. A file whose call is
-    never found is read last, unlinked. Returns the scans by path."""
+    never found is read last, unlinked. Returns the scans by path, in the
+    order they were read."""
     metas = {path: _agent_meta(path) for path in paths}
     scans: Dict[Path, _Scan] = {}
 

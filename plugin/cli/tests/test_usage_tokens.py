@@ -455,7 +455,7 @@ def test_the_json_reading_carries_the_agent_link_counts(world):
     assert data["method"] == 3
 
 
-def test_an_own_skill_started_under_gives_no_link_and_its_name_stays_out(world):
+def test_a_skill_that_is_not_shipped_gives_no_link_and_its_name_is_not_in_the_report(world):
     started_session(world, skill="my-notes")
     _, text_out, _ = invoke("tokens")
     _, json_out, _ = invoke("tokens", "--json")

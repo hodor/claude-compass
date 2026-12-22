@@ -90,6 +90,7 @@ NOTICES = "Claude Code notices"
 CAPTURE_WORKER = "capture-worker"
 GENERAL_PURPOSE = "general-purpose"
 UPPER_BOUND = " (upper bound)"
+_LINK_HEAD = GENERAL_PURPOSE + " agents started"
 PREFIX = "compass:"
 MANIFEST_PATH = Path(__file__).with_name("parts.json")
 
@@ -301,15 +302,15 @@ def link_label(link: Link) -> Label:
     `general-purpose agents started under skill NAME (upper bound)` in
     `GROUP_OTHER` for one that is not."""
     if link.exact:
-        return Label(GROUP_AGENTS, "%s agents started by %s %s"
-                     % (GENERAL_PURPOSE, link.kind, link.name))
-    return Label(GROUP_OTHER, "%s agents started under %s %s%s"
-                 % (GENERAL_PURPOSE, link.kind, link.name, UPPER_BOUND))
+        return Label(GROUP_AGENTS, "%s by %s %s"
+                     % (_LINK_HEAD, link.kind, link.name))
+    return Label(GROUP_OTHER, "%s under %s %s%s"
+                 % (_LINK_HEAD, link.kind, link.name, UPPER_BOUND))
 
 
 def is_upper_bound(part: str) -> bool:
     """Whether a part name is the part of a link that is not certain."""
-    return part.startswith(GENERAL_PURPOSE + " agents started") \
+    return part.startswith(_LINK_HEAD) \
         and part.endswith(UPPER_BOUND)
 
 
