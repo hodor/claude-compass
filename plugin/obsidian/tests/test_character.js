@@ -322,7 +322,7 @@ describe("the layer's messages", () => {
     const look = () => named(ctx.doc.body, "cn-character").map((e) => e.getAttribute("data-look"));
     ctx.layer.receive({ type: "status", status: WORKING });
     assert.deepEqual(look(), ["event_send_agent_working"]);
-    assert.deepEqual(messageOf(ctx).map((e) => kit.visibleText(e)), [WORDS.event_send_agent_working]);
+    assert.deepEqual(messageOf(ctx).map((e) => kit.visibleText(e)), ["Compass is working: Revising the plan"]);
     ctx.layer.receive({ type: "status", status: DONE });
     assert.match(kit.visibleText(messageOf(ctx)[0]), /^All done, thank you!/);
   });

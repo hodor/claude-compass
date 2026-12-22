@@ -109,10 +109,26 @@ handed on after it closes, by the next waiter.
   writing a request removes every `.seen` older than `ORPHAN_SECONDS` (an
   hour) whose request is gone. It does not make the request answered.
 
+- `<id>.owner`, the id of the Claude Code session that asked for the review,
+  or that took it over with `--wait` or after its owner was gone.
+
+- `<id>.waiter.<pid>`, an empty file held by a `compass review --wait` or the
+  `compass turn --wake` hook while process `<pid>` waits on the review.
+
+- `<id>.turn`, rewritten when the owning session's turn starts or ends, so
+  whatever watches the folder reads the review again. `<id>.woke` names the
+  answer a background hook last woke that session for. `<id>.settled`,
+  `{"send", "answers"}`, names the newest send and the count of answers that a
+  turn of that session finished.
+
+- `<vault>/tmp/turns/<session>.json`, the turn of a session as its hooks
+  record it: `{"state": "running"|"woken"|"ended"|"closed", "at", "ended_at",
+  "pid", "last"}`.
+
 - `<id>.progress.json`, Compass's status of the whole review, written whole by
   `compass review --progress` for a review with no notes file, such as one
   answered with changes whose next version is being prepared: `{"state":
-  "working"|"done", "text", "step", "of", "after_send", "after_answers"}`, as in `status`
+  "working"|"done", "text", "step", "of", "after_send", "after_answers", "at"}`, as in `status`
   below.
   A review with notes files holds the status in each of them instead, and a
   status there outranks this file.
@@ -144,7 +160,7 @@ handed on after it closes, by the next waiter.
   note; `drafts` maps each note id to the text typed in that note and not
   yet sent, so a page that loads again gives every note its words back, and
   `draft` and `draft_note` name the one typed last. `status` is null or `{"state": "working"|"done", "text", "step",
-  "of", "after_send", "after_answers"}`, `step` and `of` being integers or null,
+  "of", "after_send", "after_answers", "at"}`, `at` the ISO time it was written, `step` and `of` being integers or null,
   `after_send` the number of the newest send taken when the status was
   written and `after_answers` the number of answer and revision files handed on
   (their `.taken` markers exist) when it was written. `tour` is the list of this document's `{"note"?, "card"?, "text"}`
@@ -250,6 +266,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import proctree
 import review_surfaces
 
 REVIEW_DIR = ("tmp", "review")
@@ -271,6 +288,21 @@ _PREFERENCE_LINE = re.compile(rf"^{PREFERENCE_SETTING}[ \t]*:")
 _MARKDOWN_EDITOR_LINE = re.compile(rf"^{MARKDOWN_EDITOR_SETTING}[ \t]*:")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
 PROGRESS_STATES = ("working", "done")
+# How long a claim that Compass is on a review stands with nothing to back it: a take that
+# no turn has followed, or a `working` status of a review whose session keeps no turn record.
+STALL_SECONDS = 600
+# How long a turn reads as running with no hook event of its session: longer than the
+# longest foreground command.
+TURN_QUIET_SECONDS = 900
+# How often a status is judged again while only the passing of time or the end of a process
+# can change it with no file changing.
+RECHECK_SECONDS = 30
+# How long a session that was just woken reads as running before its first hook event.
+WAKE_GRACE_SECONDS = 120
+# The Stop hooks of one turn run side by side: a wake recorded this short a time ago is of
+# the same turn end.
+SAME_STOP_SECONDS = 5
+LAST_WORDS_CHARS = 240
 TOUR_STEP_SENTENCES = 2
 LOCK_SECONDS = 30
 RENAME_TRIES = 50
@@ -1612,6 +1644,16 @@ def list_pages_to_read(compass_vault):
 WAITING_LIFECYCLES = ("requested", "open")
 
 
+def read_review_title(request, review_id):
+    """The title of a review on one line; a review with none is named by the
+    file name of its first document."""
+    title = request.get("title")
+    if not isinstance(title, str) or not title.strip():
+        files = request_files(request)
+        title = Path(files[0]).name if files else review_id
+    return " ".join(title.split())
+
+
 def list_waiting_reviews(compass_vault, except_id=None):
     """`[{"id", "title"}]` for each review of the vault that waits on the
     human, newest request first: its lifecycle in `review_state` is
@@ -1639,27 +1681,27 @@ def list_waiting_reviews(compass_vault, except_id=None):
             continue
         if review_state(path, request, only=("lifecycle",))["parts"]["lifecycle"] not in WAITING_LIFECYCLES:
             continue
-        title = request.get("title")
-        if not isinstance(title, str) or not title.strip():
-            files = request_files(request)
-            title = Path(files[0]).name if files else review_id
         try:
             sent = path.stat().st_mtime_ns
         except OSError:
             continue
-        found.append((sent, review_id, " ".join(title.split())))
+        found.append((sent, review_id, read_review_title(request, review_id)))
     found.sort(reverse=True)
     return [{"id": review_id, "title": title} for _, review_id, title in found]
 
 
 def cancel(compass_vault, request_id):
     """Withdraw the pending request whose id is exactly `request_id` by
-    removing its request file and the changes record and claim beside it; True
-    when one was withdrawn."""
+    removing its request file, the changes record and claim beside it and the
+    marks of its session; True when one was withdrawn."""
     for path, request in _pending_entries(compass_vault):
         if request_id and request.get("id") == request_id:
             changes_path(path).unlink(missing_ok=True)
             seen_path(path).unlink(missing_ok=True)
+            stem = path.name[: -len(".request.json")]
+            for mark in (owner_path(path), settled_path(path), path.with_name(stem + ".turn"),
+                         path.with_name(stem + ".woke"), *path.parent.glob(glob.escape(stem) + ".waiter.*")):
+                mark.unlink(missing_ok=True)
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -1972,29 +2014,427 @@ def progress_path(request_path):
     return Path(request_path).with_name(name)
 
 
-def progress_status(request_path):
-    """Compass's latest status of the review as `{"state", "text", ...}`, or
-    None: the first `status` a notes file of the review holds, else
-    `<id>.progress.json` when whole."""
+def read_held_status(request_path):
+    """`(path, status)` of Compass's latest status of the review, or None: the
+    first `status` a notes file of the review holds, else
+    `<id>.progress.json` when whole; `path` is the file that holds it."""
     for _, path in notes_files(request_path):
         notes = read_notes(path)
         status = notes.get("status") if notes else None
         if isinstance(status, dict) and status.get("state") in PROGRESS_STATES:
-            return status
-    body = read_json(progress_path(request_path))
+            return path, status
+    path = progress_path(request_path)
+    body = read_json(path)
     if isinstance(body, dict) and body.get("state") in PROGRESS_STATES:
-        return body
+        return path, body
     return None
+
+
+def read_status_text(status):
+    """The words of a status on one string, `""` when it has none."""
+    text = status.get("text") if status else None
+    return text.strip() if isinstance(text, str) else ""
+
+
+def waiter_path(request_path, pid):
+    """The `<id>.waiter.<pid>` mark of the waiting command that runs as `pid`."""
+    name = Path(request_path).name.replace(".request.json", f".waiter.{pid}")
+    return Path(request_path).with_name(name)
+
+
+@contextlib.contextmanager
+def mark_waiting(request_path):
+    """Mark the review as having this process waiting on it, for the block. A
+    mark that cannot be written leaves the wait running without one."""
+    mark = waiter_path(request_path, os.getpid())
+    with contextlib.suppress(OSError):
+        mark.write_bytes(b"")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            mark.unlink()
+
+
+def has_live_waiter(request_path, but=None):
+    """Whether something waits on this review: one of its waiter marks, other
+    than that of the process `but`, names a process that runs."""
+    prefix = Path(request_path).name.replace(".request.json", ".waiter.")
+    pids = (path.name[len(prefix):] for path in _beside(Path(request_path).parent, prefix, ""))
+    return any(pid.isdigit() and int(pid) != but and proctree.is_running(int(pid)) for pid in pids)
+
+
+def _read_status_time(path, status):
+    """When a status was written: its `at` when that is an ISO time with a
+    zone, else the modification time of the file holding it; None when
+    neither can be read."""
+    at = status.get("at")
+    if isinstance(at, str):
+        try:
+            stamp = datetime.fromisoformat(at)
+            if stamp.tzinfo is not None:
+                return stamp.timestamp()
+        except ValueError:
+            pass
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return None
+
+
+def owner_path(request_path):
+    """The `<id>.owner` file beside a request: the id of the Claude Code session
+    that asked for the review, or that took it over."""
+    name = Path(request_path).name.replace(".request.json", ".owner")
+    return Path(request_path).with_name(name)
+
+
+def read_owner(request_path, request=None):
+    """The session that owns the review, `""` when none is recorded: the
+    `<id>.owner` file, else the request's `session`."""
+    try:
+        held = owner_path(request_path).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        held = ""
+    if held:
+        return held
+    request = read_json(request_path) if request is None else request
+    session = request.get("session") if request else None
+    return session if isinstance(session, str) else ""
+
+
+def set_owner(request_path, session):
+    """Record `session` as the owner of the review."""
+    if session:
+        _write_atomic(owner_path(request_path), session.encode("utf-8"))
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
+def turn_path(directory, session):
+    """The `tmp/turns/<session>.json` record of a session, beside the review
+    folder `directory`; None for an id that is not a plain name."""
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        return None
+    return Path(directory).parent / "turns" / f"{session}.json"
+
+
+def read_turn(directory, session, now=None):
+    """What the hooks of a session last recorded, as `{"running", "at",
+    "ended_at", "gone", "last"}`, or None with no record. A `woken` record reads
+    as running for `WAKE_GRACE_SECONDS`. `gone` is True once the session ended or
+    its process no longer runs; `last` is the assistant's last words of the turn
+    that ended."""
+    path = turn_path(directory, session)
+    body = read_json(path) if path else None
+    if not isinstance(body, dict) or not isinstance(body.get("at"), (int, float)):
+        return None
+    state, at, pid = body.get("state"), float(body["at"]), body.get("pid")
+    gone = state == "closed" or (type(pid) is int and pid > 0 and not proctree.is_running(pid))
+    running = state == "running" or (
+        state == "woken" and (time.time() if now is None else now) - at < WAKE_GRACE_SECONDS)
+    ended = body.get("ended_at")
+    return {"running": running, "at": at, "gone": gone,
+            "ended_at": float(ended) if isinstance(ended, (int, float)) else None,
+            "last": body.get("last") if isinstance(body.get("last"), str) else ""}
+
+
+def write_turn(directory, session, state, pid=None, last=""):
+    """Record the turn of a session: `state` is `running`, `woken`, `ended` or
+    `closed`, `pid` the Claude Code process when it is known, `last` the
+    assistant's last words of a turn that ended. A change of state is also
+    written to `<id>.turn` of each review the session owns, so that whatever
+    watches the review folder reads the review again."""
+    path = turn_path(directory, session)
+    if path is None:
+        return
+    before = read_json(path)
+    before = before if isinstance(before, dict) else {}
+    now = time.time()
+    if (state == "ended" and before.get("state") == "woken" and isinstance(before.get("at"), (int, float))
+            and now - before["at"] < SAME_STOP_SECONDS):
+        return
+    body = {"state": state, "at": now, "ended_at": before.get("ended_at") if state in ("running", "woken") else now,
+            "pid": pid if pid else before.get("pid"), "last": last or before.get("last") or ""}
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(path, json.dumps(body).encode("utf-8"))
+    if before.get("state") == state:
+        return
+    for request_path, _ in list_reviews_of(directory, session):
+        with contextlib.suppress(OSError):
+            _write_atomic(request_path.with_name(request_path.name.replace(".request.json", ".turn")),
+                          state.encode("ascii"))
+
+
+def _open_requests(directory):
+    """`(path, request)` of each review of `directory` that waits on an answer
+    and has not ended."""
+    for path in _beside(directory, "", ".request.json"):
+        request = read_json(path)
+        if request is None or is_read_only(request) or _lifecycle(path, request, None, False) in ENDED_LIFECYCLES:
+            continue
+        yield path, request
+
+
+def list_reviews_of(directory, session):
+    """The `(request_path, request)` of each open review that `session` owns."""
+    if not session:
+        return []
+    return [(path, request) for path, request in _open_requests(directory) if read_owner(path, request) == session]
+
+
+def adopt_orphans(directory, session):
+    """Make `session` the owner of each open review whose owning session is
+    gone."""
+    for path, request in list(_open_requests(directory)):
+        owner = read_owner(path, request)
+        if owner and owner != session:
+            turn = read_turn(directory, owner)
+            if turn and turn["gone"]:
+                set_owner(path, session)
+
+
+def count_pending_hand_on(request_path, request):
+    """`(send, answers)`: the number of the newest send no waiter has handed
+    on, 0 for none, and how many answers and revisions none has."""
+    sends = send_files(request_path)
+    newest = sends[-1][0] if sends and not marker_of(sends[-1][1]).exists() else 0
+    return newest, sum(1 for path in _answer_files(request_path, request) if not marker_of(path).exists())
+
+
+def find_handoff(request_path, request, answered_at):
+    """`(review id, title)` of the review this one waits behind, or None: the
+    newest review that the same session asked for after the answer at
+    `answered_at` and that still waits on the human."""
+    session = read_owner(request_path, request)
+    if not session or answered_at is None:
+        return None
+    others = sorted(Path(request_path).parent.glob("*.request.json"), reverse=True)
+    stamp = Path(request_path).name[:STAMP]
+    for other_path in others:
+        if other_path.name[:STAMP] < stamp:
+            break
+        if other_path.name == Path(request_path).name:
+            continue
+        try:
+            if other_path.stat().st_mtime < answered_at:
+                continue
+        except OSError:
+            continue
+        other = read_json(other_path)
+        if other is None or is_read_only(other) or read_owner(other_path, other) != session:
+            continue
+        with listed_by(other_path.parent, lambda prefix, suffix: (
+                path.name for path in other_path.parent.glob(glob.escape(prefix) + "*" + suffix))):
+            lifecycle = _lifecycle(other_path, other, None, True)
+        if lifecycle not in WAITING_LIFECYCLES + ("part_answered",):
+            continue
+        review_id = other_path.name[: -len(".request.json")]
+        return review_id, read_review_title(other, review_id)
+    return None
+
+
+def _find_newest_marker(paths):
+    """The newest time the `.taken` marker of one of `paths` was written, or None."""
+    times = []
+    for path in paths:
+        with contextlib.suppress(OSError):
+            times.append(marker_of(path).stat().st_mtime)
+    return max(times, default=None)
+
+
+def gather_facts(request_path, request, now=None, held=None):
+    """What `judge` reads, gathered from the files beside the request, and
+    what a page shows with its word: `(facts, extra)`."""
+    held = held or read_held_status(request_path)
+    status = None
+    if held:
+        status = {"state": held[1].get("state"), "at": _read_status_time(*held),
+                  "after_send": held[1].get("after_send"), "after_answers": held[1].get("after_answers")}
+    sends = send_files(request_path)
+    taken = [(n, path) for n, path, _ in sends if marker_of(path).exists()]
+    answers = _answer_files(request_path, request)
+    words = current_verdicts(request_path, request).values() if answers else []
+    facts = {
+        "now": time.time() if now is None else now,
+        "status": status,
+        "newest_send": sends[-1][0] if sends else 0,
+        "taken_send": max((n for n, _ in taken), default=0),
+        "answers": len(answers),
+        "taken_answers": sum(1 for path in answers if marker_of(path).exists()),
+        "verdict": ("changes" if "changes" in words else "approved") if answers else None,
+        "answered_at": max((t for t in map(_written_at, answers) if t is not None), default=None),
+        "send_taken_at": _find_newest_marker([path for _, path in taken]),
+        "answer_taken_at": _find_newest_marker(answers),
+        "open_notes": False,
+        "followed": False,
+        "settled": False,
+        "handoff": False,
+        "waiter": False,
+        "turn": None,
+    }
+    extra = {"text": read_status_text(held[1]) if held else "", "step": None, "of": None, "handoff": None, "last": ""}
+    if held and held[1].get("state") == "working":
+        extra.update(step=held[1].get("step"), of=held[1].get("of"))
+    if not sends and not answers:
+        return facts, extra
+    facts["followed"] = _later_listing(request_path, request)
+    if facts["followed"]:
+        return facts, extra
+    facts["open_notes"] = any(is_open_note(note) for _, path in notes_files(request_path)
+                              for note in (read_notes(path) or {}).get("notes", []))
+    facts["waiter"] = has_live_waiter(request_path)
+    mark = read_json(settled_path(request_path))
+    facts["settled"] = bool(mark) and all(
+        type(mark.get(name)) is int and mark[name] >= facts[field]
+        for name, field in (("send", "taken_send"), ("answers", "taken_answers")))
+    if facts["verdict"] == "changes":
+        found = find_handoff(request_path, request, facts["answered_at"])
+        facts["handoff"] = found is not None
+        extra["handoff"] = found
+    turn = read_turn(Path(request_path).parent, read_owner(request_path, request), facts["now"])
+    if turn:
+        extra["last"] = " ".join(turn.pop("last").split())[:LAST_WORDS_CHARS]
+        facts["turn"] = turn
+    return facts, extra
+
+
+def judge(facts):
+    """`(state, again)` of Compass on a review from `facts` (see
+    `gather_facts`): `working`, `taken`, `done`, `stopped`, `handed_off`,
+    `session_gone`, `unheard` or `rest` (nothing left to do), or None where the
+    status file says it all; `again` is the seconds after which the passing of
+    time alone may change the answer. `judgeFacts` in `machine.js` is the same
+    rule."""
+    now, status, turn = facts["now"], facts["status"], facts["turn"]
+    if facts["followed"] or (not facts["newest_send"] and not facts["answers"]):
+        return None, None
+    running = bool(turn) and turn["running"] and now - turn["at"] < TURN_QUIET_SECONDS
+    pending = facts["newest_send"] > facts["taken_send"] or facts["answers"] > facts["taken_answers"]
+    if not pending and status and status["state"] == "done" and _covers(status, facts):
+        return None, None
+    if facts["handoff"] and not pending:
+        return "handed_off", RECHECK_SECONDS
+    if pending:
+        if not turn or facts["waiter"]:
+            return None, RECHECK_SECONDS if turn else None
+        if turn["gone"]:
+            return "session_gone", None
+        return (None, RECHECK_SECONDS) if running else ("unheard", None)
+    if facts["settled"]:
+        return ("rest" if (facts["answer_taken_at"] or 0) >= (facts["send_taken_at"] or 0) else "done"), None
+    taken = [t for t in (facts["send_taken_at"], facts["answer_taken_at"]) if t is not None]
+    taken_at = max(taken, default=None)
+    if not turn:
+        if not status or status["state"] != "working" or not facts["answers"]:
+            return None, None
+        since = [t for t in (status["at"], facts["answered_at"], taken_at) if t is not None]
+        left = max(since, default=now) + STALL_SECONDS - now
+        if left > 0:
+            return None, left
+        return (None, RECHECK_SECONDS) if facts["waiter"] else ("stopped", None)
+    if turn["gone"]:
+        return (None, RECHECK_SECONDS) if facts["waiter"] else ("session_gone", None)
+    if running:
+        return "working", RECHECK_SECONDS
+    if taken_at is None:
+        return None, None
+    ended = turn["at"] if turn["running"] else turn["ended_at"]
+    if ended is None or ended < taken_at:
+        left = taken_at + STALL_SECONDS - now
+        return ("taken", left) if left > 0 else ("stopped", None)
+    if (facts["answer_taken_at"] or 0) >= (facts["send_taken_at"] or 0):
+        return ("stopped" if facts["verdict"] == "changes" else "rest"), None
+    return ("stopped" if facts["open_notes"] else "done"), None
+
+
+def settled_path(request_path):
+    """The `<id>.settled` file beside a request: the newest send and the count of
+    answers that a turn of the owning session finished."""
+    name = Path(request_path).name.replace(".request.json", ".settled")
+    return Path(request_path).with_name(name)
+
+
+def settle(directory, session):
+    """Mark, for each open review of `session`, what the turn that just ended
+    finished: a round whose notes all have an answer, or an approval. A later
+    turn of the session reads that review as finished."""
+    for path, request in list_reviews_of(directory, session):
+        facts = gather_facts(path, request)[0]
+        if judge(facts)[0] in ("done", "rest"):
+            with contextlib.suppress(OSError):
+                _write_atomic(settled_path(path), json.dumps(
+                    {"send": facts["taken_send"], "answers": facts["taken_answers"]}).encode("ascii"))
+
+
+def _covers(status, facts):
+    """Whether a `done` status was written after every send and answer handed on."""
+    for field, count in (("after_send", facts["taken_send"]), ("after_answers", facts["taken_answers"])):
+        seen = status.get(field)
+        if type(seen) is int and seen < count:
+            return False
+    return True
+
+
+def judge_status(request_path, request=None, now=None, held=None):
+    """`(shown, again)`: what a page is told of Compass on this review, and the
+    seconds after which it may change with no file changing. `shown` is the
+    stored status where `judge` has nothing to add, else
+    `{"state", "text", "step", "of", "after_send", "after_answers"}` with the
+    judged state, `last` (the last words of a turn that ended) and, for
+    `handed_off`, `waiting_on` and `title`. None with neither."""
+    held = held or read_held_status(request_path)
+    if request is None:
+        request = read_json(request_path)
+    if request is None or is_read_only(request):
+        return (held[1] if held else None), None
+    facts, extra = gather_facts(request_path, request, now, held)
+    state, again = judge(facts)
+    if state is None:
+        return (held[1] if held else None), again
+    shown = {"state": state, "text": extra["text"], "step": extra["step"], "of": extra["of"],
+             "after_send": facts["newest_send"], "after_answers": facts["answers"], "judged": True}
+    if state in ("stopped", "session_gone", "handed_off"):
+        shown["last"] = extra["text"] or extra["last"]
+    if state == "handed_off":
+        shown["waiting_on"], shown["title"] = extra["handoff"]
+    return shown, again
+
+
+# The table state whose message words each judged state that waits on the human.
+_WAITING_STATES = {"stopped": ("send", "stopped"), "session_gone": ("agent", "session_gone"),
+                   "handed_off": ("send", "handed_off"), "unheard": ("send", "saved_unheard")}
+
+
+def word_status(shown, machine=None):
+    """What a page says of a `shown` status that waits on the human (`stopped`,
+    `session_gone`, `handed_off` or `unheard`), or None for any other.
+    `statusWords` in `machine.js` words it the same way."""
+    key = _WAITING_STATES.get(shown.get("state") if shown else None)
+    if key is None:
+        return None
+    if key == ("send", "handed_off"):
+        return f"Waiting for your answer in {str(shown.get('title') or '').rstrip('.')}."
+    machine = machine or load_machine()
+    words = next(s["message"] for s in machine["states"] if (s["part"], s["id"]) == key)
+    last = shown.get("last")
+    return f"{words} Last words: {last}" if last else words
+
+
+def read_shown_status(request_path, request=None, now=None, held=None):
+    """What a page is told of Compass on this review, or None (see `judge_status`)."""
+    return judge_status(request_path, request, now, held)[0]
 
 
 def working_text(request_path):
     """The text of Compass's `working` status of the review, `""` when it has
     none, or None when Compass reports no work under way."""
-    status = progress_status(request_path)
+    status = read_shown_status(request_path)
     if not status or status.get("state") != "working":
         return None
-    text = status.get("text")
-    return text.strip() if isinstance(text, str) else ""
+    return read_status_text(status)
 
 
 def _has_notes(files):
@@ -2025,7 +2465,7 @@ def set_progress(request_path, state, text, step=None, of=None):
     request = read_json(request_path)
     handed = _taken_answers(request_path, request) if request is not None else 0
     status = {"state": state, "text": text, "step": step, "of": of, "after_send": _newest_taken_send(request_path),
-              "after_answers": handed}
+              "after_answers": handed, "at": datetime.now(timezone.utc).isoformat()}
     if files:
         _change_all([(path, lambda body: body.update(status=dict(status))) for _, path in files])
     else:
@@ -2844,7 +3284,7 @@ def load_machine(path=None):
 
 # The states of the parts a review's files hold, as the table of `machine.js` names them.
 ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
-WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")
+WORKING_SENDS = ("saved_waiting", "taken", "working", "stranded")
 OPEN_ROUND_SENDS = ("taken", "working")
 FILE_PARTS = ("lifecycle", "send", "answer", "verdict", "next")
 LIVE_PARTS = ("agent", "connection", "page", "tab")
@@ -2921,8 +3361,36 @@ def _status_follows_send(request_path, path, status, wanted, number, taken):
         return True
 
 
-def _send_state(request_path, lifecycle):
-    """The send state of a review read from its files: `idle` with no send;
+# The send state each judged state reads as.
+JUDGED_SENDS = {"working": "working", "taken": "taken", "done": "done", "stopped": "stopped",
+                "session_gone": "stopped", "handed_off": "handed_off", "unheard": "saved_unheard",
+                "rest": "idle"}
+
+
+def _send_state(request_path, lifecycle, now=None):
+    """The send state of a review: what `judge` says while the review is not
+    over, else what the send files say (`_round_state`). A review with no send
+    holds Compass's work on an answer in its answer part, so its send part is
+    `idle` unless Compass stopped, waits on another review or nothing can take
+    the answer."""
+    state = _round_state(request_path, lifecycle)
+    if lifecycle in ENDED_LIFECYCLES:
+        return state
+    request = read_json(request_path)
+    if request is None or is_read_only(request):
+        return state
+    judged = judge(gather_facts(request_path, request, now)[0])[0]
+    if judged is None:
+        return state
+    if judged == "session_gone" and state == "saved_waiting":
+        return "saved_unheard"
+    if state == "idle" and judged in ("working", "taken", "done", "rest"):
+        return state
+    return JUDGED_SENDS[judged]
+
+
+def _round_state(request_path, lifecycle):
+    """The state of the send round read from the files: `idle` with no send;
     `working` or `taken` while a send handed on has no `done` status after it (a
     `working` status after it makes it `working`); `saved_waiting` for a send
     nobody has handed on that no `done` status answers; `stranded` for either
@@ -3097,7 +3565,7 @@ def review_state(request_path, request=None, now=None, only=None, exact=True):
         if name == "lifecycle":
             parts[name] = lifecycle
         elif name == "send":
-            parts[name] = _send_state(request_path, lifecycle)
+            parts[name] = _send_state(request_path, lifecycle, now)
         elif name == "answer":
             parts[name] = _answer_state(request_path, request, lifecycle)
         elif name == "verdict":
@@ -3127,7 +3595,8 @@ def has_ended(request_path, request=None, now=None):
 def compass_works(request_path):
     """Whether Compass has a send to answer: the send part of `review_state`
     is one of `WORKING_SENDS`: a send exists, handed on by a waiter or not, and
-    no notes file of the review reports `done` after it."""
+    no notes file of the review reports `done` after it. A send that reads
+    `stopped`, `handed_off` or `saved_unheard` leaves the human free."""
     return review_state(request_path, only=("send",), exact=False)["parts"]["send"] in WORKING_SENDS
 
 
@@ -3319,8 +3788,14 @@ def send_round_open(request_path):
     """Whether a send round is on: the send part of `review_state` is one of
     `OPEN_ROUND_SENDS`, a waiter has handed a send on and no notes file of the
     review reports `done` since the newest one handed on. In a round the review's
-    documents are open to a subagent; a new taken send opens the next round."""
-    return review_state(request_path, only=("send",), exact=False)["parts"]["send"] in OPEN_ROUND_SENDS
+    documents are open to a subagent; a new taken send opens the next round. A
+    round that reads `stopped` or `handed_off` is judged from the send files
+    alone, so it stays open."""
+    parts = review_state(request_path, only=("lifecycle", "send"), exact=False)["parts"]
+    send = parts["send"]
+    if send in ("stopped", "handed_off"):
+        send = _round_state(Path(request_path), parts["lifecycle"])
+    return send in OPEN_ROUND_SENDS
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):

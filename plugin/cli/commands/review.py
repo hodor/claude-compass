@@ -945,7 +945,8 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
     claimed = False
     hinted = False
     asleep = False
-    with contextlib.closing(dirwatch.FolderWatch()) as changes:
+    reviewlib.set_owner(request_path, os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
+    with reviewlib.mark_waiting(request_path), contextlib.closing(dirwatch.FolderWatch()) as changes:
         changes.add(Path(request_path).parent)
         while deadline is None or time.monotonic() < deadline:
             if _hand_on(request, request_path, documents, root, vault, surface_root):
@@ -1254,6 +1255,8 @@ def _send(opts, given, reasons):
         session=os.environ.get("CLAUDE_CODE_SESSION_ID") or "",
         project=Path(compass_vault).parent.name, changes=changes, revisable=not read_only, carried=carried,
         read_only=read_only)
+    if not read_only:
+        reviewlib.set_owner(request_path, os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
     surface.deliver(context, request_path)
     address = get_address(compass_vault, request["id"]) if read_only else ""
     print(f"requested {request['id']} {request['file']}{address}", flush=True)

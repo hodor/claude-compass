@@ -36,10 +36,8 @@ from tests.test_review_serve import ServeProject, free_start_port, http_request 
 
 DAY = 24 * 3600
 
-# File-read states of the table that no set of review files shows: a waiting
-# command leaves no mark in the files, so a send nobody takes cannot be told from
-# one a waiting command is about to take.
-NOT_READABLE_FROM_FILES = {"send.saved_unheard"}
+# File-read states of the table that no set of review files shows.
+NOT_READABLE_FROM_FILES = set()
 
 LIVE_PARTS = ["agent", "connection", "page", "tab"]
 EVERY_ACTION = ["send", "note", "approve", "changes", "finish"]
@@ -265,6 +263,42 @@ class FileStates(StateProject):
         self.take_send(rid)
         self.notes_with_status(rid, self.status("done"))
         self.assertEqual(self.part(rid, "send"), "done")
+
+    def turn_ended(self, rid, ago=3600):
+        """A session owns the review and its turn ended `ago` seconds ago."""
+        reviewlib.set_owner(self.path_of(rid), "s-1")
+        path = reviewlib.turn_path(reviewlib.review_dir(self.vault), "s-1")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        then = time.time() - ago
+        path.write_text(json.dumps({"state": "ended", "at": then, "ended_at": then}), encoding="utf-8")
+
+    def test_reads_send_saved_unheard(self):
+        rid = self.start()
+        self.turn_ended(rid)
+        self.save_send(rid)
+        self.assertEqual(self.part(rid, "send"), "saved_unheard")
+
+    def test_reads_send_stopped(self):
+        rid = self.start()
+        self.save_send(rid)
+        self.take_send(rid)
+        self.turn_ended(rid, ago=-1)
+        self.assertEqual(self.part(rid, "send"), "stopped")
+
+    def test_reads_send_handed_off(self):
+        rid = self.start()
+        reviewlib.set_owner(self.path_of(rid), "s-1")
+        self.save_send(rid)
+        self.take_send(rid)
+        reviewlib.answer_document(self.path_of(rid), json.loads(self.path_of(rid).read_text("utf-8")), 0,
+                                  "changes", "rework it")
+        reviewlib.taken_path(self.path_of(rid), None).write_bytes(b"")
+        later = "29991231T235959-ffffff"
+        other = {"id": later, "surface": "obsidian", "file": "specs/SPEC-900-other.md", "title": None,
+                 "return": True, "commit": self.commit, "revisable": True}
+        self.path_of(later).write_text(json.dumps(other), encoding="utf-8")
+        reviewlib.set_owner(self.path_of(later), "s-1")
+        self.assertEqual(self.part(rid, "send"), "handed_off")
 
     def test_reads_send_stranded(self):
         rid = self.start()
@@ -542,7 +576,7 @@ class OldHelpersAgree(StateProject):
             self.assertEqual(reviewlib.is_closed(path, request), self.old_closed(path, request), f"is_closed at {label}")
         state = self.state(rid)["parts"]
         self.assertEqual(reviewlib.compass_works(path),
-                         state["send"] in {"saved_waiting", "saved_unheard", "taken", "working", "stranded"}, label)
+                         state["send"] in {"saved_waiting", "taken", "working", "stranded"}, label)
         self.assertEqual(reviewlib.send_round_open(path), state["send"] in {"taken", "working"}, label)
         self.assertEqual(reviewlib.is_closed(path, request or {}), state["lifecycle"] in {"closed", "withdrawn", "replaced"},
                          label)

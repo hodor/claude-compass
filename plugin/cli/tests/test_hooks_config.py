@@ -56,7 +56,8 @@ class HooksJsonTests(unittest.TestCase):
             )
 
     def test_stop_is_a_command_hook_running_capture_check(self):
-        stop_hooks = list(_iter_hook_entries({"Stop": self.data["hooks"]["Stop"]}))
+        stop_hooks = [h for h in _iter_hook_entries({"Stop": self.data["hooks"]["Stop"]})
+                      if " turn " not in h["command"]]
         self.assertEqual(len(stop_hooks), 1)
         hook = stop_hooks[0]
         self.assertEqual(hook["type"], "command")

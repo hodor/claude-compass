@@ -10021,7 +10021,9 @@ describe("page adversarial: the real command line and the add-on over one notes 
     assert.equal(progressed.code, 0, progressed.err);
     await pxModified(ctx);
     const status = await pgUntil(() => pxFresh(ctx.frame, base).find((m) => m.type === "status"), "the status on the page");
-    assert.deepEqual(status.status, { state: "working", text: "On it", step: 2, of: 5, after_send: 1, after_answers: 0 });
+    const { at, ...stored } = status.status;
+    assert.ok(Number.isFinite(Date.parse(at)), "the status carries the time it was written");
+    assert.deepEqual(stored, { state: "working", text: "On it", step: 2, of: 5, after_send: 1, after_answers: 0 });
 
     const steps = path.join(ctx.base, "steps.json");
     fs.writeFileSync(steps, JSON.stringify([{ note: "n1", text: "The card now names the gate." }]));
@@ -11468,4 +11470,35 @@ test("page: a page rewritten again while it loads is read after that load, once"
   await pgLoad(frame);
   await pgQuiet();
   assert.equal(docs.length, 2, "the load of the newest text is the last");
+});
+
+describe("the status of a review no one reports on", () => {
+  const OWNER = "s-1";
+  const turnFile = "tmp/turns/s-1.json";
+  const turn = (state) => JSON.stringify({ state, at: Date.now() / 1000, ended_at: state === "running" ? null : Date.now() / 1000, pid: null, last: "Waiting for the seeds" });
+  const seed = () => ({
+    [`${PLUGIN_DIR}/machine.js`]: fs.readFileSync(path.join(__dirname, "..", "compass-review", "machine.js"), "utf8"),
+    [`${PG_DIR}/1.owner`]: OWNER,
+    [`${PG_DIR}/1.verdict.1.json`]: JSON.stringify({ id: "1", verdict: "changes", files: [{ index: 1, file: PG_PAGE, read: true, verdict: "changes" }], at: new Date().toISOString() }),
+    [`${PG_DIR}/1.verdict.1.taken`]: "",
+    [turnFile]: turn("running"),
+  });
+
+  test("tells an open page that Compass stopped once the owning session's turn ends", async () => {
+    /** Adversarial where: the host only forwards the notes file, so a page keeps reading working
+     *  after the turn that was working on it has ended. */
+    const ctx = await pgOpen(seed());
+    ctx.app.vault.adapter.stat = async () => ({ mtime: Date.now() - 60000 });
+    await ctx.plugin.recheck();
+    const told = () => pgPosted(ctx.frame, "status").map((p) => p.message.status);
+    await pgUntil(() => told().some((s) => s && s.state === "working") || pgDoc(ctx.frame).includes('"state":"working"'), "the working status");
+    ctx.app.store.set(turnFile, turn("ended"));
+    await ctx.plugin.recheck();
+    const stopped = await pgUntil(() => told().find((s) => s && s.state === "stopped"), "the stopped status");
+    assert.equal(stopped.last, "Waiting for the seeds");
+    const count = told().length;
+    await ctx.plugin.recheck();
+    await pgQuiet();
+    assert.equal(told().length, count, "an unchanged status is told once");
+  });
 });

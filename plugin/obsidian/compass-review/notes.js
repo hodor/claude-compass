@@ -999,9 +999,17 @@
 
   const ANSWER_STATES = ["idle", "saved_waiting", "taken"];
 
+  // The send state each status reads as when Compass waits on the human.
+  const WAITING_SEND = { stopped: "stopped", session_gone: "stopped", handed_off: "handed_off", unheard: "saved_unheard" };
+  const STATUS_STATES = ["working", "done", "taken", "rest", ...Object.keys(WAITING_SEND)];
+
   function validStatus(raw) {
-    if (!isObject(raw) || (raw.state !== "working" && raw.state !== "done")) return null;
+    if (!isObject(raw) || !STATUS_STATES.includes(raw.state)) return null;
     const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null, afterAnswers: null };
+    // A judged status is derived from the session and the files; `last` and `title` word a waiting one.
+    out.judged = raw.judged === true;
+    out.last = typeof raw.last === "string" ? raw.last : "";
+    out.title = typeof raw.title === "string" ? raw.title : "";
     if (Number.isInteger(raw.after_send) && raw.after_send >= 0) out.afterSend = raw.after_send;
     if (Number.isInteger(raw.after_answers) && raw.after_answers >= 0) out.afterAnswers = raw.after_answers;
     if (Number.isInteger(raw.step) && Number.isInteger(raw.of) && raw.step >= 1 && raw.of >= raw.step) {
@@ -2209,12 +2217,26 @@
       return !!status && status.state === "done" && (status.afterSend === null || status.afterSend >= sends) && answersCovered();
     }
 
+    // Whether the status was written after the newest send.
+    function sentBefore(of) {
+      return of.afterSend === null || of.afterSend >= sends;
+    }
+
+    // The words of a status that waits on the human, or null.
+    function waitingWords() {
+      if (!machine || typeof options.machine.statusWords !== "function" || !status || !sentBefore(status)) return null;
+      return options.machine.statusWords(status);
+    }
+
     function sendState() {
       if (sendFailed) return "refused";
       if (finished && sends > 0 && !doneCurrent()) return "stranded";
       if (sendPosting) return "sending";
+      if (status && WAITING_SEND[status.state] && sentBefore(status)) return WAITING_SEND[status.state];
       if (status && status.state === "working") return "working";
+      if (status && status.state === "taken" && sentBefore(status) && sends > 0) return "taken";
       if (doneCurrent()) return tourActive ? "touring" : "done";
+      if (status && status.state === "rest" && sentBefore(status)) return "idle";
       return sends > 0 ? "saved_waiting" : "idle";
     }
 
@@ -2237,10 +2259,23 @@
       return machine.MACHINE.states.find((s) => s.part === part && s.id === id) || null;
     }
 
+    // The states and events of the send part that are worded by the status itself.
+    const WORKING_LOOKS = ["working", "agent_working", "agent_returns", "reload_keeps_send"];
+    const WAITING_LOOKS = ["stopped", "handed_off", "saved_unheard", "agent_stopped", "agent_hands_off", "reload_keeps_send"];
+    let saidWords = null;
+
     function wordsOf(lookId) {
       if (!machine) return null;
       const item = machine.MACHINE.states.find((s) => s.look === lookId) || machine.MACHINE.events.find((e) => e.look === lookId);
-      return item ? item.message : null;
+      if (!item) return null;
+      if (item.part === "send") {
+        const waiting = waitingWords();
+        if (waiting && WAITING_LOOKS.includes(item.id)) return waiting;
+        if (status && status.state === "working" && status.text && WORKING_LOOKS.includes(item.id)) {
+          return `Compass is working: ${status.text}`;
+        }
+      }
+      return item.message;
     }
 
     // The event that moved a part from its earlier state to its present one: the one `hint` names when it
@@ -2267,14 +2302,19 @@
       eventHint = null;
       const now = knownStates();
       const key = keyOf(now);
+      const state = stateOfKey(key);
+      const words = state ? wordsOf(state.look) : null;
       if (key === shownKey) {
         shownStates = now;
+        // New words for the state shown, such as a new progress text, are said over it.
+        if (words && words !== saidWords && now.send !== "idle" && key.startsWith("send.")) character.say(words);
+        saidWords = words;
         return;
       }
-      const state = stateOfKey(key);
       const before = shownStates;
       shownStates = now;
       shownKey = key;
+      saidWords = words;
       if (!state) return;
       const found = before ? characterEvent(before, now, key, hint) : null;
       if (found) character.playEvent(found.look, state.look);
@@ -2293,6 +2333,7 @@
       const now = knownStates();
       shownStates = now;
       shownKey = keyOf(now);
+      saidWords = wordsOf(stateOfKey(shownKey).look);
       return stateOfKey(shownKey).look;
     }
 
@@ -2392,14 +2433,23 @@
       } else bandEl.remove();
       if (finished) statusEl.setAttribute("data-finished", "true");
       else statusEl.removeAttribute("data-finished");
-      if (!status) {
+      if (!status || status.state === "rest") {
+        statusEl.hidden = true;
+        statusEl.textContent = "";
+        statusEl.removeAttribute("data-state");
+        return;
+      }
+      const waiting = waitingWords();
+      if (!waiting && WAITING_SEND[status.state]) {
         statusEl.hidden = true;
         statusEl.textContent = "";
         statusEl.removeAttribute("data-state");
         return;
       }
       let text;
-      if (status.state === "done") text = "Compass is done: ready for your review";
+      if (waiting) text = waiting;
+      else if (status.state === "done") text = "Compass is done: ready for your review";
+      else if (status.state === "taken") text = "Compass has your notes";
       else {
         text = "Compass is working";
         if (status.text) text += `: ${status.text}`;
@@ -2407,7 +2457,7 @@
       }
       const mark = el("span", "cn-status-mark");
       mark.setAttribute("aria-hidden", "true");
-      const markIcon = iconFor(status.state === "done" ? "ready" : "current");
+      const markIcon = iconFor(status.state === "done" ? "ready" : waiting ? "waiting on you" : "current");
       if (markIcon) mark.appendChild(markIcon);
       statusEl.replaceChildren(mark, el("span", "cn-status-words", text));
       statusEl.setAttribute("data-state", status.state);
@@ -3271,15 +3321,18 @@
           if (next.state === "done" && next.afterSend !== null && next.afterSend < sends) return;
           // A done written before the newest answer was handed on does not answer it.
           if (next.state === "done" && next.afterAnswers !== null && next.afterAnswers < answerCount) return;
+          const wasWaiting = !!status && !!WAITING_SEND[status.state];
           status = next;
-          if (next.state === "done") sendPending = false;
+          // Compass no longer answers the newest send: the human can send again.
+          if (next.state === "done" || (next.judged && WAITING_SEND[next.state] && sentBefore(next))) sendPending = false;
           sendPosting = false;
-          eventHint = next.state === "done" ? "agent_done" : "agent_working";
+          eventHint = next.state === "done" ? "agent_done" : next.state === "handed_off" ? "agent_hands_off"
+            : WAITING_SEND[next.state] ? "agent_stopped" : wasWaiting ? "agent_returns" : "agent_working";
         }
         renderStatus();
         startTourIfReady();
         if (!finished) {
-          if (status && status.state === "done") speakRoundEnd();
+          if (status && status.state === "done" && (!status.judged || tourSteps.length > 0)) speakRoundEnd();
           else spoken = null;
         }
       } else if (message.type === "tour") {

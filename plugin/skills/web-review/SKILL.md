@@ -51,19 +51,40 @@ Card rules, each with its reason:
 
 A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line, `requested <id> <file> <address>`, and returns: give the human the address, wait for nothing, and run no `--wait`. `compass review --status` prints a `reading <id> <file> <address>` line for each such page that is still open. Leave the "You decide" box out of the record and the page, because no decision is asked. The bar shows only Close and the line "To read: nothing to answer". Only the browser shows such a page; any other editor gets `not shown`.
 
+## What the page says of Compass
+
+The page works out what Compass is doing from the files of the review and from the Claude Code hooks of the session that asked for it. `--progress`, its step count and `--tour` add words to the page; no state waits for them.
+
+`compass review` records its session as the owner of the review, and `--wait` run by another session takes the review over. The hooks record, for each session, whether a turn runs (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`), has ended (`Stop`, with the last words of the turn) or the session is closed (`SessionEnd`). A turn that leaves a subagent or a background command running, other than a review wait, counts as running.
+
+| What the files and the session show | What the page says |
+|---|---|
+| A turn runs and what the human sent or answered was taken | Compass is working, with the progress text when there is one |
+| It was taken and no hook event has followed | Compass has your notes |
+| The turn ended with a note that has no reply, or after Needs changes with no new review | Compass stopped. Last words: the progress text, else the last words of the turn |
+| The session closed or its process is gone | Compass is not running. Open Claude Code here and send any message. |
+| After Needs changes the same session asked for another review that still waits | Waiting for your answer in that review, with a link to it |
+| The turn ended with every note replied to, or after Approve | Done. A later turn does not reopen it |
+| A send that no turn and no waiter can take | Saved. Send Claude Code any message and Compass takes it. |
+| No hooks record the session | A `working` status with no progress and no waiter for ten minutes reads stopped |
+
+Waking an idle session: a second `Stop` hook, with `asyncRewake`, waits in the background on the open reviews of the session that no `--wait` covers, and exits 2 when one is answered, which Claude Code documents as starting a turn. The answer stays untaken until that turn runs `compass review --wait <id>`. A prompt typed in any session of the project tells Claude of each untaken answer of its own reviews, and takes over the reviews of a session that is gone.
+
+Limits of what the hooks can see: a turn with no hook event for fifteen minutes reads as ended, and a turn of unrelated work after an unfinished round reads as work on that round.
+
 ## Waiting for a send
 
 Run `compass review --wait <id>` in the background. A send ends the wait with one line per open note. The review stays open. A send asks for the next version: answer every note, then revise the record and the page as "Answering a send" says, every step, before the next wait. Start a new wait after each round.
 
 The address you give the human is the review bar's (`/r/<id>/<token>`, as `--serve` prints it), never a page's.
 
-The page has two levels of answer. In each document's panel, "Approve this document" and "Needs changes" answer that document alone and leave the review open: the human can keep adding notes or change the answer. At the end of the bar, "Finish review" approves every document still open in this review and closes it (a document a newer review lists or took over is left as it is), so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Finish review, stop waiting on the review and run no `--close`: the page already closed it. Finish review is off while you work on a send, so finish the round with `--progress <id> done` first.
+The page has two levels of answer. In each document's panel, "Approve this document" and "Needs changes" answer that document alone and leave the review open: the human can keep adding notes or change the answer. At the end of the bar, "Finish review" approves every document still open in this review and closes it (a document a newer review lists or took over is left as it is), so the wait ends with the approved answer and the next wait prints `closed <id>`. On `closed <id>` after Finish review, stop waiting on the review and run no `--close`: the page already closed it. Finish review is off while you work on a send. The round ends when every note has its reply and your turn ends, or with `--progress <id> done`.
 
 ## Answering a send
 
 Work in this order. Each step needs the one before it.
 
-1. At the start of each round, report progress with `compass review --progress <id> working "<what you are doing>"`. For long work add the count: `compass review --progress <id> working "<text>" --step <K> --of <M>`. The page turns Send off while you work, so the human sees you are busy.
+1. At the start of each round, say what you are doing with `compass review --progress <id> working "<what you are doing>"`. For long work add the count: `compass review --progress <id> working "<text>" --step <K> --of <M>`. The page shows that you are working and turns Send off with or without it.
 2. Reply in each open note, as Compass: `compass review --reply <id> <note> "<text>"`. One reply for each note, in the note's own thread, never one answer for several. Sign nothing with a model's name.
 3. Propose ideas that follow from the notes inside the note that sparked them. Never apply an idea unasked.
 4. Revise the record first and commit it. A decision the human marked on a card goes into the record's "Decisions from the review" section.
@@ -83,7 +104,7 @@ A send that carries changed answers ends its lines with one block, after the `no
 
 The lines follow page order. A send with no changed answer has no block. A verdict prints the block `answers <review-id> verdict: <M> of <M>` with every answer. Act on each answer line as you act on an open note: reply where the answer calls for it, revise the record first, and rebuild the page.
 
-After a `changes` verdict, run `compass review --progress <id> working "<what you revise>"` at once, then send the revised document as a new review. The old page shows that text, then links to the new review and moves there. The new review starts with the old review's notes, replies and tour for each document, marked as from the last version.
+After a `changes` verdict, send the revised document as a new review. The old page shows that you are working while your turn runs, with the text of `--progress <id> working "<what you revise>"` when you give one, then links to the new review and moves there. When the next version has to wait for an answer in another review, send that review: the old page says that it waits there and links to it. A turn that ends with neither shows the old page as stopped, with your last words. In that case, say in your last words what comes next. The new review starts with the old review's notes, replies and tour for each document, marked as from the last version.
 
 ## The tour
 
