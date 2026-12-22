@@ -187,6 +187,7 @@ const tick = () => new Promise((r) => setImmediate(r));
   const out = {};
   for (let i = 0; i < 4; i++) await tick();
   out.fetchedAtStart = fetched.filter((u) => !/verdict/.test(u)).length;
+  out.timersAtStart = timers.map((t) => t.delay).filter((d) => d !== 5000);
   if (scenario.press) {
     buttons[1].listeners.click();
     for (let i = 0; i < 6; i++) await tick();
@@ -236,12 +237,16 @@ class BarAnswersAtOnce(unittest.TestCase):
         self.assertEqual(out["sent"], [[]])
         self.assertNotEqual(out["banner"]["state"], "saved")
 
-    def test_the_bar_looks_at_the_service_from_the_start_in_every_state_that_has_not_ended(self):
-        for state in ("open", "working", "preparing", "saved", "acting"):
-            out = run_bar({"start": state})
-            self.assertGreaterEqual(out["fetchedAtStart"], 1, state)
+    def test_the_bar_plans_a_look_at_the_service_in_every_state_that_has_not_ended(self):
+        """Adversarial where: an idle review is never looked at again, so an answer taken or a done
+        written elsewhere shows only after a reload."""
+        for state in ("open", "saved", "acting"):
+            self.assertEqual(run_bar({"start": state})["timersAtStart"], [3000], state)
+        for state in ("working", "preparing"):
+            self.assertGreaterEqual(run_bar({"start": state})["fetchedAtStart"], 1, state)
         for state in ("closed", "ready"):
-            self.assertEqual(run_bar({"start": state})["fetchedAtStart"], 0, state)
+            out = run_bar({"start": state})
+            self.assertEqual((out["fetchedAtStart"], out["timersAtStart"]), (0, []), state)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")

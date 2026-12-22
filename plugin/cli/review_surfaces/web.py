@@ -1383,9 +1383,12 @@ __PREVIEW_SCRIPT__
   var typesElement = document.querySelector("[data-widget-types]");
   if (widgets && typesElement) typesElement.setAttribute("data-widget-types", widgets.types().join(" "));
   var startState = banner ? banner.getAttribute("data-state") : null;
-  if (startState !== "closed" && startState !== "ready") {
+  if (startState === "working" || startState === "preparing" ||
+      (doneButton.disabled && !document.body.hasAttribute("data-finished"))) {
     movable = startState === "preparing" || startState === "working";
     watch();
+  } else if (startState !== "closed" && startState !== "ready") {
+    pollAgain();
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();

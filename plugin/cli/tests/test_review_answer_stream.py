@@ -31,9 +31,15 @@ def words(state):
     return next(s["message"] for s in table["states"] if s["part"] == "answer" and s["id"] == state)
 
 
+def answer_the_question(project):
+    """Answer the page's one question card, so an approval is not held back by it."""
+    reviewlib.save_answer(project.request_path(project.rid), PAGE_INDEX, "c-question", "yes", "", "about")
+
+
 class AnswerStream(ServeProject):
     def setUp(self):
         super().setUp()
+        answer_the_question(self)
         self.service = self.serve()
 
     def open_stream(self):
@@ -129,6 +135,7 @@ class AnswerOnTheBar(ServeProject):
         self.assertEqual(self.line(answer="idle")[1], "Ready for you")
 
     def test_the_served_bar_reads_the_answer_from_the_files(self):
+        answer_the_question(self)
         service = self.serve()
         path = f"/r/{self.rid}/{self.token()}"
         _, _, raw = http_request(service.port, "GET", path)
