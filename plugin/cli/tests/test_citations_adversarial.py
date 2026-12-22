@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(TESTS_DIR))
 sys.path.insert(0, os.path.join(TESTS_DIR, "fixtures", "citations"))
 
 import citelib  # noqa: E402
+import runtmp  # noqa: E402
 from fake_citation_services import (  # noqa: E402
     FakeClock, FakeResponse, FakeServices, World, collect_kind,
     make_http_error, make_work, oa_json, read_ledger, run_citations, s2_json)
@@ -326,11 +327,14 @@ def test_two_processes_appending_long_lines_never_interleave(tmp_path):
          str(start)],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for name in ("one", "two", "three")]
-    time.sleep(1.0)
-    start.write_text("go", encoding="utf-8")
-    for worker in workers:
-        _, err = worker.communicate(timeout=120)
-        assert worker.returncode == 0, err.decode()
+    try:
+        time.sleep(1.0)
+        start.write_text("go", encoding="utf-8")
+        for worker in workers:
+            _, err = worker.communicate(timeout=120)
+            assert worker.returncode == 0, err.decode()
+    finally:
+        runtmp.end_trees(*workers)
     events, unreadable = citelib.read_events(str(ledger))
     assert unreadable == 0
     assert len(events) == 180

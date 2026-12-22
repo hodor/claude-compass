@@ -220,6 +220,22 @@ def _end_process(pid):
         pass
 
 
+def end_trees(*processes):
+    """End each of the `subprocess.Popen` objects `processes` that is still
+    running, with everything it started, and close its pipes. The teardown of
+    a test that starts processes."""
+    for process in processes:
+        if process.poll() is None:
+            proctree.kill(process)
+            process.wait(proctree.KILL_WAIT_SECONDS)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
 class TestRun:
     """The run folder and the processes of one test process. An xdist worker
     watches no processes of its own: the controller's watch holds them."""

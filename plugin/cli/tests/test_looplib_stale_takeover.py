@@ -29,6 +29,7 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 
 TIMEOUT_S = 91
 ANCIENT = 1000.0
@@ -308,6 +309,7 @@ class ContentionTests(unittest.TestCase):
                     )
                     for _ in range(4)
                 ]
+                self.addCleanup(runtmp.end_trees, *procs)
                 results = []
                 for proc in procs:
                     out, err = proc.communicate(timeout=120)

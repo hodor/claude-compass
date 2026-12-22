@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import proctree
+import runtmp
 import tmplib
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -384,3 +385,27 @@ def test_killed_run_takes_its_processes_with_it(tmp_path):
     while any(is_running(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert [pid for pid in pids if is_running(pid)] == []
+
+
+def test_end_trees_ends_a_process_and_what_it_started(tmp_path):
+    record = tmp_path / "grandchild.txt"
+    code = (
+        "import subprocess, sys, time; from pathlib import Path; "
+        "d = subprocess.DEVNULL; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+        "stdin=d, stdout=d, stderr=d); "
+        f"Path({str(record)!r}).write_text(str(child.pid)); time.sleep(120)"
+    )
+    running = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait(60)
+    deadline = time.monotonic() + 60
+    while not (record.is_file() and record.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    grandchild = int(record.read_text())
+    runtmp.end_trees(running, ended)
+    assert running.poll() is not None
+    assert running.stdout.closed
+    while is_running(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not is_running(grandchild)

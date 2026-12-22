@@ -29,6 +29,7 @@ sys.path.insert(0, CLI_DIR)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 import test_looprunner as base  # noqa: E402
 
 looprunner = base.looprunner
@@ -186,11 +187,13 @@ class AdvHarness(base.RunnerHarness):
     def spawn(self, script, *args):
         script_path = self.base / "tools" / ("child_%d.py" % len(list((self.base / "tools").glob("child_*.py"))))
         script_path.write_text(script, encoding="utf-8")
-        return subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, str(script_path), CLI_DIR, str(self.loop_dir), *map(str, args)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self.addCleanup(runtmp.end_trees, process)
+        return process
 
     def wait_for_call(self, count=1, timeout=40):
         deadline = time.monotonic() + timeout

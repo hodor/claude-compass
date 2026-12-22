@@ -47,6 +47,7 @@ for _path in (OVERHEAD_DIR, VERIFICATION_DIR):
         sys.path.insert(0, str(_path))
 
 import planted  # noqa: E402
+import runtmp  # noqa: E402
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HAS_NODE = shutil.which("node") is not None and shutil.which("npm") is not None
@@ -284,7 +285,10 @@ def test_concurrent_drivers_all_succeed_because_the_port_is_chosen_by_the_system
         )
         for _ in range(4)
     ]
-    results = [(p.communicate(timeout=60), p.returncode) for p in procs]
+    try:
+        results = [(p.communicate(timeout=60), p.returncode) for p in procs]
+    finally:
+        runtmp.end_trees(*procs)
     assert [code for _, code in results] == [0, 0, 0, 0], [out[1] for out, _ in results]
     assert len({out[0].strip() for out, _ in results}) == 1
 
