@@ -356,7 +356,7 @@ OPTION_ARGV = {
 
 
 def test_every_option_the_usage_text_names_is_parsed():
-    named = set(re.findall(r"--[a-z][a-z-]*", usage_cmd.USAGE))
+    named = set(re.findall(r"--[a-z][a-z-]*", usage_cmd.TOKENS_HELP))
     assert named == set(OPTION_ARGV)
     for option, (argv, key, value) in OPTION_ARGV.items():
         assert usage_cmd._parse_tokens(argv)[key] == value, option
