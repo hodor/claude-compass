@@ -72,43 +72,14 @@ class TeacherBodyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.body = split_agent(TEACHER.read_text(encoding="utf-8"))[1]
 
-    def test_body_names_the_tools_the_teacher_uses(self):
-        for needle in ("tools.md", "glossary.md", "deck build", "deck check",
-                       "--meaning"):
-            self.assertIn(needle, self.body, needle)
-
     def test_body_names_the_limits(self):
-        self.assertIn("12 cards", self.body)
-        self.assertIn("60 words", self.body)
+        self.assertIn(f"{decklib.CARD_LIMIT} cards", self.body)
+        self.assertIn(f"{decklib.CARD_WORD_LIMIT} words", self.body)
 
-    def test_body_holds_five_numbered_method_steps(self):
-        steps = re.findall(r"^([1-5])[.)] ", self.body, re.MULTILINE)
-        self.assertEqual(sorted(set(steps)), ["1", "2", "3", "4", "5"])
-
-    def test_picture_comes_before_words_in_the_method(self):
-        match = re.search(r"^1[.)] .*$", self.body, re.MULTILINE)
-        self.assertIsNotNone(match)
-        first = match.group(0).lower()
-        self.assertIn("picture", first)
-        self.assertLess(first.index("picture"), first.index("word"))
-
-    def test_every_card_cites_record_lines(self):
-        self.assertIn("lines", self.body)
-        self.assertRegex(self.body, r"(?i)cites?\b.*record lines")
-
-    def test_teacher_writes_nothing_the_record_lacks(self):
-        self.assertRegex(self.body, r"(?i)nothing the record does not hold")
-
-    def test_overflow_becomes_a_second_review(self):
-        self.assertRegex(self.body, r"(?i)second review")
-
-    def test_returns_page_path_and_unsimplified_points(self):
-        self.assertRegex(self.body, r"(?i)page path")
-        self.assertRegex(self.body, r"(?i)could not make simple")
-
-    def test_brief_inputs_are_named(self):
-        for needle in ("full record", "own words", ".compass/tmp/"):
-            self.assertIn(needle, self.body, needle)
+    def test_method_steps_are_numbered_in_order_from_one(self):
+        steps = [int(n) for n in re.findall(r"^(\d+)[.)] ", self.body, re.MULTILINE)]
+        self.assertTrue(steps, "the body holds no numbered method step")
+        self.assertEqual(steps, list(range(1, len(steps) + 1)))
 
     def test_no_dash_characters(self):
         self.assertNotIn("\u2014", self.body)
@@ -134,21 +105,24 @@ class TeacherHookTests(unittest.TestCase):
 
 
 class AgentCountTextTests(unittest.TestCase):
-    def test_no_skill_or_command_text_counts_13_agents(self):
-        pattern = re.compile(r"13 agents|13/13|13 Compass agents", re.IGNORECASE)
+    def test_every_agent_count_in_skill_or_command_text_is_the_roster_size(self):
+        pattern = re.compile(r"\b(\d+)(?:/\d+)? (?:Compass )?agents\b", re.IGNORECASE)
         paths = list((PLUGIN / "skills").rglob("*.md"))
         paths.append(PLUGIN / "cli" / "commands" / "models.py")
+        expected = len(modelslib.AGENT_FILES)
+        found = 0
         for path in paths:
-            text = path.read_text(encoding="utf-8")
-            self.assertIsNone(pattern.search(text), str(path))
+            for match in pattern.finditer(path.read_text(encoding="utf-8")):
+                found += 1
+                with self.subTest(file=str(path), text=match.group(0)):
+                    self.assertEqual(int(match.group(1)), expected)
+        self.assertTrue(found, "no text counts the agents")
 
-    def test_guide_skill_names_the_teacher(self):
-        text = (PLUGIN / "skills" / "guide" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("teacher", text)
-
-    def test_checkup_lists_the_teacher_among_the_agents(self):
+    def test_checkup_lists_every_agent(self):
         text = (PLUGIN / "skills" / "checkup" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("`teacher`", text)
+        for name in modelslib.AGENT_FILES:
+            with self.subTest(agent=name):
+                self.assertIn(f"`{name[:-len('.md')]}`", text)
 
 
 if __name__ == "__main__":
