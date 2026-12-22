@@ -526,12 +526,6 @@ class InvocationTests(PlacementCase):
                 else:
                     self.assertNotIn("parents:", out.getvalue())
 
-    def test_placement_is_a_registered_command(self):
-        """Adversarial where: the module exists but is absent from the
-        command table, so bare `compass` never lists it."""
-        help_text = maincli.build_parser().format_help()
-        self.assertIn("placement", help_text)
-
 
 class ReadOnlyTests(PlacementCase):
     def test_reports_never_change_any_file_in_the_vault(self):

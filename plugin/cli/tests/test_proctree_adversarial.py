@@ -219,6 +219,7 @@ class NestedJobTests(unittest.TestCase):
             from ctypes import wintypes
             sys.path.insert(0, sys.argv[1])
             import proctree
+            import tmplib
             from tests.test_proctree import _survivors, _reap_survivors, _wait_for_depth
 
             k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -255,6 +256,7 @@ class NestedJobTests(unittest.TestCase):
             proctree.release(job)
             alive = _survivors(pid_dir)
             _reap_survivors(alive)
+            tmplib.remove_tree(pid_dir)
             print("DEPTH", ok, "ALIVE", len(alive))
         """)
         root = str(Path(__file__).resolve().parent.parent)

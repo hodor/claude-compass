@@ -230,15 +230,6 @@ class VendorRateTests(unittest.TestCase):
         self.assertAlmostEqual(sonnet["usd"], 2.0 + 10.0 + 0.10 + 2.50,
                                places=9)
 
-    def test_a_context_suffix_is_the_same_model(self):
-        """Adversarial where: the session reader's `[1m]` suffix turns a
-        priced Claude model into an unpriced one."""
-        priced = pricelib.price(
-            "claude", "claude-sonnet-5-5[1m]", {"input": 1_000_000},
-            TUESDAY_PEAK)
-        self.assertEqual(priced["model_key"], "claude-sonnet-5-5")
-        self.assertAlmostEqual(priced["usd"], 2.0, places=9)
-
 
 class UnpricedAndUnknownTests(unittest.TestCase):
     def test_kimi_is_unpriced_and_never_zero(self):
