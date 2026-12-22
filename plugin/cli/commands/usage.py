@@ -31,6 +31,16 @@ kind.
 `--list` lists the saved readings, and `--compare OLD [NEW]` sets a saved
 reading beside another or beside a fresh one, per 1,000 requests, so a change
 to Compass shows its effect on each part.
+
+`compass usage trial` is the third view: the project's own tasks, each run with
+Compass twice and without it once. `compassapi.trials` keeps the trial and
+compares its runs, and `triallib` prepares and finishes each run folder. `next`
+prints the run folder and the prompt of one run, `done` records what the run
+did, and `show` prints the comparison, which holds no path, prompt, test
+command or session id. A run folder that was in use stays listed in the trial,
+and every action tries to remove it again. The result of a finished run is also
+kept as `<run name>.result.json` in the trial's folder, and `done` records it
+from there when the run is still open.
 """
 
 import datetime
@@ -48,7 +58,7 @@ import vaultlib
 
 RECORD_FILE = "meta/usage.yaml"
 
-USAGE = """\
+TOKENS_HELP = """\
 usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]
                       [--save [--label TEXT]] | --list |
                       --compare OLD [NEW] [--same-period] [--page]]
@@ -76,9 +86,48 @@ usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]
                   in the browser; nothing on it waits for an answer
 """
 
+TRIAL_HELP = """\
+
+  compass usage trial    your own tasks, each run with Compass twice and without
+                         it once, so you see what it costs and what it changes
+
+  compass usage trial new [--label TEXT]
+  compass usage trial add --label TEXT --prompt-file FILE --test CMD
+                          [--start REV] [--trial ID]
+  compass usage trial next [--trial ID]
+  compass usage trial done [--drop] [--trial ID]
+  compass usage trial show [--json | --page] [--trial ID]
+
+  new             make a trial
+  add             add a task, before the first run: --label names it (at most
+                  40 characters), FILE holds its prompt, CMD is the test that
+                  judges it and REV the commit it starts from (default HEAD)
+  next            make the folder of the next run and print what to do in it
+  done            run the test of the open run and record its tokens and cost
+  done --drop     leave the open run out; it comes again
+  show            compare the runs; --page also opens the comparison as a page
+  --trial ID      the trial to act on (default: the newest)
+"""
+
+USAGE = TOKENS_HELP + TRIAL_HELP
+
 TOKENS_USAGE_LINE = ("usage: compass usage tokens [--days N] [--all-compass] "
                      "[--top N] [--json] [--save [--label TEXT]] [--list] "
                      "[--compare OLD [NEW] [--same-period]] [--page]")
+TRIAL_USAGE_LINE = ("usage: compass usage trial new [--label TEXT] | add "
+                    "--label TEXT --prompt-file FILE --test CMD [--start REV] "
+                    "| next | done [--drop] | show [--json | --page], each but "
+                    "new with [--trial ID]")
+# The options each action of `usage trial` takes; flags take no value.
+TRIAL_ACTIONS = {
+    "new": ("--label",),
+    "add": ("--label", "--prompt-file", "--test", "--start", "--trial"),
+    "next": ("--trial",),
+    "done": ("--drop", "--trial"),
+    "show": ("--json", "--page", "--trial"),
+}
+TRIAL_FLAGS = ("--drop", "--json", "--page")
+RESULT_SUFFIX = ".result.json"
 COMPARE_NOTE = ("Figures per 1,000 requests take out how much work each period "
                 "held. Costs are list price, and shares are estimates as in "
                 "the reading.")
@@ -173,6 +222,8 @@ def record(command, vault_root=None):
 def run(args):
     if args and args[0] == "tokens":
         return _tokens(list(args[1:]))
+    if args and args[0] == "trial":
+        return _run_trial(list(args[1:]))
     return _commands_report()
 
 
@@ -578,6 +629,394 @@ def _close_earlier_pages(vault, record):
             reviewlib.closed_path(path).write_bytes(b"")
 
 
+# ----- compass usage trial
+
+
+def _run_trial(args):
+    import triallib
+    from compassapi import readings, trials
+
+    if any(arg in ("-h", "--help") for arg in args):
+        sys.stdout.write(USAGE)
+        return 0
+    try:
+        action, options = _parse_trial(args)
+        project = _find_trial_project()
+        _remove_left(project)
+        if action == "new":
+            _make_trial(project, options)
+        else:
+            trial = trials.load(project, options.get("--trial", trials.LATEST))
+            views = {"add": _add_task, "next": _start_next_run, "done": _end_run,
+                     "show": _show_trial}
+            views[action](project, trial, options)
+    except _UsageError as exc:
+        sys.stderr.write("compass usage trial: %s\n%s\n"
+                         % (exc, TRIAL_USAGE_LINE))
+        return 1
+    except (trials.TrialError, triallib.TrialRunError,
+            readings.ReadingError) as exc:
+        sys.stderr.write("compass usage trial: %s\n" % exc)
+        return 1
+    except OSError as exc:
+        sys.stderr.write("compass usage trial: could not read or write the "
+                         "files it needs (%s)\n" % type(exc).__name__)
+        return 1
+    return 0
+
+
+def _parse_trial(args):
+    """`(action, {option: value})`; a flag's value is True."""
+    from compassapi import readings
+
+    if not args or args[0] not in TRIAL_ACTIONS:
+        raise _UsageError("name one of %s" % ", ".join(TRIAL_ACTIONS))
+    action = args[0]
+    options = {}
+    index = 1
+    while index < len(args):
+        name, equals, value = args[index].partition("=")
+        if name not in TRIAL_ACTIONS[action]:
+            raise _UsageError("%s does not take that argument" % action)
+        if name in TRIAL_FLAGS:
+            if equals:
+                raise _UsageError("%s takes no value" % name)
+            value = True
+        elif not equals:
+            index += 1
+            if index == len(args):
+                raise _UsageError("%s needs a value" % name)
+            value = args[index]
+        options[name] = value
+        index += 1
+    if action == "add":
+        for name in ("--label", "--prompt-file", "--test"):
+            if not options.get(name, "").strip():
+                raise _UsageError("add needs %s" % name)
+    if "--json" in options and "--page" in options:
+        raise _UsageError("--page does not go with --json")
+    try:
+        readings.check_label(options.get("--label"))
+    except readings.ReadingError as exc:
+        raise _UsageError(str(exc)) from None
+    return action, options
+
+
+def _find_trial_project():
+    """The folder above the project's vault, else the current folder."""
+    try:
+        return vaultlib.find_vault_root(honor_env=False).parent
+    except FileNotFoundError:
+        return Path.cwd()
+
+
+def _get_open_folder(trial):
+    return Path(trial["open"]["folder"]) if trial["open"] else None
+
+
+def _remove_left(project):
+    """Try again to remove the run folders every trial still lists, the folder
+    of an open run excepted."""
+    import triallib
+    from compassapi import trials
+
+    for row in trials.listing(project):
+        if row["damaged"]:
+            continue
+        try:
+            trial = trials.load(project, row["id"])
+            open_folder = _get_open_folder(trial)
+            for folder in trials.left(trial):
+                if folder != open_folder and triallib.remove(folder):
+                    trials.clear_left(project, row["id"], folder)
+        except (OSError, trials.TrialError, triallib.TrialRunError):
+            continue  # still listed, so a later action tries again
+
+
+def _make_trial(project, options):
+    from compassapi import trials
+
+    print("made trial %s" % trials.new(project, options.get("--label")))
+
+
+def _read_prompt(path):
+    try:
+        text = Path(path).read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise _UsageError("the prompt file is not UTF-8") from None
+    except OSError:
+        raise _UsageError("the prompt file cannot be read") from None
+    if not text.strip():
+        raise _UsageError("the prompt file is empty")
+    return text.replace("\r\n", "\n")
+
+
+def _add_task(project, trial, options):
+    import triallib
+    from compassapi import trials
+
+    prompt = _read_prompt(options["--prompt-file"])
+    start = triallib.resolve_start(project, options.get("--start", "HEAD"))
+    number = trials.add_task(project, trial["id"], options["--label"], prompt,
+                             options["--test"], start)
+    print("added task %d" % number)
+
+
+def _build_command(action, trial, options):
+    """The command line of `action` that reaches the same trial as `options`."""
+    named = " --trial %s" % trial["id"] if "--trial" in options else ""
+    return "compass usage trial %s%s" % (action, named)
+
+
+def _start_next_run(project, trial, options):
+    from compassapi import trials
+
+    if trial["open"] is None:
+        if not trial["tasks"]:
+            raise trials.TrialError("the trial has no task: add one with "
+                                    "compass usage trial add")
+        run = trials.next_run(trial)
+        if run is None:
+            print("all runs done: %s" % _build_command("show", trial, options))
+            return
+        _open_run(project, trial, run)
+        trial = trials.load(project, trial["id"])
+    _print_run(trial, options)
+
+
+def _open_run(project, trial, run):
+    """Prepare the folder of `run` and mark the run open. The folder is listed
+    as left until the run is open, so a preparation that stops part way is
+    removed, at once or by a later action."""
+    import triallib
+    from compassapi import trials
+
+    task = trial["tasks"][run["task"] - 1]
+    folder = (trials.folder(project, trial["id"]) / "runs"
+              / trials.run_name(run))
+    if os.path.lexists(folder):
+        raise triallib.TrialRunError(
+            "the run folder %s already exists: close what has it open, or move "
+            "it away" % folder)
+    trials.leave(project, trial["id"], folder)
+    try:
+        # git refuses a path it still lists as a worktree: one whose folder
+        # was deleted by hand, or one left locked by a `worktree add` that
+        # was killed.
+        triallib._git(project, "worktree", "unlock", str(folder))
+        triallib._git(project, "worktree", "prune")
+        base = triallib.prepare(project, folder, task["start"], run["arm"])
+        trials.open_run(project, trial["id"], run, folder, base)
+    except BaseException:
+        _abandon_run(project, trial["id"], folder)
+        raise
+    trials.clear_left(project, trial["id"], folder)
+
+
+def _abandon_run(project, trial_id, folder):
+    """Remove the folder of a run that did not open."""
+    import triallib
+    from compassapi import trials
+
+    try:
+        open_folder = _get_open_folder(trials.load(project, trial_id))
+        if open_folder != folder and triallib.remove(folder):
+            trials.clear_left(project, trial_id, folder)
+    except (OSError, trials.TrialError, triallib.TrialRunError):
+        pass  # the folder stays listed; the failure that led here is raised
+
+
+def _print_run(trial, options):
+    opened = trial["open"]
+    task = trial["tasks"][opened["task"] - 1]
+    lines = [
+        "Task %d: %s (%s, attempt %d), %s Compass"
+        % (opened["task"], task["label"], opened["slot"], opened["attempt"],
+           opened["arm"]),
+        "Run folder: %s" % opened["folder"],
+    ]
+    if not _is_run_folder(opened["folder"]):
+        lines.append("The run folder is gone or incomplete: run `%s --drop`, "
+                     "then `%s`."
+                     % (_build_command("done", trial, options),
+                        _build_command("next", trial, options)))
+    lines += [
+        "===== prompt starts =====",
+        task["prompt"].rstrip("\n"),
+        "===== prompt ends =====",
+        "1. Open Claude Code in the run folder.",
+        "2. Give it the prompt, and take the recommended option at every "
+        "question it asks.",
+        "3. When the task is done, close the session and run `%s` from the "
+        "project's own folder." % _build_command("done", trial, options),
+    ]
+    print("\n".join(lines))
+
+
+def _end_run(project, trial, options):
+    import triallib
+    from compassapi import trials
+
+    opened = trial["open"]
+    if opened is None:
+        raise trials.TrialError("no run is open")
+    name = trials.run_name(opened)
+    folder = Path(opened["folder"])
+    out_dir = trials.folder(project, trial["id"])
+    if "--drop" in options:
+        line = "%s: dropped; its slot comes again." % name
+        if folder.is_dir() and not _is_run_folder(folder):
+            # Its changes cannot be saved as a patch, so it is not removed.
+            removed = True
+            line += " Its folder is incomplete and stays where it is."
+        else:
+            removed = triallib.discard(folder, opened["base"], out_dir, name)
+    else:
+        result = _finish_run(
+            trial, out_dir, name,
+            _build_command("done", trial, options) + " --drop")
+        removed = result["removed"]
+        line = _format_done(name, result)
+    # Listed before the run closes, so a closed run never loses its folder.
+    if not removed:
+        trials.leave(project, trial["id"], folder)
+    if "--drop" in options:
+        trials.drop_run(project, trial["id"])
+    else:
+        trials.record_run(project, trial["id"], result)
+    print(line)
+    if not removed:
+        print("The folder of %s is in use; a later action removes it, so make "
+              "no more changes in it." % name)
+
+
+def _is_run_folder(folder):
+    """Whether `folder` still holds the link to its worktree, which saving its
+    changes needs."""
+    return os.path.isfile(os.path.join(folder, ".git"))
+
+
+def _finish_run(trial, out_dir, name, drop_command):
+    """The result of the open run: the one kept from an earlier `done` that
+    could not record it, else what `triallib.finish` gives, kept at once. A
+    run folder that outlived a kept result has its changes saved again, as
+    `<name>-later.patch`, before it is removed."""
+    import triallib
+
+    opened = trial["open"]
+    folder = Path(opened["folder"])
+    kept = out_dir / (name + RESULT_SUFFIX)
+    try:
+        result = json.loads(kept.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        result = None
+    if isinstance(result, dict) and "arm_check" in result:
+        if _is_run_folder(folder):
+            result["removed"] = triallib.discard(
+                folder, opened["base"], out_dir, name + "-later")
+        return result
+    if not _is_run_folder(folder):
+        raise triallib.TrialRunError(
+            "the run folder is gone or incomplete: run %s" % drop_command)
+    result = triallib.finish(
+        folder, trial["tasks"][opened["task"] - 1]["test"], opened["base"],
+        out_dir, opened["arm"], name)
+    temporary = kept.with_name(kept.name + ".tmp")
+    try:
+        temporary.write_bytes(json.dumps(result).encode("utf-8"))
+        os.replace(temporary, kept)
+    except OSError:
+        pass  # `record_run`, which follows, then holds the only copy
+    return result
+
+
+def _has_passed(tests):
+    return tests["exit"] == 0 and not tests["timed_out"]
+
+
+def _format_done(name, result):
+    reading = result["reading"]
+    totals = reading["totals"]
+    tokens = sum(totals.get(key, 0) for key in (
+        "input", "output", "cache_read", "cache_write", "cache_write_1h"))
+    cost = None if reading.get("unpriced_models") else reading.get("cost_usd")
+    tests = result["tests"]
+    outcome = "pass" if _has_passed(tests) else "fail"
+    if tests["timed_out"]:
+        outcome += " (timed out)"
+    elif tests["passed"] is not None:
+        outcome += " (%d passed, %d failed)" % (tests["passed"],
+                                                tests["failed"])
+    check = result["arm_check"]
+    if check != "ok":
+        check = "failed: %s; the run is rejected and its slot comes again" % check
+    return "%s: %s tokens, %s, tests %s, arm check %s" % (
+        name, "{:,}".format(tokens), format_money(cost), outcome, check)
+
+
+def _show_trial(project, trial, options):
+    from compassapi import trials
+
+    data = trials.compare(trial)
+    if "--json" in options:
+        print(json.dumps(data))
+        return
+    text = format_trial(data)
+    sys.stdout.write(text)
+    if "--page" in options:
+        _show_page(data, text)
+
+
+def _format_change(percent, pattern):
+    return "not known yet" if percent is None else pattern.format(percent)
+
+
+def format_trial(data):
+    """The report of a trial: the dictionary of `trials.compare`."""
+    from compassapi import trials, usagepage
+
+    by_tokens = data["measure"] == trials.MEASURE_TOKENS
+    head = "Trial %s" % data["id"]
+    if data["label"]:
+        head += " (%s)" % data["label"]
+    head += ": %s, %d of %d runs done, %s" % (
+        format_count(data["tasks"], "task"), data["runs_done"],
+        data["runs_needed"],
+        "compared by tokens" if by_tokens else "cost at list price")
+    lines = [head]
+    for entry in data["per_task"]:
+        cells = []
+        for slot, _ in trials.SLOTS:
+            run = entry["runs"].get(slot)
+            if run is None:
+                cells.append("%s not run" % slot)
+                continue
+            figure = "{:,} tokens".format(run["tokens"]) if by_tokens \
+                else format_money(run["cost_usd"])
+            cells.append("%s %s %s" % (slot, figure,
+                                       "pass" if run["passed"] else "fail"))
+        lines.append("Task %d, %s: %s"
+                     % (entry["task"], entry["label"], ", ".join(cells)))
+    chance, change = data["chance"], data["change"]
+    lines.append("")
+    lines.append("Chance change: %s (with-2 against with-1); tasks whose test "
+                 "result differs between them: %d"
+                 % (_format_change(chance["percent"], "{:.1f}%"),
+                    chance["flips"]))
+    lines.append("Compass change: %s (with-1 against without-1); tasks that "
+                 "pass only with Compass: %d, only without it: %d"
+                 % (_format_change(change["percent"],
+                                   "{:+.1f}% " + data["measure"]),
+                    change["with_only"], change["without_only"]))
+    lines.append("Verdict on %s: %s" % (data["measure"],
+                                        data["verdicts"]["cost"]))
+    lines.append("Verdict on tests: %s" % data["verdicts"]["tests"])
+    lines.extend("Warning: " + warning for warning in data["warnings"])
+    lines.append("")
+    lines.extend((usagepage.TRIAL_CHANCE_NOTE, COST_NOTE))
+    return "\n".join(lines) + "\n"
+
+
 # ----- saved readings
 
 
@@ -674,7 +1113,6 @@ def format_figure(value, kind):
 def _grid(supers, rows):
     """Aligned lines: a first column of names, then pairs of old and new
     figures under the headings in `supers`."""
-    head1 = [""] + [t for title in supers for t in (title, "")]
     head2 = [""] + ["old", "new"] * len(supers)
     table = [head2] + rows
     widths = [max(len(row[i]) for row in table) for i in range(len(head2))]

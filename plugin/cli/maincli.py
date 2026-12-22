@@ -32,7 +32,7 @@ COMMAND_SPECS = [
     ("fix-frontmatter", "Add missing properties / core fields to artifacts (dry-run; --apply to write)."),
     ("with-tmp", "Run a command with a temp folder of the project, removed when it ends."),
     ("next-num", "Print the next local artifact number for a type."),
-    ("usage", "Report the per-command invocation record: run by judgment, run by an automatic step, and commands you have not run; `usage tokens` reports where your Claude Code tokens and cost went, by part of Compass."),
+    ("usage", "Report the per-command invocation record: run by judgment, run by an automatic step, and commands you have not run; `usage tokens` reports where your Claude Code tokens and cost went, by part of Compass; `usage trial` runs your own tasks with and without Compass and compares them."),
     ("graph", "orphans | hubs [--top N] | impact <name> [--depth N] - link-graph queries computed from the markdown at invocation, every answer naming its edges."),
     ("overlay", "List or re-apply local additions from .compass/meta/local/ onto shipped agents, rules, and skills (list-only; --apply to write)."),
     ("tree", "Render every artifact under every type dir and workstream folder with its summary, indented by depth - the whole vault at a glance, computed at invocation."),
