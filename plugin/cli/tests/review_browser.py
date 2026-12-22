@@ -343,6 +343,9 @@ class HeadlessBrowser:
         self.profile.mkdir(parents=True, exist_ok=True)
         command = [str(executable), "--headless=new", "--disable-gpu", "--no-first-run",
                    "--no-default-browser-check", "--window-size=1400,900", "--remote-debugging-port=0",
+                   # The sandboxed page frame stays in the tab's process, so one DevTools
+                   # connection reaches its document.
+                   "--disable-features=IsolateSandboxedIframes",
                    f"--user-data-dir={self.profile}", "about:blank"]
         options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         if sys.platform == "win32":
@@ -392,14 +395,30 @@ class HeadlessBrowser:
         """The JSON value of `expression`, run in the top page, or with `frame`
         in the shown document's page frame (`F` is that frame's window)."""
         if frame:
-            expression = ("(function(){var f=document.querySelector('[role=tabpanel]:not([hidden]) .stage iframe');"
-                          "if(!f||!f.contentWindow||!f.contentDocument)return null;var F=f.contentWindow;"
-                          "var D=f.contentDocument;return (" + expression + ");})()")
-        answer = self.link.call("Runtime.evaluate", {"expression": expression, "returnByValue": True,
-                                                     "awaitPromise": True})
+            answer = self.eval_in_frame(expression)
+        else:
+            answer = self.link.call("Runtime.evaluate", {"expression": expression, "returnByValue": True,
+                                                         "awaitPromise": True})
         if "exceptionDetails" in answer:
             raise RuntimeError(f"script failed: {answer['exceptionDetails']}")
         return answer.get("result", {}).get("value")
+
+    def eval_in_frame(self, expression):
+        """The DevTools answer to `expression` run inside the shown page frame.
+        The frame's origin is its own, so the bar's script cannot reach its
+        document; DevTools names the document and runs the function there."""
+        held = self.link.call("Runtime.evaluate", {"expression": SHOWN_FRAME})["result"]
+        if "objectId" not in held:
+            return {"result": {}}
+        node = self.link.call("DOM.describeNode", {"objectId": held["objectId"], "pierce": True})["node"]
+        if "contentDocument" not in node:
+            return {"result": {}}
+        inside = self.link.call("DOM.resolveNode",
+                                {"backendNodeId": node["contentDocument"]["backendNodeId"]})["object"]
+        return self.link.call("Runtime.callFunctionOn", {
+            "objectId": inside["objectId"], "returnByValue": True, "awaitPromise": True,
+            "functionDeclaration": "function(){var D=this;var F=D.defaultView;if(!F)return null;"
+                                   "return (" + expression + ");}"})
 
     def wait(self, expression, seconds=15, frame=False, what=None):
         """The first truthy value of `expression` within `seconds`."""

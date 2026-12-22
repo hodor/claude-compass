@@ -23,6 +23,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
 from tests.test_review import ids_ahead  # noqa: E402
 from tests.test_review_done import DoneProject  # noqa: E402
 from tests.test_review_notes import make_note  # noqa: E402
@@ -79,27 +80,18 @@ new Function(cfg.script)();
 })();
 """
 
-HOST_HARNESS = r"""
+HOST_HARNESS = PAGE_IN_BAR + r"""
 const cfg = JSON.parse(require("fs").readFileSync(0, "utf8"));
-const delivered = [];
-const sources = [];
-class EventSource {
-  constructor(url) { this.url = url; this.closed = false; sources.push(this); }
-  close() { this.closed = true; }
-}
-global.EventSource = EventSource;
-global.location = { pathname: "/r/abc/1/tok" };
-global.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
-global.document = {
-  getElementById(id) { return id === "compass-notes-state" ? { textContent: JSON.stringify(cfg.state) } : null; },
-  createElement() { return { setAttribute() {}, style: {}, remove() {} }; },
-  body: { appendChild() {} },
-};
-global.window = { CompassNotes: { boot(host) { host.listen((m) => delivered.push(m)); } } };
-new Function("window", "CompassNotes", "document", "location", "EventSource", "fetch", cfg.script)(
-  global.window, global.window.CompassNotes, global.document, global.location, EventSource, global.fetch);
-for (const frame of cfg.frames) sources[0] && sources[0].onmessage({ data: JSON.stringify(frame) });
-console.log(JSON.stringify({ sources: sources.length, closed: sources.length ? sources[0].closed : null, delivered }));
+const page = pageInBar({ host: cfg.script, relay: cfg.relay, state: cfg.state,
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }) });
+(async () => {
+  await settle();
+  const sources = page.sources;
+  for (const frame of cfg.frames) sources[0] && sources[0].onmessage({ data: JSON.stringify(frame) });
+  await settle();
+  console.log(JSON.stringify({ sources: sources.length, closed: sources.length ? sources[0].closed : null,
+    delivered: page.delivered }));
+})();
 """
 
 
@@ -202,7 +194,8 @@ class PageScripts(unittest.TestCase):
         }
         for name, (state, frames, sources, closed, delivered) in rows.items():
             with self.subTest(name):
-                got = run_node(HOST_HARNESS, {"script": script, "state": state, "frames": frames})
+                got = run_node(HOST_HARNESS, {"script": script, "relay": web_module().RELAY_SCRIPT,
+                                              "state": state, "frames": frames})
                 self.assertEqual((got["sources"], got["closed"], got["delivered"]), (sources, closed, delivered), got)
 
 

@@ -70,6 +70,10 @@ class FakePage:
             if status != 200:
                 return
             move = json.loads(body)["move"]
+            if move is not None:
+                # The move names the `go` route of the page's review; the bar it leads to is kept.
+                status, headers, _ = http_request(self.project.service.port, "GET", move)
+                move = headers["location"] if status == 303 else f"{status} {move}"
             self.answers.append(move)
             if move is not None and self.after_move == "vanish":
                 return
@@ -437,6 +441,13 @@ class PageScript(WebProject):
         got = self.run_follow({"unsaved": False, "step": 20000, "rounds": 2, "answers": [{"body": {"move": None}}]})
         self.assertEqual(got["log"][0]["urls"], 2)
         self.assertEqual(got["log"][0]["delays"], [])
+
+    def test_a_move_through_the_go_route_is_followed(self):
+        """Adversarial where: the script takes only a bar's own address, so no
+        page follows a move."""
+        address = f"/r/abc/{'0' * 64}?go=20260101T000000-aaaaaa"
+        got = self.run_follow({"unsaved": False, "rounds": 1, "answers": [{"body": {"move": address}}]})
+        self.assertEqual(got["log"][0]["replaced"], [address])
 
     def test_an_address_that_is_not_a_review_bar_is_not_followed(self):
         """Adversarial where: the page moves to whatever address the answer

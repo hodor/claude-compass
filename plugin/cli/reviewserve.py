@@ -36,6 +36,13 @@ same for every document of the review. `<vault>/tmp/review/serve.lock` is held
 while a start decides whether a service already runs and binds a port, so
 concurrent starts leave one service.
 
+A page holds what an agent wrote and runs its scripts, so it is served with
+`Content-Security-Policy: sandbox` (`web.PAGE_SANDBOX`, never
+`allow-same-origin`): its origin is its own, and the Origin check refuses every
+post it makes. The review bar makes the note layer's calls for it
+(`web.RELAY_SCRIPT`), hearing a frame only when its message carries the key
+`make_channel_key` gave the bar and the page.
+
 Routes (`<i>` is the 0-based position of a listed `.html` document):
 
     GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
@@ -70,10 +77,16 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        boots from the saved state, the words
                                        typed in a note or an answer included.
     GET  /r/<id>/<token>/waiting?after=<n>
-                                       `{"items": [[<bar address>, <title>]],
-                                       "count"}`: the reviews waiting on the
-                                       human after the first `<n>`, and how many
-                                       wait
+                                       `{"items": [[<id>, <title>]], "count"}`:
+                                       the reviews waiting on the human after the
+                                       first `<n>`, and how many wait
+    GET  /r/<id>/<token>?go=<other>    303 to the bar of `<other>`, an open
+                                       review or the next version of `<id>`; any
+                                       other `<other>` is answered with a 303 back
+                                       to the bar of `<id>`. Every
+                                       link and move from one bar to another
+                                       takes this route, so a bar holds no token
+                                       but its own.
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -145,24 +158,31 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        an ETag (304 on If-None-Match),
                                        `Cache-Control: no-cache` and one byte range
                                        (206, or 416 past the end). Everything else
-                                       is 404. A script in the served
+                                       is 404, save that a navigation to
+                                       `files/` itself is answered 303 to the
+                                       page, which keeps its fragment. A font or
+                                       a `.json` file says
+                                       `Access-Control-Allow-Origin: null`, for
+                                       the page's own origin. A script in the served
                                        page adds a `<base href>` naming this
                                        route, so its relative addresses reach
                                        it; a page that sets a `<base href>` of
                                        its own keeps it.
-    GET  /ping                         `{"service", "proof"}`, the proof being a
-                                       token only a holder of the secret can make.
+    GET  /ping[?nonce=<n>]             `{"service"}`, and with a nonce of 16 to
+                                       128 letters and digits `"proof"`, the
+                                       `ping_proof` of it, which only a holder of
+                                       the secret can make.
     GET  /r/<id>/<token>/live?page=<page id>[&seen=<version>&at=<mark>]
                                        the request a review bar keeps open while its
                                        page is shown (`<page id>` is 8 to 40 letters
                                        and digits the page made up). It is answered
-                                       when there is news: `{"move": <address of a
-                                       bar>}` when a move is waiting for that page;
+                                       when there is news: `{"move": <`go` address of
+                                       a bar>}` when a move is waiting for that page;
                                        `{"move": null, "changed": <mark>}` when the
                                        bar's state differs from the mark `at` it was
                                        drawn with; `{"move": null, "waiting":
-                                       {"seen", "reset", "add": [[<bar address>,
-                                       <title>]], "remove": [<bar address>]}}` when
+                                       {"seen", "reset", "add": [[<id>, <title>]],
+                                       "remove": [<id>]}}` when
                                        the other reviews waiting on the human differ
                                        from version `seen` of that list. A page whose
                                        request is open, or ended within
@@ -173,8 +193,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        opened. A live page whose review is closed or
                                        lists a document the new review lists (for a
                                        page to read, see `Service.leaves_for`) is given
-                                       the new bar's address in the answer to its
-                                       `live` request, once. Answered `{"moved": <pages
+                                       its own `go` address of the new review in the
+                                       answer to its `live` request, once. Answered `{"moved": <pages
                                        that took the address within
                                        `MOVE_WAIT_SECONDS`>, "here": <live pages
                                        already showing the review>}`.
@@ -203,6 +223,7 @@ character with the words "To read: nothing to answer", and its bar is the read-o
 `review_surfaces.web`. Every write to it (a verdict, Finish review, a note message, a record
 save) is answered 409 and writes nothing.
 
+A token opens only an address whose review name has the shape of an id.
 A request whose Host is not this service's address (`127.0.0.1:<port>` or
 `localhost:<port>`), a POST whose Origin is not this service's origin (the
 same two names over `http://`), and a missing or wrong token are answered 403. A closed
@@ -214,9 +235,12 @@ a number 400. A verdict or open body that is not a JSON object of its own keys,
 names a document that is not a whole number, or gives a verdict that is not
 `approved` or `changes` is answered 400, and a `changes` with no note too; a
 position past the last document is answered 404. Every answer carries
-`Referrer-Policy: no-referrer`, `Cache-Control: no-store` (`no-cache` for a page's
-file) and none carries a
-CORS header.
+`Referrer-Policy: no-referrer` (the addresses hold tokens) and
+`X-Content-Type-Options: nosniff`, every answer `Cache-Control: no-store` (a
+`/static` file is kept by the browser, a page's file is `no-cache`), and only a
+page's font or data file a CORS header. A bar and a page are framed by the service's own pages alone
+(`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options:
+SAMEORIGIN`).
 
 A service started by the command line watches the folders of its own code files
 (`list_code_files`) and, once one of them differs from what it loaded, no ordinary request is
@@ -326,21 +350,23 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _PAGE = re.compile(r"[A-Za-z0-9]{8,40}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
+_NONCE = re.compile(r"[A-Za-z0-9]{16,128}")
+CROSS_ORIGIN_READS = (".json", ".woff2")
 
 HOST_SCRIPT = r"""
 (function () {
   if (!window.CompassNotes) return;
-  var base = location.pathname.replace(/\/+$/, "");
+  // The page runs in an origin of its own and calls nothing on the service: the review bar around it
+  // hears its messages, makes the calls and hands back what they answer.
+  var bar = window.parent && window.parent !== window ? window.parent : null;
   var listeners = [];
   var draftRev = 0;
-  var turn = Promise.resolve();
-  var unsaved = false;
   var notice = null;
-  function showNotice(show) {
+  function showNotice(show, words) {
     if (show && !notice) {
       notice = document.createElement("div");
       notice.setAttribute("role", "alert");
-      notice.textContent = "not saved: run compass review --serve";
+      notice.textContent = words || "not saved: run compass review --serve";
       notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
         "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
       document.body.appendChild(notice);
@@ -352,22 +378,51 @@ HOST_SCRIPT = r"""
   function deliver(message) {
     for (var i = 0; i < listeners.length; i++) listeners[i](message);
   }
-  function lost(status) {
-    return status >= 500 || status === 403 || status === 404 || status === 410;
+  var state = {};
+  try {
+    state = JSON.parse(document.getElementById("compass-notes-state").textContent) || {};
+  } catch (e) {
+    state = {};
+  }
+  var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
+  var channel = typeof state.channel === "string" ? state.channel : "";
+  var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  // A message posted to a bar that does not listen yet is lost, so what the layer posts waits here
+  // until the bar says it relays. A bar that never says so fails the sends and shows the notice.
+  var relayed = false;
+  var held = [];
+  function tellBar(message) {
+    if (bar) bar.postMessage(message, "*");
+  }
+  function failSend(message, error) {
+    if (message && message.type === "send") deliver({ type: "send-failed", n: message.n, error: error });
+  }
+  function relayBegan() {
+    relayed = true;
+    showNotice(false);
+    held.splice(0).forEach(tellBar);
+  }
+  function giveUp() {
+    if (relayed) return;
+    showNotice(true, "not saved: reload this tab");
+    held = held.filter(function (waiting) {
+      failSend(waiting.message, "the review bar does not answer");
+      return waiting.message.type !== "send";
+    });
+  }
+  function announce() {
+    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
+      finished: state.finished === true });
   }
   var host = {
     post: function (message) {
       if (message && message.type === "tour-hand") {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: "compass-tour", document: message.position, order: message.order }, "*");
-        }
+        tellBar({ type: "compass-tour", document: message.position, order: message.order });
         return;
       }
       if (message && message.type === "questions") {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: "compass-questions", total: message.total, open: message.open,
-            ids: message.ids, first: message.first }, "*");
-        }
+        tellBar({ type: "compass-questions", total: message.total, open: message.open,
+          ids: message.ids, first: message.first });
         return;
       }
       var body = message;
@@ -376,59 +431,24 @@ HOST_SCRIPT = r"""
         draftRev += 1;
         body = Object.assign({}, message, { rev: draftRev });
       }
-      turn = turn.then(function () {
-        return fetch(base + "/message", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          cache: "no-store",
-          referrerPolicy: "no-referrer"
-        }).then(function (response) {
-          showNotice(lost(response.status));
-          unsaved = !response.ok;
-          if (!response.ok && message && message.type === "send") {
-            return response.json().catch(function () { return null; }).then(function (refusal) {
-              sendFailed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
-              return null;
-            });
-          }
-          if (response.ok && message && message.type === "send") deliver({ type: "send-saved", n: message.n });
-          return response.ok ? response.json() : null;
-        }).then(function (answer) {
-          if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer" || message.type === "widget")) deliver(answer);
-        });
-      }).catch(function () {
-        unsaved = true;
+      if (!bar) {
         showNotice(true);
-        if (message && message.type === "send") sendFailed("the review service did not answer");
-      });
-      function sendFailed(error) {
-        deliver({ type: "send-failed", n: message.n, error: error });
+        failSend(message, "the page is outside its review bar");
+        return;
       }
+      // The message crosses as its JSON text would read, the form the service takes.
+      var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
+      if (relayed) tellBar(carried); else held.push(carried);
     },
     listen: function (handler) {
       listeners.push(handler);
     }
   };
-  var served = "";
-  try {
-    served = JSON.parse(document.getElementById("compass-notes-state").textContent).page || "";
-  } catch (e) {
-    served = "";
-  }
-  if (!/^[0-9a-f]{64}$/.test(served)) served = "";
   CompassNotes.boot(host);
-  if (window.parent && window.parent !== window) window.addEventListener("message", function (event) {
-    var data = event.data;
-    if (event.source !== window.parent || !data) return;
-    if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
-    else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
-    else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
-  });
+  if (!bar) return;
   // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
-  // the bar does not answer, or one with no bar, reloads itself.
+  // the bar does not answer reloads itself.
   function reloadPage() {
-    if (!window.parent || window.parent === window) { location.reload(); return; }
     var answered = false;
     window.addEventListener("message", function (event) {
       if (event.source === window.parent && event.data && event.data.type === "compass-reload-ack") answered = true;
@@ -436,50 +456,24 @@ HOST_SCRIPT = r"""
     window.parent.postMessage({ type: "compass-reload" }, "*");
     setTimeout(function () { if (!answered) location.reload(); }, 500);
   }
-  var closed = false;
-  try {
-    closed = JSON.parse(document.getElementById("compass-notes-state").textContent).finished === true;
-  } catch (e) {
-    closed = false;
-  }
-  if (closed) return;
-  var source = new EventSource(base + "/events" + (served ? "?page=" + served : ""));
-  function reloadWhenSaved() {
-    var waited = turn;
-    waited.then(function () {
-      if (turn !== waited) reloadWhenSaved();
-      else if (!unsaved) {
-        deliver({ type: "page", state: "reloading" });
-        reloadPage();
-      }
-    });
-  }
-  var streamLost = false;
-  source.onopen = function () {
-    showNotice(false);
-    if (streamLost) deliver({ type: "connection", state: "connected" });
-    streamLost = false;
-  };
-  source.onerror = function () {
-    showNotice(true);
-    if (!streamLost) deliver({ type: "connection", state: "reconnecting" });
-    streamLost = true;
-  };
-  source.onmessage = function (event) {
-    try {
-      var message = JSON.parse(event.data);
-      if (message && message.type === "page-changed") {
-        source.close();
-        deliver({ type: "page", state: "stale" });
-        reloadWhenSaved();
-        return;
-      }
-      if (message && typeof message === "object") deliver(message);
-      if (message && message.type === "finished") source.close();
-    } catch (e) {
-      /* a frame that is not JSON carries nothing for the layer */
-    }
-  };
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (event.source !== window.parent || !data || typeof data.type !== "string") return;
+    if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
+    else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
+    else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
+    else if (data.type === "compass-hello") announce();
+    else if (data.type === "compass-relay") relayBegan();
+    else if (data.type === "compass-notice") showNotice(data.show === true);
+    else if (data.type === "compass-reload-now") {
+      deliver({ type: "page", state: "reloading" });
+      reloadPage();
+    } else if (data.type === "page-changed") deliver({ type: "page", state: "stale" });
+    else if (data.type.indexOf("compass-") !== 0) deliver(data);
+  });
+  window.addEventListener("pagehide", function () { tellBar({ type: "compass-bye", channel: channel }); });
+  announce();
+  setTimeout(giveUp, 5000);
 })();
 """
 
@@ -489,10 +483,20 @@ def token_for(secret, review_id):
     return hmac.new(secret.encode("utf-8"), review_id.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def ping_proof(secret):
-    """What a service answers `/ping` with: an HMAC of the secret over a message
-    holding a NUL, which no review id can hold, so it is never a review token."""
-    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review", hashlib.sha256).hexdigest()
+def ping_proof(secret, nonce):
+    """What a service answers `/ping?nonce=<nonce>` with: an HMAC of the secret
+    over a message holding the caller's nonce, so a recorded proof answers no
+    later probe. The message holds a NUL, which no review id can hold, so it is
+    never a review token."""
+    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review\x00" + nonce.encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
+def make_channel_key(secret, review_id, index):
+    """The key the bar's frame of page `index` and the page served in it share:
+    the bar hears a frame's message only when it carries this key, so a frame
+    taken to another address is not heard."""
+    return token_for(secret, f"channel\x00{review_id}\x00{index}")
 
 
 def info_path(compass_vault):
@@ -1049,11 +1053,12 @@ class Body:
 
 def response_head(status, headers, cache="no-store"):
     """The status line and headers of an answer. Every answer forbids sending
-    its address on, and storing it unless `cache` says otherwise."""
+    its address on and reading it as another type than it names, and storing it
+    unless `cache` says otherwise."""
     lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
              f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
-             *(f"{name}: {value}" for name, value in headers),
-             f"Cache-Control: {cache}", "Referrer-Policy: no-referrer"]
+             *(f"{name}: {value}" for name, value in headers if name != "X-Content-Type-Options"),
+             f"Cache-Control: {cache}", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -1108,10 +1113,22 @@ class Handler:
         self.headers = request.headers
         self.rfile = Body(request.body, request.timed_out)
 
-    def answer(self, status, body, content_type="application/json"):
+    def answer(self, status, body, content_type="application/json", headers=()):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         self.connection.write(response_head(status, [("Content-Type", content_type),
-                                                     ("Content-Length", len(data))]) + data)
+                                                     ("Content-Length", len(data)), *headers]) + data)
+
+    def answer_html(self, html, policy=()):
+        """Answer a bar or a page, which the service's own pages alone may
+        frame. `policy` holds further Content-Security-Policy directives."""
+        directives = "; ".join((*policy, "frame-ancestors 'self'"))
+        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
+                    [("Content-Security-Policy", directives), ("X-Frame-Options", "SAMEORIGIN")])
+
+    def answer_page(self, html):
+        """Answer a review's page. It holds what an agent wrote and runs its
+        scripts, so it gets an origin of its own however it is opened."""
+        self.answer_html(html, [f"sandbox {web.PAGE_SANDBOX}"])
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -1187,7 +1204,7 @@ class Handler:
         if path.startswith("/static/") and verb == "GET":
             return self.serve_asset(service, path[len("/static/"):])
         if path == "/ping" and verb == "GET":
-            return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
+            return self.take_ping(service)
         if path == "/stop" and verb == "POST":
             return self.stop_service()
         if path == "/command" and verb == "POST":
@@ -1204,9 +1221,7 @@ class Handler:
             return self.dispatch_bar(verb, service, rest)
         if len(rest) < 3:
             raise Refusal(403, "a page address carries its token")
-        review_id = unquote(rest[0])
-        if not hmac.compare_digest(rest[2].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
-            raise Refusal(403, "the token does not open this review")
+        review_id = self.check_token(service, rest[0], rest[2])
         if verb == "GET" and len(rest) > 4 and rest[3] == "files":
             return self.serve_file(service, review_id, rest[1], rest[4:])
         tail = rest[3] if len(rest) == 4 else ("" if len(rest) == 3 else None)
@@ -1223,10 +1238,11 @@ class Handler:
     def dispatch_bar(self, verb, service, rest):
         """The review bar and the routes behind its buttons: `rest` is the id,
         the token and, for a button, its name."""
-        review_id = unquote(rest[0])
-        if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
-            raise Refusal(403, "the token does not open this review")
+        review_id = self.check_token(service, rest[0], rest[1])
         tail = rest[2] if len(rest) == 3 else ""
+        target = parse_qs(urlsplit(self.path).query).get("go")
+        if target and (verb, tail) == ("GET", ""):
+            return self.take_go(service, review_id, target[0])
         if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("GET", "waiting"),
                                 ("POST", "verdict"), ("POST", "open"), ("POST", "done"), ("POST", "close"),
                                 ("POST", "record")):
@@ -1249,6 +1265,33 @@ class Handler:
         if tail == "close":
             return self.take_close(service, request_path, request)
         return self.open_record(service, request)
+
+    def check_token(self, service, name, token):
+        """The review id the address names, when `token` opens it. Only a name of
+        the shape of an id has a token: the secret also signs messages that hold
+        a NUL, which anyone can ask `/ping` for."""
+        review_id = unquote(name)
+        if not _ID.fullmatch(review_id) or not hmac.compare_digest(
+                token.encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
+            raise Refusal(403, "the token does not open this review")
+        return review_id
+
+    def take_ping(self, service):
+        nonces = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("nonce")
+        body = {"service": SERVICE_NAME}
+        if nonces is not None:
+            if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
+                raise Refusal(400, "a nonce is 16 to 128 letters and digits")
+            body["proof"] = ping_proof(service.secret, nonces[0])
+        self.answer(200, body)
+
+    def take_go(self, service, review_id, target):
+        """Send the holder of one review's token on to the bar of another, so a
+        list of reviews names them and holds none of their tokens. A link to a
+        review it does not lead to brings the holder back to their own bar."""
+        if not _ID.fullmatch(target) or not service.leads_to(review_id, target):
+            target = review_id
+        self.answer(303, b"", "text/plain", [("Location", service.bar_address(target))])
 
     def document_index(self, request, text):
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -1329,8 +1372,7 @@ class Handler:
             raise Refusal(400, "after is how many reviews the list holds")
         service.catch_up()
         found, total = service.index().read_waiting_page(review_id, int(after), web.WAITING_SHOWN)
-        self.answer(200, {"items": [[service.bar_address(rid), title] for rid, title in found if _ID.fullmatch(rid)],
-                          "count": total})
+        self.answer(200, {"items": [[rid, title] for rid, title in found if _ID.fullmatch(rid)], "count": total})
 
     def take_live(self, service, review_id):
         """Hold the page's request open until there is news for it."""
@@ -1349,6 +1391,11 @@ class Handler:
         """A file beside the page at position `index_text`, streamed from disk."""
         _, request = service.open_review(review_id, read_only=True)
         index = self.document_index(request, index_text)
+        # A script that sends the page to a fragment (`location.href = "#x"`) resolves it under the
+        # page's <base>, this route with no file. The browser carries the fragment to the page.
+        if relative == [""] and self.headers.get("Sec-Fetch-Mode") == "navigate":
+            page = f"/r/{review_id}/{index}/{token_for(service.secret, review_id)}"
+            return self.answer(303, b"", "text/plain", [("Location", page)])
         located = reviewlib.locate(service.vault, request)
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
@@ -1359,6 +1406,10 @@ class Handler:
             status, headers, source = reviewfiles.answer(target, self.headers)
         except OSError:
             raise Refusal(404, "not found")
+        # The page's origin is its own, and it reads a font or fetched data only when the answer
+        # names that origin. A picture, a video and a style need no such header.
+        if target.suffix.lower() in CROSS_ORIGIN_READS:
+            headers = [*headers, ("Access-Control-Allow-Origin", "null")]
         head = response_head(status, headers, "no-cache")
         if source is None:
             self.connection.write(head)
@@ -1384,10 +1435,10 @@ class Handler:
         shown = reviewfiles.with_base(page_text, mask_inert(page_text))
         if reviewlib.is_read_only(request):
             reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
-            return self.answer(200, build_read_only_page(shown, reading).encode("utf-8"),
-                               "text/html; charset=utf-8")
+            return self.answer_page(build_read_only_page(shown, reading))
         state, text, body = service.state_of(request_path, index)
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
+        state["channel"] = make_channel_key(service.secret, review_id, index)
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
         if isinstance(shown_on, str) and shown_on != state["page"] and state["seen_round"] >= 1:
             state["seen_round"] -= 1
@@ -1402,7 +1453,7 @@ class Handler:
         if not closed:
             with contextlib.suppress(OSError):
                 claim_review(request_path)
-        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        self.answer_page(html)
 
     def serve_bar(self, service, review_id, token, request_path, request):
         index = service.index()
@@ -1412,7 +1463,7 @@ class Handler:
         with index.reading(review_id):
             self.draw_bar(service, review_id, token, request_path, request, {"seen": seen, "at": mark})
 
-    def build_stalled_line(self, service, request_path):
+    def build_stalled_line(self, service, review_id, request_path):
         """What the bar's top line says when the review waits on the human
         rather than on Compass, or None."""
         shown = reviewlib.read_shown_status(request_path)
@@ -1422,7 +1473,7 @@ class Handler:
         state = "stopped" if shown["state"] == "session_gone" else shown["state"]
         other = shown.get("waiting_on")
         return {"state": state, "words": words,
-                "url": service.bar_address(other) if other and _ID.fullmatch(other) else None}
+                "url": service.build_go_address(review_id, other) if other and _ID.fullmatch(other) else None}
 
     def draw_bar(self, service, review_id, token, request_path, request, push):
         located = reviewlib.locate(service.vault, request)
@@ -1436,7 +1487,9 @@ class Handler:
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
-                           "rel": rel, "open_questions": asked.get(index, [])})
+                           "rel": rel, "open_questions": asked.get(index, []),
+                           "channel": (make_channel_key(service.secret, review_id, index)
+                                       if page and not read_only else None)})
         closed = reviewlib.has_ended(request_path, request)
         if not closed and not read_only:
             with contextlib.suppress(OSError):
@@ -1444,20 +1497,20 @@ class Handler:
         working = not closed and reviewlib.compass_works(request_path)
         answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
-        stalled = self.build_stalled_line(service, request_path)
+        stalled = self.build_stalled_line(service, review_id, request_path)
         following = None
         if closed:
             following = reviewlib.next_version(request_path, request)
             if following is not None and following["id"] is not None:
-                following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
+                following = {"url": service.build_go_address(review_id, following["id"])}
         newest, total = service.index().read_waiting_page(review_id, 0, web.WAITING_SHOWN)
-        waiting = [{"title": title, "url": service.bar_address(other)}
+        waiting = [{"title": title, "url": service.build_go_address(review_id, other)}
                    for other, title in newest if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push, waiting_count=total, read_only=read_only,
                            stalled=stalled, asset=service.keep_asset)
-        self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
+        self.answer_html(bar)
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
         """The JSON object in the body, holding no key outside `keys` (and,
@@ -1960,7 +2013,7 @@ class LiveRequest(Held):
             return
         move = self.service.beat(self.page_id, self.review_id)
         if move is not None:
-            return self.send({"move": move})
+            return self.send({"move": self.service.build_go_address(self.review_id, move.rsplit("/", 2)[1])})
         if self.seen is not None:
             news = self.service.waiting_news(self.review_id, self.seen)
             if news is not None:
@@ -2210,6 +2263,26 @@ class Service:
     def bar_address(self, review_id):
         return f"/r/{review_id}/{token_for(self.secret, review_id)}"
 
+    def build_go_address(self, review_id, target):
+        """The address by which the bar of `review_id` leads to the bar of
+        `target`, holding the token of `review_id` alone."""
+        return f"{self.bar_address(review_id)}?go={target}"
+
+    def leads_to(self, review_id, target):
+        """Whether the bar of `review_id` may send its holder to the bar of
+        `target`: an open review, or the next version of `review_id`."""
+        directory = reviewlib.review_dir(self.vault)
+        path = directory / f"{target}.request.json"
+        request = reviewlib.read_json(path)
+        if request is None:
+            return False
+        if not reviewlib.has_ended(path, request):
+            return True
+        own_path = directory / f"{review_id}.request.json"
+        own = reviewlib.read_json(own_path)
+        following = None if own is None else reviewlib.next_version(own_path, own)
+        return following is not None and following["id"] == target
+
     def bar_mark(self, review_id):
         """A short digest of what the bar of `review_id` shows of its review."""
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
@@ -2248,8 +2321,8 @@ class Service:
                 "add": added, "remove": removed}
 
     def find_waiting_change(self, seen, except_id=None):
-        """`(added [[bar address, title]], removed [bar address], reset, ids
-        named)` of the waiting list since version `seen`, or None when it stands.
+        """`(added [[id, title]], removed [id], reset, ids named)` of the waiting
+        list since version `seen`, or None when it stands.
         With `reset`, `added` is the start of the whole list: so is a change of
         more reviews than a bar shows. A review that leaves, or joins below the
         newest, sends that start in `added` too, so a bar holds the newest in
@@ -2269,8 +2342,8 @@ class Service:
             if removed or joined != newest[:len(joined)]:
                 added = newest + [pair for pair in joined if pair not in newest]
         named = {rid for rid, _ in added} | set(removed)
-        added = [[self.bar_address(rid), title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
-        removed = [self.bar_address(rid) for rid in removed if rid != except_id]
+        added = [[rid, title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
+        removed = [rid for rid in removed if rid != except_id]
         if not (added or removed or reset):
             return None
         return added, removed, reset, named
@@ -3075,16 +3148,17 @@ def probe_service(info):
     """Whether the service `info` names answers and proves it holds the secret."""
     import http.client
 
+    nonce = secrets.token_hex(32)
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
     try:
-        connection.request("GET", "/ping")
+        connection.request("GET", f"/ping?nonce={nonce}")
         response = connection.getresponse()
         body = json.loads(response.read())
     except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
         connection.close()
-    proof = ping_proof(info["secret"])
+    proof = ping_proof(info["secret"], nonce)
     return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
                                                                               proof.encode("utf-8")))

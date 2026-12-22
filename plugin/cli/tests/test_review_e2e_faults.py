@@ -326,25 +326,25 @@ def test_a_send_printed_with_no_marker_written_is_not_printed_again_unmarked(ses
 
 
 @mark_known_fault("lost answer: the page treats a send whose answer was lost as not sent and writes a second send of "
-             "the same notes when the human presses Send again (reviewserve.py:285-291 send catch, "
+             "the same notes when the human presses Send again (web.py RELAY_SCRIPT send catch, "
              "reviewlib.py:2285 write_send)")
 def test_a_send_whose_answer_was_lost_is_not_sent_twice_when_sent_again(session):
     """Adversarial where: the service saved the send and the page never got the
     answer, so the page says "Not sent" for a send the files hold, and the
     second press writes a second send of the same notes."""
     session.open_bar()
-    session.frame_eval("(function(){var real=F.fetch;F.__realFetch=real;F.fetch=function(url,init){"
-                       "var body=init&&init.body?JSON.parse(init.body):null;"
-                       "if(body&&body.type==='send'&&!F.__letSend){return real.call(F,url,init).then(function(){"
-                       "return Promise.reject(new TypeError('Failed to fetch'));});}return real.call(F,url,init);};"
-                       "return true;})()")
+    session.browser.eval("(function(){var real=window.fetch;window.fetch=function(url,init){"
+                         "var body=init&&init.body?JSON.parse(init.body):null;"
+                         "if(body&&body.type==='send'&&!window.__letSend){return real.call(window,url,init).then(function(){"
+                         "return Promise.reject(new TypeError('Failed to fetch'));});}return real.call(window,url,init);};"
+                         "return true;})()")
     session.draw_note("pic-overview", WORDS)
     session.send()
     wait_for(lambda: "not sent" in read_page_state(session)["hint"].lower(), 10, "the page's word on the lost answer")
     said = read_page_state(session)
     held = session.list_send_files()
     assert len(held) == 1, held
-    session.frame_eval("(F.__letSend = true)")
+    session.browser.eval("(window.__letSend = true)")
     wait_for(lambda: not read_page_state(session)["send_off"], 10, "Send turned back on")
     session.send()
     time.sleep(2)
