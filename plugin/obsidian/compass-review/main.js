@@ -2004,7 +2004,13 @@ function unescapeAttribute(value) {
     .replace(/&amp;/g, "&");
 }
 
-// Answer id -> { about: the fieldset's `data-about`, choices: its radio values }.
+// Whether a choice word is Other, which every question offers and only its text explains.
+function isOtherChoice(word) {
+  return typeof word === "string" && word.trim().toLowerCase() === "other";
+}
+
+// Answer id -> { about: the fieldset's `data-about`, choices: its radio values, and `other` for a
+// question, the answer of a marked guess being named `<card id>.g<number>` }.
 function pageAnswerFields(pageText) {
   const fields = new Map();
   for (const tag of pageText.matchAll(/<fieldset\b[^>]*>/gi)) {
@@ -2019,16 +2025,19 @@ function pageAnswerFields(pageText) {
       const value = /\bvalue="([^"]*)"/.exec(input[0]);
       if (/\btype="radio"/i.test(input[0]) && value) choices.push(unescapeAttribute(value[1]));
     }
-    fields.set(unescapeAttribute(id[1]), { about: words ? unescapeAttribute(words[1]) : "", choices });
+    const answerId = unescapeAttribute(id[1]);
+    if (!/\.g\d+$/.test(answerId) && !choices.includes("other")) choices.push("other");
+    fields.set(answerId, { about: words ? unescapeAttribute(words[1]) : "", choices });
   }
   return fields;
 }
 
-// Whether a stored answer holds a choice or a text.
+// Whether a stored answer holds a choice or a text; Other holds one only with its text.
 function answerGiven(answer) {
   if (!isPlain(answer)) return false;
-  return (typeof answer.choice === "string" && answer.choice.trim() !== "" && answer.choice !== "-") ||
-    (typeof answer.text === "string" && answer.text.trim() !== "");
+  const written = typeof answer.text === "string" && answer.text.trim() !== "";
+  if (isOtherChoice(answer.choice)) return written;
+  return (typeof answer.choice === "string" && answer.choice.trim() !== "" && answer.choice !== "-") || written;
 }
 
 // The ids of the questions of a page that `answers` (a notes file's `answers`) leaves without an answer, in page order.

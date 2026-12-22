@@ -11297,3 +11297,21 @@ test("page questions: Approve all leaves a row with an open question out", async
   const approved = sent.flatMap((s) => (s.files || []).map((e) => e.file));
   assert.deepEqual(approved, [PG_REC]);
 });
+
+// Adversarial where: a page's Other is refused because its radios do not list it, an Other with no
+// explanation lets the page be approved, or a marked guess takes the question's rule.
+test("page questions: Other is stored for a question and holds Approve until it is explained", async () => {
+  const other = (text) => ({ q1: { choice: "other", text, about: "first", at: pgAt(1) }, ...pgAnswered("q2") });
+  const unexplained = await pgOpen(pgSeed(pgBody([pgNote("n1")], { answers: other("  ") })), { page: PG_ASKED });
+  assert.equal(pgRowButton(unexplained.app, 1, "approved").disabled, true);
+  assert.equal(pgOpenText(unexplained.app).startsWith("Answer the 1 open question first."), true);
+  const explained = await pgOpen(pgSeed(pgBody([pgNote("n1")], { answers: other("on Fridays") })), { page: PG_ASKED });
+  assert.equal(pgRowButton(explained.app, 1, "approved").disabled, false);
+
+  const r = await pgOpen({}, { page: PG_ASKED });
+  await pgFromFrame(r.frame, { type: "answer", id: "q1", choice: "other", text: "a third way", rev: 4 });
+  await sleep();
+  const stored = [...r.app.store.values()].map(String).filter((v) => v.includes('"a third way"'));
+  assert.equal(stored.length, 1, "the notes file holds the answer");
+  assert.equal(JSON.parse(stored[0]).answers.q1.choice, "other");
+});
