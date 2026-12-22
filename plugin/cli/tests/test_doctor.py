@@ -2577,8 +2577,7 @@ class ResearchKeysRowTests(unittest.TestCase):
         os.environ[OPENALEX_ENV] = KEY_SENTINEL_A
         _, row, _ = self.read_row()
         self.assertEqual(row["status"], "WARN")
-        missing_text = row["detail"].split(";")[0]
-        self.assertIn(SCHOLAR_ENV, missing_text)
+        self.assertEqual(row["detail"], f"{SCHOLAR_ENV} missing")
         self.assertNotIn(OPENALEX_ENV, row["fix"])
         self.assertNotIn(OPENALEX_PAGE, row["fix"])
 
@@ -2603,6 +2602,7 @@ class ResearchKeysRowTests(unittest.TestCase):
         _, row, out = self.read_row()
         self.assertEqual(row["status"], "WARN")
         self.assertIn(OPENALEX_ENV, row["detail"])
+        self.assertIn("correct", row["fix"])
         self.assertNotIn(KEY_SENTINEL_A, out)
         self.assertNotIn(KEY_SENTINEL_B, out)
 
@@ -2614,8 +2614,8 @@ class ResearchKeysRowTests(unittest.TestCase):
         self.assertIn(OPENALEX_PAGE, fixes)
         self.assertNotIn(KEY_SENTINEL_B, table)
 
-    def test_a_catalog_without_key_entries_still_yields_one_row(self):
+    def test_a_catalog_without_key_entries_reads_ok_in_one_row(self):
         with mock.patch("sourceslib.load_sources", return_value={"sources": []}):
             code, row, _ = self.read_row()
-        self.assertNotEqual(row["status"], "FAIL")
+        self.assertEqual(row["status"], "OK")
         self.assertEqual(code, 0)

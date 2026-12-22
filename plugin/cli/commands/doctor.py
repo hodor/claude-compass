@@ -877,7 +877,7 @@ def _check_research_keys():
     reports it `set`, `missing` or `malformed`. All set is OK; any other
     state is WARN naming the variable, with a fix naming the free-key page
     from the entry's `key_requirement`. A key is optional, so the row never
-    FAILs. The value of a variable is never read into the row."""
+    FAILs. The value of a variable never reaches the row."""
     try:
         entries = [e for e in sourceslib.load_sources().get("sources", [])
                    if e.get("key_env")]
