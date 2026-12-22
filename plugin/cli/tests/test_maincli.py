@@ -10,6 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import runtmp  # noqa: E402
 
 ALL_COMMANDS = [name for name, _ in maincli.COMMAND_SPECS]
 
@@ -117,6 +118,7 @@ class ExitCodePolicyTests(unittest.TestCase):
                   "sys.exit(maincli.main(['sync']))")
         proc = subprocess.Popen([sys.executable, "-c", script, cli_dir], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(runtmp.end_trees, proc)
         proc.stdout.readline()
         proc.stdout.close()
         err = proc.stderr.read()

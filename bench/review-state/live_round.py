@@ -35,7 +35,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -46,6 +45,7 @@ OBSIDIAN_TESTS = REPO / "plugin" / "obsidian" / "tests"
 sys.path.insert(0, str(TESTS))
 
 import review_browser as rb  # noqa: E402
+import tmplib  # noqa: E402
 
 NOTE = "Tall plants also shade the path."
 SECOND_NOTE = "Then keep the path one metre wide."
@@ -490,16 +490,14 @@ def play_obsidian():
     node = shutil.which("node")
     if node is None:
         return {"cause": OBSIDIAN_CAUSE, "error": "node is not installed"}
-    folder = Path(tempfile.mkdtemp(prefix="compass-obsidian-round-"))
-    try:
-        script = folder / "scenario.js"
+    with tmplib.scratch_folder("compass-obsidian-round-") as folder:
+        script = Path(folder) / "scenario.js"
         script.write_text(obsidian_source(), encoding="utf-8")
-        done = subprocess.run([node, str(script)], cwd=folder, capture_output=True, text=True, encoding="utf-8",
-                              timeout=120)
-    except subprocess.TimeoutExpired:
-        return {"cause": OBSIDIAN_CAUSE, "error": "node did not finish in 120 s"}
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            done = subprocess.run([node, str(script)], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                                  timeout=120)
+        except subprocess.TimeoutExpired:
+            return {"cause": OBSIDIAN_CAUSE, "error": "node did not finish in 120 s"}
     for line in done.stdout.splitlines():
         if line.startswith(OBSIDIAN_ROW):
             try:
@@ -532,17 +530,16 @@ def main(argv=None):
         sys.stderr.write("live_round: no headless Chrome or Edge found (set COMPASS_SHOT_BROWSER)\n")
         return 1
     rows = []
-    folder = Path(tempfile.mkdtemp(prefix="compass-live-round-"))
-    browser = rb.HeadlessBrowser(chrome, folder) if needs_browser else None
-    try:
-        for name in wanted:
-            row = play_obsidian() if name == OBSIDIAN_CAUSE else play(browser, name)
-            rows.append(row)
-            print(json.dumps(row, sort_keys=True), flush=True)
-    finally:
-        if browser is not None:
-            browser.close()
-        shutil.rmtree(folder, ignore_errors=True)
+    with tmplib.scratch_folder("compass-live-round-") as folder:
+        browser = rb.HeadlessBrowser(chrome, Path(folder)) if needs_browser else None
+        try:
+            for name in wanted:
+                row = play_obsidian() if name == OBSIDIAN_CAUSE else play(browser, name)
+                rows.append(row)
+                print(json.dumps(row, sort_keys=True), flush=True)
+        finally:
+            if browser is not None:
+                browser.close()
     if args.out:
         Path(args.out).write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
     failed = [r["cause"] for r in rows if "error" in r or r.get("unexpected_launches")]

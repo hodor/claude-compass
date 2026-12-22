@@ -8,6 +8,7 @@ call itself.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -470,3 +471,23 @@ def test_run_methods_with_an_unknown_method_exits_before_reading_any_file(tmp_pa
     assert done.returncode == 2
     assert "bogus" in done.stderr
     assert "Traceback" not in done.stderr
+
+
+def test_each_model_call_removes_its_working_folder_with_read_only_files(monkeypatch):
+    run_methods = load("run_methods")
+    seen = []
+
+    def run(command, **kwargs):
+        folder = Path(kwargs["cwd"])
+        seen.append(folder)
+        (folder / "left-behind").write_text("x", encoding="utf-8")
+        os.chmod(folder / "left-behind", stat.S_IREAD)
+        return _Done(json.dumps({"result": "ok", "usage": {}}))
+
+    monkeypatch.setattr(run_methods.shutil, "which", lambda name: name)
+    monkeypatch.setattr(run_methods.subprocess, "run", run)
+    ask = run_methods.make_ask("claude")
+    ask("first")
+    ask("second")
+    assert len(seen) == 2
+    assert [folder for folder in seen if folder.exists()] == []

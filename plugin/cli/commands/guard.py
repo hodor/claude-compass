@@ -11,7 +11,7 @@ denial is the JSON permission decision on stdout with exit 0 (the CLI never
 exits 2); the reason names the rule and the colder home for the text.
 
 Scratch areas stay open, so cleanup keeps working: `.compass/tmp/`, agent
-worktrees under `.claude/worktrees/`, the session scratchpad and system
+worktrees under `.claude/worktrees/`, `.compass-test-runs/` beside the project, the session scratchpad and system
 temp dirs, and Python bytecode caches.
 
 A document under review in Obsidian (a pending `compass review` request)
@@ -34,6 +34,7 @@ import tempfile
 from pathlib import Path
 
 import reviewlib
+import tmplib
 import vaultlib
 
 DELETE_VERBS = {
@@ -65,7 +66,7 @@ RULE = "nothing destroys information (the Data rule)"
 COLDER = (
     "Move it colder instead: `git mv` into .compass/archive/ or a Record "
     "section, or ask the human; scratch stays deletable (.compass/tmp/, "
-    ".claude/worktrees/, the session scratchpad)"
+    ".compass-test-runs/, .claude/worktrees/, the session scratchpad)"
 )
 
 
@@ -76,8 +77,8 @@ def _posix(path):
 def _is_scratch(raw, project_root):
     """True when a path names a scratch area: deletable by design. Inside
     the project that is `.compass/tmp/`, `.claude/worktrees/`, and bytecode
-    caches; outside it, the system temp dirs (wherever TEMP points) and the
-    session scratchpad."""
+    caches; outside it, `.compass-test-runs/`, the system temp dirs (wherever TEMP
+    points) and the session scratchpad."""
     text = _posix(raw).strip().strip("'\"")
     low = text.lower()
     if low.startswith("/tmp/") or low.startswith("/var/folders/"):
@@ -97,6 +98,8 @@ def _is_scratch(raw, project_root):
     if "/.compass/tmp/" in cand or cand.endswith("/.compass/tmp"):
         return True
     if "/.claude/worktrees/" in cand:
+        return True
+    if not inside and f"/{tmplib.TEST_RUNS}/" in cand:
         return True
     if not inside and ("/appdata/local/temp/" in cand or "/temp/claude/" in cand or "/tmp/" in cand):
         return True

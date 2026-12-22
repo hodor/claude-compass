@@ -17,6 +17,7 @@ import pytest
 
 import fake_session_claude as fake
 import human
+import runtmp
 from conftest import OVERHEAD_DIR, REPO_ROOT, TESTS_DIR
 
 WORKERS = 12
@@ -73,8 +74,11 @@ def test_concurrent_answer_processes_all_count_against_the_question_budget(tmp_p
         )
         for _ in range(WORKERS)
     ]
-    go.write_text("go", encoding="utf-8")
-    outputs = [worker.communicate(timeout=300) for worker in workers]
+    try:
+        go.write_text("go", encoding="utf-8")
+        outputs = [worker.communicate(timeout=300) for worker in workers]
+    finally:
+        runtmp.end_trees(*workers)
 
     failures = [stderr for (_, stderr), worker in zip(outputs, workers) if worker.returncode != 0]
     assert not failures, [text[-300:] for text in failures[:2]]

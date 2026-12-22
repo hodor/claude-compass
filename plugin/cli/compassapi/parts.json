@@ -1,7 +1,7 @@
 {
   "agents": {
     "builder": {
-      "body_chars": 9090,
+      "body_chars": 9366,
       "skills": [
         "obsidian",
         "methodology",
@@ -73,7 +73,7 @@
       ]
     },
     "tester": {
-      "body_chars": 8595,
+      "body_chars": 8856,
       "skills": [
         "obsidian",
         "methodology",
@@ -82,7 +82,7 @@
       ]
     },
     "validator": {
-      "body_chars": 16368,
+      "body_chars": 16416,
       "skills": [
         "obsidian",
         "methodology",
@@ -164,7 +164,8 @@
     "tree",
     "unit-check",
     "usage",
-    "validate"
+    "validate",
+    "with-tmp"
   ],
   "rules": [
     "compass-agent-patterns.md",

@@ -31,9 +31,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const { makeTempDir } = require("../../obsidian/tests/tmp_folders.js");
 
 const EXT_DIR = path.resolve(__dirname, "..", "compass-review");
 const PACKAGE = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "package.json"), "utf8"));
@@ -293,7 +293,7 @@ class Env {
 }
 
 async function begin(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compass-writes-"));
+  const root = makeTempDir("compass-writes-");
   const folder = path.join(root, "orchard");
   real.mkdirSync(folder, { recursive: true });
   const log = new Log(root);

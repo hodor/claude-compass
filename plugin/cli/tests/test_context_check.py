@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import runtmp  # noqa: E402
 from commands import context_check  # noqa: E402
 
 
@@ -365,6 +366,7 @@ class ConcurrentStateTests(ContextCheckFixture):
         procs = [subprocess.Popen([sys.executable, "-c", script, cli_dir, str(state_path), f"s{n}"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                  for n in range(8)]
+        self.addCleanup(runtmp.end_trees, *procs)
         for proc in procs:
             _, err = proc.communicate(timeout=120)
             self.assertEqual(proc.returncode, 0, err.decode(errors="replace"))

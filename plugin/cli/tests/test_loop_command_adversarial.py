@@ -26,6 +26,7 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 import vaultlib  # noqa: E402
 from commands import loop as loop_command  # noqa: E402
 from commands import self_update  # noqa: E402
@@ -113,6 +114,7 @@ class VaultCase(unittest.TestCase):
             )
             for argv in argv_lists
         ]
+        self.addCleanup(runtmp.end_trees, *procs)
         time.sleep(1.5)
         go.write_text("go", encoding="utf-8")
         results = []

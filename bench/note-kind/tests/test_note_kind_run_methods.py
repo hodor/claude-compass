@@ -9,8 +9,12 @@ Models are stand-in command-line tools; no real model is ever called.
 """
 
 import json
+import os
+import signal
+import stat
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -285,6 +289,18 @@ def test_a_sample_the_runs_cannot_tell_apart_is_refused_before_any_model_call(tm
 # ------------------------------------------------------ make_ask boundary
 
 
+def end_fake_models(log):
+    """End the fake models `log` names. The launcher ends the `.cmd` shim it
+    started at its timeout, which leaves the fake model behind the shim."""
+    if not log.is_file():
+        return
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            os.kill(json.loads(line)["pid"], signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def test_a_model_call_that_runs_past_the_timeout_raises_promptly(tmp_path, monkeypatch):
     """Adversarial where: a hung model tool blocks the run far beyond the
     timeout because the launcher's child keeps the pipe open, or the timeout
@@ -296,9 +312,12 @@ def test_a_model_call_that_runs_past_the_timeout_raises_promptly(tmp_path, monke
     monkeypatch.setattr(rm, "ASK_TIMEOUT_SECONDS", 1)
     ask = rm.make_ask("claude")
     started = time.monotonic()
-    with pytest.raises((subprocess.TimeoutExpired, RuntimeError)):
-        ask(rm.PROMPT.format(text="Hang please [[hang]]"))
-    assert time.monotonic() - started < 12
+    try:
+        with pytest.raises((subprocess.TimeoutExpired, RuntimeError)):
+            ask(rm.PROMPT.format(text="Hang please [[hang]]"))
+        assert time.monotonic() - started < 12
+    finally:
+        end_fake_models(box.logs / "timeout.jsonl")
 
 
 def test_model_tools_are_started_so_note_text_is_kept_off_the_disk_outside_the_scratch_folder(
@@ -327,3 +346,23 @@ def test_model_tools_are_started_so_note_text_is_kept_off_the_disk_outside_the_s
     repo = str(load_module("build_sample").REPO_ROOT)
     for kwargs in (claude_kwargs, codex_kwargs):
         assert kwargs["cwd"] and not str(kwargs["cwd"]).startswith(repo)
+
+
+def test_each_model_call_removes_its_working_folder_with_read_only_files(monkeypatch):
+    rm = load_run_methods()
+    seen = []
+
+    def run(command, **kwargs):
+        folder = Path(kwargs["cwd"])
+        seen.append(folder)
+        (folder / "left-behind").write_text("x", encoding="utf-8")
+        os.chmod(folder / "left-behind", stat.S_IREAD)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"result": "ok"}), stderr="")
+
+    monkeypatch.setattr(rm.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(rm.subprocess, "run", run)
+    ask = rm.make_ask("claude")
+    ask("first")
+    ask("second")
+    assert len(seen) == 2
+    assert [folder for folder in seen if folder.exists()] == []

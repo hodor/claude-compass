@@ -7,6 +7,12 @@ the object files of a git repository are read-only, and a plain
 word. Here every failed removal clears the read-only bit of the path and runs
 again, and a folder a process still holds is tried a few times before the
 function returns False.
+
+A project keeps its temporary files in one folder of its own,
+`project_temp`: `.compass-test-runs/<name>/` beside the project's outermost git
+work tree. It lies in no work tree and below none of the project's files, so
+git, the vault lookups and tools that read the memory files above their folder
+see nothing of the project from inside it.
 """
 
 import contextlib
@@ -20,6 +26,21 @@ from pathlib import Path
 
 ATTEMPTS = 5
 PAUSE_SECONDS = 0.2
+TEST_RUNS = ".compass-test-runs"
+
+
+def project_temp(root):
+    """The temp folder of the project at `root`. A worktree or repository
+    nested in another shares the folder of the outermost one; a repository at
+    the home folder or above counts for no project."""
+    outermost = Path(root).resolve()
+    home = Path.home().resolve()
+    for folder in outermost.parents:
+        if folder == home or folder.parent == folder:
+            break
+        if (folder / ".git").exists():
+            outermost = folder
+    return outermost.parent / TEST_RUNS / outermost.name
 
 
 def _make_writable(path):
@@ -69,9 +90,11 @@ def remove_tree(path):
 @contextlib.contextmanager
 def scratch_folder(prefix="compass-"):
     """A new temporary folder, removed with everything in it when the block
-    ends. Yields its path as a string."""
+    ends. Yields its path as a string. A folder that stays, because a process
+    holds it, is named on stderr."""
     folder = tempfile.mkdtemp(prefix=prefix)
     try:
         yield folder
     finally:
-        remove_tree(folder)
+        if not remove_tree(folder):
+            sys.stderr.write(f"compass: could not remove the scratch folder {folder}\n")

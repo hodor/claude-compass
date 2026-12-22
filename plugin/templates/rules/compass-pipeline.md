@@ -85,7 +85,7 @@ What one agent writes for another agent is not held to that length. A report to 
 
 ## Testing
 
-- Every code change gets tests. Tests are adversarial - designed to break the code.
+- Every code change gets tests built to break it; `compass with-tmp -- <cmd>` holds temp files.
 
 ## Validation
 

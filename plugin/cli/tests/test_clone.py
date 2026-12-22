@@ -130,6 +130,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import runtmp  # noqa: E402
 import sessionslib  # noqa: E402
 import tmplib  # noqa: E402
 
@@ -585,7 +586,7 @@ class ChildInvocationTests(CloneHarness):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        self.addCleanup(proc.kill)
+        self.addCleanup(runtmp.end_trees, proc)
         try:
             proc.wait(timeout=45)
         except subprocess.TimeoutExpired:
@@ -1029,7 +1030,7 @@ class RunRecordTests(CloneHarness):
             stdout=out_file,
             stderr=out_file,
         )
-        self.addCleanup(proc.kill)
+        self.addCleanup(runtmp.end_trees, proc)
         self.addCleanup(proc.stdin.close)
         record_path = self.run_dir("hold1") / "run.json"
         mid = None

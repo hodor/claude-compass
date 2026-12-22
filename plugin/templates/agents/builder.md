@@ -146,6 +146,10 @@ TASK-NNN ([[PLAN-NNN-name]] Phase N)
 - [x] task closed in active.md (swept to archive/done.md; index auto-synced)
 ```
 
+## Temp folder
+
+Tests and scratch files go in the project temp folder, `.compass-test-runs/<project>/` beside the project. Run a command that writes temp files as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
+
 ## Failure modes worth naming
 
 - Running tests of any kind. That is the tester's job. You write, format, review, hand off.

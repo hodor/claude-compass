@@ -33,6 +33,7 @@ TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 sys.path.insert(0, str(PLUGIN))
 
 import probe  # noqa: E402
+import runtmp  # noqa: E402
 
 
 @pytest.fixture
@@ -54,13 +55,26 @@ def run(args, stdin=None, timeout=60):
     )
 
 
+STARTED = []
+
+
+@pytest.fixture(autouse=True)
+def end_started_processes():
+    """End every process a test listed in `STARTED`, whether it passed or not."""
+    yield
+    runtmp.end_trees(*STARTED)
+    STARTED.clear()
+
+
 def spawn(args):
-    return subprocess.Popen(
+    process = subprocess.Popen(
         [sys.executable, str(PROBE)] + list(args),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         **TEXT,
     )
+    STARTED.append(process)
+    return process
 
 
 def wait_for(check, timeout=20.0, step=0.05):
@@ -221,6 +235,7 @@ def test_concurrent_hooks_never_break_a_line(state):
                     **TEXT,
                 )
             )
+            STARTED.append(procs[-1])
             procs[-1].stdin.write(payload)
             procs[-1].stdin.close()
     for proc in procs:
@@ -307,6 +322,7 @@ def test_survive_check_says_stopped_once_the_last_heartbeat_is_older_than_the_wi
 def test_pid_alive_is_true_for_a_live_process_and_false_after_it_ends():
     assert probe.pid_alive(os.getpid()) is True
     child = subprocess.Popen([sys.executable, "-c", "pass"])
+    STARTED.append(child)
     child.wait(timeout=30)
     assert probe.pid_alive(child.pid) is False
 

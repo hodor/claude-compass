@@ -2,7 +2,10 @@
 planned calls are listed and nothing is written, and the helpers read an
 answer's code block and keep the repair prompt tied to the original."""
 
+import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -111,3 +114,24 @@ def test_input_tokens_below_the_baseline_count_as_zero(tmp_path):
     log = write_animation.CallLog(tmp_path / "calls.jsonl")
     _, tokens_in, _ = write_animation.call(lambda p: ("t", {"input_tokens": 5, "output_tokens": 1}), log, 100, "k", "p")
     assert tokens_in == 0
+
+
+def test_each_model_call_removes_its_working_folder_with_read_only_files(monkeypatch):
+    seen = []
+    reply = json.dumps({"result": "ok", "usage": {}}).encode("utf-8")
+
+    def run(command, **kwargs):
+        folder = Path(kwargs["cwd"])
+        seen.append(folder)
+        (folder / "left-behind").write_text("x", encoding="utf-8")
+        os.chmod(folder / "left-behind", stat.S_IREAD)
+        kwargs["stdout"].write(reply)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(write_animation.shutil, "which", lambda name: name)
+    monkeypatch.setattr(write_animation.subprocess, "run", run)
+    ask = write_animation.make_ask()
+    ask("first")
+    ask("second")
+    assert len(seen) == 2
+    assert [folder for folder in seen if folder.exists()] == []

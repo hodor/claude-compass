@@ -25,6 +25,7 @@ from pathlib import Path
 CLI_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLI_DIR))
 
+import runtmp  # noqa: E402
 from commands import test_checkpoint  # noqa: E402
 import tmplib  # noqa: E402
 
@@ -314,6 +315,7 @@ class ConcurrencyTests(VaultCase):
                 )
                 for _ in range(workers)
             ]
+            self.addCleanup(runtmp.end_trees, *procs)
             numbers = []
             for proc in procs:
                 out, err = proc.communicate(timeout=120)

@@ -21,6 +21,7 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 
 import capturelib  # noqa: E402
+import runtmp  # noqa: E402
 from commands import capture_signal  # noqa: E402
 
 BUGS = [
@@ -185,6 +186,7 @@ class StationRowTests(StationRowCase):
             )
             for _ in range(3)
         ]
+        self.addCleanup(runtmp.end_trees, *procs)
         for proc in procs:
             proc.communicate(event.encode("utf-8"), timeout=60)
             self.assertEqual(proc.returncode, 0)

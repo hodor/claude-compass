@@ -31,13 +31,16 @@ import threading
 
 KILL_WAIT_SECONDS = 30
 
+_JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS = 3
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TH32CS_SNAPPROCESS = 0x00000002
 _TASKKILL_PROCESS_NOT_FOUND = 128
 _SNAPSHOT_PASSES = 5
+_JOB_PROCESS_IDS = 4096
 
 
 def popen_kwargs():
@@ -107,6 +110,9 @@ class WindowsJob:
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID]
 
         handle = kernel32.CreateJobObjectW(None, None)
         if not handle:
@@ -133,6 +139,57 @@ class WindowsJob:
             return bool(self._kernel32.AssignProcessToJobObject(self._handle, process))
         finally:
             self._kernel32.CloseHandle(process)
+
+    def end_member(self, pid):
+        """Terminate the process `pid` if it is in the job or in a job nested
+        in it. Returns whether it was terminated. The open handle keeps the id
+        from passing to another process between the check and the kill."""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = self._kernel32
+        kernel32.IsProcessInJob.restype = wintypes.BOOL
+        kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        with self._lock:
+            if not self._handle:
+                return False
+            process = kernel32.OpenProcess(_PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not process:
+                return False
+            try:
+                member = wintypes.BOOL()
+                if not kernel32.IsProcessInJob(process, self._handle, ctypes.byref(member)) or not member.value:
+                    return False
+                return bool(kernel32.TerminateProcess(process, 1))
+            finally:
+                kernel32.CloseHandle(process)
+
+    def pids(self):
+        """The ids of the processes in the job and in the jobs nested in it,
+        or None when the job cannot be queried."""
+        import ctypes
+        from ctypes import wintypes
+
+        class ProcessIds(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * _JOB_PROCESS_IDS),
+            ]
+
+        found = ProcessIds()
+        with self._lock:
+            if not self._handle or not self._kernel32.QueryInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
+                ctypes.byref(found),
+                ctypes.sizeof(found),
+                None,
+            ):
+                return None
+        return list(found.ProcessIdList[:found.NumberOfProcessIdsInList])
 
     def terminate(self):
         """End every process in the job. Returns False when it could not."""
@@ -174,9 +231,9 @@ def release(job):
         job.close()
 
 
-def _process_parents():
-    """Map every running pid to its parent pid from a process snapshot, or
-    None when the snapshot cannot be taken (Windows only)."""
+def process_table():
+    """Map every running pid to `(parent pid, program name)` from a process
+    snapshot, or None when the snapshot cannot be taken (Windows only)."""
     import ctypes
     from ctypes import wintypes
 
@@ -210,17 +267,41 @@ def _process_parents():
     try:
         entry = ProcessEntry()
         entry.dwSize = ctypes.sizeof(entry)
-        parents = {}
+        table = {}
         more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            table[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
             more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        return parents
+        return table
     finally:
         kernel32.CloseHandle(snapshot)
 
 
-def _terminate_pid(pid):
+def _process_parents():
+    """Map every running pid to its parent pid, or None when the snapshot
+    cannot be taken (Windows only)."""
+    table = process_table()
+    if table is None:
+        return None
+    return {pid: parent for pid, (parent, _name) in table.items()}
+
+
+def _start_time(kernel32, process):
+    """The creation time of the open process `process`, or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not kernel32.GetProcessTimes(
+        process, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
+def _process_api():
     import ctypes
     from ctypes import wintypes
 
@@ -231,11 +312,34 @@ def _terminate_pid(pid):
     kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+    return kernel32
+
+
+def read_start_time(pid):
+    """When the process `pid` started, as a number that grows with time, or
+    None when it cannot be read (Windows only)."""
+    kernel32 = _process_api()
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return
+        return None
     try:
-        kernel32.TerminateProcess(handle, 1)
+        return _start_time(kernel32, handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def terminate_pid(pid, started=None):
+    """Terminate the process `pid` alone (Windows only), and with `started`
+    given only if it is the process that started then. Returns whether it was
+    terminated."""
+    kernel32 = _process_api()
+    handle = kernel32.OpenProcess(_PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        if started is not None and _start_time(kernel32, handle) != started:
+            return False
+        return bool(kernel32.TerminateProcess(handle, 1))
     finally:
         kernel32.CloseHandle(handle)
 
@@ -260,7 +364,7 @@ def _terminate_descendants(root_pid):
         if not found:
             return
         for pid in found:
-            _terminate_pid(pid)
+            terminate_pid(pid)
 
 
 def _kill_windows_tree(pid):

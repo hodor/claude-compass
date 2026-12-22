@@ -29,6 +29,7 @@ sys.path.insert(0, CLI_DIR)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 import sensorlib  # noqa: E402
 import test_judge_sensor as judged  # noqa: E402
 import test_looplib as looplib_tests  # noqa: E402
@@ -447,7 +448,7 @@ class JudgeRunAdversarialTests(judged.JudgeHarness):
         )
         child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
-        self.addCleanup(child.kill)
+        self.addCleanup(runtmp.end_trees, child)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not (
             heartbeat.exists() and heartbeat.stat().st_size > 0

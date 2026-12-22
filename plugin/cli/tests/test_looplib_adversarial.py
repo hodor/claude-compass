@@ -21,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 
 BOM = b"\xef\xbb\xbf"
 
@@ -265,6 +266,7 @@ class TestLedgerReading(LoopDirTestCase):
             )
             for t in range(4)
         ]
+        self.addCleanup(runtmp.end_trees, *procs)
         self.assertEqual([p.wait(timeout=120) for p in procs], [0, 0, 0, 0])
         parsed, skipped = looplib.read_ledger(self.loop_dir)
         self.assertEqual((len(parsed), skipped), (200, []))

@@ -10,6 +10,7 @@ leaks or deletes the wrong scratch folder, instead of returning an exit code.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import types
@@ -390,3 +391,21 @@ def test_remove_tree_deletes_a_folder_holding_read_only_files(tmp_path):
     os.chmod(frozen, 0o444)
     planted._remove_tree(tmp_path / "objects")
     assert not (tmp_path / "objects").exists()
+
+
+@pytest.mark.parametrize("error, outcome", [(planted.Refused, 2), (RuntimeError, None)], ids=["refused", "raised"])
+def test_main_removes_its_temp_folder_when_the_build_gives_no_probe(monkeypatch, tmp_path, error, outcome):
+    scratch = use_temp_folder(monkeypatch, tmp_path)
+
+    def build(root, **kwargs):
+        (Path(root) / "partial").write_text("x", encoding="utf-8")
+        os.chmod(Path(root) / "partial", stat.S_IREAD)
+        raise error("no probe")
+
+    monkeypatch.setattr(planted, "build", build)
+    if outcome is None:
+        with pytest.raises(error):
+            planted.main([])
+    else:
+        assert planted.main([]) == outcome
+    assert not scratch.exists()
