@@ -1765,12 +1765,17 @@
       post({ type: "questions", ...now });
     }
 
-    // Brings the question `id` into view and puts the cursor in its first control.
+    // Brings the question `id` into view and puts the cursor in its first control. On a page of
+    // slides, the question's slide is shown first.
     function goToQuestion(id) {
       const view = answerViews.get(id);
       if (!view) return;
+      const held = typeof view.set.closest === "function" ? view.set.closest("[data-slide-id]") : null;
+      if (held) showStepSlide(held.getAttribute("data-slide-id"));
       if (typeof view.set.scrollIntoView === "function") view.set.scrollIntoView({ block: "center" });
-      const control = view.radios[0] || view.area;
+      // A widget that draws its own options marks each with the radio role.
+      const option = typeof view.set.querySelector === "function" ? view.set.querySelector('[role="radio"]') : null;
+      const control = option || view.radios[0] || view.area;
       if (control && typeof control.focus === "function") control.focus();
     }
 
@@ -3140,8 +3145,8 @@
       if (hit) setBox(tourOutline, hit.card.box);
     }
 
-    // Shows the step's slide through the page's own navigation, also when it is the slide in
-    // view, so a page that covers its slides (the "Since your last review" box) shows the card.
+    // Shows a slide through the page's own navigation, also when it is the slide in view, so a
+    // page that covers its slides (the "Since your last review" box) shows the slide.
     function showStepSlide(target) {
       if (!target) return;
       if (target !== slide) viewSlide(target);

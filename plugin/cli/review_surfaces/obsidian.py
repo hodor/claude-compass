@@ -4,7 +4,8 @@ A request is delivered by opening
 `obsidian://compass-review?vault=<vault id>&request=<request path>`, the
 request path relative to the Obsidian vault root. The plugin raises the
 window, shows the document with Approve and Needs changes buttons, and writes
-the verdict beside the request.
+the verdict beside the request. With `&at=first-question` the plugin shows
+the first page that holds an open question, at that question.
 
 Obsidian is configured for a document when the document sits in an Obsidian
 vault (the nearest ancestor holding `.obsidian/`) that Obsidian's own vault
@@ -213,11 +214,14 @@ def unconfirmed_fix():
             "Compass Review plugin; " + ENABLE_STEPS)
 
 
-def deliver(context, request_path):
-    """Open the request in Obsidian through the plugin's link."""
+def deliver(context, request_path, at=None):
+    """Open the request in Obsidian through the plugin's link. `at` is where the
+    review opens (`first-question`); with none it opens at its top."""
     rel = Path(request_path).resolve().relative_to(Path(context["root"]).resolve()).as_posix()
-    open_uri("obsidian://compass-review?" + urllib.parse.urlencode(
-        {"vault": context["vault_id"], "request": rel}, quote_via=urllib.parse.quote))
+    query = {"vault": context["vault_id"], "request": rel}
+    if at:
+        query["at"] = at
+    open_uri("obsidian://compass-review?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote))
 
 
 def resolve(request, compass_vault):

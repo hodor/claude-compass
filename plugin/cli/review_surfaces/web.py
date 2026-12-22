@@ -62,6 +62,11 @@ through the bar's own address with `?go=<id>`, which the service answers to a
 browser's navigation only, so a bar holds no token but its
 own.
 
+A bar address that ends in `#first-question` takes the human to the first open
+question of the review, on its first page that holds one, once that page says it
+listens; with none open the review opens at its top. The links of the "Waiting
+on you" list end in it.
+
 A review that is a page to read (`reviewlib.is_read_only`, `compass review
 --read-only`) has a bar of its own, drawn by `bar_html(..., read_only=True)`: the
 review's title on a line of its own, the tabs and a state line that reads "To
@@ -146,6 +151,8 @@ CLOSE_LABEL = "Close"
 CLOSE_HINT = "Closes this page. Nothing is answered."
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
+# The end of a bar address that opens the review at its first open question.
+LANDING = "#first-question"
 # The reviews of the waiting list a bar shows before it is asked for more.
 WAITING_SHOWN = 20
 WAITING_MORE = "Show more"
@@ -744,7 +751,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   // human has asked to see (`asked`).
   var asked = 0;
   // The bar holds no token but its own: a link to another review goes through the bar's `go` route.
-  function goTo(review) { return base + "?go=" + encodeURIComponent(review); }
+  function goTo(review) { return base + "?go=" + encodeURIComponent(review) + "__LANDING__"; }
   function waitingItems() {
     var list = waitingList.getElementsByTagName("ul")[0];
     if (!list) {
@@ -824,7 +831,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     }
     showCount(typeof news.count === "number" ? news.count : list.getElementsByTagName("a").length);
   };
-""".replace("__WAITING_HEAD__", WAITING_HEAD).replace(
+""".replace("__LANDING__", LANDING).replace("__WAITING_HEAD__", WAITING_HEAD).replace(
     "__WAITING_MORE__", WAITING_MORE).replace("__WAITING_SHOWN__", str(WAITING_SHOWN))
 
 RELAY_SCRIPT = r"""
@@ -1048,8 +1055,37 @@ BAR_SCRIPT = r"""
     if (at === undefined || !hasOpen(at)) return;
     show(at);
     var frame = panel(at).querySelector(".stage iframe");
-    if (frame) tellPage(frame, { type: "compass-question-go", id: openIds[at][0] });
+    if (!frame) return;
+    // A sandboxed frame takes the focus only when its parent gives it.
+    if (frame.focus) frame.focus();
+    tellPage(frame, { type: "compass-question-go", id: openIds[at][0] });
   }
+  // An address that ends in `__LANDING__` moves to the first open question one time, when the page
+  // that holds it has said it listens. `heard` marks the documents whose page has. A press or a
+  // key in the bar before that leaves the human where they are.
+  var landing = location.hash === "__LANDING__";
+  var heard = {};
+  function land() {
+    if (!landing) return;
+    var first = firstOpen();
+    if (first && !heard[first.document]) return;
+    landing = false;
+    if (first) goToQuestion(first.document);
+  }
+  function hear(frame) {
+    var section = frame && frame.closest ? frame.closest("[role=tabpanel]") : null;
+    if (!section) return;
+    heard[section.getAttribute("data-document")] = true;
+    land();
+  }
+  ["pointerdown", "keydown"].forEach(function (type) {
+    if (document.addEventListener) document.addEventListener(type, function () { landing = false; }, true);
+  });
+  // The fragment added to the address of an open bar loads nothing, so it lands from here.
+  if (scope.addEventListener) scope.addEventListener("hashchange", function () {
+    landing = location.hash === "__LANDING__";
+    land();
+  });
   function busy(i, on) {
     if (closed) return;
     ["approved", "changes"].forEach(function (word) {
@@ -1188,7 +1224,13 @@ BAR_SCRIPT = r"""
         if (!section) return;
         openIds[section.getAttribute("data-document")] = data.ids.filter(function (id) { return typeof id === "string"; });
         syncQuestions();
+        hear(frame);
       });
+      return;
+    }
+    // A page whose report of its questions came before this script listened says it is ready.
+    if (data && data.type === "compass-ready") {
+      hear(frameOfWindow(event.source));
       return;
     }
     if (!data || data.type !== "compass-deck") return;
@@ -1710,6 +1752,7 @@ __PREVIEW_SCRIPT__
     try { ids = JSON.parse(line.getAttribute("data-ids")) || []; } catch (e) { ids = []; }
     if (section) openIds[section.getAttribute("data-document")] = ids;
   });
+  land();
   heldByQuestions = totalOpen() > 0 && !!doneButton && doneButton.disabled &&
     !(banner && (banner.getAttribute("data-state") === "working" || banner.getAttribute("data-state") === "preparing"));
   var typesElement = document.querySelector("[data-widget-types]");
@@ -1724,8 +1767,8 @@ __PREVIEW_SCRIPT__
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
-""".replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
-    "__WAITING_LINK__", WAITING_LINK).replace(
+""".replace("__LANDING__", LANDING).replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace(
+    "__NEXT_LINK__", NEXT_LINK_WORDS).replace("__WAITING_LINK__", WAITING_LINK).replace(
     "__WAITING_SCRIPT__", WAITING_SCRIPT).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
@@ -2275,12 +2318,13 @@ def _state_line(finished, working, activity, following, answer=None, stalled=Non
 
 def render_waiting_list(entries, push=None, total=None, own_waits=False):
     """The `<nav class="waiting-on-you">` element for `entries`, each
-    `{"title", "url"}`: a heading and one link per entry, hidden and empty when
-    there are none. `push`, `{"seen", "at"}`, records the version of the list and
-    the mark of the review the page was drawn with. `total` is how many reviews
-    wait, `len(entries)` when not given; the first `WAITING_SHOWN` are listed
-    and a button asks for the rest. `own_waits` marks that the review of the
-    page waits too, which the script counts in the tab title."""
+    `{"title", "url"}`: a heading and one link per entry, to its `url` with
+    `LANDING`, hidden and empty when there are none. `push`, `{"seen", "at"}`,
+    records the version of the list and the mark of the review the page was
+    drawn with. `total` is how many reviews wait, `len(entries)` when not given;
+    the first `WAITING_SHOWN` are listed and a button asks for the rest.
+    `own_waits` marks that the review of the page waits too, which the script
+    counts in the tab title."""
     count = len(entries) if total is None else total
     entries = entries[:WAITING_SHOWN]
     drawn = ' data-own="1"' if own_waits else ""
@@ -2288,8 +2332,8 @@ def render_waiting_list(entries, push=None, total=None, own_waits=False):
         drawn += f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
     if not count:
         return f'<nav class="waiting-on-you" data-count="0"{drawn} aria-label="Reviews waiting on you" hidden></nav>'
-    items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
-                    for w in entries)
+    items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")) + LANDING)}">'
+                    f'{html.escape(str(w.get("title", "")))}</a></li>' for w in entries)
     more = f'<button type="button">{WAITING_MORE}</button>' if count > len(entries) else ""
     return (f'<nav class="waiting-on-you" data-count="{count}"{drawn} aria-label="Reviews waiting on you">'
             f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul>{more}</nav>')

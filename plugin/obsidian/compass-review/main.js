@@ -29,6 +29,8 @@
 //     the page: {"id", "n", "index", "file", "at"}, `n` one past the highest
 //     send on disk.
 //   obsidian://compass-review?vault=<vault id>&request=<dir>/<id>.request.json
+//     with `&at=first-question`, the panel shows the first page that holds a
+//     question with no answer and sends it `question-go`.
 //   <dir>/<id>.verdict.json   written here when a button is clicked:
 //     {"id", "file", "verdict": "approved"|"changes", "notes",
 //      "comments": [{"file", "note"}], "edited": [path],
@@ -2526,7 +2528,7 @@ class CompassReview extends Plugin {
       this.openViewPanel().catch((e) => this.fail("open view panel", e))
     );
     this.registerObsidianProtocolHandler("compass-review", (params) =>
-      this.onRequest(params.request).catch((e) => this.fail("request", e))
+      this.onRequest(params.request, params.at).catch((e) => this.fail("request", e))
     );
     this.registerEvent(this.app.workspace.on("file-open", (file) => this.onFileOpen(file)));
     this.registerEvent(this.app.workspace.on("layout-change", () => this.refresh()));
@@ -2738,7 +2740,7 @@ class CompassReview extends Plugin {
       .catch((e) => console.error("[compass-review] could not write", target, e));
   }
 
-  async onRequest(path) {
+  async onRequest(path, opensAt) {
     if (!path) throw new Error("the compass-review link names no request");
     const request = await this.readRequest(path);
     const listed = filesOf(request).map((f) => f.file);
@@ -2756,8 +2758,14 @@ class CompassReview extends Plugin {
     });
     await this.restoreSent(entry);
     if (hadFocus !== null) entry.arrivedUnfocused = entry.arrivedUnfocused === true || !hadFocus;
+    let question = null;
+    if (opensAt === "first-question") {
+      await this.readOpenQuestions(entry).catch((e) => console.warn("[compass-review] the questions of a review could not be read", e));
+      question = this.openQuestionsOf(entry).first;
+    }
     await this.openPanel();
-    await this.visit(entry, 0, true);
+    if (question) await this.showQuestion(entry, question);
+    else await this.visit(entry, 0, true);
     this.raise();
     this.refresh();
   }
@@ -3416,6 +3424,7 @@ class CompassReview extends Plugin {
       lastStatus: "null",
       lastTour: tourKey(null),
       tourAt: null,
+      questionGo: null,
       pushTurn: 0,
       deliveredTurn: 0,
       idMap: new Map(),
@@ -3678,6 +3687,7 @@ class CompassReview extends Plugin {
       this.post(rec, { type: "tour-at", order: rec.tourAt });
       rec.tourAt = null;
     }
+    if (rec.questionGo) this.sendQuestionGo(rec);
     if (!rec.dirty) return;
     rec.dirty = false;
     this.pushNotes(rec, true).catch((e) => console.warn("[compass-review] reading the notes failed", e));
@@ -3699,6 +3709,7 @@ class CompassReview extends Plugin {
       if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
     } catch (e) {
       rec.loaded = true;
+      if (rec.questionGo) this.sendQuestionGo(rec);
       console.warn("[compass-review] the page could not be redrawn", e);
     } finally {
       rec.building = false;
@@ -3723,6 +3734,22 @@ class CompassReview extends Plugin {
     if (!rec) return;
     if (rec.frame && rec.loaded) this.post(rec, { type: "tour-at", order });
     else rec.tourAt = order;
+  }
+
+  // Walks to the page at `index` and brings its question `id` into view, once the page listens.
+  async showQuestion(entry, { index, id }) {
+    await this.visit(entry, index);
+    const rec = entry.pages && entry.pages.get(entry.files[index].file);
+    if (!rec) return;
+    rec.questionGo = id;
+    if (rec.frame && rec.loaded) this.sendQuestionGo(rec);
+  }
+
+  sendQuestionGo(rec) {
+    // A sandboxed frame takes the focus only when its parent gives it.
+    if (rec.frame && typeof rec.frame.focus === "function") rec.frame.focus();
+    this.post(rec, { type: "question-go", id: rec.questionGo });
+    rec.questionGo = null;
   }
 
   // Tells the pages of the review file at `path` what Compass wrote there.
@@ -4780,9 +4807,9 @@ class CompassReview extends Plugin {
     parts.toggle.setText(entry.expanded === true ? "Collapse" : "Change");
   }
 
-  // The line that names how many questions of the review's pages have no answer, with a
-  // link that walks to the first page that holds one and brings its question into view.
-  showOpenQuestions(entry, parts) {
+  // How many questions of the review's pages have no answer, and the first of them as
+  // `{index, id}` (the page's position), null with none.
+  openQuestionsOf(entry) {
     let count = 0;
     let first = null;
     entry.files.forEach((f, i) => {
@@ -4790,18 +4817,20 @@ class CompassReview extends Plugin {
       count += ids.length;
       if (first === null && ids.length) first = { index: i, id: ids[0] };
     });
+    return { count, first };
+  }
+
+  // The line that names how many questions of the review's pages have no answer, with a
+  // link that walks to the first page that holds one and brings its question into view.
+  showOpenQuestions(entry, parts) {
+    const { count, first } = this.openQuestionsOf(entry);
     parts.openLine.empty();
     if (!count) return;
     parts.openLine.createSpan({ text: openQuestionWords(count) });
     const go = parts.openLine.createEl("a", { text: " Go to the first", href: "#" });
     go.onclick = (event) => {
       if (event && event.preventDefault) event.preventDefault();
-      this.visit(entry, first.index)
-        .then(() => {
-          const rec = entry.pages && entry.pages.get(entry.files[first.index].file);
-          if (rec) this.post(rec, { type: "question-go", id: first.id });
-        })
-        .catch((e) => this.fail("open file", e));
+      this.showQuestion(entry, first).catch((e) => this.fail("open file", e));
     };
   }
 
