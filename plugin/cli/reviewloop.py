@@ -7,12 +7,16 @@ thread, and writes the answer as the socket takes it. A connection the service
 holds open costs its socket and a small record. Other threads reach the loop
 with `call`.
 
+It accepts on the listener it is made with and on each one `add_listener` adds,
+and a connection carries the tag of the listener that accepted it.
+
 An answer closes its connection: the loop ends its side, discards what the
 client still sends, and closes once the client has, or after `LINGER_SECONDS`.
 """
 
 import collections
 import contextlib
+import errno
 import heapq
 import itertools
 import selectors
@@ -31,6 +35,11 @@ FILE_CHUNK = 256 * 1024
 # A client that takes no byte of a file for this long is closed.
 STALL_SECONDS = 300
 VERBS = ("GET", "POST", "OPTIONS")
+# `accept` errors that pass by themselves, a shortage of the process or host or
+# a fault of the network; the listener is sound.
+PASSING_ERRORS = frozenset(getattr(errno, name) for name in (
+    "EMFILE", "ENFILE", "ENOBUFS", "ENOMEM", "EPROTO", "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH",
+    "WSAEMFILE", "WSAENOBUFS", "WSAENETDOWN") if hasattr(errno, name))
 
 
 class _WsaPoller:
@@ -178,14 +187,15 @@ class Timer:
 class Connection:
     """One client. `write` queues bytes and `send_file` a file after them; `hold`
     keeps the connection after its request is handled; `finish` closes it once
-    the queue is sent."""
+    the queue is sent. `tag` is that of the listener that accepted it."""
 
     __slots__ = ("loop", "sock", "fd", "inbox", "outbox", "request", "held", "finishing", "shut", "closed",
-                 "timer", "on_close", "on_stop", "writing", "source")
+                 "timer", "on_close", "on_stop", "writing", "source", "tag")
 
-    def __init__(self, loop, sock):
+    def __init__(self, loop, sock, tag):
         self.loop = loop
         self.sock = sock
+        self.tag = tag
         self.fd = sock.fileno()
         self.inbox = bytearray()
         self.outbox = bytearray()
@@ -348,12 +358,12 @@ def write_error(message):
 
 
 class Loop:
-    """The poll loop over `listener`; `handle(connection, request)` answers each
-    request and `refuse(connection, status)` one that cannot be read. `log` gets
-    one line for each callback that raises."""
+    """The poll loop over `listener`, tagged None, and the listeners added to it;
+    `handle(connection, request)` answers each request and `refuse(connection,
+    status)` one that cannot be read. `log` gets one line for each callback that
+    raises and each listener closed by an error."""
 
     def __init__(self, listener, handle, refuse, request_seconds, body_limit, log=write_error):
-        self.listener = listener
         listener.setblocking(False)
         self.on_request = handle
         self.on_refuse = refuse
@@ -365,12 +375,13 @@ class Loop:
         self.wake_in, self.wake_out = socket.socketpair()
         self.wake_in.setblocking(False)
         self.wake_out.setblocking(False)
-        self.poller.register(listener.fileno())
+        self.listeners = {}
+        self._listen(listener, None)
         self.poller.register(self.wake_in.fileno())
         self.calls = collections.deque()
         self.timers = []
         self.order = itertools.count()
-        self.stopping = False
+        self.stopping = self.closed = False
         self.ended = threading.Event()
         self.thread = None
         self.closing = threading.Lock()
@@ -380,6 +391,41 @@ class Loop:
         self.calls.append((fn, args))
         with contextlib.suppress(OSError):
             self.wake_out.send(b"x")
+
+    def add_listener(self, sock, tag):
+        """Accept on `sock`, a listening socket that the loop closes from now on,
+        and give each of its connections `tag`; for any thread."""
+        sock.setblocking(False)
+        self.call(self._listen, sock, tag)
+        if self.closed:
+            sock.close()
+
+    def remove_listener(self, tag):
+        """Close the listeners of `tag`, leaving the connections they accepted;
+        for any thread."""
+        self.call(self._unlisten_tag, tag)
+
+    def _listen(self, sock, tag):
+        fd = sock.fileno()
+        if fd < 0:  # already closed
+            return
+        try:
+            self.poller.register(fd)
+        except OSError:
+            sock.close()
+            raise
+        self.listeners[fd] = (sock, tag)
+
+    def _unlisten(self, fd):
+        sock, _ = self.listeners.pop(fd)
+        self.poller.unregister(fd)
+        with contextlib.suppress(OSError):
+            sock.close()
+
+    def _unlisten_tag(self, tag):
+        for fd, (_, tagged) in list(self.listeners.items()):
+            if tagged == tag:
+                self._unlisten(fd)
 
     def after(self, seconds, fn):
         """A `Timer` that runs `fn` once, `seconds` from now; for the loop's
@@ -409,16 +455,22 @@ class Loop:
         if self.connections.pop(connection.fd, None) is not None:
             self.poller.unregister(connection.fd)
 
-    def _accept(self):
+    def _accept(self, fd):
+        listener, tag = self.listeners[fd]
         while True:
             try:
-                sock, _ = self.listener.accept()
-            except OSError:
+                sock, _ = listener.accept()
+            except (BlockingIOError, ConnectionError):  # none waiting, or a client that gave up
+                return
+            except OSError as error:
+                if error.errno not in PASSING_ERRORS:
+                    self.log(f"a listener was closed ({describe_error(error)})")
+                    self._unlisten(fd)
                 return
             sock.setblocking(False)
             with contextlib.suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            connection = Connection(self, sock)
+            connection = Connection(self, sock, tag)
             self.connections[connection.fd] = connection
             self.poller.register(connection.fd)
             connection.timer = self.after(self.request_seconds,
@@ -445,8 +497,8 @@ class Loop:
         try:
             while not self.stopping:
                 for fd, readable, writable in self.poller.poll(self._next_wait()):
-                    if fd == self.listener.fileno():
-                        self._accept()
+                    if fd in self.listeners:
+                        self._accept(fd)
                     elif fd == self.wake_in.fileno():
                         with contextlib.suppress(OSError):
                             while self.wake_in.recv(4096):
@@ -477,7 +529,7 @@ class Loop:
     def close(self):
         """Send what is queued, then give every socket back."""
         with self.closing:
-            if self.listener is None:
+            if self.closed:
                 return
             self.stopping = True
             for connection in list(self.connections.values()):
@@ -488,9 +540,15 @@ class Loop:
                         connection.sock.settimeout(1.0)
                         connection.sock.sendall(connection.outbox)
                 connection.close()
-            with contextlib.suppress(OSError):
-                self.listener.close()
-            self.listener = None
+            for fd in list(self.listeners):
+                self._unlisten(fd)
+            # Set before the queue is drained, so `add_listener` or the drain closes every late socket.
+            self.closed = True
+            while self.calls:
+                fn, args = self.calls.popleft()
+                if fn == self._listen:
+                    with contextlib.suppress(OSError):
+                        args[0].close()
             self.wake_in.close()
             self.wake_out.close()
             self.poller.close()
