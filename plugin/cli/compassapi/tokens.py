@@ -149,11 +149,11 @@ or, for the output of a shell call, in `how`; `parts.label` maps each as the nam
 without the detail. `how` also holds the path of the file a Read, Write, Edit or
 MultiEdit result belongs to, and `meta` on a meta message that is the person's
 or an agent's text; `parts.label` reads neither. A file whose path is `host` is
-told with an empty `how`, the word that marks Claude Code's own text. Whether a command result is Compass command output, and
-so measured, does not depend on the group of the label a caller gives; a
-result the caller leaves out (None) has no part to measure. A custom label
-function takes no agent or link, so the work of a general-purpose agent is
-named by the caller alone. A request that cannot be split keeps the part
+told with an empty `how`, the word that marks Claude Code's own text. Whether a
+command result is Compass command output, and so measured, does not depend on
+the group of the label a caller gives; a result the caller leaves out (None) has
+no part to measure. A custom label function takes no agent or link, so the work
+of a general-purpose agent is named by the caller alone. A request that cannot be split keeps the part
 `UNSPLIT` of the group "everything else".
 
 `on_request` of `read_folder` is a function `(request, shares)` called once for

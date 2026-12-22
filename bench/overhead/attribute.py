@@ -5,8 +5,8 @@ the run log's (the counting rule: the last `result` totals of the build's
 session), the sessions' own `cost-state` totals, and the deduplicated sum of
 assistant records over the session, its `subagents/` files and (apart from the
 build) its capture workers. A response written as several records, or repeated
-in a subagent file, is counted once. The gaps between the totals are given
-names the transcripts show:
+in another session or subagent file, is counted once. The gaps between the
+totals are given names the transcripts show:
 
 - unfinished turn: a session killed at a cap writes no `cost-state`, and its
   last turn is in the transcript but never reached a `result` event; the tokens
@@ -470,10 +470,14 @@ def _request_texts(lines):
         messages = _resolve(request_id, requests, lookup, memo, replies)
         shape = shapes.get(request.get("shapeHash"))
         usage = tokens._usage_of(answers.get(request_id) or {})
+        api_tokens = None
+        if usage:
+            input_, _, cache_read, cache_write, cache_write_1h = usage
+            api_tokens = input_ + cache_read + cache_write + cache_write_1h
         row = {
             "id": request_id,
             "status": "ok",
-            "api_tokens": sum(usage) - usage[1] if usage else None,
+            "api_tokens": api_tokens,
             "bytes": None,
         }
         text = None

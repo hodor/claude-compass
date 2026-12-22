@@ -1,7 +1,7 @@
 """Tests for `compassapi.tokens.read_folder`: the reader of one Claude Code
-project folder, whose caller can name the text of each request and read, for
-each request, the position of its file in the reading and the last skill its
-session loaded. A reading made through `read_project` is the reading `read_folder` gives of the
+project folder, whose caller can name the text of each request, be handed each
+request with its shares, and read, for each request, the position of its file in
+the reading and the last skill its session loaded. A reading made through `read_project` is the reading `read_folder` gives of the
 same folder, and both equal `fixtures/token_reading_rich_folder.json`, the
 stored reading of one invented folder that holds every kind of text. Every
 session file here is invented in a temporary folder."""
@@ -863,7 +863,7 @@ SHIPPED_PARTS = {
 }
 
 
-def test_paths_and_meta_marks_leave_the_shipped_reading_unchanged(world):
+def test_the_default_labels_give_each_part_its_tokens_whatever_paths_and_marks_say(world):
     write_marked(world)
 
     rows = read_by_folder(world).by_part

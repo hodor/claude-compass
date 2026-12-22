@@ -70,18 +70,15 @@ import sessionslib
 from compassapi import parts, tokens
 
 CAPTURE_PROMPT = "Read the file .claude/skills/extract-lessons/SKILL.md"
-SKILL_BODY_START = tokens.SKILL_BODY_START
 # The kind of a subagent session whose parent is a builder session: the
 # builder's own review of its diff.
 BUILDER_REVIEW_KIND = "subagent:builder-review"
 SETUP_COMMAND = "<command-name>/compass:setup</command-name>"
-_COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
 _SKILL_NAME = re.compile(r"[A-Za-z0-9:_\-.]+")
 _VAULT_FOLDER = re.compile(r"(?:^|[\\/])\.compass[\\/]([^\\/]+)([\\/][^\\/]+)?")
 _CLAUDE_FILE = re.compile(r"(?:^|[\\/])\.claude[\\/](.+)$")
 _SAFE_PART = re.compile(r"[A-Za-z0-9_\-.]+")
 _VAULT_ROOT_FILES = ("index.md", "active.md", "backlog.md", "vision.md")
-_FILE_TOOLS = ("Read", "Write", "Edit", "MultiEdit")
 # The sources of the kinds of text whose name alone gives them.
 _TEXT_SOURCES = {
     "system prompt": "prefix:system prompt",
@@ -148,14 +145,14 @@ def _path_source(path):
         return f".compass/{folder}/" if _SAFE_PART.fullmatch(folder) else ".compass/(folder)/"
     install = _CLAUDE_FILE.search(path)
     if install:
-        parts = re.split(r"[\\/]", install.group(1))
-        if all(_SAFE_PART.fullmatch(part) for part in parts):
-            return ".claude/" + "/".join(parts[:3])
+        segments = re.split(r"[\\/]", install.group(1))
+        if all(_SAFE_PART.fullmatch(segment) for segment in segments):
+            return ".claude/" + "/".join(segments[:3])
         return ".claude/(file)"
     return "project"
 
 
-def source(kind, name, how=""):
+def source_name(kind, name, how=""):
     """The source name of one piece of text, from the kind, name and `how` the
     reader gives a label function."""
     if kind == "agent_prompt":
@@ -179,7 +176,7 @@ def source(kind, name, how=""):
         tool = detail if _SKILL_NAME.fullmatch(detail) else "unknown"
         if head == "tool call":
             return f"tool call:{tool}"
-        if tool in _FILE_TOOLS:
+        if tool in tokens._FILE_TOOLS:
             return f"tool result:{tool} {_path_source(how)}"
         return f"tool result:{tool}"
     if head == "tool definitions":
@@ -192,7 +189,7 @@ def source(kind, name, how=""):
 def _label(kind, name, how):
     """The label of one piece of text: its source as the part, the family of the
     source as the group."""
-    found = source(kind, name, how)
+    found = source_name(kind, name, how)
     return parts.Label(group(found), found)
 
 
@@ -341,7 +338,8 @@ def _count(session, request, shares):
 
 def summarize(sessions, runs=()):
     """The summary of `sessions`; `runs` are the reconciliation rows of the
-    reading they come from."""
+    reading they come from, one per process run that wrote a total, and
+    `sessions_checked` counts the rows that report tokens."""
     by_kind, by_source, by_phase, models = {}, {}, {}, {}
     counts = {}
     launches = {}
@@ -420,12 +418,12 @@ def _by_agent(launches):
     return table
 
 
-def _shares(tokens):
+def _shares(amounts):
     """{name: share of the total}, empty when nothing was counted."""
-    total = sum(tokens.values())
+    total = sum(amounts.values())
     if total <= 0:
         return {}
-    return {name: round(value / total, 4) for name, value in tokens.items() if value > 0}
+    return {name: round(value / total, 4) for name, value in amounts.items() if value > 0}
 
 
 def _rounded(table):
@@ -504,13 +502,13 @@ def _public_path(path_source, known):
         if folder in _VAULT_ROOT_FILES or folder == "(file)":
             return path_source
         return ".compass/(other)"
-    parts = path_source[len(".claude/"):].split("/")
-    if len(parts) >= 2 and parts[0] in ("skills", "agents", "rules"):
-        name = parts[1][:-3] if parts[1].endswith(".md") else parts[1]
+    segments = path_source[len(".claude/"):].split("/")
+    if len(segments) >= 2 and segments[0] in ("skills", "agents", "rules"):
+        name = segments[1][:-3] if segments[1].endswith(".md") else segments[1]
         if name in known:
             return path_source
-    if parts and parts[0] in ("cli", "hooks"):
-        return f".claude/{parts[0]}/"
+    if segments and segments[0] in ("cli", "hooks"):
+        return f".claude/{segments[0]}/"
     return ".claude/(other)"
 
 

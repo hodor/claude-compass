@@ -9,6 +9,7 @@ Interface under test:
         summary["by_source"]         {source: {...}}
         summary["by_phase"]          {phase: {...}}
         summary["reconciliation"]    {"sessions_checked", "largest_gap"}
+        summary["method"]            the reader's counting method
     token_profile.session_kind(lines) -> "setup" | "build" | "capture-worker"
     token_profile.render(summary) -> markdown text
 
@@ -304,7 +305,7 @@ def test_reading_a_skill_file_in_the_main_session_moves_the_phase_to_that_skill(
     write_session(folder, SECRET_SESSION, [
         shape(), request("r1"),
         user_text("<command-message>compass:vision</command-message>\n<command-name>/compass:vision</command-name>"),
-        user_text(token_profile.SKILL_BODY_START + ": vision skill text", meta=True),
+        user_text(tokens.SKILL_BODY_START + ": vision skill text", meta=True),
         assistant("m1", usage(write=100, output=10), [
             {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": path}}]),
         tool_result("t1", "plan skill text"),
@@ -789,7 +790,7 @@ def command(name):
 
 def write_invented_build(folder):
     """A build session holding every kind of text, with a builder under it."""
-    body_start = token_profile.SKILL_BODY_START
+    body_start = tokens.SKILL_BODY_START
     write_session(folder, SECRET_SESSION, [
         shape(), request("r1"),
         attachment("skill_listing", 300, content="- spec: write\n- build: build"),
@@ -904,7 +905,7 @@ INVENTED_PHASES = {
 }
 
 
-def test_the_source_names_and_tokens_of_an_invented_build(folder):
+def test_each_text_of_a_build_takes_its_source_name_and_share_of_tokens(folder):
     write_invented_build(folder)
 
     summary = token_profile.profile_folder(folder)
@@ -1007,4 +1008,4 @@ def test_a_session_with_no_request_shape_and_an_image_have_sources_of_their_own(
     ("command_output", "compass review", "PowerShell", "tool result:PowerShell"),
 ])
 def test_a_piece_of_text_takes_its_source_name_from_what_the_reader_tells(kind, name, how, expected):
-    assert token_profile.source(kind, name, how) == expected
+    assert token_profile.source_name(kind, name, how) == expected
