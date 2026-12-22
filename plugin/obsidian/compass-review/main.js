@@ -2298,6 +2298,33 @@ function maskInert(text) {
   return text.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, blank);
 }
 
+// Whether a process with the id `pid` runs now.
+function processRuns(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+// What `machine.js` reads files through, over a vault adapter.
+function machineFiles(adapter) {
+  return {
+    read: (path) => adapter.read(path),
+    list: async (folder) => (await adapter.list(folder)).files,
+    mtime: async (path) => {
+      try {
+        const stat = typeof adapter.stat === "function" ? await adapter.stat(path) : null;
+        return stat && typeof stat.mtime === "number" ? stat.mtime : null;
+      } catch (e) {
+        return null;
+      }
+    },
+    alive: processRuns,
+  };
+}
+
 // Why the text of `machine.js` holds no usable table, or null when it holds one:
 // the JSON between its MACHINE markers parses to an object with parts, states
 // and events.
@@ -3364,6 +3391,7 @@ class CompassReview extends Plugin {
     rec.answerFields = pageAnswerFields(pageText);
     rec.lastText = null;
     rec.lastStatus = "null";
+    rec.ownStatus = null;
     rec.lastTour = tourKey(null);
     rec.idMap = new Map();
     rec.base = new Map();
@@ -3389,11 +3417,13 @@ class CompassReview extends Plugin {
         };
         seenRound = Number.isInteger(body.tour_seen) ? body.tour_seen : 0;
         rec.lastText = text;
-        rec.lastStatus = JSON.stringify(saved.status);
+        rec.ownStatus = saved.status;
         rec.lastTour = tourKey(body);
         for (const n of body.notes) if (isPlain(n) && typeof n.id === "string") rec.base.set(n.id, cloneJson(n));
       }
       sends = await this.lastSendNumber(rec.entry);
+      saved.status = (await this.judgedStatus(rec)) || saved.status;
+      rec.lastStatus = JSON.stringify(saved.status);
     }
     rec.openIds = openQuestionIds(rec.answerFields, saved.answers);
     rec.pageText = pageText;
@@ -3608,13 +3638,40 @@ class CompassReview extends Plugin {
       if (!rec.entry || !rec.frame) continue;
       try {
         await this.pushNotes(rec, false);
+        await this.pushStatus(rec);
       } catch (e) {
         console.warn("[compass-review] reading the notes failed", e);
       }
     }
   }
 
-  // Posts the replies, tour and status of the notes file to the page. A file
+  // The status the review's files and the owning session's turn give the page,
+  // or null where the status of the notes file says it all.
+  async judgedStatus(rec) {
+    try {
+      if (!this.machine) {
+        const text = await this.app.vault.adapter.read(`${this.manifest.dir}/${MACHINE_FILE}`);
+        const held = { exports: {} };
+        new Function("module", "self", text)(held, {});
+        this.machine = held.exports;
+      }
+      return await this.machine.readShown(machineFiles(this.app.vault.adapter), rec.entry.path, Date.now() / 1000);
+    } catch (e) {
+      console.warn("[compass-review] the state of the review could not be read", e);
+      return null;
+    }
+  }
+
+  // Posts the status to the page when it differs from the one it holds.
+  async pushStatus(rec) {
+    if (!rec.entry || !rec.frame || !rec.loaded) return;
+    const status = (await this.judgedStatus(rec)) || rec.ownStatus || null;
+    if (JSON.stringify(status) === rec.lastStatus) return;
+    rec.lastStatus = JSON.stringify(status);
+    this.post(rec, { type: "status", status });
+  }
+
+  // Posts the replies and tour of the notes file and the status to the page. A file
   // that is not whole, or is the one the page already has, posts nothing, and a
   // read that began before a newer read was posted is dropped.
   async pushNotes(rec, force) {
@@ -3636,10 +3693,8 @@ class CompassReview extends Plugin {
       rec.lastTour = tourKey(body);
       this.post(rec, { type: "tour", steps: body.tour, plan: tourPlanOf(body) });
     }
-    if (isPlain(body.status) && JSON.stringify(body.status) !== rec.lastStatus) {
-      rec.lastStatus = JSON.stringify(body.status);
-      this.post(rec, { type: "status", status: body.status });
-    }
+    rec.ownStatus = isPlain(body.status) ? body.status : null;
+    await this.pushStatus(rec);
   }
 
   // A message from a page frame. Only the frames this add-on drew are heard,
