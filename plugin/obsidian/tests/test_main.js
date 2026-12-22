@@ -9449,7 +9449,7 @@ describe("page: messages the add-on refuses", () => {
 // real `compass review` reading and writing the files the add-on writes.
 
 const pxChild = require("node:child_process");
-const pxOs = require("node:os");
+const { makeTempDir: pxTempDir, removeTree: pxRemoveTree } = require(path.join(__dirname, "tmp_folders.js"));
 
 const PX_CLI_DIR = path.join(__dirname, "..", "..", "cli");
 const PX_COMPASS = path.join(PX_CLI_DIR, "compass");
@@ -9481,8 +9481,8 @@ function pxAdapter(root) {
 // A project folder holding a `.compass` vault that is also the Obsidian vault,
 // with the record, its page, the layer and the review's request.
 function pxVault(t) {
-  const base = fs.mkdtempSync(path.join(pxOs.tmpdir(), "compass-page-adv-"));
-  t.after(() => { try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) { /* a child process may still hold a file */ } });
+  const base = pxTempDir("compass-page-adv-");
+  t.after(() => { pxRemoveTree(base); });
   const project = path.join(base, "project");
   const vault = path.join(project, ".compass");
   const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(vault, rel)), { recursive: true }); fs.writeFileSync(path.join(vault, rel), text); };

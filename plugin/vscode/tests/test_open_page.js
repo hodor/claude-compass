@@ -29,9 +29,9 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
-const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const { makeTempDir } = require("../../obsidian/tests/tmp_folders.js");
 
 const EXT_DIR = path.resolve(__dirname, "..", "compass-review");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -203,7 +203,7 @@ class Env {
 }
 
 async function begin(t, { folders = ["orchard"] } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compass-open-page-"));
+  const root = makeTempDir("compass-open-page-");
   const dirs = folders.map((name) => path.join(root, name));
   for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
   const host = makeHost(dirs);
