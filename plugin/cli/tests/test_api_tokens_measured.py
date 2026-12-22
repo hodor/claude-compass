@@ -28,8 +28,6 @@ COVERAGE = "command coverage"
 SYSTEM = "Claude Code's system prompt"
 TOOL_CALLS = "tool calls"
 TOOL_RESULTS = "tool results"
-MESSAGES = "your messages"
-NOTICES = "Claude Code notices"
 
 CALL = {"command": "python .claude/cli/compass review notes"}
 OTHER_CALL = {"command": "python .claude/cli/compass review other-notes"}
@@ -281,10 +279,13 @@ def test_the_row_of_a_measured_part_carries_its_measured_tokens(world):
 
 def test_the_reading_counts_measured_and_estimated_results(world):
     step_session(world, after=followers(2))
-    reading = read(world)
-    assert results_of(reading) == {"measured": 1, "estimated": 0}
+    assert results_of(read(world)) == {"measured": 1, "estimated": 0}
+
+
+def test_the_counting_method_number_is_two(world):
+    step_session(world)
     assert tokens.METHOD == 2
-    assert reading.as_dict()["method"] == 2
+    assert read(world).as_dict()["method"] == 2
 
 
 def test_a_measured_result_is_counted_once_however_many_requests_carry_it(world):
