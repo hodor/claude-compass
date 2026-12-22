@@ -109,25 +109,39 @@ def engine_bytes(work, name):
 
 
 def read_licence(work, name):
-    """The licence of an engine as its own files state it: the `license`
-    field of its package and the first line of its licence file."""
-    spec = ENGINES.get(name, {})
+    """The licence of an engine as its own files state it: the licence field
+    of its package and the first line of its licence file."""
     meta = load_candidate(name)
     package = meta.get("package")
     if not package:
         return {"license": meta["license"], "source": "browser built-in; no package"}
-    package_json = Path(work) / "node_modules" / package / "package.json"
-    declared = None
-    if package_json.exists():
-        declared = json.loads(package_json.read_text(encoding="utf-8")).get("license")
+    if name == "manim":
+        import renderlib
+
+        folders = sorted((renderlib.find_render_venv() / "Lib" / "site-packages").glob("manim-*.dist-info"))
+        if not folders:
+            return {"license": None, "source": "manim is not installed in the tool folder"}
+        declared = None
+        for line in (folders[0] / "METADATA").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("License-Expression:", "License:")):
+                declared = line.split(":", 1)[1].strip()
+                break
+        files = [f for f in sorted(folders[0].rglob("LICENSE*")) if f.is_file()]
+        source = f"{folders[0].name}/METADATA"
+    else:
+        folder = Path(work) / "node_modules" / package
+        package_json = folder / "package.json"
+        declared = json.loads(package_json.read_text(encoding="utf-8")).get("license") if package_json.exists() else None
+        files = [f for f in sorted(folder.glob("LICENSE*")) + sorted(folder.glob("LICENCE*")) if f.is_file()]
+        source = f"{package}/package.json"
     first = None
-    licence_file = Path(work) / spec["licence"] if spec.get("licence") else None
-    if licence_file and licence_file.exists():
-        for line in licence_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    if files:
+        for line in files[0].read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip():
                 first = line.strip()
                 break
-    return {"license": declared, "source": f"{package}/package.json", "licence_file_first_line": first}
+    return {"license": declared, "source": source, "licence_file": files[0].name if files else None,
+            "licence_file_first_line": first}
 
 
 def run_git(folder, *args):
