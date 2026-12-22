@@ -116,10 +116,10 @@ def scan_refs(repo_root, vault_dir, base_from="blame"):
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             bases = _resolve_bases(repo, refs, base_from, head, pool)
-            pinned = _prefer_written_commits(repo, docs, bases)
+            _prefer_written_commits(repo, docs, bases)
             for ref in refs:
                 ref["base_commit"] = bases.get((ref["file"], ref["line"]))
-            _advance_bases(repo, refs, pinned, head, blobs)
+            _advance_bases(repo, refs, head, blobs)
             diffs, renames = _gather_history(repo, refs, head, pool)
         records = [
             _classify(ref, ref["base_commit"], head, diffs, renames, blobs)
@@ -466,9 +466,8 @@ def _prefer_written_commits(repo, docs, bases):
     """Replace, in `bases`, the base of each citing line of a document whose
     frontmatter `git_commit` resolves to a project commit: always for a
     record of its date, which is read at the commit it was written at, and
-    for any other document when the named commit is later than the base.
-    Returns the set of `(document, line)` keys replaced."""
-    resolved, ancestry, pinned = {}, {}, set()
+    for any other document when the named commit is later than the base."""
+    resolved, ancestry = {}, {}
     for key, base in list(bases.items()):
         info = docs.get(key[0]) or {}
         sha = info.get("git_commit")
@@ -480,8 +479,6 @@ def _prefer_written_commits(repo, docs, bases):
         if full is not None and (
                 info["record"] or _is_ancestor(repo, base, full, ancestry)):
             bases[key] = full
-            pinned.add(key)
-    return pinned
 
 
 def _covering_commit(repo, base, head, path, last, blobs, cache):
@@ -503,16 +500,15 @@ def _covering_commit(repo, base, head, path, last, blobs, cache):
     return cache[key]
 
 
-def _advance_bases(repo, refs, pinned, head, blobs):
+def _advance_bases(repo, refs, head, blobs):
     """Move `base_commit` of each reference whose cited path is absent at its
     base, or shorter there than the cited range, to the first later commit
-    where the path covers the range. A line whose base `_prefer_written_commits`
-    replaced stays."""
+    where the path covers the range. A commit a document names in
+    `git_commit` that lacks the cited lines moves on the same way."""
     cache = {}
     for ref in refs:
         base = ref["base_commit"]
-        if (ref["malformed"] or base is None or head is None or base == head
-                or (ref["file"], ref["line"]) in pinned):
+        if ref["malformed"] or base is None or head is None or base == head:
             continue
         lines = blobs.lines(base, ref["norm"])
         if lines is not None and len(lines) >= ref["ref_end"]:

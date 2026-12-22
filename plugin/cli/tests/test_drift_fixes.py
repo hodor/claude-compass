@@ -347,6 +347,21 @@ class BaseTests(unittest.TestCase):
         self.assertEqual(record["base"], current)
         self.assertEqual(record["class"], "unchanged")
 
+    def test_git_commit_that_lacks_the_cited_lines_moves_forward(self):
+        """Adversarial where: a document written in a worktree names a commit
+        at which the cited file is still shorter than the cited range, and the
+        citation reads as malformed for good."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N", 2))
+        short = commit_at(project, "short", 100)
+        write(project, "src/new.py", source("N", 8))
+        grown = commit_at(project, "grown", 200)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:5`.", short[:10]))
+        commit_at(vault, "doc", 300)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], grown)
+        self.assertEqual(record["class"], "unchanged")
+
     def test_unresolvable_git_commit_falls_back_to_the_base(self):
         """Adversarial where: a `git_commit` naming no commit of the project
         leaves the reference with no base."""
