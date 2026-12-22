@@ -471,6 +471,9 @@ class Loop:
             with contextlib.suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             connection = Connection(self, sock, tag)
+            # A listener its owner closed can still be held under the number this client now has.
+            if connection.fd in self.listeners:
+                self._unlisten(connection.fd)
             self.connections[connection.fd] = connection
             self.poller.register(connection.fd)
             connection.timer = self.after(self.request_seconds,
