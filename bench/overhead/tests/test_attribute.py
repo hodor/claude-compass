@@ -153,6 +153,30 @@ def test_a_response_written_as_several_records_and_in_a_subagent_file_counts_onc
     assert result["records"]["responses"] == 1
 
 
+def test_a_response_repeated_in_a_resumed_session_file_counts_once_in_a_build(folder):
+    use = usage(3, 100, 50, 10)
+    repeated = assistant("m1", use, "2026-01-01T00:00:01.000Z")
+    write_session(folder, SESSION, [user("start"), repeated, stop("2026-01-01T00:00:02.000Z")])
+    write_session(folder, OTHER_SESSION, [
+        user("resume", ts="2026-01-01T00:00:03.000Z"), repeated, stop("2026-01-01T00:00:04.000Z"),
+    ])
+    result = attribute.reconcile_build(folder, {"weighted": 0, "raw": 0})
+    assert result["records"]["raw"] == tokens(use)
+    assert result["records"]["responses"] == 1
+
+
+def test_a_request_whose_response_holds_no_tokens_is_marked_as_having_no_response():
+    lines = [
+        {"type": "api-request-shape", "shapeHash": "h", "shape": {"system": "sys", "tools": []}},
+        {"type": "api-request", "id": "q", "shapeHash": "h", "base": None, "keep": 0, "tail": []},
+        {"type": "assistant", "requestRef": "q",
+         "message": {"id": "m", "model": OPUS, "usage": usage(), "content": []}},
+    ]
+    row = attribute.rebuild_requests(lines)[0]
+    assert row["status"] == "no response"
+    assert row["api_tokens"] is None
+
+
 def test_a_constructed_mismatch_is_flagged_with_its_size_and_no_cause(folder):
     logged = clean_build(folder)
     inflated = {"weighted": logged["weighted"] * 1.1, "raw": int(logged["raw"] * 1.1)}
@@ -407,6 +431,13 @@ def test_attachment_kinds_pool_over_folders_and_name_a_typeless_attachment_unkno
     found = attribute.attachment_kinds([folder, second])
     assert found["skill_listing"]["reached"] == 2 and found["skill_listing"]["chars"] == 3
     assert found["unknown"]["reached"] == 1
+
+
+def test_a_record_whose_text_holds_a_unicode_line_separator_is_read_whole(folder):
+    record = attachment("skill_listing", [{"content": "a" + chr(0x2028) + "b"}])
+    (folder / f"{SESSION}.jsonl").write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    found = attribute.attachment_kinds([folder])
+    assert found["skill_listing"] == {"reached": 1, "empty": 0, "chars": 3}
 
 
 # request text against the API's input count

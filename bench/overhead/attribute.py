@@ -57,6 +57,7 @@ import launch
 import records
 import sandbox
 import token_profile
+from compassapi import tokens
 
 UNFINISHED_TURN = "unfinished turn"
 AUXILIARY_REQUEST = "auxiliary request"
@@ -109,29 +110,34 @@ def _totals(models):
     return raw, sum(kinds["weighted"] for kinds in models.values())
 
 
-def _family(folder, path, lines, kind, cut=None):
+def _family(requests, path, lines, cut=None):
     """({model: kinds}, responses) of a top-level session and its subagent
-    files. `cut` = (end index, timestamp, strict) keeps the first `end` lines
-    and the subagent lines stamped no later (strictly earlier when `strict`)."""
-    if cut is None:
-        parent_lines = lines
-    else:
-        parent_lines = lines[: cut[0]]
-    first = token_profile.profile_session(parent_lines, kind)
-    parent_ids = frozenset(first["counted_ids"])
-    family = [first]
-    for agent_path in _subagent_files(folder, path.stem):
-        agent_lines = token_profile._read_lines(agent_path)
-        if cut is not None and cut[1] is not None:
-            agent_lines = [
-                item for item in agent_lines
-                if not item.get("timestamp") or (item["timestamp"] < cut[1] if cut[2] else item["timestamp"] <= cut[1])
-            ]
-        elif cut is not None:
-            agent_lines = []
-        agent = token_profile._agent_type(agent_path.with_name(agent_path.stem + ".meta.json"))
-        family.append(token_profile.profile_session(agent_lines, f"subagent:{agent}", skip_ids=parent_ids))
-    return token_profile._family_models(family), sum(session["requests"] for session in family)
+    files, from the `requests` of their folder's reading. `cut` = (end index,
+    timestamp, strict) keeps the responses of the first `end` lines and the
+    subagent responses that began no later (strictly earlier when `strict`)."""
+    side = path.with_suffix("") / "subagents"
+    mine = [request for request in requests if request.file == path or request.file.parent == side]
+    if cut is not None:
+        end, stamp, strict = cut
+        kept = {
+            (item.get("message") or {}).get("id") or item.get("requestId")
+            for item in lines[:end] if item.get("type") == "assistant"
+        }
+        limit = tokens._when(stamp)
+
+        def before(request):
+            if request.file == path:
+                return request.response_id in kept
+            if limit is None:
+                return False
+            return request.timestamp < limit if strict else request.timestamp <= limit
+
+        mine = [request for request in mine if before(request)]
+    models = {}
+    for request in mine:
+        model, kinds = token_profile.spent(request)
+        token_profile._add(models, model, kinds)
+    return models, len(mine)
 
 
 def _last_turn_end(lines):
@@ -221,6 +227,7 @@ def reconcile_build(folder, logged):
     if not paths:
         raise ValueError("the folder holds no session transcript")
 
+    requests = tokens.read_folder(folder).requests
     records_models, responses = {}, 0
     cost_models, reporting, missing = {}, 0, 0
     causes = {}
@@ -242,7 +249,7 @@ def reconcile_build(folder, logged):
     for path in paths:
         lines = token_profile._read_lines(path)
         kind = token_profile.session_kind(lines)
-        models, count = _family(folder, path, lines, kind)
+        models, count = _family(requests, path, lines)
         if kind == "capture-worker":
             raw, weighted = _totals(models)
             workers += 1
@@ -259,7 +266,7 @@ def reconcile_build(folder, logged):
         if state is None:
             missing += 1
             cut = _last_turn_end(lines)
-            kept, _ = _family(folder, path, lines, kind, cut=cut)
+            kept, _ = _family(requests, path, lines, cut=cut)
             full_raw, full_weighted = _totals(models)
             kept_raw, kept_weighted = _totals(kept)
             unfinished_raw += full_raw - kept_raw
@@ -332,7 +339,7 @@ def attachment_kinds(folders):
                 name = attachment.get("type") if isinstance(attachment, dict) else None
                 kind = name if isinstance(name, str) and token_profile._SKILL_NAME.fullmatch(name) else "unknown"
                 entry = found.setdefault(kind, {"reached": 0, "empty": 0, "chars": 0})
-                chars = token_profile._chars(item.get("rendered"))
+                chars = tokens._chars(item.get("rendered"))
                 if chars > 0:
                     entry["reached"] += 1
                     entry["chars"] += chars
@@ -462,11 +469,11 @@ def _request_texts(lines):
         request = requests[request_id]
         messages = _resolve(request_id, requests, lookup, memo, replies)
         shape = shapes.get(request.get("shapeHash"))
-        usage = token_profile._usage(answers.get(request_id))
+        usage = tokens._usage_of(answers.get(request_id) or {})
         row = {
             "id": request_id,
             "status": "ok",
-            "api_tokens": usage["input"] + usage["cache_read"] + usage["cache_write"] if usage else None,
+            "api_tokens": sum(usage) - usage[1] if usage else None,
             "bytes": None,
         }
         text = None

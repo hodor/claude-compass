@@ -14,16 +14,18 @@ import pytest
 
 import token_profile
 
-from test_token_profile import SECRET_SESSION, assistant, build_lines, usage, user_text, write_agent, write_session
+from test_token_profile import (
+    SECRET_SESSION, assistant, build_lines, request, shape, usage, user_text, write_agent, write_session,
+)
 
 UNPRICED = "claude-zzz-9-9"
 
 
 def lines_for(model, use=None):
     use = use or usage(input_=100, output=50)
-    record = assistant("m1", use, [{"type": "text", "text": "ok"}])
+    record = assistant("u1", use, [{"type": "text", "text": "ok"}])
     record["message"]["model"] = model
-    return [user_text("hello there"), record]
+    return [shape(), request("r1"), user_text("hello there"), record]
 
 
 @pytest.fixture
@@ -85,7 +87,7 @@ def test_an_unpriced_model_with_no_tokens_raises_no_warning(folder):
 def test_the_unknown_model_placeholder_is_named_too(folder):
     record = assistant("m1", usage(input_=10, output=5), [{"type": "text", "text": "ok"}])
     record["message"].pop("model")
-    write_session(folder, SECRET_SESSION, [user_text("hello there"), record])
+    write_session(folder, SECRET_SESSION, [shape(), request("r1"), user_text("hello there"), record])
 
     summary = token_profile.profile_folder(folder)
 
