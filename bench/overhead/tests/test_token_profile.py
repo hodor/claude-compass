@@ -9,6 +9,7 @@ Interface under test:
         summary["by_source"]         {source: {...}}
         summary["by_phase"]          {phase: {...}}
         summary["reconciliation"]    {"sessions_checked", "largest_gap"}
+        summary["method"]            the reader's counting method
     token_profile.session_kind(lines) -> "setup" | "build" | "capture-worker"
     token_profile.render(summary) -> markdown text
 
@@ -20,13 +21,16 @@ phase; a session's own totals compared without its subagents; message text, a
 session id, a project path or a project file name leaking into the summary.
 """
 
+import itertools
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import records
 import token_profile
+from compassapi import tokens
 
 MODEL = "claude-opus-5-5"
 SECRET_TEXT = "the user wants a lighthouse keeper simulator"
@@ -34,9 +38,18 @@ SECRET_SESSION = "9f8e7d6c-1111-4222-8333-444455556666"
 SECRET_PATH = "C:/work/proj-secret/.compass/specs/SPEC-001-lighthouse-keeper.md"
 
 
+_SECONDS = itertools.count()
+
+
+def stamp():
+    """The next second of an invented day, so records are in the order made."""
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=next(_SECONDS))
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 def assistant(message_id, usage, blocks, request_ref="r1", sidechain=False):
     return {
-        "type": "assistant", "isSidechain": sidechain, "sessionId": SECRET_SESSION, "requestRef": request_ref,
+        "type": "assistant", "timestamp": stamp(), "isSidechain": sidechain, "sessionId": SECRET_SESSION, "requestRef": request_ref,
         "message": {"id": message_id, "model": MODEL, "usage": usage, "content": blocks},
     }
 
@@ -47,21 +60,23 @@ def usage(input_=0, read=0, write=0, output=0):
 
 
 def user_text(text, meta=False):
-    record = {"type": "user", "sessionId": SECRET_SESSION, "message": {"role": "user", "content": text}}
+    record = {"type": "user", "timestamp": stamp(), "sessionId": SECRET_SESSION,
+              "message": {"role": "user", "content": text}}
     if meta:
         record["isMeta"] = True
     return record
 
 
 def tool_result(tool_id, text):
-    return {"type": "user", "message": {"role": "user", "content": [
+    return {"type": "user", "timestamp": stamp(), "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": tool_id, "content": text}]}}
 
 
-def shape(system_chars=400):
+def shape(system_chars=400, tools=True):
+    named = [{"name": "Bash", "description": "b" * 100}, {"name": "Skill", "description": "k" * 300}]
     return {"type": "api-request-shape", "shapeHash": "h1", "shape": {
         "system": [{"type": "text", "text": "s" * system_chars}],
-        "tools": [{"name": "Bash", "description": "b" * 100}, {"name": "Skill", "description": "k" * 300}],
+        "tools": named if tools else [],
     }}
 
 
@@ -166,10 +181,12 @@ def test_a_compaction_leaves_the_old_context_uncharged(folder):
 def test_sessions_are_classified_and_a_subagents_skills_stay_out_of_the_build_phases(folder):
     write_session(folder, SECRET_SESSION, build_lines())
     write_session(folder, "worker", [
+        shape(), request("r1"),
         user_text(token_profile.CAPTURE_PROMPT + " and follow its steps"),
         assistant("w1", usage(write=100, output=5), [{"type": "text", "text": "ok"}]),
     ])
     write_session(folder, "setup-only", [
+        shape(), request("r1"),
         user_text("<command-message>compass:setup</command-message>\n" + token_profile.SETUP_COMMAND),
         assistant("s1", usage(write=100, output=5), [{"type": "text", "text": "ok"}]),
     ])
@@ -177,6 +194,7 @@ def test_sessions_are_classified_and_a_subagents_skills_stay_out_of_the_build_ph
     agents.mkdir(parents=True)
     (agents / "agent-a1.meta.json").write_text(json.dumps({"agentType": "researcher"}), encoding="utf-8")
     write_session(agents, "agent-a1", [
+        shape(), request("r1"),
         user_text("research brief"),
         user_text("<command-message>methodology</command-message>\n<command-name>methodology</command-name>\n"
                   + "w" * 3000, meta=True),
@@ -285,8 +303,9 @@ def test_reading_a_skill_file_in_the_main_session_moves_the_phase_to_that_skill(
     their SKILL.md (not through the Skill tool) books the rest of the build to
     the first skill, in either path spelling."""
     write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
         user_text("<command-message>compass:vision</command-message>\n<command-name>/compass:vision</command-name>"),
-        user_text(token_profile.SKILL_BODY_START + ": vision skill text", meta=True),
+        user_text(tokens.SKILL_BODY_START + ": vision skill text", meta=True),
         assistant("m1", usage(write=100, output=10), [
             {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": path}}]),
         tool_result("t1", "plan skill text"),
@@ -351,12 +370,14 @@ def test_a_forked_subagent_does_not_count_the_parent_response_it_repeats(folder)
     """Adversarial where: a fork's file repeats the parent's last response,
     and its tokens are counted in both files."""
     write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
         user_text("go"),
         assistant("m1", usage(write=700, output=10), [{"type": "text", "text": "spawning"}]),
     ])
     agents = folder / SECRET_SESSION / "subagents"
     agents.mkdir(parents=True)
     write_session(agents, "agent-f1", [
+        shape(), request("r1"),
         {"type": "fork-context-ref", "parentLastUuid": "x"},
         assistant("m1", usage(write=700, output=10), [{"type": "text", "text": "spawning"}], sidechain=True),
         user_text("fork brief"),
@@ -386,7 +407,7 @@ def write_agent(folder, parent, name, agent_type, usages):
     agents = folder / parent / "subagents"
     agents.mkdir(parents=True, exist_ok=True)
     (agents / f"{name}.meta.json").write_text(json.dumps({"agentType": agent_type}), encoding="utf-8")
-    lines = [user_text("b" * 300)]
+    lines = [shape(100, tools=False), request("r1"), user_text("b" * 300)]
     for index, one in enumerate(usages):
         lines.append(assistant(f"{name}-{index}", one, [{"type": "text", "text": "ok"}], sidechain=True))
     write_session(agents, name, lines)
@@ -436,7 +457,8 @@ def test_by_agent_shares_split_a_types_tokens_by_source_family_and_sum_to_one(fo
 
     shares = token_profile.profile_folder(folder)["by_agent"]["subagent:builder"]["families"]
 
-    assert shares == {"user": pytest.approx(100 / 150, abs=1e-3), "output": pytest.approx(50 / 150, abs=1e-3)}
+    assert shares == {"prefix": pytest.approx(25 / 150, abs=1e-3), "user": pytest.approx(75 / 150, abs=1e-3),
+                      "output": pytest.approx(50 / 150, abs=1e-3)}
     assert sum(shares.values()) == pytest.approx(1.0, abs=1e-3)
 
 
@@ -548,7 +570,7 @@ def write_child(folder, parent_session, agent_id, agent_type, usages, parent_age
         if parent_agent_id is not None:
             record["parentAgentId"] = parent_agent_id
         (agents / f"agent-{agent_id}.meta.json").write_text(json.dumps(record), encoding="utf-8")
-    lines = [user_text("b" * 300)]
+    lines = [shape(100, tools=False), request("r1"), user_text("b" * 300)]
     for index, one in enumerate(usages):
         lines.append(assistant(f"{agent_id}-{index}", one, [{"type": "text", "text": "ok"}], sidechain=True))
     write_session(agents, f"agent-{agent_id}", lines)
@@ -751,3 +773,254 @@ def test_the_builder_review_kind_passes_the_public_vocabulary_without_widening_i
     prefix match that also lets `subagent:builder-reviewer` through. `known`
     holds no review name, so only the fixed entry can admit it."""
     assert token_profile.public_source(source, frozenset({"builder"})) == expected
+
+
+def make_attachment(kind, rendered_chars, **fields):
+    return {"type": "attachment", "timestamp": stamp(), "attachment": {"type": kind, **fields},
+            "rendered": [{"content": "a" * rendered_chars}]}
+
+
+def call(tool_id, name, **given):
+    return {"type": "tool_use", "id": tool_id, "name": name, "input": given}
+
+
+def make_command_text(name):
+    return f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>"
+
+
+def write_invented_build(folder):
+    """A build session holding every kind of text, with a builder under it."""
+    body_start = tokens.SKILL_BODY_START
+    write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
+        make_attachment("skill_listing", 300, content="- spec: write\n- build: build"),
+        make_attachment("agent_listing_delta", 120, addedLines=["- builder: builds"]),
+        make_attachment("instructions", 500, files=[{"path": "p/.claude/rules/compass-pipeline.md", "content": "x" * 200}]),
+        make_attachment("nested_memory", 90, path="p/.claude/rules/x.md"),
+        make_attachment("hook_additional_context", 150, content=["Compass conventions for a.py:"]),
+        make_attachment("invoked_skills", 200, skills=[{"name": "spec", "content": "y" * 100}]),
+        make_attachment("todo_reminder", 60),
+        make_attachment("queued_command", 40, origin={"kind": "task-notification"}),
+        make_attachment("edited_text_file", 30),
+        user_text("u" * 700),
+        user_text("<task-notification>" + "n" * 80),
+        user_text("<system-reminder>" + "s" * 90),
+        user_text("Caveat: " + "c" * 50, meta=True),
+        user_text("<system-reminder>" + "m" * 70, meta=True),
+        user_text(make_command_text("compass:plan")),
+        user_text(body_start + "p" * 900, meta=True),
+        assistant("m1", usage(input_=5, write=4000, output=40), [
+            {"type": "thinking", "thinking": "h" * 120}, {"type": "text", "text": "t" * 60},
+            call("t1", "Skill", skill="compass:spec")]),
+        tool_result("t1", "Launching skill"),
+        user_text(body_start + "k" * 600, meta=True),
+        assistant("m2", usage(input_=2, read=3000, write=800, output=60), [
+            call("t2", "Read", file_path=SECRET_PATH),
+            call("t3", "Write", file_path="C:/p/.claude/skills/spec/SKILL.md", content="w" * 90),
+            call("t4", "Edit", file_path="C:/p/src/main.py"),
+            call("t5", "Bash", command="ls"),
+            call("t6", "Grep", pattern="x")]),
+        tool_result("t2", "a" * 800), tool_result("t3", "b" * 40), tool_result("t4", "c" * 50),
+        tool_result("t5", "d" * 300), tool_result("t6", "e" * 200), tool_result("gone", "f" * 25),
+        assistant("m3", usage(input_=1, read=4200, write=900, output=20), [
+            call("t7", "Read", file_path="C:/p/.claude/skills/build/SKILL.md")]),
+        tool_result("t7", "g" * 400),
+        assistant("m4", usage(read=5000, write=100, output=10), [{"type": "text", "text": "ok"}]),
+        {"type": "system", "subtype": "compact_boundary", "timestamp": stamp()},
+        {"type": "user", "isCompactSummary": True, "timestamp": stamp(),
+         "message": {"role": "user", "content": "z" * 250}},
+        assistant("m5", usage(read=500, write=200, output=5), [
+            call("t8", "MultiEdit", path="C:/p/.compass/index.md")]),
+        tool_result("t8", "i" * 70),
+        assistant("m6", usage(read=700, write=100, output=3), [{"type": "text", "text": "done"}]),
+    ])
+    agents = folder / SECRET_SESSION / "subagents"
+    agents.mkdir(parents=True)
+    (agents / "agent-b1.meta.json").write_text(json.dumps({"agentType": "builder"}), encoding="utf-8")
+    write_session(agents, "agent-b1", [
+        shape(), request("r1"),
+        user_text("build the task" * 20),
+        user_text(make_command_text("obsidian") + "o" * 500, meta=True),
+        assistant("b1", usage(input_=3, write=900, output=12), [
+            call("u1", "Read", file_path="C:/p/.compass/plans/PLAN-1.md")], sidechain=True),
+        tool_result("u1", "p" * 600),
+        assistant("b2", usage(input_=1, read=900, write=200, output=8), [
+            {"type": "text", "text": "built"}], sidechain=True),
+    ])
+
+
+# source: (input, cache_read, cache_write, output) of the invented build.
+INVENTED_SOURCES = {
+    "assistant:text": [0.1, 90.6, 56.5, 0.0],
+    "assistant:thinking": [0.3, 181.2, 113.1, 0.0],
+    "attachment:agent_listing_delta": [0.1, 262.5, 108.3, 0.0],
+    "attachment:edited_text_file": [0.0, 65.6, 27.1, 0.0],
+    "attachment:hook_additional_context": [0.2, 328.1, 135.4, 0.0],
+    "attachment:instructions": [0.6, 1093.5, 451.4, 0.0],
+    "attachment:invoked_skills": [0.2, 437.4, 180.5, 0.0],
+    "attachment:nested_memory": [0.1, 196.8, 81.2, 0.0],
+    "attachment:queued_command": [0.0, 87.5, 36.1, 0.0],
+    "attachment:skill_listing": [0.3, 656.1, 270.8, 0.0],
+    "attachment:todo_reminder": [0.1, 131.2, 54.2, 0.0],
+    "compaction summary": [0.0, 156.1, 200.0, 0.0],
+    "output:build": [0.0, 0.0, 0.0, 18.0],
+    "output:compass:plan": [0.0, 0.0, 0.0, 40.0],
+    "output:compass:spec": [0.0, 0.0, 0.0, 80.0],
+    "output:subagent:builder": [0.0, 0.0, 0.0, 20.0],
+    "prefix:system prompt": [1.1, 1562.0, 568.8, 0.0],
+    "prefix:tool Bash": [0.4, 527.2, 192.0, 0.0],
+    "prefix:tool Skill": [1.0, 1312.1, 477.8, 0.0],
+    "skill body:compass:plan": [1.0, 2031.8, 838.6, 0.0],
+    "skill body:compass:spec": [1.5, 949.8, 592.7, 0.0],
+    "skill body:obsidian": [1.0, 302.3, 302.3, 0.0],
+    "tool call:Bash": [0.0, 12.1, 8.9, 0.0],
+    "tool call:Edit": [0.0, 23.6, 17.3, 0.0],
+    "tool call:Grep": [0.0, 11.4, 8.4, 0.0],
+    "tool call:MultiEdit": [0.0, 0.0, 32.7, 0.0],
+    "tool call:Read": [0.1, 57.9, 68.0, 0.0],
+    "tool call:Skill": [0.1, 37.8, 23.6, 0.0],
+    "tool call:Write": [0.1, 110.8, 81.2, 0.0],
+    "tool result:Bash": [0.2, 214.4, 157.3, 0.0],
+    "tool result:Edit project": [0.0, 35.7, 26.2, 0.0],
+    "tool result:Grep": [0.1, 142.9, 104.8, 0.0],
+    "tool result:MultiEdit .compass/index.md": [0.0, 0.0, 67.3, 0.0],
+    "tool result:Read .claude/skills/build/SKILL.md": [0.0, 0.0, 88.7, 0.0],
+    "tool result:Read .compass/plans/": [0.9, 0.0, 185.8, 0.0],
+    "tool result:Read .compass/specs/": [0.5, 571.7, 419.3, 0.0],
+    "tool result:Skill": [0.0, 22.7, 14.1, 0.0],
+    "tool result:Write .claude/skills/spec/SKILL.md": [0.0, 28.6, 21.0, 0.0],
+    "tool result:unknown": [0.0, 17.9, 13.1, 0.0],
+    "user:message": [1.3, 1676.4, 777.3, 0.0],
+    "user:meta": [0.2, 317.1, 130.9, 0.0],
+    "user:slash command": [0.1, 196.8, 81.2, 0.0],
+    "user:system reminder": [0.1, 234.0, 96.6, 0.0],
+    "user:task notification": [0.1, 216.5, 89.4, 0.0],
+}
+
+# phase: output tokens of the invented build.
+INVENTED_PHASES = {
+    "build": 18.0,
+    "compass:plan": 40.0,
+    "compass:spec": 80.0,
+    "subagent:builder": 20.0,
+}
+
+# source family: share of the builder's weighted tokens in the invented build.
+INVENTED_BUILDER_FAMILIES = {
+    "output": 0.0656,
+    "prefix": 0.1777,
+    "prefix:tool definitions": 0.2092,
+    "skill body": 0.2585,
+    "tool call": 0.0117,
+    "tool result": 0.153,
+    "user": 0.1244,
+}
+
+
+def test_each_text_of_a_build_takes_its_source_name_and_share_of_tokens(folder):
+    write_invented_build(folder)
+
+    summary = token_profile.profile_folder(folder)
+
+    found = {name: [kinds[kind] for kind in ("input", "cache_read", "cache_write", "output")]
+             for name, kinds in summary["by_source"].items()}
+    assert set(found) == set(INVENTED_SOURCES)
+    for name, expected in INVENTED_SOURCES.items():
+        assert found[name] == pytest.approx(expected, abs=0.11), name
+    assert {phase: kinds["output"] for phase, kinds in summary["by_phase"].items()} == INVENTED_PHASES
+    builder = summary["by_agent"]["subagent:builder"]["families"]
+    assert builder == pytest.approx(INVENTED_BUILDER_FAMILIES, abs=1e-4)
+
+
+def test_a_response_repeated_in_a_resumed_session_and_in_sibling_subagents_counts_once(folder):
+    repeated = assistant("m1", usage(write=700, output=10), [{"type": "text", "text": "a"}])
+    sibling = assistant("s1", usage(write=300, output=4), [{"type": "text", "text": "b"}], sidechain=True)
+    head = [shape(), request("r1"), user_text("go")]
+    write_session(folder, "first", head + [repeated])
+    write_session(folder, "resumed", head + [dict(repeated, timestamp=stamp())])
+    agents = folder / "first" / "subagents"
+    agents.mkdir(parents=True)
+    for name in ("agent-a1", "agent-a2"):
+        write_session(agents, name, head + [repeated, sibling])
+
+    summary = token_profile.profile_folder(folder)
+
+    assert summary["models"][MODEL]["cache_write"] == 700 + 300
+    assert summary["models"][MODEL]["output"] == 10 + 4
+    assert summary["sessions"] == {"build": 2, "subagent:unknown": 2}
+
+
+def test_a_skill_call_gives_its_skill_to_the_requests_that_follow_it(folder):
+    write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
+        user_text("go"),
+        assistant("m1", usage(write=100, output=10), [call("t1", "Skill", skill="compass:spec")]),
+        tool_result("t1", "Launching skill"),
+        assistant("m2", usage(read=100, write=50, output=30), [{"type": "text", "text": "spec"}]),
+    ])
+
+    by_phase = token_profile.profile_folder(folder)["by_phase"]
+
+    assert by_phase["none"]["output"] == 10
+    assert by_phase["compass:spec"]["output"] == 30
+
+
+def test_a_measured_compass_command_result_keeps_its_measured_size(folder):
+    """The second request's prompt grew by 1380 - 1010 = 370 tokens, 50 of them
+    the first reply, so the command result holds 320."""
+    write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
+        user_text("go"),
+        assistant("m1", usage(input_=10, write=1000, output=50), [
+            call("t1", "Bash", command="python .claude/cli/compass review notes")]),
+        tool_result("t1", "r" * 40),
+        assistant("m2", usage(input_=20, read=1010, write=350, output=5), [{"type": "text", "text": "ok"}]),
+    ])
+
+    result = token_profile.profile_folder(folder)["by_source"]["tool result:Bash"]
+
+    assert result["input"] + result["cache_write"] == pytest.approx(320, abs=0.2)
+
+
+def test_the_summary_names_the_readers_counting_method(folder):
+    write_session(folder, SECRET_SESSION, build_lines())
+
+    assert token_profile.profile_folder(folder)["method"] == tokens.METHOD
+
+
+def test_a_session_with_no_request_shape_and_an_image_have_sources_of_their_own(folder):
+    write_session(folder, "unshaped", [
+        user_text("go"),
+        assistant("m1", usage(input_=7, write=100, output=5), [{"type": "text", "text": "ok"}]),
+    ])
+    write_session(folder, SECRET_SESSION, [
+        shape(), request("r1"),
+        {"type": "user", "timestamp": stamp(), "message": {"role": "user", "content": [
+            {"type": "image", "source": "x"}]}},
+        assistant("m2", usage(write=900, output=5), [{"type": "text", "text": "ok"}]),
+    ])
+
+    by_source = token_profile.profile_folder(folder)["by_source"]
+
+    assert by_source["sessions that could not be split"]["cache_write"] == 100
+    assert by_source["sessions that could not be split"]["output"] == 0
+    assert by_source["user:media"]["cache_write"] > 0
+    for name in ("sessions that could not be split", "user:media"):
+        assert token_profile.public_source(name, frozenset()) == name
+
+
+@pytest.mark.parametrize("kind, name, how, expected", [
+    ("other", "tool result", "", "tool result:unknown"),
+    ("other", "tool call:not a name", "", "tool call:unknown"),
+    ("other", "tool definitions", "host", "prefix:tool unnamed"),
+    ("other", "file read:Read", "", "tool result:Read project"),
+    ("other", "tool result:Grep", "", "tool result:Grep"),
+    ("skill_body", "", "skill_call", "skill body:preloaded"),
+    ("skill_body", "not a name", "command", "skill body:unnamed"),
+    ("other", "agent message", "meta", "user:meta"),
+    ("other", "system message", "host", "user:system reminder"),
+    ("other", "system message:meta", "host", "user:meta"),
+    ("command_output", "compass review", "PowerShell", "tool result:PowerShell"),
+])
+def test_a_piece_of_text_takes_its_source_name_from_what_the_reader_tells(kind, name, how, expected):
+    assert token_profile.name_source(kind, name, how) == expected

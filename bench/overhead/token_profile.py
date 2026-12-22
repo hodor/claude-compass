@@ -7,11 +7,16 @@ It returns aggregates only: counts, model ids, tool names, skill names, agent
 types, attachment kinds and Compass's own file names. No message text, project
 path or session id reaches the result.
 
-Requests. One API response can be written as several assistant records that
-share a message id; the response is counted once, with the usage of its last
-record. A response's tokens are its input, cache read and cache write tokens
-(its context) and its output tokens; a weighted total uses the weights of
-records.py.
+Reading. `compassapi.tokens.read_folder`, the reader of `compass usage tokens`,
+reads the folder: it counts each response once across every file, with the
+tokens of its last record that holds any, leaves out a record with no tokens or
+no timestamp, and shares each request's tokens over the text of its context by
+characters (cache reads over the old text, input and cache writes over the new;
+a measured Compass command result keeps its measured tokens; a compaction
+empties the context). A request of a session with no stored request shape keeps
+its context under `sessions that could not be split`. A response's tokens are
+its input, cache read and cache write tokens (its context) and its output
+tokens; a weighted total uses the weights of records.py.
 
 Sessions. A top-level session is `setup` when its first message runs
 `/compass:setup` and it was typed no other message, `capture-worker` when its first message
@@ -20,34 +25,32 @@ starts the extract-lessons skill, and `build` otherwise; a subagent session is
 `parentAgentId` of its `.meta.json`, matched exactly to another session's agent
 id) is a `builder` session is `subagent:builder-review`.
 
-Sources. A response's context holds the request prefix (the system prompt and
-each tool definition, read from the request shape the transcript stores) and
-every item the session added before it: messages, tool calls and results,
-skill bodies (a meta message after a Skill call or a typed slash command, or
-one carrying its own command tag, as a subagent's preloaded skills do; it is
-`skill body:preloaded` when no name is known), other harness meta messages (`user:meta`), attachments and hook output.
-A response streamed as several records is counted at its first record, so its
-own blocks enter the context after it. Its cache-write and uncached input
-tokens are split over the items added since the session's previous response,
-its cache-read tokens over the items already there, each in proportion to the
-item's characters (an image or document block counts MEDIA_CHARS); a response
-with no cache read rewrote its whole context, so its cache write is split over
-all of it; a split with no item on its side falls back to the whole context. A compaction boundary empties the context.
+Sources. `source` names each piece of text the reader meets: the request prefix
+(`prefix:system prompt`, `prefix:tool <name>`), messages (`user:message`,
+`user:slash command`, `user:task notification` for text another agent or
+session wrote, `user:system reminder`, `user:meta` for a meta message,
+`user:media`), replies (`assistant:text`, `assistant:thinking`), tool calls and
+results (`tool result:<tool>`, followed for a file tool by the category of its
+file), skill bodies (`skill body:<name>`, `skill body:preloaded` when no name is
+known), `compaction summary` and attachments (`attachment:<kind>`). The output
+tokens of a request are the source `output:<phase>`.
 
 Phases. In a build or setup session the phase is the last skill the session
-loaded (a skill body after a Skill tool call or a slash command, or a Read of a
-skill's `SKILL.md` under `.claude/skills/`), `none` before the first; in a
-subagent or capture-worker session it is the session kind. Every response's
-weighted tokens also go to its phase, and its output tokens to `output:<phase>`.
+loaded when the request was made (a Skill call, a typed command, a preload, or a
+Read of a skill's `SKILL.md` under `.claude/skills/`), `none` before the first;
+in a subagent or capture-worker session it is the session kind. Every request's
+weighted tokens also go to its phase.
 
 Launches. For each `subagent:<type>` session kind the summary's `by_agent`
 holds the session count, the mean and median weighted tokens per session, the
 weighted tokens of every session (`session_weighted`) and the share of each
 source family in the type's tokens.
 
-Reconciliation. The counted tokens of each top-level session and its
-subagents are compared with the `cost-state` totals the session wrote, when it
-wrote them.
+Reconciliation. The reader compares the counted tokens of each top-level
+session and its subagents with the `cost-state` total of each process run that
+wrote one; the summary holds the number of runs compared and the largest gap.
+`method` is the number of the reader's counting rules: two summaries are
+comparable when it is the same.
 
     python token_profile.py PROJECT [--private-root DIR] [--json] [--by-agent [--plugin-root DIR]]
 """
@@ -63,23 +66,42 @@ from pathlib import Path
 
 import launch
 import records
+import sessionslib
+from compassapi import parts, tokens
 
 CAPTURE_PROMPT = "Read the file .claude/skills/extract-lessons/SKILL.md"
-SKILL_BODY_START = "Base directory for this skill"
 # The kind of a subagent session whose parent is a builder session: the
 # builder's own review of its diff.
 BUILDER_REVIEW_KIND = "subagent:builder-review"
-# Characters counted for an image or document block, whose base64 data says
-# nothing about its token count.
-MEDIA_CHARS = 6000
 SETUP_COMMAND = "<command-name>/compass:setup</command-name>"
-_COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
 _SKILL_NAME = re.compile(r"[A-Za-z0-9:_\-.]+")
 _VAULT_FOLDER = re.compile(r"(?:^|[\\/])\.compass[\\/]([^\\/]+)([\\/][^\\/]+)?")
 _CLAUDE_FILE = re.compile(r"(?:^|[\\/])\.claude[\\/](.+)$")
 _SAFE_PART = re.compile(r"[A-Za-z0-9_\-.]+")
-_SKILL_FILE = re.compile(r"(?:^|[\\/])\.claude[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$")
 _VAULT_ROOT_FILES = ("index.md", "active.md", "backlog.md", "vision.md")
+# The sources of the kinds of text whose name alone gives them.
+_TEXT_SOURCES = {
+    "system prompt": "prefix:system prompt",
+    "text": "assistant:text",
+    "thinking": "assistant:thinking",
+    "compaction summary": "compaction summary",
+    "command": "user:slash command",
+    "media": "user:media",
+    "response": "output",
+    "invoked skills": "attachment:invoked_skills",
+}
+# The sources of the turns of a conversation, by who wrote them.
+_TURN_SOURCES = {
+    "message": "user:message",
+    "agent message": "user:task notification",
+    "system message": "user:system reminder",
+}
+# The kinds of item that are one line or one text of an attachment.
+_ITEM_ATTACHMENTS = {
+    "skill_list_line": "skill_listing",
+    "agent_list_line": "agent_listing_delta",
+    "hook_text": "hook_additional_context",
+}
 
 
 def transcript_folder(project, private_root=None):
@@ -89,12 +111,14 @@ def transcript_folder(project, private_root=None):
 
 
 def _read_lines(path):
+    """The JSON objects of a transcript, one per newline-terminated line: a
+    Unicode line separator inside a record's text is part of the record."""
     records_ = []
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return records_
-    for line in text.splitlines():
+    for line in text.split("\n"):
         try:
             item = json.loads(line)
         except ValueError:
@@ -102,22 +126,6 @@ def _read_lines(path):
         if isinstance(item, dict):
             records_.append(item)
     return records_
-
-
-def _chars(value):
-    if isinstance(value, str):
-        return len(value)
-    if isinstance(value, list):
-        return sum(_chars(item) for item in value)
-    if isinstance(value, dict):
-        if value.get("type") in ("image", "document"):
-            return MEDIA_CHARS
-        if "text" in value and isinstance(value["text"], str):
-            return len(value["text"])
-        if "content" in value:
-            return _chars(value["content"])
-        return len(json.dumps(value))
-    return 0
 
 
 def _skill(name):
@@ -137,11 +145,52 @@ def _path_source(path):
         return f".compass/{folder}/" if _SAFE_PART.fullmatch(folder) else ".compass/(folder)/"
     install = _CLAUDE_FILE.search(path)
     if install:
-        parts = re.split(r"[\\/]", install.group(1))
-        if all(_SAFE_PART.fullmatch(part) for part in parts):
-            return ".claude/" + "/".join(parts[:3])
+        segments = re.split(r"[\\/]", install.group(1))
+        if all(_SAFE_PART.fullmatch(segment) for segment in segments):
+            return ".claude/" + "/".join(segments[:3])
         return ".claude/(file)"
     return "project"
+
+
+def name_source(kind, name, how=""):
+    """The source name of one piece of text, from the kind, name and `how` the
+    reader gives a label function."""
+    if kind == "agent_prompt":
+        return "prefix:system prompt"
+    if kind == "skill_body":
+        if how == "invoked_skills":
+            return "attachment:invoked_skills"
+        return f"skill body:{_skill(name) if name else 'preloaded'}"
+    if kind == "command_output":
+        return f"tool result:{how}"
+    if kind == "rule_file":
+        return f"attachment:{how}"
+    if kind in _ITEM_ATTACHMENTS:
+        return f"attachment:{_ITEM_ATTACHMENTS[kind]}"
+    head, _, detail = name.partition(":")
+    if head in _TURN_SOURCES:
+        if how == "meta" or detail == "meta":
+            return "user:meta"
+        return f"attachment:{detail}" if detail else _TURN_SOURCES[head]
+    if head in ("tool call", "tool result", "file read"):
+        tool = detail if _SKILL_NAME.fullmatch(detail) else "unknown"
+        if head == "tool call":
+            return f"tool call:{tool}"
+        if tool in tokens._FILE_TOOLS:
+            return f"tool result:{tool} {_path_source(how)}"
+        return f"tool result:{tool}"
+    if head == "tool definitions":
+        return f"prefix:tool {detail if _SKILL_NAME.fullmatch(detail) else 'unnamed'}"
+    if head == "listing":
+        return f"attachment:{detail or 'unknown'}"
+    return _TEXT_SOURCES.get(head) or f"attachment:{name}"
+
+
+def _make_label(kind, name, how):
+    """The label of one piece of text: its source as the part, the family of the
+    source as the group."""
+    found = name_source(kind, name, how)
+    return parts.Label(group(found), found)
 
 
 def _first_user_text(lines):
@@ -185,20 +234,6 @@ def session_kind(lines):
     return "build"
 
 
-class _Context:
-    """The items a session's context holds, with their characters."""
-
-    def __init__(self):
-        self.items = []  # [source, chars, new]
-
-    def add(self, source, chars):
-        if chars > 0:
-            self.items.append([source, chars, True])
-
-    def clear(self):
-        self.items = []
-
-
 def _add(totals, key, kinds):
     entry = totals.setdefault(key, {"input": 0.0, "cache_read": 0.0, "cache_write": 0.0, "output": 0.0, "weighted": 0.0})
     for kind, value in kinds.items():
@@ -217,210 +252,21 @@ def _weight(model, kinds):
     )
 
 
-def _usage(message):
-    usage = message.get("usage") if isinstance(message, dict) else None
-    if not isinstance(usage, dict):
-        return None
-    get = lambda name: records._count(usage.get(name))  # noqa: E731
-    return {
-        "input": get("input_tokens"),
-        "cache_read": get("cache_read_input_tokens"),
-        "cache_write": get("cache_creation_input_tokens"),
-        "output": get("output_tokens"),
-    }
+def _weigh_tokens(model, input_=0.0, cache_read=0.0, cache_write=0.0, output=0.0):
+    """The tokens by kind, with their weighted total at `model`'s weights."""
+    kinds = {"input": float(input_), "cache_read": float(cache_read),
+             "cache_write": float(cache_write), "output": float(output)}
+    kinds["weighted"] = _weight(model, kinds)
+    return kinds
 
 
-def _shape_items(shape):
-    items = []
-    if not isinstance(shape, dict):
-        return items
-    items.append(("prefix:system prompt", _chars(shape.get("system"))))
-    for tool in shape.get("tools") or []:
-        if isinstance(tool, dict):
-            name = tool.get("name")
-            name = name if isinstance(name, str) and _SKILL_NAME.fullmatch(name) else "unnamed"
-            items.append((f"prefix:tool {name}", len(json.dumps(tool))))
-    return items
-
-
-def _split(tokens, items, key_of):
-    """{source: tokens} of `tokens` split over `items` by characters."""
-    total = sum(key_of(item) for item in items)
-    if tokens <= 0 or total <= 0:
-        return {}
-    shares = {}
-    for item in items:
-        shares[item[0]] = shares.get(item[0], 0.0) + tokens * key_of(item) / total
-    return shares
-
-
-def profile_session(lines, kind, skip_ids=frozenset()):
-    """Aggregates of one session's lines (see the module docstring). Responses
-    whose message id is in `skip_ids` (counted in a parent session already, as
-    a forked subagent repeats them) add their content but no tokens."""
-    shapes, requests_ = {}, {}
-    for item in lines:
-        if item.get("type") == "api-request-shape" and isinstance(item.get("shapeHash"), str):
-            shapes[item["shapeHash"]] = item.get("shape")
-        elif item.get("type") == "api-request" and isinstance(item.get("id"), str):
-            requests_[item["id"]] = item.get("shapeHash")
-
-    first, last = {}, {}
-    for index, item in enumerate(lines):
-        if item.get("type") == "assistant":
-            message = item.get("message") or {}
-            key = message.get("id") or f"line-{index}"
-            first.setdefault(key, index)
-            last[key] = index
-
-    context = _Context()
-    by_source, by_phase, models = {}, {}, {}
-    tool_names = {}
-    fixed = kind if kind not in ("build", "setup") else None
-    active = fixed or "none"
-    pending_skill = None
-    counted = set()
-    prefix = []
-    request_count = 0
-
-    for index, item in enumerate(lines):
-        kind_ = item.get("type")
-        if kind_ == "system" and item.get("subtype") == "compact_boundary":
-            context.clear()
-            continue
-        if kind_ == "attachment":
-            attachment = item.get("attachment") or {}
-            name = attachment.get("type") if isinstance(attachment.get("type"), str) else "unknown"
-            context.add(f"attachment:{name}", _chars(item.get("rendered")))
-            continue
-        if kind_ == "user":
-            message = item.get("message") or {}
-            content = message.get("content")
-            meta = item.get("isMeta") is True
-            if item.get("isCompactSummary"):
-                context.add("compaction summary", _chars(content))
-                continue
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_result":
-                    tool, path = tool_names.get(block.get("tool_use_id"), ("unknown", None))
-                    source = f"tool result:{tool}"
-                    if tool in ("Read", "Write", "Edit", "MultiEdit"):
-                        source += f" {_path_source(path)}"
-                    context.add(source, _chars(block.get("content")))
-                    continue
-                text = block.get("text") if isinstance(block.get("text"), str) else ""
-                command = _COMMAND_NAME.search(text)
-                if command and meta:
-                    name = _skill(command.group(1))
-                    if fixed is None:
-                        active = name
-                    context.add(f"skill body:{name}", len(text))
-                    pending_skill = None
-                elif command:
-                    pending_skill = _skill(command.group(1))
-                    context.add("user:slash command", len(text))
-                elif meta and (pending_skill or text.lstrip().startswith(SKILL_BODY_START)):
-                    name = pending_skill or (active if fixed is None else "preloaded")
-                    if fixed is None and pending_skill:
-                        active = pending_skill
-                    context.add(f"skill body:{name}", len(text))
-                    pending_skill = None
-                elif meta:
-                    context.add("user:meta", len(text))
-                elif text.lstrip().startswith("<task-notification>"):
-                    context.add("user:task notification", len(text))
-                elif "<system-reminder>" in text:
-                    context.add("user:system reminder", len(text))
-                else:
-                    context.add("user:message", len(text))
-            continue
-        if kind_ != "assistant":
-            continue
-
-        message = item.get("message") or {}
-        key = message.get("id") or f"line-{index}"
-        if first.get(key) == index:
-            pending_skill = None
-        if first.get(key) == index and key not in counted and key not in skip_ids:
-            counted.add(key)
-            usage = _usage(lines[last[key]].get("message") or {})
-            if usage is not None:
-                request_count += 1
-                model = records._model_key(message.get("model"))
-                shape = shapes.get(requests_.get(item.get("requestRef")))
-                if shape is not None:
-                    new_prefix = _shape_items(shape)
-                    if new_prefix != [tuple(p[:2]) for p in prefix]:
-                        prefix = [[source, chars, True] for source, chars in new_prefix]
-                whole = prefix + context.items
-                fresh = [entry for entry in whole if entry[2]] or whole
-                if usage["cache_read"] == 0:
-                    fresh = whole
-                kept = [entry for entry in whole if not entry[2]] or whole
-                parts = {}
-                for kind_name, items, in (("cache_write", fresh), ("input", fresh), ("cache_read", kept)):
-                    for source, tokens in _split(usage[kind_name], items, lambda entry: entry[1]).items():
-                        parts.setdefault(source, {})[kind_name] = parts.get(source, {}).get(kind_name, 0.0) + tokens
-                parts.setdefault(f"output:{active}", {})["output"] = float(usage["output"])
-                for source, kinds in parts.items():
-                    kinds = {name: kinds.get(name, 0.0) for name in ("input", "cache_read", "cache_write", "output")}
-                    kinds["weighted"] = _weight(model, kinds)
-                    _add(by_source, source, kinds)
-                phase = {name: float(usage[name]) for name in ("input", "cache_read", "cache_write", "output")}
-                phase["weighted"] = _weight(model, phase)
-                _add(by_phase, active, phase)
-                _add(models, model, phase)
-                for entry in whole:
-                    entry[2] = False
-
-        for block in message.get("content") or []:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "text":
-                context.add("assistant:text", len(block.get("text") or ""))
-            elif block.get("type") == "thinking":
-                context.add("assistant:thinking", len(block.get("thinking") or ""))
-            elif block.get("type") == "tool_use":
-                name = block.get("name") if isinstance(block.get("name"), str) else "unknown"
-                name = name if _SKILL_NAME.fullmatch(name) else "unknown"
-                tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
-                tool_names[block.get("id")] = (name, tool_input.get("file_path") or tool_input.get("path"))
-                if name == "Skill":
-                    pending_skill = _skill(tool_input.get("skill"))
-                elif name == "Read" and fixed is None:
-                    read_skill = _SKILL_FILE.search(str(tool_input.get("file_path") or ""))
-                    if read_skill:
-                        active = _skill(read_skill.group(1))
-                context.add(f"tool call:{name}", len(json.dumps(tool_input)))
-
-    reported = None
-    for item in lines:
-        if item.get("type") == "cost-state" and isinstance(item.get("modelUsage"), dict):
-            reported = item["modelUsage"]
-    return {
-        "kind": kind,
-        "counted_ids": counted,
-        "requests": request_count,
-        "models": models,
-        "by_source": by_source,
-        "by_phase": by_phase,
-        "reported": _reported_totals(reported),
-    }
-
-
-def _reported_totals(model_usage):
-    if not isinstance(model_usage, dict):
-        return None
-    totals = {}
-    for model, entry in model_usage.items():
-        if isinstance(entry, dict):
-            totals[records._model_key(model)] = {
-                kind: records._count(entry.get(field)) for kind, field in records._USAGE_FIELDS.items()
-            }
-    return totals
+def weigh_request(request):
+    """(model id, tokens by kind and weighted) of one request of a reading."""
+    model = records._model_key(request.model)
+    return model, _weigh_tokens(
+        model, request.input_tokens, request.cache_read_tokens,
+        request.cache_write_tokens + request.cache_write_1h_tokens, request.output_tokens,
+    )
 
 
 def _agent_meta(meta_path):
@@ -440,10 +286,6 @@ def _agent_meta(meta_path):
     )
 
 
-def _agent_type(meta_path):
-    return _agent_meta(meta_path)[0]
-
-
 def _subagent_kinds(agent_paths):
     """{path: `subagent:<kind>`} for the subagent sessions of one top-level
     session. A session whose parent (by exact agent id) is a `builder` session
@@ -461,58 +303,61 @@ def profile_folder(folder):
     """Aggregates over every session in a project's transcript `folder`.
     Raises ValueError when the folder holds no session."""
     folder = Path(folder)
-    if not any(folder.glob("*.jsonl")):
+    if not sessionslib.top_level_transcripts(folder):
         raise ValueError("the folder holds no session transcript")
-    sessions = []
-    for path in sorted(folder.glob("*.jsonl")):
-        lines = _read_lines(path)
-        family = [profile_session(lines, session_kind(lines))]
-        parent_ids = frozenset(family[0]["counted_ids"])
-        agent_paths = sorted((folder / path.stem / "subagents").glob("*.jsonl"))
+    heard = []
+    reading = tokens.read_folder(folder, label=_make_label, on_request=lambda request, shares: heard.append((request, shares)))
+    sessions = {}
+    for path in sessionslib.top_level_transcripts(folder):
+        sessions[path] = _open_session(session_kind(_read_lines(path)))
+        agent_paths = sessionslib.subagent_transcripts(path)
         kinds = _subagent_kinds(agent_paths)
-        for agent_path in agent_paths:
-            family.append(profile_session(_read_lines(agent_path), kinds[agent_path], skip_ids=parent_ids))
-        family[0]["family_models"] = _family_models(family)
-        sessions.extend(family)
-    return summarize(sessions)
+        sessions.update((agent_path, _open_session(kinds[agent_path])) for agent_path in agent_paths)
+    for request, shares in heard:
+        _count(sessions[request.file], request, shares)
+    return summarize(list(sessions.values()), reading.reconciliation)
 
 
-def _family_models(family):
-    """{model: kinds} over a top-level session and its subagents, whose sum the
-    session's own `cost-state` reports."""
-    models = {}
-    for session in family:
-        for model, kinds in session["models"].items():
-            _add(models, model, kinds)
-    return models
+def _open_session(kind):
+    return {"kind": kind, "models": {}, "by_source": {}, "by_phase": {}}
 
 
-def summarize(sessions):
+def _count(session, request, shares):
+    """Add one request and its shares to the aggregates of its session."""
+    model, whole = weigh_request(request)
+    phase = session["kind"]
+    if phase in ("build", "setup"):
+        phase = _skill(request.skill) if request.skill else "none"
+    for label, (input_, _, cache_read, cache_write) in shares.items():
+        if input_ or cache_read or cache_write:
+            _add(session["by_source"], label.part, _weigh_tokens(model, input_, cache_read, cache_write))
+    _add(session["by_source"], f"output:{phase}", _weigh_tokens(model, output=request.output_tokens))
+    _add(session["by_phase"], phase, whole)
+    _add(session["models"], model, whole)
+
+
+def summarize(sessions, runs=()):
+    """The summary of `sessions`; `runs` are the reconciliation rows of the
+    reading they come from, one per process run that wrote a total, and
+    `sessions_checked` counts the rows that report tokens."""
     by_kind, by_source, by_phase, models = {}, {}, {}, {}
     counts = {}
     launches = {}
-    mismatches = []
     for session in sessions:
-        session.pop("counted_ids", None)
         counts[session["kind"]] = counts.get(session["kind"], 0) + 1
         if session["kind"].startswith("subagent:"):
             launches.setdefault(session["kind"], []).append(session)
         for model, kinds in session["models"].items():
             _add(models, model, kinds)
             _add(by_kind, session["kind"], kinds)
-        for source, kinds in session["by_source"].items():
-            _add(by_source, source, kinds)
+        for name, kinds in session["by_source"].items():
+            _add(by_source, name, kinds)
         for phase, kinds in session["by_phase"].items():
             _add(by_phase, phase, kinds)
-        if session["reported"] and "family_models" in session:
-            counted = sum(
-                k["input"] + k["cache_read"] + k["cache_write"] + k["output"] for k in session["family_models"].values()
-            )
-            reported = sum(sum(k.values()) for k in session["reported"].values())
-            if reported:
-                mismatches.append(abs(counted - reported) / reported)
     weighted = sum(kinds["weighted"] for kinds in models.values())
+    gaps = [abs(run["difference"]) / run["reported"] for run in runs if run["reported"]]
     return {
+        "method": tokens.METHOD,
         "weighted": round(weighted, 1),
         "unpriced_models": _unpriced_models(models),
         "sessions": counts,
@@ -522,8 +367,8 @@ def summarize(sessions):
         "by_agent": _by_agent(launches),
         "models": _rounded(models),
         "reconciliation": {
-            "sessions_checked": len(mismatches),
-            "largest_gap": round(max(mismatches), 4) if mismatches else None,
+            "sessions_checked": len(gaps),
+            "largest_gap": round(max(gaps), 4) if gaps else None,
         },
     }
 
@@ -573,12 +418,12 @@ def _by_agent(launches):
     return table
 
 
-def _shares(tokens):
+def _shares(amounts):
     """{name: share of the total}, empty when nothing was counted."""
-    total = sum(tokens.values())
+    total = sum(amounts.values())
     if total <= 0:
         return {}
-    return {name: round(value / total, 4) for name, value in tokens.items() if value > 0}
+    return {name: round(value / total, 4) for name, value in amounts.items() if value > 0}
 
 
 def _rounded(table):
@@ -619,7 +464,8 @@ BUILT_IN_TOOLS = frozenset({
 _ATTACHMENT_KIND = re.compile(r"[a-z][a-z_]+")
 _FIXED_SOURCES = frozenset({
     "compaction summary", "assistant:text", "assistant:thinking", "user:message", "user:slash command",
-    "user:task notification", "user:system reminder", "user:meta", "prefix:system prompt",
+    "user:task notification", "user:system reminder", "user:meta", "user:media", "prefix:system prompt",
+    tokens.UNSPLIT,
 })
 
 
@@ -656,13 +502,13 @@ def _public_path(path_source, known):
         if folder in _VAULT_ROOT_FILES or folder == "(file)":
             return path_source
         return ".compass/(other)"
-    parts = path_source[len(".claude/"):].split("/")
-    if len(parts) >= 2 and parts[0] in ("skills", "agents", "rules"):
-        name = parts[1][:-3] if parts[1].endswith(".md") else parts[1]
+    segments = path_source[len(".claude/"):].split("/")
+    if len(segments) >= 2 and segments[0] in ("skills", "agents", "rules"):
+        name = segments[1][:-3] if segments[1].endswith(".md") else segments[1]
         if name in known:
             return path_source
-    if parts and parts[0] in ("cli", "hooks"):
-        return f".claude/{parts[0]}/"
+    if segments and segments[0] in ("cli", "hooks"):
+        return f".claude/{segments[0]}/"
     return ".claude/(other)"
 
 
