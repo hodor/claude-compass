@@ -283,8 +283,8 @@ describe("the choice widget", () => {
     widget.draw(parent);
 
     const radios = elementsOf(parent).filter((e) => e.getAttribute("role") === "radio");
-    assert.equal(radios.length, 3, "one selectable element per option");
-    assert.deepEqual(radios.map((e) => e.getAttribute("data-option")), ["opt-b", "opt-a", "opt-v"], "in the order listed");
+    assert.equal(radios.length, 4, "one selectable element per option, and Other");
+    assert.deepEqual(radios.map((e) => e.getAttribute("data-option")), ["opt-b", "opt-a", "opt-v", "other"], "in the order listed, Other last");
     assert.equal(pickedRadios(parent).length, 0, "nothing is picked before the human picks");
     assert.ok(kit.descendants(optionEl(parent, "opt-b")).some((e) => e.localName === "img" && e.getAttribute("src") === "pic/b.png"), "the picture option holds an image");
     assert.ok(kit.visibleText(optionEl(parent, "opt-a")).includes("Keep the table as it is"), "the text option shows its words");
