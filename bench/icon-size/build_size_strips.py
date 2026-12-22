@@ -15,7 +15,6 @@ Run:
 import argparse
 import html
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +23,7 @@ sys.path.insert(0, str(ROOT / ".claude" / "cli" / "compassapi"))
 sys.path.insert(0, str(ROOT / ".claude" / "cli"))
 
 import iconlib  # noqa: E402
+import tmplib  # noqa: E402
 from compassapi import shot  # noqa: E402
 
 THEMES = (("light", "#ffffff", "#1f2430"), ("dark", "#1e1e1e", "#dadada"))
@@ -71,19 +71,20 @@ def main():
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="icon-size-"))
     meanings = icon_meanings()
     jobs = [(f"size-{int(s):02d}", int(s), False)
             for s in args.sizes.split(",")]
     jobs.append(("key", 32, True))
-    for name, size, words in jobs:
-        page = work / f"{name}.html"
-        page.write_text(strip_html(meanings, size, args.zoom, words),
-                        encoding="utf-8")
-        cell = 104 if words else max(size + 14, 30)
-        width = int((PER_ROW * cell + 24) * args.zoom) + 2
-        print(shot.take(page, out / f"{name}.png", width=width,
-                        height=40, full_page=True).path)
+    with tmplib.scratch_folder("icon-size-") as folder:
+        work = Path(folder)
+        for name, size, words in jobs:
+            page = work / f"{name}.html"
+            page.write_text(strip_html(meanings, size, args.zoom, words),
+                            encoding="utf-8")
+            cell = 104 if words else max(size + 14, 30)
+            width = int((PER_ROW * cell + 24) * args.zoom) + 2
+            print(shot.take(page, out / f"{name}.png", width=width,
+                            height=40, full_page=True).path)
 
 
 if __name__ == "__main__":

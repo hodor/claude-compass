@@ -20,7 +20,6 @@ import html
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 import decklib
 import routinglib
+import tmplib
 
 MEANING_MODEL = "sonnet"
 TIMEOUT_SECONDS = 600
@@ -237,7 +237,7 @@ def run_claude(user_text: str, model: str = MEANING_MODEL,
         except OSError as exc:
             raise MeaningError("the model could not start: %s" % exc)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        tmplib.remove_tree(folder)
     if done.returncode != 0:
         detail = (done.stderr or done.stdout or "").strip().splitlines()
         raise MeaningError("the model failed (exit %d)%s" % (
