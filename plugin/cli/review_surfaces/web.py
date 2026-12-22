@@ -55,8 +55,7 @@ and its type, makes the call, and posts back what the service answered and what
 the page's event stream sends. The messages are those the Obsidian panel
 exchanges with its frame. A page holds what it posts until the bar says it
 relays, and says it is not saved when no bar does. A page's script changes the
-document on screen only from the page on screen, and a press that follows such a
-change at once answers nothing.
+document on screen only from the page on screen.
 
 The "Waiting on you" list, the next version and every move link another review
 through the bar's own address with `?go=<id>`, so a bar holds no token but its
@@ -1203,18 +1202,12 @@ BAR_SCRIPT = r"""
     }
     return null;
   }
-  // When a page's message last brought another document on screen: a press that follows at once was
-  // aimed at the document before it, so it answers nothing.
-  var switchedByPage = 0;
   function moveTour(data) {
     if (typeof data.document !== "number") return;
     var frame = frameOf(data.document);
     if (!frame) return;
     var section = frame.closest ? frame.closest("[role=tabpanel]") : null;
-    if (section) {
-      if (section.hidden) switchedByPage = Date.now();
-      show(section.getAttribute("data-document"));
-    }
+    if (section) show(section.getAttribute("data-document"));
     tellPage(frame, { type: "compass-tour-at", order: data.order });
   }
   if (deckNav) {
@@ -1426,7 +1419,6 @@ __WAITING_SCRIPT__  // The service's word that this review changed (`live`): rea
     else say(i, "Not sent: could not reach Compass. Run compass review --serve.", "failed");
   }
   function answer(i, verdict) {
-    if (Date.now() - switchedByPage < 600) return;
     if (sent[i] === verdict) {
       say(i, words[verdict] + ". Already sent to Compass.", "sent", verdict);
       return;

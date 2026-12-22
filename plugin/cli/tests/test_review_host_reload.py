@@ -200,10 +200,8 @@ const tick = () => new Promise((r) => setImmediate(r));
     for (const step of scenario.during || []) {
       if (step.tour) for (const h of handlers) h({ source: frames[step.tour.from].contentWindow, data: Object.assign({ type: "compass-tour" }, step.tour) });
       if (step.question) goLink.listeners.click({});
-      if (step.hide) panel.hidden = true;
       if (step.answer) { buttons[1].listeners.click(); for (let i = 0; i < 6; i++) await tick(); }
     }
-    out.fetched = fetched.slice();
     const got = (f) => f.sent.filter((m) => m.type !== "compass-reload-ack");
     out.during = { old: asker ? got(asker).slice() : [], next: created.length ? created[0].sent.slice() : [] };
     if (scenario.load !== false && created.length) {
@@ -315,13 +313,6 @@ class APageThatSwitchesTheDocument(unittest.TestCase):
         out = run_bar({"start": "open", "apart": True, "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 0,
                        "during": [{"tour": {"from": 1, "document": 0, "order": 2}}]})
         self.assertEqual(out["delivered"]["next"], [])
-
-    def test_a_press_right_after_a_page_switched_the_document_answers_nothing(self):
-        """Adversarial where: the shown page's script switches documents as the
-        human reaches for a button, and the press answers the other one."""
-        out = run_bar({"start": "open", "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 0, "apart": True,
-                       "during": [{"tour": {"from": 0, "document": 1, "order": 2}}, {"answer": True}]})
-        self.assertEqual([url for url in out["fetched"] if url.endswith("/verdict")], [])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")
