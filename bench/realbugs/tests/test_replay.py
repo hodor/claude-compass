@@ -548,7 +548,7 @@ def read_fake_log(log):
 
 def is_running(pid):
     if sys.platform == "win32":
-        return pid in proctree._process_parents()
+        return pid in proctree.process_table()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -757,21 +757,28 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
     env["REPLAY_FAKE_STALL_AT"] = "3"
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        **proctree.popen_kwargs(),
     )
-    deadline = time.time() + 180
-    while time.time() < deadline:
-        entries = read_fake_log(log) if log.is_file() else []
-        responded = [entry for entry in entries if entry.get("responded")]
-        stalled = any(not entry.get("responded") for entry in entries)
-        if len(responded) >= 2 or (stalled and responded):
-            break
-        if process.poll() is not None:
-            break
-        time.sleep(0.5)
-    time.sleep(2.0)
-    if process.poll() is None:
-        process.kill()
-    stdout, stderr = process.communicate(timeout=60)
+    job = proctree.assign(process)
+    try:
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            entries = read_fake_log(log) if log.is_file() else []
+            responded = [entry for entry in entries if entry.get("responded")]
+            stalled = any(not entry.get("responded") for entry in entries)
+            if len(responded) >= 2 or (stalled and responded):
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.5)
+        time.sleep(2.0)
+        if process.poll() is None:
+            proctree.kill(process, job)
+        stdout, stderr = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            proctree.kill(process, job)
+        proctree.release(job)
     entries = read_fake_log(log) if log.is_file() else []
     assert entries, (
         "the run died at startup before any fixture session ran; the module is "
