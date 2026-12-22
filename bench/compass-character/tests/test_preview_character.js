@@ -77,11 +77,14 @@ describe("the preview character", () => {
     }
   });
 
-  it("loops a state's animation and holds a one-step state still", () => {
+  it("plays a state's animation for a few seconds and holds a one-step state still", () => {
     const loops = made("state_send_working");
     const spin = withTag(artOf(loops.api), "animate");
     assert.ok(spin.length >= 24);
-    assert.ok(spin.every((a) => a.getAttribute("repeatCount") === "indefinite"));
+    for (const move of spin) {
+      const seconds = (Number(move.getAttribute("repeatCount")) * parseFloat(move.getAttribute("dur"))) / 1000;
+      assert.ok(seconds >= 5 && seconds < 12, `${seconds} s`);
+    }
     const still = made("state_send_idle");
     assert.equal(withTag(artOf(still.api), "animate").length, 0);
   });

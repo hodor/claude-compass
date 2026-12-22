@@ -170,6 +170,14 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        the service cannot know reads `unknown`.
                                        Answered 404 for an unknown review and 400
                                        when `review` is not a string.
+    POST /command                      `{"args"}`: the words of a `compass review --reply`
+                                       or `--progress`, carried out here for the command
+                                       line (`reviewpost`), proved with the secret in the
+                                       `X-Compass-Proof` header in place of the secret.
+                                       Answered `<exit code>\n<line for stderr>` with the
+                                       proof of the answer.
+    GET /static/<digest>.<js|css>      a script or style of the review bar, kept by the
+                                       browser (`ETag`, `immutable`).
     POST /stop                         `{"secret"}` ends the service.
 
 A review that is a page to read (`reviewlib.is_read_only`) is served without the note
@@ -227,6 +235,8 @@ import launchguard
 import reviewindex
 import reviewlib
 import reviewloop
+import reviewpost
+from commands import usage
 from review_surfaces import obsidian, vscode, web
 
 DEFAULT_PORT = 8770
@@ -248,8 +258,8 @@ TRIM_SECONDS = 2
 BUILD_SECONDS = 0.01
 # The pause between tries to watch a removed folder of an open page.
 REWATCH_SECONDS = 1
-# Changed files are gathered until none changes for this long, so one save in several files is read
-# once; never longer than the second figure.
+# A changed file of a page folder is gathered with those after it until none changes for this long,
+# so a page is read once it is whole; never longer than the second figure.
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
@@ -909,13 +919,13 @@ class Body:
         return taken
 
 
-def response_head(status, headers):
-    """The status line and headers of an answer. Every answer forbids storing it
-    and sending its address on."""
+def response_head(status, headers, cache="no-store"):
+    """The status line and headers of an answer. Every answer forbids sending
+    its address on, and storing it unless `cache` says otherwise."""
     lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
              f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
              *(f"{name}: {value}" for name, value in headers),
-             "Cache-Control: no-store", "Referrer-Policy: no-referrer"]
+             f"Cache-Control: {cache}", "Referrer-Policy: no-referrer"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -939,6 +949,23 @@ class Reply:
         else:
             connection.write(bytes(self.data))
             connection.finish()
+
+
+def claim_review(request_path):
+    """Write the review's `.seen` claim, once: a claim already there is left
+    as it is, so showing a review again changes no file."""
+    claim = reviewlib.seen_path(request_path)
+    if not claim.exists():
+        claim.touch()
+
+
+def note_action(args):
+    """What `review --reply` or `--progress` with the words `args` does to a
+    request path."""
+    if args[0] == "--reply":
+        return lambda path: reviewlib.reply(path, args[2], args[3])
+    numbers = {flag: int(value) for flag, value in zip(args[4::2], args[5::2])}
+    return lambda path: reviewlib.set_progress(path, args[2], args[3], numbers.get("--step"), numbers.get("--of"))
 
 
 class Handler:
@@ -989,6 +1016,8 @@ class Handler:
         path = self.path.split("?", 1)[0]
         if self.command == "POST" and path.startswith("/r/"):
             return self.handle_apart()
+        if self.command == "POST" and path == "/command":
+            return self.handle_apart()
         held = path.endswith(("/events", "/live"))
         with contextlib.nullcontext() if held else self.service.count_request():
             self.answer_verb(self.command)
@@ -1026,10 +1055,14 @@ class Handler:
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if verb == "OPTIONS":
             raise Refusal(405, "no such method")
+        if path.startswith("/static/") and verb == "GET":
+            return self.serve_asset(service, path[len("/static/"):])
         if path == "/ping" and verb == "GET":
             return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
         if path == "/stop" and verb == "POST":
             return self.stop_service()
+        if path == "/command" and verb == "POST":
+            return self.take_command(service)
         if path == "/arrive" and verb == "POST":
             return self.take_arrival(service)
         if path == "/state" and verb == "POST":
@@ -1105,6 +1138,40 @@ class Handler:
         if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
             raise Refusal(403, "the secret is needed")
         return body
+
+    def serve_asset(self, service, name):
+        """A shared script or style of the bar. Its name carries a digest of
+        its bytes, so a browser keeps it for as long as it likes."""
+        held = service.assets.get(name)
+        if held is None:
+            raise Refusal(404, "not found")
+        etag = f'"{name.partition(".")[0]}"'
+        cache = "max-age=31536000, immutable"
+        if self.headers.get("If-None-Match") == etag:
+            return self.connection.write(response_head(304, [("ETag", etag)], cache))
+        kind = "text/javascript" if name.endswith(".js") else "text/css"
+        self.connection.write(response_head(200, [("Content-Type", f"{kind}; charset=utf-8"), ("ETag", etag),
+                                                  ("Content-Length", len(held))], cache) + held)
+
+    def take_command(self, service):
+        """Carry out the `review --reply` or `--progress` a command line hands
+        over (`reviewpost`): the body proved with the secret, the answer too."""
+        body = self.read_body(MAX_BODY)
+        given = (self.headers.get(reviewpost.PROOF_HEADER) or "").encode("utf-8")
+        if not hmac.compare_digest(given, reviewpost.prove(service.secret, "command", body).encode("ascii")):
+            raise Refusal(403, "the secret is needed")
+        try:
+            args = json.loads(body.decode("utf-8"))["args"]
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            raise Refusal(400, "a command is a list of words")
+        if not (isinstance(args, list) and all(isinstance(word, str) for word in args) and reviewpost.takes(args)):
+            raise Refusal(400, "the service does not carry out this command")
+        usage.record("review", service.vault)
+        refused = reviewlib.notes_command(service.vault, args[1], note_action(args))
+        said = ("0\n" if refused is None else f"1\ncompass review: {refused}\n").encode("utf-8", "surrogatepass")
+        proof = reviewpost.prove(service.secret, "answer", body + said)
+        self.connection.write(response_head(200, [("Content-Type", "text/plain"), ("Content-Length", len(said)),
+                                                  (reviewpost.PROOF_HEADER, proof)]) + said)
 
     def stop_service(self):
         service = self.service
@@ -1182,7 +1249,7 @@ class Handler:
         html = build_page(page_text, layer, state)
         if not closed:
             with contextlib.suppress(OSError):
-                reviewlib.seen_path(request_path).touch()
+                claim_review(request_path)
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def serve_bar(self, service, review_id, token, request_path, request):
@@ -1221,7 +1288,7 @@ class Handler:
         closed = reviewlib.has_ended(request_path, request)
         if not closed and not read_only:
             with contextlib.suppress(OSError):
-                reviewlib.seen_path(request_path).touch()
+                claim_review(request_path)
         working = not closed and reviewlib.compass_works(request_path)
         answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
@@ -1237,7 +1304,7 @@ class Handler:
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push, waiting_count=total, read_only=read_only,
-                           stalled=stalled)
+                           stalled=stalled, asset=service.keep_asset)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1291,7 +1358,8 @@ class Handler:
         if word == "approved":
             self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
-            positions = reviewlib.answer_document(request_path, request, position, word, note)
+            with service.writing:
+                positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
@@ -1322,7 +1390,8 @@ class Handler:
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])
         try:
-            positions = reviewlib.finish(request_path)
+            with service.writing:
+                positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
@@ -1577,9 +1646,11 @@ class Held:
         self.hub = service.httpd.hub
         self.done = False
 
-    def keep(self, on_stop=None):
+    def keep(self, on_stop=None, on_gone=None):
+        """Hold the request. `on_gone` (default `close`) runs when its client
+        closes the connection first."""
         self.hub.add(self)
-        self.connection.hold(self.close, on_stop)
+        self.connection.hold(on_gone or self.close, on_stop)
 
     def close(self):
         """Forget the request: its client went or its answer is sent."""
@@ -1682,7 +1753,7 @@ class LiveRequest(Held):
     def open(self):
         self.service.count_connection(1)
         self.service.hold_page(self.page_id, self.review_id, 1)
-        self.keep(on_stop=lambda: self.send({"move": None}))
+        self.keep(on_stop=lambda: self.send({"move": None}), on_gone=self.leave)
         if HOLD_SECONDS is not None:
             self.timer = self.connection.loop.after(HOLD_SECONDS, lambda: self.send({"move": None}))
         self.check()
@@ -1714,6 +1785,13 @@ class LiveRequest(Held):
         if not self.done:
             self.connection.write(build_json_answer(body))
             self.finish()
+
+    def leave(self):
+        """The client closed the request before its answer: the page was
+        navigated away or its tab closed."""
+        if not self.done:
+            self.close()
+            self.service.drop_page(self.page_id)
 
     def check(self):
         """Answer with what is new for this page, its own review included."""
@@ -1826,6 +1904,10 @@ class Service:
         held = read_info(self.vault)
         self.secret = held["secret"] if held else secrets.token_urlsafe(32)
         self.halted = threading.Event()
+        # `{name: bytes}` of the scripts and styles the bars it drew load.
+        self.assets = {}
+        # Held while an answer's files are written, so they are told as one change.
+        self.writing = threading.Lock()
         self.pages = {}
         self.connections = 0
         self.httpd = None
@@ -1964,6 +2046,13 @@ class Service:
             for key in [key for key in self.pages if key[0] not in index.open]:
                 del self.pages[key]
 
+    def keep_asset(self, extension, text):
+        """Keep `text` to be served as a `.<extension>` file; its address."""
+        data = text.encode("utf-8")
+        name = f"{hashlib.sha256(data).hexdigest()[:16]}.{extension}"
+        self.assets.setdefault(name, data)
+        return f"/static/{name}"
+
     def bar_address(self, review_id):
         return f"/r/{review_id}/{token_for(self.secret, review_id)}"
 
@@ -2087,6 +2176,16 @@ class Service:
             viewer["beat"] = time.monotonic()
         if new:
             self.tell_moved()
+
+    def drop_page(self, page_id):
+        """Forget the page `page_id` unless it holds another request or is on
+        its way to a review, so no new review waits for it."""
+        with self.lock:
+            viewer = self.viewers.get(page_id)
+            if viewer is None or viewer.get("open") or viewer["moving"] is not None:
+                return
+            del self.viewers[page_id]
+        self.tell_moved()
 
     @staticmethod
     def is_live(viewer, now):
@@ -2469,13 +2568,24 @@ class Service:
             changes = hub.watch.wait(None)
             if not changes:
                 continue
+            # A write of several files ends before its changes are gathered.
+            with self.writing:
+                pass
             limit = time.monotonic() + SETTLE_LIMIT_SECONDS
+            home = dirwatch.folder_key(reviewlib.review_dir(self.vault))
             while time.monotonic() < limit:
-                more = hub.watch.wait(SETTLE_SECONDS)
+                # The files of the review folder are replaced whole, so their
+                # names are passed on as they are; a page folder's file may
+                # still be half written, and settles first.
+                page_changed = any(folder != home for folder, _ in changes)
+                more = hub.watch.wait(SETTLE_SECONDS if page_changed else 0)
                 if not more:
                     break
                 changes += more
-            hub.loop.call(self.on_files, changes)
+            changes = [(folder, name) for folder, name in changes
+                       if folder != home or name is None or not name.endswith((".lock", ".tmp"))]
+            if changes:
+                hub.loop.call(self.on_files, changes)
 
     def on_request(self, connection, request):
         Handler(self, connection, request).handle()
@@ -2812,9 +2922,11 @@ def default_port():
 
 
 def find_running(compass_vault):
-    """`serve.json` of the project's service when it answers, else None."""
+    """`serve.json` of the project's service when it answers, else None. A
+    service whose process has ended is not asked: a connection to its port is
+    refused only after about two seconds on Windows."""
     info = read_info(compass_vault)
-    return info if info is not None and probe_service(info) else None
+    return info if info is not None and reviewpost.is_alive(info["pid"]) and probe_service(info) else None
 
 
 def name_review(request):

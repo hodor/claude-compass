@@ -112,6 +112,9 @@ handed on after it closes, by the next waiter.
 - `<id>.owner`, the id of the Claude Code session that asked for the review,
   or that took it over with `--wait` or after its owner was gone.
 
+- `<vault>/tmp/owners/<session id>`, an empty file held while that session may
+  own an open review, which its turn hooks look for before they start Python.
+
 - `<id>.waiter.<pid>`, an empty file held by a `compass review --wait` or the
   `compass turn --wake` hook while process `<pid>` waits on the review.
 
@@ -306,6 +309,8 @@ LAST_WORDS_CHARS = 240
 TOUR_STEP_SENTENCES = 2
 LOCK_SECONDS = 30
 RENAME_TRIES = 50
+# The folder of the sessions that own a review, beside the review folder.
+OWNERS_NAME = "owners"
 READ_TRIES = 50
 _NOTES_NAME = re.compile(r"\.notes\.(\d+)\.json$")
 _SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
@@ -615,7 +620,7 @@ def _replace_file(path, data):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        _when_released(lambda: os.replace(tmp, path))
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -792,10 +797,22 @@ def _drop_orphan_claims(directory):
             continue
 
 
+def _when_released(action):
+    """`action()`, tried again while another process holds its file open:
+    Windows refuses to delete or rename over a file the service is reading."""
+    for attempt in range(RENAME_TRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(0.02)
+
+
 def _write_atomic(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    _when_released(lambda: os.replace(tmp, path))
 
 
 def _listed_paths(request, compass_vault):
@@ -808,7 +825,7 @@ def _listed_paths(request, compass_vault):
         for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
-                placed = Path(listed).resolve()
+                placed = _resolve(listed)
                 break
         found.append(placed)
     return found
@@ -964,8 +981,63 @@ def _git(root, *args):
         raise GitUnavailable(f"git cannot be run ({exc})")
 
 
+def _git_together(root, *commands):
+    """`_git(root, *command)` of each of `commands`, all running side by side."""
+    running = []
+    try:
+        for command in commands:
+            running.append(subprocess.Popen(["git", *command], cwd=root, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE))
+    except OSError as exc:
+        for process in running:
+            process.kill()
+            process.communicate()
+        raise GitUnavailable(f"git cannot be run ({exc})")
+    done = []
+    for process in running:
+        out, err = process.communicate()
+        done.append(subprocess.CompletedProcess(process.args, process.returncode, out, err))
+    return done
+
+
 def _text(data):
     return data.decode("utf-8", errors="replace")
+
+
+_ONCE = threading.local()
+
+
+@contextlib.contextmanager
+def resolved_once():
+    """A `with` block inside which this thread resolves each path, and asks git
+    for each folder's repository, once: for a command, during which no file
+    moves."""
+    held = getattr(_ONCE, "held", None)
+    _ONCE.held = ({}, {}) if held is None else held
+    try:
+        yield
+    finally:
+        _ONCE.held = held
+
+
+def forget_resolved():
+    """Drop what `resolved_once` holds, keeping the block open."""
+    held = getattr(_ONCE, "held", None)
+    if held is not None:
+        for table in held:
+            table.clear()
+
+
+def _resolve(path):
+    """`Path(path).resolve()`."""
+    held = getattr(_ONCE, "held", None)
+    if held is None:
+        return Path(path).resolve()
+    key = str(path)
+    found = held[0].get(key)
+    if found is None:
+        found = held[0][key] = Path(path).resolve()
+    return found
 
 
 def repo_of(document, label=None):
@@ -974,12 +1046,17 @@ def repo_of(document, label=None):
     slashes. Raises `GitUnavailable` outside a repository or without git;
     `label` is how its message names the document."""
     document = Path(document)
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(document.parent), "rev-parse", "--show-toplevel", "--show-prefix"],
-            capture_output=True)
-    except OSError as exc:
-        raise GitUnavailable(f"git cannot be run ({exc})")
+    held = getattr(_ONCE, "held", None)
+    result = None if held is None else held[1].get(str(document.parent))
+    if result is None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(document.parent), "rev-parse", "--show-toplevel", "--show-prefix"],
+                capture_output=True)
+        except OSError as exc:
+            raise GitUnavailable(f"git cannot be run ({exc})")
+        if held is not None:
+            held[1][str(document.parent)] = result
     if result.returncode != 0:
         raise GitUnavailable(f"{label or document} is not in a git repository")
     lines = _text(result.stdout).splitlines()
@@ -996,20 +1073,18 @@ def committed_head(root, rel, label=None):
     reviewed as it is and the sha is only the baseline the review report
     diffs against. Raises `GitUnavailable` naming the problem otherwise,
     `label` being how it names the document."""
-    status = _git(root, "--literal-pathspecs", "status", "--porcelain", "-z",
-                  "--untracked-files=all", "--", rel)
+    status = _git(root, "--literal-pathspecs", "status", "--porcelain=v2", "--branch", "-z",
+                  "--ignored", "--untracked-files=all", "--", rel)
     if status.returncode != 0:
         raise GitUnavailable(f"git status failed: {_text(status.stderr).strip()}")
-    if status.stdout:
-        raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
-    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
-    if tracked.returncode != 0:
-        ignored = _git(root, "check-ignore", "--quiet", "--", "./" + rel)
-        if ignored.returncode != 0:
+    # Header lines start "# " and an ignored path "! "; any other line is a change.
+    sha = ""
+    for entry in _text(status.stdout).split("\0"):
+        if entry.startswith("# branch.oid "):
+            sha = entry.rsplit(" ", 1)[1]
+        elif entry and not entry.startswith(("# ", "! ")):
             raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
-    head = _git(root, "rev-parse", "--verify", "HEAD")
-    sha = _text(head.stdout).strip()
-    if head.returncode != 0 or not sha:
+    if sha in ("", "(initial)"):
         raise GitUnavailable("the repository has no commits yet; commit first")
     return sha
 
@@ -1057,9 +1132,13 @@ def changes_since(root, commit, show=(), skip=None):
     line."""
     lines = [f"--- changes since {commit[:SHORT_SHA]} ---"]
     failure = None
+    commands = [("-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", commit),
+                ("ls-files", "--others", "--exclude-standard", "-z")]
     if show:
-        diff = _git(root, "--literal-pathspecs", "-c", "color.ui=never", "diff", "--no-ext-diff",
-                    "--no-renames", commit, "--", *show)
+        commands.append(("--literal-pathspecs", "-c", "color.ui=never", "diff", "--no-ext-diff", "--no-renames",
+                         commit, "--", *show))
+    changed, others, *diffs = _git_together(root, *commands)
+    for diff in diffs:
         if diff.returncode == 0:
             body = _text(diff.stdout).split("\n")
             if body and body[-1] == "":
@@ -1071,15 +1150,16 @@ def changes_since(root, commit, show=(), skip=None):
             failure = f"(git diff failed: {_text(diff.stderr).strip()})"
             lines.append(failure)
     hidden = _inside(root, skip) if skip else None
+    if hidden:
+        # The session marks sit beside the review folder.
+        hidden = (hidden, f"{hidden[:-len(Path(skip).name) - 1]}{OWNERS_NAME}/")
     shown = {os.path.normcase(path) for path in show}
-    changed = _git(root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", commit)
     if changed.returncode == 0:
         names = [name for name in _text(changed.stdout).split("\0") if name]
         lines.extend(f"changed {name}" for name in names
                      if os.path.normcase(name) not in shown and not (hidden and name.startswith(hidden)))
     elif failure is None:
         lines.append(f"(git diff failed: {_text(changed.stderr).strip()})")
-    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
     if others.returncode == 0:
         names = [name for name in _text(others.stdout).split("\0") if name]
         lines.extend(f"untracked {name}" for name in names if not (hidden and name.startswith(hidden)))
@@ -1106,7 +1186,10 @@ def _earlier_commits(compass_vault, documents):
     found = {}
     if not directory.is_dir():
         return found
-    for path in sorted(directory.glob("*.request.json"), key=_order):
+    unfound = set(range(len(documents)))
+    for path in sorted(directory.glob("*.request.json"), key=_order, reverse=True):
+        if not unfound:
+            break
         request = read_json(path)
         if (request is None or is_read_only(request) or not isinstance(request.get("commit"), str)
                 or not _SHA.fullmatch(request["commit"])):
@@ -1118,8 +1201,9 @@ def _earlier_commits(compass_vault, documents):
                 if listed is None:
                     continue
                 for i, document in enumerate(documents):
-                    if _same_path(Path(listed).resolve(), document):
+                    if i in unfound and _same_path(_resolve(listed), document):
                         found[i] = request["commit"]
+                        unfound.discard(i)
     return found
 
 
@@ -1514,7 +1598,7 @@ def _placed(request, compass_vault, only=None):
         for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
-                found.append(Path(listed).resolve())
+                found.append(_resolve(listed))
                 break
     return found
 
@@ -1539,6 +1623,9 @@ def open_answered(compass_vault, document, read_only=False):
     if not directory.is_dir():
         return found
     for path in sorted(directory.glob("*.request.json")):
+        # A closed review is passed over unread.
+        if closed_path(path).exists():
+            continue
         request = read_json(path)
         if (request is None or not is_revisable(request) or not is_answered(path, request)
                 or is_closed(path, request) or (read_only and not is_read_only(request))):
@@ -1568,8 +1655,10 @@ def _pending_entries(compass_vault):
         return []
     out = []
     for path in sorted(directory.glob("*.request.json")):
+        if closed_path(path).exists():
+            continue
         request = read_json(path)
-        if request is None or is_answered(path, request) or closed_path(path).exists():
+        if request is None or is_answered(path, request):
             continue
         out.append((path, request))
     return out
@@ -1655,7 +1744,7 @@ def cancel(compass_vault, request_id):
                          path.with_name(stem + ".woke"), *path.parent.glob(glob.escape(stem) + ".waiter.*")):
                 mark.unlink(missing_ok=True)
             try:
-                path.unlink()
+                _when_released(path.unlink)
             except FileNotFoundError:
                 return False
             return True
@@ -1947,6 +2036,19 @@ def reply(request_path, note_id, text):
     _change_notes(_locate_note(request_path, note_id), change)
 
 
+def notes_command(compass_vault, request_id, action):
+    """Run `action(request_path)` on the review `request_id`. None when it was
+    carried out, else why it could not be."""
+    found = find_request(compass_vault, request_id)
+    if found is None:
+        return f"no review with id {request_id!r}"
+    try:
+        action(found[0])
+    except (NotesError, OSError) as exc:
+        return str(exc)
+    return None
+
+
 def progress_path(request_path):
     """The `<id>.progress.json` file beside a request file."""
     name = Path(request_path).name.replace(".request.json", ".progress.json")
@@ -2046,9 +2148,26 @@ def set_owner(request_path, session):
     """Record `session` as the owner of the review."""
     if session:
         _write_atomic(owner_path(request_path), session.encode("utf-8"))
+        mark_owner(Path(request_path).parent, session)
 
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
+def mark_owner(directory, session, owns=True):
+    """Write, or with `owns` False remove, the empty `tmp/owners/<session>`
+    file beside the review folder `directory`. The turn hooks of a session start
+    Python only while it is there. An id that is not a plain name is left
+    unmarked."""
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        return
+    path = Path(directory).parent / OWNERS_NAME / session
+    with contextlib.suppress(OSError):
+        if not owns:
+            path.unlink(missing_ok=True)
+        elif not path.exists():
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"")
 
 
 def turn_path(directory, session):

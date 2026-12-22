@@ -78,6 +78,7 @@ browser only when no live page of the project took it (`reviewserve.arrive`).
 
 import html
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -223,7 +224,7 @@ BAND_STYLE = """
   pointer-events: none; background-color: #3a66c4; background-color: color-mix(in srgb, #3a66c4 30%, transparent);
   background-image: linear-gradient(90deg, transparent 0, #3a66c4 35%, #9dc0ff 50%, #3a66c4 65%, transparent 100%);
   background-size: 40% 100%; background-repeat: no-repeat; background-position: 50% 0;
-  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out infinite; }
+  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out 3; }
 .review-band span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
   white-space: nowrap; }
 @keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
@@ -383,7 +384,7 @@ button[data-action=close] { display: inline-flex; align-items: center; gap: 6px;
 .review-state[data-state=acting]::before {
   content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
   vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent;
-  border-radius: 50%; animation: review-spin .9s linear infinite; }
+  border-radius: 50%; animation: review-spin .9s linear 6; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
 .review-waiting { margin: 0; padding: 6px 12px; background: #1d2a44; color: #dbe6ff; font-size: 13px; }
@@ -1774,9 +1775,17 @@ def _is_console_browser(browser):
     return name in CONSOLE_BROWSERS
 
 
+_STANDARD_GET = webbrowser.get
+
+
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
     such as a server or a container, or with only a text-mode browser."""
+    # Windows has its own handler for a web address, and `webbrowser.get()`
+    # spends about 0.1 s searching the PATH for named browsers before it
+    # answers with it.
+    if sys.platform == "win32" and webbrowser.get is _STANDARD_GET and not os.environ.get("BROWSER"):
+        return os.startfile
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
@@ -2106,7 +2115,15 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
-def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None):
+def _style_tag(text, asset):
+    return f"<style>{text}</style>" if asset is None else f'<link rel="stylesheet" href="{asset("css", text)}">'
+
+
+def _script_tag(text, asset):
+    return f"<script>{text}</script>" if asset is None else f'<script src="{asset("js", text)}"></script>'
+
+
+def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None, asset=None):
     """The bar of a page to read (see `bar_html`): the title, the tabs, a state
     line that reads "To read: nothing to answer" (or the closed words once the
     review ended), the slide controls of a deck page and Close. It holds no
@@ -2136,16 +2153,16 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
     marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE.replace(BAND_STYLE, "")}</style></head>'
+            f'<title>{html.escape(tab_title)}</title>{_style_tag(BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head>'
             f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
             f'{render_waiting_list(entries_waiting, push, total)}{panels}'
-            f'<script>{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{READ_ONLY_BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None):
+             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None, asset=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -2174,9 +2191,11 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `read_only` draws the bar of a page to read instead: see
     `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
     used.
-    Every text goes through `html.escape`."""
+    With `asset`, the style and the script are not written into the page:
+    `asset(extension, text)` keeps `text` and returns the address the page loads
+    it from. Every text goes through `html.escape`."""
     if read_only:
-        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count)
+        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count, asset)
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
@@ -2218,9 +2237,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     waiting_list = render_waiting_list(entries_waiting, push, total)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
+            f'<title>{html.escape(tab_title)}</title>'
+            f'{_style_tag(BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head><body{marked}>'
             f'{band}<header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
-            f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{layer_script}{chr(10)}{BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
