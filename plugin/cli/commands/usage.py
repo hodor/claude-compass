@@ -80,6 +80,8 @@ SHARES_NOTE = ("Shares are estimates: each request's exact tokens are shared "
                "total a part used, not how much removing it would save.")
 COST_NOTE = ("Cost is list price times exact tokens; on a subscription plan "
              "it is not a charge.")
+BOUND_LINE = ("General-purpose agents started under a Compass skill, link not "
+              "certain: %s of %s (upper bound), counted in everything else.")
 OTHER_NOTE = ("Text with no Compass name is split by kind: tool results, file "
               "reads, your messages, task and agent messages, the model's own "
               "output, the model's thinking, tool calls, images and files, and "
@@ -387,6 +389,7 @@ def _text(reading, sessions, options):
                      _plural(reading.unsplit_requests, "request"))
     lines.append("")
     lines.extend(_groups(reading, cost is not None))
+    lines.extend(_bound_lines(reading, cost is not None))
     lines.append(_measured_line(reading))
     lines.append("")
     lines.extend(_parts(reading, cost is not None, options["top"]))
@@ -400,6 +403,26 @@ def _groups(reading, priced):
     shown = ["%s: %s" % (name, _percent(row[key]).strip())
              for name, row in reading.by_group.items()]
     return ["Share of %s: %s" % ("cost" if priced else "tokens", ", ".join(shown))]
+
+
+def _bound_lines(reading, priced):
+    """The line for general-purpose agents linked to a Compass skill only by
+    the last skill their session loaded: their share of the reading, which the
+    groups count in everything else. An empty list when no such part holds any
+    cost (or tokens, for a reading with no price)."""
+    from compassapi import parts
+
+    rows = reading.by_part
+
+    def amount(row):
+        return (row["cost_usd"] or 0.0) if priced else row["tokens"]["total"]
+
+    whole = sum(amount(row) for row in rows)
+    bound = sum(amount(row) for row in rows if parts.is_upper_bound(row["part"]))
+    if bound <= 0 or whole <= 0:
+        return []
+    return [BOUND_LINE % ("{:.1f}%".format(bound / whole * 100),
+                          "cost" if priced else "tokens")]
 
 
 def _measured_line(reading):
