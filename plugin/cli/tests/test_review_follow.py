@@ -490,13 +490,15 @@ class PageScript(WebProject):
             move = json.loads(http_request(self.service.port, "GET", after["urls"][0])[2])["move"]
             answers.append(move)
             if move is not None:
-                http_request(self.service.port, "GET", f"{move}/live?page={PAGE_B}")
+                landed = http_request(self.service.port, "GET", move)[1]["location"]
+                answers.append(landed)
+                http_request(self.service.port, "GET", f"{landed}/live?page={PAGE_B}")
 
         reload = threading.Thread(target=reload_page, daemon=True)
         reload.start()
         second = self.send(str(self.doc), str(self.page))["id"]
         reload.join(60)
-        self.assertEqual(answers, [f"/r/{second}/{self.token(second)}"])
+        self.assertEqual(answers, [f"{path}?go={second}", f"/r/{second}/{self.token(second)}"])
         self.assertEqual(len(self.browser), 1, self.browser)
 
     def is_move_queued(self, page_id):

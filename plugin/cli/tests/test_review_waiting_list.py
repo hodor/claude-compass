@@ -257,7 +257,7 @@ class Served(Waiting):
         two = self.send(str(self.plan), str(self.spec2), "--title", "Two documents")["id"]
         self.rid = self.send(str(self.doc), "--title", "Spec question")["id"]
         self.assertEqual(self.verdict(0, "approved", rid=two), 200)
-        link = (f"/r/{two}/{self.token(two)}", "Two documents")
+        link = (f"/r/{self.rid}/{self.token(self.rid)}?go={two}", "Two documents")
         self.assertEqual(read_links(self.bar()[2]), [link])
         self.assertEqual(self.verdict(1, "approved", rid=two), 200)
         self.assertEqual(read_links(self.bar()[2]), [])
