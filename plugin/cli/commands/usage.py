@@ -387,6 +387,7 @@ def _text(reading, sessions, options):
                      _plural(reading.unsplit_requests, "request"))
     lines.append("")
     lines.extend(_groups(reading, cost is not None))
+    lines.append(_measured_line(reading))
     lines.append("")
     lines.extend(_parts(reading, cost is not None, options["top"]))
     lines.append("")
@@ -399,6 +400,13 @@ def _groups(reading, priced):
     shown = ["%s: %s" % (name, _percent(row[key]).strip())
              for name, row in reading.by_group.items()]
     return ["Share of %s: %s" % ("cost" if priced else "tokens", ", ".join(shown))]
+
+
+def _measured_line(reading):
+    found = reading.command_results
+    return ("Compass command output: %d of %d results measured from the "
+            "growth between requests; the rest are estimates."
+            % (found["measured"], found["measured"] + found["estimated"]))
 
 
 def _parts(reading, priced, top):

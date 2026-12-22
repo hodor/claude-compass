@@ -304,6 +304,59 @@ def test_the_two_fixed_lines_and_the_other_line_close_the_report(world):
     assert "one total" not in out
 
 
+# ----- measured command output
+
+MEASURED_LINE = ("Compass command output: %d of %d results measured from the "
+                 "growth between requests; the rest are estimates.")
+
+
+def measured_session(world):
+    """Two requests: the second takes in a Compass command's result of 400
+    characters, whose growth of the prompt is 130 tokens."""
+    call = {"command": "python .claude/cli/compass review notes"}
+    write_lines(world["folder"] / "m1.jsonl", [
+        shape("h1", 100), api_call("q1", "h1"),
+        {"type": "assistant", "timestamp": stamp(90), "requestRef": "q1",
+         "requestId": "req-m1",
+         "message": {"id": "m1", "model": SONNET, "content": [
+             {"type": "tool_use", "id": "c1", "name": "Bash", "input": call}],
+             "usage": {"input_tokens": 0, "output_tokens": 7,
+                       "cache_read_input_tokens": 0,
+                       "cache_creation_input_tokens": 100}}},
+        {"type": "user", "timestamp": stamp(85), "message": {
+            "role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1",
+                 "content": "r" * 400}]}},
+        api_call("q2", "h1"),
+        say("m2", 80, "q2", inp=20, out=3, read=100, write=117)])
+
+
+def test_the_text_report_counts_the_measured_command_results_under_the_group_line(world):
+    measured_session(world)
+    code, out, err = invoke("tokens")
+    assert code == 0, err
+    lines = out.splitlines()
+    group = next(i for i, row in enumerate(lines) if row.startswith("Share of cost"))
+    assert lines[group + 1] == MEASURED_LINE % (1, 1)
+
+
+def test_a_reading_with_no_command_result_still_prints_the_measured_line(world):
+    plain_session(world)
+    _, out, _ = invoke("tokens")
+    assert MEASURED_LINE % (0, 0) in out.splitlines()
+
+
+def test_the_json_reading_carries_the_method_the_result_counts_and_measured_tokens(world):
+    measured_session(world)
+    data = as_json(world)
+    assert data["method"] == 2
+    assert data["command_results"] == {"measured": 1, "estimated": 0}
+    rows = {(r["group"], r["part"]): r for r in data["by_part"]}
+    assert rows[(COMPASS, "command review")]["measured_tokens"] == pytest.approx(130)
+    assert all(r["measured_tokens"] == 0 for key, r in rows.items()
+               if key != (COMPASS, "command review"))
+
+
 # ----- models with no price
 
 def test_a_model_with_no_price_gets_a_warning_and_never_a_zero_cost(world):
