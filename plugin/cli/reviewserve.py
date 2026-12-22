@@ -133,8 +133,10 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `text` (or one of only spaces) and a `text` or `base` that is not a
                                        string are answered 400; a refusal writes
                                        nothing.
-    GET  /ping                         `{"service", "proof"}`, the proof being a
-                                       token only a holder of the secret can make.
+    GET  /ping[?nonce=<n>]             `{"service"}`, and with a nonce of 16 to
+                                       128 letters and digits `"proof"`, the
+                                       `ping_proof` of it, which only a holder of
+                                       the secret can make.
     GET  /r/<id>/<token>/live?page=<page id>[&seen=<version>&at=<mark>]
                                        the request a review bar keeps open while its
                                        page is shown (`<page id>` is 8 to 40 letters
@@ -178,6 +180,7 @@ character with the words "To read: nothing to answer", and its bar is the read-o
 `review_surfaces.web`. Every write to it (a verdict, Finish review, a note message, a record
 save) is answered 409 and writes nothing.
 
+A token opens only an address whose review name has the shape of an id.
 A request whose Host is not this service's address (`127.0.0.1:<port>` or
 `localhost:<port>`), a POST whose Origin is not this service's origin (the
 same two names over `http://`), and a missing or wrong token are answered 403. A closed
@@ -285,6 +288,7 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _PAGE = re.compile(r"[A-Za-z0-9]{8,40}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
+_NONCE = re.compile(r"[A-Za-z0-9]{16,128}")
 
 HOST_SCRIPT = r"""
 (function () {
@@ -448,10 +452,13 @@ def token_for(secret, review_id):
     return hmac.new(secret.encode("utf-8"), review_id.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def ping_proof(secret):
-    """What a service answers `/ping` with: an HMAC of the secret over a message
-    holding a NUL, which no review id can hold, so it is never a review token."""
-    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review", hashlib.sha256).hexdigest()
+def ping_proof(secret, nonce):
+    """What a service answers `/ping?nonce=<nonce>` with: an HMAC of the secret
+    over a message holding the caller's nonce, so a recorded proof answers no
+    later probe. The message holds a NUL, which no review id can hold, so it is
+    never a review token."""
+    return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review\x00" + nonce.encode("ascii"),
+                    hashlib.sha256).hexdigest()
 
 
 def info_path(compass_vault):
@@ -1027,7 +1034,7 @@ class Handler:
         if verb == "OPTIONS":
             raise Refusal(405, "no such method")
         if path == "/ping" and verb == "GET":
-            return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
+            return self.take_ping(service)
         if path == "/stop" and verb == "POST":
             return self.stop_service()
         if path == "/arrive" and verb == "POST":
@@ -1042,9 +1049,7 @@ class Handler:
             return self.dispatch_bar(verb, service, rest)
         if len(rest) < 3:
             raise Refusal(403, "a page address carries its token")
-        review_id = unquote(rest[0])
-        if not hmac.compare_digest(rest[2].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
-            raise Refusal(403, "the token does not open this review")
+        review_id = self.check_token(service, rest[0], rest[2])
         tail = rest[3] if len(rest) == 4 else ("" if len(rest) == 3 else None)
         if (verb, tail) not in (("GET", ""), ("POST", "message"), ("GET", "events")):
             raise Refusal(404, "not found")
@@ -1059,9 +1064,7 @@ class Handler:
     def dispatch_bar(self, verb, service, rest):
         """The review bar and the routes behind its buttons: `rest` is the id,
         the token and, for a button, its name."""
-        review_id = unquote(rest[0])
-        if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
-            raise Refusal(403, "the token does not open this review")
+        review_id = self.check_token(service, rest[0], rest[1])
         tail = rest[2] if len(rest) == 3 else ""
         if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("GET", "waiting"),
                                 ("POST", "verdict"), ("POST", "open"), ("POST", "done"), ("POST", "close"),
@@ -1085,6 +1088,25 @@ class Handler:
         if tail == "close":
             return self.take_close(service, request_path, request)
         return self.open_record(service, request)
+
+    def check_token(self, service, name, token):
+        """The review id the address names, when `token` opens it. Only a name of
+        the shape of an id has a token: the secret also signs messages that hold
+        a NUL, which anyone can ask `/ping` for."""
+        review_id = unquote(name)
+        if not _ID.fullmatch(review_id) or not hmac.compare_digest(
+                token.encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
+            raise Refusal(403, "the token does not open this review")
+        return review_id
+
+    def take_ping(self, service):
+        nonces = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("nonce")
+        body = {"service": SERVICE_NAME}
+        if nonces is not None:
+            if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
+                raise Refusal(400, "a nonce is 16 to 128 letters and digits")
+            body["proof"] = ping_proof(service.secret, nonces[0])
+        self.answer(200, body)
 
     def document_index(self, request, text):
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -2787,16 +2809,17 @@ def probe_service(info):
     """Whether the service `info` names answers and proves it holds the secret."""
     import http.client
 
+    nonce = secrets.token_hex(32)
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
     try:
-        connection.request("GET", "/ping")
+        connection.request("GET", f"/ping?nonce={nonce}")
         response = connection.getresponse()
         body = json.loads(response.read())
     except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
         connection.close()
-    proof = ping_proof(info["secret"])
+    proof = ping_proof(info["secret"], nonce)
     return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
                                                                               proof.encode("utf-8")))

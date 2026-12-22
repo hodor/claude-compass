@@ -290,7 +290,7 @@ class Secrets(ServeProject):
                 path = f"/r/{other}/{PAGE_INDEX}/{mine}{tail}"
                 self.assertEqual(http_request(port, method, path, body=note if method == "POST" else None)[0], 403)
         with self.subTest("ping"):
-            status, _, body = http_request(port, "GET", "/ping")
+            status, _, body = http_request(port, "GET", "/ping?nonce=" + "a" * 32)
             self.assertEqual(status, 200)
             text = body.decode("utf-8")
             for secret_text in (secret, mine, token_for(secret, other)):
@@ -301,7 +301,7 @@ class Secrets(ServeProject):
             for answer in (page, refusal):
                 self.assertNotIn(secret.encode(), answer)
         with self.subTest("the ping proof is no review token"):
-            proof = json.loads(http_request(port, "GET", "/ping")[2])["proof"]
+            proof = json.loads(http_request(port, "GET", "/ping?nonce=" + "a" * 32)[2])["proof"]
             request = json.loads(self.request_path(self.rid).read_text(encoding="utf-8"))
             request["id"] = "compass-review-ping"
             (reviewlib.review_dir(self.vault) / "compass-review-ping.request.json").write_text(

@@ -160,12 +160,12 @@ class Watching(Project):
         seen = []
         real = reviewserve.ping_proof
 
-        def record_secret(secret):
+        def record_secret(secret, nonce):
             seen.append(service.requests)
-            return real(secret)
+            return real(secret, nonce)
 
         with mock.patch.object(reviewserve, "ping_proof", record_secret):
-            status, _, _ = http_request(service.port, "GET", "/ping")
+            status, _, _ = http_request(service.port, "GET", "/ping?nonce=" + "a" * 32)
         self.assertEqual(status, 200)
         self.assertEqual(seen, [1])
         self.assertTrue(wait_for(lambda: service.requests == 0))
