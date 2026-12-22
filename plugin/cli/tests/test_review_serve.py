@@ -513,8 +513,8 @@ class ServedPage(ServeProject):
                 if name != "no closing body tag":
                     closes = [m.start() for m in re.finditer(r"</body\s*>", served, re.IGNORECASE)]
                     self.assertLess(boot_at, closes[-1])
-                self.assertIn("/message", served[state_at:])
-                self.assertIn("/events", served[state_at:])
+                self.assertIn('"compass-ready"', served[state_at:])
+                self.assertIn('"compass-post"', served[state_at:])
                 self.assertIn("not saved: run compass review --serve", served)
                 for local in (str(self.base), self.base.as_posix(), str(self.tmp)):
                     self.assertNotIn(local, served)

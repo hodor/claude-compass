@@ -3,13 +3,13 @@
 When the stream reports the page file changed, the page tells its layer the page is reloading and then
 asks the bar around it (`compass-reload` to its parent) to load the new copy out of sight. The bar
 acknowledges, loads the page in a second frame that is hidden, and replaces the old frame once the new
-one has loaded; a page with no bar, or one the bar does not answer within half a second, reloads
-itself. The bar tells its page frames when the human's answer was accepted (`compass-answered`) and
-the page's layer hears it as a local `answer-state`.
+one has loaded; a page the bar does not answer within half a second reloads itself. The bar tells its
+page frames when the human's answer was accepted (`compass-answered`) and the page's layer hears it as a
+local `answer-state`.
 
 Adversarial themes: a page that reloads itself while its bar swaps it, a frame replaced before the new
 one has loaded, a frame left hidden for ever after a page that never loads, a bar that swaps a frame
-that did not ask, a page with no parent that waits for an answer nobody gives, and an answer message
+that did not ask, an answer message
 from a window that is not the page's parent.
 """
 import json
@@ -23,44 +23,32 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
+from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
 
-HOST_HARNESS = r"""
+HOST_HARNESS = PAGE_IN_BAR + r"""
 const scenario = JSON.parse(process.env.SCENARIO);
-const delivered = [];
-const posts = [];
-const handlers = [];
-let reloads = 0;
-let source = null;
-global.CompassNotes = { boot(host) { host.listen((m) => delivered.push(m)); } };
-const parent = scenario.parent ? { postMessage(m) { posts.push(m); } } : null;
-global.window = { CompassNotes: global.CompassNotes, addEventListener(t, f) { if (t === "message") handlers.push(f); } };
-window.parent = scenario.parent ? parent : window;
-global.location = { pathname: "/r/abc/1/token", reload() { reloads += 1; } };
-global.document = {
-  createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
-  body: { appendChild() {} },
-  getElementById: () => ({ textContent: '{"finished": false, "page": ""}' }),
-};
-global.EventSource = function () { source = this; this.close = () => {}; };
-global.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(null) });
-eval(process.env.HOST_SCRIPT);
-const timers = [];
-global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); };
-const tick = () => new Promise((r) => setImmediate(r));
+const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT,
+  state: { finished: false, page: "" },
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(null) }) });
+const relayed = ["compass-ready", "compass-post"];
 (async () => {
+  await settle();
   for (const step of scenario.steps) {
-    if (step.kind === "stream") source.onmessage({ data: JSON.stringify(step.message) });
-    else if (step.kind === "window") for (const h of handlers) h({ source: step.from === "parent" ? parent : {}, data: step.message });
-    else if (step.kind === "timers") { for (const t of timers.splice(0)) t.fn(); }
-    for (let i = 0; i < 4; i++) await tick();
+    if (step.kind === "stream") page.sources[0].onmessage({ data: JSON.stringify(step.message) });
+    else if (step.kind === "window") page.fromBar(step.message, step.from === "parent" ? null : {});
+    else if (step.kind === "post") page.layer.post(step.message);
+    else if (step.kind === "timers") { for (const t of page.pageTimers.splice(0)) t.fn(); }
+    await settle();
   }
-  console.log(JSON.stringify({ delivered, posts, reloads, timers: timers.map((t) => t.ms) }));
+  console.log(JSON.stringify({ delivered: page.delivered, reloads: page.reloads,
+    posts: page.toBar.filter((m) => !relayed.includes(m.type)), timers: page.pageTimers.map((t) => t.ms) }));
 })();
 """
 
 
-def run_host(steps, parent=True):
-    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, SCENARIO=json.dumps({"parent": parent, "steps": steps}))
+def run_host(steps):
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT,
+               SCENARIO=json.dumps({"steps": steps}))
     done = subprocess.run([shutil.which("node"), "-e", HOST_HARNESS], env=env, capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
         raise AssertionError(done.stderr)
@@ -92,12 +80,6 @@ class PageReload(unittest.TestCase):
         out = run_host([CHANGED, {"kind": "window", "from": "other", "message": {"type": "compass-reload-ack"}},
                         {"kind": "timers"}])
         self.assertEqual(out["reloads"], 1)
-
-    def test_a_page_with_no_bar_reloads_at_once(self):
-        out = run_host([CHANGED], parent=False)
-        self.assertEqual(out["posts"], [])
-        self.assertEqual(out["reloads"], 1)
-        self.assertEqual([m["state"] for m in out["delivered"] if m["type"] == "page"], ["stale", "reloading"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the host script")
@@ -187,7 +169,9 @@ function fetch(url, init) {
   if (/\/verdict$/.test(url)) return Promise.resolve({ status: answered, json: () => Promise.resolve({ type: "answered", documents: [] }) });
   return Promise.resolve({ status: 200, text: () => Promise.resolve(scenario.bar) });
 }
-const window = { addEventListener(t, f) { if (t === "message") handlers.push(f); } };
+const dropped = [];
+const window = { addEventListener(t, f) { if (t === "message") handlers.push(f); },
+  compassDrop(frame) { dropped.push(created.indexOf(frame) >= 0 ? "new" : "old"); } };
 vm.runInNewContext(script, { document, fetch, window, navigator: { userAgent: "x" }, location: { pathname: "/r/old/token", reload() {}, href: "" },
   Promise, JSON, Number, String, Math, RegExp, Array, Object, clearTimeout() {}, setTimeout(fn, delay) { timers.push({ fn, delay }); } });
 const tick = () => new Promise((r) => setImmediate(r));
@@ -203,6 +187,11 @@ const tick = () => new Promise((r) => setImmediate(r));
     out.banner = { state: banner.getAttribute("data-state"), text: banner.textContent };
     out.delays = timers.map((t) => t.delay);
   }
+  if (scenario.apart) {
+    const other = new El({ "data-document": "1" });
+    other.hidden = true;
+    frames[1].closest = () => other;
+  }
   if (scenario.reload !== undefined) {
     const asker = frames[scenario.reload];
     for (const h of handlers) h({ source: scenario.reload === -1 ? {} : asker.contentWindow, data: { type: "compass-reload" } });
@@ -211,8 +200,10 @@ const tick = () => new Promise((r) => setImmediate(r));
     for (const step of scenario.during || []) {
       if (step.tour) for (const h of handlers) h({ source: frames[step.tour.from].contentWindow, data: Object.assign({ type: "compass-tour" }, step.tour) });
       if (step.question) goLink.listeners.click({});
+      if (step.hide) panel.hidden = true;
       if (step.answer) { buttons[1].listeners.click(); for (let i = 0; i < 6; i++) await tick(); }
     }
+    out.fetched = fetched.slice();
     const got = (f) => f.sent.filter((m) => m.type !== "compass-reload-ack");
     out.during = { old: asker ? got(asker).slice() : [], next: created.length ? created[0].sent.slice() : [] };
     if (scenario.load !== false && created.length) {
@@ -223,7 +214,8 @@ const tick = () => new Promise((r) => setImmediate(r));
       out.delivered = { old: got(asker), next: created[0].sent };
     } else if (created.length) {
       for (const t of timers.splice(0)) t.fn();
-      out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src, sent: got(asker).slice() };
+      out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src, sent: got(asker).slice(),
+        dropped: dropped.slice() };
       if (scenario.askAgain) {
         for (const h of handlers) h({ source: asker.contentWindow, data: { type: "compass-reload" } });
         out.askedAgain = { frames: created.length };
@@ -298,6 +290,12 @@ class BarSwapsTheFrame(unittest.TestCase):
         out = run_bar({"start": "closed", "reload": 0, "load": False})
         self.assertEqual(out["afterTimeout"]["kids"], 1)
 
+    def test_the_stream_opened_for_a_page_that_never_loads_is_dropped_with_it(self):
+        """Adversarial where: the new copy asked the bar for its stream and was
+        removed, and the connection stays open for the life of the tab."""
+        out = run_bar({"start": "closed", "reload": 0, "load": False})
+        self.assertEqual(out["afterTimeout"]["dropped"], ["new"])
+
     def test_a_window_that_is_not_a_page_frame_gets_no_swap(self):
         out = run_bar({"start": "closed", "reload": -1})
         self.assertEqual(out["afterAsk"]["kids"], 1)
@@ -307,6 +305,23 @@ class BarSwapsTheFrame(unittest.TestCase):
 TOUR_STEP = {"tour": {"from": 0, "document": 1, "order": 3}}
 TOUR_AT = {"type": "compass-tour-at", "order": 3}
 TWO_PAGES = {"start": "closed", "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 1}
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")
+class APageThatSwitchesTheDocument(unittest.TestCase):
+    def test_a_tour_step_from_a_page_that_is_not_shown_changes_nothing(self):
+        """Adversarial where: a hidden page's script brings another document
+        under the human's pointer."""
+        out = run_bar({"start": "open", "apart": True, "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 0,
+                       "during": [{"tour": {"from": 1, "document": 0, "order": 2}}]})
+        self.assertEqual(out["delivered"]["next"], [])
+
+    def test_a_press_right_after_a_page_switched_the_document_answers_nothing(self):
+        """Adversarial where: the shown page's script switches documents as the
+        human reaches for a button, and the press answers the other one."""
+        out = run_bar({"start": "open", "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 0, "apart": True,
+                       "during": [{"tour": {"from": 0, "document": 1, "order": 2}}, {"answer": True}]})
+        self.assertEqual([url for url in out["fetched"] if url.endswith("/verdict")], [])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")

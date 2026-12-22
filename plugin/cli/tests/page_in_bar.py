@@ -1,0 +1,62 @@
+"""A served page and the review bar's relay, run together under Node.
+
+`PAGE_IN_BAR` defines `pageInBar(options)`: `options.host` (the script the
+service adds to a page) and `options.relay` (the bar's `web.RELAY_SCRIPT`) each
+run in a context of its own and reach the other only by `postMessage`, the bar
+calling `options.fetch` and opening the event streams of `sources`. It returns
+`delivered` (what the note layer was told), `layer` (the host the layer posts
+to), `toBar` (what the page posted), `sources`, `pageTimers`, `reloads` and
+`fromBar(message, source)`, a message put to the page. With `options.barLate` the
+relay starts at `startBar()`, and what the page posts before it is heard by no
+one. `alerts` holds the words of each notice the page shows. `settle()` waits for
+the messages and replies in flight.
+"""
+
+PAGE_IN_BAR = r"""
+const vm = require("vm");
+function pageInBar(options) {
+  const held = { delivered: [], toBar: [], sources: [], pageTimers: [], reloads: 0, layer: null, alerts: [] };
+  const pageHandlers = [];
+  const barHandlers = [];
+  const state = Object.assign({ channel: "d".repeat(64) }, options.state);
+  const copy = (m) => JSON.parse(JSON.stringify(m));
+  const bar = { postMessage(m) {
+    const data = copy(m);
+    held.toBar.push(data);
+    setImmediate(() => barHandlers.forEach((f) => f({ source: frameWindow, data })));
+  } };
+  const frameWindow = { postMessage(m) {
+    const data = copy(m);
+    setImmediate(() => pageHandlers.forEach((f) => f({ source: bar, data })));
+  } };
+  held.fromBar = (data, source) => pageHandlers.forEach((f) => f({ source: source || bar, data }));
+  const attrs = { src: "/r/abc/1/" + "a".repeat(64), "data-channel": state.channel };
+  const frame = { contentWindow: frameWindow, getAttribute: (n) => (n in attrs ? attrs[n] : null) };
+  function EventSource(url) {
+    this.url = url;
+    this.closed = false;
+    this.close = () => { this.closed = true; };
+    held.sources.push(this);
+  }
+  held.startBar = () => vm.runInNewContext(options.relay, {
+    window: { addEventListener(t, f) { if (t === "message") barHandlers.push(f); } },
+    document: { querySelectorAll: (s) => (s === ".stage iframe" ? [frame] : []) },
+    EventSource, fetch: options.fetch,
+  });
+  if (!options.barLate) held.startBar();
+  const CompassNotes = { boot(host) { held.layer = host; host.listen((m) => held.delivered.push(m)); } };
+  const window = { CompassNotes, parent: bar, addEventListener(t, f) { if (t === "message") pageHandlers.push(f); } };
+  vm.runInNewContext(options.host, {
+    window, CompassNotes,
+    location: { reload() { held.reloads += 1; } },
+    document: {
+      createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
+      body: { appendChild(notice) { held.alerts.push(notice.textContent); } },
+      getElementById: () => ({ textContent: JSON.stringify(state) }),
+    },
+    setTimeout: (fn, ms) => { held.pageTimers.push({ fn, ms }); },
+  });
+  return held;
+}
+const settle = async () => { for (let i = 0; i < 16; i++) await new Promise((r) => setImmediate(r)); };
+"""

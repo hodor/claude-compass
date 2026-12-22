@@ -34,6 +34,13 @@ same for every document of the review. `<vault>/tmp/review/serve.lock` is held
 while a start decides whether a service already runs and binds a port, so
 concurrent starts leave one service.
 
+A page holds what an agent wrote and runs its scripts, so it is served with
+`Content-Security-Policy: sandbox` (`web.PAGE_SANDBOX`, never
+`allow-same-origin`): its origin is its own, and the Origin check refuses every
+post it makes. The review bar makes the note layer's calls for it
+(`web.RELAY_SCRIPT`), hearing a frame only when its message carries the key
+`make_channel_key` gave the bar and the page.
+
 Routes (`<i>` is the 0-based position of a listed `.html` document):
 
     GET  /r/<id>/<i>/<token>           the page, the layer, its saved state and
@@ -300,17 +307,17 @@ _NONCE = re.compile(r"[A-Za-z0-9]{16,128}")
 HOST_SCRIPT = r"""
 (function () {
   if (!window.CompassNotes) return;
-  var base = location.pathname.replace(/\/+$/, "");
+  // The page runs in an origin of its own and calls nothing on the service: the review bar around it
+  // hears its messages, makes the calls and hands back what they answer.
+  var bar = window.parent && window.parent !== window ? window.parent : null;
   var listeners = [];
   var draftRev = 0;
-  var turn = Promise.resolve();
-  var unsaved = false;
   var notice = null;
-  function showNotice(show) {
+  function showNotice(show, words) {
     if (show && !notice) {
       notice = document.createElement("div");
       notice.setAttribute("role", "alert");
-      notice.textContent = "not saved: run compass review --serve";
+      notice.textContent = words || "not saved: run compass review --serve";
       notice.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;" +
         "padding:6px 12px;border-radius:6px;background:#3a1d1d;color:#f3d6d6;font:13px system-ui,sans-serif";
       document.body.appendChild(notice);
@@ -322,22 +329,51 @@ HOST_SCRIPT = r"""
   function deliver(message) {
     for (var i = 0; i < listeners.length; i++) listeners[i](message);
   }
-  function lost(status) {
-    return status >= 500 || status === 403 || status === 404 || status === 410;
+  var state = {};
+  try {
+    state = JSON.parse(document.getElementById("compass-notes-state").textContent) || {};
+  } catch (e) {
+    state = {};
+  }
+  var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
+  var channel = typeof state.channel === "string" ? state.channel : "";
+  var instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  // A message posted to a bar that does not listen yet is lost, so what the layer posts waits here
+  // until the bar says it relays. A bar that never says so fails the sends and shows the notice.
+  var relayed = false;
+  var held = [];
+  function tellBar(message) {
+    if (bar) bar.postMessage(message, "*");
+  }
+  function failSend(message, error) {
+    if (message && message.type === "send") deliver({ type: "send-failed", n: message.n, error: error });
+  }
+  function relayBegan() {
+    relayed = true;
+    showNotice(false);
+    held.splice(0).forEach(tellBar);
+  }
+  function giveUp() {
+    if (relayed) return;
+    showNotice(true, "not saved: reload this tab");
+    held = held.filter(function (waiting) {
+      failSend(waiting.message, "the review bar does not answer");
+      return waiting.message.type !== "send";
+    });
+  }
+  function announce() {
+    tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
+      finished: state.finished === true });
   }
   var host = {
     post: function (message) {
       if (message && message.type === "tour-hand") {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: "compass-tour", document: message.position, order: message.order }, "*");
-        }
+        tellBar({ type: "compass-tour", document: message.position, order: message.order });
         return;
       }
       if (message && message.type === "questions") {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: "compass-questions", total: message.total, open: message.open,
-            ids: message.ids, first: message.first }, "*");
-        }
+        tellBar({ type: "compass-questions", total: message.total, open: message.open,
+          ids: message.ids, first: message.first });
         return;
       }
       var body = message;
@@ -346,59 +382,24 @@ HOST_SCRIPT = r"""
         draftRev += 1;
         body = Object.assign({}, message, { rev: draftRev });
       }
-      turn = turn.then(function () {
-        return fetch(base + "/message", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          cache: "no-store",
-          referrerPolicy: "no-referrer"
-        }).then(function (response) {
-          showNotice(lost(response.status));
-          unsaved = !response.ok;
-          if (!response.ok && message && message.type === "send") {
-            return response.json().catch(function () { return null; }).then(function (refusal) {
-              sendFailed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
-              return null;
-            });
-          }
-          if (response.ok && message && message.type === "send") deliver({ type: "send-saved", n: message.n });
-          return response.ok ? response.json() : null;
-        }).then(function (answer) {
-          if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer" || message.type === "widget")) deliver(answer);
-        });
-      }).catch(function () {
-        unsaved = true;
+      if (!bar) {
         showNotice(true);
-        if (message && message.type === "send") sendFailed("the review service did not answer");
-      });
-      function sendFailed(error) {
-        deliver({ type: "send-failed", n: message.n, error: error });
+        failSend(message, "the page is outside its review bar");
+        return;
       }
+      // The message crosses as its JSON text would read, the form the service takes.
+      var carried = { type: "compass-post", channel: channel, message: JSON.parse(JSON.stringify(body)) };
+      if (relayed) tellBar(carried); else held.push(carried);
     },
     listen: function (handler) {
       listeners.push(handler);
     }
   };
-  var served = "";
-  try {
-    served = JSON.parse(document.getElementById("compass-notes-state").textContent).page || "";
-  } catch (e) {
-    served = "";
-  }
-  if (!/^[0-9a-f]{64}$/.test(served)) served = "";
   CompassNotes.boot(host);
-  if (window.parent && window.parent !== window) window.addEventListener("message", function (event) {
-    var data = event.data;
-    if (event.source !== window.parent || !data) return;
-    if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
-    else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
-    else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
-  });
+  if (!bar) return;
   // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
-  // the bar does not answer, or one with no bar, reloads itself.
+  // the bar does not answer reloads itself.
   function reloadPage() {
-    if (!window.parent || window.parent === window) { location.reload(); return; }
     var answered = false;
     window.addEventListener("message", function (event) {
       if (event.source === window.parent && event.data && event.data.type === "compass-reload-ack") answered = true;
@@ -406,50 +407,24 @@ HOST_SCRIPT = r"""
     window.parent.postMessage({ type: "compass-reload" }, "*");
     setTimeout(function () { if (!answered) location.reload(); }, 500);
   }
-  var closed = false;
-  try {
-    closed = JSON.parse(document.getElementById("compass-notes-state").textContent).finished === true;
-  } catch (e) {
-    closed = false;
-  }
-  if (closed) return;
-  var source = new EventSource(base + "/events" + (served ? "?page=" + served : ""));
-  function reloadWhenSaved() {
-    var waited = turn;
-    waited.then(function () {
-      if (turn !== waited) reloadWhenSaved();
-      else if (!unsaved) {
-        deliver({ type: "page", state: "reloading" });
-        reloadPage();
-      }
-    });
-  }
-  var streamLost = false;
-  source.onopen = function () {
-    showNotice(false);
-    if (streamLost) deliver({ type: "connection", state: "connected" });
-    streamLost = false;
-  };
-  source.onerror = function () {
-    showNotice(true);
-    if (!streamLost) deliver({ type: "connection", state: "reconnecting" });
-    streamLost = true;
-  };
-  source.onmessage = function (event) {
-    try {
-      var message = JSON.parse(event.data);
-      if (message && message.type === "page-changed") {
-        source.close();
-        deliver({ type: "page", state: "stale" });
-        reloadWhenSaved();
-        return;
-      }
-      if (message && typeof message === "object") deliver(message);
-      if (message && message.type === "finished") source.close();
-    } catch (e) {
-      /* a frame that is not JSON carries nothing for the layer */
-    }
-  };
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (event.source !== window.parent || !data || typeof data.type !== "string") return;
+    if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
+    else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
+    else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
+    else if (data.type === "compass-hello") announce();
+    else if (data.type === "compass-relay") relayBegan();
+    else if (data.type === "compass-notice") showNotice(data.show === true);
+    else if (data.type === "compass-reload-now") {
+      deliver({ type: "page", state: "reloading" });
+      reloadPage();
+    } else if (data.type === "page-changed") deliver({ type: "page", state: "stale" });
+    else if (data.type.indexOf("compass-") !== 0) deliver(data);
+  });
+  window.addEventListener("pagehide", function () { tellBar({ type: "compass-bye", channel: channel }); });
+  announce();
+  setTimeout(giveUp, 5000);
 })();
 """
 
@@ -466,6 +441,13 @@ def ping_proof(secret, nonce):
     never a review token."""
     return hmac.new(secret.encode("utf-8"), b"ping\x00compass-review\x00" + nonce.encode("ascii"),
                     hashlib.sha256).hexdigest()
+
+
+def make_channel_key(secret, review_id, index):
+    """The key the bar's frame of page `index` and the page served in it share:
+    the bar hears a frame's message only when it carries this key, so a frame
+    taken to another address is not heard."""
+    return token_for(secret, f"channel\x00{review_id}\x00{index}")
 
 
 def info_path(compass_vault):
@@ -1022,10 +1004,16 @@ class Handler:
         self.headers = request.headers
         self.rfile = Body(request.body, request.timed_out)
 
-    def answer(self, status, body, content_type="application/json"):
+    def answer(self, status, body, content_type="application/json", headers=()):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         self.connection.write(response_head(status, [("Content-Type", content_type),
-                                                     ("Content-Length", len(data))]) + data)
+                                                     ("Content-Length", len(data)), *headers]) + data)
+
+    def answer_page(self, html):
+        """Answer a review's page. It holds what an agent wrote and runs its
+        scripts, so it gets an origin of its own however it is opened."""
+        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8",
+                    [("Content-Security-Policy", f"sandbox {web.PAGE_SANDBOX}")])
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -1259,10 +1247,10 @@ class Handler:
             raise Refusal(404, "the page or the note layer cannot be read")
         if reviewlib.is_read_only(request):
             reading = "\n".join(path.read_text(encoding="utf-8") for path in (MACHINE_FILE, CHARACTER_FILE))
-            return self.answer(200, build_read_only_page(page_text, reading).encode("utf-8"),
-                               "text/html; charset=utf-8")
+            return self.answer_page(build_read_only_page(page_text, reading))
         state, text, body = service.state_of(request_path, index)
         state["page"] = hashlib.sha256(page_bytes).hexdigest()
+        state["channel"] = make_channel_key(service.secret, review_id, index)
         shown_on = body.get("tour_seen_page") if isinstance(body, dict) else None
         if isinstance(shown_on, str) and shown_on != state["page"] and state["seen_round"] >= 1:
             state["seen_round"] -= 1
@@ -1277,7 +1265,7 @@ class Handler:
         if not closed:
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
-        self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        self.answer_page(html)
 
     def serve_bar(self, service, review_id, token, request_path, request):
         index = service.index()
@@ -1311,7 +1299,9 @@ class Handler:
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
-                           "rel": rel, "open_questions": asked.get(index, [])})
+                           "rel": rel, "open_questions": asked.get(index, []),
+                           "channel": (make_channel_key(service.secret, review_id, index)
+                                       if page and not read_only else None)})
         closed = reviewlib.has_ended(request_path, request)
         if not closed and not read_only:
             with contextlib.suppress(OSError):

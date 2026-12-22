@@ -1,8 +1,9 @@
-"""The served page's host script hands the server's `saved` reply back to the layer.
+"""A page hears the server's `saved` reply through the review bar.
 
 The layer shows Saving until the host answers `saved { rev }`. The script the
-note service serves with every page posts each layer message to `/message` and
-delivers the reply, for the messages that carry a rev.
+note service serves with every page posts each layer message to the bar, which
+posts it to `/message` and hands the reply back, for the messages that carry a
+rev.
 """
 import json
 import os
@@ -15,34 +16,29 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewserve  # noqa: E402
+from review_surfaces import web  # noqa: E402
+from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
 
-HARNESS = r"""
-const replies = [];
-let listener = null;
+HARNESS = PAGE_IN_BAR + r"""
 const posted = [];
-global.window = { CompassNotes: { boot(host) { listener = host; host.listen((m) => replies.push(m)); } } };
-global.CompassNotes = window.CompassNotes;
-global.location = { pathname: "/r/abc/0/token" };
-global.document = {
-  createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
-  body: { appendChild() {} },
-  getElementById: () => ({ textContent: '{"finished": true}' }),
-};
-global.fetch = (url, init) => {
-  const sent = JSON.parse(init.body);
-  posted.push(sent);
-  const answer = process.env.REPLY_STATUS === "400" ? null : { type: "saved", rev: sent.rev === undefined ? null : sent.rev };
-  return Promise.resolve({ status: Number(process.env.REPLY_STATUS || 200), ok: process.env.REPLY_STATUS !== "400", json: () => Promise.resolve(answer) });
-};
-eval(process.env.HOST_SCRIPT);
-const messages = JSON.parse(process.env.MESSAGES);
-for (const m of messages) listener.post(m);
-setTimeout(() => { console.log(JSON.stringify({ replies, posted })); }, 50);
+const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { finished: true },
+  fetch: (url, init) => {
+    const sent = JSON.parse(init.body);
+    posted.push(sent);
+    const refused = process.env.REPLY_STATUS === "400";
+    const answer = refused ? null : { type: "saved", rev: sent.rev === undefined ? null : sent.rev };
+    return Promise.resolve({ status: Number(process.env.REPLY_STATUS), ok: !refused, json: () => Promise.resolve(answer) });
+  } });
+(async () => {
+  for (const m of JSON.parse(process.env.MESSAGES)) page.layer.post(m);
+  await settle();
+  console.log(JSON.stringify({ replies: page.delivered, posted }));
+})();
 """
 
 
 def run_host(messages, status="200"):
-    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, MESSAGES=json.dumps(messages), REPLY_STATUS=status)
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, MESSAGES=json.dumps(messages), REPLY_STATUS=status)
     done = subprocess.run([shutil.which("node"), "-e", HARNESS], env=env, capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
         raise AssertionError(done.stderr)

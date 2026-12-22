@@ -270,6 +270,67 @@ class Waits(Secure):
         self.assertNotIn("location", headers)
 
 
+class Sandbox(Secure):
+    def setUp(self):
+        super().setUp()
+        self.paged = self.send(str(self.page), "--title", "Page question")["id"]
+
+    def list_bar_frames(self, rid):
+        _, _, body = self.ask(self.build_bar_path(rid))
+        return re.findall(r"<iframe\b[^>]*>", body.decode("utf-8").split("<script", 1)[0])
+
+    def test_a_served_page_runs_in_an_origin_of_its_own(self):
+        """Adversarial where: the page opened as a top window or in a popup
+        runs at the service's origin, whatever the bar's frame says."""
+        status, headers, _ = self.ask(self.build_page_path(self.paged))
+        self.assertEqual(status, 200)
+        policy = headers["content-security-policy"].split()
+        self.assertEqual(policy[0], "sandbox")
+        self.assertIn("allow-scripts", policy)
+        for word in ("allow-same-origin", "allow-top-navigation", "allow-forms"):
+            self.assertNotIn(word, " ".join(policy))
+
+    def test_every_page_frame_of_the_bar_is_sandboxed(self):
+        frames = self.list_bar_frames(self.paged)
+        self.assertEqual(len(frames), 1)
+        for frame in frames:
+            words = re.search(r'\ssandbox="([^"]*)"', frame).group(1).split()
+            self.assertIn("allow-scripts", words)
+            self.assertNotIn("allow-same-origin", words)
+            self.assertNotIn("allow-top-navigation", words)
+            self.assertIn("autoplay", frame)
+            self.assertIn("fullscreen", frame)
+
+    def test_the_tab_of_a_record_and_its_page_keeps_the_key_of_the_page(self):
+        """Adversarial where: the tab takes the record's fields, the frame has
+        no key and the bar hears nothing its page says."""
+        paired = self.send(str(self.doc), str(self.page), "--title", "Pair")["id"]
+        frames = self.list_bar_frames(paired)
+        self.assertEqual(len(frames), 1)
+        key = re.search(r'\sdata-channel="([0-9a-f]{64})"', frames[0]).group(1)
+        _, _, page = self.ask(f"/r/{paired}/1/{self.token(paired)}")
+        state = re.search(rb'id="compass-notes-state">(.*?)</script>', page, re.DOTALL).group(1)
+        self.assertEqual(json.loads(state)["channel"], key)
+
+    def test_the_frame_and_its_page_share_a_channel_key_that_is_no_token(self):
+        frame = self.list_bar_frames(self.paged)[0]
+        key = re.search(r'\sdata-channel="([0-9a-f]{64})"', frame).group(1)
+        _, _, page = self.ask(self.build_page_path(self.paged))
+        state = re.search(rb'id="compass-notes-state">(.*?)</script>', page, re.DOTALL).group(1)
+        self.assertEqual(json.loads(state)["channel"], key)
+        self.assertNotEqual(key, self.token(self.paged))
+        status, _, _ = self.ask(f"/r/{self.paged}/{key}/waiting?after=0")
+        self.assertEqual(status, 403)
+
+    def test_a_post_from_the_sandboxed_page_is_refused(self):
+        for tail, body in (("/verdict", {"document": 0, "verdict": "approved"}), ("/done", {}),
+                           ("/record", {"document": 0, "text": "x", "base": "y"}), ("/open", {"document": 0})):
+            with self.subTest(tail):
+                status, _, _ = self.ask(self.build_bar_path(self.paged, tail), method="POST", body=body, origin="null")
+                self.assertEqual(status, 403)
+        self.assertFalse(list(reviewlib.review_dir(self.vault).glob(f"{self.paged}.verdict*")))
+
+
 class Permissions(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())
@@ -304,6 +365,243 @@ class Permissions(unittest.TestCase):
         reviewserve.write_info(self.vault, self.info)
         self.assert_owner_only()
         self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["serve.json"])
+
+
+RELAY_HARNESS = r"""
+const scenario = JSON.parse(process.env.SCENARIO);
+const handlers = [];
+const fetched = [];
+const sources = [];
+const frames = scenario.frames.map((f) => {
+  const attrs = { src: f.src, "data-channel": f.channel };
+  const frame = { told: [], getAttribute: (n) => (n in attrs ? attrs[n] : null) };
+  frame.contentWindow = { postMessage(m) { frame.told.push(m); } };
+  return frame;
+});
+const stranger = { postMessage() {} };
+global.window = { addEventListener(t, f) { if (t === "message") handlers.push(f); } };
+global.document = { querySelectorAll: (s) => (s === ".stage iframe" ? frames : []) };
+global.EventSource = function (url) { this.url = url; this.closed = false; this.close = () => { this.closed = true; }; sources.push(this); };
+const replies = scenario.replies || [];
+global.fetch = (url, init) => {
+  fetched.push({ url, body: init && init.body });
+  const reply = replies.length ? replies.shift() : { status: 200, answer: { type: "saved", rev: null } };
+  if (reply.throws) return Promise.reject(new TypeError("Failed to fetch"));
+  return Promise.resolve({ status: reply.status, ok: reply.status < 300, json: () => Promise.resolve(reply.answer) });
+};
+eval(process.env.RELAY_SCRIPT);
+const tick = () => new Promise((r) => setTimeout(r, 15));
+(async () => {
+  for (const step of scenario.steps) {
+    if (step.drop !== undefined) window.compassDrop(frames[step.drop]);
+    else if (step.open !== undefined) sources[step.open].onopen();
+    else if (step.error !== undefined) sources[step.error].onerror();
+    else if (step.stream !== undefined) sources[step.stream].onmessage({ data: JSON.stringify(step.message) });
+    else {
+      const source = step.from === null || step.from === undefined ? stranger : frames[step.from].contentWindow;
+      for (const h of handlers) h({ source, data: step.data });
+    }
+    await tick();
+  }
+  console.log(JSON.stringify({ fetched, told: frames.map((f) => f.told),
+    sources: sources.map((s) => ({ url: s.url, closed: s.closed })) }));
+})();
+"""
+
+PAGE_A = "/r/abc/0/" + "a" * 64
+PAGE_B = "/r/abc/1/" + "b" * 64
+KEY_A, KEY_B = "1" * 64, "2" * 64
+SERVED = "c" * 64
+FRAMES = [{"src": PAGE_A, "channel": KEY_A}, {"src": PAGE_B, "channel": KEY_B}]
+
+
+def run_relay(steps, replies=None):
+    env = dict(os.environ, RELAY_SCRIPT=web.RELAY_SCRIPT,
+               SCENARIO=json.dumps({"frames": FRAMES, "steps": steps, "replies": replies}))
+    done = subprocess.run([NODE, "-e", RELAY_HARNESS], env=env, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+def make_ready(at=0, key=KEY_A, instance="one", **more):
+    return {"from": at, "data": {"type": "compass-ready", "channel": key, "instance": instance, "page": SERVED,
+                                 "finished": False, **more}}
+
+
+def post(message, at=0, key=KEY_A):
+    return {"from": at, "data": {"type": "compass-post", "channel": key, "message": message}}
+
+
+NOTES = {"type": "notes", "rev": 4, "notes": []}
+SEND = {"type": "send", "n": 2, "at": "t", "notes": []}
+
+
+def find_told(result, kind, at=0):
+    return [m for m in result["told"][at] if m.get("type") == kind]
+
+
+PAGE_RUN = PAGE_IN_BAR + r"""
+const cfg = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const fetched = [];
+const page = pageInBar({ host: cfg.host, relay: cfg.relay, state: {}, barLate: true,
+  fetch: (url, init) => {
+    fetched.push(JSON.parse(init.body).type);
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ type: "saved", rev: null }) });
+  } });
+(async () => {
+  await settle();
+  page.layer.post({ type: "notes", rev: 1, notes: [] });
+  page.layer.post({ type: "send", n: 3, at: "t", notes: [] });
+  await settle();
+  const early = fetched.slice();
+  if (cfg.bar) page.startBar(); else page.pageTimers.forEach((t) => t.fn());
+  await settle();
+  console.log(JSON.stringify({ early, fetched, delivered: page.delivered, alerts: page.alerts }));
+})();
+"""
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page scripts")
+class PostsBeforeTheBar(unittest.TestCase):
+    def run_page(self, bar):
+        config = {"host": reviewserve.HOST_SCRIPT, "relay": web.RELAY_SCRIPT, "bar": bar}
+        done = subprocess.run([NODE, "-e", PAGE_RUN], input=json.dumps(config), capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_what_a_page_posts_before_its_bar_listens_is_saved_once_it_does(self):
+        """Adversarial where: a message posted to a window with no listener yet
+        is lost and nothing says so."""
+        out = self.run_page(bar=True)
+        self.assertEqual(out["early"], [])
+        self.assertEqual(out["fetched"], ["notes", "send"])
+        self.assertIn({"type": "send-saved", "n": 3}, out["delivered"])
+        self.assertEqual(out["alerts"], [])
+
+    def test_a_page_no_bar_relays_for_says_nothing_is_saved_and_fails_the_send(self):
+        """Adversarial where: a bar that does not relay, as one loaded before the
+        service changed its code, takes every note in silence."""
+        out = self.run_page(bar=False)
+        self.assertEqual(out["fetched"], [])
+        self.assertEqual(out["alerts"], ["not saved: reload this tab"])
+        self.assertEqual([m["n"] for m in out["delivered"] if m["type"] == "send-failed"], [3])
+
+
+@unittest.skipUnless(NODE, "node is needed to run the relay script")
+class Relay(unittest.TestCase):
+    def test_a_message_of_the_layer_is_posted_to_the_page_of_its_own_frame(self):
+        out = run_relay([make_ready(), make_ready(1, KEY_B), post(NOTES, 1, KEY_B)])
+        self.assertEqual(out["fetched"], [{"url": PAGE_B + "/message", "body": json.dumps(NOTES, separators=(",", ":"))}])
+        self.assertEqual(find_told(out, "saved", 1), [{"type": "saved", "rev": None}])
+        self.assertEqual(find_told(out, "saved", 0), [])
+
+    def test_a_page_that_says_it_is_there_is_told_the_bar_relays_for_it(self):
+        """Adversarial where: the page never learns whether what it posts is
+        heard."""
+        out = run_relay([make_ready(), make_ready()])
+        self.assertTrue(find_told(out, "compass-relay"))
+        self.assertEqual(find_told(out, "compass-relay", 1), [])
+
+    def test_only_the_layers_message_types_are_relayed(self):
+        """Adversarial where: a page script names a route of the bar, or a
+        property every object holds, and the bar calls it."""
+        kinds = ["verdict", "done", "record", "open", "close", "constructor", "__proto__", "toString", "", None]
+        out = run_relay([make_ready()] + [post({"type": kind, "document": 0, "verdict": "approved"}) for kind in kinds]
+                        + [post("notes"), post(None), {"from": 0, "data": "notes"}, {"from": 0, "data": None}])
+        self.assertEqual(out["fetched"], [])
+
+    def test_a_message_never_names_its_own_address(self):
+        out = run_relay([make_ready(), {"from": 0, "data": {
+            "type": "compass-post", "channel": KEY_A, "url": "/r/abc/" + "a" * 64 + "/verdict", "tail": "verdict",
+            "message": {"type": "notes", "rev": 1, "notes": [], "url": "/r/x/y/verdict"}}}])
+        self.assertEqual([f["url"] for f in out["fetched"]], [PAGE_A + "/message"])
+
+    def test_a_window_that_is_no_page_frame_is_not_heard(self):
+        out = run_relay([make_ready(None), post(NOTES, None)])
+        self.assertEqual((out["fetched"], out["sources"]), ([], []))
+
+    def test_a_frame_without_its_channel_key_is_not_heard(self):
+        """Adversarial where: a link in a page takes the frame to another site,
+        which then writes notes and sends them to Compass."""
+        for key in (None, "", KEY_B, KEY_A[:-1], [KEY_A]):
+            with self.subTest(key=str(key)[:8]):
+                out = run_relay([make_ready(0, key), post(SEND, 0, key)])
+                self.assertEqual((out["fetched"], out["sources"], out["told"][0]), ([], [], [{"type": "compass-hello"}]))
+
+    def test_the_stream_of_a_frame_is_opened_once_and_reaches_only_that_frame(self):
+        out = run_relay([make_ready(), make_ready(), {"stream": 0, "message": {"type": "replies", "notes": []}}])
+        self.assertEqual(out["sources"], [{"url": f"{PAGE_A}/events?page={SERVED}", "closed": False}])
+        self.assertEqual(find_told(out, "replies"), [{"type": "replies", "notes": []}])
+        self.assertEqual(find_told(out, "replies", 1), [])
+
+    def test_a_page_hash_that_is_no_hash_does_not_reach_the_address(self):
+        out = run_relay([make_ready(page="x&page=y/../verdict")])
+        self.assertEqual(out["sources"][0]["url"], PAGE_A + "/events")
+
+    def test_a_finished_page_opens_no_stream(self):
+        self.assertEqual(run_relay([make_ready(finished=True)])["sources"], [])
+
+    def test_a_page_that_left_is_told_nothing_more(self):
+        """Adversarial where: the frame now shows another site and receives
+        the replies to the human's notes."""
+        out = run_relay([make_ready(), {"from": 0, "data": {"type": "compass-bye", "channel": KEY_A}},
+                         {"stream": 0, "message": {"type": "replies", "notes": []}}])
+        self.assertTrue(out["sources"][0]["closed"])
+        self.assertEqual(find_told(out, "replies"), [])
+
+    def test_a_new_copy_of_the_page_gets_a_stream_of_its_own(self):
+        out = run_relay([make_ready(), make_ready(instance="two")])
+        self.assertEqual([s["closed"] for s in out["sources"]], [True, False])
+
+    def test_a_dropped_frame_closes_its_stream(self):
+        out = run_relay([make_ready(), {"drop": 0}])
+        self.assertTrue(out["sources"][0]["closed"])
+
+    def test_a_send_is_told_saved_or_failed_with_its_number(self):
+        out = run_relay([make_ready(), post(SEND)])
+        self.assertEqual(find_told(out, "send-saved"), [{"type": "send-saved", "n": 2}])
+        for reply, error in (({"status": 409, "answer": {"error": "no"}}, "no"),
+                             ({"status": 503, "answer": None}, "the service answered 503"),
+                             ({"throws": True}, "the review service did not answer")):
+            with self.subTest(error):
+                out = run_relay([make_ready(), post(SEND)], [reply])
+                self.assertEqual(find_told(out, "send-failed"), [{"type": "send-failed", "n": 2, "error": error}])
+                self.assertEqual(find_told(out, "send-saved"), [])
+
+    def test_a_refused_message_is_not_told_saved(self):
+        out = run_relay([make_ready(), post(NOTES)], [{"status": 400, "answer": {"type": "saved", "rev": 4}}])
+        self.assertEqual(find_told(out, "saved"), [])
+
+    def test_a_refusal_that_loses_the_service_shows_the_notice(self):
+        for status, show in ((200, False), (400, False), (403, True), (410, True), (500, True)):
+            with self.subTest(status):
+                out = run_relay([make_ready(), post(NOTES)], [{"status": status, "answer": {"type": "saved", "rev": 4}}])
+                self.assertEqual(find_told(out, "compass-notice")[-1]["show"], show)
+
+    def test_a_lost_stream_and_its_return_are_told_once_each(self):
+        out = run_relay([make_ready(), {"open": 0}, {"error": 0}, {"error": 0}, {"open": 0}, {"open": 0}])
+        self.assertEqual([m["state"] for m in find_told(out, "connection")], ["reconnecting", "connected"])
+
+    def test_a_finished_frame_is_passed_on_and_the_stream_closed(self):
+        out = run_relay([make_ready(), {"stream": 0, "message": {"type": "finished"}}])
+        self.assertEqual(find_told(out, "finished"), [{"type": "finished"}])
+        self.assertTrue(out["sources"][0]["closed"])
+
+    def test_a_changed_page_reloads_once_what_it_posted_is_saved(self):
+        out = run_relay([make_ready(), post(NOTES), {"stream": 0, "message": {"type": "page-changed"}}])
+        kinds = [m["type"] for m in out["told"][0]]
+        self.assertEqual(kinds.count("compass-reload-now"), 1)
+        self.assertLess(kinds.index("saved"), kinds.index("compass-reload-now"))
+        self.assertLess(kinds.index("page-changed"), kinds.index("compass-reload-now"))
+        self.assertTrue(out["sources"][0]["closed"])
+
+    def test_a_changed_page_whose_last_post_failed_stays(self):
+        out = run_relay([make_ready(), post(NOTES), {"stream": 0, "message": {"type": "page-changed"}}],
+                        [{"status": 500, "answer": None}])
+        self.assertEqual(find_told(out, "page-changed"), [{"type": "page-changed"}])
+        self.assertEqual(find_told(out, "compass-reload-now"), [])
 
 
 if __name__ == "__main__":

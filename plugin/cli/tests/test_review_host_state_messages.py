@@ -1,4 +1,4 @@
-"""The served page's host script tells the layer what the page can know of its own state.
+"""A page and its review bar tell the layer what the page can know of its own state.
 
 The layer draws the character in the look of the state it is told: it needs `send-saved` when a
 send was written, `connection` when the event stream is lost and back, and `page` when the page
@@ -14,42 +14,34 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewserve  # noqa: E402
+from review_surfaces import web  # noqa: E402
+from tests.page_in_bar import PAGE_IN_BAR  # noqa: E402
 
-HARNESS = r"""
-const delivered = [];
-let listener = null;
-let source = null;
-let reloads = 0;
-global.window = { CompassNotes: { boot(host) { listener = host; host.listen((m) => delivered.push(m)); } } };
-global.CompassNotes = window.CompassNotes;
-global.location = { pathname: "/r/abc/0/token", reload() { reloads += 1; } };
-global.document = {
-  createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
-  body: { appendChild() {} },
-  getElementById: () => ({ textContent: '{"finished": false}' }),
-};
-global.EventSource = function () { source = this; this.close = () => { this.closed = true; }; };
-global.fetch = (url, init) => {
-  const ok = process.env.SEND_OK !== "no";
-  return Promise.resolve({ status: ok ? 200 : 503, ok, json: () => Promise.resolve(ok ? { type: "saved", rev: null } : { error: "no" }) });
-};
-eval(process.env.HOST_SCRIPT);
-const steps = JSON.parse(process.env.STEPS);
+HARNESS = PAGE_IN_BAR + r"""
+const page = pageInBar({ host: process.env.HOST_SCRIPT, relay: process.env.RELAY_SCRIPT, state: { finished: false },
+  fetch: () => {
+    const ok = process.env.SEND_OK !== "no";
+    return Promise.resolve({ status: ok ? 200 : 503, ok,
+      json: () => Promise.resolve(ok ? { type: "saved", rev: null } : { error: "no" }) });
+  } });
 (async () => {
-  for (const step of steps) {
-    if (step.post) listener.post(step.post);
+  await settle();
+  const source = page.sources[0];
+  for (const step of JSON.parse(process.env.STEPS)) {
+    if (step.post) page.layer.post(step.post);
     if (step.open) source.onopen();
     if (step.error) source.onerror();
     if (step.message) source.onmessage({ data: JSON.stringify(step.message) });
-    await new Promise((r) => setTimeout(r, 30));
+    await settle();
   }
-  console.log(JSON.stringify({ delivered, reloads, closed: !!(source && source.closed) }));
+  for (const timer of page.pageTimers.splice(0)) timer.fn();
+  console.log(JSON.stringify({ delivered: page.delivered, reloads: page.reloads, closed: source.closed }));
 })();
 """
 
 
 def run_host(steps, send_ok=True):
-    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, STEPS=json.dumps(steps),
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, RELAY_SCRIPT=web.RELAY_SCRIPT, STEPS=json.dumps(steps),
                SEND_OK="yes" if send_ok else "no")
     done = subprocess.run([shutil.which("node"), "-e", HARNESS], env=env, capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
