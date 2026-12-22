@@ -10,7 +10,13 @@ inside an inline code span or a fenced code block. For each cited line range
 the scan finds a base commit (the commit that last changed the citing line, or
 the commit that added the citing document), diffs the cited path from that
 base to HEAD, and reports how the range fared: unchanged, changed-elsewhere,
-shifted, changed, moved, missing, unclassifiable or malformed.
+shifted, changed, moved, missing, unclassifiable or malformed. A cited path
+that exists nowhere in the repository's history, at base, at HEAD or in the
+working tree belongs to another project and is `foreign`. A citation in a
+record of its date (a research, review or handoff document, by `type` or by a
+`research/` or `handoffs/` folder) is judged at the commit the document was
+written at, its frontmatter `git_commit` or else its base; a citation whose
+code changed since then is `record`.
 
 A citing document is asked about in the repository that holds it, which is
 the project's or a vault repository nested in the project. A base commit found
@@ -49,8 +55,11 @@ import vaultlib
 
 CLASSES = (
     "unchanged", "changed-elsewhere", "shifted", "changed",
-    "moved", "missing", "unclassifiable", "malformed",
+    "moved", "missing", "unclassifiable", "malformed", "foreign", "record",
 )
+RECORD_TYPES = ("research", "review", "handoff")
+RECORD_FOLDERS = ("research", "handoffs")
+DATED_FROM = ("shifted", "changed", "moved", "missing")
 INDEX_CLASSES = ("index-drift", "no-summary", "unresolved-link", "ambiguous-link")
 CATALOG_CLASSES = ("catalog-drift", "missing")
 CATALOG_FIELDS = ("status", "category", "area", "tags", "score", "summary",
@@ -58,6 +67,7 @@ CATALOG_FIELDS = ("status", "category", "area", "tags", "score", "summary",
 
 SKIPPED_VAULT_DIRS = ("archive", "tmp")
 ZERO_SHA = "0" * 40
+IDEA_TYPE = "idea"
 
 _REF = re.compile(
     r"(?P<path>[\w.\-/@+]+):(?P<spec>\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)"
@@ -69,6 +79,7 @@ _TOKEN = re.compile(r"\S+")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BLAME_HEADER = re.compile(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_SHA_PREFIX = re.compile(r"[0-9a-fA-F]{4,40}")
 _INDEX_ENTRY = re.compile(
     r"^\s*-\s+\[\[[^\]]+\]\]\s*(?:\((?:folder, )?\d+ children\))?"
     r"\s*(?:[-\u2014\u2013]\s+(?P<desc>.*\S))?\s*$"
@@ -88,26 +99,36 @@ def scan_refs(repo_root, vault_dir, base_from="blame"):
     """Return one classified record per code reference found under `vault_dir`.
 
     `base_from` is "blame" (base = commit that last changed the citing line)
-    or "add" (base = commit that added the citing document). Records are
-    sorted by (file, line, ref_start).
+    or "add" (base = commit that added the citing document). A document whose
+    frontmatter `git_commit` names a project commit later than that base uses
+    the named commit. A reference whose cited path is absent or too short at
+    its base moves the base forward to the first later commit where the path
+    covers the cited range. Records are sorted by (file, line, ref_start).
     """
     if base_from not in ("blame", "add"):
         raise ValueError(f"base_from must be 'blame' or 'add', got {base_from!r}")
     repo = str(repo_root)
     tops = _top_level_entries(repo)
-    refs = _collect_refs(repo, Path(vault_dir), tops)
+    refs, docs = _collect_refs(repo, Path(vault_dir), tops)
     head = _rev_parse(repo, "HEAD")
     workers = max(2, min(8, os.cpu_count() or 4))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        bases = _resolve_bases(repo, refs, base_from, head, pool)
-        diffs, renames = _gather_history(repo, refs, bases, head, pool)
     blobs = _Blobs(repo)
     try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            bases = _resolve_bases(repo, refs, base_from, head, pool)
+            _prefer_written_commits(repo, docs, bases)
+            for ref in refs:
+                ref["base_commit"] = bases.get((ref["file"], ref["line"]))
+            _advance_bases(repo, refs, head, blobs)
+            diffs, renames = _gather_history(repo, refs, head, pool)
         records = [
-            _classify(ref, bases.get((ref["file"], ref["line"])), head,
-                      diffs, renames, blobs)
+            _classify(ref, ref["base_commit"], head, diffs, renames, blobs)
             for ref in refs
         ]
+        _mark_foreign(repo, refs, records, head, blobs)
+        for record in records:
+            if record["class"] in DATED_FROM and docs[record["file"]]["record"]:
+                record["class"] = "record"
     finally:
         blobs.close()
     records.sort(key=lambda rec: (rec["file"], rec["line"], rec["ref_start"]))
@@ -200,12 +221,16 @@ def _chunks(items, limit=_MAX_ARG_CHARS):
 
 
 def _vault_documents(vault_dir):
+    """Every markdown file under the vault, skipping the vault-root `archive/`
+    and `tmp/` and any hidden directory."""
     root = os.fspath(vault_dir)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        if os.path.relpath(dirpath, root) == ".":
-            dirnames[:] = [d for d in dirnames if d not in SKIPPED_VAULT_DIRS]
-        dirnames.sort()
+        at_root = os.path.relpath(dirpath, root) == "."
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not (at_root and d in SKIPPED_VAULT_DIRS)
+        )
         for name in sorted(filenames):
             if name.lower().endswith(".md"):
                 found.append(os.path.join(dirpath, name))
@@ -288,8 +313,29 @@ def _document_refs(rel, text, tops):
     return refs
 
 
+def _git_commit_of(data):
+    """The abbreviated or full commit sha a document's frontmatter names in
+    `git_commit`, or None."""
+    value = data.get("git_commit")
+    if isinstance(value, str) and _SHA_PREFIX.fullmatch(value.strip()):
+        return value.strip()
+    return None
+
+
+def _is_record_document(vault_dir, path, data):
+    """True for a research, review or handoff document: by frontmatter `type`
+    or by sitting under a `research/` or `handoffs/` folder of the vault."""
+    if data.get("type") in RECORD_TYPES:
+        return True
+    parts = Path(os.path.relpath(path, vault_dir)).parts[:-1]
+    return any(part in RECORD_FOLDERS for part in parts)
+
+
 def _collect_refs(repo, vault_dir, tops):
-    refs = []
+    """`(refs, docs)`: every code reference under `vault_dir` and, per citing
+    document, the commit its frontmatter names and whether it is a record of
+    its date."""
+    refs, docs = [], {}
     for path in _vault_documents(vault_dir):
         try:
             with open(path, "rb") as handle:
@@ -297,8 +343,13 @@ def _collect_refs(repo, vault_dir, tops):
         except OSError:
             continue
         rel = os.path.relpath(path, repo).replace(os.sep, "/")
-        refs.extend(_document_refs(rel, text, tops))
-    return refs
+        found = _document_refs(rel, text, tops)
+        if found:
+            data, _error = vaultlib.parse_frontmatter_text(text)
+            docs[rel] = {"git_commit": _git_commit_of(data),
+                         "record": _is_record_document(vault_dir, path, data)}
+            refs.extend(found)
+    return refs, docs
 
 
 # Base commits -------------------------------------------------------------
@@ -402,6 +453,72 @@ def _resolve_bases(repo, refs, base_from, head, pool):
     return bases
 
 
+def _is_ancestor(repo, older, newer, cache):
+    """True when commit `older` is a proper ancestor of commit `newer`."""
+    key = (older, newer)
+    if key not in cache:
+        cache[key] = older != newer and _git(
+            repo, "merge-base", "--is-ancestor", older, newer)[0] == 0
+    return cache[key]
+
+
+def _prefer_written_commits(repo, docs, bases):
+    """Replace, in `bases`, the base of each citing line of a document whose
+    frontmatter `git_commit` resolves to a project commit: always for a
+    record of its date, which is read at the commit it was written at, and
+    for any other document when the named commit is later than the base."""
+    resolved, ancestry = {}, {}
+    for key, base in list(bases.items()):
+        info = docs.get(key[0]) or {}
+        sha = info.get("git_commit")
+        if sha is None:
+            continue
+        if sha not in resolved:
+            resolved[sha] = _rev_parse(repo, sha)
+        full = resolved[sha]
+        if full is not None and (
+                info["record"] or _is_ancestor(repo, base, full, ancestry)):
+            bases[key] = full
+
+
+def _covering_commit(repo, base, head, path, last, blobs, cache):
+    """The first commit after `base` up to `head` that changes `path` and
+    leaves at least `last` lines in it, or None."""
+    key = (base, path, last)
+    if key not in cache:
+        commits = (base, path)
+        if commits not in cache:
+            code, out = _git(repo, "log", "--reverse", "--format=%H",
+                             f"{base}..{head}", "--", path)
+            cache[commits] = out.split() if code == 0 else []
+        cache[key] = None
+        for sha in cache[commits]:
+            lines = blobs.lines(sha, path)
+            if lines is not None and len(lines) >= last:
+                cache[key] = sha
+                break
+    return cache[key]
+
+
+def _advance_bases(repo, refs, head, blobs):
+    """Move `base_commit` of each reference whose cited path is absent at its
+    base, or shorter there than the cited range, to the first later commit
+    where the path covers the range. A commit a document names in
+    `git_commit` that lacks the cited lines moves on the same way."""
+    cache = {}
+    for ref in refs:
+        base = ref["base_commit"]
+        if ref["malformed"] or base is None or head is None or base == head:
+            continue
+        lines = blobs.lines(base, ref["norm"])
+        if lines is not None and len(lines) >= ref["ref_end"]:
+            continue
+        found = _covering_commit(
+            repo, base, head, ref["norm"], ref["ref_end"], blobs, cache)
+        if found is not None:
+            ref["base_commit"] = found
+
+
 # Diffs --------------------------------------------------------------------
 
 
@@ -482,11 +599,11 @@ def _rename_log(repo, base, head):
     return renames
 
 
-def _gather_history(repo, refs, bases, head, pool):
+def _gather_history(repo, refs, head, pool):
     """Return ({base: {path: diff entry} or None}, {base: rename list})."""
     paths_by_base = {}
     for ref in refs:
-        base = bases.get((ref["file"], ref["line"]))
+        base = ref["base_commit"]
         if base and not ref["malformed"] and base != head:
             paths_by_base.setdefault(base, set()).add(ref["norm"])
     order = sorted(paths_by_base)
@@ -579,6 +696,30 @@ def _slice(lines, start, end):
     if lines is None:
         return None
     return "\n".join(lines[start - 1:end])
+
+
+def _never_in_history(repo, path, cache):
+    """True when no commit of the repository, on any branch, touches `path`."""
+    if path not in cache:
+        code, out = _git(repo, "log", "--all", "-1", "--format=%H", "--", path)
+        cache[path] = code == 0 and not out.strip()
+    return cache[path]
+
+
+def _mark_foreign(repo, refs, records, head, blobs):
+    """Reclassify as `foreign` each unclassifiable record whose cited path is
+    absent at its base and at HEAD, absent from the working tree and never in
+    the repository's history: a path of some other project."""
+    cache = {}
+    for ref, record in zip(refs, records):
+        if record["class"] != "unclassifiable" or record["base"] is None:
+            continue
+        path = ref["norm"]
+        if (blobs.lines(record["base"], path) is None
+                and blobs.lines(head, path) is None
+                and not os.path.lexists(os.path.join(repo, path))
+                and _never_in_history(repo, path, cache)):
+            record["class"] = "foreign"
 
 
 def _record(ref, base, cls, old=None, current=None, proposal=None):
@@ -692,9 +833,10 @@ def _summary_span(lines):
 
 
 def _read_target(vault, rel, cache):
-    """`(summary or None, span or None)` for a vault-relative document."""
+    """`(summary or None, span or None, type or None)` for a vault-relative
+    document."""
     if rel not in cache:
-        summary, span = None, None
+        summary, span, kind = None, None, None
         try:
             text = vaultlib.read_vault_text(vault / rel)
             with open(vault / rel, "rb") as handle:
@@ -703,11 +845,12 @@ def _read_target(vault, rel, cache):
             text = None
         if text is not None:
             data, _error = vaultlib.parse_frontmatter_text(text)
+            kind = data.get("type")
             value = data.get("summary")
             if isinstance(value, str) and value.strip():
                 summary = value
                 span = _summary_span(_index_lines(raw))
-        cache[rel] = (summary, span)
+        cache[rel] = (summary, span, kind)
     return cache[rel]
 
 
@@ -782,7 +925,9 @@ def scan_index_lines(repo_root, vault_dir):
     against the `summary` of the document its leading wikilink resolves to. Returns records sorted by
     (file, line): `index-drift` (description differs, with `newer` naming the
     side whose last change is later), `no-summary`, `unresolved-link` and
-    `ambiguous-link`. A line that agrees with its target yields no record.
+    `ambiguous-link`. A line that agrees with its target yields no record. An
+    idea document (`type: idea`) carries `words`, not `summary`, so a line over
+    one is never `no-summary`.
     """
     repo = os.fspath(repo_root)
     vault = Path(os.path.abspath(vault_dir))
@@ -816,10 +961,11 @@ def scan_index_lines(repo_root, vault_dir):
                 records.append(_text_record(rel, number, "ambiguous-link", old=desc))
                 continue
             target = _repo_rel(repo, vault / resolved[0])
-            summary, span = _read_target(vault, resolved[0], targets)
+            summary, span, kind = _read_target(vault, resolved[0], targets)
             if summary is None:
-                records.append(_text_record(
-                    rel, number, "no-summary", target, desc))
+                if kind != IDEA_TYPE:
+                    records.append(_text_record(
+                        rel, number, "no-summary", target, desc))
             elif summary != desc:
                 record = _text_record(
                     rel, number, "index-drift", target, desc, summary)
