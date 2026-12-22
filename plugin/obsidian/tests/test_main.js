@@ -11293,3 +11293,179 @@ test("page questions: Other is stored for a question and holds Approve until it 
   assert.equal(stored.length, 1, "the notes file holds the answer");
   assert.equal(JSON.parse(stored[0]).answers.q1.choice, "other");
 });
+
+// ---- a loaded page frame stays where it is ----
+//
+// A browser loads an iframe's page again when the frame, or an element around
+// it, is inserted in the document a second time. The stand-in below does the
+// same: a frame that was inserted or given a srcdoc loads it, and the layer in
+// it starts the tour and reports it seen when the state it was built with says
+// the review is done and the round is unseen.
+function pgBrowser(t) {
+  const { insertBefore, setAttribute } = El.prototype;
+  El.prototype.insertBefore = function (el, ref) {
+    insertBefore.call(this, el, ref);
+    for (const e of el.all()) if (e.tag === "iframe") e.booted = null;
+  };
+  El.prototype.setAttribute = function (k, v) {
+    setAttribute.call(this, k, v);
+    if (k === "srcdoc") this.booted = null;
+  };
+  t.after(() => Object.assign(El.prototype, { insertBefore, setAttribute }));
+  const loads = [];
+  return {
+    loads,
+    async run(app) {
+      for (let round = 0; round < 8; round++) {
+        await pgQuiet();
+        const due = pgFramesIn(panelEl(app)).filter((f) => !f.booted);
+        if (due.length === 0) return;
+        for (const frame of due) {
+          frame.booted = true;
+          frame.contentWindow = makeFrameWindow(frame);
+          const state = JSON.parse(/<script type="application\/json" id="compass-notes-state">([\s\S]*?)<\/script>/.exec(pgDoc(frame))[1]);
+          const tourRound = Math.max(state.sends, 1);
+          frame.playing = !!state.saved.status && state.saved.status.state === "done" && state.saved.tour.length > 0 && tourRound > state.seen_round;
+          loads.push(frame);
+          if (frame.playing) await pgFromFrame(frame, { type: "tour", seen: true, round: tourRound });
+          await pgLoad(frame);
+        }
+      }
+      assert.fail("the page frame never stops loading");
+    },
+  };
+}
+const PG_TOUR_SEED = () => pgSeed(pgBody([pgNote("n1")], { status: { state: "done", after_send: 0 }, tour: [{ note: "n1", text: "Look here." }] }));
+async function pgOpenInBrowser(t) {
+  pgFresh();
+  const browser = pgBrowser(t);
+  const r = await loaded(pgFiles({ ...PG_TOUR_SEED(), "docs/b.md": "# B\n" }));
+  pgTrack(r.app);
+  await r.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+  await click(button(cardFor(r.app, "1"), "Next"));
+  await sleep();
+  const frame = await pgUntil(() => pgFrameIn(panelEl(r.app)), "the page frame in the review panel");
+  await browser.run(r.app);
+  assert.equal(frame.playing, true, "the tour plays when the page opens");
+  assert.equal(pgRead(r.app).tour_seen, 1, "the round is recorded as seen");
+  return { ...r, browser, frame };
+}
+function pgAssertUntouched({ app, browser, frame }) {
+  assert.deepEqual(pgFramesIn(panelEl(app)), [frame], "the same frame, alone");
+  assert.equal(frame.playing, true, "the tour is still on screen");
+  assert.equal(browser.loads.length, 1, "the page loaded once");
+}
+// Writes review 1 again under the same id with `files` as [file, why] pairs and hands it to the add-on.
+async function pgRewrite({ app, plugin, browser }, files) {
+  app.store.set(`${PG_DIR}/1.request.json`, req("1", PG_REC, { files: files.map(([file, why]) => ({ file, why })) }));
+  await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+  await browser.run(app);
+}
+
+// Adversarial where: a newer review's card is answered and sorts below, and the
+// cards are reordered by moving the one that holds the page, whose second load
+// finds the round its first load reported seen and shows no tour.
+test("page tour: answering another review reorders the cards around the page's frame", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  r.app.store.set(`${PG_DIR}/2.request.json`, req("2", "docs/b.md", { revisable: true }));
+  await r.plugin.handler({ request: `${PG_DIR}/2.request.json` });
+  await r.browser.run(r.app);
+  assert.deepEqual(cardIds(r.app), ["2", "1"]);
+  pgAssertUntouched(r);
+  await click(cardBtn(r.app, "2", "Approve"));
+  await r.browser.run(r.app);
+  assert.deepEqual(cardIds(r.app), ["1", "2"], "the answered review sorts below");
+  pgAssertUntouched(r);
+});
+
+// Adversarial where: a card whose reasons changed is thrown away and built
+// again, and the page's frame is carried into the new card.
+test("page tour: a card built again for a changed reason keeps the page's frame in place", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  await pgRewrite(r, [[PG_REC, ""], [PG_PAGE, "REASON-HERON-12"]]);
+  assert.match(cardFor(r.app, "1").all().map((e) => e.text).join(" "), /REASON-HERON-12/, "the card says the new reason");
+  assert.equal(cardIds(r.app).length, 1);
+  assert.equal(r.app.store.has(PG_NOTES), true);
+  pgAssertUntouched(r);
+  await click(button(cardFor(r.app, "1"), "Previous"));
+  await r.browser.run(r.app);
+  assert.equal(r.frame.style.display, "none", "the rebuilt card still drives the page");
+  await click(button(cardFor(r.app, "1"), "Next"));
+  await r.browser.run(r.app);
+  assert.equal(r.frame.style.display, "");
+  pgAssertUntouched(r);
+});
+
+// Adversarial where: keeping the frame in place also keeps the old page on
+// screen after the record was sent again with a new page.
+test("page: a card built again reads the page again when its text changed", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  r.app.store.set(PG_PAGE, PG_DECK.replace("</body>", "<p>SECOND-PAGE-TEXT</p></body>"));
+  await pgRewrite(r, [[PG_REC, ""], [PG_PAGE, "sent again"]]);
+  const frames = pgFramesIn(panelEl(r.app));
+  assert.deepEqual(frames, [r.frame], "the frame stays");
+  assert.ok(pgDoc(r.frame).includes("SECOND-PAGE-TEXT"), "it holds the new page");
+});
+
+// Adversarial where: the slot kept from the old card still holds the frame of a
+// page the review no longer lists.
+test("page: a card built again without the page takes its frame away", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  await pgRewrite(r, [[PG_REC, "page withdrawn"]]);
+  assert.deepEqual(pgFramesIn(panelEl(r.app)), []);
+  assert.equal(r.plugin.pages.size, 0);
+});
+
+// Adversarial where: a second review panel takes the frame for itself, and each
+// redraw passes it from one panel to the other.
+test("page tour: a second review panel does not take the page's frame", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  const leaf = r.app.workspace.getRightLeaf();
+  await leaf.setViewState({ type: "compass-review-panel" });
+  r.plugin.renderPanel();
+  await r.browser.run(r.app);
+  r.plugin.renderPanel();
+  await r.browser.run(r.app);
+  pgAssertUntouched(r);
+  assert.deepEqual(pgFramesIn(leaf.view.containerEl), []);
+  assert.doesNotMatch(leaf.view.containerEl.querySelector(".compass-review-page-slot").cls, /is-open/, "no empty page space");
+});
+
+// Adversarial where: the panel is closed and opened again, and the new panel
+// waits for a page whose frame is still in the closed one.
+test("page: a panel opened again makes its own frame at once", async (t) => {
+  const r = await pgOpenInBrowser(t);
+  r.app.panelLeaves.length = 0;
+  await r.plugin.openPanel();
+  await r.browser.run(r.app);
+  const frames = pgFramesIn(panelEl(r.app));
+  assert.equal(frames.length, 1, "the new panel shows the page");
+  assert.notEqual(frames[0], r.frame);
+});
+
+// Adversarial where: a second rewrite starts its own reload while the first one
+// is loading, the first load is taken for the second's, and the second's load
+// for a panel move, so the page loads once more than its text changed and the
+// tour it started is lost.
+test("page: a page rewritten again while it loads is read after that load, once", async () => {
+  const { app, plugin, frame } = await pgOpen();
+  const docs = [];
+  const setAttribute = frame.setAttribute.bind(frame);
+  frame.setAttribute = (k, v) => { if (k === "srcdoc") docs.push(v); setAttribute(k, v); };
+  const send = async (mark) => {
+    app.store.set(PG_PAGE, PG_DECK.replace("</body>", `<p>${mark}</p></body>`));
+    app.store.set(`${PG_DIR}/1.request.json`, req("1", PG_REC, { files: [{ file: PG_REC, why: "" }, { file: PG_PAGE, why: mark }] }));
+    await plugin.handler({ request: `${PG_DIR}/1.request.json` });
+    await pgQuiet();
+  };
+  await send("TEXT-OF-SECOND");
+  await send("TEXT-OF-THIRD");
+  assert.equal(docs.length, 1, "the next text waits for the load in flight");
+  await pgLoad(frame);
+  await pgQuiet();
+  assert.equal(docs.length, 2);
+  assert.ok(docs[1].includes("TEXT-OF-THIRD"), "the newest text is read");
+  await pgLoad(frame);
+  await pgQuiet();
+  assert.equal(docs.length, 2, "the load of the newest text is the last");
+});

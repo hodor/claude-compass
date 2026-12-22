@@ -127,8 +127,8 @@ El.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
 El.prototype.hasAttribute = function (k) { return k in this.attrs; };
 El.prototype.addEventListener = function (t, f) { this.listeners[t] = f; };
 El.prototype.focus = function () {};
-El.prototype.appendChild = function (c) { c.parentNode = this; this.kids.push(c); return c; };
-El.prototype.replaceChild = function (n, o) { this.kids = this.kids.filter((k) => k !== n); const i = this.kids.indexOf(o); this.kids[i] = n; n.parentNode = this; o.parentNode = null; return o; };
+El.prototype.appendChild = function (c) { c.parentNode = this; c.inserts = (c.inserts || 0) + 1; this.kids.push(c); return c; };
+El.prototype.replaceChild = function (n, o) { this.kids = this.kids.filter((k) => k !== n); const i = this.kids.indexOf(o); this.kids[i] = n; n.parentNode = this; n.inserts = (n.inserts || 0) + 1; o.parentNode = null; return o; };
 El.prototype.remove = function () { if (this.parentNode) this.parentNode.kids = this.parentNode.kids.filter((k) => k !== this); this.parentNode = null; };
 El.prototype.querySelector = function (s) { return this.children[s] || null; };
 El.prototype.closest = function () { return null; };
@@ -140,6 +140,7 @@ const frames = scenario.frames.map((src, n) => {
   const f = new El({ src, title: "Page " + n });
   f.sent = [];
   f.contentWindow = { postMessage(m) { f.sent.push(m); } };
+  f.closest = () => panel;
   stage.appendChild(f);
   return f;
 });
@@ -152,17 +153,24 @@ const buttons = [done];
   const b = new El({ "data-action": a, "data-document": "0" });
   panel.children["[data-action=" + a + "]"] = b; buttons.push(b);
 });
+panel.children[".stage iframe"] = frames[0];
 const tab = new El({ role: "tab", "data-document": "0" });
 const handlers = [];
 const created = [];
+const goLink = new El({ "data-document": "0" });
+const openLine = new El({ "data-ids": '["q1"]' });
+openLine.closest = () => panel;
 const document = {
   body: new El({}), documentElement: { classList: { add() {} } },
-  createElement(n) { const e = new El({ tag: n }); e.contentWindow = { postMessage() {} }; created.push(e); return e; },
+  // A new frame holds a blank document until it loads: a message posted to it before then is lost.
+  createElement(n) { const e = new El({ tag: n }); e.sent = []; e.contentWindow = { postMessage(m) { if (e.ready) e.sent.push(m); } }; created.push(e); return e; },
   createTextNode(text) { return { text }; },
   querySelectorAll(sel) {
     if (sel === "[role=tab]") return [tab];
     if (sel === "[role=tabpanel]") return [panel];
     if (sel === "[data-action]") return buttons;
+    if (sel === "[data-go=first-question]") return [goLink];
+    if (sel === ".open-questions[data-ids]") return scenario.openQuestion ? [openLine] : [];
     if (sel === ".stage iframe") return stage.kids.filter((k) => k.attrs.tag === undefined || k.attrs.tag === "iframe" || k.attrs.src !== undefined);
     return [];
   },
@@ -200,12 +208,34 @@ const tick = () => new Promise((r) => setImmediate(r));
     for (const h of handlers) h({ source: scenario.reload === -1 ? {} : asker.contentWindow, data: { type: "compass-reload" } });
     out.acks = frames.map((f) => f.sent);
     out.afterAsk = { kids: stage.kids.length, hidden: created.map((c) => c.attrs.style || null), srcs: created.map((c) => c.attrs.src) };
+    for (const step of scenario.during || []) {
+      if (step.tour) for (const h of handlers) h({ source: frames[step.tour.from].contentWindow, data: Object.assign({ type: "compass-tour" }, step.tour) });
+      if (step.question) goLink.listeners.click({});
+      if (step.answer) { buttons[1].listeners.click(); for (let i = 0; i < 6; i++) await tick(); }
+    }
+    const got = (f) => f.sent.filter((m) => m.type !== "compass-reload-ack");
+    out.during = { old: asker ? got(asker).slice() : [], next: created.length ? created[0].sent.slice() : [] };
     if (scenario.load !== false && created.length) {
+      created[0].ready = true;
       created[0].listeners.load && created[0].listeners.load();
-      out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0 };
+      out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0,
+        inserts: created[0].inserts };
+      out.delivered = { old: got(asker), next: created[0].sent };
     } else if (created.length) {
       for (const t of timers.splice(0)) t.fn();
-      out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src };
+      out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src, sent: got(asker).slice() };
+      if (scenario.askAgain) {
+        for (const h of handlers) h({ source: asker.contentWindow, data: { type: "compass-reload" } });
+        out.askedAgain = { frames: created.length };
+      }
+      if (asker.onload) asker.onload();
+      if (scenario.askAgain && created[1]) {
+        out.askedAgain.held = got(asker).slice();
+        created[1].ready = true;
+        created[1].listeners.load();
+        out.askedAgain.next = created[1].sent;
+      }
+      out.delivered = { old: got(asker) };
     }
   }
   console.log(JSON.stringify(out));
@@ -261,6 +291,7 @@ class BarSwapsTheFrame(unittest.TestCase):
         self.assertEqual(out["afterLoad"]["kids"], ["/r/x/1/tok"])
         self.assertTrue(out["afterLoad"]["oldGone"])
         self.assertIsNone(out["afterLoad"]["style"])
+        self.assertEqual(out["afterLoad"]["inserts"], 1, "a frame moved in the document loads its page again")
 
     def test_a_page_that_never_loads_leaves_the_old_frame_and_reloads_it(self):
         """Adversarial where: a failed load leaves the stage showing a hidden frame for ever."""
@@ -271,6 +302,48 @@ class BarSwapsTheFrame(unittest.TestCase):
         out = run_bar({"start": "closed", "reload": -1})
         self.assertEqual(out["afterAsk"]["kids"], 1)
         self.assertEqual(out["afterAsk"]["srcs"], [])
+
+
+TOUR_STEP = {"tour": {"from": 0, "document": 1, "order": 3}}
+TOUR_AT = {"type": "compass-tour-at", "order": 3}
+TWO_PAGES = {"start": "closed", "frames": ["/r/x/0/tok", "/r/x/1/tok"], "reload": 1}
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")
+class MessagesDuringASwap(unittest.TestCase):
+    def test_a_tour_step_sent_while_the_new_page_loads_reaches_the_new_page(self):
+        """Adversarial where: the step goes to the old frame, which is removed a moment later."""
+        out = run_bar({**TWO_PAGES, "during": [TOUR_STEP]})
+        self.assertEqual(out["during"], {"old": [], "next": []}, "the step waits for the new page")
+        self.assertEqual(out["delivered"], {"old": [], "next": [TOUR_AT]})
+
+    def test_steps_sent_during_a_swap_arrive_in_the_order_sent(self):
+        later = {"tour": {"from": 0, "document": 1, "order": 5}}
+        out = run_bar({**TWO_PAGES, "during": [TOUR_STEP, later]})
+        self.assertEqual(out["delivered"]["next"], [TOUR_AT, {"type": "compass-tour-at", "order": 5}])
+
+    def test_a_question_to_go_to_while_the_new_page_loads_reaches_the_new_page(self):
+        """Adversarial where: the link scrolls a page that is about to be replaced."""
+        out = run_bar({"start": "closed", "reload": 0, "openQuestion": True, "during": [{"question": True}]})
+        self.assertEqual(out["delivered"]["next"], [{"type": "compass-question-go", "id": "q1"}])
+
+    def test_an_answer_accepted_during_a_swap_is_told_to_the_page_on_screen_and_to_the_new_one(self):
+        """Adversarial where: the new page, built before the answer, is never told of it."""
+        answered = {"type": "compass-answered", "verdict": "approved"}
+        out = run_bar({"start": "open", "reload": 0, "during": [{"answer": True}]})
+        self.assertEqual(out["during"]["old"], [answered])
+        self.assertEqual(out["delivered"]["next"][-1], answered)
+
+    def test_a_new_page_that_never_loads_leaves_the_step_to_the_old_one_once_it_has_reloaded(self):
+        """Adversarial where: the step is dropped with the frame that failed, or sent into the reload."""
+        out = run_bar({**TWO_PAGES, "load": False, "during": [TOUR_STEP]})
+        self.assertEqual(out["afterTimeout"]["sent"], [], "nothing is sent to a page that is loading")
+        self.assertEqual(out["delivered"]["old"], [TOUR_AT])
+
+    def test_a_page_that_asks_again_while_it_reloads_gets_its_new_copy_and_the_waiting_step(self):
+        """Adversarial where: the request is acknowledged and dropped, so the page stays stale for ever."""
+        out = run_bar({**TWO_PAGES, "load": False, "during": [TOUR_STEP], "askAgain": True})
+        self.assertEqual(out["askedAgain"], {"frames": 2, "held": [], "next": [TOUR_AT]})
 
 
 if __name__ == "__main__":

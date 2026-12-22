@@ -81,7 +81,9 @@ request that lists it. A one-file answer handed on gets `<id>.verdict.taken`.
 `compass review <file>... --read-only [--why <path>=<line>]... [--title T]` puts a
 page in front of the human that asks nothing: the files follow the same rules,
 the request carries `"read_only": true` and no `revisable`, and the command
-prints the usual `requested <id> <file>` line and exits 0 at once, with no
+prints `requested <id> <file> <address>`, the address
+`http://127.0.0.1:<port>/r/<id>/<token>` of its bar (left out when the review
+service did not start), and exits 0 at once, with no
 waiter, no acknowledgement wait and no `waiting:` line. Only the browser surface
 shows such a page: with another surface selected, or none, nothing is written,
 stderr reads `not shown: a page to read opens in the browser (compass review
@@ -89,8 +91,8 @@ stderr reads `not shown: a page to read opens in the browser (compass review
 Approve this document, Needs changes, Finish review or Edit here, the page is
 served without the note layer, and its one control, Close, writes `<id>.closed`.
 The review counts as answered from the moment it is written (see `reviewlib`):
-`--status <id>` shows `verdict: none (to read)`, the `--status` list leaves it
-out, and `--wait <id>` on it exits 1. It closes on Close, on `--close <id>`,
+`--status <id>` shows `verdict: none (to read)`, the `--status` list gives it a
+`reading` line while it is open, and `--wait <id>` on it exits 1. It closes on Close, on `--close <id>`,
 when a later request lists one of its documents, or 24 hours after its request.
 A page to read never withdraws, replaces or lends notes to a review that asks for an
 answer. `--read-only` goes with files, `--why` and `--title` only: with `--timeout`,
@@ -163,7 +165,7 @@ one outside a git repository, a repository with no commits, and a machine
 without git all print `not configured: <why>`.
 
 The first stdout line is always one of:
-  `requested <id> <file>`   the request went out
+  `requested <id> <file>`   the request went out (a page to read adds `<address>`)
   `not configured: <why>`   nothing was sent; ask in the terminal instead
 
 The line `review_prefers: markdown` in the vault's `meta/plugin.yaml` records
@@ -212,6 +214,8 @@ and prints `timeout <id>` when it runs out. `--status`
 prints one `pending <id> <file>` line per request still waiting, the first
 file followed by `(+N more)` when the request lists N more, and by the address
 `http://127.0.0.1:<port>/r/<id>/<token>` of its review bar while the service runs.
+After them it prints one `reading <id> <file>` line per open page to read, in
+the same form.
 `--status <id>` prints the state of that review, answered or not, as the
 state list (`machine.js`) names it: a `review <id>` line, one `<part>: <state>
 (<label>)` line for the lifecycle, the send and the next version, one `verdict
@@ -462,21 +466,38 @@ def _reasons(files, whys):
     return reasons
 
 
-def _pending_lines(vault):
-    """One `pending <id> <file>` line per request still waiting, each ending
-    with the address of its review bar while the service runs."""
+def get_address(vault, review_id):
+    """The address of the review bar of `review_id`, after one space, or ""
+    when no review service of `vault` answers."""
     import reviewserve
 
-    pending = reviewlib.pending(vault)
-    info = reviewserve.find_running(vault) if pending else None
-    for request in pending:
+    info = reviewserve.find_running(vault)
+    return "" if info is None else _format_address(info, review_id)
+
+
+def _format_address(info, review_id):
+    import reviewserve
+
+    return f" {reviewserve.service_address(info)}/r/{review_id}/{reviewserve.token_for(info['secret'], review_id)}"
+
+
+def _list_reviews(vault):
+    """One `pending <id> <file>` line per request still waiting, then one
+    `reading <id> <file>` line per open page to read, each ending with the
+    address of its review bar while the service runs."""
+    import reviewserve
+
+    rows = [("pending", request) for request in reviewlib.pending(vault)]
+    rows += [("reading", request) for request in reviewlib.list_pages_to_read(vault)]
+    info = reviewserve.find_running(vault) if rows else None
+    for word, request in rows:
         extra = len(reviewlib.request_files(request)) - 1
         more = f" (+{extra} more)" if extra > 0 else ""
         review_id = request.get("id")
         address = ""
         if info is not None and isinstance(review_id, str):
-            address = f" {reviewserve.service_address(info)}/r/{review_id}/{reviewserve.token_for(info['secret'], review_id)}"
-        print(f"pending {review_id} {request.get('file')}{more}{address}")
+            address = _format_address(info, review_id)
+        print(f"{word} {review_id} {request.get('file')}{more}{address}")
     return 0
 
 
@@ -533,7 +554,7 @@ def _status(review_id=None, as_json=False):
         print("no .compass vault found")
         return 1
     if review_id is None:
-        return _pending_lines(vault)
+        return _list_reviews(vault)
     found = reviewlib.find_request(vault, review_id)
     if found is None:
         sys.stderr.write(f"compass review: no review with id {review_id!r}\n")
@@ -1218,7 +1239,8 @@ def run(args):
         project=Path(compass_vault).parent.name, changes=changes, revisable=not read_only, carried=carried,
         read_only=read_only)
     surface.deliver(context, request_path)
-    print(f"requested {request['id']} {request['file']}", flush=True)
+    address = get_address(compass_vault, request["id"]) if read_only else ""
+    print(f"requested {request['id']} {request['file']}{address}", flush=True)
     if read_only or not opts["wait"]:
         return 0
     rels = [entry["file"] for entry in request["files"]] if several else [request["file"]]

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
-LAST_SHIPPED = (0, 39, 12)
+LAST_SHIPPED = (0, 40, 0)
 
 
 class ReleaseVersion(unittest.TestCase):

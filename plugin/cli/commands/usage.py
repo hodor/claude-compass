@@ -22,6 +22,11 @@ totals, the share of each of the three groups and the dearest parts, and
 writes nothing but the command counter above. No path, session id, message
 text or name the person chose reaches the output.
 
+`--page` also writes a reading or a comparison as a page with bars, through
+`compassapi.usagepage`, below the vault's ignored `tmp/`, and sends it to the
+browser as a review page to read, closing the older open page of the same
+kind.
+
 `--save` also writes the reading to Compass home through `compassapi.readings`,
 `--list` lists the saved readings, and `--compare OLD [NEW]` sets a saved
 reading beside another or beside a fresh one, per 1,000 requests, so a change
@@ -29,10 +34,15 @@ to Compass shows its effect on each part.
 """
 
 import datetime
+import io
 import json
+import os
 import re
 import sys
+import time
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 import vaultlib
 
@@ -41,7 +51,7 @@ RECORD_FILE = "meta/usage.yaml"
 USAGE = """\
 usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]
                       [--save [--label TEXT]] | --list |
-                      --compare OLD [NEW] [--same-period]]
+                      --compare OLD [NEW] [--same-period] [--page]]
 
   compass usage          the per-command record: commands run by judgment, run
                          by an automatic step, and commands you have not run
@@ -62,11 +72,13 @@ usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]
   --same-period   with --compare OLD: read OLD's own period again with the
                   current method, so only the method and the files that have
                   gone differ
+  --page          also open the reading or the comparison as a page with bars
+                  in the browser; nothing on it waits for an answer
 """
 
 TOKENS_USAGE_LINE = ("usage: compass usage tokens [--days N] [--all-compass] "
                      "[--top N] [--json] [--save [--label TEXT]] [--list] "
-                     "[--compare OLD [NEW] [--same-period]]")
+                     "[--compare OLD [NEW] [--same-period]] [--page]")
 COMPARE_NOTE = ("Figures per 1,000 requests take out how much work each period "
                 "held. Costs are list price, and shares are estimates as in "
                 "the reading.")
@@ -216,7 +228,7 @@ def _parse_tokens(args):
     options = {"days": DEFAULT_DAYS, "top": DEFAULT_TOP, "all": False,
                "json": False, "help": False, "save": False, "label": None,
                "list": False, "compare": None, "compare_new": None,
-               "same_period": False, "given": set()}
+               "same_period": False, "page": False, "given": set()}
     index = 0
     while index < len(args):
         arg = args[index]
@@ -232,6 +244,8 @@ def _parse_tokens(args):
             options["json"] = True
         elif arg == "--save":
             options["save"] = True
+        elif arg == "--page":
+            options["page"] = True
         elif arg == "--list":
             options["list"] = True
         elif arg == "--same-period":
@@ -271,6 +285,10 @@ def _check_combination(options):
     from compassapi import readings
 
     given = options["given"]
+    if options["page"] and (options["json"] or options["list"]
+                            or options["save"]):
+        raise _UsageError("--page goes with a reading or with --compare, not "
+                          "with --json, --list or --save")
     if options["save"] + options["list"] + bool(options["compare"]) > 1:
         raise _UsageError("--save, --list and --compare cannot be combined")
     if options["compare"] and (given & {"days", "all"}):
@@ -291,11 +309,13 @@ def _check_combination(options):
         raise _UsageError(str(exc)) from None
 
 
-def _plural(count, noun):
+def format_count(count, noun):
+    """`count` with `noun`, plural unless the count is 1."""
     return "{:,} {}{}".format(count, noun, "" if count == 1 else "s")
 
 
-def _money(value):
+def format_money(value):
+    """A cost in dollars; `no price` for None."""
     if value is None:
         return "no price"
     if 0 < value < 0.005:
@@ -303,7 +323,7 @@ def _money(value):
     return "${:,.2f}".format(value)
 
 
-def _printable(name):
+def clean_name(name):
     """A model name cut to 60 characters, with any character outside letters,
     digits and `._:/@-` shown as `?`."""
     return re.sub(r"[^A-Za-z0-9._:/@-]", "?", name[:60])
@@ -346,9 +366,12 @@ def _tokens(args):
             data["saved"] = saved
         sys.stdout.write(json.dumps(data) + "\n")
         return 0
-    sys.stdout.write(_text(reading, reading.sessions, options))
+    text = _text(reading, reading.sessions, options)
+    sys.stdout.write(text)
     if saved:
         sys.stdout.write("\nReading %s saved in Compass home.\n" % saved)
+    if options["page"]:
+        _show_page(reading.as_dict(), text)
     return 0
 
 
@@ -362,35 +385,50 @@ def _read(options):
         raise _UsageError("--days is too large") from None
 
 
+def view_reading(data):
+    """The attributes of a `tokens.Reading` that the report reads, taken from
+    the dictionary of `as_dict`."""
+    return SimpleNamespace(requests=data["totals"]["requests"], **data)
+
+
+def format_report(data):
+    """The report of a reading given as its dictionary, with the default
+    number of parts."""
+    options = {"top": DEFAULT_TOP,
+               "all": data.get("scope") == "all-compass"
+               or data.get("projects", 1) > 1}
+    return _text(view_reading(data), data["sessions"], options)
+
+
 def _text(reading, sessions, options):
-    days = _plural(reading.days, "day")
+    days = format_count(reading.days, "day")
     totals = reading.totals
     if not reading.requests:
         return "no requests in the last %s\n" % days
     lines = []
     head = "Tokens in the last %s: %s, %s" % (
-        days, _plural(sessions, "session"),
-        _plural(totals["requests"], "request"))
+        days, format_count(sessions, "session"),
+        format_count(totals["requests"], "request"))
     if options["all"]:
-        head += ", " + _plural(reading.projects, "project")
+        head += ", " + format_count(reading.projects, "project")
     lines.append(head)
     write = totals["cache_write"] + totals["cache_write_1h"]
     lines.append("Exact: {:,} input, {:,} output, {:,} cache read, {:,} cache write"
                  .format(totals["input"], totals["output"],
                          totals["cache_read"], write))
     cost = reading.cost_usd
-    lines.append("Cost at list price: " + _money(cost))
+    lines.append("Cost at list price: " + format_money(cost))
     for model in reading.unpriced_models:
         lines.append("Warning: no price for model %s; its tokens are counted "
-                     "and add no cost." % _printable(model))
+                     "and add no cost." % clean_name(model))
     if reading.unsplit_requests:
         lines.append("%s could not be split (their session has no request "
                      "shape) and show as one part." %
-                     _plural(reading.unsplit_requests, "request"))
+                     format_count(reading.unsplit_requests, "request"))
     lines.append("")
     lines.extend(_groups(reading, cost is not None))
-    lines.extend(_bound_lines(reading, cost is not None))
-    lines.append(_measured_line(reading))
+    lines.extend(list_bound_lines(reading, cost is not None))
+    lines.append(format_measured_line(reading))
     lines.append("")
     lines.extend(_parts(reading, cost is not None, options["top"]))
     lines.append("")
@@ -405,7 +443,7 @@ def _groups(reading, priced):
     return ["Share of %s: %s" % ("cost" if priced else "tokens", ", ".join(shown))]
 
 
-def _bound_lines(reading, priced):
+def list_bound_lines(reading, priced):
     """The line for general-purpose agents linked to a Compass skill only by
     the last skill their session loaded: their share of the reading, which the
     groups count in everything else. An empty list when no such part holds any
@@ -425,7 +463,8 @@ def _bound_lines(reading, priced):
                           "cost" if priced else "tokens")]
 
 
-def _measured_line(reading):
+def format_measured_line(reading):
+    """How many Compass command results were measured, as one line."""
     found = reading.command_results
     return ("Compass command output: %d of %d results measured from the "
             "growth between requests; the rest are estimates."
@@ -453,9 +492,9 @@ def _parts(reading, priced, top):
         tokens = sum(r["tokens"]["total"] for r in rest)
         table.append((share(sum(cost), tokens), tokens,
                       sum(cost) if cost else None,
-                      _plural(len(rest), "more part")))
+                      format_count(len(rest), "more part")))
     cells = [(_percent(fraction).strip(), "{:,}".format(round(tokens)),
-              _money(cost), name) for fraction, tokens, cost, name in table]
+              format_money(cost), name) for fraction, tokens, cost, name in table]
     widths = [max([len(head)] + [len(cell[index]) for cell in cells])
               for index, head in enumerate(("share", "estimated tokens",
                                             "estimated cost"))]
@@ -470,6 +509,72 @@ def _parts(reading, priced, top):
             share_text.rjust(widths[0]), tokens_text.rjust(widths[1]),
             cost_text.rjust(widths[2]), name))
     return lines
+
+
+# ----- the page
+
+
+def _show_page(data, text):
+    """Write the page of `data` with `text` as its record and send it to the
+    browser as a page to read; print `page: <review id> <address>` or `page not
+    shown: <reason>`."""
+    try:
+        sent, reason = _send_page(data, text)
+    except Exception as exc:  # the report is printed; a page is an extra
+        sent, reason = None, "the page could not be made (%s)" \
+            % type(exc).__name__
+    sys.stdout.write("page: %s\n" % sent if sent
+                     else "page not shown: %s\n" % reason)
+
+
+def _send_page(data, text):
+    """`(sent, None)` once the page of `data` is with the review surface, where
+    `sent` is the review id and the address of its bar, else `(None, reason)`.
+    The reason names no folder above the vault."""
+    import reviewlib
+    from commands import review
+    from compassapi import usagepage
+
+    try:
+        vault = vaultlib.find_vault_root()
+    except FileNotFoundError:
+        return None, "no .compass vault"
+    record, page = usagepage.write(data, vault, text)
+    try:
+        review._prepare([str(record), str(page)], True)
+    except reviewlib.GitUnavailable:
+        pass  # `review.run` words the refusal; the earlier page stays open
+    else:
+        _close_earlier_pages(vault, record)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = review.run([str(record), str(page), "--read-only",
+                           "--title", usagepage.get_title(data)])
+    said = (err.getvalue() + out.getvalue()).strip()
+    requested = re.search(r"^requested (\S+) ", out.getvalue(), re.M)
+    if code == 0 and requested and "did not start" not in said:
+        review_id = requested.group(1)
+        return review_id + review.get_address(vault, review_id), None
+    lines = said.splitlines() or ["the review did not start"]
+    reason = re.sub(r"^(compass review|not shown|not configured): ", "",
+                    lines[0])
+    for folder in (str(vault.parent) + os.sep, vault.parent.as_posix() + "/"):
+        reason = reason.replace(folder, "")
+    return None, reason
+
+
+def _close_earlier_pages(vault, record):
+    """Close the open pages to read of earlier records of the same kind as
+    `record`, so one page of each kind is live."""
+    import reviewlib
+
+    what = record.stem.rsplit("-", 1)[1]
+    oldest = time.time() - reviewlib.REVISE_SECONDS
+    for earlier in record.parent.glob("*-%s.md" % what):
+        if earlier == record or earlier.stat().st_mtime < oldest:
+            continue
+        for path, _ in reviewlib.open_answered(vault, earlier, read_only=True):
+            reviewlib.closed_path(path).write_bytes(b"")
 
 
 # ----- saved readings
@@ -496,8 +601,8 @@ def _list(options):
             lines.append("  %s  %s" % (row["id"], row["reason"]))
             continue
         lines.append("  %s  last %s  %s  method %d  %s%s" % (
-            row["id"], _plural(row["days"], "day"), row["scope"],
-            row["method"], _plural(row["requests"], "request"),
+            row["id"], format_count(row["days"], "day"), row["scope"],
+            row["method"], format_count(row["requests"], "request"),
             "  " + row["label"] if row["label"] else ""))
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
@@ -527,7 +632,10 @@ def _compare(options):
     if options["json"]:
         sys.stdout.write(json.dumps(result) + "\n")
         return 0
-    sys.stdout.write(_compare_text(result, options["top"]))
+    text = format_comparison(result)
+    sys.stdout.write(text)
+    if options["page"]:
+        _show_page(result, text)
     return 0
 
 
@@ -540,14 +648,16 @@ def _head_line(name, head, fresh_name):
     tokens = (total["input"] + total["output"] + total["cache_read"]
               + total["cache_write"] + total["cache_write_1h"])
     return "%s: %s, last %s to %s, %s, Compass %s, method %d, %s, %s, %s tokens, %s" % (
-        name, what, _plural(head["days"], "day"), period[:10], head["scope"],
+        name, what, format_count(head["days"], "day"), period[:10], head["scope"],
         head["version"] or "unknown", head["method"],
-        _plural(head["sessions"], "session"),
-        _plural(head["requests"], "request"), "{:,}".format(tokens),
-        _money(head["cost_usd"]))
+        format_count(head["sessions"], "session"),
+        format_count(head["requests"], "request"), "{:,}".format(tokens),
+        format_money(head["cost_usd"]))
 
 
-def _number(value, kind):
+def format_figure(value, kind):
+    """A figure of a comparison as text: `money`, `percent` (0 to 100),
+    `share` (0 to 1) or a count; `-` for None."""
     if value is None:
         return "-"
     if kind == "money":
@@ -587,11 +697,13 @@ def _share_range(entry):
     if entry is None:
         return "no days"
     return "lowest {} on {}, highest {} on {}".format(
-        _number(entry["low"]["share"], "share"), entry["low"]["day"],
-        _number(entry["high"]["share"], "share"), entry["high"]["day"])
+        format_figure(entry["low"]["share"], "share"), entry["low"]["day"],
+        format_figure(entry["high"]["share"], "share"), entry["high"]["day"])
 
 
-def _compare_text(result, top):
+def format_comparison(result):
+    """The report of a comparison: `readings.compare`'s dictionary, its parts
+    cut to the ones to list and `parts_total` holding their full count."""
     fresh_name = "same period read again" if result["same_period"] \
         else "fresh reading"
     lines = [_head_line("Old", result["old"], "reading"),
@@ -602,7 +714,7 @@ def _compare_text(result, top):
     rows = []
     for name, group in result["groups"].items():
         rows.append([name] + [
-            _number(group[side][key], kind) for key, kind in (
+            format_figure(group[side][key], kind) for key, kind in (
                 ("cost_share", "share"), ("tokens_per_1000", "count"),
                 ("cost_per_1000", "money")) for side in ("old", "new")])
     lines.append("Groups")
@@ -611,7 +723,7 @@ def _compare_text(result, top):
     lines.append("")
     shown = result["parts"]
     lines.append("Top %d of %d parts by change in cost per 1,000 requests"
-                 % (len(shown), result["parts_total"]))
+                 % (len(shown), result.get("parts_total", len(shown))))
     rows = []
     for part in shown:
         tag = "" if part["status"] == "changed" else " (%s)" % part["status"]
@@ -621,7 +733,7 @@ def _compare_text(result, top):
                           ("tokens_per_1000", "count"),
                           ("cost_per_1000", "money")):
             for side in ("old", "new"):
-                cells.append(_number((part[side] or {}).get(key), kind))
+                cells.append(format_figure((part[side] or {}).get(key), kind))
         rows.append(cells)
     lines.extend(_grid(("requests carrying it", "tokens per carrying request",
                         "tokens per 1,000 requests", "cost per 1,000 requests"),

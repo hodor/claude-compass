@@ -57,3 +57,5 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **to read line** - looks: the top line of the review bar of a page to read, the words "To read: nothing to answer" in a green pill; the page shows the buddy in its calm look with the same words; say: the to read line
 - **Close button** - looks: the only control on the bar of a page to read, a circle with a cross and the word Close at the right end of the top row; it closes the page and answers nothing; say: the Close button
 - **--read-only** - looks: a word typed after the review command that opens a page with nothing to answer: no Approve, no Needs changes, no notes, only Close; say: the read-only option
+- **reading line** - looks: a line of the list of reviews in the terminal that starts with the word reading, then the review's code, its file and a web address; it is a page to read that is still open; say: the reading line
+- **compass usage tokens --page** - looks: a page of coloured bars showing where the tokens and cost went, with only a Close button; say: the token page

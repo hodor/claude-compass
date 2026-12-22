@@ -345,6 +345,7 @@ OPTION_ARGV = {
     "--days": (["--days", "3"], "days", 3),
     "--all-compass": (["--all-compass"], "all", True),
     "--top": (["--top", "2"], "top", 2),
+    "--page": (["--page"], "page", True),
     "--json": (["--json"], "json", True),
     "--save": (["--save"], "save", True),
     "--label": (["--save", "--label", "x"], "label", "x"),
