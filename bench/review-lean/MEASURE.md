@@ -11,21 +11,42 @@ master 356a413f7d (v0.41.0).
 - Process start: `startup.py`.
 - Bar requests of one review: `bar_requests.py`.
 
-## Latency before, one run (a 20-run median and p95 table follows)
+## Latency before, 20 runs (ms)
 
-| Flow | Hop | ms |
-|---|---|---|
-| Send / Note save / Answer | click to feedback painted | 17 / 16 / 15 |
-| Send / Note save / Answer | click to file on disk | 38 / 8 / 6 |
-| Send | file on disk to `--wait` printed | 177 |
-| Send | click to `--wait` printed | 214 |
-| `--reply` | command start to file on disk | 91 |
-| `--reply` | file on disk to page shows it | 36 |
-| `--progress` | file on disk to page shows it | 73 |
-| page rebuild | file on disk to new page loaded | 179 |
-| cold, service running | `compass review` command | 258 to 457 |
-| cold, service running | navigate to page drawn | 114 to 158 |
-| cold, no service | `compass review` command | 5032 |
+The p95 column is the slowest run. Other measurements ran on the machine during
+part of these runs, so it overstates; the medians hold.
+
+| Flow | Hop | median | p95 |
+|---|---|---|---|
+| Approve | click to feedback painted | 17.7 | 19.3 |
+| Approve | click to file on disk | 17.3 | 4035 |
+| Approve | file on disk to `--wait` printed | 292 | 340 |
+| Approve | click to `--wait` printed | 312 | 4331 |
+| Needs changes | click to feedback painted | 18.1 | 19.3 |
+| Needs changes | click to `--wait` printed | 298 | 4339 |
+| Send | click to feedback painted | 17.2 | 18.4 |
+| Send | click to file on disk | 56 | 4075 |
+| Send | file on disk to `--wait` printed | 166 | 176 |
+| Send | click to `--wait` printed | 221 | 4242 |
+| Note save | click to feedback painted | 16.8 | 18.3 |
+| Note save | click to file on disk | 14.2 | 4028 |
+| Answer | click to feedback painted | 16.1 | 17.5 |
+| Answer | click to file on disk | 11.5 | 4035 |
+| `--reply` | command start to file on disk | 111 | 159 |
+| `--reply` | file on disk to page shows it | 44 | 60 |
+| `--reply` | command start to page shows it | 152 | 218 |
+| `--progress` | command start to file on disk | 118 | 487 |
+| `--progress` | file on disk to page shows it | 72 | 81 |
+| `--progress` | command start to page shows it | 184 | 562 |
+| page rebuild | file on disk to new page loaded | 201 | 264 |
+| page rebuild | command start to page shows it | 452 | 600 |
+| cold, service running | `compass review` command (140 generated reviews in the folder) | 3486 | 3578 |
+| cold, service running | navigate to page drawn | 95 | 124 |
+| cold, no service | `compass review` command | 5082 | 5387 |
+| cold, no service | navigate to page drawn | 136 | 235 |
+
+`compass review` takes 258 to 457 ms with one review in the folder and 3.5 s
+with 140: its cost grows with the reviews the folder holds.
 
 ## Suspected causes of delay
 
@@ -55,7 +76,18 @@ master 356a413f7d (v0.41.0).
 The Go client is 2.0 to 2.2 MB per platform (windows and linux and darwin,
 amd64 and arm64).
 
+## Memory before (`memory.py`)
+
+| Process | private MB | working set MB | working set after it is given back |
+|---|---|---|---|
+| interpreter alone | 5.3 | 10.8 | |
+| service, 0 reviews | 13.6 | 22.7 | 1.3 |
+| service, 1,000 reviews | 16.8 | 26.0 | 1.4 |
+
+The 1,000 reviews cost 3.2 MB; the other 8.3 MB above the interpreter is what
+the service imports (`ctypes`, `reviewlib`, `tempfile`, `pathlib`, `socket`).
+
 ## Not measured yet
 
-- Browser tab processor time against a blank page.
-- Bar page size and service memory at 1,000 reviews.
+- Browser tab processor time against a blank page (`tabcpu.py`).
+- Bar page size.
