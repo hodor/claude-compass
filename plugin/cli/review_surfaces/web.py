@@ -876,7 +876,7 @@ BAR_SCRIPT = r"""
     if (at === undefined || !hasOpen(at)) return;
     show(at);
     var frame = panel(at).querySelector(".stage iframe");
-    if (frame && frame.contentWindow) frame.contentWindow.postMessage({ type: "compass-question-go", id: openIds[at][0] }, "*");
+    if (frame) tellPage(frame, { type: "compass-question-go", id: openIds[at][0] });
   }
   function busy(i, on) {
     if (closed) return;
@@ -933,6 +933,18 @@ BAR_SCRIPT = r"""
     for (var k = 0; k < frames.length; k++) if (frames[k].contentWindow === source) return frames[k];
     return null;
   }
+  // A message for the page in `frame`. While its new copy loads, the message waits for that copy.
+  function tellPage(frame, message) {
+    if (frame.queued) frame.queued.push(message);
+    else if (frame.contentWindow) frame.contentWindow.postMessage(message, "*");
+  }
+  // Gives the messages that waited on `old` to the page that loaded in `frame`.
+  function handOver(old, frame) {
+    var held = old.queued || [];
+    old.swapping = false;
+    old.queued = null;
+    held.forEach(function (message) { tellPage(frame, message); });
+  }
   // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
   // takes the old one's place once it has loaded, so the stage never shows a blank frame. The new
   // frame stays where it was added: a frame moved in the document loads its page again.
@@ -940,6 +952,7 @@ BAR_SCRIPT = r"""
     source.postMessage({ type: "compass-reload-ack" }, "*");
     if (old.swapping) return;
     old.swapping = true;
+    old.queued = old.queued || [];
     var next = document.createElement("iframe");
     next.setAttribute("title", old.getAttribute("title") || "");
     next.setAttribute("style", "position:absolute;left:0;top:0;width:100%;height:100%;border:0;visibility:hidden");
@@ -949,6 +962,10 @@ BAR_SCRIPT = r"""
       settled = true;
       if (next.remove) next.remove();
       old.swapping = false;
+      old.onload = function () {
+        old.onload = null;
+        if (!old.swapping) handOver(old, old);
+      };
       old.setAttribute("src", old.getAttribute("src"));
     }, 15000);
     next.addEventListener("load", function () {
@@ -957,6 +974,7 @@ BAR_SCRIPT = r"""
       clearTimeout(timer);
       next.removeAttribute("style");
       old.remove();
+      handOver(old, next);
       renderDeck();
     });
     next.setAttribute("src", old.getAttribute("src"));
@@ -965,6 +983,7 @@ BAR_SCRIPT = r"""
   function tellFrames(message) {
     Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
       if (frame.contentWindow) frame.contentWindow.postMessage(message, "*");
+      if (frame.queued) frame.queued.push(message);
     });
   }
   if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("message", function (event) {
@@ -1010,10 +1029,10 @@ BAR_SCRIPT = r"""
   function moveTour(data) {
     if (typeof data.document !== "number") return;
     var frame = frameOf(data.document);
-    if (!frame || !frame.contentWindow) return;
+    if (!frame) return;
     var section = frame.closest ? frame.closest("[role=tabpanel]") : null;
     if (section) show(section.getAttribute("data-document"));
-    frame.contentWindow.postMessage({ type: "compass-tour-at", order: data.order }, "*");
+    tellPage(frame, { type: "compass-tour-at", order: data.order });
   }
   if (deckNav) {
     Array.prototype.forEach.call(deckNav.querySelectorAll("[data-deck]"), function (button) {

@@ -3279,10 +3279,11 @@ class CompassReview extends Plugin {
       notesPath: entry ? notesPathFor(entry.path, i) : null,
       doc: null,
       frame: null,
-      slot: null,
+      pageText: null,
       failed: false,
       loaded: false,
-      refreshing: false,
+      building: false,
+      again: false,
       dirty: false,
       lastText: null,
       lastStatus: "null",
@@ -3395,26 +3396,20 @@ class CompassReview extends Plugin {
       sends = await this.lastSendNumber(rec.entry);
     }
     rec.openIds = openQuestionIds(rec.answerFields, saved.answers);
+    rec.pageText = pageText;
     return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound, document: rec.i });
   }
 
-  // Puts the page of `rec` into `slot`: the frame is made once and moved when
-  // the card around it is built again.
+  // Makes the frame of the page of `rec` in `slot`, once. The frame stays where
+  // it was made: a frame inserted in the document again loads its page again.
   placeFrame(rec, slot) {
-    if (!rec.frame) {
-      const frame = slot.createEl("iframe", {
-        cls: "compass-page-frame",
-        attr: { sandbox: PAGE_SANDBOX, srcdoc: rec.doc, title: "Page of the record under review" },
-      });
-      frame.addEventListener("load", () => this.onPageLoad(rec));
-      rec.frame = frame;
-      rec.slot = slot;
-      return;
-    }
-    if (rec.slot !== slot) {
-      slot.insertBefore(rec.frame, null);
-      rec.slot = slot;
-    }
+    if (rec.frame) return;
+    const frame = slot.createEl("iframe", {
+      cls: "compass-page-frame",
+      attr: { sandbox: PAGE_SANDBOX, srcdoc: rec.doc, title: "Page of the record under review" },
+    });
+    frame.addEventListener("load", () => this.onPageLoad(rec));
+    rec.frame = frame;
   }
 
   // Shows the frame of the page the walk is on, in the card's slot, and keeps
@@ -3435,7 +3430,7 @@ class CompassReview extends Plugin {
       this.placeFrame(rec, slot);
       const shown = i === entry.index;
       rec.frame.style.display = shown ? "" : "none";
-      if (shown) open = true;
+      if (shown && slot.contains(rec.frame)) open = true;
     });
     setClass(slot, "is-open", open);
   }
@@ -3444,7 +3439,6 @@ class CompassReview extends Plugin {
     this.pages.delete(rec);
     if (rec.frame) rec.frame.remove();
     rec.frame = null;
-    rec.slot = null;
     if (rec.entry && rec.entry.pages && rec.entry.pages.get(rec.file) === rec) rec.entry.pages.delete(rec.file);
   }
 
@@ -3523,19 +3517,31 @@ class CompassReview extends Plugin {
 
   // The first load of the frame, and the load that follows a new srcdoc, make
   // the page ready for messages. Any other load is the browser drawing the frame
-  // again after it moved in the panel, with the srcdoc it was made with; the
-  // frame is then given a srcdoc built from the notes file as it reads now.
+  // again after Obsidian moved the panel around it (to another sidebar or
+  // window), with the srcdoc it was made with; the frame is then given a srcdoc
+  // built from the notes file as it reads now. A load that arrives while that
+  // srcdoc is being built is left to the load of the new one.
   onPageLoad(rec) {
-    if (rec.loaded && !rec.refreshing) {
-      this.reloadPage(rec).catch((e) => {
-        rec.refreshing = false;
-        rec.loaded = true;
-        console.warn("[compass-review] the page could not be redrawn", e);
-      });
+    if (rec.building) return;
+    if (rec.loaded) {
+      this.reloadPage(rec);
       return;
     }
-    rec.refreshing = false;
     rec.loaded = true;
+    if (!rec.again) {
+      this.deliverWaiting(rec);
+      return;
+    }
+    rec.again = false;
+    this.rereadPage(rec)
+      .then(() => {
+        if (rec.loaded) this.deliverWaiting(rec);
+      })
+      .catch((e) => console.warn("[compass-review] the page could not be read again", e));
+  }
+
+  // Sends a page that became ready what was held for it.
+  deliverWaiting(rec) {
     if (rec.tourAt !== null) {
       this.post(rec, { type: "tour-at", order: rec.tourAt });
       rec.tourAt = null;
@@ -3545,11 +3551,33 @@ class CompassReview extends Plugin {
     this.pushNotes(rec, true).catch((e) => console.warn("[compass-review] reading the notes failed", e));
   }
 
+  // Gives the frame a srcdoc built from the page and notes files as they read
+  // now; a failure leaves the page the frame holds ready for messages. A frame
+  // that is still loading is read again once it has loaded, so one load is in
+  // flight at a time.
   async reloadPage(rec) {
-    rec.refreshing = true;
+    if (!rec.loaded) {
+      rec.again = true;
+      return;
+    }
     rec.loaded = false;
-    rec.doc = await this.pageSrcdoc(rec, await this.app.vault.adapter.read(rec.file));
-    if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
+    rec.building = true;
+    try {
+      rec.doc = await this.pageSrcdoc(rec, await this.app.vault.adapter.read(rec.file));
+      if (rec.frame) rec.frame.setAttribute("srcdoc", rec.doc);
+    } catch (e) {
+      rec.loaded = true;
+      console.warn("[compass-review] the page could not be redrawn", e);
+    } finally {
+      rec.building = false;
+    }
+  }
+
+  // Loads the frame of `rec` again when the page's file no longer holds the
+  // text the frame was built from.
+  async rereadPage(rec) {
+    const text = await this.app.vault.adapter.read(rec.file);
+    if (rec.frame && text !== rec.pageText) await this.reloadPage(rec);
   }
 
   // Moves the tour to step `order` on the review's document at `position`: the walk shows that
@@ -4061,8 +4089,10 @@ class CompassReview extends Plugin {
   // the review are brought up to date in place, so a
   // field being typed in keeps its focus, text and caret. A card that is built
   // again, or moved, while it holds focus gets it back on the same field with
-  // the same text and selection.
+  // the same text and selection. A card that holds a page frame is built again
+  // around the frame and stays in place (rebuildCard, orderCards).
   drawPanel(view) {
+    this.sweepPages();
     const root = view.contentEl;
     const newest = [...this.pending.values()].reverse();
     const entries = [...newest.filter((e) => !this.settled(e)), ...newest.filter((e) => this.settled(e))];
@@ -4089,13 +4119,19 @@ class CompassReview extends Plugin {
       root.compassEmpty.remove();
       root.compassEmpty = null;
     }
-    entries.forEach((entry, i) => {
+    const ordered = entries.map((entry) => {
       const otherFile = otherFor(entry);
       const signature = this.cardSignature(entry);
+      if (this.settled(entry) && entry.pages) for (const rec of [...entry.pages.values()]) this.dropPage(rec);
       let card = built.get(entry.request.id);
       if (card && card.dataset.signature !== signature) {
-        card.remove();
-        card = null;
+        if (this.holdsPage(card, entry)) {
+          this.rebuildCard(card, entry, otherFile);
+          card.dataset.signature = signature;
+        } else {
+          card.remove();
+          card = null;
+        }
       }
       if (!card) {
         card = this.buildCard(entry, otherFile);
@@ -4103,10 +4139,53 @@ class CompassReview extends Plugin {
       } else {
         this.placeOther(card, entry, otherFile);
       }
-      if (root.children[i + 1] !== card) root.insertBefore(card, root.children[i + 1] || null);
+      return card;
     });
+    this.orderCards(root, ordered);
     for (const entry of entries) this.refreshCardIn(root, entry);
     restoreFocus(root, saved);
+  }
+
+  // Whether `card` holds the frame of a page, of `entry` when one is given.
+  holdsPage(card, entry) {
+    return [...this.pages].some((rec) => rec.frame && (!entry || rec.entry === entry) && card.contains(rec.frame));
+  }
+
+  // Puts `cards` into `root` in their order. A card that holds a page frame
+  // stays where it is and the others are placed around it: a frame inserted in
+  // the document again loads its page again.
+  orderCards(root, cards) {
+    let next = null;
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const card = cards[i];
+      const at = Array.from(root.children).indexOf(card);
+      const stays = at >= 0 && (this.holdsPage(card) || (root.children[at + 1] || null) === next);
+      if (!stays) root.insertBefore(card, next);
+      next = card;
+    }
+  }
+
+  // Builds the content of a card that holds a page frame again, around its page
+  // slot, which stays in the document with the frame in it. A page the review no
+  // longer lists at its place is dropped, and a page whose text changed is read
+  // again.
+  rebuildCard(card, entry, other) {
+    const fresh = this.buildCard(entry, other);
+    const parts = fresh.compassParts;
+    const slot = card.compassParts.pageSlot;
+    const made = Array.from(fresh.children);
+    const at = made.indexOf(parts.pageSlot);
+    for (const el of Array.from(card.children)) if (el !== slot) el.remove();
+    made.forEach((el, i) => {
+      if (i !== at) card.insertBefore(el, i < at ? slot : null);
+    });
+    parts.pageSlot = slot;
+    card.compassParts = parts;
+    for (const rec of [...entry.pages.values()]) {
+      const listed = entry.files[rec.i];
+      if (!listed || listed.file !== rec.file) this.dropPage(rec);
+      else if (rec.frame) this.rereadPage(rec).catch((e) => console.warn("[compass-review] the page could not be read again", e));
+    }
   }
 
   // What a card is made of: the files it lists with their reasons, and the
