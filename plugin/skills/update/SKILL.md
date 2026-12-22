@@ -24,9 +24,10 @@ Read `.compass/meta/plugin.yaml` `repository:`. If `--repository <url>` was pass
 
 ```bash
 REPO="<resolved repository url>"
-TMP="$(mktemp -d 2>/dev/null || mktemp -d -t compass-update)"
-git clone --depth=1 "$REPO" "$TMP/clone"
-SRC="$TMP/clone/plugin"
+mkdir -p .tmp-tests && echo '*' > .tmp-tests/.gitignore
+UPDATE_DIR="$(mktemp -d .tmp-tests/update-XXXXXX)"
+git clone --depth=1 "$REPO" "$UPDATE_DIR/clone"
+SRC="$UPDATE_DIR/clone/plugin"
 [ -f "$SRC/.claude-plugin/plugin.json" ] || { echo "ERROR: clone has no plugin at $SRC"; exit 1; }
 ```
 
@@ -189,7 +190,7 @@ if command -v python3 >/dev/null 2>&1; then PYBIN=python3; else PYBIN=python; fi
 
 ### 6. Record the new version
 
-Update `.compass/meta/plugin.yaml`: set `version` to the clone's version, `commit: $(git -C "$TMP/clone" rev-parse HEAD)`, `installed_at: <today>`, `installed_mode: update`. Preserve `repository:` and `source:` (the latter documents the original install, not the update channel). If `plugin.yaml` does not exist, create it with the fields from [[setup]] step 2's template.
+Update `.compass/meta/plugin.yaml`: set `version` to the clone's version, `commit: $(git -C "$UPDATE_DIR/clone" rev-parse HEAD)`, `installed_at: <today>`, `installed_mode: update`. Preserve `repository:` and `source:` (the latter documents the original install, not the update channel). If `plugin.yaml` does not exist, create it with the fields from [[setup]] step 2's template.
 
 `commit:` is the sha gate `compass self-update` compares against `git ls-remote` at every session start - after this update lands, the install keeps itself current automatically (SessionStart hook, mandatory per SPEC-020) and this skill is only needed to force a refresh or repair a broken install.
 
@@ -203,7 +204,7 @@ if command -v python3 >/dev/null 2>&1; then
 else
   python .claude/cli/compass doctor
 fi
-rm -rf "$TMP"
+rm -rf "$UPDATE_DIR"
 ```
 
 When step 4 printed a line starting `reviews now open in your browser`, relay that line as it is, so the human learns where reviews open and how to keep his editor. A line starting `reviews could not be moved to your browser` is relayed with it. Report: version delta (old -> new), counts of files refreshed, whether the python check passed, step 4b's lines in the notice's words (`local additions re-applied: <names>`, `no shipped file: <names>`, and `local additions not applied (run compass doctor)` when any failed; nothing when the project has no additions), any `hand edits saved to meta/local/kept: <names>` with the pointer that `compass overlay --extract <name>` turns lines added after the shipped text into a local addition and names each change it cannot express, and doctor's table. A WARN or FAIL row means the update landed only partway - name the failing check and the fix command doctor prints, rather than reporting the update as clean. The `obsidian review` row is the exception: a WARN there means the human has not yet turned the plugin on, which Obsidian lets only him do; relay its steps to him as they are. The `obsidian fountain` row WARNs in two kinds. A WARN that Fountain is off, or that its app reload is pending or needs recovery, is a step only the human can take; relay its steps to him as they are, like the review row. A WARN that Fountain is missing or incomplete, or names an unreadable file or an extension conflict with another plugin, needs the repair doctor prints: name the failing check and that fix command and run it; the reload sequence a fix ends with is the human's last step. `verify.md` in the setup skill's folder holds the full wording.
