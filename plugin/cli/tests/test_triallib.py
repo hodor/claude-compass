@@ -11,6 +11,7 @@ its limit, and a run that reads another run's sessions."""
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import proctree  # noqa: E402
 import sessionslib  # noqa: E402
-from compassapi import parts, tokens  # noqa: E402
+from compassapi import parts, tokens, trials  # noqa: E402
 
 PYTHON = '"%s"' % sys.executable
 SONNET = "claude-sonnet-5-5"
@@ -1141,3 +1142,202 @@ def test_a_session_file_that_vanishes_during_finish_is_a_refusal(
     assert not gone.exists()
     assert folder.resolve() in worktrees(project)
     assert list((root / "out").iterdir()) == []
+
+
+# ----- the kept result
+
+def kept_result(root):
+    return root / "out" / (NAME + ".result.json")
+
+
+def test_the_result_is_on_disk_before_the_run_folder_is_removed(
+        root, monkeypatch):
+    """Adversarial where: the process ends while the folder is being removed,
+    after the tests ran, and nothing holds the result."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    triallib = lib()
+
+    def process_ends(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(triallib, "remove", process_ends)
+    with pytest.raises(KeyboardInterrupt):
+        finish(root, folder, base)
+
+    kept = read_json(kept_result(root))
+    assert kept["arm_check"] == "ok" and kept["removed"] is False
+    assert kept["tests"]["exit"] == 0
+    assert kept["reading"]["totals"]["requests"] == 1
+    assert (kept["patch"], kept["output"], kept["compass_changed"]) == (
+        NAME + ".patch", NAME + ".tests.txt", False)
+
+
+def test_the_kept_result_is_what_finish_returns_before_the_removal(root):
+    """Adversarial where: the file on disk and the returned result differ, so
+    a run recorded from the file is not the run that was measured."""
+    _, folder, base = prepared(root)
+    give_session(folder)
+
+    result = finish(root, folder, base)
+
+    assert result["removed"] is True
+    assert read_json(kept_result(root)) == dict(result, removed=False)
+
+
+def test_a_result_that_cannot_be_kept_leaves_the_run_folder(root):
+    """Adversarial where: the folder is removed although nothing holds the
+    result on disk, so the run cannot be finished again."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    kept_result(root).mkdir()
+    triallib = lib()
+
+    with pytest.raises(triallib.TrialRunError, match="cannot be kept"):
+        finish(root, folder, base)
+
+    assert folder.resolve() in worktrees(project)
+    assert [path.name for path in (root / "out").iterdir()
+            if path.name.endswith(".tmp")] == []
+
+
+# ----- a locked worktree entry
+
+@pytest.mark.parametrize("releasing", ["prune_worktree", "remove"])
+def test_a_locked_entry_of_a_deleted_run_folder_is_released(root, releasing):
+    """Adversarial where: a `git worktree add` that was killed leaves the entry
+    locked, prune passes over it, and git refuses the path ever after."""
+    project, folder, _ = prepared(root)
+    git(project, "worktree", "lock", str(folder))
+    shutil.rmtree(folder)
+    assert folder.resolve() in worktrees(project)
+
+    if releasing == "remove":
+        assert lib().remove(folder) is True
+    else:
+        assert lib().prune_worktree(project, folder) is True
+
+    assert worktrees(project) == [project]
+
+
+def test_releasing_one_run_folder_leaves_another_locked_worktree_alone(root):
+    """Adversarial where: every locked entry of the project is unlocked, so a
+    worktree the person locked on an absent drive is lost from the list."""
+    project, folder, _ = prepared(root)
+    other = root / "theirs"
+    git(project, "worktree", "add", "-q", "--detach", str(other))
+    git(project, "worktree", "lock", str(other))
+    shutil.rmtree(other)
+    shutil.rmtree(folder)
+
+    assert lib().prune_worktree(project, folder) is True
+
+    assert worktrees(project) == [project, other.resolve()]
+
+
+# ----- long paths
+
+def path_of_length(root, length):
+    """A path below `root` of exactly `length` characters."""
+    spare = length - len(str(root))
+    assert spare > 1, "the temporary folder is too long for this test"
+    names = []
+    while spare > 42:
+        names.append("d" * 40)
+        spare -= 41
+    names.append("d" * (spare - 1))
+    found = root.joinpath(*names)
+    assert len(str(found)) == length
+    return found
+
+
+@pytest.mark.parametrize("length", [150, 180])
+def test_a_long_project_path_prepares_and_finishes_every_slot_of_a_trial(
+        root, length):
+    """Adversarial where: the run folder or its session folder repeats the
+    project's path, so git refuses the folder, first for a run without Compass
+    as its name is the longest, or the run's own sessions are not found."""
+    parent = path_of_length(root, length - len("/project"))
+    parent.mkdir(parents=True)
+    project = make_project(parent)
+    assert len(str(project)) == length
+    start = git(project, "rev-parse", "HEAD")
+    trial_id = trials.new(project)
+    trials.add_task(project, trial_id, "task", "prompt", "test", start)
+
+    for slot, arm in trials.SLOTS:
+        run = trials.next_run(trials.load(project, trial_id))
+        assert (run["slot"], run["arm"]) == (slot, arm)
+        folder = (trials.folder(project, trial_id) / "runs"
+                  / trials.run_name(run))
+        base = lib().prepare(project, folder, start, arm)
+        trials.open_run(project, trial_id, run, folder, base)
+        give_session(folder, compass=arm == "with")
+        result = finish(root, folder, base, arm=arm)
+        assert result["arm_check"] == "ok"
+        assert result["reading"]["totals"]["requests"] == 1
+        assert result["removed"] is True
+        trials.record_run(project, trial_id, result)
+
+    assert trials.next_run(trials.load(project, trial_id)) is None
+    assert worktrees(project) == [project]
+
+
+AT_LIMIT = [("with", "t1-with-1-a1", 182), ("without", "t99-without-1-a99", 182),
+            ("without", "n" * 30, 169)]
+
+
+@pytest.mark.parametrize("arm,name,parent", AT_LIMIT)
+def test_a_run_folder_at_the_length_limit_is_prepared(root, arm, name, parent):
+    """Adversarial where: the limit refuses the longest folder it allows, or a
+    name longer than any run name is counted at the usual length."""
+    project = make_project(root, install=False)
+    folder = path_of_length(root, parent) / name
+    lib().prepare(project, folder, git(project, "rev-parse", "HEAD"), arm)
+    assert (folder / "src/app.py").is_file()
+
+
+@pytest.mark.parametrize("arm,name,parent", AT_LIMIT)
+def test_a_run_folder_past_the_length_limit_is_refused_before_any_git_call(
+        root, monkeypatch, arm, name, parent):
+    """Adversarial where: an early run of a trial is prepared although a later
+    one, with a longer name, cannot be, or the refusal comes from git as a
+    half-made folder."""
+    project = make_project(root, install=False)
+    folder = path_of_length(root, parent + 1) / name
+    triallib = lib()
+
+    def no_process(*args, **kwargs):
+        raise AssertionError("a process was started: %r" % (args,))
+
+    with monkeypatch.context() as refused:
+        refused.setattr(subprocess, "run", no_process)
+        with pytest.raises(triallib.TrialRunError, match="too long"):
+            triallib.prepare(project, folder, "HEAD", arm)
+    assert not folder.exists()
+    assert worktrees(project) == [project]
+
+
+@pytest.mark.parametrize("closing", ["discard", "remove"])
+def test_a_run_folder_deleted_by_hand_leaves_no_worktree_entry(root, closing):
+    """Adversarial where: with the folder gone, nothing names the repository
+    it belonged to, so `git worktree list` keeps naming it."""
+    project, folder, base = prepared(root)
+    shutil.rmtree(folder)
+    assert folder.resolve() in worktrees(project)
+
+    if closing == "discard":
+        assert lib().discard(folder, base, root / "out", NAME) is True
+    else:
+        assert lib().remove(folder) is True
+
+    assert worktrees(project) == [project]
+    assert list((root / "home" / "trial-worktrees").iterdir()) == []
+
+
+def test_a_removed_run_folder_leaves_no_record_of_its_repository(root):
+    """Adversarial where: every run adds a file to Compass home that stays."""
+    _, folder, _ = prepared(root)
+    assert len(list((root / "home" / "trial-worktrees").iterdir())) == 1
+    assert lib().remove(folder) is True
+    assert list((root / "home" / "trial-worktrees").iterdir()) == []

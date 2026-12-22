@@ -5,15 +5,22 @@ Compass or has it taken out, and what one run in it did.
 Claude Code files, puts Compass in or takes it out, and commits that state as
 the run's base. A person then works in the folder with Claude Code. `finish`
 reads the tokens of the folder's sessions, saves the run's changes as a patch,
-runs the test command and removes the folder. `discard` saves the patch and
-removes the folder, and `remove` tries again for a folder that was in use.
+runs the test command, keeps the result as `<name>.result.json` beside the
+patch and removes the folder. `discard` saves the patch and removes the
+folder, and `remove` tries again for a folder that was in use.
 
 A run folder lies outside every checkout of the project, because Claude Code
-reads every `CLAUDE.md` in the folders above its own. Writes and removals stay
-inside it: a link on the way to a file is replaced by a copy of what it points
-at. A refusal raises `TrialRunError` and leaves the project as it was.
+reads every `CLAUDE.md` in the folders above its own, and its path is at most
+`MAX_RUN_FOLDER` bytes, because git cannot make a worktree under a longer one.
+Writes and removals stay inside it: a link on the way to a file is replaced by
+a copy of what it points at. A refusal raises `TrialRunError` and leaves the
+project as it was.
+
+While a run folder exists, a file in `<Compass home>/trial-worktrees/` names
+its project, so the worktree entry of a folder deleted by hand is pruned.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -31,8 +38,12 @@ from compassapi import parts, tokens
 
 ARMS = ("with", "without")
 QUIET_SECONDS = 10
+RESULT_SUFFIX = ".result.json"
+MAX_RUN_FOLDER = 200
+_LONGEST_NAME = len("t99-without-1-a99")
 
 _MARKER = "compass-trial.json"
+_PROJECT_NOTES = "trial-worktrees"
 _INDEX = "compass-trial-index"
 _OWN_DIRS = ("skills", "agents", "commands")
 _TOOL_DIRS = ("cli", "obsidian", "vscode")
@@ -259,6 +270,56 @@ def _files(folder: Path, pattern: str) -> List[Path]:
     return [path for path in folder.rglob(pattern) if path.is_file()]
 
 
+# ----- the run folder and its worktree entry
+
+def _check_length(folder: Path, arm: str) -> None:
+    """Refuse a run folder whose path is too long for git. The length counted
+    is that of the longest run name beside it, a run without Compass, so every
+    run of a trial gets the same answer, before the first one starts."""
+    longer = max(len(each) for each in ARMS) - len(arm)
+    name = max(len(os.fsencode(folder.name)) + longer, _LONGEST_NAME)
+    if len(os.fsencode(str(folder.parent))) + 1 + name > MAX_RUN_FOLDER:
+        raise TrialRunError(
+            "the run folder %s is too long for git: at most %d bytes with the "
+            "longest run name, that of a run without Compass; set COMPASS_HOME "
+            "to a shorter path" % (folder, MAX_RUN_FOLDER))
+
+
+def _project_note(folder: Path) -> Path:
+    """The file naming the project a run folder is a worktree of. It lies in
+    Compass home, so it outlasts a run folder deleted by hand."""
+    digest = hashlib.sha256(_normalized(folder).encode(
+        "utf-8", "surrogatepass")).hexdigest()[:24]
+    return sessionslib.compass_home() / _PROJECT_NOTES / digest
+
+
+def _note_project(folder: Path, main: Path) -> None:
+    note = _project_note(folder)
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_bytes(os.fsencode(str(main)))
+
+
+def prune_worktree(project: Union[str, Path], folder: Union[str, Path]) -> bool:
+    """Unlock the project's worktree entry of the run folder `folder` and prune
+    its entries of folders that are gone. A `git worktree add` that was killed
+    leaves its entry locked, and prune passes over a locked entry. Returns
+    whether git pruned."""
+    _git(project, "worktree", "unlock", str(Path(folder).resolve()))
+    return _git(project, "worktree", "prune").returncode == 0
+
+
+def _prune_entry(folder: Path) -> None:
+    """Prune the project's worktree entry of a run folder that is gone, then
+    remove the file naming the project. The file stays when git fails."""
+    note = _project_note(folder)
+    try:
+        main = os.fsdecode(note.read_bytes())
+        if prune_worktree(main, folder):
+            note.unlink()
+    except (OSError, UnicodeError, TrialRunError):
+        pass  # no note, or one a later removal reads again
+
+
 # ----- the prepared state
 
 def _read_settings(path: Path) -> Dict[str, Any]:
@@ -443,6 +504,7 @@ def prepare(project: Union[str, Path], folder: Union[str, Path], start: str,
     and return the commit's id, the base of the run."""
     if arm not in ARMS:
         raise TrialRunError("the arm is %s, not %r" % (" or ".join(ARMS), arm))
+    _check_length(Path(folder).resolve(), arm)
     main = _main_checkout(project)
     if os.path.lexists(folder):
         raise TrialRunError("the run folder %s already exists" % folder)
@@ -459,6 +521,7 @@ def prepare(project: Union[str, Path], folder: Union[str, Path], start: str,
 
     try:
         folder.parent.mkdir(parents=True, exist_ok=True)
+        _note_project(folder, main)
         _output(main, "worktree", "add", "--detach", str(folder), commit)
         _fill(main, folder, arm)
         _output(folder, "-c", "core.safecrlf=false", "add", "-A")
@@ -563,14 +626,30 @@ def _run_tests(folder: Path, command: str, output: Path,
             "failed": failed, "timed_out": timed_out}
 
 
+def _keep_result(path: Path, result: Dict[str, Any]) -> None:
+    """Write the result of a run under a temporary name and rename it."""
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_bytes(json.dumps(result).encode("utf-8"))
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise TrialRunError(
+            "the result of the run cannot be kept at %s: %s" % (path, exc))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def finish(folder: Union[str, Path], test: str, base: str,
            out_dir: Union[str, Path], arm: str, name: str,
            timeout: float = 1800) -> Dict[str, Any]:
     """End the run in `folder`: read the tokens of its sessions, save its
     changes, run `test` in it and remove it. Returns `tests`, `reading`,
-    `arm_check`, `compass_changed`, `patch`, `output` and `removed`. Refuses,
-    with the folder left as it is, while its sessions are missing, still being
-    written or hold no request."""
+    `arm_check`, `compass_changed`, `patch`, `output` and `removed`. Before the
+    removal the same result, `removed` false, is written to `out_dir` as
+    `<name>.result.json`, so it outlasts a process that ends while removing.
+    Refuses, with the folder left as it is, while its sessions are missing,
+    still being written or hold no request, or the result cannot be written."""
     if arm not in ARMS:
         raise TrialRunError("the arm is %s, not %r" % (" or ".join(ARMS), arm))
     if _is_link(folder):
@@ -612,9 +691,12 @@ def finish(folder: Union[str, Path], test: str, base: str,
         arm_check = "Compass text in a run without Compass"
     elif arm == "with" and not held:
         arm_check = "no Compass text in a run with Compass"
-    return {"tests": tests, "reading": reading.as_dict(),
-            "arm_check": arm_check, "compass_changed": changed,
-            "patch": patch, "output": output, "removed": remove(folder)}
+    result = {"tests": tests, "reading": reading.as_dict(),
+              "arm_check": arm_check, "compass_changed": changed,
+              "patch": patch, "output": output, "removed": False}
+    _keep_result(out_dir / (name + RESULT_SUFFIX), result)
+    result["removed"] = remove(folder)
+    return result
 
 
 def discard(folder: Union[str, Path], base: str, out_dir: Union[str, Path],
@@ -630,9 +712,10 @@ def discard(folder: Union[str, Path], base: str, out_dir: Union[str, Path],
 
 
 def remove(folder: Union[str, Path]) -> bool:
-    """Remove a run folder and its worktree entry. Returns False when the
-    folder is still there, as when a window or shell has it open on Windows, or
-    is not a run folder: a link, or a repository of its own."""
+    """Remove a run folder and its worktree entry, the entry also when the
+    folder was deleted by hand. Returns False when the folder is still there,
+    as when a window or shell has it open on Windows, or is not a run folder: a
+    link, or a repository of its own."""
     if _is_link(folder):
         return False
     folder = Path(folder).resolve()
@@ -669,4 +752,7 @@ def remove(folder: Union[str, Path]) -> bool:
         break
     if repository:
         _git(repository, *selected, "worktree", "prune")
-    return not os.path.lexists(folder)
+    if os.path.lexists(folder):
+        return False
+    _prune_entry(folder)
+    return True
