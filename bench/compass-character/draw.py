@@ -4909,6 +4909,8 @@ state_look("send.working", "Working",
            "focus flat front white gear@tr", "spin")
 state_look("send.stopped", "Stopped",
            "cross flat down grey pause@tr h=270")
+state_look("send.handed_off", "Waiting elsewhere",
+           "lookr smile lr amber link@tr", "sway")
 state_look("send.done", "Done",
            "happy grin out blue spark@tr", "bob")
 state_look("send.touring", "Touring",
@@ -5039,6 +5041,8 @@ event_look("send.stale_done_ignored", "Old done ignored",
            "lid smirk down grey check@tr", "nod")
 event_look("send.agent_stopped", "Compass stopped",
            "cross frown down red pause@tr", "shake")
+event_look("send.agent_hands_off", "Handed on",
+           "wink smirk ll amber link@tl", "swing")
 event_look("send.agent_returns", "Back",
            "wide smile wl green play@tl", "hop")
 event_look("send.tour_starts", "Tour starts",

@@ -56,7 +56,7 @@ DSH_EVENTS = {
 # `transcript_path` and halts with `continue: false`, and dsh hooks receive
 # an empty transcript path and only log the halt; session-state reads the
 # same transcript to build its block, so it has nothing to read there either.
-DSH_SKIPPED_COMMANDS = (" context-check ", " session-state ")
+DSH_SKIPPED_COMMANDS = (" context-check ", " session-state ", " turn ")
 
 # plugin.yaml nests its fields under a `plugin:` mapping, so the field is
 # usually indented; a top-level `hosts:` is accepted too.

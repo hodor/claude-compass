@@ -42,6 +42,9 @@
   // MACHINE begin
   const MACHINE = {
    "version": 1,
+ "stall_seconds": 600,
+ "turn_quiet_seconds": 900,
+ "wake_grace_seconds": 120,
    "decided_pairs": [
     {"looks": ["state_lifecycle_withdrawn", "state_lifecycle_replaced"], "decision": "separate"},
     {"looks": ["state_connection_restarted", "state_connection_other_port"], "decision": "separate"},
@@ -51,7 +54,7 @@
    ],
    "parts": {
     "lifecycle": {"label": "The review", "read": "files", "picker": true, "initial": "requested", "states": ["requested", "open", "part_answered", "all_answered", "closed", "withdrawn", "replaced"]},
-    "send": {"label": "One send round", "read": "mixed", "picker": true, "initial": "idle", "states": ["idle", "sending", "refused", "saved_waiting", "saved_unheard", "taken", "working", "stopped", "done", "touring", "stranded"]},
+    "send": {"label": "One send round", "read": "mixed", "picker": true, "initial": "idle", "states": ["idle", "sending", "refused", "saved_waiting", "saved_unheard", "taken", "working", "stopped", "handed_off", "done", "touring", "stranded"]},
     "answer": {"label": "The answer you gave", "read": "files", "picker": true, "initial": "idle", "states": ["idle", "saved_waiting", "taken"]},
     "agent": {"label": "The agent's side", "read": "live", "picker": true, "initial": "listening", "states": ["listening", "not_listening", "busy", "session_gone", "ended"]},
     "connection": {"label": "Page, service and address", "read": "live", "picker": true, "initial": "connected", "states": ["connected", "reconnecting", "service_down", "restarted", "other_port", "wrong_project"]},
@@ -80,10 +83,11 @@
     {"id": "sending", "part": "send", "label": "Sending", "read": "live", "quiet": false, "final": false, "look": "state_send_sending", "message": "Sending your notes to Compass.", "allows": [], "found_in": ["research-8"], "live_in": "page memory", "refusal": "Your notes are on their way to Compass.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "refused", "part": "send", "label": "Send did not go", "read": "live", "quiet": false, "final": false, "look": "state_send_refused", "message": "Not sent. Press Send to Compass again.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8", "run-1"], "live_in": "page memory", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "saved_waiting", "part": "send", "label": "Saved, a waiting command is there", "read": "files", "quiet": false, "final": false, "look": "state_send_saved_waiting", "message": "Saved. Compass will pick it up soon.", "allows": [], "found_in": ["research-8", "run-1"], "refusal": "Compass has not picked up your send yet.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
-    {"id": "saved_unheard", "part": "send", "label": "Saved, nobody listens", "read": "files", "quiet": false, "final": false, "look": "state_send_saved_unheard", "message": "Saved. Compass is not listening.", "allows": ["finish"], "found_in": ["run-1", "decision-3"], "refusal": "Compass has not read your notes yet.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "saved_unheard", "part": "send", "label": "Saved, nobody listens", "read": "files", "quiet": false, "final": false, "look": "state_send_saved_unheard", "message": "Saved. Send Claude Code any message and Compass takes it.", "allows": ["finish"], "found_in": ["run-1", "decision-3"], "refusal": "Compass has not read your notes yet.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "taken", "part": "send", "label": "Picked up", "read": "files", "quiet": false, "final": false, "look": "state_send_taken", "message": "Compass has your notes.", "allows": [], "found_in": ["research-8", "run-1", "run-2"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "working", "part": "send", "label": "Compass working", "read": "files", "quiet": false, "final": false, "look": "state_send_working", "message": "Compass is working on your notes.", "allows": [], "found_in": ["research-8", "decision-4"], "refusal": "Compass is working on your send.", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
-    {"id": "stopped", "part": "send", "label": "Stopped without finishing", "read": "live", "quiet": false, "final": false, "look": "state_send_stopped", "message": "Compass stopped before it finished.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["run-1"], "live_in": "agent turn", "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+    {"id": "stopped", "part": "send", "label": "Stopped without finishing", "read": "files", "quiet": false, "final": false, "look": "state_send_stopped", "message": "Compass stopped.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["run-1", "fault-stuck-working"], "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
+  {"id": "handed_off", "part": "send", "label": "Waiting on another review", "read": "files", "quiet": false, "final": false, "look": "state_send_handed_off", "message": "Waiting for your answer in another review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["fault-stuck-working"], "only_with": {"lifecycle": ["open", "part_answered", "all_answered"]}},
     {"id": "done", "part": "send", "label": "Done", "read": "files", "quiet": false, "final": false, "look": "state_send_done", "message": "All done. Ready for your review.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"]},
     {"id": "touring", "part": "send", "label": "Touring the changes", "read": "live", "quiet": false, "final": false, "look": "state_send_touring", "message": "Here is what changed.", "allows": ["send", "approve", "changes", "finish"], "found_in": ["research-8"], "live_in": "page memory"},
     {"id": "stranded", "part": "send", "label": "Send left without an answer", "read": "files", "quiet": false, "final": true, "look": "state_send_stranded", "message": "This send got no answer because the review ended.", "allows": [], "found_in": ["run-1", "run-2"], "refusal": "The review ended before this send was answered.", "only_with": {"lifecycle": ["closed", "withdrawn", "replaced"]}},
@@ -93,7 +97,7 @@
     {"id": "listening", "part": "agent", "label": "Listening", "read": "live", "quiet": false, "final": false, "look": "state_agent_listening", "message": "Compass is listening.", "allows": [], "found_in": ["research-8", "decision-2"], "live_in": "agent turn", "only_with": {"lifecycle": ["requested", "open", "part_answered", "all_answered"]}},
     {"id": "not_listening", "part": "agent", "label": "Not listening", "read": "live", "quiet": false, "final": false, "look": "state_agent_not_listening", "message": "Compass is not listening.", "allows": [], "found_in": ["run-1", "decision-2"], "live_in": "agent turn", "only_with": {"lifecycle": ["requested", "open", "part_answered", "all_answered"]}},
     {"id": "busy", "part": "agent", "label": "Busy with a send", "read": "live", "quiet": true, "final": false, "look": "state_agent_busy", "message": "Claude Code is open and busy with your send.", "allows": [], "found_in": ["research-8", "decision-2"], "live_in": "agent turn"},
-    {"id": "session_gone", "part": "agent", "label": "Claude Code closed", "read": "live", "quiet": false, "final": false, "look": "state_agent_session_gone", "message": "Claude Code is no longer open.", "allows": [], "found_in": ["run-1", "decision-2"], "live_in": "agent turn"},
+    {"id": "session_gone", "part": "agent", "label": "Claude Code closed", "read": "live", "quiet": false, "final": false, "look": "state_agent_session_gone", "message": "Compass is not running. Open Claude Code here and send any message.", "allows": [], "found_in": ["run-1", "decision-2"], "live_in": "agent turn"},
     {"id": "ended", "part": "agent", "label": "Waiting command ended with the review", "read": "live", "quiet": true, "final": true, "look": "state_agent_ended", "message": "Compass stopped listening because the review ended.", "allows": [], "found_in": ["research-8"], "live_in": "agent turn", "only_with": {"lifecycle": ["closed", "withdrawn", "replaced"]}},
     {"id": "connected", "part": "connection", "label": "Connected", "read": "live", "quiet": true, "final": false, "look": "state_connection_connected", "message": "Connected to the review service.", "allows": ["send"], "found_in": ["research-8"], "live_in": "service memory"},
     {"id": "reconnecting", "part": "connection", "label": "Connection lost", "read": "live", "quiet": false, "final": false, "look": "state_connection_reconnecting", "message": "Lost the review service. Trying again.", "allows": [], "found_in": ["research-8"], "live_in": "page memory", "refusal": "The page is not connected to the review service."},
@@ -130,7 +134,7 @@
     {"id": "cancelled", "part": "lifecycle", "from": ["requested", "open", "part_answered"], "to": "withdrawn", "by": "agent", "when": "the agent cancels the review and removes the request; a withdrawn review lists no document, so its verdict part holds no state and no document asks for changes", "kind": "change", "look": "event_lifecycle_cancelled", "message": "Compass withdrew the review.", "found_in": ["research-8", "run-2"]},
     {"id": "newer_review", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "replaced", "by": "agent", "when": "a newer review lists the same documents; the older review gets a moved mark and a closed mark from the service and from the editor window alike (the editor window writes neither today)", "kind": "change", "look": "event_lifecycle_newer_review", "message": "A newer review took over these documents.", "found_in": ["research-8", "run-2", "run-4"]},
     {"id": "answer_refused_ended", "part": "lifecycle", "from": ["closed", "withdrawn", "replaced"], "to": "=", "by": "human", "when": "a verdict arrives after the review ended, from the page or from an editor window", "kind": "refusal", "look": "event_lifecycle_answer_refused_ended", "message": "Answer refused: the review has ended.", "found_in": ["run-4"]},
-    {"id": "send_pressed", "part": "send", "from": ["idle", "done", "touring", "refused", "stopped"], "to": "sending", "by": "human", "when": "the page holds notes to send, no round is open and this tab holds the review", "kind": "change", "look": "event_send_send_pressed", "message": "You pressed Send to Compass.", "found_in": ["research-8"]},
+    {"id": "send_pressed", "part": "send", "from": ["idle", "done", "touring", "refused", "stopped", "handed_off"], "to": "sending", "by": "human", "when": "the page holds notes to send, no round is open and this tab holds the review", "kind": "change", "look": "event_send_send_pressed", "message": "You pressed Send to Compass.", "found_in": ["research-8"]},
     {"id": "save_with_listener", "part": "send", "from": ["sending"], "to": "saved_waiting", "by": "service", "when": "the send file is written and a waiting command runs", "kind": "change", "look": "event_send_save_with_listener", "message": "Your send is saved for Compass to pick up.", "found_in": ["research-8", "run-1"]},
     {"id": "save_without_listener", "part": "send", "from": ["sending"], "to": "saved_unheard", "by": "service", "when": "the send file is written and no waiting command runs", "kind": "change", "look": "event_send_save_without_listener", "message": "Your send is saved. Nobody is listening yet.", "found_in": ["run-1", "decision-3"]},
     {"id": "send_failed", "part": "send", "from": ["sending"], "to": "refused", "by": "service", "when": "the service refuses, does not answer, or the editor host cannot write the send file", "kind": "change", "look": "event_send_send_failed", "message": "The send did not go through.", "found_in": ["research-8", "run-1", "run-2"]},
@@ -142,15 +146,16 @@
     {"id": "second_waiter_refused", "part": "send", "from": ["taken"], "to": "=", "by": "agent", "when": "a second waiting command asks for a send that is already claimed", "kind": "refusal", "look": "event_send_second_waiter_refused", "message": "A second request for this send was refused.", "found_in": ["run-2"]},
     {"id": "delivery_repeated", "part": "send", "from": ["saved_waiting"], "to": "=", "by": "agent", "when": "a waiting command stopped after printing and before its marker, so the next one prints the send again", "kind": "keeps", "look": "event_send_delivery_repeated", "message": "The same send was given to Compass a second time.", "found_in": ["run-1", "run-2"]},
     {"id": "agent_working", "part": "send", "from": ["taken"], "to": "working", "by": "agent", "when": "the agent sets the working status", "kind": "change", "look": "event_send_agent_working", "message": "Compass started on your notes.", "found_in": ["research-8"]},
-    {"id": "agent_done", "part": "send", "from": ["taken", "working", "stopped"], "to": "done", "by": "agent", "when": "the agent sets the done status for this round", "kind": "change", "look": "event_send_agent_done", "message": "Compass finished your round.", "found_in": ["research-8"]},
+    {"id": "agent_done", "part": "send", "from": ["taken", "working", "stopped", "handed_off"], "to": "done", "by": "agent", "when": "the agent sets the done status for this round", "kind": "change", "look": "event_send_agent_done", "message": "Compass finished your round.", "found_in": ["research-8"]},
     {"id": "stale_done_ignored", "part": "send", "from": ["saved_waiting", "saved_unheard"], "to": "=", "by": "files", "when": "a done status of an earlier round is held while the new send is untaken", "kind": "keeps", "look": "event_send_stale_done_ignored", "message": "The earlier round's finish was ignored for your new send.", "found_in": ["run-1"]},
-    {"id": "agent_stopped", "part": "send", "from": ["taken", "working"], "to": "stopped", "by": "agent", "when": "the agent's session ends or no progress arrives while the status says working", "kind": "change", "look": "event_send_agent_stopped", "message": "Compass stopped without finishing.", "found_in": ["run-1"]},
-    {"id": "agent_returns", "part": "send", "from": ["stopped"], "to": "working", "by": "agent", "when": "the agent returns and reads the saved notes first", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
+    {"id": "agent_stopped", "part": "send", "from": ["idle", "taken", "working"], "to": "stopped", "by": "files", "when": "the turn of the owning session ends with the work unfinished, or with no turn record a working status goes stall_seconds with no progress and no waiting command", "kind": "change", "look": "event_send_agent_stopped", "message": "Compass stopped without finishing.", "found_in": ["run-1"]},
+    {"id": "agent_hands_off", "part": "send", "from": ["idle", "taken", "working", "stopped"], "to": "handed_off", "by": "files", "when": "after a changes answer the same session asks for another review that waits on the human and no newer review lists these documents", "kind": "change", "look": "event_send_agent_hands_off", "message": "Compass put this off until you answer another review.", "found_in": ["fault-stuck-working"]},
+  {"id": "agent_returns", "part": "send", "from": ["stopped", "handed_off"], "to": "working", "by": "files", "when": "a turn of the owning session runs again, or a working status is written", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
     {"id": "tour_starts", "part": "send", "from": ["done"], "to": "touring", "by": "page", "when": "a tour of the changes is stored and not yet seen", "kind": "change", "look": "event_send_tour_starts", "message": "The tour of changes starts.", "found_in": ["research-8"]},
     {"id": "tour_ends", "part": "send", "from": ["touring"], "to": "done", "by": "page", "when": "the tour is ended or finished", "kind": "change", "look": "event_send_tour_ends", "message": "The tour of changes ended.", "found_in": ["research-8"]},
-    {"id": "send_stranded", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped"], "to": "stranded", "by": "files", "when": "the review is withdrawn or replaced while the send is outstanding", "kind": "change", "look": "event_send_send_stranded", "message": "The review ended with your send unanswered.", "found_in": ["run-1", "run-2"]},
+    {"id": "send_stranded", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped", "handed_off"], "to": "stranded", "by": "files", "when": "the review is withdrawn or replaced while the send is outstanding", "kind": "change", "look": "event_send_send_stranded", "message": "The review ended with your send unanswered.", "found_in": ["run-1", "run-2"]},
     {"id": "send_refused_nothing", "part": "send", "from": ["idle", "done"], "to": "=", "by": "page", "when": "Send is pressed with no open notes and no changed answers", "kind": "refusal", "look": "event_send_send_refused_nothing", "message": "Nothing to send: no open notes and no changed answers.", "found_in": ["research-8"]},
-    {"id": "reload_keeps_send", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped"], "to": "=", "by": "page", "when": "the page reloads and reads the send state from the files", "kind": "keeps", "look": "event_send_reload_keeps_send", "message": "The reloaded page shows the saved send.", "found_in": ["run-1"]},
+    {"id": "reload_keeps_send", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped", "handed_off"], "to": "=", "by": "page", "when": "the page reloads and reads the send state from the files", "kind": "keeps", "look": "event_send_reload_keeps_send", "message": "The reloaded page shows the saved send.", "found_in": ["run-1"]},
     {"id": "wait_started", "part": "agent", "from": ["not_listening", "busy"], "to": "listening", "by": "agent", "when": "the agent starts a waiting command", "kind": "change", "look": "event_agent_wait_started", "message": "Compass started listening.", "found_in": ["research-8"]},
     {"id": "wait_stopped", "part": "agent", "from": ["listening"], "to": "not_listening", "by": "agent", "when": "the waiting command stops without handing on a send", "kind": "change", "look": "event_agent_wait_stopped", "message": "Compass stopped listening.", "found_in": ["run-1", "decision-2"]},
     {"id": "wait_hands_on", "part": "agent", "from": ["listening"], "to": "busy", "by": "agent", "when": "the waiting command hands on a send or an answer", "kind": "change", "look": "event_agent_wait_hands_on", "message": "Your send was passed on to Compass to work on.", "found_in": ["research-8"]},
@@ -213,6 +218,7 @@
     "state_send_taken": {},
     "state_send_working": {},
     "state_send_stopped": {},
+    "state_send_handed_off": {},
     "state_send_done": {},
     "state_send_touring": {},
     "state_send_stranded": {},
@@ -277,6 +283,7 @@
     "event_send_stale_done_ignored": {},
     "event_send_agent_stopped": {},
     "event_send_agent_returns": {},
+    "event_send_agent_hands_off": {},
     "event_send_tour_starts": {},
     "event_send_tour_ends": {},
     "event_send_send_stranded": {},
@@ -341,6 +348,7 @@
     "page.rebuilt",
     "send.refused",
     "send.stopped",
+    "send.handed_off",
     "agent.session_gone",
     "send.sending",
     "send.saved_unheard",
@@ -357,6 +365,51 @@
    "rest": "agent.listening"
   };
   // MACHINE end
+
+  const RECHECK_SECONDS = 30;
+
+  // Whether a `done` status was written after every send and answer handed on.
+  function covers(status, facts) {
+    return [["after_send", facts.taken_send], ["after_answers", facts.taken_answers]]
+      .every(([field, count]) => !Number.isInteger(status[field]) || status[field] >= count);
+  }
+
+  // What Compass is doing on a review, from the facts the review's files hold:
+  // [state, again]. The state is working, taken, done, stopped, handed_off,
+  // session_gone, unheard or rest, or null where the status file says it all;
+  // `again` is the seconds after which time alone may change it. The same rule
+  // is `judge` in plugin/cli/reviewlib.py, which names each fact.
+  function judgeFacts(facts, m = MACHINE) {
+    const { now, status, turn } = facts;
+    if (facts.followed || (!facts.newest_send && !facts.answers)) return [null, null];
+    if (facts.handoff) return ["handed_off", RECHECK_SECONDS];
+    const running = !!turn && turn.running && now - turn.at < m.turn_quiet_seconds;
+    if (facts.newest_send > facts.taken_send || facts.answers > facts.taken_answers) {
+      if (!turn || facts.waiter) return [null, turn ? RECHECK_SECONDS : null];
+      if (turn.gone) return ["session_gone", null];
+      return running ? [null, RECHECK_SECONDS] : ["unheard", null];
+    }
+    if (status && status.state === "done" && covers(status, facts)) return [null, null];
+    const taken = [facts.send_taken_at, facts.answer_taken_at].filter((t) => t !== null);
+    const takenAt = taken.length ? Math.max(...taken) : null;
+    if (!turn) {
+      if (!status || status.state !== "working" || !facts.answers) return [null, null];
+      const since = [status.at, facts.answered_at, takenAt].filter((t) => t !== null);
+      const left = (since.length ? Math.max(...since) : now) + m.stall_seconds - now;
+      if (left > 0) return [null, left];
+      return facts.waiter ? [null, RECHECK_SECONDS] : ["stopped", null];
+    }
+    if (turn.gone) return facts.waiter ? [null, RECHECK_SECONDS] : ["session_gone", null];
+    if (running) return ["working", RECHECK_SECONDS];
+    if (takenAt === null) return [null, null];
+    const ended = turn.running ? turn.at : turn.ended_at;
+    if (ended === null || ended < takenAt) {
+      const left = takenAt + m.stall_seconds - now;
+      return left > 0 ? ["taken", left] : ["stopped", null];
+    }
+    if ((facts.answer_taken_at || 0) >= (facts.send_taken_at || 0)) return [facts.verdict === "changes" ? "stopped" : "rest", null];
+    return [facts.open_notes ? "stopped" : "done", null];
+  }
 
   const keyOf = (s) => `${s.part}.${s.id}`;
 
@@ -456,5 +509,5 @@
   }
 
   const found = problems(MACHINE);
-  return { MACHINE, problems, shown, can, error: found.length ? found.join("; ") : null };
+  return { MACHINE, problems, shown, can, judgeFacts, error: found.length ? found.join("; ") : null };
 });

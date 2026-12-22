@@ -41,6 +41,8 @@ _TH32CS_SNAPPROCESS = 0x00000002
 _TASKKILL_PROCESS_NOT_FOUND = 128
 _SNAPSHOT_PASSES = 5
 _JOB_PROCESS_IDS = 4096
+_ERROR_ACCESS_DENIED = 5
+_STILL_ACTIVE = 259
 
 
 def popen_kwargs():
@@ -326,6 +328,60 @@ def read_start_time(pid):
         return _start_time(kernel32, handle)
     finally:
         kernel32.CloseHandle(handle)
+
+
+def is_running(pid):
+    """Whether a process with the id `pid` runs now."""
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = _process_api()
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def ancestor_pid(program):
+    """The id of the nearest ancestor of this process whose program name is
+    `program` or `program.exe`, or None."""
+    names = (program, f"{program}.exe")
+    table = process_table() if sys.platform == "win32" else None
+    pid = os.getpid()
+    for _ in range(12):
+        if table is not None:
+            parent = table.get(pid, (0, ""))[0]
+            name = table.get(parent, (0, ""))[1].lower()
+        else:
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
+                    parent = int(stat.read().rsplit(")", 1)[1].split()[1])
+                with open(f"/proc/{parent}/comm", encoding="utf-8", errors="replace") as comm:
+                    name = comm.read().strip().lower()
+            except (OSError, ValueError, IndexError):
+                return None
+        if parent <= 1:
+            return None
+        if name in names:
+            return parent
+        pid = parent
+    return None
 
 
 def terminate_pid(pid, started=None):
