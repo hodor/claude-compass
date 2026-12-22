@@ -27,6 +27,8 @@ if (!args.work || !(args.check || args.page || args.shots)) {
   process.exit(2);
 }
 const { chromium } = createRequire(path.join(path.resolve(args.work), "package.json"))("playwright-core");
+// A PNG of a dark empty frame this size is under 4 KB; a drawn frame is larger.
+const BLANK_PNG_BYTES = 4000;
 const REGISTER_WAIT_MS = 20000;
 const FORBIDDEN_PORTS = [8770, 8969];
 
@@ -111,11 +113,27 @@ function startServer(html, store) {
 async function checkMode() {
   const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
+  const consoleErrors = [];
   page.on("pageerror", (error) => page.evaluate((m) => window.__motion && window.__motion.errors.push(m), String(error)).catch(() => {}));
+  page.on("console", (message) => { if (message.type() === "error" && !/Failed to load resource/.test(message.text())) consoleErrors.push(message.text().slice(0, 200)); });
   await page.goto(pathToFileURL(path.resolve(args.check)).href);
   const state = await waitRegistered(page);
+  const errors = state.errors.slice();
+  if (state.registered && !errors.length) {
+    // The animation must draw something and play without an error: scene engines run the
+    // scene only when it plays, and report a failure in the console.
+    await page.locator("#compass-motion-root").scrollIntoViewIfNeeded();
+    const first = await shoot(page);
+    await page.click("#motion-play");
+    await page.waitForTimeout(1800);
+    const later = await shoot(page);
+    if (first.length <= BLANK_PNG_BYTES && later.length <= BLANK_PNG_BYTES) errors.push("the picture is blank: nothing was drawn in the first 1.8 seconds of playing");
+    errors.push(...consoleErrors);
+    const after = await page.evaluate(() => window.__motion.errors.slice());
+    for (const message of after) if (!errors.includes(message)) errors.push(message);
+  }
   await browser.close();
-  console.log(JSON.stringify({ registered: state.registered, errors: state.errors }));
+  console.log(JSON.stringify({ registered: state.registered, errors }));
 }
 
 async function shotsMode() {
@@ -151,6 +169,8 @@ async function openPage(browser, url, reduced, requests, base) {
     requests.push(target);
   });
   page.on("pageerror", (error) => page.evaluate((m) => window.__motion && window.__motion.errors.push(m), String(error)).catch(() => {}));
+  page.consoleErrors = [];
+  page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") page.consoleErrors.push(message.text().slice(0, 200)); });
   await page.goto(url);
   return { context, page };
 }
@@ -184,16 +204,27 @@ async function measureHost(browser, host, seconds) {
     await page.click("#motion-play");
     const moving = await waitForChange(page, first);
     result.plays = moving !== null;
-    await page.click("#motion-pause");
-    await page.waitForTimeout(80);
-    const frozen = await shoot(page);
-    await page.waitForTimeout(700);
-    const stillFrozen = await shoot(page);
-    result.pauses = moving !== null && same(frozen, stillFrozen) && !same(first, frozen);
+    // Pause at two moments; each must hold the picture still for 700 ms. A picture that looks like
+    // the first frame at the pause is still a held picture, so the pause is not compared with it.
+    let holds = moving !== null;
+    for (let moment = 0; moment < 2 && holds; moment += 1) {
+      await page.click("#motion-pause");
+      await page.waitForTimeout(80);
+      const frozen = await shoot(page);
+      await page.waitForTimeout(700);
+      holds = same(frozen, await shoot(page));
+      if (moment === 0 && holds) {
+        await page.click("#motion-play");
+        await page.waitForTimeout(500);
+      }
+    }
+    result.pauses = holds;
+    result.drawn_first_frame = first.length > BLANK_PNG_BYTES;
     await page.click("#motion-play");
     const ended = await settle(page);
     endShot = ended ? ended.shot : null;
     result.seconds_to_last_step = ended ? Math.round(ended.seconds * 10) / 10 : null;
+    result.drawn_last_step = !!ended && ended.shot.length > BLANK_PNG_BYTES;
     if (endShot) {
       await page.click("#motion-replay");
       await page.waitForTimeout(300);
@@ -202,6 +233,7 @@ async function measureHost(browser, host, seconds) {
       result.replays = !same(endShot, restarted) && !!again && same(endShot, again.shot);
     }
   }
+  result.console_messages = page.consoleErrors.slice(0, 5);
   await context.close();
   if (result.opens && endShot) {
     const reduced = await openPage(browser, url, true, [], base);
