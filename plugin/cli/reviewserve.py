@@ -63,6 +63,11 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        whose last post failed stays as it is) and
                                        boots from the saved state, the words
                                        typed in a note or an answer included.
+    GET  /r/<id>/<token>/waiting?after=<n>
+                                       `{"items": [[<bar address>, <title>]],
+                                       "count"}`: the reviews waiting on the
+                                       human after the first `<n>`, and how many
+                                       wait
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -1004,11 +1009,14 @@ class Handler:
         if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
-        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("POST", "verdict"),
+        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("GET", "waiting"),
+                                ("POST", "verdict"),
                                 ("POST", "open"), ("POST", "done"), ("POST", "record")):
             raise Refusal(404, "not found")
         if tail == "live":
             return self.take_live(service, review_id)
+        if tail == "waiting":
+            return self.take_waiting(service, review_id)
         request_path, request = service.open_review(review_id, read_only=verb == "GET")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
@@ -1059,6 +1067,16 @@ class Handler:
         if not isinstance(review_id, str):
             raise Refusal(400, "the review is an id")
         self.answer(200, service.read_live_state(review_id))
+
+    def take_waiting(self, service, review_id):
+        """The next reviews of the waiting list after the first `after`."""
+        after = parse_qs(urlsplit(self.path).query).get("after", [""])[0]
+        if not _LENGTH.fullmatch(after):
+            raise Refusal(400, "after is how many reviews the list holds")
+        service.catch_up()
+        found, total = service.index().waiting_page(review_id, int(after), web.WAITING_SHOWN)
+        self.answer(200, {"items": [[service.bar_address(rid), title] for rid, title in found if _ID.fullmatch(rid)],
+                          "count": total})
 
     def take_live(self, service, review_id):
         """Hold the page's request open until there is news for it."""
@@ -1138,12 +1156,12 @@ class Handler:
             following = reviewlib.next_version(request_path, request)
             if following is not None and following["id"] is not None:
                 following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
+        newest, total = service.index().waiting_page(review_id, 0, web.WAITING_SHOWN)
         waiting = [{"title": title, "url": service.bar_address(other)}
-                   for other, title in service.index().waiting_page(review_id, 0, len(service.index().waiting))[0]
-                   if _ID.fullmatch(other)]
+                   for other, title in newest if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
-                           waiting=waiting, push=push)
+                           waiting=waiting, push=push, waiting_count=total)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):

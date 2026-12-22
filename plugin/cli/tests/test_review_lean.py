@@ -383,6 +383,7 @@ function element(tag) {
   return {
     tag, children: [], attributes: {}, parentNode: null, hidden: false, own: "",
     appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    onclick: null,
     insertBefore(c, before) { c.parentNode = this; const at = before ? this.children.indexOf(before) : this.children.length; this.children.splice(at, 0, c); return c; },
     removeChild(c) { this.children.splice(this.children.indexOf(c), 1); return c; },
     get firstChild() { return this.children[0] || null; },
@@ -409,20 +410,23 @@ global.document = {
   title: "Review",
 };
 global.fetch = () => { fetches += 1; return Promise.resolve({ text: () => Promise.resolve(
-  '<nav class="waiting-on-you" data-count="1" x><a>one</a></nav><button data-action=done disabled>Done</button>') }); };
+  '<nav class="waiting-on-you" data-count="1" x><a>one</a></nav><button data-action=done disabled>Done</button>'),
+  json: () => Promise.resolve({ items: cfg.more || [], count: cfg.total || 0 }) }); };
 global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
 new Function(cfg.script)();
 (async () => {
   const log = [];
   const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
   const run = async (rounds) => { for (let r = 0; r < rounds; r++) { await flush(); timers.splice(0).forEach((t) => t.fn()); } await flush(); };
-  const note = async () => { log.push({ fetches, scheduled: timers.length, title: document.title,
+  const note = async () => { const more = list.getElementsByTagName("button")[0];
+    log.push({ fetches, scheduled: timers.length, title: document.title, more: !!more && !more.hidden,
     links: list.getElementsByTagName("a").map((a) => [a.getAttribute("href"), a.textContent]) }); };
   for (const step of cfg.steps) {
     if (step.run) await run(step.run);
     if (step.hide !== undefined) { document.hidden = step.hide; if (listeners.visibilitychange) listeners.visibilitychange(); }
     if (step.changed) window.compassChanged();
     if (step.waiting) window.compassWaiting(step.waiting);
+    if (step.press) list.getElementsByTagName("button")[0].onclick();
     await flush();
     await note();
   }
@@ -433,8 +437,8 @@ new Function(cfg.script)();
 
 @unittest.skipUnless(NODE, "node is needed to run the page scripts")
 class HiddenBar(unittest.TestCase):
-    def run_bar(self, steps, hidden=False, pushed=False):
-        config = {"script": web.BAR_SCRIPT, "steps": steps, "hidden": hidden, "pushed": pushed}
+    def run_bar(self, steps, hidden=False, pushed=False, **extra):
+        config = {"script": web.BAR_SCRIPT, "steps": steps, "hidden": hidden, "pushed": pushed, **extra}
         done = subprocess.run([NODE, "-e", BAR_HARNESS], input=json.dumps(config), capture_output=True, text=True,
                               encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -468,6 +472,29 @@ class HiddenBar(unittest.TestCase):
         self.assertEqual(dropped["links"], [["/r/a/t", "Alpha"]])
         self.assertEqual(dropped["title"], "(1 waiting) Review")
         self.assertEqual(dropped["fetches"], quiet["fetches"])
+
+
+    def test_the_list_shows_the_newest_twenty_and_the_rest_when_asked(self):
+        news = {"reset": True, "count": 22, "remove": [], "add": [[f"/r/{n}/t", f"R{n}"] for n in range(20)]}
+        _, shown, asked = self.run_bar([{"run": 6}, {"waiting": news}, {"press": True}], pushed=True,
+                                       more=[["/r/20/t", "R20"], ["/r/21/t", "R21"]], total=22)
+        self.assertEqual((len(shown["links"]), shown["more"], shown["title"]), (20, True, "(22 waiting) Review"))
+        self.assertEqual((len(asked["links"]), asked["more"]), (22, False))
+
+
+class Paging(Served):
+    def test_a_bar_stays_the_same_size_however_many_reviews_wait_and_hands_out_the_rest(self):
+        rids = [f"20260101T0000{n:02d}-aaaaaa" for n in range(25)]
+        self.record_request(rids[0])
+        for rid in rids[1:]:
+            self.request(rid, file="specs/b.md")
+        service = self.serve()
+        _, _, page = http_request(service.port, "GET", service.bar_address(rids[0]))
+        self.assertEqual(page.count(b'<li><a href="/r/'), web.WAITING_SHOWN)
+        self.assertIn(b'data-count="24"', page)
+        status, _, body = http_request(service.port, "GET", service.bar_address(rids[0]) + "/waiting?after=20")
+        more = json.loads(body)
+        self.assertEqual((status, len(more["items"]), more["count"]), (200, 4, 24))
 
 
 class Screenshots(unittest.TestCase):
