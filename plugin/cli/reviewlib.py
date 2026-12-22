@@ -1548,6 +1548,19 @@ def pending(compass_vault):
     return [request for _, request in _pending_entries(compass_vault)]
 
 
+def list_pages_to_read(compass_vault):
+    """Every page to read in the vault that is still open, oldest first."""
+    directory = review_dir(compass_vault)
+    if not directory.is_dir():
+        return []
+    found = []
+    for path in sorted(directory.glob("*.request.json")):
+        request = read_json(path)
+        if is_read_only(request) and not is_closed(path, request):
+            found.append(request)
+    return found
+
+
 WAITING_LIFECYCLES = ("requested", "open")
 
 

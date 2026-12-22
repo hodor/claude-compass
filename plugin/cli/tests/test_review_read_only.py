@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewindex  # noqa: E402
 import reviewlib  # noqa: E402
+import reviewserve  # noqa: E402
 from commands import review as review_command  # noqa: E402
 from review_surfaces import web  # noqa: E402
 from tests.test_review_lean import BAR_HARNESS  # noqa: E402
@@ -59,6 +60,10 @@ class ReadOnlyProject(WebProject):
     def request_file(self, rid=None):
         return self.request_path(rid or self.rid)
 
+    def build_address(self, rid):
+        """The address of the review bar of `rid` on the running service."""
+        return f"http://127.0.0.1:{self.service.port}/r/{rid}/{reviewserve.token_for(self.secret(), rid)}"
+
     def stand_in_for_wait(self):
         waiter = mock.patch.object(review_command, "_wait", side_effect=AssertionError("the command waited"))
         waiter.start()
@@ -85,9 +90,20 @@ class Request(ReadOnlyProject):
         code, out, err = self.read()
         self.assertEqual(code, 0, (out, err))
         self.assertEqual(len(out.strip().splitlines()), 1, out)
-        self.assertRegex(out, r"^requested \S+ specs/SPEC-001-x\.md\n$")
+        self.assertEqual(out, f"requested {out.split()[1]} specs/SPEC-001-x.md {self.build_address(out.split()[1])}\n")
         self.assertNotIn("waiting:", out + err)
         self.assertEqual(self.browser, [self.browser[0]])
+
+    def test_a_service_that_does_not_start_prints_no_address(self):
+        """Adversarial where: the line carries an address that nothing answers
+        at, or the command fails for want of one."""
+        self.stand_ins()
+        with mock.patch.object(web, "deliver", lambda context, path: None):
+            code, out, err = self.read()
+        self.assertEqual(code, 0, (out, err))
+        self.assertRegex(out, r"^requested \S+ specs/SPEC-001-x\.md\n$")
+        code, out, _ = self.review("--status")
+        self.assertRegex(out, r"^reading \S+ specs/SPEC-001-x\.md \(\+1 more\)\n$")
 
     def test_a_why_line_is_kept_as_for_any_review(self):
         """Adversarial where: `--why` is refused or dropped on a page to read."""
@@ -310,7 +326,8 @@ class Lifecycle(ReadOnlyProject):
         pending, or under review, or its status says a verdict is open."""
         request = self.sent()
         code, out, _ = self.review("--status")
-        self.assertEqual((code, out.strip()), (0, ""))
+        self.assertEqual((code, out),
+                         (0, f"reading {self.rid} specs/SPEC-001-x.md (+1 more) {self.build_address(self.rid)}\n"))
         self.assertEqual(reviewlib.pending(self.vault), [])
         self.assertEqual(reviewlib.list_waiting_reviews(self.vault), [])
         self.assertIsNone(reviewlib.under_review(self.vault, self.page))
@@ -327,6 +344,23 @@ class Lifecycle(ReadOnlyProject):
         self.assertTrue(all(reason == reviewlib.READ_ONLY_REFUSAL for reason in state["refused"].values()))
         self.assertIn("approve", state["refused"])
         self.assertIn(request["id"], out)
+
+    def test_status_lists_each_open_page_to_read_after_the_waiting_reviews(self):
+        """Adversarial where: a closed or replaced page keeps its line, a page
+        to read is called pending, or the waiting review loses its line."""
+        self.ids("20990101T000001", "20990101T000002", "20990101T000003", "20990101T000004")
+        self.serve()
+        waiting = self.send(str(self.plan), "--title", "Ship it?")["id"]
+        replaced = self.sent()["id"]
+        newer = self.read()[1].split()[1]
+        code, out, _ = self.review("--status")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([line.split()[:2] for line in out.splitlines()],
+                         [["pending", waiting], ["reading", newer]])
+        self.assertNotIn(replaced, out)
+        self.assertEqual(out.splitlines()[1].split()[-1], self.build_address(newer))
+        self.assertEqual(self.review("--close", newer)[0], 0)
+        self.assertEqual([line.split()[0] for line in self.review("--status")[1].splitlines()], ["pending"])
 
     def test_waiting_on_a_page_to_read_exits_1(self):
         """Adversarial where: `--wait` blocks for ever on a page that nobody

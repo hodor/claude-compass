@@ -516,20 +516,21 @@ def _parts(reading, priced, top):
 
 def _show_page(data, text):
     """Write the page of `data` with `text` as its record and send it to the
-    browser as a page to read; print `page: <review id>` or `page not shown:
-    <reason>`."""
+    browser as a page to read; print `page: <review id> <address>` or `page not
+    shown: <reason>`."""
     try:
-        review_id, reason = _send_page(data, text)
+        sent, reason = _send_page(data, text)
     except Exception as exc:  # the report is printed; a page is an extra
-        review_id, reason = None, "the page could not be made (%s)" \
+        sent, reason = None, "the page could not be made (%s)" \
             % type(exc).__name__
-    sys.stdout.write("page: %s\n" % review_id if review_id
+    sys.stdout.write("page: %s\n" % sent if sent
                      else "page not shown: %s\n" % reason)
 
 
 def _send_page(data, text):
-    """`(review id, None)` once the page of `data` is with the review surface,
-    else `(None, reason)`. The reason names no folder above the vault."""
+    """`(sent, None)` once the page of `data` is with the review surface, where
+    `sent` is the review id and the address of its bar, else `(None, reason)`.
+    The reason names no folder above the vault."""
     import reviewlib
     from commands import review
     from compassapi import usagepage
@@ -552,7 +553,8 @@ def _send_page(data, text):
     said = (err.getvalue() + out.getvalue()).strip()
     requested = re.search(r"^requested (\S+) ", out.getvalue(), re.M)
     if code == 0 and requested and "did not start" not in said:
-        return requested.group(1), None
+        review_id = requested.group(1)
+        return review_id + review.get_address(vault, review_id), None
     lines = said.splitlines() or ["the review did not start"]
     reason = re.sub(r"^(compass review|not shown|not configured): ", "",
                     lines[0])
