@@ -12,8 +12,8 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 
 - **note** - looks: a small text box beside a point where he types what he thinks, with a label that says what kind of note it is; say: your note
 - **mark** - looks: a Good or Bad button he presses on a point to say whether it is right; say: the Good or Bad button
-- **answer** - looks: a question with one word to pick and a text box under it for his reason; say: your answer
-- **choice** - looks: two or more pictures, texts or videos side by side, where he presses the one he prefers and may add words; say: the pick between options
+- **answer** - looks: a question with one word to pick, the last one always Other, and a text box under it for his reason, which Other needs; say: your answer
+- **choice** - looks: two or more pictures, texts or videos side by side, with an Other tile last, where he presses the one he prefers and may add words, or presses Other and explains; say: the pick between options
 - **waiting** - looks: a point with Right, Wrong and Not sure buttons and a text box, shown where Compass needs his answer; say: a point that waits for you
 - **verdict** - looks: two buttons at the bottom of a page, Approve and Needs changes, with a note box; say: your decision on the page
 - **done** - looks: the button at the end of a review that closes it; say: the finish button
