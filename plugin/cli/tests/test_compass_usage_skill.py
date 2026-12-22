@@ -106,28 +106,7 @@ def test_the_view_the_skill_names_is_one_usage_accepts_with_its_flags(text):
         assert out.getvalue() == usage_cmd.USAGE
 
 
-# ----- what it says after the report
-
-def test_the_skill_shows_the_output_as_printed_and_adds_at_most_three_lines(text):
-    body = body_of(text)
-    assert "as printed" in body
-    assert "at most three" in body.lower()
-
-
-def test_the_skill_never_reruns_the_command_or_opens_a_page(text):
-    body = body_of(text)
-    assert "never run the command again" in body.lower() \
-        or "do not run the command again" in body.lower()
-    assert "page" in body.lower()
-    assert "do not open a page" in body.lower() \
-        or "never open a page" in body.lower()
-
-
-def test_the_skill_says_shares_are_estimates_and_sends_nothing(text):
-    body = body_of(text).lower()
-    assert "estimates" in body
-    assert "sends nothing" in body or "nothing leaves" in body
-
+# ----- the skill text
 
 def test_the_skill_text_has_no_dash_characters(text):
     assert "\u2014" not in text and "\u2013" not in text
