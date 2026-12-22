@@ -67,7 +67,7 @@ def test_the_deck_file_holds_what_the_exporter_writes_today():
 def test_character_js_draws_every_state_and_event_look_and_no_other():
     art = export_character.looks_art()
     assert set(art["looks"]) == set(draw.STATE_LOOKS)
-    assert len(art["looks"]) == 123
+    assert len(art["looks"]) == 125
     assert re.search(r"const ART = ", SOURCE)
     assert "title: id" in SOURCE and "playEvent" in SOURCE
 

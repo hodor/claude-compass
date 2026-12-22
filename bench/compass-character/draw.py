@@ -4996,6 +4996,8 @@ event_look("lifecycle.finish_pressed", "Finish pressed",
            "star grin cheer blue spark@tc")
 event_look("lifecycle.finish_refused_working", "Finish refused",
            "squint flat out red lock@tr", "shake")
+event_look("lifecycle.finish_refused_open_questions", "Finish asks first",
+           "worried slant front amber ques@tr", "shake")
 event_look("lifecycle.close_command", "Closed by Compass",
            "focus smile out blue lock@tr", "nod")
 event_look("lifecycle.time_closes", "Closed by time",
@@ -5131,6 +5133,8 @@ event_look("verdict.finish_approves", "Left approved",
            "star smile out green check@tc", "hop")
 event_look("verdict.answer_refused_working", "Answer waits",
            "lid o shrug red hourglass@tr", "shake")
+event_look("verdict.approve_refused_open_questions", "Approve asks first",
+           "wide frown lr amber ques@tl", "shake")
 
 event_look("next.changes_pending", "Changes wait",
            "wide smirk cheeks violet plus@tr", "lean")

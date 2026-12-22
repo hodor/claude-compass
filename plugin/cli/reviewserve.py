@@ -269,6 +269,13 @@ HOST_SCRIPT = r"""
         }
         return;
       }
+      if (message && message.type === "questions") {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "compass-questions", total: message.total, open: message.open,
+            ids: message.ids, first: message.first }, "*");
+        }
+        return;
+      }
       var body = message;
       if (message && message.type === "tour" && served) body = Object.assign({}, message, { page: served });
       if (message && message.type === "draft") {
@@ -322,6 +329,7 @@ HOST_SCRIPT = r"""
     if (event.source !== window.parent || !data) return;
     if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
     else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
+    else if (data.type === "compass-question-go") deliver({ type: "question-go", id: data.id });
   });
   // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
   // the bar does not answer, or one with no bar, reloads itself.
@@ -915,9 +923,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.load_record(service, request)
             return self.save_record(service, request_path, request)
         if tail == "verdict":
-            return self.take_verdict(request_path, request)
+            return self.take_verdict(service, request_path, request)
         if tail == "done":
-            return self.take_done(request_path)
+            return self.take_done(service, request_path, request)
         return self.open_record(service, request)
 
     def document_index(self, request, text):
@@ -1030,11 +1038,12 @@ class Handler(BaseHTTPRequestHandler):
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
         current = reviewlib.current_verdicts(request_path, request)
+        asked = reviewlib.open_questions(service.vault, request_path, request, range(len(located[1])))
         listed = []
         for index, (rel, path) in enumerate(located[1]):
             page = f"/r/{review_id}/{index}/{token}" if rel.lower().endswith(".html") else None
             listed.append({"title": web.document_title(path, rel), "page": page, "verdict": current.get(index),
-                           "rel": rel})
+                           "rel": rel, "open_questions": asked.get(index, [])})
         closed = reviewlib.has_ended(request_path, request)
         if not closed:
             with contextlib.suppress(OSError):
@@ -1075,7 +1084,17 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(404, "the review has no such document")
         return position
 
-    def take_verdict(self, request_path, request):
+    def refuse_open_questions(self, service, request_path, request, positions):
+        """Refuse with 409 and the words of the state list when a document among
+        `positions` holds a question with no answer."""
+        if reviewlib.is_closed(request_path, request):
+            return
+        held = reviewlib.open_questions(service.vault, request_path, request, positions)
+        count = sum(len(ids) for ids in held.values())
+        if count:
+            raise Refusal(409, reviewlib.open_questions_words(count))
+
+    def take_verdict(self, service, request_path, request):
         body = self.read_object({"document", "verdict", "note"})
         position = self.position_in(request, body)
         word = body.get("verdict")
@@ -1087,6 +1106,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(400, "the note is text")
         if word == "changes" and not note.strip():
             raise Refusal(400, "a request for changes carries a note")
+        if word == "approved":
+            self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
             positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
@@ -1099,8 +1120,13 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(503, f"the review files could not be written ({error})")
         self.answer(200, {"type": "answered", "verdict": word, "documents": positions})
 
-    def take_done(self, request_path):
+    def take_done(self, service, request_path, request):
         self.read_object(set())
+        current = reviewlib.current_verdicts(request_path, request)
+        moved = reviewlib.moved_indexes(request_path, request)
+        self.refuse_open_questions(service, request_path, request,
+                                   [i for i in range(len(reviewlib.request_files(request)))
+                                    if i not in moved and current.get(i) != "approved"])
         try:
             positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:

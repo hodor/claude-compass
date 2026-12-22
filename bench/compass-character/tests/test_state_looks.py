@@ -59,8 +59,8 @@ def axes(look):
 
 # ----- the table and the looks name each other
 
-def test_the_table_has_46_states_and_77_events():
-    assert (len(STATES), len(EVENTS)) == (46, 77)
+def test_the_table_has_46_states_and_79_events():
+    assert (len(STATES), len(EVENTS)) == (46, 79)
 
 
 @pytest.mark.parametrize("look_id,item", ITEMS, ids=[i for i, _ in ITEMS])

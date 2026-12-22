@@ -39,6 +39,14 @@ while it works. A closed review whose human asked for changes says
 lists the same documents, then "Next version is ready" with a link to that
 review; the page polls its own address and moves there when it sees the change.
 
+A page whose questions (`data-answer-id` fieldsets) have no answer keeps Approve this
+document off, and keeps Finish review off while any document holds one. A line
+names the count ("Answer the N open questions first.") with a link to the first
+question; the page reports its open questions to the bar by `compass-questions`, and the
+link sends `compass-question-go` to the page. The service refuses an approval or a finish
+that arrives with an open question (409), so a stale page cannot bypass the rule. Needs
+changes stays available.
+
 A page also keeps one request to the service's `live` route open, naming itself
 with a random page id (`FOLLOW_SCRIPT`). The service tells a live page, in the
 answer to that request, the address of a review that opened for the same
@@ -113,6 +121,7 @@ CHANGES_LABEL = "Needs changes"
 ANSWER_HINT = "The review stays open: you can keep adding notes or change your answer."
 EDIT_LABEL = "Edit here"
 FINISH_LABEL = "Finish review"
+OPEN_GO_WORDS = "Go to the first"
 FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -273,6 +282,11 @@ button:disabled { opacity: .55; cursor: default; }
 .state[data-phase=sent][data-verdict=changes] { color: #f0b45a; background: #3a2a10; border-color: #b0771d; }
 .aside { flex-basis: 100%; margin: 0; color: #aab3c2; font-size: 13px; }
 .aside:empty { display: none; }
+.open-questions { flex-basis: 100%; margin: 0; padding: 8px 14px; border-radius: 8px; font-size: 15px;
+  color: #f0b45a; background: #3a2a10; border: 1px solid #b0771d; }
+.open-questions[hidden], .open-questions-all[hidden] { display: none; }
+.open-questions a, .open-questions-all a { color: inherit; font-weight: 600; }
+.finish .open-questions-all { margin: 0; color: #f0b45a; font-size: 12px; text-align: right; }
 button.edit-here { display: inline-flex; align-items: center; gap: 6px; }
 .editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #151a22;
   border-left: 1px solid #262e3a; }
@@ -679,9 +693,70 @@ BAR_SCRIPT = r"""
   function answerButton(i, verdict) {
     return panel(i).querySelector("[data-action=" + (verdict === "approved" ? "approve" : "changes") + "]");
   }
+  var openIds = {};
+  var heldByQuestions = false;
+  var wordsHolder = document.querySelector("[data-open-words]");
+  var openWords = wordsHolder ? wordsHolder.getAttribute("data-open-words") : "";
+  function openText(count) {
+    var words = openWords.replace("{n}", String(count));
+    return count === 1 ? words.replace("questions", "question") : words;
+  }
+  function hasOpen(i) { return (openIds[i] || []).length > 0; }
+  function totalOpen() {
+    return tabs.reduce(function (sum, tab) { return sum + (openIds[tab.getAttribute("data-document")] || []).length; }, 0);
+  }
+  function firstOpen() {
+    for (var k = 0; k < tabs.length; k++) {
+      var at = tabs[k].getAttribute("data-document");
+      if (hasOpen(at)) return { document: at, id: openIds[at][0] };
+    }
+    return null;
+  }
+  function drawOpenLine(line, count) {
+    if (!line) return;
+    line.hidden = closed || count === 0;
+    line.setAttribute("data-count", String(count));
+    var words = line.querySelector(".open-words");
+    if (words) words.textContent = count ? openText(count) : "";
+  }
+  function syncQuestions() {
+    var total = totalOpen();
+    tabs.forEach(function (tab) {
+      var at = tab.getAttribute("data-document");
+      var count = (openIds[at] || []).length;
+      drawOpenLine(panel(at).querySelector(".open-questions"), count);
+      if (!closed) {
+        var approve = answerButton(at, "approved");
+        if (count > 0) approve.disabled = true;
+        else if (approve.hasAttribute("disabled") && approve.getAttribute("data-held-by") === "questions") approve.disabled = false;
+        if (count > 0) approve.setAttribute("data-held-by", "questions"); else approve.removeAttribute("data-held-by");
+      }
+    });
+    drawOpenLine(document.querySelector(".open-questions-all"), total);
+    var first = firstOpen();
+    var link = document.querySelector(".open-questions-all [data-go]");
+    if (link && first) link.setAttribute("data-document", first.document);
+    if (!doneButton || closed) return;
+    if (total > 0) {
+      if (!doneButton.disabled) heldByQuestions = true;
+      doneButton.disabled = true;
+    } else if (heldByQuestions) {
+      doneButton.disabled = false;
+      heldByQuestions = false;
+    }
+  }
+  function goToQuestion(i) {
+    var at = openIds[i] && openIds[i].length ? i : (firstOpen() || {}).document;
+    if (at === undefined || !hasOpen(at)) return;
+    show(at);
+    var frame = panel(at).querySelector(".stage iframe");
+    if (frame && frame.contentWindow) frame.contentWindow.postMessage({ type: "compass-question-go", id: openIds[at][0] }, "*");
+  }
   function busy(i, on) {
     if (closed) return;
-    ["approved", "changes"].forEach(function (word) { answerButton(i, word).disabled = on; });
+    ["approved", "changes"].forEach(function (word) {
+      answerButton(i, word).disabled = on || (word === "approved" && hasOpen(i));
+    });
   }
   function markSent(i, verdict) {
     sent[i] = verdict;
@@ -779,6 +854,16 @@ BAR_SCRIPT = r"""
       if (from) moveTour(data);
       return;
     }
+    if (data && data.type === "compass-questions") {
+      Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
+        if (frame.contentWindow !== event.source || !Array.isArray(data.ids)) return;
+        var section = frame.closest ? frame.closest("[role=tabpanel]") : null;
+        if (!section) return;
+        openIds[section.getAttribute("data-document")] = data.ids.filter(function (id) { return typeof id === "string"; });
+        syncQuestions();
+      });
+      return;
+    }
     if (!data || data.type !== "compass-deck") return;
     Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
       if (frame.contentWindow !== event.source) return;
@@ -844,9 +929,12 @@ BAR_SCRIPT = r"""
     post("done", {}).then(function (result) {
       if (result.status === 200 || result.status === 410) { reviewClosed(); return; }
       doneButton.disabled = false;
-      doneNote.textContent = result.status === 409
+      var why = result.answer && typeof result.answer.error === "string" ? result.answer.error : "";
+      doneNote.textContent = result.status === 409 && /open question/.test(why) ? why
+        : result.status === 409
         ? "Compass is still working on your send. __FINISH_LABEL__ is ready when Compass is done."
         : "Not finished. Run compass review --serve.";
+      syncQuestions();
     }).catch(function () {
       doneButton.disabled = false;
       doneNote.textContent = "Not finished. Run compass review --serve.";
@@ -970,7 +1058,7 @@ BAR_SCRIPT = r"""
       var seen = readBanner(text);
       if (!seen) { pollAgain(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
-      if (tag && !/\bdisabled\b/.test(tag[0]) && doneButton.disabled && !closed) {
+      if (tag && !/\bdisabled\b/.test(tag[0]) && doneButton.disabled && !closed && totalOpen() === 0) {
         doneButton.disabled = false;
         doneNote.textContent = "";
       }
@@ -1278,6 +1366,20 @@ __PREVIEW_SCRIPT__
       }).draw(section);
     });
   }
+  Array.prototype.forEach.call(document.querySelectorAll("[data-go=first-question]"), function (link) {
+    link.addEventListener("click", function (event) {
+      if (event.preventDefault) event.preventDefault();
+      goToQuestion(link.getAttribute("data-document"));
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".open-questions[data-ids]"), function (line) {
+    var section = line.closest ? line.closest("[role=tabpanel]") : null;
+    var ids = [];
+    try { ids = JSON.parse(line.getAttribute("data-ids")) || []; } catch (e) { ids = []; }
+    if (section) openIds[section.getAttribute("data-document")] = ids;
+  });
+  heldByQuestions = totalOpen() > 0 && !!doneButton && doneButton.disabled &&
+    !(banner && (banner.getAttribute("data-state") === "working" || banner.getAttribute("data-state") === "preparing"));
   var typesElement = document.querySelector("[data-widget-types]");
   if (widgets && typesElement) typesElement.setAttribute("data-widget-types", widgets.types().join(" "));
   var startState = banner ? banner.getAttribute("data-state") : null;
@@ -1513,6 +1615,8 @@ def pair_documents(documents):
     which sits where the earlier of the two was listed. Every entry carries
     `position`, the 0-based position of the document its controls answer (the
     record's, for a pair; the answer covers the page too), `paired`, and
+    `open`, the ids of the questions of its page with no answer (the documents'
+    `open_questions`, joined for a pair), and
     `settled`: False for a pair whose halves hold different answers, so the
     shown verdict is not yet what a press would send. A pair
     is titled as its record, shows the page, and holds `approved` when both
@@ -1539,10 +1643,12 @@ def pair_documents(documents):
             halves = {documents[record]["verdict"], documents[page]["verdict"]}
             verdict = ("changes" if "changes" in halves else
                        "approved" if halves == {"approved"} else None)
+            held = list(documents[record].get("open_questions") or []) + list(documents[page].get("open_questions") or [])
             entries.append({**documents[record], "page": documents[page]["page"], "verdict": verdict,
-                            "position": record, "paired": True, "settled": halves == {verdict}})
+                            "position": record, "paired": True, "settled": halves == {verdict}, "open": held})
         else:
-            entries.append({**document, "position": at, "paired": False, "settled": True})
+            entries.append({**document, "position": at, "paired": False, "settled": True,
+                            "open": list(document.get("open_questions") or [])})
     return entries
 
 
@@ -1570,6 +1676,8 @@ def _panel(document, question, selected, finished):
     sent = VERDICT_WORDS[verdict] if verdict else ""
     held = {word: held_mark if verdict == word else "" for word in VERDICT_WORDS}
     off = " disabled" if finished else ""
+    asked = [] if finished else list(document.get("open") or [])
+    approve_off = " disabled" if finished or asked else ""
     return (
         f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
         f'data-document="{position}"{"" if selected else " hidden"}>{stage}'
@@ -1577,7 +1685,7 @@ def _panel(document, question, selected, finished):
         f'<textarea rows="1" placeholder="What should change" data-document="{position}"{off}></textarea></label>'
         f'<div class="answer">'
         f'<button type="button" class="icon-only" data-action="approve" data-document="{position}" '
-        f'aria-label="{APPROVE_LABEL}" title="{APPROVE_LABEL}. {ANSWER_HINT}"{off}{held["approved"]}>{icon_svg("thumbs-up.svg")}</button>'
+        f'aria-label="{APPROVE_LABEL}" title="{APPROVE_LABEL}. {ANSWER_HINT}"{approve_off}{held["approved"]}>{icon_svg("thumbs-up.svg")}</button>'
         f'<button type="button" class="icon-only" data-action="changes" data-document="{position}" '
         f'aria-label="{CHANGES_LABEL}" title="{CHANGES_LABEL}. {ANSWER_HINT}"{off}{held["changes"]}>{icon_svg("pencil-line.svg")}</button>'
         f'</div>'
@@ -1586,6 +1694,7 @@ def _panel(document, question, selected, finished):
         f'<button type="button" class="edit-here" data-action="edit" data-document="{position}" '
         f'title="Show the record\'s Markdown here and edit it"{off}>{icon_svg("pencil-line.svg")}{EDIT_LABEL}</button>'
         f'<p class="state" role="status" aria-live="polite"{marked}>{html.escape(sent)}</p>'
+        f'{_open_line(asked, "open-questions", position)}'
         f'<p class="aside" role="status"></p>'
         f'</div>'
         f'<div class="editor" hidden data-document="{position}">'
@@ -1602,6 +1711,16 @@ def _panel(document, question, selected, finished):
         f'<button type="button" data-action="close-record" data-document="{position}">Close</button>'
         f'<p class="editor-state" role="status" aria-live="polite"></p>'
         f'</div></div></section>')
+
+
+def _open_line(ids, name, position):
+    """The line that names how many questions are open, with a link to the first;
+    hidden and empty when none is. `ids` holds the open question ids."""
+    count = len(ids)
+    words = reviewlib.open_questions_words(count) if count else ""
+    return (f'<p class="{name}" role="status" data-count="{count}" data-ids="{html.escape(json.dumps(ids), quote=True)}"'
+            f'{"" if count else " hidden"}><span class="open-words">{html.escape(words)}</span> '
+            f'<a href="#" data-go="first-question" data-document="{position}">{OPEN_GO_WORDS}</a></p>')
 
 
 def _activity_words(activity):
@@ -1679,14 +1798,15 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
     panels = "".join(_panel(d, ask, i == 0, finished) for i, d in enumerate(entries))
-    off = " disabled" if finished or working else ""
+    asked = [] if finished else [(d["position"], i) for d in entries for i in d.get("open") or []]
+    off = " disabled" if finished or working or asked else ""
     note = (f'<p class="finished" role="status">{html.escape(STATE_WORDS["closed"])}</p>' if finished else
             '<p class="done-note" role="status">Compass is working on your send.</p>' if working else
             '<p class="done-note" role="status"></p>')
     tip = FINISH_LABEL if finished else f"{FINISH_LABEL}. {FINISH_HINT}"
-    done = (f'<div class="finish"><button type="button" class="icon-only" data-action="done" '
+    done = (f'<div class="finish" data-open-words="{html.escape(reviewlib.open_questions_words("{n}"), quote=True)}"><button type="button" class="icon-only" data-action="done" '
             f'aria-label="{FINISH_LABEL}" title="{tip}"{off}>{icon_svg("square-check.svg")}</button>'
-            f'{note}</div>')
+            f'{_open_line([i for _, i in asked], "open-questions-all", asked[0][0] if asked else 0)}{note}</div>')
     marked = " data-finished" if finished else ""
     state, words, url = _state_line(finished, working, activity, following, answer)
     if url:

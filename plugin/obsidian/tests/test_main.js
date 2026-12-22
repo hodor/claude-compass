@@ -11249,3 +11249,51 @@ test("page adversarial: the finished hold never drops a review that is open agai
     assert.ok(plugin.pending.has("2"), "the newer review stays");
   });
 });
+
+// ---- questions with no answer hold Approve ----
+
+const PG_ASKED = PG_DECK.replace("</body>",
+  '<fieldset class="answer" data-answer-id="q1" data-about="first"><input type="radio" name="a-q1" value="yes"></fieldset>' +
+  '<fieldset class="answer" data-answer-id="q2" data-about="second"><input type="radio" name="a-q2" value="yes"></fieldset></body>');
+const pgRowButton = (app, i, kind) => cardFor(app, "1").querySelectorAll(".compass-review-row")[i].querySelector(`.compass-review-row-${kind}`);
+const pgOpenLine = (app) => cardFor(app, "1").querySelector(".compass-review-open");
+const pgOpenText = (app) => pgOpenLine(app).children.map((c) => c.text).join("");
+const pgAnswered = (id) => ({ [id]: { choice: "yes", text: "", about: "x", at: pgAt(1) } });
+
+// Adversarial where: a page with an unanswered question can be approved from its row, the count is
+// not read from the notes file on load, or the line that names the open questions is missing.
+test("page questions: a question with no stored answer holds the row's Approve and the line names the count", async () => {
+  const first = await pgOpen(pgSeed(pgBody([pgNote("n1")], { answers: pgAnswered("q1") })), { page: PG_ASKED });
+  assert.equal(pgRowButton(first.app, 1, "approved").disabled, true, "one question is still open");
+  assert.equal(pgRowButton(first.app, 0, "approved").disabled, false, "the record has none");
+  assert.equal(pgRowButton(first.app, 1, "changes").disabled, false, "Needs changes stays available");
+  assert.equal(pgOpenText(first.app).startsWith("Answer the 1 open question first."), true, pgOpenText(first.app));
+  const both = await pgOpen({}, { page: PG_ASKED });
+  assert.equal(pgRowButton(both.app, 1, "approved").disabled, true);
+  assert.equal(pgOpenText(both.app).startsWith("Answer the 2 open questions first."), true);
+});
+
+// Adversarial where: the page answers its last question and Approve stays off, or a question
+// reopened by the page does not hold it again.
+test("page questions: the page's report of its open questions turns Approve on and off", async () => {
+  const r = await pgOpen({}, { page: PG_ASKED });
+  await pgFromFrame(r.frame, { type: "questions", total: 2, open: 0, ids: [], first: null });
+  assert.equal(pgRowButton(r.app, 1, "approved").disabled, false);
+  assert.equal(pgOpenText(r.app), "");
+  await pgFromFrame(r.frame, { type: "questions", total: 2, open: 1, ids: ["q2"], first: "q2" });
+  assert.equal(pgRowButton(r.app, 1, "approved").disabled, true);
+  assert.equal(pgOpenText(r.app).startsWith("Answer the 1 open question first."), true);
+  await pgFromFrame(r.frame, { type: "questions", total: 2, open: "x", ids: "q1" });
+  assert.equal(pgRowButton(r.app, 1, "approved").disabled, true, "a report that is not a list changes nothing");
+});
+
+// Adversarial where: Approve all approves the page whose question is open.
+test("page questions: Approve all leaves a row with an open question out", async () => {
+  const r = await pgOpen({}, { page: PG_ASKED });
+  await click(button(cardFor(r.app, "1"), "Approve all"));
+  await sleep();
+  const files = answerFilesOf(r.app);
+  const sent = files.map((f) => JSON.parse(r.app.store.get(f)));
+  const approved = sent.flatMap((s) => (s.files || []).map((e) => e.file));
+  assert.deepEqual(approved, [PG_REC]);
+});

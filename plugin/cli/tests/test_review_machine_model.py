@@ -73,6 +73,8 @@ RIVAL_ANSWER = ("answer files record no surface, so a write that replaces anothe
 SEND_ACCEPTED_AGAIN = "`write_send` saves a send while another is outstanding, and while the review has ended"
 NOTE_ACCEPTED_ENDED = "`save_page_notes` writes notes into a review that ended"
 VERDICT_ACCEPTED_WORKING = "`answer_document` writes an answer while a send is under way"
+OPEN_QUESTIONS_AT_THE_SERVICE = ("the service's verdict and done routes refuse while a page holds a question with no "
+                                 "answer; `answer_document` and `finish` read no page")
 
 TRANSITION_GAPS = {
     ("close_command", "requested"): CLOSE_NEEDS_ANSWERS,
@@ -113,6 +115,12 @@ TRANSITION_GAPS = {
     ("answer_refused_working", "approved"): VERDICT_WHILE_WORKING,
     ("answer_refused_working", "changes"): VERDICT_WHILE_WORKING,
     ("next_opened", "next_ready"): NEXT_VERSION_OPENED_BY_THE_PAGE,
+    ("approve_refused_open_questions", "unanswered"): OPEN_QUESTIONS_AT_THE_SERVICE,
+    ("approve_refused_open_questions", "changes"): OPEN_QUESTIONS_AT_THE_SERVICE,
+    ("finish_refused_open_questions", "requested"): OPEN_QUESTIONS_AT_THE_SERVICE,
+    ("finish_refused_open_questions", "open"): OPEN_QUESTIONS_AT_THE_SERVICE,
+    ("finish_refused_open_questions", "part_answered"): OPEN_QUESTIONS_AT_THE_SERVICE,
+    ("finish_refused_open_questions", "all_answered"): OPEN_QUESTIONS_AT_THE_SERVICE,
 }
 TRANSITION_GAPS.update({
     (event["id"], source): LIVE_PART_REASONS[event["part"]]

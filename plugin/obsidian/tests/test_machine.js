@@ -79,6 +79,22 @@ describe("machine.js: the table in the file", () => {
     assert.ok(M.events.some((e) => e.id === "finish_refused_working"), "Finish refused while Compass works");
   });
 
+  it("refuses Approve and Finish review while questions are open, with the plain words", () => {
+    const approve = M.events.find((e) => e.id === "approve_refused_open_questions");
+    const finish = M.events.find((e) => e.id === "finish_refused_open_questions");
+    assert.ok(approve && finish, "an event for each refused press");
+    assert.equal(approve.kind, "refusal");
+    assert.equal(finish.kind, "refusal");
+    assert.equal(approve.part, "verdict");
+    assert.equal(finish.part, "lifecycle");
+    assert.equal(approve.to, "=");
+    assert.equal(finish.to, "=");
+    assert.deepEqual(approve.from, ["unanswered", "changes"], "Needs changes stays open to the person");
+    assert.equal(approve.message, "Answer the {n} open questions first.");
+    assert.ok(M.looks[approve.look] && M.looks[finish.look], "each event has a look");
+    assert.deepEqual(machine.problems(M), []);
+  });
+
   it("ties each reproduced fault and write path to a state or event through found_in", () => {
     const named = (run) => [...M.states.map(keyOf), ...M.events.map((e) => `event ${e.id}`)].filter((key) => {
       const item = key.startsWith("event ") ? M.events.find((e) => `event ${e.id}` === key) : stateOf(key);

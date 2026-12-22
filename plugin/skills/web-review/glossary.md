@@ -43,6 +43,7 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **Approve this document** - looks: a button in the review bar that says this document is right as it stands; say: the approve button
 - **Needs changes** - looks: a button in the review bar that says the document must change, and sends his notes with it; say: the changes button
 - **Finish review** - looks: a button in the review bar that closes the whole review once he has answered every document; say: the finish button for the review
+- **open questions line** - looks: an amber line in the review bar that says "Answer the N open questions first." with a link, "Go to the first", that brings the first unanswered question into view; it shows while any question on a page has no answer, and then the approve button of that document and the finish button are off; say: the line that counts your open questions
 
 ## Names that cards show
 

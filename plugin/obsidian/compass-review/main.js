@@ -2024,6 +2024,23 @@ function pageAnswerFields(pageText) {
   return fields;
 }
 
+// Whether a stored answer holds a choice or a text.
+function answerGiven(answer) {
+  if (!isPlain(answer)) return false;
+  return (typeof answer.choice === "string" && answer.choice.trim() !== "" && answer.choice !== "-") ||
+    (typeof answer.text === "string" && answer.text.trim() !== "");
+}
+
+// The ids of the questions of a page that `answers` (a notes file's `answers`) leaves without an answer, in page order.
+function openQuestionIds(fields, answers) {
+  const held = isPlain(answers) ? answers : {};
+  return [...fields.keys()].filter((id) => !answerGiven(held[id]));
+}
+
+function openQuestionWords(count) {
+  return count === 1 ? "Answer the 1 open question first." : `Answer the ${count} open questions first.`;
+}
+
 function parseObject(text) {
   try {
     const body = JSON.parse(text);
@@ -3365,6 +3382,7 @@ class CompassReview extends Plugin {
       }
       sends = await this.lastSendNumber(rec.entry);
     }
+    rec.openIds = openQuestionIds(rec.answerFields, saved.answers);
     return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound, document: rec.i });
   }
 
@@ -3601,6 +3619,12 @@ class CompassReview extends Plugin {
           if (waiting) return;
           this.releaseHold(rec.entry).catch((e) => console.warn("[compass-review] ending a review's hold failed", e));
         }
+        return;
+      }
+      if (data.type === "questions") {
+        if (!Array.isArray(data.ids) || !data.ids.every((id) => typeof id === "string")) return;
+        rec.openIds = data.ids.slice();
+        this.refreshCard(rec.entry);
         return;
       }
       if (data.type === "tour-hand") {
@@ -4249,6 +4273,7 @@ class CompassReview extends Plugin {
     parts.answered = card.createDiv({ cls: "compass-review-fine compass-review-answered" });
     const foot = card.createDiv({ cls: "compass-review-foot" });
     parts.summary = foot.createDiv({ cls: "compass-review-fine compass-review-summary" });
+    parts.openLine = foot.createDiv({ cls: "compass-review-fine compass-review-open" });
     const actions = foot.createDiv({ cls: "compass-review-actions" });
     if (several) {
       parts.approveAll = actions.createEl("button", { cls: "compass-review-approve-all", text: "Approve all" });
@@ -4316,13 +4341,37 @@ class CompassReview extends Plugin {
     return false;
   }
 
+  // The ids of the questions of the page `file` that have no answer: what the
+  // page last reported, else what its notes file held when the card was drawn.
+  openIdsOf(entry, file) {
+    const rec = entry.pages && entry.pages.get(file);
+    if (rec && Array.isArray(rec.openIds)) return rec.openIds;
+    return (entry.openIds && entry.openIds.get(file)) || [];
+  }
+
+  // Reads each page of a review once and keeps the ids of its questions with no
+  // answer, for the pages the walk has not opened.
+  async readOpenQuestions(entry) {
+    const adapter = this.app.vault.adapter;
+    entry.openIds = new Map();
+    for (let i = 0; i < entry.files.length; i++) {
+      const file = entry.files[i].file;
+      if (!isPagePath(file)) continue;
+      const fields = pageAnswerFields(await adapter.read(file));
+      const text = await this.readNotesText(notesPathFor(entry.path, i));
+      const body = text === null ? null : parseObject(text);
+      entry.openIds.set(file, openQuestionIds(fields, body ? body.answers : null));
+    }
+    this.refreshCard(entry);
+  }
+
   // The positions Approve all approves: the rows not yet sent that carry no
-  // writing. A row with writing is the human's answer in progress and stays open.
+  // writing and no open question. A row with writing is the human's answer in progress and stays open.
   approvableRows(entry) {
     const rows = [];
     entry.files.forEach((f, i) => {
       const state = entry.states.get(f.file);
-      if (!state.sent && !state.moved && !this.fileHasWriting(entry, f.file)) rows.push(i);
+      if (!state.sent && !state.moved && !this.fileHasWriting(entry, f.file) && this.openIdsOf(entry, f.file).length === 0) rows.push(i);
     });
     return rows;
   }
@@ -4379,6 +4428,10 @@ class CompassReview extends Plugin {
     if (!parts || parts.rows.length !== entry.files.length) return;
     const n = entry.files.length;
     const current = entry.files[entry.index];
+    if (!entry.openIds) {
+      entry.openIds = new Map();
+      this.readOpenQuestions(entry).catch((e) => console.warn("[compass-review] the questions of a review could not be read", e));
+    }
     parts.question.setText(this.questionOf(entry));
     this.syncPage(entry, card);
     parts.pos.setText(`File ${entry.index + 1} of ${n}`);
@@ -4412,12 +4465,13 @@ class CompassReview extends Plugin {
         }
         const stands = (verdict) => state.sent && state.verdict === verdict;
         const noFeedback = !this.fileHasFeedback(entry, f.file);
-        choice.approved.disabled = settled || stands("approved");
+        const asked = this.openIdsOf(entry, f.file).length;
+        choice.approved.disabled = settled || stands("approved") || asked > 0;
         choice.changes.disabled = settled || stands("changes");
         choice.changes.title = choice.changes.disabled ? "" : noFeedback ? "Asks for a note on this file first" : "";
         // `data-needs-note`: a click asks for a note instead of sending.
         choice.changes.dataset.needsNote = String(!choice.changes.disabled && noFeedback);
-        choice.approved.title = state.sent && !choice.approved.disabled ? "Changes the verdict you sent to approved" : "";
+        choice.approved.title = asked > 0 ? openQuestionWords(asked) : state.sent && !choice.approved.disabled ? "Changes the verdict you sent to approved" : "";
         if (state.sent && !choice.changes.disabled && !noFeedback) choice.changes.title = "Changes the verdict you sent to needs changes";
       }
       if (rowNote) {
@@ -4440,6 +4494,7 @@ class CompassReview extends Plugin {
     let line = `${read} of ${n} files read, ${plural(this.noteCount(entry), "note")}`;
     if (outside) line += `, ${plural(outside, "note")} on files outside the review`;
     parts.summary.setText(line);
+    this.showOpenQuestions(entry, parts);
 
     parts.feedback.empty();
     const items = this.feedbackItems(entry);
@@ -4453,7 +4508,9 @@ class CompassReview extends Plugin {
       const only = entry.states.get(file);
       const stands = (verdict) => only.sent && only.verdict === verdict;
       const elsewhere = only.sent && this.heldElsewhere(entry, file);
-      parts.approve.disabled = elsewhere || stands("approved");
+      const askedHere = this.openIdsOf(entry, file).length;
+      parts.approve.disabled = elsewhere || stands("approved") || askedHere > 0;
+      parts.approve.title = askedHere > 0 ? openQuestionWords(askedHere) : "";
       parts.changes.disabled = elsewhere || stands("changes");
       parts.changes.title = !parts.changes.disabled && !this.hasFeedback(entry) ? "Asks for a note first" : "";
       parts.changes.dataset.needsNote = String(!parts.changes.disabled && !this.hasFeedback(entry));
@@ -4473,6 +4530,31 @@ class CompassReview extends Plugin {
       answered ? `Answered: ${this.questionOf(entry)}, ${approvedCount} approved, ${entry.files.length - approvedCount} needs changes` : ""
     );
     parts.toggle.setText(entry.expanded === true ? "Collapse" : "Change");
+  }
+
+  // The line that names how many questions of the review's pages have no answer, with a
+  // link that walks to the first page that holds one and brings its question into view.
+  showOpenQuestions(entry, parts) {
+    let count = 0;
+    let first = null;
+    entry.files.forEach((f, i) => {
+      const ids = isPagePath(f.file) ? this.openIdsOf(entry, f.file) : [];
+      count += ids.length;
+      if (first === null && ids.length) first = { index: i, id: ids[0] };
+    });
+    parts.openLine.empty();
+    if (!count) return;
+    parts.openLine.createSpan({ text: openQuestionWords(count) });
+    const go = parts.openLine.createEl("a", { text: " Go to the first", href: "#" });
+    go.onclick = (event) => {
+      if (event && event.preventDefault) event.preventDefault();
+      this.visit(entry, first.index)
+        .then(() => {
+          const rec = entry.pages && entry.pages.get(entry.files[first.index].file);
+          if (rec) this.post(rec, { type: "question-go", id: first.id });
+        })
+        .catch((e) => this.fail("open file", e));
+    };
   }
 
   // Asks for the note a Needs changes click on `file` lacks: nothing is sent,
@@ -5269,6 +5351,7 @@ class CompassReview extends Plugin {
       return this.reviseRow(entry, 0, verdict);
     }
     if (verdict === "changes" && !this.hasFeedback(entry)) return;
+    if (verdict === "approved" && entry.files.some((f) => this.openIdsOf(entry, f.file).length > 0)) return;
     entry.sending = true;
     try {
       await this.reviewWrite(`answer:${entry.path}`, () => this.sendVerdict(entry, verdict));
@@ -5291,6 +5374,7 @@ class CompassReview extends Plugin {
       .sort((a, b) => a - b);
     if (open.length === 0) return;
     if (verdict === "changes" && !open.every((i) => this.fileHasFeedback(entry, entry.files[i].file))) return;
+    if (verdict === "approved" && open.some((i) => this.openIdsOf(entry, entry.files[i].file).length > 0)) return;
     entry.sending = true;
     try {
       await this.reviewWrite(`answer:${entry.path}`, () => this.writeRows(entry, open, verdict));

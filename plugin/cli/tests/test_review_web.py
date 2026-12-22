@@ -210,6 +210,16 @@ class WebProject(NotesProject):
     def secret(self):
         return json.loads(self.serve_json.read_text(encoding="utf-8"))["secret"]
 
+    def answer_questions(self, request):
+        """Answer every question of the pages `request` lists, so a test of
+        approval meets no open question."""
+        path = reviewlib.review_dir(self.vault) / f"{request['id']}.request.json"
+        located = reviewlib.locate(self.vault, request)
+        for index, (rel, page) in enumerate(located[1]):
+            if rel.lower().endswith(".html"):
+                for answer_id, about in reviewlib.page_answers(page.read_text(encoding="utf-8")):
+                    reviewlib.save_answer(path, index, answer_id, "yes", "", about)
+
     def start(self, *docs, title=TITLE):
         """A web review of `docs` (a service runs first); the request."""
         if self.service is None:
@@ -513,7 +523,7 @@ class Verdicts(WebProject):
         """Adversarial where: answering the record leaves its page open (or the
         reverse), the page answer is written for one position only, or the second
         position takes a second answer."""
-        self.start(self.doc, self.page)
+        self.answer_questions(self.start(self.doc, self.page))
         self.assertEqual(self.verdict(1, "approved"), 200)
         self.assertEqual(self.review_files(), [f"{self.rid}.verdict.json"])
         body = self.read("verdict.json")
