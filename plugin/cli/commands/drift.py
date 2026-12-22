@@ -27,7 +27,9 @@ a rewrite always writes its report.
 `--hook` is the session-start entry. It reads the newest log row and, when that
 row's HEAD is not the current HEAD, takes `.compass/tmp/drift.lock` (created
 exclusively, stale after ten minutes) and starts a detached `compass drift`,
-then returns at once. The detached run removes the lock when it ends. A hook
+then returns at once. The detached run is a `compass drift --apply`, so the
+rewrites git proves are made after each new report, and it removes the lock when
+it ends. A hook
 prints nothing and exits 0 whatever it finds, so it never fails a session start.
 
 `--apply` first rewrites what the scans prove (`driftlib.apply_fixes`: a
@@ -66,8 +68,8 @@ the report to stdout only. --apply first rewrites the references and index
 descriptions that git proves stale, listing each old and new text under
 "Applied" in the report; a citing file with uncommitted changes is skipped.
 A run whose findings equal the latest report's writes no new report. --hook,
-run at session start, starts a detached scan when HEAD moved since the last
-log row and always exits 0.
+run at session start, starts a detached `--apply` scan when HEAD moved since
+the last log row and always exits 0.
 Exit 1 only when git or the vault is unavailable.
 """
 
@@ -423,10 +425,10 @@ def _release_lock(path, token=None):
 
 
 def _spawn_scan(project, lock, token):
-    """Start a detached `compass drift` for `project`; it removes `lock` when
+    """Start a detached `compass drift --apply` for `project`; it removes `lock` when
     it ends, provided the lock still holds `token`. False when the process
     could not be started."""
-    argv = [sys.executable, str(COMPASS_SCRIPT), "drift"]
+    argv = [sys.executable, str(COMPASS_SCRIPT), "drift", "--apply"]
     kwargs = {
         "cwd": project,
         "env": {**os.environ, "CLAUDE_PROJECT_DIR": project, LOCK_ENV: lock,
