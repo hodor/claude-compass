@@ -150,7 +150,7 @@
     {"id": "stale_done_ignored", "part": "send", "from": ["saved_waiting", "saved_unheard"], "to": "=", "by": "files", "when": "a done status of an earlier round is held while the new send is untaken", "kind": "keeps", "look": "event_send_stale_done_ignored", "message": "The earlier round's finish was ignored for your new send.", "found_in": ["run-1"]},
     {"id": "agent_stopped", "part": "send", "from": ["idle", "taken", "working"], "to": "stopped", "by": "files", "when": "the turn of the owning session ends with the work unfinished, or with no turn record a working status goes stall_seconds with no progress and no waiting command", "kind": "change", "look": "event_send_agent_stopped", "message": "Compass stopped without finishing.", "found_in": ["run-1"]},
     {"id": "agent_hands_off", "part": "send", "from": ["idle", "taken", "working", "stopped"], "to": "handed_off", "by": "files", "when": "after a changes answer the same session asks for another review that waits on the human and no newer review lists these documents", "kind": "change", "look": "event_send_agent_hands_off", "message": "Compass put this off until you answer another review.", "found_in": ["fault-stuck-working"]},
-  {"id": "agent_returns", "part": "send", "from": ["stopped", "handed_off"], "to": "working", "by": "files", "when": "a turn of the owning session runs again, or a working status is written", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
+  {"id": "agent_returns", "part": "send", "from": ["stopped", "handed_off"], "to": "working", "by": "files", "when": "a turn of the owning session runs again, or a working status is written, once no other review is waited on", "kind": "change", "look": "event_send_agent_returns", "message": "Compass came back to your notes.", "found_in": ["decision-3"]},
     {"id": "tour_starts", "part": "send", "from": ["done"], "to": "touring", "by": "page", "when": "a tour of the changes is stored and not yet seen", "kind": "change", "look": "event_send_tour_starts", "message": "The tour of changes starts.", "found_in": ["research-8"]},
     {"id": "tour_ends", "part": "send", "from": ["touring"], "to": "done", "by": "page", "when": "the tour is ended or finished", "kind": "change", "look": "event_send_tour_ends", "message": "The tour of changes ended.", "found_in": ["research-8"]},
     {"id": "send_stranded", "part": "send", "from": ["saved_waiting", "saved_unheard", "taken", "working", "stopped", "handed_off"], "to": "stranded", "by": "files", "when": "the review is withdrawn or replaced while the send is outstanding", "kind": "change", "look": "event_send_send_stranded", "message": "The review ended with your send unanswered.", "found_in": ["run-1", "run-2"]},
@@ -382,14 +382,16 @@
   function judgeFacts(facts, m = MACHINE) {
     const { now, status, turn } = facts;
     if (facts.followed || (!facts.newest_send && !facts.answers)) return [null, null];
-    if (facts.handoff) return ["handed_off", RECHECK_SECONDS];
     const running = !!turn && turn.running && now - turn.at < m.turn_quiet_seconds;
-    if (facts.newest_send > facts.taken_send || facts.answers > facts.taken_answers) {
+    const pending = facts.newest_send > facts.taken_send || facts.answers > facts.taken_answers;
+    if (!pending && status && status.state === "done" && covers(status, facts)) return [null, null];
+    if (facts.handoff) return ["handed_off", RECHECK_SECONDS];
+    if (pending) {
       if (!turn || facts.waiter) return [null, turn ? RECHECK_SECONDS : null];
       if (turn.gone) return ["session_gone", null];
       return running ? [null, RECHECK_SECONDS] : ["unheard", null];
     }
-    if (status && status.state === "done" && covers(status, facts)) return [null, null];
+    if (facts.settled) return [(facts.answer_taken_at || 0) >= (facts.send_taken_at || 0) ? "rest" : "done", null];
     const taken = [facts.send_taken_at, facts.answer_taken_at].filter((t) => t !== null);
     const takenAt = taken.length ? Math.max(...taken) : null;
     if (!turn) {

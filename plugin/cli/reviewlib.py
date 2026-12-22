@@ -2187,6 +2187,7 @@ def review_facts(request_path, request, now=None, held=None):
         "answer_taken_at": _newest_marker(answers),
         "open_notes": False,
         "followed": False,
+        "settled": False,
         "handoff": False,
         "waiter": False,
         "turn": None,
@@ -2202,6 +2203,10 @@ def review_facts(request_path, request, now=None, held=None):
     facts["open_notes"] = any(is_open_note(note) for _, path in notes_files(request_path)
                               for note in (read_notes(path) or {}).get("notes", []))
     facts["waiter"] = has_live_waiter(request_path)
+    mark = read_json(settled_path(request_path))
+    facts["settled"] = bool(mark) and all(
+        type(mark.get(name)) is int and mark[name] >= facts[field]
+        for name, field in (("send", "taken_send"), ("answers", "taken_answers")))
     if facts["verdict"] == "changes":
         found = handoff_of(request_path, request, facts["answered_at"])
         facts["handoff"] = found is not None
@@ -2223,17 +2228,20 @@ def judge(facts):
     now, status, turn = facts["now"], facts["status"], facts["turn"]
     if facts["followed"] or (not facts["newest_send"] and not facts["answers"]):
         return None, None
+    running = bool(turn) and turn["running"] and now - turn["at"] < TURN_QUIET_SECONDS
+    pending = facts["newest_send"] > facts["taken_send"] or facts["answers"] > facts["taken_answers"]
+    if not pending and status and status["state"] == "done" and _covers(status, facts):
+        return None, None
     if facts["handoff"]:
         return "handed_off", RECHECK_SECONDS
-    running = bool(turn) and turn["running"] and now - turn["at"] < TURN_QUIET_SECONDS
-    if facts["newest_send"] > facts["taken_send"] or facts["answers"] > facts["taken_answers"]:
+    if pending:
         if not turn or facts["waiter"]:
             return None, RECHECK_SECONDS if turn else None
         if turn["gone"]:
             return "session_gone", None
         return (None, RECHECK_SECONDS) if running else ("unheard", None)
-    if status and status["state"] == "done" and _covers(status, facts):
-        return None, None
+    if facts["settled"]:
+        return ("rest" if (facts["answer_taken_at"] or 0) >= (facts["send_taken_at"] or 0) else "done"), None
     taken = [t for t in (facts["send_taken_at"], facts["answer_taken_at"]) if t is not None]
     taken_at = max(taken, default=None)
     if not turn:
@@ -2257,6 +2265,25 @@ def judge(facts):
     if (facts["answer_taken_at"] or 0) >= (facts["send_taken_at"] or 0):
         return ("stopped" if facts["verdict"] == "changes" else "rest"), None
     return ("stopped" if facts["open_notes"] else "done"), None
+
+
+def settled_path(request_path):
+    """The `<id>.settled` file beside a request: the newest send and the count of
+    answers that a turn of the owning session finished."""
+    name = Path(request_path).name.replace(".request.json", ".settled")
+    return Path(request_path).with_name(name)
+
+
+def settle(directory, session):
+    """Mark, for each open review of `session`, what the turn that just ended
+    finished: a round whose notes all have an answer, or an approval. A later
+    turn of the session reads that review as finished."""
+    for path, request in reviews_of(directory, session):
+        facts = review_facts(path, request)[0]
+        if judge(facts)[0] in ("done", "rest"):
+            with contextlib.suppress(OSError):
+                _write_atomic(settled_path(path), json.dumps(
+                    {"send": facts["taken_send"], "answers": facts["taken_answers"]}).encode("ascii"))
 
 
 def _covers(status, facts):
@@ -3155,7 +3182,7 @@ def load_machine(path=None):
 
 # The states of the parts a review's files hold, as the table of `machine.js` names them.
 ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
-WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")
+WORKING_SENDS = ("saved_waiting", "taken", "working", "stranded")
 OPEN_ROUND_SENDS = ("taken", "working")
 FILE_PARTS = ("lifecycle", "send", "answer", "verdict", "next")
 LIVE_PARTS = ("agent", "connection", "page", "tab")
@@ -3658,8 +3685,11 @@ def send_round_open(request_path):
     `OPEN_ROUND_SENDS`, a waiter has handed a send on and no notes file of the
     review reports `done` since the newest one handed on. In a round the review's
     documents are open to a subagent; a new taken send opens the next round."""
-    lifecycle = review_state(request_path, only=("lifecycle",), exact=False)["parts"]["lifecycle"]
-    return _round_state(Path(request_path), lifecycle) in OPEN_ROUND_SENDS
+    parts = review_state(request_path, only=("lifecycle", "send"), exact=False)["parts"]
+    send = parts["send"]
+    if send in ("stopped", "handed_off"):
+        send = _round_state(Path(request_path), parts["lifecycle"])
+    return send in OPEN_ROUND_SENDS
 
 
 def install(compass_vault, shipped_root=None, automatic=False, notable_only=False):

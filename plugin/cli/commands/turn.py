@@ -71,6 +71,8 @@ def _record(directory, session, event):
         said = event.get("last_assistant_message")
         last = " ".join(said.split())[: reviewlib.LAST_WORDS_CHARS] if isinstance(said, str) else ""
     reviewlib.write_turn(directory, session, state, pid=proctree.ancestor_pid("claude"), last=last)
+    if name == "Stop" and state == "ended":
+        reviewlib.settle(directory, session)
     if name == "UserPromptSubmit":
         reviewlib.adopt_orphans(directory, session)
         lines = [_take_line(path, request) for path, request in reviewlib.reviews_of(directory, session)

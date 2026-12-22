@@ -55,10 +55,6 @@ LIVE_PART_REASONS = {
 }
 SENDING = "the press and the state `sending` live in the page and the service until the send is saved; no file shows them"
 SEND_REFUSED = "the state `refused` lives in the page; no file shows a send that failed or a repeat of one"
-SAVED_UNHEARD = ("a waiting command leaves no file, so no review file tells a send nobody listens for from one a "
-                 "waiting command is about to take")
-SEND_STOPPED = ("the status of an agent whose session ended is not recorded, so no file tells a gone agent from one "
-                "that is still working")
 TOURING = "the state `touring` is page memory; no file records a tour that is stored and not yet seen"
 NEXT_VERSION_OPENED_BY_THE_PAGE = "moving to the next version is a page action that no review file records"
 CLOSE_NEEDS_ANSWERS = ("`reviewlib.close` writes the closed mark only once every document is answered and otherwise "
@@ -87,23 +83,12 @@ TRANSITION_GAPS = {
     ("send_pressed", "done"): SENDING,
     ("send_pressed", "touring"): TOURING,
     ("send_pressed", "refused"): SEND_REFUSED,
-    ("send_pressed", "stopped"): SEND_STOPPED,
-    ("save_without_listener", "sending"): SAVED_UNHEARD,
+    ("send_pressed", "stopped"): SENDING,
+    ("send_pressed", "handed_off"): SENDING,
     ("send_failed", "sending"): SEND_REFUSED,
     ("reload_during_send", "sending"): SEND_REFUSED,
     ("repeat_send_kept_once", "refused"): SEND_REFUSED,
     ("send_back_on", "refused"): SEND_REFUSED,
-    ("listener_lost", "saved_waiting"): SAVED_UNHEARD,
-    ("waiter_takes_send", "saved_unheard"): SAVED_UNHEARD,
-    ("stale_done_ignored", "saved_unheard"): SAVED_UNHEARD,
-    ("send_stranded", "saved_unheard"): SAVED_UNHEARD,
-    ("reload_keeps_send", "saved_unheard"): SAVED_UNHEARD,
-    ("agent_done", "stopped"): SEND_STOPPED,
-    ("agent_stopped", "taken"): SEND_STOPPED,
-    ("agent_stopped", "working"): SEND_STOPPED,
-    ("agent_returns", "stopped"): SEND_STOPPED,
-    ("send_stranded", "stopped"): SEND_STOPPED,
-    ("reload_keeps_send", "stopped"): SEND_STOPPED,
     ("tour_starts", "done"): TOURING,
     ("tour_ends", "touring"): TOURING,
     ("send_refused_nothing", "idle"): SEND_WITHOUT_NOTES,
@@ -140,9 +125,9 @@ REFUSAL_GAPS = {
     ("send", "sending", "approve"): SENDING,
     ("send", "sending", "changes"): SENDING,
     ("send", "sending", "finish"): SENDING,
-    ("send", "saved_unheard", "send"): SAVED_UNHEARD,
-    ("send", "saved_unheard", "approve"): SAVED_UNHEARD,
-    ("send", "saved_unheard", "changes"): SAVED_UNHEARD,
+    ("send", "saved_unheard", "send"): SEND_ACCEPTED_AGAIN,
+    ("send", "saved_unheard", "approve"): VERDICT_ACCEPTED_WORKING,
+    ("send", "saved_unheard", "changes"): VERDICT_ACCEPTED_WORKING,
     ("send", "saved_waiting", "send"): SEND_ACCEPTED_AGAIN,
     ("send", "taken", "send"): SEND_ACCEPTED_AGAIN,
     ("send", "working", "send"): SEND_ACCEPTED_AGAIN,

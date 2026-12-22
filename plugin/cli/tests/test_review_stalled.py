@@ -16,6 +16,8 @@ import contextlib
 import io
 import json
 import os
+import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -325,6 +327,23 @@ class TurnOfTheSession(Turns, ServeProject):
         self.record("ended")
         self.assertEqual(self.send_part(), "stopped")
 
+    def test_a_finished_round_stays_done_while_a_later_turn_runs(self):
+        self.owned()
+        self.drop_notes()
+        self.send_note(taken=True)
+        self.record("ended")
+        reviewlib.settle(self.turns_dir(), SESSION)
+        self.record("running")
+        self.assertEqual(self.send_part(), "done")
+
+    def test_a_round_left_unfinished_reads_working_again_when_a_turn_runs(self):
+        self.owned()
+        self.send_note(taken=True)
+        self.record("ended")
+        reviewlib.settle(self.turns_dir(), SESSION)
+        self.record("running")
+        self.assertEqual(self.send_part(), "working")
+
     def test_a_send_that_no_turn_and_no_waiter_can_take_reads_unheard(self):
         self.owned()
         self.send_note()
@@ -510,6 +529,43 @@ class TurnHook(Turns, ServeProject):
         for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionEnd"):
             self.assertEqual(len(entries(event)), 1, event)
         self.assertEqual([h.get("asyncRewake", False) for h in entries("Stop")], [False, True])
+
+
+def fact_cases(count=4000):
+    """A fixed sample of the facts `reviewlib.judge` reads."""
+    pick = random.Random(7).choice
+    now = 100000.0
+    times = [None, 100.0, now - 700, now - 500, now - 1]
+    for _ in range(count):
+        status = pick([None, "working", "done"])
+        yield {
+            "now": now,
+            "status": status and {"state": status, "at": pick(times), "after_send": pick([None, 0, 1]),
+                                  "after_answers": pick([None, 0, 1])},
+            "newest_send": pick([0, 1]), "taken_send": pick([0, 1]),
+            "answers": pick([0, 1]), "taken_answers": pick([0, 1]),
+            "verdict": pick([None, "changes", "approved"]),
+            "answered_at": pick(times), "send_taken_at": pick(times), "answer_taken_at": pick(times),
+            "open_notes": pick([True, False]), "followed": pick([False, False, True]),
+            "settled": pick([False, False, True]), "handoff": pick([False, False, True]),
+            "waiter": pick([True, False]),
+            "turn": pick([None, {"running": pick([True, False]), "at": pick(times[1:]),
+                                 "ended_at": pick(times), "gone": pick([False, False, True])}]),
+        }
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TheTwoRulesAgree(unittest.TestCase):
+    def test_the_editor_and_the_library_judge_the_same_facts_the_same_way(self):
+        cases = list(fact_cases())
+        source = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review" / "machine.js"
+        script = ("const m = require(process.argv[1]); let t = '';"
+                  "process.stdin.on('data', (d) => { t += d; });"
+                  "process.stdin.on('end', () => console.log(JSON.stringify(JSON.parse(t).map((f) => m.judgeFacts(f)))));")
+        done = subprocess.run(["node", "-e", script, str(source)], input=json.dumps(cases), capture_output=True,
+                              text=True, encoding="utf-8", check=True)
+        for facts, answer in zip(cases, json.loads(done.stdout)):
+            self.assertEqual(list(reviewlib.judge(facts)), answer, facts)
 
 
 if __name__ == "__main__":

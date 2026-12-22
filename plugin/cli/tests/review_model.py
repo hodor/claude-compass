@@ -47,6 +47,8 @@ ENDING_AFTER = 10
 LATER_SECONDS = 25 * 3600
 REFUSED = "refused"
 FIRED = "fired"
+SESSION = "11111111-2222-3333-4444-555555555555"
+TURN_AGO = 3600
 REFUSALS = (reviewlib.AnswerRefused, reviewlib.NotesError)
 
 
@@ -187,6 +189,58 @@ class ReviewWorld:
     def progress(self, state):
         reviewlib.set_progress(self.path, state, f"{state} text")
 
+    def own(self):
+        reviewlib.set_owner(self.path, SESSION)
+
+    def turn(self, state):
+        """Record the turn of the session that owns the review: `ended` an hour
+        ago, so before any hand-on the next call makes, or `running` now."""
+        self.own()
+        path = reviewlib.turn_path(reviewlib.review_dir(self.vault), SESSION)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        at = datetime.now(timezone.utc).timestamp() - (TURN_AGO if state == "ended" else 0)
+        path.write_text(json.dumps({"state": state, "at": at, "ended_at": None if state == "running" else at,
+                                    "pid": None, "last": ""}), encoding="utf-8")
+
+    def end_turn(self):
+        """The session's turn ends now, after every hand-on made so far."""
+        self.turn("running")
+        path = reviewlib.turn_path(reviewlib.review_dir(self.vault), SESSION)
+        body = json.loads(path.read_text(encoding="utf-8"))
+        body.update(state="ended", at=body["at"] + 1, ended_at=body["at"] + 1)
+        path.write_text(json.dumps(body), encoding="utf-8")
+
+    def stop(self):
+        """The session ends its turn with a `changes` answer it took and no
+        newer review."""
+        if not reviewlib.send_files(self.path):
+            self.answer(0, "changes", "rework it")
+            self.hand_on()
+        self.end_turn()
+
+    def other_review(self):
+        """The session asks for a review of another document after a `changes`
+        answer it took."""
+        self.own()
+        if self.verdict_word() != "changes":
+            self.answer(0, "changes", "rework it")
+            self.hand_on()
+        other = self.vault / "specs" / "SPEC-900-other.md"
+        other.write_text("# Other\n", encoding="utf-8")
+        with mock.patch.object(reviewlib, "new_id", lambda: "29991231T235800-000001"):
+            self.other = reviewlib.write_request(self.vault, "web", self.vault, other, revisable=True)
+        reviewlib.set_owner(self.other[1], SESSION)
+
+    def verdict_word(self):
+        return reviewlib.current_verdicts(self.path, self.request).get(0)
+
+    def return_to_work(self):
+        """The review waited on, if any, is answered, and a turn runs."""
+        other = getattr(self, "other", None)
+        if other:
+            reviewlib.answer_document(other[1], other[0], 0, "approved", "")
+        self.turn("running")
+
     def answer(self, position, word, note=""):
         return reviewlib.answer_document(self.path, self.request, position, word, note)
 
@@ -254,6 +308,9 @@ PATHS = {
     ("send", "working"): [ReviewWorld.send, ReviewWorld.take, lambda w: w.progress("working")],
     ("send", "done"): [ReviewWorld.send, ReviewWorld.take, lambda w: w.progress("done")],
     ("send", "stranded"): [ReviewWorld.send, ReviewWorld.cancel],
+    ("send", "saved_unheard"): [lambda w: w.turn("ended"), ReviewWorld.send],
+    ("send", "stopped"): [ReviewWorld.send, ReviewWorld.take, ReviewWorld.end_turn],
+    ("send", "handed_off"): [ReviewWorld.send, ReviewWorld.take, ReviewWorld.other_review],
     ("answer", "idle"): [],
     ("answer", "saved_waiting"): [ReviewWorld.claim, lambda w: w.answer(0, "approved")],
     ("answer", "taken"): [ReviewWorld.claim, lambda w: w.answer(0, "approved"), ReviewWorld.hand_on],
@@ -292,6 +349,8 @@ class Driver:
 
 def _stale_done(world, source):
     reach(world, "send", "done")
+    if source == "saved_unheard":
+        world.turn("ended")
     world.send()
 
 
@@ -361,15 +420,22 @@ DRIVERS = {
     "newer_review": Driver(lambda w: w.newer()),
     "answer_refused_ended": Driver(_then(lambda w: None, lambda w: w.answer(0, "changes", "rework it"))),
     "save_with_listener": Driver(lambda w: w.send()),
-    "waiter_takes_send": Driver(lambda w: w.take(), sources=("saved_waiting",)),
+    "waiter_takes_send": Driver(lambda w: w.take(), sources=("saved_waiting", "saved_unheard")),
+    "save_without_listener": Driver(lambda w: (w.turn("ended"), w.send())),
+    "listener_lost": Driver(lambda w: w.turn("ended")),
+    "agent_stopped": Driver(ReviewWorld.stop),
+    "agent_hands_off": Driver(ReviewWorld.other_review),
+    "agent_returns": Driver(ReviewWorld.return_to_work),
     "second_waiter_refused": Driver(_second_take),
     "delivery_repeated": Driver(_taken_twice, sources=("saved_waiting",)),
     "agent_working": Driver(lambda w: w.progress("working")),
-    "agent_done": Driver(lambda w: w.progress("done"), sources=("taken", "working")),
-    "stale_done_ignored": Driver(lambda w: None, setup=_stale_done, sources=("saved_waiting",)),
-    "send_stranded": Driver(lambda w: w.cancel(), sources=("saved_waiting", "taken", "working")),
+    "agent_done": Driver(lambda w: w.progress("done"), sources=("taken", "working", "stopped", "handed_off")),
+    "stale_done_ignored": Driver(lambda w: None, setup=_stale_done, sources=("saved_waiting", "saved_unheard")),
+    "send_stranded": Driver(lambda w: w.cancel(), sources=("saved_waiting", "saved_unheard", "taken", "working",
+                                                           "stopped", "handed_off")),
     "send_refused_nothing": Driver(_then(lambda w: None, lambda w: w.send_nothing())),
-    "reload_keeps_send": Driver(_read_twice, sources=("saved_waiting", "taken", "working")),
+    "reload_keeps_send": Driver(_read_twice, sources=("saved_waiting", "saved_unheard", "taken", "working",
+                                                      "stopped", "handed_off")),
     "approve_pressed": Driver(lambda w: w.answer(0, "approved")),
     "changes_pressed": Driver(lambda w: w.answer(0, "changes", "rework it")),
     "same_answer_again": Driver(_then(lambda w: None, lambda w: w.answer(0, "approved"))),
