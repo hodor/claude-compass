@@ -148,7 +148,7 @@ TASK-NNN ([[PLAN-NNN-name]] Phase N)
 
 ## Temp folder
 
-Tests and scratch files go in the project temp folder, `.tmp-tests/`. Run a command that writes temp files as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it and removes it, and that is the temp folder you use.
+Tests and scratch files go in the project temp folder, `.tmp-tests/`. Run a command that writes temp files as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
 
 ## Failure modes worth naming
 

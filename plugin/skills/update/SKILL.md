@@ -20,7 +20,7 @@ Preserve vault documents except the generated `.compass/conventions/index.md`.
 
 Read `.compass/meta/plugin.yaml` `repository:`. If `--repository <url>` was passed, use that instead. If neither is available, ask the human for the repository URL through `AskUserQuestion`, exactly one question per call: "Which repository should Compass update from?". Offer the canonical Compass repository first, labelled "(Recommended)", each option one short line saying what choosing it does, and leave "Other" open for a custom URL. Several questions are never batched in one message or one call. Stop until the human answers.
 
-### 2. Clone shallow to a temp directory
+### 2. Clone shallow into the project temp folder
 
 ```bash
 REPO="<resolved repository url>"

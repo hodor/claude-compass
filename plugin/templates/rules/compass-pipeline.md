@@ -86,7 +86,7 @@ What one agent writes for another agent is not held to that length. A report to 
 ## Testing
 
 - Every code change gets tests. Tests are adversarial - designed to break the code.
-- Tests and scratch files go in the project temp folder, `.tmp-tests/`. Run each test command as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it and removes it, and that is the temp folder you use.
+- Tests and scratch files go in the project temp folder, `.tmp-tests/`. Run each test command as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
 
 ## Validation
 

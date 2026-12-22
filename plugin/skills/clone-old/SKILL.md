@@ -46,7 +46,7 @@ When the estimate is $50 or more, nothing runs until the human approves. Ask thr
 
 With no free text, or a topic alone, the command's own prompt is used and this step is skipped.
 
-When the free text asks a question or wants a different output (rules for a skill, a section of a document, a checklist), write a prompt file outside the repository (the session scratchpad, or a temp folder) and pass it with `--prompt-file`. The file holds the whole instruction to one clone and keeps the constraints of `compass clone`'s built-in prompt: the clone is a fork of a finished session; it writes its answer to `{output}` as it goes, never waiting for the end; it changes no other file and runs no commands. `{output}` is replaced with that clone's own output file; no other text in the file is substituted.
+When the free text asks a question or wants a different output (rules for a skill, a section of a document, a checklist), write a prompt file in the project temp folder, `.tmp-tests/`, and pass it with `--prompt-file`. The file holds the whole instruction to one clone and keeps the constraints of `compass clone`'s built-in prompt: the clone is a fork of a finished session; it writes its answer to `{output}` as it goes, never waiting for the end; it changes no other file and runs no commands. `{output}` is replaced with that clone's own output file; no other text in the file is substituted.
 
 ### 4. Start the clones
 
