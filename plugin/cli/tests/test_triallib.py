@@ -1022,6 +1022,8 @@ def test_remove_given_a_link_leaves_the_folder_it_points_at(
     assert before
 
     assert lib().remove(link) is False
+    assert lib().remove(str(link) + "/") is False
+    assert lib().remove(str(link) + os.sep) is False
 
     assert target.is_dir()
     assert tree_bytes(target) == before

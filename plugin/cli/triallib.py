@@ -132,9 +132,13 @@ def resolve_start(project: Union[str, Path], rev: str) -> str:
 # ----- links, copies and removals
 
 def _is_link(path: Union[str, Path]) -> bool:
-    """Whether `path` is a symbolic link or a Windows junction."""
+    """Whether `path` is a symbolic link or a Windows junction. A trailing
+    separator is dropped first, because on POSIX `readlink` of `link/` reads
+    the folder the link points at and fails."""
+    text = os.fspath(path)
+    text = text.rstrip("/" + os.sep) or text
     try:
-        os.readlink(path)
+        os.readlink(text)
     except (OSError, ValueError):
         return False
     return True
