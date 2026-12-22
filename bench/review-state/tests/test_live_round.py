@@ -12,7 +12,10 @@ or that opens a window.
 """
 
 import json
+import os
 import shutil
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -219,3 +222,25 @@ def test_a_failed_send_in_the_obsidian_host_shows_a_toast_and_tells_the_page_not
         assert step["toasts"] and "failed" in step["toasts"][0]
         assert step["send_files"] == []
         assert "send-failed" not in step["posted_after"]
+
+
+def leave_read_only_file(folder):
+    """A file a child process left behind, which a plain removal cannot take."""
+    path = Path(folder) / "left-behind"
+    path.write_text("x", encoding="utf-8")
+    os.chmod(path, stat.S_IREAD)
+
+
+def test_the_obsidian_scenario_folder_is_removed_with_read_only_files(monkeypatch):
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(Path(kwargs["cwd"]))
+        leave_read_only_file(kwargs["cwd"])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(lr.shutil, "which", lambda name: name)
+    monkeypatch.setattr(lr, "obsidian_source", lambda: "")
+    monkeypatch.setattr(lr.subprocess, "run", run)
+    assert "error" in lr.play_obsidian()
+    assert seen and not seen[0].exists()

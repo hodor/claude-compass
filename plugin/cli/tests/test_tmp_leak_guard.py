@@ -1,9 +1,11 @@
-"""A pytest run leaves nothing in the system temp folder.
+"""A test run leaves nothing behind: no temporary file and no process.
 
-Each test runs a small pytest session in a subprocess. The session loads the
-repository's root `conftest.py` as a plugin, and its `TEMP`, `TMP` and `TMPDIR`
-name a folder of the test, standing in for the system temp folder. A leak is
-anything in that folder after the session, or a run folder left in the base.
+Each test runs a small test run in a subprocess, whose `TEMP`, `TMP` and
+`TMPDIR` name a folder of the test, standing in for the system temp folder. A
+pytest run loads the repository's root `conftest.py` as a plugin; a
+`python -m unittest` run imports the tests package or a module that calls
+`runtmp.install`. A leak is anything in the stand-in folder after the run, a
+run folder left in the base, or a process of the run that is still alive.
 """
 
 import os
@@ -15,9 +17,11 @@ from pathlib import Path
 
 import pytest
 
+import proctree
 import tmplib
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_CLI = REPO_ROOT / "plugin" / "cli"
 
 LEAKING_TEST = textwrap.dedent(
     '''
@@ -76,6 +80,25 @@ LEAKING_TEST = textwrap.dedent(
 COLLECTING_ONLY_TEST = "def test_nothing():\n    assert True\n"
 
 
+def run_environment(system_temp, base, extra=None):
+    """The environment of a test run of its own: no setting of the run around
+    it, `system_temp` as the system temp folder and `base` for run folders."""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("PYTEST_", "COMPASS_TEST_", "COMPASS_REAL_TEMP"))
+    }
+    env.update(
+        TEMP=str(system_temp),
+        TMP=str(system_temp),
+        TMPDIR=str(system_temp),
+        COMPASS_TEST_TMP=str(base),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    env.update(extra or {})
+    return env
+
+
 def run_session(tmp_path, test_source, extra_env=None, extra_args=(), prepare=None):
     """Run pytest in a subprocess over `test_source`; returns (completed
     process, folder standing in for the system temp, base folder). `prepare`
@@ -89,20 +112,7 @@ def run_session(tmp_path, test_source, extra_env=None, extra_args=(), prepare=No
     (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     if prepare is not None:
         prepare(base)
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith(("PYTEST_", "COMPASS_TEST_", "COMPASS_REAL_TEMP"))
-    }
-    env.update(
-        TEMP=str(system_temp),
-        TMP=str(system_temp),
-        TMPDIR=str(system_temp),
-        COMPASS_TEST_TMP=str(base),
-        PYTHONPATH=str(REPO_ROOT),
-        PYTHONDONTWRITEBYTECODE="1",
-    )
-    env.update(extra_env or {})
+    env = run_environment(system_temp, base, {"PYTHONPATH": str(REPO_ROOT), **(extra_env or {})})
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:cacheprovider", "-q", *extra_args,
          "test_session.py"],
@@ -205,3 +215,172 @@ def test_scratch_folder_is_removed_when_the_block_raises():
             os.chmod(Path(folder) / "f.txt", 0o444)
             raise RuntimeError("stop")
     assert not Path(seen[0]).exists()
+
+
+UNITTEST_FORMS = (
+    (PLUGIN_CLI, ["tests.test_run_tmp"]),
+    (PLUGIN_CLI, ["tests/test_run_tmp.py"]),
+    (PLUGIN_CLI, ["discover", "-s", "tests", "-p", "test_run_tmp.py"]),
+    (REPO_ROOT, ["discover", "-s", "plugin/cli/tests", "-p", "test_run_tmp.py"]),
+    (REPO_ROOT / "bench" / "translation", ["test_detector"]),
+)
+
+
+@pytest.mark.parametrize("cwd, args", UNITTEST_FORMS, ids=[" ".join(args) for _cwd, args in UNITTEST_FORMS])
+def test_unittest_run_leaves_nothing_in_the_system_temp_folder(tmp_path, cwd, args):
+    system_temp = tmp_path / "system-temp"
+    base = tmp_path / "base"
+    for folder in (system_temp, base):
+        folder.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-m", "unittest", *args],
+        cwd=cwd, env=run_environment(system_temp, base), capture_output=True, text=True, timeout=300,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Ran 0 tests" not in done.stderr
+    assert list_names(system_temp) == []
+    assert list_names(base) == []
+
+
+def is_running(pid):
+    if sys.platform == "win32":
+        return pid in proctree._process_parents()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+# One child of the test run, and one grandchild whose parent has already
+# ended, so no chain of parent ids leads from the run to it.
+LEAVE_PROCESSES = textwrap.dedent(
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    SLEEP = "import time; time.sleep(120)"
+    QUIET = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    LAUNCHER = (
+        "import subprocess, sys; d = subprocess.DEVNULL; "
+        "print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+        "stdin=d, stdout=d, stderr=d).pid)"
+    )
+
+
+    def leave_processes(record):
+        child = subprocess.Popen([sys.executable, "-c", SLEEP], **QUIET)
+        launcher = subprocess.run([sys.executable, "-c", LAUNCHER], capture_output=True, text=True, check=True)
+        Path(record).write_text(f"{child.pid} {launcher.stdout.strip()}", encoding="utf-8")
+    """
+)
+
+
+def assert_reported_and_ended(done, record):
+    pids = [int(pid) for pid in record.read_text(encoding="utf-8").split()]
+    assert len(pids) == 2
+    output = done.stdout + done.stderr
+    assert done.returncode != 0, output
+    assert "left running" in output
+    for pid in pids:
+        assert str(pid) in output, output
+        assert not is_running(pid), f"process {pid} is still running"
+
+
+def test_session_that_leaves_processes_fails_and_ends_them(tmp_path):
+    record = tmp_path / "pids.txt"
+    source = LEAVE_PROCESSES + f"\n\ndef test_leaves_processes():\n    leave_processes({str(record)!r})\n"
+    done, system_temp, base = run_session(tmp_path, source)
+    assert "1 passed" in done.stdout, done.stdout + done.stderr
+    assert_reported_and_ended(done, record)
+    assert list_names(system_temp) == []
+    assert list_names(base) == []
+
+
+def test_unittest_run_that_leaves_processes_fails_and_ends_them(tmp_path):
+    system_temp = tmp_path / "system-temp"
+    base = tmp_path / "base"
+    work = tmp_path / "work"
+    for folder in (system_temp, base, work):
+        folder.mkdir()
+    record = tmp_path / "pids.txt"
+    source = LEAVE_PROCESSES + textwrap.dedent(
+        f"""
+
+        import unittest
+
+        sys.path.insert(0, {str(PLUGIN_CLI)!r})
+        import runtmp
+
+        runtmp.install()
+
+
+        class LeavesProcesses(unittest.TestCase):
+            def test_leaves_processes(self):
+                leave_processes({str(record)!r})
+        """
+    )
+    (work / "test_leaves.py").write_text(source, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-m", "unittest", "test_leaves"],
+        cwd=work, env=run_environment(system_temp, base), capture_output=True, text=True, timeout=300,
+    )
+    assert "Ran 1 test" in done.stderr, done.stdout + done.stderr
+    assert_reported_and_ended(done, record)
+    assert list_names(system_temp) == []
+    assert list_names(base) == []
+
+
+def test_session_whose_processes_all_ended_passes(tmp_path):
+    source = textwrap.dedent(
+        """
+        import subprocess
+        import sys
+
+
+        def test_starts_a_short_process():
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+        """
+    )
+    done, system_temp, base = run_session(tmp_path, source)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "left running" not in done.stdout + done.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a job object ends the processes of a killed run")
+def test_killed_run_takes_its_processes_with_it(tmp_path):
+    record = tmp_path / "pids.txt"
+    source = LEAVE_PROCESSES + textwrap.dedent(
+        f"""
+
+        import time
+
+        sys.path.insert(0, {str(PLUGIN_CLI)!r})
+        import runtmp
+
+        runtmp.install()
+        leave_processes({str(record)!r})
+        print("ready", flush=True)
+        time.sleep(120)
+        """
+    )
+    script = tmp_path / "stays.py"
+    script.write_text(source, encoding="utf-8")
+    base = tmp_path / "base"
+    base.mkdir()
+    run = subprocess.Popen(
+        [sys.executable, str(script)],
+        env=run_environment(tmp_path, base), stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert run.stdout.readline().strip() == "ready"
+        pids = [int(pid) for pid in record.read_text(encoding="utf-8").split()]
+    finally:
+        run.kill()
+        run.wait(30)
+        run.stdout.close()
+    deadline = time.monotonic() + 30
+    while any(is_running(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert [pid for pid in pids if is_running(pid)] == []

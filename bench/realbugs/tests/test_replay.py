@@ -90,6 +90,9 @@ import pytest
 TESTS_DIR = Path(__file__).resolve().parent
 REALBUGS_DIR = TESTS_DIR.parent
 REPLAY_PY = REALBUGS_DIR / "replay.py"
+sys.path.append(str(REALBUGS_DIR.parents[1] / "plugin" / "cli"))
+
+import proctree  # noqa: E402
 
 STATIONS = ("builder", "tester-pre", "builder-review", "tester-post", "validator")
 SHIPPED_CHECKER_MODEL = "claude-opus-5-5"
@@ -168,6 +171,7 @@ if tamper_at and invocation == tamper_at:
     tampered = True
 entry = {
     "invocation": invocation,
+    "pid": os.getpid(),
     "argv": argv,
     "cwd": os.getcwd(),
     "model": model,
@@ -542,6 +546,16 @@ def read_fake_log(log):
     return entries
 
 
+def is_running(pid):
+    if sys.platform == "win32":
+        return pid in proctree._process_parents()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def dirs_under(root):
     """The directories directly under `root`."""
     return sorted(entry.path for entry in os.scandir(root) if entry.is_dir())
@@ -768,6 +782,8 @@ def test_simulated_kill_leaves_no_copy_and_the_next_start_resumes_from_progress(
         % (stdout, stderr)
     )
     assert dirs_under(root), "the killed run left no copy folders behind"
+    stalled_pids = [entry["pid"] for entry in entries if not entry.get("responded")]
+    assert not [pid for pid in stalled_pids if is_running(pid)], "the stalled session outlived the killed run"
     resumed = run_replay(
         pool, tasks, root, private_root, fake, runs=1,
         extra_env={"REPLAY_FAKE_LOG": str(log)},

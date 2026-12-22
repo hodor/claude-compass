@@ -9,8 +9,11 @@ Models are stand-in command-line tools; no real model is ever called.
 """
 
 import json
+import os
+import stat
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -327,3 +330,23 @@ def test_model_tools_are_started_so_note_text_is_kept_off_the_disk_outside_the_s
     repo = str(load_module("build_sample").REPO_ROOT)
     for kwargs in (claude_kwargs, codex_kwargs):
         assert kwargs["cwd"] and not str(kwargs["cwd"]).startswith(repo)
+
+
+def test_each_model_call_removes_its_working_folder_with_read_only_files(monkeypatch):
+    rm = load_run_methods()
+    seen = []
+
+    def run(command, **kwargs):
+        folder = Path(kwargs["cwd"])
+        seen.append(folder)
+        (folder / "left-behind").write_text("x", encoding="utf-8")
+        os.chmod(folder / "left-behind", stat.S_IREAD)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"result": "ok"}), stderr="")
+
+    monkeypatch.setattr(rm.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(rm.subprocess, "run", run)
+    ask = rm.make_ask("claude")
+    ask("first")
+    ask("second")
+    assert len(seen) == 2
+    assert [folder for folder in seen if folder.exists()] == []

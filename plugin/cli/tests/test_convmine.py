@@ -206,6 +206,22 @@ STRENGTH_FORMS = ("7 of 8", "7/8", "87.5", "0.875")
 GIT_ID = ["-c", "user.name=tester", "-c", "user.email=tester@example.com"]
 
 
+class FixtureFolderTests(unittest.TestCase):
+    def test_fixtures_are_in_the_temp_folder_and_removed_with_read_only_files(self):
+        with mock.patch.object(unittest.TestCase, "addCleanup") as register:
+            root = make_project(self)
+        self.assertTrue(root.is_relative_to(Path(tempfile.gettempdir())), str(root))
+        repo = root / "repo"
+        repo.mkdir()
+        git_quiet(repo, "init", "-q")
+        write(repo, "a.txt", "a")
+        git_quiet(repo, "add", "-A")
+        git_quiet(repo, *GIT_ID, "commit", "-q", "-m", "first")
+        remove, *args = register.call_args.args
+        remove(*args)
+        self.assertFalse(root.exists(), "the fixture folder is left behind")
+
+
 class MineCommandTests(unittest.TestCase):
     def setUp(self):
         root = make_project(self)
