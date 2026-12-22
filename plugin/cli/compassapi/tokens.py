@@ -91,6 +91,26 @@ from a part that got smaller. `Reading.by_day` gives, for each UTC day, the
 requests, the exact totals and cost, and each group's estimated tokens and
 cost.
 
+Measured command output. The reader keeps the result of each Compass command
+(a shell call whose command line runs a shipped Compass command) as a result
+of its own, beside the characters it adds to its label. A step is measurable
+when its request has cache reads, the request before it is in the same file
+with no compaction between them, and the only text new since that request is
+that request's own reply plus the result of exactly one such call: no hook
+text, attachment, message or second tool result, and no change of request
+shape. The measured size of the result is the prompt of the request (input,
+cache read and every cache write) minus the prompt and the output tokens of
+the request before it; a size of 0 or less is no measurement. The context keeps
+a measured result as its measured tokens until a compaction. When a request's
+input and cache-write tokens are shared over the new text and its cache reads
+over the old text, a measured result takes its measured tokens and the rest of
+the count is shared over the unmeasured text by characters; measured tokens
+larger than the count they sit in are scaled down to it and the unmeasured text
+gets none. `command_results` counts, over the results that entered the context
+of a request of the reading that could be split, those measured and those
+estimated by characters, each result once;
+a part row's `measured_tokens` are the tokens it holds from measured results.
+
 A request with no request-shape record in its session cannot be split: its
 system prompt and tools have no known size. Its tokens and cost belong to the
 part `UNSPLIT` of the group "everything else".
@@ -102,8 +122,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import (Any, Container, Dict, List, Optional, Set, Tuple,
-                    Union)
+from typing import (Any, Container, Dict, List, NamedTuple, Optional, Set,
+                    Tuple, Union)
 
 import pricelib
 import sessionslib
@@ -111,7 +131,7 @@ from commands import capture_worker
 from compassapi import parts
 
 # Raised by every change to how a reading counts or shares its tokens.
-METHOD = 1
+METHOD = 2
 
 MAIN = "main"
 SUBAGENT = "subagent"
@@ -237,6 +257,8 @@ class Reading:
     unpriced_models: List[str] = field(default_factory=list)
     reconciliation: List[Dict[str, Any]] = field(default_factory=list)
     all_compass: bool = False
+    results_measured: int = 0
+    results_estimated: int = 0
     _parts: Dict[Tuple[str, str], "_PartRow"] = field(
         default_factory=dict, repr=False)
     _carried: Dict[Tuple[str, str], int] = field(
@@ -270,6 +292,14 @@ class Reading:
                       else path.with_suffix(""))
         return len(found)
 
+    @property
+    def command_results(self) -> Dict[str, int]:
+        """The Compass command results that entered the context of a request in
+        the reading: `measured` from the growth between requests, and
+        `estimated` by characters."""
+        return {"measured": self.results_measured,
+                "estimated": self.results_estimated}
+
     def by_kind(self) -> Dict[str, Dict[str, Any]]:
         """Totals and cost per session kind that made a request."""
         found: Dict[str, Dict[str, Any]] = {}
@@ -285,9 +315,10 @@ class Reading:
         """The estimated share of each Compass part, one row per part with its
         `group`, `part`, `tokens` (`input`, `output`, `cache_read`,
         `cache_write` including the 1-hour writes, and their `total`),
-        `cost_usd` (None when no priced request fed the part) and `requests`
-        (the requests whose context carried the part), the dearest first. The
-        rows add up to the exact totals."""
+        `cost_usd` (None when no priced request fed the part), `requests`
+        (the requests whose context carried the part) and `measured_tokens`
+        (the tokens that rest on measured command output), the dearest first.
+        The rows add up to the exact totals."""
         rows = []
         for (group, part), row in self._parts.items():
             rows.append({
@@ -295,7 +326,8 @@ class Reading:
                 "tokens": _kinds(row.input, row.output, row.cache_read,
                                  row.cache_write),
                 "cost_usd": row.cost if row.priced else None,
-                "requests": self._carried.get((group, part), 0)})
+                "requests": self._carried.get((group, part), 0),
+                "measured_tokens": row.measured})
         rows.sort(key=lambda r: (-(r["cost_usd"] or 0.0), -r["tokens"]["total"],
                                  r["group"], r["part"]))
         return rows
@@ -366,6 +398,7 @@ class Reading:
             "by_group": self.by_group,
             "by_part": self.by_part,
             "by_day": self.by_day,
+            "command_results": self.command_results,
             "unsplit_requests": self.unsplit_requests,
             "unpriced_models": list(self.unpriced_models),
             "skipped_lines": self.skipped_lines,
@@ -376,12 +409,14 @@ class Reading:
 
     def add_shares(self, request: Request,
                    shares: Dict[parts.Label, List[float]],
-                   carried: Optional[Set[parts.Label]] = None) -> None:
+                   carried: Optional[Set[parts.Label]] = None,
+                   measured: Optional[Dict[parts.Label, float]] = None) -> None:
         """Add the shares of one request, label by label: tokens `[input,
         output, cache read, cache write]`, and the request's cost shared by
         the kind weights of `_cost_weights`. `carried` holds the labels of the
         text in the request's context; each label of it and of `shares` counts
-        the request once in its part's `requests`."""
+        the request once in its part's `requests`. `measured` holds, by label,
+        the tokens of `shares` that rest on measured command output."""
         for label in set(shares) | (carried or set()):
             key = (label.group, label.part)
             self._carried[key] = self._carried.get(key, 0) + 1
@@ -400,7 +435,9 @@ class Reading:
                 cost = request.cost_usd * sum(
                     weight * kinds[index] / totals[index]
                     for index, weight in enumerate(weights) if totals[index] > 0)
+            held = (measured or {}).get(label, 0.0)
             for target in (row, group_row):
+                target.measured += held
                 target.input += kinds[0]
                 target.output += kinds[1]
                 target.cache_read += kinds[2]
@@ -421,6 +458,7 @@ class _PartRow:
     cache_write: float = 0.0
     cost: float = 0.0
     priced: bool = False
+    measured: float = 0.0
 
     @property
     def tokens(self) -> float:
@@ -432,6 +470,7 @@ class _PartRow:
         self.cache_read += other.cache_read
         self.cache_write += other.cache_write
         self.cost += other.cost
+        self.measured += other.measured
         self.priced = self.priced or other.priced
 
 
@@ -560,16 +599,41 @@ def _usage_of(message: Dict[str, Any]) -> Optional[Tuple[int, int, int, int, int
 
 
 @dataclass
+class _Result:
+    """The result of one Compass command in a context: its label, its size in
+    characters and, once the session file is read, its measured size in tokens
+    (None while unmeasured). Its characters stay in the characters of its label
+    too."""
+
+    label: parts.Label
+    chars: int
+    tokens: Optional[float] = None
+    # Set when a response claimed by an earlier file replayed the result: the
+    # earlier file already counted it.
+    replayed: bool = False
+
+
+class _Text(NamedTuple):
+    """The text in the context at a request: characters by label, the `old`
+    text the request reads from the cache and the `new` text added since the
+    request before, with the Compass command results in each."""
+
+    old: Dict[parts.Label, int]
+    new: Dict[parts.Label, int]
+    old_results: List[_Result]
+    new_results: List[_Result]
+
+
+@dataclass
 class _Response:
     """A response with the usage of its last record. `context` is the text in
-    the context at the request, `(old, new)` as characters by label (None when
-    the request cannot be split or is outside the reading). Counting a file's
-    requests drops it."""
+    the context at the request (None when the request cannot be split or is
+    outside the reading). Counting a file's requests drops it."""
 
     when: Optional[datetime]
     model: str
     usage: Tuple[int, int, int, int, int]
-    context: Optional[Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]] = None
+    context: Optional[_Text] = None
 
 
 @dataclass
@@ -625,6 +689,11 @@ class _Context:
         self.manifest = manifest
         self.old: Dict[parts.Label, int] = {}
         self.new: Dict[parts.Label, int] = {}
+        self.old_results: List[_Result] = []
+        self.new_results: List[_Result] = []
+        # Pieces of new text that are neither the reply of the request before
+        # nor a Compass command result.
+        self.foreign = 0
         self.prefix: Dict[parts.Label, int] = {}
         self.prefix_key: Optional[str] = None
         self.prefix_new = False
@@ -639,13 +708,28 @@ class _Context:
                 parts.Item(kind, name, 1, how, self.agent), self.manifest)
         return self._labels[key]
 
-    def add(self, kind: str, name: str, chars: int, how: str = "") -> None:
-        """Add `chars` characters of text of one kind as new context."""
+    def add(self, kind: str, name: str, chars: int, how: str = "",
+            own: bool = False) -> None:
+        """Add `chars` characters of text of one kind as new context. `own`
+        marks the reply of the request before; any other text counts as foreign
+        to a measured step."""
         if chars <= 0:
             return
         found = self.label(kind, name, how)
         if found is not None:
             self.new[found] = self.new.get(found, 0) + chars
+            if not own:
+                self.foreign += 1
+
+    def add_result(self, command: str, chars: int) -> None:
+        """Add the result of a Compass command as new context. The result of a
+        command that is not shipped is text like any other."""
+        found = self.label("command_output", command) if chars > 0 else None
+        if found is None or found.group != parts.GROUP_COMPASS:
+            self.add("command_output", command, chars)
+            return
+        self.new[found] = self.new.get(found, 0) + chars
+        self.new_results.append(_Result(found, chars))
 
     def aggregate(self, items: List[parts.Item]) -> Dict[parts.Label, int]:
         """The characters of `items` summed by label."""
@@ -664,25 +748,32 @@ class _Context:
             self.prefix = prefix
             self.prefix_new = True
 
-    def snapshot(self) -> Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]:
-        """(old, new) text including the prefix, copied."""
+    def snapshot(self) -> _Text:
+        """The old and new text including the prefix, copied."""
         old, new = dict(self.old), dict(self.new)
         side = new if self.prefix_new else old
         for found, size in self.prefix.items():
             side[found] = side.get(found, 0) + size
-        return old, new
+        return _Text(old, new, list(self.old_results), list(self.new_results))
 
     def commit(self) -> None:
         """A request has read everything: all text becomes old."""
         for found, size in self.new.items():
             self.old[found] = self.old.get(found, 0) + size
         self.new = {}
+        self.old_results.extend(self.new_results)
+        self.new_results = []
+        self.foreign = 0
         self.prefix_new = False
 
     def clear(self) -> None:
-        """A compaction empties the context; the prefix stays."""
+        """A compaction empties the context; the prefix stays. Text that
+        follows it is not measurable against the request before."""
         self.old = {}
         self.new = {}
+        self.old_results = []
+        self.new_results = []
+        self.foreign += 1
 
 
 class _Scan:
@@ -716,12 +807,30 @@ class _Scan:
         self.skill_calls: Dict[str, str] = {}
         self.pending: Optional[Tuple[str, str]] = None
         self.started: Set[str] = set()
+        # The request before the latest one still in this file's context, and
+        # each response's measurable step: (request before, the one result).
+        self.last_request: Optional[str] = None
+        self.steps: Dict[str, Tuple[str, _Result]] = {}
         try:
             with open(path, "rb") as handle:
                 for number, raw in enumerate(handle):
                     self._line(raw, number)
         except OSError:
             pass
+        self._measure()
+
+    def _measure(self) -> None:
+        """Give each result of a measurable step its measured size: the prompt
+        of its request minus the prompt and the output of the request before.
+        A request with no cache read, and a size of 0 or less, measure
+        nothing."""
+        for key, (earlier, result) in self.steps.items():
+            now, before = self.responses.get(key), self.responses.get(earlier)
+            if now is None or before is None or now.usage[2] <= 0:
+                continue
+            size = sum(now.usage) - now.usage[1] - sum(before.usage)
+            if size > 0:
+                result.tokens = float(size)
 
     def _line(self, raw: bytes, number: int) -> None:
         raw = raw.strip()
@@ -757,6 +866,7 @@ class _Scan:
         elif kind == "system":
             if record.get("subtype") == "compact_boundary":
                 self.context.clear()
+                self.last_request = None
         elif kind == "api-request-shape" and isinstance(record.get("shapeHash"), str):
             self.shapes[record["shapeHash"]] = self._prefix_of(record.get("shape"))
         elif kind == "api-request" and isinstance(record.get("id"), str) \
@@ -807,15 +917,17 @@ class _Scan:
                     when, model, usage, self._request_context(record, key, when))
             else:
                 self.responses[key] = _Response(when, model, usage, earlier.context)
-        self._response_blocks(message)
+        self._response_blocks(message, usage is not None)
 
     def _request_context(self, record: Dict[str, Any], key: str,
-                         when: Optional[datetime]
-                         ) -> Optional[Tuple[Dict[parts.Label, int], Dict[parts.Label, int]]]:
+                         when: Optional[datetime]) -> Optional[_Text]:
         """The text in the context at a response's first record, then every
         text in it becomes old. A response counted in an earlier file leaves the
         context as it is; a request with no known prefix cannot be split."""
         if key in self.skip:
+            self.last_request = None
+            for result in self.context.new_results:
+                result.replayed = True
             return None
         reference = record.get("requestRef")
         shape_key = self.requests.get(reference) if isinstance(reference, str) else None
@@ -825,27 +937,36 @@ class _Scan:
         counted = when is not None and (self.cutoff is None or when >= self.cutoff)
         if counted and self.context.prefix:
             found = self.context.snapshot()
-        self.context.commit()
+        context = self.context
+        if (self.last_request is not None and not context.foreign
+                and not context.prefix_new and len(context.new_results) == 1):
+            self.steps[key] = (self.last_request, context.new_results[0])
+        context.commit()
+        self.last_request = key
         return found
 
-    def _response_blocks(self, message: Dict[str, Any]) -> None:
-        """Add the text a response wrote to the context."""
+    def _response_blocks(self, message: Dict[str, Any], own: bool) -> None:
+        """Add the text a response wrote to the context. `own` is whether the
+        response is a request with tokens, whose reply the next request's
+        measured step may hold."""
         content = message.get("content")
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             kind = block.get("type")
             if kind == "text":
-                self.context.add("other", "text", _chars(block.get("text")))
+                self.context.add("other", "text", _chars(block.get("text")),
+                                 own=own)
             elif kind == "thinking":
-                self.context.add("other", "thinking", _chars(block.get("thinking")))
+                self.context.add("other", "thinking",
+                                 _chars(block.get("thinking")), own=own)
             elif kind == "tool_use":
-                self._tool_call(block)
+                self._tool_call(block, own)
 
-    def _tool_call(self, block: Dict[str, Any]) -> None:
+    def _tool_call(self, block: Dict[str, Any], own: bool) -> None:
         name = block.get("name") if isinstance(block.get("name"), str) else ""
         given = block.get("input") if isinstance(block.get("input"), dict) else {}
-        self.context.add("other", "tool call", len(json.dumps(given)))
+        self.context.add("other", "tool call", len(json.dumps(given)), own=own)
         identifier = block.get("id")
         if not isinstance(identifier, str):
             return
@@ -883,7 +1004,11 @@ class _Scan:
         name, command = self.calls.pop(identifier, ("", "")) \
             if isinstance(identifier, str) else ("", "")
         size = _chars(block.get("content"))
-        if name in _SHELL_TOOLS:
+        if size <= 0:
+            self.context.foreign += 1
+        if name in _SHELL_TOOLS and command:
+            self.context.add_result(command, size)
+        elif name in _SHELL_TOOLS:
             self.context.add("command_output", command, size)
         elif name == _READ_TOOL:
             self.context.add("other", "file read", size)
@@ -1291,14 +1416,23 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
             cache_write_1h_tokens=hour, cost_usd=cost, response_id=key,
             file=scan.path)
         reading.requests.append(request)
-        shares = _shares(scan, response, request)
-        carried = None
-        if shares is None:
+        split = _shares(scan, response, request)
+        carried, measured = None, None
+        if split is None:
             reading.unsplit_requests += 1
             shares = _unsplit_shares(request)
-        elif response.context is not None:
-            carried = set(response.context[0]) | set(response.context[1])
-        reading.add_shares(request, shares, carried)
+        else:
+            shares, measured = split
+            text = response.context
+            carried = set(text.old) | set(text.new)
+            for result in text.new_results:
+                if result.replayed:
+                    continue
+                if result.tokens is None:
+                    reading.results_estimated += 1
+                else:
+                    reading.results_measured += 1
+        reading.add_shares(request, shares, carried, measured)
     for response in scan.responses.values():
         response.context = None
 
@@ -1312,33 +1446,82 @@ def _unsplit_shares(request: Request) -> Dict[parts.Label, List[float]]:
 
 
 def _shares(scan: _Scan, response: _Response, request: Request
-            ) -> Optional[Dict[parts.Label, List[float]]]:
+            ) -> Optional[Tuple[Dict[parts.Label, List[float]],
+                                Dict[parts.Label, float]]]:
     """The tokens of one request by label `[input, output, cache read, cache
-    write]`, or None when it has no context to share over. Cache reads go to
-    the text already in context, input and cache writes to the text added
+    write]` and, by label, the part of them that rests on measured command
+    output; None when the request has no context to share over. Cache reads go
+    to the text already in context, input and cache writes to the text added
     since the last request (all of it when the request read nothing from the
-    cache), each in proportion to characters; output goes to the label of a
+    cache), each in proportion to characters, except that a measured result
+    takes its measured tokens (`_share_side`). Output goes to the label of a
     response of the session, which carries the session's group."""
-    if response.context is None:
+    text = response.context
+    if text is None:
         return None
     write = request.cache_write_tokens + request.cache_write_1h_tokens
-    old, new = response.context
-    whole = dict(old)
-    for label, size in new.items():
+    whole = dict(text.old)
+    for label, size in text.new.items():
         whole[label] = whole.get(label, 0) + size
-    fresh = new if new and request.cache_read_tokens > 0 else whole
-    kept = old or whole
+    results = text.old_results + text.new_results
+    if text.new and request.cache_read_tokens > 0:
+        fresh, fresh_results = text.new, text.new_results
+    else:
+        fresh, fresh_results = whole, results
+    kept, kept_results = (text.old, text.old_results) if text.old \
+        else (whole, results)
     shares: Dict[parts.Label, List[float]] = {}
-    for index, count, side in ((0, request.input_tokens, fresh),
-                               (3, write, fresh),
-                               (2, request.cache_read_tokens, kept)):
-        size = sum(side.values())
-        if count <= 0 or size <= 0:
-            continue
-        for label, chars in side.items():
-            shares.setdefault(label, [0.0, 0.0, 0.0, 0.0])[index] += count * chars / size
+    measured: Dict[parts.Label, float] = {}
+    _share_side(shares, measured, ((0, request.input_tokens), (3, write)),
+                fresh, fresh_results)
+    _share_side(shares, measured, ((2, request.cache_read_tokens),),
+                kept, kept_results)
     if request.output_tokens:
         found = scan.context.label("other", "response", "")
         if found is not None:
             shares.setdefault(found, [0.0, 0.0, 0.0, 0.0])[1] += request.output_tokens
-    return shares
+    return shares, measured
+
+
+def _share_side(shares: Dict[parts.Label, List[float]],
+                measured: Dict[parts.Label, float],
+                counts: Tuple[Tuple[int, int], ...],
+                chars: Dict[parts.Label, int],
+                results: List[_Result]) -> None:
+    """Share the token counts `(kind index, count)` of one side of a request
+    over its text, adding to `shares` and, for measured text, to `measured`.
+    A measured result takes its measured tokens; the rest of the count goes to
+    the unmeasured characters, label by label. Measured tokens above the count
+    are scaled down to it and leave the unmeasured text nothing; with no
+    unmeasured text, the measured results share the whole count by their
+    tokens."""
+    count = sum(kind_count for _, kind_count in counts)
+    if count <= 0:
+        return
+    held: Dict[parts.Label, float] = {}
+    rest = dict(chars)
+    for result in results:
+        if result.tokens is not None:
+            held[result.label] = held.get(result.label, 0.0) + result.tokens
+            rest[result.label] = rest.get(result.label, 0) - result.chars
+    rest = {label: size for label, size in rest.items() if size > 0}
+    unmeasured = sum(rest.values())
+    total = sum(held.values())
+    if unmeasured <= 0 and total <= 0:
+        return
+    if unmeasured > 0:
+        base = max(count, total)
+        left = 1.0 - min(total, count) / count
+    else:
+        base, left = total, 0.0
+    for index, kind_count in counts:
+        if kind_count <= 0:
+            continue
+        for label, tokens_held in held.items():
+            amount = kind_count * tokens_held / base
+            shares.setdefault(label, [0.0, 0.0, 0.0, 0.0])[index] += amount
+            measured[label] = measured.get(label, 0.0) + amount
+        if left > 0:
+            for label, size in rest.items():
+                shares.setdefault(label, [0.0, 0.0, 0.0, 0.0])[index] += (
+                    kind_count * left * size / unmeasured)
