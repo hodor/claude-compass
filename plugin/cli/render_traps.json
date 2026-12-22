@@ -19,14 +19,26 @@
   },
   {
     "id": "latex-missing-sty",
-    "pattern": "File [`'\u2018]([^`'\u2019\\s]+?)\\.sty[`'\u2019] not found",
-    "cause": "LaTeX is missing the package file \\1.sty",
-    "fix": "compass code -c \"from compassapi import render; render.setup_latex(add=['\\1'])\""
+    "pattern": "File\\s+[`'\u2018]([^`'\u2019\\s]+?)\\.(sty|cls)[`'\u2019]\\s+not\\s+found",
+    "cause": "LaTeX is missing the file \\1.\\2",
+    "fix": "compass code -c \"from compassapi import render; print(render.format_setup(render.setup_latex(add=['\\1'])))\""
+  },
+  {
+    "id": "latex-not-installed",
+    "pattern": "(?s)compile_tex.*FileNotFoundError|No such file or directory: ['\\\"](?:latex|xelatex|dvisvgm)['\\\"]",
+    "cause": "Manim started LaTeX for a MathTex or Tex object and no latex program is installed",
+    "fix": "install LaTeX with compass code -c \"from compassapi import render; print(render.format_setup(render.setup_latex()))\""
   },
   {
     "id": "missing-executable",
     "pattern": "\\[WinError 2\\]|\\[Errno 2\\] No such file or directory",
     "cause": "an executable is missing: LaTeX when the scene uses MathTex or Tex, else ffmpeg",
-    "fix": "for MathTex or Tex install LaTeX with compass code -c \"from compassapi import render; render.setup_latex()\"; otherwise put ffmpeg on PATH"
+    "fix": "for MathTex or Tex install LaTeX with compass code -c \"from compassapi import render; print(render.format_setup(render.setup_latex()))\"; otherwise put ffmpeg on PATH"
+  },
+  {
+    "id": "tlmgr-needs-update",
+    "pattern": "tlmgr itself needs to be updated",
+    "cause": "tlmgr refuses every install until it is updated, and still exits 0",
+    "fix": "run tlmgr update --self from the TinyTeX bin folder in the tool folder, then install again"
   }
 ]

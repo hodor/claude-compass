@@ -1,0 +1,151 @@
+C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\pydub\utils.py:300: SyntaxWarning: "\(" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\("? A raw string is also an option.
+  m = re.match('([su]([0-9]{1,2})p?) \(([0-9]{1,2}) bit\)$', token)
+C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\pydub\utils.py:301: SyntaxWarning: "\(" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\("? A raw string is also an option.
+  m2 = re.match('([su]([0-9]{1,2})p?)( \(default\))?$', token)
+C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\pydub\utils.py:310: SyntaxWarning: "\(" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\("? A raw string is also an option.
+  elif re.match('(flt)p?( \(default\))?$', token):
+C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\pydub\utils.py:314: SyntaxWarning: "\(" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\("? A raw string is also an option.
+  elif re.match('(dbl)p?( \(default\))?$', token):
+Manim Community v0.22.1
+
+
+[12/21/26 20:51:24] INFO     Writing                    tex_file_writing.py:110
+                             \special{dvisvgm:raw <g                           
+                             id='unique000'>}e^{i\pi} +                        
+                             1 = 0\special{dvisvgm:raw                         
+                             </g>} to                                          
+                             C:\Users\user\.compass\tmp\manim-check                        
+                             \media\Tex\19212586e39f4a4                        
+                             a.tex                                             
++--------------------- Traceback (most recent call last) ---------------------+
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\cli\render\commands.p |
+| y:122 in render                                                             |
+|                                                                             |
+|   119                     scene = SceneClass()                              |
+|   120                     # Attach explicitly, but preserve custom Scene.re |
+|   121                     Manager(scene)                                    |
+| > 122                     scene.render()                                    |
+|   123     except Exception:                                                 |
+|   124         error_console.print_exception()                               |
+|   125         sys.exit(1)                                                   |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\scene\scene.py:320 in |
+| render                                                                      |
+|                                                                             |
+|    317         bool                                                         |
+|    318             Whether an interactive rerun was requested.              |
+|    319         """                                                          |
+| >  320         return self._get_manager().render(preview)                   |
+|    321                                                                      |
+|    322     def _get_manager(self) -> Manager[Self]:                         |
+|    323         """Return this scene's manager, creating it for legacy entry |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\manager.py:155 in     |
+| render                                                                      |
+|                                                                             |
+|   152                                                                       |
+|   153         self.setup()                                                  |
+|   154         try:                                                          |
+| > 155             self.construct()                                          |
+|   156         except EndSceneEarlyException:                                |
+|   157             # Reaching the configured animation boundary ends the sce |
+|   158             pass                                                      |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\manager.py:193 in     |
+| construct                                                                   |
+|                                                                             |
+|   190                                                                       |
+|   191     def construct(self) -> None:                                      |
+|   192         """Run the managed scene's :meth:`~manim.scene.scene.Scene.co |
+| > 193         self.scene.construct()                                        |
+|   194                                                                       |
+|   195     def post_construct(self) -> None:                                 |
+|   196         """Finalize output after scene construction and tear-down.    |
+|                                                                             |
+| C:\Users\user\.compass\tmp\manim-check\scene.py:6 in construct                          |
+|                                                                             |
+|   3                                                                         |
+|   4 class Formula(Scene):                                                   |
+|   5     def construct(self):                                                |
+| > 6         self.add(MathTex(r"e^{i\pi} + 1 = 0"))                          |
+|   7                                                                         |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\mobject\text\tex_mobj |
+| ect.py:306 in __init__                                                      |
+|                                                                             |
+|   303             joined_string = self._join_tex_strings_with_unique_delimi |
+|   304                 self.tex_strings, self.substrings_to_isolate          |
+|   305             )                                                         |
+| > 306             super().__init__(                                         |
+|   307                 joined_string,                                        |
+|   308                 tex_environment=self.tex_environment,                 |
+|   309                 tex_template=self.tex_template,                       |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\mobject\text\tex_mobj |
+| ect.py:81 in __init__                                                       |
+|                                                                             |
+|    78         self.tex_template: TexTemplate = tex_template                 |
+|    79                                                                       |
+|    80         self.tex_string = tex_string                                  |
+| >  81         file_name = tex_to_svg_file(                                  |
+|    82             self._get_modified_expression(tex_string),                |
+|    83             environment=self.tex_environment,                         |
+|    84             tex_template=self.tex_template,                           |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\utils\tex_file_writin |
+| g.py:65 in tex_to_svg_file                                                  |
+|                                                                             |
+|    62     if svg_file.exists():                                             |
+|    63         return svg_file                                               |
+|    64                                                                       |
+| >  65     dvi_file = compile_tex(                                           |
+|    66         tex_file,                                                     |
+|    67         tex_template.tex_compiler,                                    |
+|    68         tex_template.output_format,                                   |
+|                                                                             |
+| C:\Users\user\.compass\tools\venvs\render\Lib\site-packages\manim\utils\tex_file_writin |
+| g.py:214 in compile_tex                                                     |
+|                                                                             |
+|   211                 tex_file,                                             |
+|   212                 tex_dir,                                              |
+|   213             )                                                         |
+| > 214             cp = subprocess.run(command, stdout=subprocess.DEVNULL)   |
+|   215             if cp.returncode != 0:                                    |
+|   216                 log_file = tex_file.with_suffix(".log")               |
+|   217                 print_all_tex_errors(log_file, compiler, tex_file)    |
+|                                                                             |
+| C:\Users\user\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\ |
+| Lib\subprocess.py:555 in run                                                |
+|                                                                             |
+|    552         kwargs['stdout'] = PIPE                                      |
+|    553         kwargs['stderr'] = PIPE                                      |
+|    554                                                                      |
+| >  555     with Popen(*popenargs, **kwargs) as process:                     |
+|    556         try:                                                         |
+|    557             stdout, stderr = process.communicate(input, timeout=time |
+|    558         except TimeoutExpired as exc:                                |
+|                                                                             |
+| C:\Users\user\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\ |
+| Lib\subprocess.py:1039 in __init__                                          |
+|                                                                             |
+|   1036                     self.stderr = io.TextIOWrapper(self.stderr,      |
+|   1037                             encoding=encoding, errors=errors)        |
+|   1038                                                                      |
+| > 1039             self._execute_child(args, executable, preexec_fn, close_ |
+|   1040                                 pass_fds, cwd, env,                  |
+|   1041                                 startupinfo, creationflags, shell,   |
+|   1042                                 p2cread, p2cwrite,                   |
+|                                                                             |
+| C:\Users\user\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\ |
+| Lib\subprocess.py:1553 in _execute_child                                    |
+|                                                                             |
+|   1550                                                                      |
+|   1551             # Start the process                                      |
+|   1552             try:                                                     |
+| > 1553                 hp, ht, pid, tid = _winapi.CreateProcess(executable, |
+|   1554                                          # no special security       |
+|   1555                                          None, None,                 |
+|   1556                                          int(not close_fds),         |
++-----------------------------------------------------------------------------+
+FileNotFoundError: [WinError 2] The system cannot find the file specified
+

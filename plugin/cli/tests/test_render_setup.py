@@ -58,11 +58,11 @@ def home(tmp_path, monkeypatch):
     return folder
 
 
-def tree_of(folder):
+def list_tree(folder):
     return sorted(str(path.relative_to(folder)) for path in Path(folder).rglob("*"))
 
 
-def finder(**found):
+def make_finder(**found):
     """A `which` stand-in: names in `found` resolve to their path, others to None."""
     return lambda name, path=None: found.get(name)
 
@@ -80,11 +80,19 @@ class StandIn:
         self.system = system
         self.calls = []
         self.envs = []
+        self.tex_packages = set()
+        self.refuse_installs = False
 
     def __call__(self, argv, timeout, env=None):
         argv = list(argv)
         self.calls.append(argv)
         self.envs.append(env)
+        if len(argv) > 2 and argv[1] == "install" and not self.refuse_installs:
+            self.tex_packages.update(argv[2:])
+        if len(argv) > 2 and argv[1] == "info":
+            blocks = [f"package:     {name}\ninstalled:   {'Yes' if name in self.tex_packages else 'No'}\n"
+                      for name in argv[2:]]
+            return renderlib.ProcessResult(0, "\n".join(blocks))
         if "-c" in argv and argv[0] in self.versions:
             return renderlib.ProcessResult(0, self.versions[argv[0]] + "\n")
         if "-c" in argv and argv[0].replace("\\", "/").endswith(ENV_INTERPRETER):
@@ -101,7 +109,7 @@ class StandIn:
             lay_down_tinytex(Path(out), "Windows")
         return renderlib.ProcessResult(0, "")
 
-    def commands(self):
+    def list_commands(self):
         return [" ".join(call) for call in self.calls]
 
 
@@ -140,7 +148,7 @@ class Downloader:
 def setup_manim(home, dry_run=False, which=None, pythons=None, **kwargs):
     runner = kwargs.pop("runner", None) or StandIn(home, **kwargs)
     result = render.setup_manim(
-        dry_run=dry_run, runner=runner, which=which or finder(), pythons=pythons or ["py311"])
+        dry_run=dry_run, runner=runner, which=which or make_finder(), pythons=pythons or ["py311"])
     return runner, result
 
 
@@ -148,7 +156,7 @@ def setup_latex(home, system=SYSTEM, add=None, dry_run=False, which=None, downlo
     runner = StandIn(home, system=system)
     downloader = downloader or Downloader(system)
     result = render.setup_latex(
-        add=add, dry_run=dry_run, runner=runner, which=which or finder(),
+        add=add, dry_run=dry_run, runner=runner, which=which or make_finder(),
         download=downloader, system=system, machine="x86_64")
     return runner, downloader, result
 
@@ -164,17 +172,17 @@ def test_the_tool_folder_defaults_to_dot_compass_in_the_user_folder(monkeypatch)
 
 def test_looking_up_the_tool_folder_creates_nothing(home):
     render.find_tool_folder()
-    assert tree_of(home) == []
+    assert list_tree(home) == []
 
 
 @pytest.mark.parametrize("system, expected", [("Windows", "Scripts/python.exe"), ("Linux", "bin/python"), ("Darwin", "bin/python")])
 def test_the_interpreter_path_follows_the_platform(system, expected):
-    assert renderlib.venv_interpreter(Path("env"), system) == Path("env") / expected
+    assert renderlib.find_venv_interpreter(Path("env"), system) == Path("env") / expected
 
 
 def test_uv_makes_the_environment_and_installs_into_its_interpreter(home):
-    runner, result = setup_manim(home, which=finder(uv="uv-path"))
-    commands = runner.commands()
+    runner, result = setup_manim(home, which=make_finder(uv="uv-path"))
+    commands = runner.list_commands()
     venv = home / "tools" / "venvs" / "render"
     assert any(c.startswith("uv-path venv --python >=3.11") and c.endswith(str(venv)) for c in commands)
     install = [c for c in commands if " pip install " in c]
@@ -185,14 +193,14 @@ def test_uv_makes_the_environment_and_installs_into_its_interpreter(home):
 
 
 def test_uv_venv_call_keeps_the_python_requirement_as_one_argument(home):
-    runner, _ = setup_manim(home, which=finder(uv="uv-path"))
+    runner, _ = setup_manim(home, which=make_finder(uv="uv-path"))
     call = next(c for c in runner.calls if c[:2] == ["uv-path", "venv"])
     assert call[call.index("--python") + 1] == ">=3.11"
 
 
 def test_without_uv_it_uses_venv_and_the_environments_own_pip(home):
     runner, _ = setup_manim(home, versions={"py311": "3.11"})
-    commands = runner.commands()
+    commands = runner.list_commands()
     venv = home / "tools" / "venvs" / "render"
     assert any(c == f"py311 -m venv {venv}" for c in commands)
     install = [c for c in commands if " -m pip " in c]
@@ -201,7 +209,7 @@ def test_without_uv_it_uses_venv_and_the_environments_own_pip(home):
 
 
 def test_no_call_runs_pip_with_the_running_interpreter(home):
-    for which in (finder(), finder(uv="uv-path")):
+    for which in (make_finder(), make_finder(uv="uv-path")):
         runner, _ = setup_manim(home, which=which, versions={"py311": "3.11"})
         for call in runner.calls:
             assert not (call[0] == sys.executable and "pip" in call)
@@ -226,22 +234,22 @@ def test_the_first_candidate_that_is_new_enough_wins(home):
 
 
 def test_a_second_run_with_the_pinned_version_installed_installs_nothing(home):
-    runner, first = setup_manim(home, which=finder(uv="uv-path"))
-    interpreter = renderlib.venv_interpreter(home / "tools" / "venvs" / "render", SYSTEM)
+    runner, first = setup_manim(home, which=make_finder(uv="uv-path"))
+    interpreter = renderlib.find_venv_interpreter(home / "tools" / "venvs" / "render", SYSTEM)
     assert interpreter.exists()
     again = StandIn(home, installed=renderlib.MANIM_VERSION)
-    _, second = setup_manim(home, which=finder(uv="uv-path"), runner=again)
-    assert not any(" pip " in c or " venv" in c for c in again.commands())
+    _, second = setup_manim(home, which=make_finder(uv="uv-path"), runner=again)
+    assert not any(" pip " in c or " venv" in c for c in again.list_commands())
     assert not second.changed
     assert renderlib.MANIM_VERSION in render.format_setup(second)
 
 
 def test_a_different_installed_version_is_installed_over(home):
-    setup_manim(home, which=finder(uv="uv-path"))
+    setup_manim(home, which=make_finder(uv="uv-path"))
     again = StandIn(home, installed="0.18.0")
-    setup_manim(home, which=finder(uv="uv-path"), runner=again)
-    assert any(" pip install " in c and MANIM_PIN in c for c in again.commands())
-    assert not any(c.startswith("uv-path venv") for c in again.commands())
+    setup_manim(home, which=make_finder(uv="uv-path"), runner=again)
+    assert any(" pip install " in c and MANIM_PIN in c for c in again.list_commands())
+    assert not any(c.startswith("uv-path venv") for c in again.list_commands())
 
 
 def test_a_failed_install_raises_with_the_last_lines(home):
@@ -252,7 +260,7 @@ def test_a_failed_install_raises_with_the_last_lines(home):
             return super().__call__(argv, timeout, env)
 
     with pytest.raises(render.SetupError, match="no matching distribution"):
-        setup_manim(home, which=finder(uv="uv-path"), runner=Failing(home))
+        setup_manim(home, which=make_finder(uv="uv-path"), runner=Failing(home))
 
 
 def test_installs_run_with_a_900_second_limit(home):
@@ -263,15 +271,15 @@ def test_installs_run_with_a_900_second_limit(home):
             seen.append(timeout)
             return super().__call__(argv, timeout, env)
 
-    setup_manim(home, which=finder(uv="uv-path"), runner=Recording(home))
+    setup_manim(home, which=make_finder(uv="uv-path"), runner=Recording(home))
     assert 900 in seen
 
 
 def test_dry_run_prints_each_command_and_writes_nothing(home):
-    runner, result = setup_manim(home, which=finder(uv="uv-path"), dry_run=True)
+    runner, result = setup_manim(home, which=make_finder(uv="uv-path"), dry_run=True)
     text = render.format_setup(result)
     assert "uv-path venv" in text and MANIM_PIN in text
-    assert tree_of(home) == []
+    assert list_tree(home) == []
     assert not result.changed
     assert not any("venv" in c or "install" in c for c in runner.calls)
 
@@ -280,24 +288,24 @@ def test_setup_writes_nothing_under_the_project_or_its_vault(home, tmp_path, mon
     project = tmp_path / "project"
     (project / ".compass").mkdir(parents=True)
     monkeypatch.chdir(project)
-    before = tree_of(project)
-    setup_manim(home, which=finder(uv="uv-path"))
+    before = list_tree(project)
+    setup_manim(home, which=make_finder(uv="uv-path"))
     setup_latex(home)
-    assert tree_of(project) == before
+    assert list_tree(project) == before
     assert (home / "tools").is_dir()
 
 
 def test_latex_on_the_path_is_used_and_nothing_downloads(home):
-    runner, downloader, result = setup_latex(home, which=finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
+    runner, downloader, result = setup_latex(home, which=make_finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
     assert downloader.urls == []
     assert runner.calls == []
     assert not result.changed
     assert "/bin/latex" in render.format_setup(result)
-    assert tree_of(home) == []
+    assert list_tree(home) == []
 
 
 def test_latex_without_dvisvgm_on_the_path_still_installs_tinytex(home):
-    _, downloader, _ = setup_latex(home, which=finder(latex="/bin/latex"))
+    _, downloader, _ = setup_latex(home, which=make_finder(latex="/bin/latex"))
     assert len(downloader.urls) == 1
 
 
@@ -344,13 +352,13 @@ def test_no_install_script_runs_and_appdata_tinytex_is_untouched(home, tmp_path,
     kept.parent.mkdir(parents=True)
     kept.write_text("kept", encoding="utf-8")
     monkeypatch.setenv("APPDATA", str(appdata))
-    before = tree_of(appdata)
+    before = list_tree(appdata)
     for system in ("Windows", "Linux"):
         runner, downloader, _ = setup_latex(home, system=system)
-        everything = runner.commands() + downloader.urls
+        everything = runner.list_commands() + downloader.urls
         assert not any("install-bin" in text or text.endswith(".ps1") for text in everything)
     assert kept.read_text(encoding="utf-8") == "kept"
-    assert tree_of(appdata) == before
+    assert list_tree(appdata) == before
 
 
 def test_add_installs_one_more_package_with_that_tinytexs_tlmgr(home):
@@ -371,11 +379,44 @@ def test_add_takes_several_packages_in_one_call(home):
     assert install[2:] == ["physics", "braket"]
 
 
+def test_add_of_a_package_manim_already_needs_is_listed_once(home):
+    runner, _, _ = setup_latex(home, add=["physics"])
+    (install,) = [c for c in runner.calls if len(c) > 1 and c[1] == "install"]
+    assert install.count("physics") == 1
+
+
 def test_add_with_no_tinytex_installs_it_first(home):
-    runner, downloader, _ = setup_latex(home, add=["physics"])
+    runner, downloader, _ = setup_latex(home, add=["braket"])
     assert len(downloader.urls) == 1
     installs = [c for c in runner.calls if len(c) > 1 and c[1] == "install"]
-    assert installs[-1][-1] == "physics"
+    assert installs[-1][-1] == "braket"
+
+
+def list_tlmgr_calls(runner):
+    return [c for c in runner.calls if len(c) > 1 and c[1] in ("update", "install", "info")]
+
+
+def test_tlmgr_is_updated_before_it_installs_anything(home):
+    runner, _, _ = setup_latex(home)
+    kinds = [c[1] for c in list_tlmgr_calls(runner)]
+    assert kinds[:2] == ["update", "install"]
+    assert list_tlmgr_calls(runner)[0][2:] == ["--self"]
+
+
+def test_each_package_is_checked_after_the_install(home):
+    runner, _, _ = setup_latex(home, add=["braket"])
+    (info,) = [c for c in runner.calls if len(c) > 1 and c[1] == "info"]
+    assert "standalone" in info and info[-1] == "braket"
+
+
+def test_an_install_tlmgr_refused_with_exit_0_is_an_error_naming_the_packages(home):
+    runner = StandIn(home)
+    runner.refuse_installs = True
+    with pytest.raises(render.SetupError) as raised:
+        render.setup_latex(runner=runner, which=make_finder(), download=Downloader(),
+                           system=SYSTEM, machine="x86_64")
+    assert "standalone" in str(raised.value)
+    assert not (home / "tools" / "tinytex" / renderlib.TINYTEX_MARKER).exists()
 
 
 def test_a_second_latex_setup_installs_nothing(home):
@@ -397,7 +438,7 @@ def test_an_interrupted_latex_setup_runs_the_package_install_again(home):
             return super().__call__(argv, timeout, env)
 
     with pytest.raises(render.SetupError, match="cannot reach"):
-        render.setup_latex(runner=FailsOnce(home), which=finder(), download=Downloader(),
+        render.setup_latex(runner=FailsOnce(home), which=make_finder(), download=Downloader(),
                            system=SYSTEM, machine="x86_64")
     runner, downloader, _ = setup_latex(home)
     assert downloader.urls == []
@@ -406,7 +447,7 @@ def test_an_interrupted_latex_setup_runs_the_package_install_again(home):
 
 def test_add_with_system_latex_and_no_tlmgr_is_refused(home):
     with pytest.raises(render.SetupError, match="tlmgr"):
-        setup_latex(home, add=["physics"], which=finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
+        setup_latex(home, add=["physics"], which=make_finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
 
 
 def test_a_compass_system_folder_with_a_space_is_refused_naming_compass_home(tmp_path, monkeypatch):
@@ -415,14 +456,14 @@ def test_a_compass_system_folder_with_a_space_is_refused_naming_compass_home(tmp
     monkeypatch.setenv("COMPASS_HOME", str(spaced))
     with pytest.raises(render.SetupError, match="COMPASS_HOME"):
         setup_latex(spaced)
-    assert tree_of(spaced) == []
+    assert list_tree(spaced) == []
 
 
 def test_a_spaced_folder_does_not_block_system_latex(tmp_path, monkeypatch):
     spaced = tmp_path / "my folder"
     spaced.mkdir()
     monkeypatch.setenv("COMPASS_HOME", str(spaced))
-    _, _, result = setup_latex(spaced, which=finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
+    _, _, result = setup_latex(spaced, which=make_finder(latex="/bin/latex", dvisvgm="/bin/dvisvgm"))
     assert not result.changed
 
 
@@ -430,14 +471,14 @@ def test_latex_dry_run_lists_the_download_and_the_commands_and_writes_nothing(ho
     runner, downloader, result = setup_latex(home, dry_run=True, add=["physics"])
     text = render.format_setup(result)
     assert "TinyTeX-1-" in text and "tlmgr" in text and "physics" in text
-    assert tree_of(home) == []
+    assert list_tree(home) == []
     assert downloader.urls == []
     assert runner.calls == []
 
 
 def test_an_unsupported_platform_is_refused_naming_it(home):
     with pytest.raises(render.SetupError, match="Plan9"):
-        render.setup_latex(runner=StandIn(home), which=finder(), download=Downloader(),
+        render.setup_latex(runner=StandIn(home), which=make_finder(), download=Downloader(),
                            system="Plan9", machine="x86_64")
 
 
@@ -445,7 +486,7 @@ def make_environment(home):
     """A tool environment with a stand-in interpreter and a stand-in program,
     and a TinyTeX `bin` folder when `tinytex` is set in the caller."""
     env_dir = home / "tools" / "venvs" / "render"
-    interpreter = renderlib.venv_interpreter(env_dir, SYSTEM)
+    interpreter = renderlib.find_venv_interpreter(env_dir, SYSTEM)
     interpreter.parent.mkdir(parents=True)
     for name in (interpreter.name, "manim.exe" if ON_WINDOWS else "manim"):
         path = interpreter.parent / name
@@ -515,6 +556,19 @@ def test_a_run_without_a_tool_passes_no_environment(home):
     runner = CommandRunner()
     render.run(["python", "-c", "pass"], runner=runner)
     assert runner.calls == [(["python", "-c", "pass"], None)]
+
+
+def test_the_recorded_missing_class_log_gets_the_add_fix_for_that_package():
+    text = (FIXTURES / "manim-mathtex-missing-cls.txt").read_text(encoding="utf-8")
+    fixes = [fix for cause_id, _, fix in renderlib.match_traps(text) if cause_id == "latex-missing-sty"]
+    assert len(fixes) == 1
+    assert "add=['standalone']" in fixes[0]
+
+
+def test_the_recorded_tlmgr_refusal_gets_the_update_cause():
+    text = (FIXTURES / "tlmgr-needs-update.txt").read_text(encoding="utf-8")
+    ids = [cause_id for cause_id, _, _ in renderlib.match_traps(text)]
+    assert ids == ["tlmgr-needs-update"]
 
 
 def test_the_recorded_mathtex_traceback_gets_the_latex_cause(home):
