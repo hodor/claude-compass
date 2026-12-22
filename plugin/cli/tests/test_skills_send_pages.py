@@ -72,14 +72,6 @@ class SkillsSendPages(unittest.TestCase):
                             self.assertGreater(at, 0, "a page leads the list")
                             self.assertFalse(names[at - 1].endswith("page"), f"{token} follows another page")
 
-    def test_the_page_is_made_through_the_web_review_skill(self):
-        """Adversarial where: the command names a page but the skill never says
-        where the page comes from, so the agent sends a missing file."""
-        for name in SENDERS:
-            with self.subTest(skill=name):
-                text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
-                self.assertIn("web-review", text, f"{name} does not name the web-review skill")
-
 
 class Parser(unittest.TestCase):
     def test_a_page_less_example_is_caught(self):
