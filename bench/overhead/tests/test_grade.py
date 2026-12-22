@@ -648,3 +648,16 @@ def test_a_private_root_inside_a_git_work_tree_is_refused(tmp_path, git):
     git(repo, "init")
     with pytest.raises(grade.Refused):
         grade.prepare(private_root=repo / "private")
+
+
+def test_score_defaults_to_the_pilot_report_in_the_whole_overhead_folder(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_score(*, private_root, report_path):
+        seen["report"] = Path(report_path)
+        return {"total": {"agree": 0, "items": 0}}, []
+
+    monkeypatch.delenv("COMPASS_BENCH_REPORT", raising=False)
+    monkeypatch.setattr(grade, "score", fake_score)
+    assert grade.main(["--private-root", str(tmp_path), "score"]) == 0
+    assert seen["report"].parts[-4:] == (".compass", "research", "whole-overhead", "RESEARCH-whole-overhead-pilot.md")
