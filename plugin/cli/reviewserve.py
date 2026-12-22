@@ -29,8 +29,7 @@ another port searches from that one. Every service on the machine writes that
 record, each while it holds `review-ports.lock` beside it, and a project's entry
 stays until its folder is known to be gone.
 
-`<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`, readable by
-its owner alone where the system supports it (`restrict_to_owner`). The secret is
+`<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
 `token_for(secret, review id)`, the lowercase hex HMAC-SHA256 of the id, and the
 same for every document of the review. `<vault>/tmp/review/serve.lock` is held
@@ -501,65 +500,10 @@ def write_info(compass_vault, info):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        temporary.touch(mode=0o600, exist_ok=False)
-        restrict_to_owner(temporary)
         temporary.write_text(json.dumps(info, indent=2), encoding="utf-8")
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def restrict_to_owner(path):
-    """Give the file `path` a Windows access list that names the current user
-    alone and inherits nothing from its folder. Elsewhere the mode the file is
-    made with does this, and a file system with no access lists keeps what it
-    has."""
-    if sys.platform == "win32" and not set_owner_only_list(path):
-        sys.stderr.write("compass review: the file that holds the secret could not be restricted to its owner\n")
-
-
-def set_owner_only_list(path):
-    """Replace the access list of `path` on Windows with one entry, the current
-    user in full. Returns whether the system took it."""
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-                                             ctypes.POINTER(wintypes.DWORD)]
-    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    advapi32.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
-    token, name, descriptor = wintypes.HANDLE(), ctypes.c_void_p(), ctypes.c_void_p()
-    token_query, token_user, dacl, protected_dacl = 0x0008, 1, 0x00000004, 0x80000000
-    try:
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)):
-            return False
-        size = wintypes.DWORD()
-        advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
-        held = ctypes.create_string_buffer(size.value)
-        if not advapi32.GetTokenInformation(token, token_user, held, size, ctypes.byref(size)):
-            return False
-        # A TOKEN_USER starts with the pointer to the user's SID.
-        sid = ctypes.c_void_p.from_buffer(held)
-        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(name)):
-            return False
-        only_user = f"D:P(A;;FA;;;{ctypes.wstring_at(name.value)})"
-        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(only_user, 1, ctypes.byref(descriptor), None):
-            return False
-        return bool(advapi32.SetFileSecurityW(str(path), dacl | protected_dacl, descriptor))
-    finally:
-        for block in (name, descriptor):
-            if block:
-                kernel32.LocalFree(block)
-        if token:
-            kernel32.CloseHandle(token)
 
 
 def ports_path():
