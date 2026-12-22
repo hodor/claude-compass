@@ -1,0 +1,547 @@
+{
+ "agent_links": {
+  "agents": 2,
+  "calls_found": 1,
+  "exact": 1,
+  "unlinked": 1,
+  "upper_bound": 0
+ },
+ "by_day": [
+  {
+   "cost_usd": 0.000126,
+   "day": "2026-12-17",
+   "groups": {
+    "Compass text": {
+     "cost_usd": 0.0,
+     "tokens": 0.0
+    },
+    "everything else": {
+     "cost_usd": 0.000126,
+     "tokens": 45.0
+    },
+    "work inside Compass's agents": {
+     "cost_usd": 0.0,
+     "tokens": 0.0
+    }
+   },
+   "requests": 1,
+   "totals": {
+    "cache_read": 0,
+    "cache_write": 40,
+    "cache_write_1h": 0,
+    "input": 3,
+    "output": 2,
+    "requests": 1
+   }
+  },
+  {
+   "cost_usd": 0.0006090000000000001,
+   "day": "2026-12-18",
+   "groups": {
+    "Compass text": {
+     "cost_usd": 0.0,
+     "tokens": 0.0
+    },
+    "everything else": {
+     "cost_usd": 0.00033243944636678204,
+     "tokens": 134.42906574394465
+    },
+    "work inside Compass's agents": {
+     "cost_usd": 0.000276560553633218,
+     "tokens": 93.57093425605537
+    }
+   },
+   "requests": 1,
+   "totals": {
+    "cache_read": 0,
+    "cache_write": 210,
+    "cache_write_1h": 0,
+    "input": 12,
+    "output": 6,
+    "requests": 1
+   }
+  },
+  {
+   "cost_usd": 0.009146,
+   "day": "2026-12-19",
+   "groups": {
+    "Compass text": {
+     "cost_usd": 0.002282808836742521,
+     "tokens": 2697.3883647300554
+    },
+    "everything else": {
+     "cost_usd": 0.005540623639141724,
+     "tokens": 4425.949255848723
+    },
+    "work inside Compass's agents": {
+     "cost_usd": 0.0013225675241157555,
+     "tokens": 727.6623794212219
+    }
+   },
+   "requests": 11,
+   "totals": {
+    "cache_read": 4750,
+    "cache_write": 2874,
+    "cache_write_1h": 0,
+    "input": 98,
+    "output": 129,
+    "requests": 11
+   }
+  }
+ ],
+ "by_group": {
+  "Compass text": {
+   "cost_share": 0.23103014236843655,
+   "cost_usd": 0.0022828088367425215,
+   "token_share": 0.33202712515141014,
+   "tokens": {
+    "cache_read": 1853.2893012508018,
+    "cache_write": 818.5635593178665,
+    "input": 25.53550416138744,
+    "output": 0.0,
+    "total": 2697.388364730056
+   }
+  },
+  "everything else": {
+   "cost_share": 0.6071311694675139,
+   "cost_usd": 0.005999063085508505,
+   "token_share": 0.5668855639577384,
+   "tokens": {
+    "cache_read": 2632.2412453729926,
+    "cache_write": 1819.1296170637129,
+    "input": 44.00745915596145,
+    "output": 110.0,
+    "total": 4605.378321592667
+   }
+  },
+  "work inside Compass's agents": {
+   "cost_share": 0.16183868816404956,
+   "cost_usd": 0.0015991280777489735,
+   "token_share": 0.10108731089085146,
+   "tokens": {
+    "cache_read": 264.46945337620576,
+    "cache_write": 486.3068236184203,
+    "input": 43.45703668265112,
+    "output": 27.0,
+    "total": 821.2333136772772
+   }
+  }
+ },
+ "by_kind": {
+  "capture-worker": {
+   "cost_usd": 0.0006090000000000001,
+   "totals": {
+    "cache_read": 0,
+    "cache_write": 210,
+    "cache_write_1h": 0,
+    "input": 12,
+    "output": 6,
+    "requests": 1
+   }
+  },
+  "main": {
+   "cost_usd": 0.0069724999999999995,
+   "totals": {
+    "cache_read": 4200,
+    "cache_write": 2165,
+    "cache_write_1h": 0,
+    "input": 40,
+    "output": 106,
+    "requests": 7
+   }
+  },
+  "subagent": {
+   "cost_usd": 0.0022995,
+   "totals": {
+    "cache_read": 550,
+    "cache_write": 749,
+    "cache_write_1h": 0,
+    "input": 61,
+    "output": 25,
+    "requests": 5
+   }
+  }
+ },
+ "by_part": [
+  {
+   "cost_usd": 0.0013850220870212035,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "Claude Code's system prompt",
+   "requests": 8,
+   "tokens": {
+    "cache_read": 584.9277617072592,
+    "cache_write": 517.5693930269784,
+    "input": 16.302914141515636,
+    "output": 0.0,
+    "total": 1118.8000688757534
+   }
+  },
+  {
+   "cost_usd": 0.0013300298417646848,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "the model's own output",
+   "requests": 7,
+   "tokens": {
+    "cache_read": 49.19468503832257,
+    "cache_write": 96.74617869904326,
+    "input": 1.6224632566220345,
+    "output": 108.0,
+    "total": 255.56332699398786
+   }
+  },
+  {
+   "cost_usd": 0.0010995,
+   "group": "work inside Compass's agents",
+   "measured_tokens": 0.0,
+   "part": "general-purpose agents started by skill build",
+   "requests": 2,
+   "tokens": {
+    "cache_read": 250.0,
+    "cache_write": 345.0,
+    "input": 36.0,
+    "output": 14.0,
+    "total": 645.0
+   }
+  },
+  {
+   "cost_usd": 0.0008094135425144728,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "tool definitions",
+   "requests": 9,
+   "tokens": {
+    "cache_read": 374.7649313184138,
+    "cache_write": 302.7247489594843,
+    "input": 7.562588491960369,
+    "output": 0.0,
+    "total": 685.0522687698585
+   }
+  },
+  {
+   "cost_usd": 0.0006561180125404632,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "your messages",
+   "requests": 7,
+   "tokens": {
+    "cache_read": 448.44461730889867,
+    "cache_write": 241.11291627851037,
+    "input": 4.245630056648736,
+    "output": 0.0,
+    "total": 693.8031636440578
+   }
+  },
+  {
+   "cost_usd": 0.000629895200293945,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "tool results",
+   "requests": 4,
+   "tokens": {
+    "cache_read": 147.33945445941714,
+    "cache_write": 242.357513781564,
+    "input": 4.633735197046634,
+    "output": 0.0,
+    "total": 394.33070343802774
+   }
+  },
+  {
+   "cost_usd": 0.0005594135884385361,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "agent builder",
+   "requests": 7,
+   "tokens": {
+    "cache_read": 233.8709883355853,
+    "cache_write": 206.57225440235877,
+    "input": 9.79792679954032,
+    "output": 0.0,
+    "total": 450.24116953748444
+   }
+  },
+  {
+   "cost_usd": 0.0005104499999999999,
+   "group": "Compass text",
+   "measured_tokens": 205.0,
+   "part": "command coverage",
+   "requests": 1,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 200.9,
+    "input": 4.1,
+    "output": 0.0,
+    "total": 205.0
+   }
+  },
+  {
+   "cost_usd": 0.00041149072739953327,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "skill build",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 812.4529970612396,
+    "cache_write": 128.22269296178058,
+    "input": 4.844347644478921,
+    "output": 0.0,
+    "total": 945.5200376674991
+   }
+  },
+  {
+   "cost_usd": 0.00036679301804883534,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "Claude Code notices",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 389.95184113817277,
+    "cache_write": 129.9638989169675,
+    "input": 1.444043321299639,
+    "output": 0.0,
+    "total": 521.35978337644
+   }
+  },
+  {
+   "cost_usd": 0.000305408955328903,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "tool calls",
+   "requests": 4,
+   "tokens": {
+    "cache_read": 133.02514533683438,
+    "cache_write": 114.65708293319592,
+    "input": 2.7318667311148994,
+    "output": 0.0,
+    "total": 250.4140950011452
+   }
+  },
+  {
+   "cost_usd": 0.00029343441443906827,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "rule compass-pipeline",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 311.9614729105382,
+    "cache_write": 103.971119133574,
+    "input": 1.1552346570397112,
+    "output": 0.0,
+    "total": 417.0878267011519
+   }
+  },
+  {
+   "cost_usd": 0.00025562807774897364,
+   "group": "work inside Compass's agents",
+   "measured_tokens": 0.0,
+   "part": "your messages",
+   "requests": 3,
+   "tokens": {
+    "cache_read": 14.469453376205788,
+    "cache_write": 97.30682361842032,
+    "input": 5.457036682651119,
+    "output": 0.0,
+    "total": 117.23331367727724
+   }
+  },
+  {
+   "cost_usd": 0.0002329135664610104,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "your own",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 247.6194191227397,
+    "cache_write": 82.52707581227436,
+    "input": 0.9169675090252708,
+    "output": 0.0,
+    "total": 331.0634624440394
+   }
+  },
+  {
+   "cost_usd": 0.00014932203389830508,
+   "group": "work inside Compass's agents",
+   "measured_tokens": 0.0,
+   "part": "the model's own output",
+   "requests": 3,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 7.4576271186440675,
+    "input": 0.3389830508474576,
+    "output": 13.0,
+    "total": 20.796610169491522
+   }
+  },
+  {
+   "cost_usd": 0.00014131677018633542,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "skill plan",
+   "requests": 1,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 55.900621118012424,
+    "input": 0.782608695652174,
+    "output": 0.0,
+    "total": 56.683229813664596
+   }
+  },
+  {
+   "cost_usd": 0.00013154121404555723,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "command review",
+   "requests": 3,
+   "tokens": {
+    "cache_read": 318.97085931678237,
+    "cache_write": 37.959667852906286,
+    "input": 2.372479240806643,
+    "output": 0.0,
+    "total": 359.3030064104953
+   }
+  },
+  {
+   "cost_usd": 0.00012837755631709235,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "hook conventions",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 136.48314439836045,
+    "cache_write": 45.48736462093863,
+    "input": 0.5054151624548736,
+    "output": 0.0,
+    "total": 182.47592418175395
+   }
+  },
+  {
+   "cost_usd": 0.000126,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "sessions that could not be split",
+   "requests": 1,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 40.0,
+    "input": 3.0,
+    "output": 2.0,
+    "total": 45.0
+   }
+  },
+  {
+   "cost_usd": 0.00010678456591639872,
+   "group": "Compass text",
+   "measured_tokens": 0.0,
+   "part": "skill obsidian",
+   "requests": 2,
+   "tokens": {
+    "cache_read": 39.549839228295816,
+    "cache_write": 39.549839228295816,
+    "input": 1.977491961414791,
+    "output": 0.0,
+    "total": 81.07717041800643
+   }
+  },
+  {
+   "cost_usd": 0.00010244990882766216,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "file reads",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 198.48061377220844,
+    "cache_write": 31.976223818149894,
+    "input": 1.3306439525332854,
+    "output": 0.0,
+    "total": 231.7874815428916
+   }
+  },
+  {
+   "cost_usd": 6.376271186440677e-05,
+   "group": "work inside Compass's agents",
+   "measured_tokens": 0.0,
+   "part": "tool results",
+   "requests": 1,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 24.610169491525422,
+    "input": 1.11864406779661,
+    "output": 0.0,
+    "total": 25.72881355932203
+   }
+  },
+  {
+   "cost_usd": 5.5018952707325296e-05,
+   "group": "everything else",
+   "measured_tokens": 0.0,
+   "part": "task and agent messages",
+   "requests": 5,
+   "tokens": {
+    "cache_read": 58.49277617072592,
+    "cache_write": 19.494584837545126,
+    "input": 0.21660649819494585,
+    "output": 0.0,
+    "total": 78.203967506466
+   }
+  },
+  {
+   "cost_usd": 3.0915254237288135e-05,
+   "group": "work inside Compass's agents",
+   "measured_tokens": 0.0,
+   "part": "tool calls",
+   "requests": 1,
+   "tokens": {
+    "cache_read": 0.0,
+    "cache_write": 11.932203389830509,
+    "input": 0.5423728813559322,
+    "output": 0.0,
+    "total": 12.474576271186441
+   }
+  }
+ ],
+ "command_results": {
+  "estimated": 1,
+  "measured": 1
+ },
+ "cost_usd": 0.009881,
+ "days": 7,
+ "files": 6,
+ "method": 3,
+ "period": {
+  "from": "2026-12-13T12:00:00+00:00",
+  "to": "2026-12-20T12:00:00+00:00"
+ },
+ "projects": 1,
+ "reconciliation": [
+  {
+   "by_model": {
+    "claude-sonnet-5-5": {
+     "counted": 0,
+     "difference": 6570,
+     "reported": 6570
+    }
+   },
+   "counted": 0,
+   "difference": 6570,
+   "reported": 6570,
+   "restored": false,
+   "restored_base": 0,
+   "windowed": true
+  }
+ ],
+ "sessions": 3,
+ "skipped_lines": 1,
+ "totals": {
+  "cache_read": 4750,
+  "cache_write": 3124,
+  "cache_write_1h": 0,
+  "input": 113,
+  "output": 137,
+  "requests": 13
+ },
+ "undated_requests": 0,
+ "unknown_records": 1,
+ "unpriced_models": [],
+ "unsplit_requests": 1
+}
