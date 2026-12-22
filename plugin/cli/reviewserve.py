@@ -158,7 +158,12 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        an ETag (304 on If-None-Match),
                                        `Cache-Control: no-cache` and one byte range
                                        (206, or 416 past the end). Everything else
-                                       is 404. A script in the served
+                                       is 404, save that a navigation to
+                                       `files/` itself is answered 303 to the
+                                       page, which keeps its fragment. A font or
+                                       a `.json` file says
+                                       `Access-Control-Allow-Origin: null`, for
+                                       the page's own origin. A script in the served
                                        page adds a `<base href>` naming this
                                        route, so its relative addresses reach
                                        it; a page that sets a `<base href>` of
@@ -232,8 +237,8 @@ names a document that is not a whole number, or gives a verdict that is not
 position past the last document is answered 404. Every answer carries
 `Referrer-Policy: no-referrer` (the addresses hold tokens) and
 `X-Content-Type-Options: nosniff`, every answer `Cache-Control: no-store` (a
-`/static` file is kept by the browser, a page's file is `no-cache`), and none a
-CORS header. A bar and a page are framed by the service's own pages alone
+`/static` file is kept by the browser, a page's file is `no-cache`), and only a
+page's font or data file a CORS header. A bar and a page are framed by the service's own pages alone
 (`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options:
 SAMEORIGIN`).
 
@@ -346,6 +351,7 @@ _TOKEN = re.compile(r"[0-9a-f]{64}")
 _PAGE = re.compile(r"[A-Za-z0-9]{8,40}")
 _LENGTH = re.compile(r"[0-9]{1,15}")
 _NONCE = re.compile(r"[A-Za-z0-9]{16,128}")
+CROSS_ORIGIN_READS = (".json", ".woff2")
 
 HOST_SCRIPT = r"""
 (function () {
@@ -1385,6 +1391,11 @@ class Handler:
         """A file beside the page at position `index_text`, streamed from disk."""
         _, request = service.open_review(review_id, read_only=True)
         index = self.document_index(request, index_text)
+        # A script that sends the page to a fragment (`location.href = "#x"`) resolves it under the
+        # page's <base>, this route with no file. The browser carries the fragment to the page.
+        if relative == [""] and self.headers.get("Sec-Fetch-Mode") == "navigate":
+            page = f"/r/{review_id}/{index}/{token_for(service.secret, review_id)}"
+            return self.answer(303, b"", "text/plain", [("Location", page)])
         located = reviewlib.locate(service.vault, request)
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
@@ -1395,6 +1406,10 @@ class Handler:
             status, headers, source = reviewfiles.answer(target, self.headers)
         except OSError:
             raise Refusal(404, "not found")
+        # The page's origin is its own, and it reads a font or fetched data only when the answer
+        # names that origin. A picture, a video and a style need no such header.
+        if target.suffix.lower() in CROSS_ORIGIN_READS:
+            headers = [*headers, ("Access-Control-Allow-Origin", "null")]
         head = response_head(status, headers, "no-cache")
         if source is None:
             self.connection.write(head)

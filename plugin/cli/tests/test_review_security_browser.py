@@ -213,3 +213,31 @@ def test_a_page_of_another_site_cannot_frame_the_bar(session, browser):
         browser.focus()
         server.shutdown()
         server.server_close()
+
+
+def test_a_page_reads_the_data_and_the_font_beside_it(session):
+    """Adversarial where: the page's own origin is refused what it fetches from
+    beside itself."""
+    pictures = (session.project.root / rb.PAGE_REL).parent
+    (pictures / "beside.json").write_text('{"beds": 1}', encoding="utf-8")
+    (pictures / "beside.woff2").write_bytes(b"not a font")
+    session.open_bar()
+    seen = session.frame_eval("""(async function () {
+      var data = await F.fetch('beside.json').then(function (r) { return r.json(); }, function () { return 'refused'; });
+      var font = await F.fetch('beside.woff2', { mode: 'cors' }).then(function (r) { return r.status; },
+                                                                       function () { return 'refused'; });
+      return { data: data, font: font };
+    })()""")
+    assert seen == {"data": {"beds": 1}, "font": 200}, seen
+
+
+def test_a_page_script_that_sends_the_page_to_a_card_lands_on_it(session):
+    """Adversarial where: the script's address resolves under the page's files
+    and the frame is left on an error."""
+    session.open_bar()
+    session.frame_wait("typeof F.deckCurrent === 'function'")
+    address = session.frame_eval("F.location.pathname")
+    session.frame_eval('(F.setTimeout("location.href = \'#slide-c-idea\'"), 1)')
+    session.frame_wait("typeof F.deckCurrent === 'function' && F.deckCurrent() === 'slide-c-idea'",
+                       what="the card the page sent itself to")
+    assert session.frame_eval("F.location.pathname") == address

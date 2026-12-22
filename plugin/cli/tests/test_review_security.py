@@ -457,6 +457,38 @@ def find_told(result, kind, at=0):
     return [m for m in result["told"][at] if m.get("type") == kind]
 
 
+class PageFiles(Secure):
+    """The files beside a page, as a page in an origin of its own reads them."""
+
+    def setUp(self):
+        super().setUp()
+        self.paged = self.send(str(self.page), "--title", "Page question")["id"]
+        (self.page.parent / "beside.json").write_text('{"beds": 1}', encoding="utf-8")
+
+    def build_file_path(self, relative, token=None):
+        return f"/r/{self.paged}/0/{token or self.token(self.paged)}/files/{relative}"
+
+    def test_a_file_beside_a_page_may_be_read_by_the_pages_own_origin_alone(self):
+        """Adversarial where: the page's fetch and fonts are refused for want of
+        a CORS header, or the header lets a named site read the file."""
+        status, headers, _ = self.ask(self.build_file_path("beside.json"))
+        self.assertEqual((status, headers["access-control-allow-origin"]), (200, "null"))
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        (self.page.parent / "beside.png").write_bytes(b"picture")
+        for path in (self.build_bar_path(self.paged), f"/r/{self.paged}/0/{self.token(self.paged)}", "/ping",
+                     self.build_file_path("beside.png")):
+            self.assertNotIn("access-control-allow-origin", self.ask(path)[1])
+
+    def test_a_page_sent_to_a_fragment_under_its_files_address_is_sent_back_to_itself(self):
+        """Adversarial where: a script's jump to a card of its own page resolves
+        under the files address and leaves the frame on an error."""
+        status, headers, _ = self.ask(self.build_file_path(""), headers={"Sec-Fetch-Mode": "navigate"})
+        self.assertEqual((status, headers["location"]), (303, f"/r/{self.paged}/0/{self.token(self.paged)}"))
+        self.assertEqual(self.ask(self.build_file_path(""))[0], 404)
+        forged = self.build_file_path("", token="0" * 64)
+        self.assertEqual(self.ask(forged, headers={"Sec-Fetch-Mode": "navigate"})[0], 403)
+
+
 PAGE_RUN = PAGE_IN_BAR + r"""
 const cfg = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const fetched = [];
