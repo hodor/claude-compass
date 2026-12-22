@@ -26,7 +26,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -34,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import decklib
 import sessionslib
+import tmplib
 from compassapi import meaning, shot
 
 COLD_READ_MODEL = "haiku"
@@ -203,7 +203,7 @@ def _run_with_image(user_text: str, image: Path, model: str,
         except OSError as exc:
             raise meaning.MeaningError("the model could not start: %s" % exc)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        tmplib.remove_tree(folder)
     if done.returncode != 0:
         detail = (done.stderr or done.stdout or "").strip().splitlines()
         raise meaning.MeaningError("the model failed (exit %d)%s" % (
@@ -280,7 +280,7 @@ def render_picture(card: Dict[str, Any],
         source.write_text(page, encoding="utf-8")
         shot.take(str(source), out, width=width, height=height, wait_ms=100)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        tmplib.remove_tree(folder)
     return out
 
 
