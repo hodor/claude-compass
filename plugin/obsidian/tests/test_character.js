@@ -87,7 +87,7 @@ describe("the shipped character module", () => {
     assert.deepEqual([...c.STATES].sort(), [...STATE_IDS].sort());
     assert.deepEqual([...c.EVENTS].sort(), [...EVENT_IDS].sort());
     assert.equal(c.STATES.length, 43);
-    assert.equal(c.EVENTS.length, 73);
+    assert.equal(c.EVENTS.length, 75);
   });
 
   it("draws a 32 by 32 crisp pixel figure of whole cells for each look, named for a screen reader and moved by CSS and SMIL only", () => {

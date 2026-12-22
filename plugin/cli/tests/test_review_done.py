@@ -99,6 +99,20 @@ class DoneProject(web_tests.WebProject):
     def done(self, body=None, **kw):
         return self.route("done", {} if body is None else body, **kw)
 
+    def start(self, *docs, **kw):
+        """A web review of `docs` whose pages have every question answered, so the
+        tests of Finish review meet no open question."""
+        request = super().start(*docs, **kw)
+        self.answer_questions(request)
+        return request
+
+    def answer_questions(self, request):
+        located = reviewlib.locate(self.vault, request)
+        for index, (rel, page) in enumerate(located[1]):
+            if rel.lower().endswith(".html"):
+                for answer_id, about in reviewlib.page_answers(page.read_text(encoding="utf-8")):
+                    reviewlib.save_answer(self.request_file(), index, answer_id, "yes", "", about)
+
     def request_file(self, rid=None):
         return reviewlib.review_dir(self.vault) / f"{rid or self.rid}.request.json"
 
@@ -117,6 +131,7 @@ class DoneProject(web_tests.WebProject):
                                                   "after_send": after_send}
         self.write_notes(self.rid, [make_note("n1")], index=page_index, file=rel, status=status)
         self.write_send(self.rid, 1, index=page_index, file=rel)
+        self.answer_questions(reviewlib.read_json(self.request_file()))
 
 
 class Finishing(DoneProject):

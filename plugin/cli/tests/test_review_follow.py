@@ -108,6 +108,7 @@ class Following(WebProject):
         self.fail("the condition did not come true")
 
     def close_review(self, rid):
+        self.answer_questions(reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{rid}.request.json"))
         status, answer = self.route("done", {}, rid=rid)
         self.assertEqual(status, 200, answer)
 
