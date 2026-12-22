@@ -193,6 +193,28 @@ def test_xdist_worker_folder_lives_inside_the_controller_folder_and_is_removed(t
     assert list_names(base) == []
 
 
+CHILD_RUN_THAT_IS_KILLED = textwrap.dedent(
+    """
+    import os, subprocess, sys
+
+
+    def test_worker():
+        code = "import os, runtmp; runtmp.install(); os._exit(0)"
+        subprocess.run([sys.executable, "-c", code], check=True)
+    """
+)
+
+
+def test_a_child_process_that_is_killed_leaves_no_run_folder(tmp_path):
+    """Adversarial where: a pool worker re-imports the tests package, starts a
+    run of its own and is terminated before it can remove its folder."""
+    done, _, base = run_session(tmp_path, CHILD_RUN_THAT_IS_KILLED,
+                                {"PYTHONPATH": os.pathsep.join([str(REPO_ROOT), str(PLUGIN_CLI)])})
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert list_names(base) == []
+
+
 def test_remove_tree_removes_a_folder_of_read_only_files(tmp_path):
     root = tmp_path / "repo"
     (root / ".git" / "objects" / "ab").mkdir(parents=True)
