@@ -5,8 +5,10 @@ Command line (`plugin/cli/commands/cache.py`, registered in
 
     compass cache [--all-compass] [--days N] [--json] [--save [FILE]] [--compare FILE]
 
-Every invocation here is a subprocess of `plugin/cli/compass`, so an argparse
-exit 2 or a traceback is observable. Failures print on stderr and exit 1.
+Every invocation runs the command in process through `maincli.dispatch`, the
+path the launcher takes, so an argparse exit 2 is observable as the returned
+code and a traceback as a raised exception; one test runs the launcher itself.
+Failures print on stderr and exit 1.
 
 Scope and window
     Without `--all-compass` the command reads the transcript folder of the
@@ -116,6 +118,8 @@ Fixtures are built by code under pytest's tmp_path with `CLAUDE_CONFIG_DIR`,
 carries a LEAK marker.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -268,9 +272,30 @@ class World:
         return env
 
     def run(self, cwd, *args, env=None):
+        """Run `compass cache` in this process the way the launcher dispatches
+        it, in `cwd` under `env`, and return its exit code and output."""
+        saved_env, saved_cwd = dict(os.environ), os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        os.environ.clear()
+        os.environ.update(env or self.env())
+        os.chdir(str(cwd))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = maincli.dispatch("cache", list(args))
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            os.chdir(saved_cwd)
+            os.environ.clear()
+            os.environ.update(saved_env)
+        return subprocess.CompletedProcess(["cache", *args], code, out.getvalue(), err.getvalue())
+
+    def launch(self, cwd, *args):
+        """Run `compass cache` through the launcher as a child process."""
         return subprocess.run(
             [sys.executable, str(LAUNCHER), "cache", *args], cwd=str(cwd),
-            env=env or self.env(), capture_output=True, text=True, encoding="utf-8",
+            env=self.env(), capture_output=True, text=True, encoding="utf-8",
             timeout=180)
 
     def json(self, cwd, *args):
@@ -368,7 +393,7 @@ def test_cache_is_registered_and_answers_help(world):
     `--help` is parsed by argparse (exit 2) would be invisible to the bare
     listing or violate the never-exit-2 rule."""
     assert "cache" in [name for name, _ in maincli.COMMAND_SPECS]
-    helped = world.run(world.root, "--help")
+    helped = world.launch(world.root, "--help")
     assert helped.returncode == 0
     for flag in ("--all-compass", "--days", "--json", "--save", "--compare"):
         assert flag in helped.stdout
