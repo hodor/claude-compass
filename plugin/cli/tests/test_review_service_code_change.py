@@ -4,7 +4,7 @@ What they pin.
 
     list_code_files()          the files whose change makes a running service
                                stale: `reviewserve.py`, `reviewlib.py`,
-                               `launchguard.py`, `proctree.py`, the review
+                               `dirwatch.py`, `launchguard.py`, `proctree.py`, the review
                                surfaces `web.py`, `obsidian.py` and `vscode.py`,
                                and the three layer files the pages are built from.
     read_code_signature(paths) a digest of the contents of `paths`; it differs
@@ -114,7 +114,7 @@ class Signature(Project):
         file the pages are built from, so a fix there is not picked up, or names
         a file that is not there."""
         names = {path.name for path in reviewserve.list_code_files()}
-        self.assertEqual(names, {"reviewserve.py", "reviewlib.py", "launchguard.py", "proctree.py", "web.py",
+        self.assertEqual(names, {"reviewserve.py", "reviewlib.py", "dirwatch.py", "launchguard.py", "proctree.py", "web.py",
                                  "obsidian.py", "vscode.py", "machine.js", "notes.js", "index.js", "character.js"})
         for path in reviewserve.list_code_files():
             self.assertTrue(path.is_file(), path)

@@ -53,7 +53,10 @@ answer to that request, the address of a review that opened for the same
 documents or after the page's review closed, and the page moves there with
 `location.replace`, so one tab follows the human from review to review. A page
 holding unsaved "Edit here" text stays and shows "A new review is waiting" with
-a link.
+a link. The same answer says when the list of other reviews waiting on the human
+changed, and the page reads its bar once. A hidden tab schedules no look at its
+bar; it looks again on its return. The `live` request stays open while hidden,
+so a tab in the background still moves to the next review.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
@@ -111,7 +114,7 @@ STATE_WORDS = {
 }
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
-WAITING_POLL_MS = 5000
+WAITING_CHECK_MS = 5000
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
@@ -950,8 +953,13 @@ BAR_SCRIPT = r"""
   // Each look at the bar belongs to one generation; starting a new one (watchSoon) drops the
   // looks of the older one, so one chain of looks runs at a time.
   var pollGeneration = 0;
+  // A look is scheduled or running (`looking`), or was put off while the tab was hidden (`paused`).
+  var looking = false;
+  var paused = false;
   function lookAfter(delay) {
+    if (document.hidden) { paused = true; return; }
     var generation = pollGeneration;
+    looking = true;
     setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
   }
   function pollAgain() {
@@ -1035,16 +1043,24 @@ BAR_SCRIPT = r"""
     var title = /<title>([\s\S]*?)<\/title>/.exec(text);
     if (title) document.title = unescapeText(title[1]);
   }
-  // The list is read again every few seconds in every state, so a review sent or answered
-  // elsewhere shows on a page that is otherwise idle.
+  // The list is read once shortly after the page loads and again each time the service says it
+  // changed (`compassChanged`, which the `live` request calls), so a review sent or answered
+  // elsewhere shows on a page that is otherwise idle, its tab hidden or not.
   function lookAtWaiting() {
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       return response.text();
-    }).then(showWaiting).catch(function () {}).then(function () {
-      setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
-    });
+    }).then(showWaiting).catch(function () {});
   }
-  if (waitingList) setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
+  scope.compassChanged = lookAtWaiting;
+  if (waitingList) setTimeout(function () { if (!document.hidden) lookAtWaiting(); }, __WAITING_CHECK_MS__);
+  if (document.addEventListener) document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      if (looking) { pollGeneration += 1; looking = false; paused = true; }
+      return;
+    }
+    if (paused) { paused = false; pollDelay = 3000; pollGeneration += 1; lookAfter(0); }
+    else if (waitingList) lookAtWaiting();
+  });
   function watch() {
     var generation = pollGeneration;
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
@@ -1056,6 +1072,7 @@ BAR_SCRIPT = r"""
       if (lastBar !== null && text !== lastBar) pollDelay = 3000;
       lastBar = text;
       var seen = readBanner(text);
+      looking = false;
       if (!seen) { pollAgain(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
       if (tag && !/\bdisabled\b/.test(tag[0]) && doneButton.disabled && !closed && totalOpen() === 0) {
@@ -1393,7 +1410,7 @@ __PREVIEW_SCRIPT__
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
-    "__WAITING_POLL_MS__", str(WAITING_POLL_MS)).replace(
+    "__WAITING_CHECK_MS__", str(WAITING_CHECK_MS)).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1436,6 +1453,7 @@ FOLLOW_SCRIPT = r"""
         if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(address);
         else { location.replace(address); return; }
       }
+      if (answer && answer.waiting && typeof scope.compassChanged === "function") scope.compassChanged();
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
     }).catch(function () { setTimeout(live, 5000); });
   }

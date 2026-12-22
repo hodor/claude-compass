@@ -258,16 +258,21 @@ editor, or when `--status`, `--cancel`, `--close`, `--wait`, `--install` or
 that is not revisable prints its answer again.
 """
 
+import contextlib
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
+import dirwatch
 import reviewlib
 import vaultlib
 
-POLL_SECONDS = 0.5
+# The longest a wait goes without reading the review again when no file changes.
+POLL_SECONDS = 30.0
+# The pause after a change, so a burst of saves is read once.
+SETTLE_SECONDS = 0.2
 ACK_SECONDS = 60
 
 USAGE = ("usage: compass review <file>... [--why <path>=<line>]... [--title T] [--timeout S] [--no-wait]\n"
@@ -858,25 +863,32 @@ def _wait(request, request_path, documents, timeout, root, vault, surface_root, 
     deadline = None if timeout is None else started + timeout
     claimed = False
     hinted = False
-    while deadline is None or time.monotonic() < deadline:
-        if _hand_on(request, request_path, documents, root, vault, surface_root):
-            return 0
-        if _hand_send(request, request_path, documents):
-            return 0
-        closed = reviewlib.is_closed(request_path, request)
-        if not Path(request_path).exists():
-            print(f"withdrawn {request['id']}")
-            return 1
-        if closed:
-            print(f"closed {request['id']}", flush=True)
-            return 0
-        claimed = claimed or claim.exists()
-        if not claimed and not hinted and time.monotonic() - started >= ACK_SECONDS:
-            hinted = True
-            if not claim.exists() and Path(request_path).exists():
-                print(f"waiting: {surface.label} has not picked up review {request['id']} "
-                      f"yet; {surface.unconfirmed_fix()}", flush=True)
-        time.sleep(POLL_SECONDS)
+    with contextlib.closing(dirwatch.DirWatch(Path(request_path).parent)) as changes:
+        while deadline is None or time.monotonic() < deadline:
+            if _hand_on(request, request_path, documents, root, vault, surface_root):
+                return 0
+            if _hand_send(request, request_path, documents):
+                return 0
+            closed = reviewlib.is_closed(request_path, request)
+            if not Path(request_path).exists():
+                print(f"withdrawn {request['id']}")
+                return 1
+            if closed:
+                print(f"closed {request['id']}", flush=True)
+                return 0
+            claimed = claimed or claim.exists()
+            if not claimed and not hinted and time.monotonic() - started >= ACK_SECONDS:
+                hinted = True
+                if not claim.exists() and Path(request_path).exists():
+                    print(f"waiting: {surface.label} has not picked up review {request['id']} "
+                          f"yet; {surface.unconfirmed_fix()}", flush=True)
+            until = time.monotonic() + POLL_SECONDS
+            if not claimed and not hinted:
+                until = min(until, started + ACK_SECONDS)
+            if deadline is not None:
+                until = min(until, deadline)
+            if changes.wait(max(0, until - time.monotonic())):
+                time.sleep(SETTLE_SECONDS)
     print(f"timeout {request['id']}")
     return 1
 

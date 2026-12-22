@@ -8,8 +8,13 @@ The committed page file is read and never written.
 
 Everything listens on 127.0.0.1 only. On Windows the listening socket sets
 `SO_EXCLUSIVEADDRUSE` and leaves address reuse off, so a port another program
-holds is never shared; the service takes the first free port from the one asked
-for upward.
+holds is never shared.
+
+A project keeps one port, so the address of a review holds across restarts. A
+start asked for the default port takes the port its `serve.json` names; a
+project that has none takes the first free port from the default upward that
+`<compass home>/review-ports.json` (`{vault folder: port}`) reserves for no
+other project. A start asked for another port searches from that one.
 
 `<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
@@ -40,7 +45,10 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
-                                       review's notes file changes. With
+                                       review's notes file changes. The stream
+                                       sleeps until a file of the review folder
+                                       changes (`dirwatch`) and looks at the page
+                                       file every `POLL_SECONDS`. With
                                        `page`, the hash the open page was served
                                        with: once the page file's hash differs
                                        and Compass is not answering a send, the
@@ -115,8 +123,11 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        page is shown (`<page id>` is 8 to 40 letters
                                        and digits the page made up). It is answered
                                        `{"move": <address of a bar or null>}` when
-                                       a move is waiting for that page, and `{"move":
-                                       null}` after `HOLD_SECONDS`. A page whose
+                                       a move is waiting for that page, `{"move":
+                                       null, "waiting": true}` when the other reviews
+                                       waiting on the human differ from the ones the
+                                       page last heard of, and `{"move": null}` after
+                                       `HOLD_SECONDS`. A page whose
                                        request is open, or ended within
                                        `LIVE_SECONDS`, is live. The route does not
                                        need the review's request file, so a page
@@ -154,8 +165,8 @@ position past the last document is answered 404. Every answer carries
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and none carries a
 CORS header.
 
-A service started by the command line watches its own code (`list_code_files`)
-and, once one of those files differs from what it loaded, no ordinary request is
+A service started by the command line watches the size and time of its own code
+files (`list_code_files`) and, once one of them differs from what it loaded, no ordinary request is
 in flight and the new code imports, starts `compass review --serve` on the same
 port and leaves; the secret in `serve.json` carries over, so open pages keep
 working.
@@ -184,6 +195,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
+import dirwatch
 import proctree
 import launchguard
 import reviewlib
@@ -202,24 +214,33 @@ BAR_BODY = 1024 * 1024
 STOP_BODY = 4096
 DRAIN_LIMIT = 64 * 1024
 REQUEST_SECONDS = 15
-POLL_SECONDS = 0.25
+# How often an open stream looks at its page file, which lies outside the review folder.
+POLL_SECONDS = 1.0
+# The longest a stream goes without reading its review again when no file changes.
+RECHECK_SECONDS = 30
 KEEPALIVE_SECONDS = 5
-IDLE_TICK_SECONDS = 0.5
+IDLE_TICK_SECONDS = 15
+# How long the server waits for a connection before it looks whether it was stopped.
+SERVE_TICK_SECONDS = 1.0
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
 PROBE_SECONDS = 3
 LIVE_SECONDS = 3
-LIVE_TICK_SECONDS = 0.25
+LIVE_TICK_SECONDS = 1.0
 HOLD_SECONDS = 20
 MOVE_WAIT_SECONDS = 3
 VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
-CODE_TICK_SECONDS = 1.0
+CODE_TICK_SECONDS = 5.0
 CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
+PORTS_NAME = "review-ports.json"
+# How long a start waits for its project's own port, which the closing
+# connections of the service before it can hold for a moment.
+HELD_PORT_SECONDS = 2.0
 LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
 WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
@@ -427,6 +448,32 @@ def write_info(compass_vault, info):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def ports_path():
+    """The record of the port each project on this machine keeps."""
+    return Path(os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass") / PORTS_NAME
+
+
+def read_reserved_ports():
+    """`{vault folder: port}` of the projects that keep a port, a project whose
+    `serve.json` is gone left out."""
+    body = reviewlib.read_json(ports_path()) or {}
+    return {vault: port for vault, port in body.items()
+            if type(port) is int and info_path(Path(vault)).is_file()}
+
+
+def reserve_port(compass_vault, port):
+    """Record that the project of `compass_vault` keeps `port`. A record that
+    cannot be written costs only the reservation."""
+    held = read_reserved_ports()
+    held[str(Path(compass_vault).resolve())] = port
+    target = ports_path()
+    draft = target.with_name(f"{PORTS_NAME}.{os.getpid()}.tmp")
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(json.dumps(held, indent=2), encoding="utf-8")
+        os.replace(draft, target)
 
 
 def mask_inert(text):
@@ -977,8 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def take_live(self, service, review_id):
         """Hold the page's request open until a move is waiting for it, the
-        page goes, or `HOLD_SECONDS` pass; every tick tells the service the page
-        is there."""
+        reviews waiting on the human change, the page goes, or `HOLD_SECONDS`
+        pass; every tick tells the service the page is there."""
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
         found = parse_qs(urlsplit(self.path).query).get("page") or [""]
@@ -987,15 +1034,22 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(400, "the page is 8 to 40 letters and digits")
         until = time.monotonic() + HOLD_SECONDS
         service.count_connection(1)
+        looked = None
         try:
-            while True:
-                if self.is_client_gone():
-                    self.close_connection = True
-                    return
-                move = service.beat(page_id, review_id)
-                if move is not None or service.halted.is_set() or time.monotonic() >= until:
-                    return self.answer(200, {"move": move})
-                service.halted.wait(LIVE_TICK_SECONDS)
+            with dirwatch.follow(reviewlib.review_dir(service.vault)) as feed:
+                while True:
+                    count = feed.count
+                    if self.is_client_gone():
+                        self.close_connection = True
+                        return
+                    move = service.beat(page_id, review_id)
+                    if move is not None or service.halted.is_set() or time.monotonic() >= until:
+                        return self.answer(200, {"move": move})
+                    if count != looked:
+                        looked = count
+                        if service.hear_waiting(page_id, review_id, (feed, count)):
+                            return self.answer(200, {"move": None, "waiting": True})
+                    feed.wait(count, max(0, min(LIVE_TICK_SECONDS, LIVE_SECONDS / 3, until - time.monotonic())))
         finally:
             service.count_connection(-1)
 
@@ -1369,32 +1423,41 @@ class Handler(BaseHTTPRequestHandler):
         service.count_connection(1)
         quiet_since = time.monotonic()
         answer_sent = None
+        looked, looked_at, stale = None, 0.0, False
         try:
-            while not service.halted.is_set() and service.review_is_open(request_path):
-                text = read_text(path)
-                answer_now = answer_reading(request_path)
-                if answer_now is not None and answer_now != answer_sent:
-                    answer_sent = answer_now
-                    self.wfile.write(b"data: " + json.dumps({"type": "answer-state", "state": answer_now[0],
-                                                             "answers": answer_now[1]}).encode("utf-8") + b"\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                if stream.page_changed() and not reviewlib.compass_works(request_path):
-                    self.wfile.write(b'data: {"type": "page-changed"}\n\n')
-                    self.wfile.flush()
-                    return
-                body = parse_notes_text(text) if text is not None and text != stream.text else None
-                if body is not None:
-                    stream.text = text
-                    for message in stream.next_messages(page, body):
-                        self.wfile.write(b"data: " + json.dumps(message).encode("utf-8") + b"\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                if time.monotonic() - quiet_since >= KEEPALIVE_SECONDS:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                service.halted.wait(POLL_SECONDS)
+            with dirwatch.follow(reviewlib.review_dir(service.vault)) as feed:
+                while not service.halted.is_set():
+                    count = feed.count
+                    changed = stream.page_changed()
+                    if count != looked or changed != stale or time.monotonic() - looked_at >= RECHECK_SECONDS:
+                        looked, looked_at, stale = count, time.monotonic(), changed
+                        if not service.review_is_open(request_path):
+                            break
+                        text = read_text(path)
+                        answer_now = answer_reading(request_path)
+                        if answer_now is not None and answer_now != answer_sent:
+                            answer_sent = answer_now
+                            self.wfile.write(b"data: " + json.dumps(
+                                {"type": "answer-state", "state": answer_now[0],
+                                 "answers": answer_now[1]}).encode("utf-8") + b"\n\n")
+                            self.wfile.flush()
+                            quiet_since = time.monotonic()
+                        if changed and not reviewlib.compass_works(request_path):
+                            self.wfile.write(b'data: {"type": "page-changed"}\n\n')
+                            self.wfile.flush()
+                            return
+                        body = parse_notes_text(text) if text is not None and text != stream.text else None
+                        if body is not None:
+                            stream.text = text
+                            for message in stream.next_messages(page, body):
+                                self.wfile.write(b"data: " + json.dumps(message).encode("utf-8") + b"\n\n")
+                            self.wfile.flush()
+                            quiet_since = time.monotonic()
+                    if time.monotonic() - quiet_since >= KEEPALIVE_SECONDS:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        quiet_since = time.monotonic()
+                    feed.wait(count, POLL_SECONDS)
             if (not service.halted.is_set() and Path(request_path).exists()
                     and reviewlib.has_ended(request_path)):
                 self.wfile.write(b'data: {"type": "finished"}\n\n')
@@ -1437,6 +1500,12 @@ class Service:
         self.requests = 0
         self.code_watch = None
         self.respawned = False
+        self.served = threading.Event()
+        self.moved = threading.Condition()
+        self.moves = 0
+        self.connected_at = 0.0
+        self.waiting_held = None
+        self.busy_held = None
 
     @property
     def address(self):
@@ -1545,17 +1614,49 @@ class Service:
             if viewer is None:
                 viewer = self.viewers[page_id] = {"move": None, "moving": None}
                 viewer["move"] = self.settle_landing(page_id, review_id, now)
+            landed = viewer["moving"] is not None or "beat" not in viewer
             viewer["moving"] = None
             viewer["review"] = review_id
             viewer["beat"] = now
             move = viewer["move"]
-            if move is None:
-                return None
-            viewer["move"] = None
-            viewer["moving"] = move[2]
-            viewer["review"] = move[2]
-            self.taken.add(move[1])
-            return move[0]
+            if move is not None:
+                viewer["move"] = None
+                viewer["moving"] = move[2]
+                viewer["review"] = move[2]
+                self.taken.add(move[1])
+        if move is not None or landed:
+            self.tell_moved()
+        return None if move is None else move[0]
+
+    def tell_moved(self):
+        """Release an arrival that waits for pages to take or land a move."""
+        with self.moved:
+            self.moves += 1
+            self.moved.notify_all()
+
+    def wait_moved(self, seen, deadline):
+        """Wait until a page takes or lands a move after `seen` of them, for a
+        second at most and not past `deadline`."""
+        with self.moved:
+            self.moved.wait_for(lambda: self.moves != seen or self.halted.is_set(),
+                                max(0, min(LIVE_TICK_SECONDS, deadline - time.monotonic())))
+
+    def hear_waiting(self, page_id, review_id, state):
+        """Whether the reviews waiting on the human, other than `review_id`,
+        differ from the ones the page `page_id` last heard of; the list is read
+        once for each `state` of the review folder, for every page."""
+        with self.lock:
+            held = self.waiting_held
+            if held is None or held[0] != state:
+                listed = tuple((w["id"], w["title"]) for w in reviewlib.list_waiting_reviews(self.vault))
+                held = self.waiting_held = (state, listed)
+            others = tuple(entry for entry in held[1] if entry[0] != review_id)
+            viewer = self.viewers.get(page_id)
+            if viewer is None:
+                return False
+            before = viewer.get("waiting")
+            viewer["waiting"] = others
+            return before is not None and before != others
 
     def settle_landing(self, page_id, review_id, now):
         """Record that a page just loaded review `review_id`; the move queued for
@@ -1630,14 +1731,21 @@ class Service:
                         ticket = next(self.tickets)
                         viewer["move"] = (address, ticket, review_id)
                         told[page_id] = ticket
-            while self.collect_waiting(told) and time.monotonic() < deadline and not self.halted.is_set():
-                self.halted.wait(0.05)
+            if told:
+                dirwatch.wake(reviewlib.review_dir(self.vault))
+            while time.monotonic() < deadline and not self.halted.is_set():
+                seen = self.moves
+                if not self.collect_waiting(told):
+                    break
+                self.wait_moved(seen, deadline)
             with self.lock:
                 picked = [(page_id, ticket) for page_id, ticket in told.items()
                           if ticket in self.taken or ticket in self.superseded]
-            while (picked and self.count_arrived(started, review_id, picked) < len(picked)
-                   and time.monotonic() < deadline and not self.halted.is_set()):
-                self.halted.wait(0.05)
+            while picked and time.monotonic() < deadline and not self.halted.is_set():
+                seen = self.moves
+                if self.count_arrived(started, review_id, picked) >= len(picked):
+                    break
+                self.wait_moved(seen, deadline)
             return min(len(picked), self.count_arrived(started, review_id, picked)) if picked else 0, here
         finally:
             with self.lock:
@@ -1651,6 +1759,7 @@ class Service:
     def count_connection(self, change):
         with self.lock:
             self.connections += change
+            self.connected_at = time.monotonic()
 
     @contextlib.contextmanager
     def count_request(self):
@@ -1668,21 +1777,27 @@ class Service:
     def watch_code(self, paths, interval=CODE_TICK_SECONDS, restart=None, baseline=None):
         """Start a thread that calls `restart` (by default `respawn`) once the
         contents of `paths` differ from `baseline` (what they are now when not
-        given), at a moment when no ordinary request is in flight. A Python
-        file that does not compile restarts nothing, and is looked at again
-        after its next change."""
+        given), at a moment when no ordinary request is in flight. The contents
+        are read only when a size or a time differs from the last read. A
+        Python file that does not compile restarts nothing, and is looked at
+        again after its next change."""
         restart = restart or self.respawn
         if baseline is None:
             baseline = read_code_signature(paths)
 
         def watch():
             nonlocal baseline
+            read = None
             while not self.halted.wait(interval):
+                stamp = read_code_stamp(paths)
+                if stamp == read:
+                    continue
                 signature = read_code_signature(paths)
                 if signature == baseline:
+                    read = stamp
                     continue
                 if not check_syntax(paths):
-                    baseline = signature
+                    baseline, read = signature, stamp
                     continue
                 with self.lock:
                     idle = self.requests == 0
@@ -1692,7 +1807,7 @@ class Service:
                     restart()
                 except Exception as error:  # noqa: BLE001
                     sys.stderr.write(f"compass review: the service could not restart on its new code ({error})\n")
-                baseline = signature
+                baseline, read = signature, stamp
 
         self.code_watch = threading.Thread(target=watch, daemon=True)
         self.code_watch.start()
@@ -1718,27 +1833,53 @@ class Service:
                       cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
 
     def bind(self):
-        """Take the first free port from `port` upward and write `serve.json`."""
+        """Take the project's port (see the module's words on ports) and write
+        `serve.json`."""
         with self.lock:
             if self.httpd is not None:
                 return
-            last = None
             first = self.port
-            for candidate in range(first, min(first + PORT_TRIES, 65536)):
+            own, others = None, set()
+            if first == default_port():
+                held = read_info(self.vault)
+                own = held["port"] if held else None
+                mine = str(self.vault.resolve())
+                others = {port for vault, port in read_reserved_ports().items() if vault != mine}
+            self.httpd, last = self.take_held_port(own)
+            searched = range(first, min(first + PORT_TRIES, 65536))
+            for candidate in searched if self.httpd is None else ():
+                if candidate in others:
+                    continue
                 try:
                     self.httpd = Server((HOST, candidate), Handler, self)
+                    break
                 except OSError as error:
                     last = error
-                    continue
-                self.port = self.httpd.server_address[1]
-                try:
-                    write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
-                except OSError:
-                    self.httpd.server_close()
-                    self.httpd = None
-                    raise
-                return
-            raise OSError(f"no free port from {first} upward ({last})")
+            if self.httpd is None:
+                raise OSError(f"no free port from {first} upward ({last})")
+            self.port = self.httpd.server_address[1]
+            try:
+                write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
+            except OSError:
+                self.httpd.server_close()
+                self.httpd = None
+                raise
+            reserve_port(self.vault, self.port)
+
+    def take_held_port(self, port):
+        """`(server, error)`: a server listening on `port`, tried for
+        `HELD_PORT_SECONDS`, or None with the last refusal; both None with no
+        port to take."""
+        if port is None:
+            return None, None
+        deadline = time.monotonic() + HELD_PORT_SECONDS
+        while True:
+            try:
+                return Server((HOST, port), Handler, self), None
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    return None, error
+                time.sleep(0.2)
 
     def start(self):
         """Bind and serve on background threads; returns once listening."""
@@ -1764,11 +1905,18 @@ class Service:
         threading.Thread(target=self.watch_idle, daemon=True).start()
 
     def loop(self):
+        """Take connections, asleep in the listening socket between them, until
+        stopped."""
         with self.lock:
             if self.stopped:
                 return
             self.entered = True
-        self.httpd.serve_forever(poll_interval=0.1)
+        self.httpd.timeout = SERVE_TICK_SECONDS
+        try:
+            while not self.halted.is_set():
+                self.httpd.handle_request()
+        finally:
+            self.served.set()
 
     def stop(self):
         with self.lock:
@@ -1778,9 +1926,14 @@ class Service:
             entered = self.entered
             httpd = self.httpd
         self.halted.set()
+        dirwatch.wake(reviewlib.review_dir(self.vault))
+        self.tell_moved()
         if httpd is not None:
             if entered:
-                httpd.shutdown()
+                # A connection of its own ends the wait of the listening socket.
+                with contextlib.suppress(OSError):
+                    socket.create_connection((HOST, self.port), timeout=PROBE_SECONDS).close()
+                self.served.wait(STOP_SECONDS)
             httpd.server_close()
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(5)
@@ -1791,11 +1944,19 @@ class Service:
             if self.connections > 0:
                 return True
         directory = reviewlib.review_dir(self.vault)
-        try:
-            requests = list(directory.glob("*.request.json"))
-        except OSError:
+        listed = dirwatch.read_listing(directory)
+        if listed is None:
             return False
-        return any(not reviewlib.has_ended(path) for path in requests)
+        # A review also ends by age alone, so an answer is kept for ten minutes at most.
+        state = (int(time.time() // 600), directory, listed)
+        if self.busy_held is None or self.busy_held[0] != state:
+            names = {entry[0] for entry in listed}
+            open_now = any(name.endswith(".request.json")
+                           and f"{name[: -len('.request.json')]}.closed" not in names
+                           and not reviewlib.has_ended(directory / name)
+                           for name in sorted(names, reverse=True))
+            self.busy_held = (state, open_now)
+        return self.busy_held[1]
 
     def watch_idle(self):
         """Stop once, for `idle_seconds`, nothing has been open or connected."""
@@ -1806,18 +1967,19 @@ class Service:
             self.prune_pages()
             if self.is_busy():
                 busy_at = time.monotonic()
-            elif time.monotonic() - busy_at >= self.idle_seconds:
+            elif time.monotonic() - max(busy_at, self.connected_at) >= self.idle_seconds:
                 self.stop()
                 return
 
 
 def list_code_files():
     """The files a running service is stale without: this module, the review
-    library, the launch guard, the process helper, the review surfaces it
-    imports and the four layer files."""
+    library, the folder watch, the launch guard, the process helper, the review
+    surfaces it imports and the four layer files."""
     here = Path(__file__).resolve()
     surfaces = [Path(module.__file__).resolve() for module in (web, obsidian, vscode)]
-    return [here, here.with_name("reviewlib.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
+    return [here, here.with_name("reviewlib.py"), here.with_name("dirwatch.py"), here.with_name("launchguard.py"),
+            here.with_name("proctree.py"),
             *surfaces, MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
 
 
@@ -1834,6 +1996,19 @@ def read_code_signature(paths):
         digest.update(b"-" if data is None else b"+%d:" % len(data))
         digest.update(data or b"")
     return digest.hexdigest()
+
+
+def read_code_stamp(paths):
+    """The size and time of each of `paths`, None for one that is not there."""
+    found = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            found.append(None)
+        else:
+            found.append((stat.st_size, stat.st_mtime_ns))
+    return found
 
 
 def imports_cleanly():
