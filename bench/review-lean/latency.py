@@ -102,6 +102,12 @@ def measure_click(s, files, flow, in_frame, press, match, waiter_start=None):
     disk = files.first(m["down"] - 1, match)
     if disk:
         add(flow, "b click to file on disk", disk - m["down"])
+        if disk - m["down"] > 500:
+            print("slow", flow, round(disk - m["down"]), "ms: the browser saw",
+                  b.eval("JSON.stringify(performance.getEntriesByType('resource').slice(-4).map(function(e){"
+                         "return [e.name.split('/').pop().slice(0,20),Math.round(e.startTime),"
+                         "Math.round(e.requestStart),Math.round(e.responseStart),Math.round(e.duration)];}))",
+                         frame=in_frame), file=sys.stderr, flush=True)
     if waiter:
         printed = waiter.first(waiter_start)
         if printed:
