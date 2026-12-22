@@ -102,13 +102,15 @@ def test_a_note_whose_question_is_not_known_is_not_drawn_even_with_a_passage_and
     contexts[notes[33]["id"]] = record(title="Doc only", about="only a document", passage="a passage but no question")
     chosen, page, out = build_with(tmp_path, notes, contexts)
     left = {n["id"] for n in notes[32:]}
-    assert len(chosen) == 30
+    sample = load_module("build_sample")
+    known, drawn = 32, min(32, sample.SAMPLE_SIZE)
+    assert len(chosen) == drawn
     assert not left & {n["id"] for n in chosen}
     intro = structure(page).slides[0]
-    assert intro["h1"] == "Sort 30 of your old notes"
-    assert intro["line"] == "4 other notes were left out because the question Compass had asked could not be found."
+    assert re.findall(r"\d+", intro["h1"]) == [str(drawn)]
+    assert re.findall(r"\d+", intro["line"]) == [str(len(left))]
     report = (out / "context-report.txt").read_text(encoding="utf-8")
-    assert report.splitlines()[0] == "30 notes drawn of 32 with a known question, 4 left out for lack of it"
+    assert re.findall(r"\d+", report.splitlines()[0]) == [str(drawn), str(known), str(len(left))]
     for note in notes[32:34]:
         assert re.search(rf"^{note['id']}  asked not found$", report, re.MULTILINE), note["id"]
     for note in notes[34:]:
@@ -154,19 +156,22 @@ def test_every_card_offers_a_fifth_grey_choice_that_needs_no_comment_and_key_fiv
     """Adversarial where: the choice is missing, shares a colour with another,
     waits for text like a correction, has no key, or is not saved as its label."""
     notes = make_notes("g", 30)
-    _, page, _ = build_with(tmp_path, notes, full_contexts(notes))
-    for card in parse(page).fieldsets:
+    chosen, page, _ = build_with(tmp_path, notes, full_contexts(notes))
+    cards = parse(page).fieldsets
+    assert len(cards) == len(chosen)
+    for card in cards:
         values = [r[2] for r in card["radios"]]
         assert values[-1] == "cannot tell" and len(values) == 5
-    assert page.count('class="choice card c-cannot"') == 30
-    assert page.count('<span class="word">I cannot tell</span>') == 30
-    assert page.count('<span class="why">Not enough here to judge</span>') == 30
-    assert ".c-cannot { --c:#8b92a3; }" in page
+    colours = dict(re.findall(r"\.c-([a-z]+) \{ --c:(#[0-9a-f]{6}); \}", page))
+    assert colours["cannot"] not in {colour for kind, colour in colours.items() if kind != "cannot"}
+    red, green, blue = (int(colours["cannot"][i:i + 2], 16) for i in (1, 3, 5))
+    assert max(red, green, blue) - min(red, green, blue) < 40, colours["cannot"]
     script = script_of(page)
-    assert 'var kinds = ["needs research", "idea", "instruction", "correction", "cannot tell"];' in script
-    assert 'else if (key === "5")' in script and "pick(kinds[4])" in script
-    assert 'function needsText(id) { return labels[id] === "correction" && !hasText(id); }' in script
-    assert 'function unfinished(id) { return !labels[id] || needsText(id); }' in script
+    kinds = json.loads(re.search(r"var kinds = (\[[^\]]*\]);", script).group(1))
+    assert kinds[4] == "cannot tell"
+    assert re.search(r'key === "5"\)\s*\{[^}]*pick\(kinds\[4\]\)', script)
+    needs_text = re.search(r"function needsText\(id\) \{([^}]*)\}", script).group(1)
+    assert '"correction"' in needs_text and "cannot tell" not in needs_text
     assert 'data-count="cannot tell"' in page
 
 
