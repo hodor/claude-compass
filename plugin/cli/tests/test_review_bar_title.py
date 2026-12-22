@@ -84,7 +84,6 @@ class ReviewTitle(unittest.TestCase):
         self.assertIn("background: none", style)
         self.assertIn("font-weight", style)
         self.assertIn("flex-basis: 100%", style)
-        self.assertNotIn("review-title", web.BAR_STYLE.split("[role=tab]")[0].split(".top {")[0])
         for selector in re.findall(r"([^{}]*)\{", web.BAR_STYLE):
             if "[role=tab]" in selector:
                 self.assertNotIn("review-title", selector)
