@@ -5,16 +5,19 @@ What they pin (builds on `test_review_web.py` and `test_review_bar_project.py`).
 
     `reviewlib.list_waiting_reviews(compass_vault, except_id=None)` lists the
     reviews of the project that wait on the human: each one's lifecycle in
-    `review_state` is `requested` or `open` (no answer to any document yet, not
-    closed, withdrawn or replaced). Each entry is `{"id", "title"}`, newest
-    request first; a review with no title is named by the file name of its first document.
-    `except_id` leaves one review out.
+    `review_state` is `requested`, `open` or `part_answered` (a document has no
+    answer yet), or `all_answered` while a document holds an open question. A
+    closed, withdrawn or replaced review never waits. Each entry is
+    `{"id", "title"}`, newest request first; a review with no title is named by
+    the file name of its first document. `except_id` leaves one review out.
 
     `web.bar_html(..., waiting=[{"title", "url"}, ...])` carries a
     `<nav class="waiting-on-you" data-count="N">` holding one link per entry
     (the title as its text, the url as its target), always present and
-    `hidden` when the list is empty. With entries the tab title opens with
-    `(N waiting) `; with none it is unchanged. Every text is escaped.
+    `hidden` when the list is empty. The tab title opens with `(N waiting) `,
+    N being every review that waits, the one the page shows included
+    (`own_waits=True`, marked `data-own="1"` on the list element); with none it
+    is unchanged. Every text is escaped.
 
     The service's bar for a review lists the other waiting reviews with the
     route `/r/<id>/<token>` of each, and no path of the machine. The bar's
@@ -44,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import reviewindex  # noqa: E402
 import reviewlib  # noqa: E402
 from tests.test_review_web import BAR_ADDRESS, WebProject, web_module  # noqa: E402
 from tests.test_review_web_next_version import NODE_HARNESS  # noqa: E402
@@ -155,6 +159,48 @@ class Library(Waiting):
         self.assertTrue(reviewlib.cancel(self.vault, c))
         self.assertEqual(self.list_waiting(), [])
 
+    def test_a_partly_answered_review_waits_until_every_document_has_an_answer(self):
+        """Adversarial where: one answer of two takes the review off the list."""
+        self.serve()
+        rid = self.send(str(self.plan), str(self.spec2), "--title", "Two")["id"]
+        self.assertEqual(self.verdict(0, "approved", rid=rid), 200)
+        self.assertEqual(self.list_waiting(), [(rid, "Two")])
+        self.assertEqual(self.verdict(1, "approved", rid=rid), 200)
+        self.assertEqual(self.list_waiting(), [])
+
+    def test_an_answered_review_waits_while_its_page_holds_an_open_question(self):
+        """Adversarial where: the one answer file of a single document review
+        is taken as the end of the wait, though Finish review still refuses."""
+        self.serve()
+        rid = self.send(str(self.page), "--title", "Page question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=rid), 200)
+        self.assertEqual(self.list_waiting(), [(rid, "Page question")])
+        self.answer_questions(reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{rid}.request.json"))
+        self.assertEqual(self.list_waiting(), [])
+
+    def test_the_index_reads_a_page_again_when_it_is_rewritten(self):
+        """Adversarial where: a question added to an answered page reaches no
+        list, since no file of the review folder changed."""
+        self.serve()
+        rid = self.send(str(self.page), "--title", "Page question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=rid), 200)
+        self.answer_questions(reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{rid}.request.json"))
+        index = reviewindex.ReviewIndex(self.vault)
+        self.assertNotIn(rid, index.waiting)
+        asked = '<fieldset data-answer-id="c-more" data-about="More?"><input type="radio" value="yes"></fieldset>'
+        self.page.write_text(self.page.read_text(encoding="utf-8") + asked, encoding="utf-8")
+        index.sync()
+        self.assertIn(rid, index.waiting)
+
+    def test_a_closed_review_with_an_open_question_does_not_wait(self):
+        """Adversarial where: a review that takes no answer stays listed for
+        the question it can no longer receive."""
+        self.serve()
+        rid = self.send(str(self.page), "--title", "Page question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=rid), 200)
+        reviewlib.closed_path(reviewlib.review_dir(self.vault) / f"{rid}.request.json").write_bytes(b"")
+        self.assertEqual(self.list_waiting(), [])
+
     def test_a_review_with_no_title_is_named_by_its_first_document(self):
         """Adversarial where: an untitled review is listed with an empty or
         None question."""
@@ -181,18 +227,53 @@ class Served(Waiting):
         self.assertEqual(status, 200)
         self.assertEqual(read_links(text), [(f"/r/{c}/{self.token(c)}?go={b}", "Spec question"),
                                        (f"/r/{c}/{self.token(c)}?go={a}", "Plan question")])
-        self.assertTrue(read_tab_title(text).startswith(f"(2 waiting) {self.vault.resolve().parent.name} - "))
+        self.assertTrue(read_tab_title(text).startswith(f"(3 waiting) {self.vault.resolve().parent.name} - "))
         project = self.vault.resolve().parent
         for local in (str(project), project.as_posix(), str(self.vault), self.vault.as_posix()):
             self.assertNotIn(local, text)
 
-    def test_a_lone_review_lists_nothing(self):
-        """Adversarial where: a review is waiting on itself, so a project with
-        one review shows a list of one."""
+    def test_a_lone_review_lists_nothing_and_its_title_counts_it(self):
+        """Adversarial where: the review is listed beside itself, or the tab of
+        the only waiting review shows no count."""
         self.start(self.plan)
         text = self.bar()[2]
         self.assertEqual(read_links(text), [])
-        self.assertNotIn("waiting)", read_tab_title(text))
+        self.assertIn('data-count="0"', find_list(text).group(1))
+        self.assertIn("hidden", find_list(text).group(1))
+        self.assertIn('data-own="1"', find_list(text).group(1))
+        self.assertTrue(read_tab_title(text).startswith("(1 waiting) "), read_tab_title(text))
+
+    def test_a_partly_answered_review_counts_itself_in_its_own_title(self):
+        """Adversarial where: the first answer drops the review from the count
+        while a document still waits."""
+        self.start(self.plan, self.spec2)
+        self.assertEqual(self.verdict(0, "approved"), 200)
+        self.assertTrue(read_tab_title(self.bar()[2]).startswith("(1 waiting) "))
+
+    def test_a_partly_answered_review_is_listed_on_the_other_bars_until_the_last_answer(self):
+        """Adversarial where: the service's list drops a review on its first
+        answer, or keeps it after its last one."""
+        self.serve()
+        two = self.send(str(self.plan), str(self.spec2), "--title", "Two documents")["id"]
+        self.rid = self.send(str(self.doc), "--title", "Spec question")["id"]
+        self.assertEqual(self.verdict(0, "approved", rid=two), 200)
+        link = (f"/r/{self.rid}/{self.token(self.rid)}?go={two}", "Two documents")
+        self.assertEqual(read_links(self.bar()[2]), [link])
+        self.assertEqual(self.verdict(1, "approved", rid=two), 200)
+        self.assertEqual(read_links(self.bar()[2]), [])
+
+    def test_open_questions_keep_an_answered_review_listed_until_they_are_answered(self):
+        """Adversarial where: a request for changes drops a review whose page
+        still asks a question, or the answered question leaves it listed."""
+        self.serve()
+        asked = self.send(str(self.page), "--title", "Page question")["id"]
+        self.rid = self.send(str(self.plan), "--title", "Plan question")["id"]
+        self.assertEqual(self.verdict(0, "changes", "rework", rid=asked), 200)
+        self.assertEqual([t for _, t in read_links(self.bar()[2])], ["Page question"])
+        self.assertTrue(read_tab_title(self.bar()[2]).startswith("(2 waiting) "))
+        self.answer_questions(reviewlib.read_json(reviewlib.review_dir(self.vault) / f"{asked}.request.json"))
+        self.assertEqual(read_links(self.bar()[2]), [])
+        self.assertTrue(read_tab_title(self.bar()[2]).startswith("(1 waiting) "))
 
     def test_the_list_follows_the_files_on_the_next_look(self):
         """Adversarial where: the list is built once and a later copy of the bar
@@ -215,6 +296,8 @@ class Served(Waiting):
         text = self.bar()[2]
         self.assertIn("data-finished", text)
         self.assertEqual(len(read_links(text)), 2)
+        self.assertNotIn("data-own", find_list(text).group(1))
+        self.assertTrue(read_tab_title(text).startswith("(2 waiting) "), read_tab_title(text))
 
 
 class Status(Waiting):
@@ -286,6 +369,17 @@ def run_node(replies, start_text=""):
     if done.returncode != 0:
         raise AssertionError(done.stderr)
     return json.loads(done.stdout)["rounds"]
+
+
+class OwnReviewInTheTitle(unittest.TestCase):
+    def test_the_title_counts_the_shown_review_beside_the_listed_ones(self):
+        """Adversarial where: the waiting review of the page is left out of the
+        title, or is added to the count of the list."""
+        page = build_bar(waiting=[ONE, TWO], own_waits=True)
+        self.assertEqual(read_tab_title(page), "(3 waiting) Approve?")
+        self.assertIn('data-count="2"', find_list(page).group(1))
+        self.assertIn(">Waiting on you (2)<", page)
+        self.assertEqual(read_tab_title(build_bar(own_waits=True)), "(1 waiting) Approve?")
 
 
 class ScriptFollowsTheList(unittest.TestCase):

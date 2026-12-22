@@ -186,6 +186,11 @@ class ReviewWorld:
         files = [*folder.glob(f"{self.review_id}.verdict*.json"), *folder.glob(f"{self.review_id}.revision.*.json")]
         return all(path.with_suffix(".taken").exists() for path in files)
 
+    def newest_send_taken(self):
+        """Whether the newest send of the review, if any, has its marker."""
+        sends = reviewlib.send_files(self.path)
+        return not sends or reviewlib.marker_of(sends[-1][1]).exists()
+
     def progress(self, state):
         reviewlib.set_progress(self.path, state, f"{state} text")
 
@@ -378,6 +383,14 @@ def _then(prepare, call):
     return lambda world: world.attempt(lambda: prepare(world), lambda: call(world))
 
 
+def _hand_on_then_age(world):
+    """Hand every answer on, then let a day pass: an answer nobody took keeps
+    the review open."""
+    while world.hand_on():
+        pass
+    world.age()
+
+
 def _answer_while_working(world):
     """Answer the first document with the word it does not hold while a send is
     under way."""
@@ -415,7 +428,7 @@ DRIVERS = {
     "finish_pressed": Driver(lambda w: w.finish()),
     "finish_refused_working": Driver(_finish_while_working),
     "close_command": Driver(_closing),
-    "time_closes": Driver(lambda w: w.age()),
+    "time_closes": Driver(_hand_on_then_age),
     "cancelled": Driver(lambda w: w.cancel()),
     "newer_review": Driver(lambda w: w.newer()),
     "answer_refused_ended": Driver(_then(lambda w: None, lambda w: w.answer(0, "changes", "rework it"))),
@@ -448,7 +461,7 @@ DRIVERS = {
     "changes_pending": Driver(lambda w: w.answer(0, "changes", "rework it")),
     "next_exists": Driver(lambda w: w.newer()),
     "last_changes_approved": Driver(lambda w: w.answer(0, "approved")),
-    "time_drops_next": Driver(lambda w: w.age(), setup=_changes_with_the_rest_answered),
+    "time_drops_next": Driver(_hand_on_then_age, setup=_changes_with_the_rest_answered),
     "cancel_drops_next": Driver(lambda w: w.cancel()),
 }
 FILE_SOURCES = {("send", "sending"): "idle"}
@@ -832,6 +845,12 @@ def make_machine(gap_pairs, holes, documents=2):
         @rule()
         def let_a_day_pass(self):
             model = self.model
+            if not (self.world.answers_all_taken() and self.world.newest_send_taken()):
+                # An answer or send nobody took keeps the review open through the day.
+                self.world.age()
+                self.the_review_reads_as_the_table_says()
+                self.world.age(0)
+                return
             model.fire("time_closes")
             self.strand()
             if model.parts["next"] == "preparing":

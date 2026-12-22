@@ -398,6 +398,7 @@ function element(tag) {
 }
 const list = element("nav");
 if (cfg.pushed) list.setAttribute("data-at", "0123456789abcdef");
+if (cfg.own) list.setAttribute("data-own", "1");
 const done = { disabled: true, addEventListener() {}, getAttribute() { return null; } };
 global.location = { pathname: "/r/abc/tok", reload() {} };
 global.window = global;
@@ -412,6 +413,7 @@ global.document = {
   title: "Review",
 };
 global.fetch = () => { fetches += 1; return Promise.resolve({ text: () => Promise.resolve(
+  (cfg.copies && cfg.copies[Math.min(fetches, cfg.copies.length) - 1]) ||
   '<nav class="waiting-on-you" data-count="1" x><a>one</a></nav><button data-action=done disabled>Done</button>'),
   json: () => Promise.resolve({ items: cfg.more || [], count: cfg.total || 0 }) }); };
 global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
@@ -475,6 +477,19 @@ class HiddenBar(unittest.TestCase):
         self.assertEqual(dropped["title"], "(1 waiting) Review")
         self.assertEqual(dropped["fetches"], quiet["fetches"])
 
+
+    def test_the_tab_title_adds_the_shown_review_until_a_new_copy_of_the_bar_says_it_waits_no_more(self):
+        one = {"reset": True, "count": 2, "remove": [], "add": [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]]}
+        none = {"reset": True, "count": 0, "remove": [], "add": []}
+        mine = '<nav class="waiting-on-you" data-count="0" data-own="1" data-seen="1" data-at="a"></nav>'
+        answered = '<nav class="waiting-on-you" data-count="0" data-seen="2" data-at="b"></nav>'
+        button = '<button data-action=done disabled>Done</button>'
+        _, added, emptied, _, _, after = self.run_bar(
+            [{"run": 6}, {"waiting": one}, {"waiting": none}, {"changed": True}, {"run": 1}, {"waiting": one}],
+            pushed=True, own=True, copies=[mine + button, answered + button])
+        self.assertEqual(added["title"], "(3 waiting) Review")
+        self.assertEqual(emptied["title"], "(1 waiting) Review")
+        self.assertEqual(after["title"], "(2 waiting) Review")
 
     def test_the_list_shows_the_newest_twenty_and_the_rest_when_asked(self):
         news = {"reset": True, "count": 22, "remove": [], "add": [[f"{n}", f"R{n}"] for n in range(20)]}

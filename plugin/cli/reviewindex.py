@@ -43,6 +43,9 @@ class ReviewIndex:
         self.documents = {}
         self.open = set()
         self.ends = {}
+        # `{review id: {page path: modification time}}` of the answered reviews, whose open
+        # questions come from their pages.
+        self.pages = {}
         self.waiting = {}
         # Counting from the clock, a version a page holds from before a restart is never a current one.
         self.version = time.time_ns() // 1_000_000
@@ -65,9 +68,9 @@ class ReviewIndex:
 
     # ----- keeping up with the folder
 
-    def _stamp(self):
+    def _stamp(self, path=None):
         try:
-            return os.stat(self.directory).st_mtime_ns
+            return os.stat(path or self.directory).st_mtime_ns
         except OSError:
             return None
 
@@ -75,14 +78,16 @@ class ReviewIndex:
         """List the folder when it gained, lost or renamed a file the index
         has not heard of; the ids of the reviews that changed."""
         with self.lock:
+            changed = {rid for rid, read in self.pages.items()
+                       if any(self._stamp(path) != at for path, at in read.items())}
             stamp = self._stamp()
-            if stamp == self.synced:
-                return set()
-            found = self._scan()
-            changed = {rid for rid in found.keys() | self.names.keys() if found.get(rid) != self.names.get(rid)}
-            self.names = found
-            self.synced = stamp
-            return self.refresh(changed)
+            if stamp != self.synced:
+                found = self._scan()
+                changed |= {rid for rid in found.keys() | self.names.keys()
+                            if found.get(rid) != self.names.get(rid)}
+                self.names = found
+                self.synced = stamp
+            return self.refresh(changed) if changed else set()
 
     def _scan(self):
         """`{review id: names}` of the files of the folder."""
@@ -190,30 +195,40 @@ class ReviewIndex:
     def _judge(self, rid):
         request = self.requests.get(rid)
         names = self.names.get(rid, ())
-        waiting, unended, ends = None, False, None
+        waiting, unended, ends, pages = None, False, None, {}
         if request is not None and f"{rid}.closed" not in names:
+            path = self.directory / (rid + REQUEST)
             if reviewlib.is_read_only(request) or any(
                     name.startswith((f"{rid}.verdict.", f"{rid}.revision.")) and name.endswith(".json")
                     for name in names):
                 if self.unread:
                     self.unjudged.add(rid)
                     return
-                path = self.directory / (rid + REQUEST)
                 with self.reading(rid):
                     state = reviewlib.review_state(path, request, only=("lifecycle",), exact=False)
                     lifecycle = state["parts"]["lifecycle"]
                     unended = lifecycle not in reviewlib.ENDED_LIFECYCLES
-                    if unended and reviewlib.is_revisable(request) and reviewlib.is_answered(path, request):
+                    if (unended and reviewlib.is_revisable(request) and reviewlib.is_answered(path, request)
+                            and not reviewlib.holds_untaken(path, request)):
                         newest = reviewlib._window_start(path, request)
                         ends = None if newest is None else newest + reviewlib.REVISE_SECONDS
             else:
                 unended, lifecycle = True, "open"
-            if lifecycle in reviewlib.WAITING_LIFECYCLES:
-                waiting = self._waiting_entry(rid, request)
+            if lifecycle == "all_answered":
+                located = reviewlib.locate(self.vault, request)
+                pages = {page: self._stamp(page) for rel, page in (located[1] if located else ())
+                         if rel.lower().endswith(".html")}
+            with self.reading(rid):
+                if reviewlib.waits_on_human(path, request, lifecycle):
+                    waiting = self._waiting_entry(rid, request)
         if unended:
             self.open.add(rid)
         else:
             self.open.discard(rid)
+        if pages:
+            self.pages[rid] = pages
+        else:
+            self.pages.pop(rid, None)
         if ends is None:
             self.ends.pop(rid, None)
         else:

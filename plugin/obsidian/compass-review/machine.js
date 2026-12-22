@@ -49,6 +49,7 @@
   const MACHINE = {
    "version": 1,
  "stall_seconds": 600,
+"revise_seconds": 86400,
  "turn_quiet_seconds": 900,
  "wake_grace_seconds": 120,
    "decided_pairs": [
@@ -136,7 +137,7 @@
     {"id": "finish_refused_working", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "=", "by": "human", "when": "Finish review is pressed while Compass works on a send", "kind": "refusal", "look": "event_lifecycle_finish_refused_working", "message": "Finish refused: Compass is still working on your send.", "found_in": ["research-8"]},
     {"id": "finish_refused_open_questions", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "=", "by": "service", "when": "Finish review is pressed while a question card of a listed document has no answer; the service refuses it", "kind": "refusal", "look": "event_lifecycle_finish_refused_open_questions", "message": "Finish refused: questions are still open.", "found_in": ["spec-052"]},
     {"id": "close_command", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "closed", "by": "agent", "when": "the agent runs the close command", "kind": "change", "look": "event_lifecycle_close_command", "message": "Compass closed the review.", "found_in": ["research-8"]},
-    {"id": "time_closes", "part": "lifecycle", "from": ["all_answered"], "to": "closed", "by": "time", "when": "a day passes after the last answer", "kind": "change", "look": "event_lifecycle_time_closes", "message": "Closed after a day with no change.", "found_in": ["research-8"]},
+    {"id": "time_closes", "part": "lifecycle", "from": ["all_answered"], "to": "closed", "by": "time", "when": "a day passes after the last answer and Compass has taken every answer and send", "kind": "change", "look": "event_lifecycle_time_closes", "message": "Closed after a day with no change.", "found_in": ["research-8"]},
     {"id": "cancelled", "part": "lifecycle", "from": ["requested", "open", "part_answered"], "to": "withdrawn", "by": "agent", "when": "the agent cancels the review and removes the request; a withdrawn review lists no document, so its verdict part holds no state and no document asks for changes", "kind": "change", "look": "event_lifecycle_cancelled", "message": "Compass withdrew the review.", "found_in": ["research-8", "run-2"]},
     {"id": "newer_review", "part": "lifecycle", "from": ["requested", "open", "part_answered", "all_answered"], "to": "replaced", "by": "agent", "when": "a newer review lists the same documents; the older review gets a moved mark and a closed mark from the service and from the editor window alike (the editor window writes neither today)", "kind": "change", "look": "event_lifecycle_newer_review", "message": "A newer review took over these documents.", "found_in": ["research-8", "run-2", "run-4"]},
     {"id": "answer_refused_ended", "part": "lifecycle", "from": ["closed", "withdrawn", "replaced"], "to": "=", "by": "human", "when": "a verdict arrives after the review ended, from the page or from an editor window", "kind": "refusal", "look": "event_lifecycle_answer_refused_ended", "message": "Answer refused: the review has ended.", "found_in": ["run-4"]},
@@ -386,6 +387,31 @@
   // `again` is the seconds after which time alone may change it. The same rule
   // is `judge` in plugin/cli/reviewlib.py, which names each fact.
   function judgeFacts(facts, m = MACHINE) {
+    const [state, again] = judgeWork(facts, m);
+    const claims = state === "working" || (state === null && !!facts.status && facts.status.state === "working");
+    return facts.ended && claims ? ["rest", null] : [state, again];
+  }
+
+  // Whether the running turn of the owning session works on this review:
+  // Compass wrote a `working` status during the turn, or the turn is the first
+  // one begun after the newest answer or send. Where the record does not say
+  // which turn is the first, it is a turn begun after them with no turn ended
+  // since they were handed on.
+  function turnWorksOn(facts, takenAt) {
+    const { status, turn } = facts;
+    const ended = turn.ended_at;
+    const since = turn.started_at === null ? ended : turn.started_at;
+    if (status && status.state === "working" && (since === null || (status.at !== null && status.at >= since))) {
+      return true;
+    }
+    if (turn.started_at !== null && facts.asked_at !== null) {
+      if (turn.started_at < facts.asked_at) return false;
+      if (turn.prior_started_at !== null) return turn.prior_started_at < facts.asked_at;
+    }
+    return takenAt === null || ended === null || ended < takenAt;
+  }
+
+  function judgeWork(facts, m) {
     const { now, status, turn } = facts;
     if (facts.followed || (!facts.newest_send && !facts.answers)) return [null, null];
     const running = !!turn && turn.running && now - turn.at < m.turn_quiet_seconds;
@@ -408,10 +434,11 @@
       return facts.waiter ? [null, RECHECK_SECONDS] : ["stopped", null];
     }
     if (turn.gone) return facts.waiter ? [null, RECHECK_SECONDS] : ["session_gone", null];
-    if (running) return ["working", RECHECK_SECONDS];
-    if (takenAt === null) return [null, null];
-    const ended = turn.running ? turn.at : turn.ended_at;
+    if (running && turnWorksOn(facts, takenAt)) return ["working", RECHECK_SECONDS];
+    if (takenAt === null) return [null, running ? RECHECK_SECONDS : null];
+    const ended = turn.running && !running ? turn.at : turn.ended_at;
     if (ended === null || ended < takenAt) {
+      if (running) return ["taken", RECHECK_SECONDS];
       const left = takenAt + m.stall_seconds - now;
       return left > 0 ? ["taken", left] : ["stopped", null];
     }
@@ -507,15 +534,39 @@
       return indexes.every((i) => Number.isInteger(i) && i >= 0 && i < count) && new Set(indexes).size === indexes.length;
     };
 
+    // A newer review holds the documents it lists, and the record or page paired with each.
+    const stamp = id.slice(0, 15);
+    const others = [];
+    for (const name of names) {
+      // Only a review asked for no earlier than this one can take it over or be waited for.
+      if (!name.endsWith(suffix) || name === `${id}${suffix}` || name.slice(0, 15) < stamp) continue;
+      const other = await json(at(name));
+      if (other) others.push({ id: name.slice(0, -suffix.length), request: other });
+    }
+    const later = new Set(others.filter((o) => o.id.slice(0, 15) > stamp && o.request.read_only !== true)
+      .flatMap((o) => listed(o.request)));
+    const partnerOf = { ".md": ".html", ".html": ".md" };
+    const split = (name) => {
+      const dot = name.lastIndexOf(".");
+      return dot > name.lastIndexOf("/") ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    };
+    const paired = (a, b) => split(a)[0] === split(b)[0] && partnerOf[split(a)[1].toLowerCase()] === split(b)[1].toLowerCase();
+    const left = new Set(files.map((f, i) => i).filter((i) => !held.has(`${id}.moved.${i}`)
+      && !files.some((f, j) => (j === i || paired(files[i], f)) && later.has(f))));
+    const followed = !left.size;
+
     const sends = [];
+    const sendNames = [];
     for (const e of numbered("send").filter((x) => x.order.length === 1)) {
       const body = await json(at(e.name));
-      if (body && Number.isInteger(body.n) && Number.isInteger(body.index)) sends.push(e);
+      if (!body || !Number.isInteger(body.n) || !Number.isInteger(body.index)) continue;
+      sendNames.push(e.name);
+      if (left.has(body.index)) sends.push(e);
     }
     const takenSends = sends.filter((s) => held.has(taken(s.name)));
-    const answers = [];
+    const every = [];
     const words = new Map();
-    const keep = (name, body) => answers.push({ name, body });
+    const keep = (name, body) => every.push({ name, body });
     const whole = held.has(`${id}.verdict.json`) ? await json(at(`${id}.verdict.json`)) : null;
     if (isAnswer(whole, request)) {
       keep(`${id}.verdict.json`, whole);
@@ -536,10 +587,13 @@
       keep(e.name, body);
       words.set(index, body.files[0].verdict || body.verdict);
     }
-    if (!sends.length && !answers.length) return null;
+    const covers = (a) => (a.name === `${id}.verdict.json` ? files.map((f, i) => i) : a.body.files.map((e) => e.index));
+    const answers = every.filter((a) => covers(a).some((i) => left.has(i)));
+    const closedMark = held.has(`${id}.closed`);
+    if (!sends.length && !answers.length && !closedMark && !followed) return null;
 
     const notes = [];
-    for (const e of numbered("notes")) notes.push({ name: e.name, body: await json(at(e.name)) });
+    for (const e of numbered("notes")) notes.push({ name: e.name, index: e.order[0], body: await json(at(e.name)) });
     let status = null;
     let statusName = null;
     for (const file of [...notes, { name: `${id}.progress.json`, body: null }]) {
@@ -552,19 +606,6 @@
       }
     }
 
-    // A newer review that lists one of these documents has taken this one over.
-    const stamp = id.slice(0, 15);
-    const others = [];
-    for (const name of names) {
-      // Only a review asked for no earlier than this one can take it over or be waited for.
-      if (!name.endsWith(suffix) || name === `${id}${suffix}` || name.slice(0, 15) < stamp) continue;
-      const other = await json(at(name));
-      if (other) others.push({ id: name.slice(0, -suffix.length), request: other });
-    }
-    const mine = new Set(files);
-    if (others.some((o) => o.id.slice(0, 15) > stamp && o.request.read_only !== true
-      && listed(o.request).some((f) => mine.has(f)))) return null;
-
     const ownerOf = async (reviewId, req) => {
       let session = "";
       try {
@@ -575,8 +616,19 @@
       return session || (typeof req.session === "string" ? req.session : "");
     };
     const session = await ownerOf(id, request);
-    const verdict = answers.length ? ([...words.values()].includes("changes") ? "changes" : "approved") : null;
+    const verdict = answers.length
+      ? ([...words].some(([i, word]) => left.has(i) && word === "changes") ? "changes" : "approved") : null;
     const answeredAt = newest(await Promise.all(answers.map((a) => stamped(a.body, a.name))));
+    const askedAt = newest([answeredAt, ...await Promise.all(sends.slice(-1).map(async (s) =>
+      stamped(await json(at(s.name)), s.name)))]);
+    const answeredAll = held.has(`${id}.verdict.json`)
+      || (files.length > 1 && files.every((f, i) => words.has(i) || held.has(`${id}.moved.${i}`)));
+    const newestAnswer = newest(await Promise.all(every.map((a) => stamped(a.body, a.name))));
+    const untaken = (sendNames.length && !held.has(taken(sendNames[sendNames.length - 1])))
+      || every.some((a) => !held.has(taken(a.name)));
+    const timedOut = newestAnswer !== null && now - newestAnswer >= m.revise_seconds && !untaken;
+    const replaced = followed && files.some((f) => later.has(f));
+    const ended = closedMark || (answeredAll && (request.revisable !== true || replaced || timedOut));
 
     // The newest review the same session asked for after the answer that still waits on the human.
     let handoff = null;
@@ -608,7 +660,9 @@
       if (body && typeof body.at === "number") {
         const running = body.state === "running" || (body.state === "woken" && now - body.at < m.wake_grace_seconds);
         const gone = body.state === "closed" || (Number.isInteger(body.pid) && body.pid > 0 && !io.alive(body.pid));
-        turn = { running, at: body.at, gone, ended_at: typeof body.ended_at === "number" ? body.ended_at : null };
+        const time = (name) => (typeof body[name] === "number" ? body[name] : null);
+        turn = { running, at: body.at, gone, started_at: time("started_at"),
+          prior_started_at: time("prior_started_at"), ended_at: time("ended_at") };
         if (typeof body.last === "string") last = body.last.split(/\s+/).filter(Boolean).join(" ").slice(0, LAST_WORDS_CHARS);
       }
     }
@@ -636,10 +690,12 @@
       taken_answers: takenAnswers.length,
       verdict,
       answered_at: answeredAt,
+      asked_at: askedAt,
+      ended,
       send_taken_at: newest(await Promise.all(takenSends.map((s) => mtime(taken(s.name))))),
       answer_taken_at: newest(await Promise.all(takenAnswers.map((a) => mtime(taken(a.name))))),
-      open_notes: notes.some((f) => f.body && Array.isArray(f.body.notes) && f.body.notes.some(open)),
-      followed: false,
+      open_notes: notes.some((f) => left.has(f.index) && f.body && Array.isArray(f.body.notes) && f.body.notes.some(open)),
+      followed,
       settled: false,
       handoff: !!handoff,
       waiter: names.some((n) => n.startsWith(`${id}.waiter.`) && /^\d+$/.test(n.slice(id.length + 8)) &&

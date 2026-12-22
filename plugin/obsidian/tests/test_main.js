@@ -6463,10 +6463,17 @@ test("a revisable review closes 24 hours after its newest answer or revision", a
   const answer = (at) => JSON.stringify({ id: "1", file: "specs/a.md", verdict: "approved", notes: "", at });
   const revision = (at) => JSON.stringify({ id: "1", file: "specs/a.md", verdict: "changes", notes: "n", at, revision: 1,
     files: [{ file: "specs/a.md", read: true, verdict: "changes", index: 0, note: "n" }] });
-  await t.test("found at start-up 25 hours on: not shown", async () => {
-    const { app, plugin } = await loaded({ ...ONE(), "tmp/review/1.verdict.json": answer(hoursAgo(25)) });
+  await t.test("found at start-up 25 hours on, its answer taken: not shown", async () => {
+    const { app, plugin } = await loaded({ ...ONE(), "tmp/review/1.verdict.json": answer(hoursAgo(25)), "tmp/review/1.verdict.taken": "" });
     await plugin.scanPending();
     assert.deepEqual(cardIds(app), []);
+  });
+  await t.test("25 hours on with an answer nobody took: still shown", async () => {
+    const { app, plugin } = await loaded({ ...ONE(), "tmp/review/1.verdict.json": answer(hoursAgo(25)) });
+    await plugin.scanPending();
+    await plugin.openPanel();
+    await sleep();
+    assert.deepEqual(cardIds(app), ["1"]);
   });
   await t.test("23 hours on: shown answered, at its revised verdict", async () => {
     const { app, plugin } = await loaded({ ...ONE(), "tmp/review/1.verdict.json": answer(hoursAgo(30)), "tmp/review/1.revision.0.1.json": revision(hoursAgo(23)) });
@@ -6482,6 +6489,7 @@ test("a revisable review closes 24 hours after its newest answer or revision", a
     await sleep();
     const v = JSON.parse(app.store.get("tmp/review/1.verdict.json"));
     app.store.set("tmp/review/1.verdict.json", JSON.stringify({ ...v, at: hoursAgo(24.01) }));
+    app.store.set("tmp/review/1.verdict.taken", "");
     await plugin.recheck();
     assert.equal(plugin.pending.has("1"), false);
   });
@@ -6541,6 +6549,35 @@ test("a newer request listing the same file closes the older answered revisable 
     await plugin.openPanel();
     await sleep();
     assert.deepEqual(cardIds(app), ["20261126T110000-bbbbbb"]);
+  });
+});
+
+// Adversarial where: a newer review of one document closes a review whose other
+// documents still wait on work.
+test("a newer request listing one of two documents leaves the older answered review", async (t) => {
+  const older = "20261126T100000-aaaaaa";
+  const newer = "20261126T110000-bbbbbb";
+  const listing = (...files) => files.map((file) => ({ file }));
+  const files = () => ({
+    "specs/a.md": "x",
+    "specs/b.md": "y",
+    [`tmp/review/${older}.request.json`]: req(older, "specs/a.md", { revisable: true, files: listing("specs/a.md", "specs/b.md") }),
+    [`tmp/review/${older}.verdict.json`]: JSON.stringify({ id: older, file: "specs/a.md", verdict: "changes", notes: "n", at: hoursAgo(1) }),
+    [`tmp/review/${newer}.request.json`]: req(newer, "specs/a.md", { revisable: true }),
+  });
+  await t.test("found on disk, both are shown", async () => {
+    const { app, plugin } = await loaded(files());
+    await plugin.scanPending();
+    await plugin.openPanel();
+    await sleep();
+    assert.deepEqual(cardIds(app).sort(), [older, newer]);
+  });
+  await t.test("once the newer reviews hold both documents, the older leaves", async () => {
+    const { app, plugin } = await loaded({ ...files(), "tmp/review/20261126T120000-cccccc.request.json": req("20261126T120000-cccccc", "specs/b.md", { revisable: true }) });
+    await plugin.scanPending();
+    await plugin.openPanel();
+    await sleep();
+    assert.equal(cardIds(app).includes(older), false);
   });
 });
 

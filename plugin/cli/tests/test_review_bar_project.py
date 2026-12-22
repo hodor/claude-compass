@@ -69,6 +69,6 @@ class ServedBar(WebProject):
         project = self.vault.resolve().parent
         self.assertEqual(label(text), [project.name])
         self.assertNotEqual(project.name, ".compass")
-        self.assertTrue(tab_title(text).startswith(f"{project.name} - "))
+        self.assertTrue(tab_title(text).startswith(f"(1 waiting) {project.name} - "))
         for local in (str(project), project.as_posix(), str(self.vault), self.vault.as_posix()):
             self.assertNotIn(local, text)

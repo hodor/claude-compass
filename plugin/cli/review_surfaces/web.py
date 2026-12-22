@@ -721,14 +721,17 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   function pushed() {
     return Boolean(waitingList && waitingList.getAttribute && waitingList.getAttribute("data-at"));
   }
+  // The review of the page, when it waits, counts in the tab title beside the listed ones.
+  var own = waitingList && waitingList.getAttribute && waitingList.getAttribute("data-own") ? 1 : 0;
   // The list of other reviews waiting on the human and the tab title's count come from each new
   // copy of the bar.
   function showWaiting(text) {
-    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
+    var found = /<nav class="waiting-on-you" data-count="(\d+)"([^>]*)>([\s\S]*?)<\/nav>/.exec(text);
     if (!found || !waitingList) return;
+    own = / data-own="/.test(found[2]) ? 1 : 0;
     // A pushed bar keeps its list, with what it was asked to show, by difference.
     if (!pushed()) {
-      waitingList.innerHTML = found[2];
+      waitingList.innerHTML = found[3];
       waitingList.setAttribute("data-count", found[1]);
       waitingList.hidden = found[1] === "0";
       bindMore();
@@ -785,7 +788,8 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     waitingList.setAttribute("data-count", String(count));
     waitingList.hidden = count === 0;
     var title = String(document.title || "").replace(/^\(\d+ waiting\) /, "");
-    document.title = count ? "(" + count + " waiting) " + title : title;
+    var waits = count + own;
+    document.title = waits ? "(" + waits + " waiting) " + title : title;
   }
   function showMore() {
     var from = waitingItems().getElementsByTagName("a").length;
@@ -2268,16 +2272,19 @@ def _state_line(finished, working, activity, following, answer=None, stalled=Non
     return "open", STATE_WORDS["open"], None
 
 
-def render_waiting_list(entries, push=None, total=None):
+def render_waiting_list(entries, push=None, total=None, own_waits=False):
     """The `<nav class="waiting-on-you">` element for `entries`, each
     `{"title", "url"}`: a heading and one link per entry, hidden and empty when
     there are none. `push`, `{"seen", "at"}`, records the version of the list and
     the mark of the review the page was drawn with. `total` is how many reviews
     wait, `len(entries)` when not given; the first `WAITING_SHOWN` are listed
-    and a button asks for the rest."""
+    and a button asks for the rest. `own_waits` marks that the review of the
+    page waits too, which the script counts in the tab title."""
     count = len(entries) if total is None else total
     entries = entries[:WAITING_SHOWN]
-    drawn = "" if push is None else f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
+    drawn = ' data-own="1"' if own_waits else ""
+    if push is not None:
+        drawn += f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
     if not count:
         return f'<nav class="waiting-on-you" data-count="0"{drawn} aria-label="Reviews waiting on you" hidden></nav>'
     items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
@@ -2347,7 +2354,8 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None, asset=None):
+              waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None,
+              own_waits=False, asset=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -2371,13 +2379,14 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     A document with a page may hold `channel`, the key its frame's messages
     carry (`RELAY_SCRIPT`).
     `waiting` lists the other reviews that wait on the human, newest first, as
-    `{"title", "url"}`: each becomes a link in the "Waiting on you" list, and
-    the tab title opens with their count. The list element is always present
-    and hidden when empty, so the script can fill it. `waiting_count` is how
-    many wait when `waiting` holds only the newest of them.
+    `{"title", "url"}`: each becomes a link in the "Waiting on you" list. The
+    tab title opens with the count of every review that waits, theirs and, with
+    `own_waits`, this one. The list element is always present and hidden when
+    empty, so the script can fill it. `waiting_count` is how many others wait
+    when `waiting` holds only the newest of them.
     `read_only` draws the bar of a page to read instead: see
-    `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
-    used.
+    `_read_only_bar_html`; `working`, `activity`, `following`, `answer` and
+    `own_waits` are not used.
     With `asset`, the style and the script are not written into the page:
     `asset(extension, text)` keeps `text` and returns the address the page loads
     it from. Every text goes through `html.escape`."""
@@ -2419,9 +2428,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     tab_title = f"{name} - {ask}" if name else ask
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
     total = len(entries_waiting) if waiting_count is None else waiting_count
-    if total:
-        tab_title = f"({total} waiting) {tab_title}"
-    waiting_list = render_waiting_list(entries_waiting, push, total)
+    waits = total + bool(own_waits)
+    if waits:
+        tab_title = f"({waits} waiting) {tab_title}"
+    waiting_list = render_waiting_list(entries_waiting, push, total, own_waits)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title>'

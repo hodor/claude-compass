@@ -1509,7 +1509,8 @@ class Handler:
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push, waiting_count=total, read_only=read_only,
-                           stalled=stalled, asset=service.keep_asset)
+                           stalled=stalled, own_waits=reviewlib.waits_on_human(request_path, request),
+                           asset=service.keep_asset)
         self.answer_html(bar)
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1590,7 +1591,7 @@ class Handler:
         self.refuse_read_only(request)
         self.read_object(set())
         current = reviewlib.current_verdicts(request_path, request)
-        moved = reviewlib.moved_indexes(request_path, request)
+        moved = reviewlib.taken_over_positions(request_path, request)
         self.refuse_open_questions(service, request_path, request,
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])

@@ -24,6 +24,7 @@ Needs changes refused with the approval; a document already approved holding Fin
 review shut; one question left among several; a page with no question at all.
 """
 
+import json
 import os
 import sys
 
@@ -114,6 +115,18 @@ class OpenQuestions(web_tests.WebProject):
         self.assertEqual(self.written(), [])
         self.assertFalse(reviewlib.closed_path(self.request_file()).exists())
         self.answer(1, "no")
+        status, answer = self.route("done", {})
+        self.assertEqual(status, 200, answer)
+
+    def test_finish_asks_nothing_of_a_question_on_a_document_a_newer_review_holds(self):
+        """Adversarial where: the question of the page sent again refuses
+        Finish on the review that keeps the other document."""
+        request = self.start(self.plan, self.page)
+        path = self.request_file()
+        later = path.with_name("29991231T235959-ffffff.request.json")
+        later.write_text(json.dumps({**request, "id": "29991231T235959-ffffff",
+                                     "file": request["files"][1]["file"], "files": [request["files"][1]]}),
+                         encoding="utf-8")
         status, answer = self.route("done", {})
         self.assertEqual(status, 200, answer)
 

@@ -348,6 +348,13 @@ const document = {
   createTextNode(text) { const e = new El(); e.tag = "#text"; e.textContent = text; return e; },
 };
 const urls = [];
+const slots = Object.assign({}, scenario.storage);
+const sessionStorage = {
+  getItem: (k) => (k in slots ? slots[k] : null),
+  setItem: (k, v) => { slots[k] = String(v); },
+  removeItem: (k) => { delete slots[k]; },
+};
+const left = [];
 const timers = [];
 const replaced = [];
 let unsaved = scenario.unsaved;
@@ -360,10 +367,11 @@ function fetch(url) {
 }
 let clock = 0;
 const Clock = { now: () => (clock += scenario.step || 0) };
-const window = { compassUnsaved: () => unsaved };
+const window = { compassUnsaved: () => unsaved,
+  addEventListener(kind, fn) { if (kind === "pagehide") left.push(fn); } };
 vm.runInNewContext(script, {
-  window, document, fetch, Promise, JSON, Math, RegExp, Array, Object, String, Date: Clock,
-  location: { pathname: "/r/abc/" + "0".repeat(64) + "/", replace(a) { replaced.push(a); } },
+  window, document, fetch, sessionStorage, Promise, JSON, Math, RegExp, Array, Object, String, Date: Clock,
+  location: { pathname: scenario.path || "/r/abc/" + "0".repeat(64) + "/", replace(a) { replaced.push(a); } },
   setTimeout(fn, ms) { timers.push({ fn, ms }); },
 });
 const tick = () => new Promise((r) => setImmediate(r));
@@ -379,7 +387,8 @@ const tick = () => new Promise((r) => setImmediate(r));
     const due = timers.shift();
     if (due) due.fn();
   }
-  console.log(JSON.stringify({ log, urls }));
+  if (scenario.leave) left.forEach((fn) => fn());
+  console.log(JSON.stringify({ log, urls, storage: slots }));
 })();
 """
 
@@ -456,6 +465,45 @@ class PageScript(WebProject):
             with self.subTest(address):
                 got = self.run_follow({"unsaved": False, "rounds": 1, "answers": [{"body": {"move": address}}]})
                 self.assertEqual(got["log"][0]["replaced"], [])
+
+    def test_a_bar_that_reloads_while_a_move_is_offered_still_arrives_at_the_new_review(self):
+        """Adversarial where: the loaded page asks under a new id, so the move
+        queued for the tab is never handed to it and a second tab opens."""
+        first = self.start(self.doc, self.page)["id"]
+        path = f"/r/{first}/{self.token(first)}"
+        before = self.run_follow({"unsaved": False, "rounds": 1, "answers": [], "path": path, "leave": True})
+        held = before["urls"][0]
+        page_id = held.split("page=")[1]
+        for name, value in (("HOLD_SECONDS", 0.2), ("LIVE_SECONDS", 20.0)):
+            patcher = mock.patch.object(serve_module(), name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertEqual(http_request(self.service.port, "GET", held)[0], 200)
+        answers = []
+
+        def reload_page():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not self.is_move_queued(page_id):
+                time.sleep(0.02)
+            after = self.run_follow({"unsaved": False, "rounds": 1, "answers": [], "path": path,
+                                     "storage": before["storage"]})
+            move = json.loads(http_request(self.service.port, "GET", after["urls"][0])[2])["move"]
+            answers.append(move)
+            if move is not None:
+                landed = http_request(self.service.port, "GET", move)[1]["location"]
+                answers.append(landed)
+                http_request(self.service.port, "GET", f"{landed}/live?page={PAGE_B}")
+
+        reload = threading.Thread(target=reload_page, daemon=True)
+        reload.start()
+        second = self.send(str(self.doc), str(self.page))["id"]
+        reload.join(60)
+        self.assertEqual(answers, [f"{path}?go={second}", f"/r/{second}/{self.token(second)}"])
+        self.assertEqual(len(self.browser), 1, self.browser)
+
+    def is_move_queued(self, page_id):
+        viewer = self.service.viewers.get(page_id)
+        return viewer is not None and viewer["move"] is not None
 
     def test_the_bar_script_reports_unsaved_edit_text_to_the_follow_script(self):
         """Adversarial where: the follow script cannot see Edit here text, so a

@@ -145,15 +145,21 @@ class Expiry(Revisable):
         request = self.send(str(self.doc))
         return request, self.request_path(request["id"])
 
+    def take(self, request, path):
+        for answer in reviewlib._answer_files(path, request):
+            reviewlib.marker_of(answer).write_bytes(b"")
+
     def test_it_closes_24_hours_after_the_newest_answer_or_revision(self):
         """Adversarial where: the clock starts at the first answer, so a
         revision does not extend it, or it closes a moment early."""
         request, path = self.answered()
         self.answer_one(request["id"], at="2026-11-01T10:00:00+00:00")
+        self.take(request, path)
         first = reviewlib.last_answered_at(path, request)
         self.assertFalse(reviewlib.is_closed(path, request, now=first + reviewlib.REVISE_SECONDS - 1))
         self.assertTrue(reviewlib.is_closed(path, request, now=first + reviewlib.REVISE_SECONDS))
         self.write_revision(request["id"], part(SPEC1, 0, "changes", note="x"), 1, at="2026-11-01T20:00:00Z")
+        self.take(request, path)
         self.assertEqual(reviewlib.last_answered_at(path, request), first + 10 * 3600)
         self.assertFalse(reviewlib.is_closed(path, request, now=first + reviewlib.REVISE_SECONDS))
 
@@ -162,6 +168,7 @@ class Expiry(Revisable):
         the check or never expires."""
         request, path = self.answered()
         answer = self.answer_one(request["id"], at="t")
+        self.take(request, path)
         stamp = time.time() - reviewlib.REVISE_SECONDS - 60
         os.utime(answer, (stamp, stamp))
         self.assertTrue(reviewlib.is_closed(path, request))
