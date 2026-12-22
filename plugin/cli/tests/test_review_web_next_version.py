@@ -429,24 +429,34 @@ class PageScript(NextVersion):
                 out = self.run_script("preparing", [preparing, ready], 3, finished=True, start_text=PREPARING)
                 self.assertTrue(all(r["href"] == "" for r in out["rounds"]))
 
-    def test_a_closed_review_without_changes_and_an_open_idle_review_do_not_poll(self):
-        """Adversarial where: every page polls, which costs the service a page
-        build every few seconds for nothing."""
+    def test_a_closed_review_without_changes_does_not_poll_and_an_open_idle_review_does(self):
+        """Adversarial where: a finished review polls for nothing, or an open review
+        never looks at the service, so an answer taken or a send finished elsewhere
+        is not shown until the page reloads."""
         closed = self.run_script("closed", [self.bar(finished=True)], 2, finished=True, start_text="Closed")
         self.assertEqual(closed["rounds"][1]["fetched"], 0)
-        idle = self.run_script("open", [self.bar()], 2, start_text="Ready for you")
-        self.assertEqual(idle["rounds"][1]["fetched"], 0)
+        idle = self.run_script("open", [self.bar()], 3, start_text="Ready for you")
+        self.assertGreaterEqual(idle["rounds"][2]["fetched"], 2)
 
-    def test_a_working_page_goes_back_to_ready_for_you_and_stops_polling(self):
-        """Adversarial where: the spinner stays after Compass finishes, or the
-        page goes on polling."""
+    def test_a_working_page_goes_back_to_ready_for_you_and_goes_on_looking(self):
+        """Adversarial where: the spinner stays after Compass finishes, or the page
+        stops looking and never learns of the next answer."""
         working = self.bar(working=True, activity="Reading")
         idle = self.bar()
         out = self.run_script("working", [working, idle], 4, done_off=True, start_text="Compass is working: Reading")
         settled = out["rounds"][2]
         self.assertEqual(settled["state"], "open")
         self.assertEqual(settled["text"], "Ready for you")
-        self.assertEqual(out["rounds"][3]["fetched"], settled["fetched"])
+        self.assertGreater(out["rounds"][3]["fetched"], settled["fetched"])
+
+    def test_a_page_whose_answer_was_taken_turns_to_ready_for_you_when_compass_is_done(self):
+        """Adversarial where: the acting line stays after the done status."""
+        acting = self.bar(answer="taken")
+        idle = self.bar()
+        out = self.run_script("acting", [acting, idle], 4, start_text="Compass took your answer and is acting on it.")
+        self.assertEqual(out["rounds"][0]["fetched"], 1)
+        self.assertEqual(out["rounds"][3]["state"], "open")
+        self.assertEqual(out["rounds"][3]["text"], "Ready for you")
 
     def test_a_page_finished_while_it_was_polling_reloads(self):
         """Adversarial where: a review closed during a send leaves the page

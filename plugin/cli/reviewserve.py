@@ -319,9 +319,21 @@ HOST_SCRIPT = r"""
   CompassNotes.boot(host);
   if (window.parent && window.parent !== window) window.addEventListener("message", function (event) {
     var data = event.data;
-    if (event.source !== window.parent || !data || data.type !== "compass-tour-at") return;
-    deliver({ type: "tour-at", order: data.order });
+    if (event.source !== window.parent || !data) return;
+    if (data.type === "compass-tour-at") deliver({ type: "tour-at", order: data.order });
+    else if (data.type === "compass-answered") deliver({ type: "answer-state", state: "saved_waiting", local: true });
   });
+  // A page inside the review bar asks the bar to load its new copy out of sight and swap it in; one
+  // the bar does not answer, or one with no bar, reloads itself.
+  function reloadPage() {
+    if (!window.parent || window.parent === window) { location.reload(); return; }
+    var answered = false;
+    window.addEventListener("message", function (event) {
+      if (event.source === window.parent && event.data && event.data.type === "compass-reload-ack") answered = true;
+    });
+    window.parent.postMessage({ type: "compass-reload" }, "*");
+    setTimeout(function () { if (!answered) location.reload(); }, 500);
+  }
   var closed = false;
   try {
     closed = JSON.parse(document.getElementById("compass-notes-state").textContent).finished === true;
@@ -336,7 +348,7 @@ HOST_SCRIPT = r"""
       if (turn !== waited) reloadWhenSaved();
       else if (!unsaved) {
         deliver({ type: "page", state: "reloading" });
-        location.reload();
+        reloadPage();
       }
     });
   }
@@ -666,6 +678,17 @@ class Page:
         if isinstance(body.get("tour"), list):
             self.tour = tour_key(body)
         self.proposals = proposals_of(body["notes"])
+
+
+def answer_reading(request_path):
+    """`(state, count)` of the human's answer in the review's files: a state of the
+    answer part of the review state list and the number of answer files; None when
+    the request cannot be read."""
+    request = reviewlib.read_json(request_path)
+    if request is None:
+        return None
+    state = reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
+    return state, reviewlib.answer_count(request_path, request)
 
 
 class Stream:
@@ -1017,6 +1040,7 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 reviewlib.seen_path(request_path).touch()
         working = not closed and reviewlib.compass_works(request_path)
+        answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
         following = None
         if closed:
@@ -1026,7 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
         waiting = [{"title": other["title"], "url": f"/r/{other['id']}/{token_for(service.secret, other['id'])}"}
                    for other in reviewlib.list_waiting_reviews(service.vault, except_id=review_id)
                    if _ID.fullmatch(other["id"])]
-        bar = web.bar_html(request.get("title"), listed, finished=closed, working=working,
+        bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
@@ -1318,9 +1342,17 @@ class Handler(BaseHTTPRequestHandler):
         path = reviewlib.notes_path(request_path, index)
         service.count_connection(1)
         quiet_since = time.monotonic()
+        answer_sent = None
         try:
             while not service.halted.is_set() and service.review_is_open(request_path):
                 text = read_text(path)
+                answer_now = answer_reading(request_path)
+                if answer_now is not None and answer_now != answer_sent:
+                    answer_sent = answer_now
+                    self.wfile.write(b"data: " + json.dumps({"type": "answer-state", "state": answer_now[0],
+                                                             "answers": answer_now[1]}).encode("utf-8") + b"\n\n")
+                    self.wfile.flush()
+                    quiet_since = time.monotonic()
                 if stream.page_changed() and not reviewlib.compass_works(request_path):
                     self.wfile.write(b'data: {"type": "page-changed"}\n\n')
                     self.wfile.flush()
@@ -1447,7 +1479,12 @@ class Service:
                      "widgets": reviewlib.held_widgets(body)}
             seen_round = body["tour_seen"] if type(body.get("tour_seen")) is int else 0
         sends = max((n for n, _, _ in reviewlib.send_files(request_path)), default=0)
-        return {"saved": saved, "sends": sends, "seen_round": seen_round, "document": index}, text, body
+        request = reviewlib.read_json(request_path)
+        answer = (reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
+                  if request is not None else "idle")
+        answers = reviewlib.answer_count(request_path, request) if request is not None else 0
+        return {"saved": saved, "sends": sends, "seen_round": seen_round, "document": index,
+                "answer": answer, "answers": answers}, text, body
 
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""

@@ -53,7 +53,7 @@ class LoadMachine(unittest.TestCase):
     def test_the_default_file_is_the_one_the_obsidian_plugin_ships(self):
         self.assertEqual(reviewlib.MACHINE_FILE, MACHINE_JS)
         machine = reviewlib.load_machine()
-        self.assertEqual(sorted(machine["parts"]), ["agent", "connection", "lifecycle", "next", "page", "send", "tab", "verdict"])
+        self.assertEqual(sorted(machine["parts"]), ["agent", "answer", "connection", "lifecycle", "next", "page", "send", "tab", "verdict"])
         self.assertGreaterEqual(len(machine["states"]), 40)
         self.assertGreaterEqual(len(machine["events"]), 60)
 

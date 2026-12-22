@@ -177,6 +177,13 @@ class ReviewWorld:
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(reviewlib, "changes_since", lambda *a, **k: []):
             return review_command._hand_on(self.request, self.path, self.listed(), self.root, self.vault, self.vault)
 
+    def answers_all_taken(self):
+        """Whether every answer and revision file of the review has its marker,
+        read from the folder's names alone."""
+        folder = reviewlib.review_dir(self.vault)
+        files = [*folder.glob(f"{self.review_id}.verdict*.json"), *folder.glob(f"{self.review_id}.revision.*.json")]
+        return all(path.with_suffix(".taken").exists() for path in files)
+
     def progress(self, state):
         reviewlib.set_progress(self.path, state, f"{state} text")
 
@@ -585,7 +592,6 @@ def make_machine(gap_pairs, holes, documents=2):
             self.world = ReviewWorld(documents)
             self.model = TableModel(machine, documents, holes)
             self.calls = 0
-            self.untaken = 0
 
         def teardown(self):
             type(self).reached |= self.model.reached
@@ -645,7 +651,6 @@ def make_machine(gap_pairs, holes, documents=2):
             if model.parts["answer"] != "saved_waiting":
                 model.fire("answer_written")
             self.world.answer(document, word, "rework it" if word == "changes" else "")
-            self.untaken += 1
 
         @precondition(lambda self: self.model.lifecycle == "requested" and can(self.model, "page_claims"))
         @rule()
@@ -708,11 +713,9 @@ def make_machine(gap_pairs, holes, documents=2):
         @rule()
         def hand_on(self):
             self.calls += 1
-            if self.model.parts["answer"] == "saved_waiting":
-                self.untaken -= 1
-                if self.untaken == 0:
-                    self.model.fire("waiter_takes_answer")
             self.world.hand_on()
+            if self.model.parts["answer"] == "saved_waiting" and self.world.answers_all_taken():
+                self.model.fire("waiter_takes_answer")
 
         @precondition(lambda self: self.settled() and self.model.lifecycle in OPEN_LIFECYCLES
                       and self.model.allows("finish") and can(self.model, "finish_pressed"))

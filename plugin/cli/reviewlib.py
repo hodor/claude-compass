@@ -2713,6 +2713,11 @@ def _send_state(request_path, lifecycle):
     return "saved_waiting" if works else "done"
 
 
+def answer_count(request_path, request):
+    """How many answer and revision files the review holds."""
+    return len(_answer_files(request_path, request))
+
+
 def _taken_answers(request_path, request):
     """How many answer and revision files of the review a waiter handed on."""
     return sum(1 for path in _answer_files(request_path, request) if marker_of(path).exists())
