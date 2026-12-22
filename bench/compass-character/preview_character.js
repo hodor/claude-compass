@@ -261,7 +261,15 @@
       if (reduced && reduced.matches) {
         if (typeof art.setCurrentTime === "function") art.setCurrentTime(once ? total / 1000 : 0);
         art.pauseAnimations();
-      } else if (typeof art.unpauseAnimations === "function") art.unpauseAnimations();
+      } else if (doc.hidden) art.pauseAnimations();
+      else if (typeof art.unpauseAnimations === "function") art.unpauseAnimations();
+    }
+
+    // Holds or releases the running picture as the reader's motion setting or the tab's
+    // visibility changes.
+    function holdAgain() {
+      const data = look ? ART.looks[look] : null;
+      holdStill(data ? eventMs(look) : 0, !!data && data.kind === "event");
     }
 
     function draw(id) {
@@ -338,18 +346,17 @@
     el.appendChild(message);
     if (win && typeof win.matchMedia === "function") {
       reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
-      onReducedChange = () => {
-        const data = look ? ART.looks[look] : null;
-        holdStill(data ? eventMs(look) : 0, !!data && data.kind === "event");
-      };
+      onReducedChange = holdAgain;
       if (typeof reduced.addEventListener === "function") reduced.addEventListener("change", onReducedChange);
     }
+    if (typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", holdAgain);
     draw(STATES.includes(options.look) ? options.look : ART.rest);
     options.root.appendChild(el);
     sayLook(look);
 
     function dispose() {
       cancel();
+      if (typeof doc.removeEventListener === "function") doc.removeEventListener("visibilitychange", holdAgain);
       if (reduced && onReducedChange && typeof reduced.removeEventListener === "function") reduced.removeEventListener("change", onReducedChange);
       el.remove();
     }
