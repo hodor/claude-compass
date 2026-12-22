@@ -199,11 +199,12 @@ def test_a_send_the_service_refuses_turns_send_back_on_and_a_second_press_reache
     the page in its sent state with Send off and no word said, so the words
     never reach Compass and nothing tells the human."""
     session.open_bar()
-    session.frame_eval("(function(){var real=F.fetch;F.__realFetch=real;F.fetch=function(url,init){"
-                       "var body=init&&init.body?JSON.parse(init.body):null;"
-                       "if(body&&body.type==='notes'&&!F.__letNotes){return Promise.resolve(new F.Response("
-                       "JSON.stringify({type:'saved',rev:body.rev}),{status:200,headers:{'Content-Type':"
-                       "'application/json'}}));}return real.call(F,url,init);};return true;})()")
+    # The bar makes the page's calls, so the stand-in for a service that drops a save sits in the bar.
+    session.browser.eval("(function(){var real=window.fetch;window.fetch=function(url,init){"
+                         "var body=init&&init.body?JSON.parse(init.body):null;"
+                         "if(body&&body.type==='notes'&&!window.__letNotes){return Promise.resolve(new Response("
+                         "JSON.stringify({type:'saved',rev:body.rev}),{status:200,headers:{'Content-Type':"
+                         "'application/json'}}));}return real.call(window,url,init);};return true;})()")
     session.draw_note("pic-overview", "Tall plants also shade the path.")
     session.send()
     hint = session.frame_wait("(function(){var b=Array.from(D.querySelectorAll('button')).find(function(x){"
@@ -212,7 +213,7 @@ def test_a_send_the_service_refuses_turns_send_back_on_and_a_second_press_reache
                               what="Send turned back on with a word on the refused send")
     assert "not sent" in hint.lower(), hint
     assert not any(name.split(".")[1] == "send" for name in session.review_files()), session.review_files()
-    session.frame_eval("(F.__letNotes = true)")
+    session.browser.eval("(window.__letNotes = true)")
     session.start_wait()
     session.send()
     out = session.wait_output()

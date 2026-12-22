@@ -155,7 +155,7 @@ def test_the_page_host_relays_the_open_questions_to_the_bar_and_the_bars_ask_to_
     assert 'message.type === "questions"' in script and '"compass-questions"' in script
     assert '"compass-question-go"' in script and 'type: "question-go"' in script
     relay = script.index('message.type === "questions"')
-    assert relay < script.index('fetch(base + "/message"'), "the relay comes before the post to the service"
+    assert relay < script.index('"compass-post"'), "the count goes to the bar before any message goes to the service"
 
 
 def test_the_bar_script_keeps_approve_off_by_the_count_the_page_reports():

@@ -16,6 +16,11 @@ attribute pairs that fetch an address), `CSS_ATTRIBUTES` (attributes holding
 CSS), `CSS_LOADS` (CSS functions and rules that fetch an address) and
 `SCRIPT_CALLS` (script calls that fetch an address). A new kind of load is
 one more row in one of them.
+
+A page is self-contained except for the pictures and videos of
+`BESIDE_LOADS`, which may name a file in the page's folder by a relative
+address: the file exists, is one the review page route serves
+(`reviewfiles.find`) and is of the media family the attribute shows.
 """
 
 import copy
@@ -26,11 +31,13 @@ import re
 import subprocess
 from collections import namedtuple
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 import cardsourcelib
 import plainlib
+import reviewfiles
+import reviewlib
 
 HEADLINE_WORD_LIMIT = 25
 CARD_LIMIT = 12
@@ -80,6 +87,16 @@ GUESS_RECOMMENDED = "Right"
 ASK_GUESSES = "yes"
 ABOUT_NAME_LIMIT = 80
 SELF_CONTAINED = ("data:", "blob:", "#", "about:")
+# The addresses that may name a file beside the page, by tag and attribute (or
+# the kind of a card's option), with the media family each one shows.
+BESIDE_LOADS = {"img src": "image", "image href": "image",
+                "image xlink:href": "image", "option picture": "image",
+                "video poster": "image", "video src": "video",
+                "source src": "video", "option video": "video"}
+# What a browser drops from both ends of an address: the C0 controls and space.
+ADDRESS_BLANKS = "".join(map(chr, range(33)))
+# An address with a scheme or a host of its own.
+OUTSIDE_ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:|//|\\\\")
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
              "link", "meta", "param", "source", "track", "wbr"}
 LABEL_TAGS = {"strong", "b", "h3", "h4", "h5", "h6", "dt", "summary", "label"}
@@ -213,8 +230,52 @@ _CSS_RULE = namedtuple("_CSS_RULE", "tag classes")
 
 
 def _is_inside_file(target):
-    target = target.strip()
+    target = target.strip(ADDRESS_BLANKS)
     return target == "" or target.lower().startswith(SELF_CONTAINED)
+
+
+def _strip_query(address):
+    """A relative address without its query and fragment."""
+    return re.split(r"[?#]", address, maxsplit=1)[0]
+
+
+def _list_media_suffixes(family):
+    return sorted(suffix for suffix, kind in reviewfiles.TYPES.items()
+                  if kind.startswith(family + "/"))
+
+
+def _has_media_type(path, family):
+    return PurePosixPath(unquote(path)).suffix.lower() in _list_media_suffixes(family)
+
+
+def _find_file_problem(folder, address, family):
+    """Why a page in `folder` cannot show the file the relative address
+    `address` names as `family` (`image` or `video`), or None when it can."""
+    path = _strip_query(address)
+    if path.startswith("/"):
+        return "starts at a root; name the file from the page's folder"
+    if "\\" in path or any(ord(c) < 32 for c in path):
+        return "holds a backslash or a control character"
+    segments = path.split("/")
+    # A browser reads a `.` at the end as a folder, so that one stays.
+    parts = [part for part in segments[:-1] if unquote(part) != "."] + segments[-1:]
+    if any(unquote(part) == ".." for part in parts):
+        return "leaves the page's folder"
+    if any(set(unquote(part)) & set("/\\:\0") for part in parts):
+        return "holds an encoded separator or a colon"
+    if not _has_media_type(parts[-1], family):
+        return "is not of a %s type a review page loads (%s)" % (
+            family, ", ".join(_list_media_suffixes(family)))
+    if not os.path.isfile(folder.joinpath(*map(unquote, parts))):
+        return "names no file in the page's folder"
+    vault = next((p for p in (folder, *folder.parents)
+                  if p.name == ".compass"), folder)
+    served = reviewfiles.find(folder, reviewlib.review_dir(vault), parts)
+    if served is None:
+        return "names a file a review page is not served"
+    if not _has_media_type(served.name, family):
+        return "names a link to a file of another type"
+    return None
 
 
 def _strip_css_comments(css):
@@ -391,15 +452,20 @@ class _Picture:
         self.shapes = 0
         self.drawn = 0
         self.runs = []
-        src = (attrs.get("src") or "").strip().lower()
-        self.has_png = (src.startswith("data:image/png")
-                        and bool(src.partition(",")[2].strip()))
+        src = (attrs.get("src") or "").strip(ADDRESS_BLANKS)
+        inline = src.lower()
+        self.has_image = (
+            inline.startswith("data:image/png")
+            and bool(inline.partition(",")[2].strip())
+            if _is_inside_file(src) else
+            not OUTSIDE_ADDRESS.match(src)
+            and _has_media_type(_strip_query(src), "image"))
 
     @property
     def countable(self):
         if self.hidden:
             return False
-        return self.shapes > 0 if self.tag == "svg" else self.has_png
+        return self.shapes > 0 if self.tag == "svg" else self.has_image
 
 
 class _Table:
@@ -433,6 +499,8 @@ class _PageParser(HTMLParser):
         self.cards = []
         self.tables = []
         self.loads = []
+        self.files = []
+        self.bases = []
         self.unresolved = {}
         self.path_texts = []
         self.texts = []
@@ -467,7 +535,8 @@ class _PageParser(HTMLParser):
     # ----- tags
 
     def handle_starttag(self, tag, attrs):
-        attrs = {k: (v if v is not None else "") for k, v in attrs}
+        # A browser keeps the first of an attribute written twice.
+        attrs = {k: (v if v is not None else "") for k, v in reversed(attrs)}
         line = self.getpos()[0]
         if tag in SPACING_TAGS:
             self.handle_data(" ")
@@ -526,6 +595,10 @@ class _PageParser(HTMLParser):
             if name in attrs:
                 for address in _addresses(name, attrs[name]):
                     self._note_address(tag + " " + name, address)
+        if tag == "base" and "href" in attrs:
+            self.bases.append(attrs["href"])
+        if "data-options" in attrs:
+            self._note_options(attrs["data-options"])
         for name in CSS_ATTRIBUTES:
             if name in attrs:
                 self._note_css(_strip_css_comments(attrs[name]))
@@ -541,8 +614,22 @@ class _PageParser(HTMLParser):
             inner.close()
             inner.finish()
             self.loads.extend(inner.loads)
+            self.files.extend(inner.files)
             self.unresolved.update(inner.unresolved)
             self.path_texts.extend(inner.path_texts)
+
+    def _note_options(self, listed):
+        """The addresses of the picture and video options the review layer
+        draws from a `data-options` list."""
+        try:
+            options = json.loads(listed)
+        except ValueError:
+            return
+        for option in options if isinstance(options, list) else []:
+            if (isinstance(option, dict)
+                    and option.get("kind") in ("picture", "video")
+                    and isinstance(option.get("src"), str)):
+                self._note_address("option " + option["kind"], option["src"])
 
     def _picture_text_start(self, tag, attrs):
         """Track the words a picture shows. They sit in `text` elements and
@@ -599,8 +686,13 @@ class _PageParser(HTMLParser):
         self._picture = None
 
     def _note_address(self, kind, address):
-        if not _is_inside_file(address):
-            self.loads.append((kind, address.strip()))
+        if _is_inside_file(address):
+            return
+        address = address.strip(ADDRESS_BLANKS)
+        if kind in BESIDE_LOADS and not OUTSIDE_ADDRESS.match(address):
+            self.files.append((kind, address))
+        else:
+            self.loads.append((kind, address))
 
     def _note_id(self, tag, attrs):
         identifier = (attrs.get("id") or "").strip()
@@ -963,7 +1055,18 @@ def _local_paths(texts):
     return list(found)
 
 
-def _check_loads(parser, problems):
+def _check_loads(parser, problems, folder):
+    """Every address the page loads is inside it, or a picture or video file
+    in `folder`, the page's own."""
+    for kind, address in dict.fromkeys(parser.files):
+        why = _find_file_problem(folder, address, BESIDE_LOADS[kind])
+        if why:
+            problems.append("%s loads %s, which %s" % (kind, address, why))
+    if parser.files:
+        for address in parser.bases:
+            problems.append("base href \"%s\" moves the page's files: a page "
+                            "that names files beside it sets no base address"
+                            % address)
     seen = set()
     for kind, target in parser.loads:
         if (kind, target) in seen:
@@ -1142,8 +1245,9 @@ def _check_cards(parser, problems):
         label = card.id or "at line %d" % card.line
         good = [p for p in card.pictures if p.countable]
         if not good:
-            problems.append("card %s holds no picture (an inline svg or an "
-                            "img with a data:image/png source)" % label)
+            problems.append("card %s holds no picture (an inline svg, or an "
+                            "img that names a picture file beside the page or "
+                            "holds a data:image/png source)" % label)
         for picture in card.pictures:
             if not _is_named(parser, picture):
                 problems.append("card %s: the %s at line %d has no accessible "
@@ -1470,7 +1574,7 @@ def check_page(page, units=None):
     parser.finish()
     records = _Records(page.resolve().parent)
     problems = []
-    _check_loads(parser, problems)
+    _check_loads(parser, problems, page.resolve().parent)
     _check_ids(parser, problems)
     _check_cards(parser, problems)
     _check_answers(parser, problems)

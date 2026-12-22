@@ -239,11 +239,11 @@ window.CompassNotes = { boot(h) { host = h; h.listen(function (m) { delivered.pu
 const document = { getElementById() { return { textContent: JSON.stringify({ finished: true }) }; },
   createElement() { return {}; }, body: { appendChild() {} } };
 vm.runInNewContext(script, { window, document, CompassNotes: window.CompassNotes, location: { pathname: "/r/a/0/t" },
-  fetch(u, o) { fetched.push(o.body); return new Promise(function () {}); }, Promise, JSON, Object });
+  fetch(u, o) { fetched.push(o.body); return new Promise(function () {}); }, setTimeout() {}, Promise, JSON, Object });
 host.post({ type: "tour-hand", position: 2, order: 4 });
 parentListeners.forEach(function (f) { f({ source: { postMessage() {} }, data: { type: "compass-tour-at", order: 9 } }); });
 parentListeners.forEach(function (f) { f({ source: parent, data: { type: "compass-tour-at", order: 4 } }); });
-console.log(JSON.stringify({ toParent, fetched, delivered }));
+console.log(JSON.stringify({ toParent: toParent.filter((m) => m.type !== "compass-ready"), fetched, delivered }));
 """
 
 

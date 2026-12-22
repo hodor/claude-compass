@@ -217,15 +217,16 @@ class Library(Waiting):
 
 
 class Served(Waiting):
-    def test_a_bar_lists_every_other_waiting_review_with_its_own_token(self):
-        """Adversarial where: the bar lists itself, lists another review under
-        the wrong token, lists them oldest first, or carries a local path."""
+    def test_a_bar_lists_every_other_waiting_review_through_its_own_go_route(self):
+        """Adversarial where: the bar lists itself, lists another review by
+        anything but its own token and that review's id, lists them oldest first,
+        or carries a local path."""
         a, b, c = self.send_three()
         self.rid = c
         status, _, text = self.bar()
         self.assertEqual(status, 200)
-        self.assertEqual(read_links(text), [(f"/r/{b}/{self.token(b)}", "Spec question"),
-                                       (f"/r/{a}/{self.token(a)}", "Plan question")])
+        self.assertEqual(read_links(text), [(f"/r/{c}/{self.token(c)}?go={b}", "Spec question"),
+                                       (f"/r/{c}/{self.token(c)}?go={a}", "Plan question")])
         self.assertTrue(read_tab_title(text).startswith(f"(3 waiting) {self.vault.resolve().parent.name} - "))
         project = self.vault.resolve().parent
         for local in (str(project), project.as_posix(), str(self.vault), self.vault.as_posix()):
@@ -283,7 +284,7 @@ class Served(Waiting):
         self.assertEqual(self.verdict(0, "approved", rid=a), 200)
         self.assertEqual([t for _, t in read_links(self.bar()[2])], ["Spec question"])
         fresh = self.send(str(self.page), "--title", "Page question")["id"]
-        self.assertIn(f"/r/{fresh}/{self.token(fresh)}", [u for u, _ in read_links(self.bar()[2])])
+        self.assertIn(f"/r/{c}/{self.token(c)}?go={fresh}", [u for u, _ in read_links(self.bar()[2])])
 
     def test_a_closed_review_still_lists_the_ones_that_wait(self):
         """Adversarial where: the list is dropped from a finished bar, so a

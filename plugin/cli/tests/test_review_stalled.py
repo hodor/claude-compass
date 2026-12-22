@@ -729,7 +729,7 @@ class WhatThePageIsTold(Turns, ServeProject):
         state, line = self.bar(service)
         self.assertEqual(state, "handed_off")
         self.assertTrue(line.startswith("Waiting for your answer in "), line)
-        self.assertIn(f'href="/r/{other}/', line)
+        self.assertIn(f'href="/r/{self.rid}/{self.token()}?go={other}"', line)
 
     def test_the_page_stream_tells_the_stopped_status(self):
         self.owned()

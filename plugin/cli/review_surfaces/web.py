@@ -47,6 +47,20 @@ link sends `compass-question-go` to the page. The service refuses an approval or
 that arrives with an open question (409), so a stale page cannot bypass the rule. Needs
 changes stays available.
 
+A page's frame is sandboxed (`PAGE_SANDBOX`), so the page runs in an origin of
+its own and cannot answer the review, edit a record or start an editor. The
+note layer's calls go through the bar (`RELAY_SCRIPT`): the page posts each
+message to the bar by `postMessage`, the bar checks its frame, its channel key
+and its type, makes the call, and posts back what the service answered and what
+the page's event stream sends. The messages are those the Obsidian panel
+exchanges with its frame. A page holds what it posts until the bar says it
+relays, and says it is not saved when no bar does. A page's script changes the
+document on screen only from the page on screen.
+
+The "Waiting on you" list, the next version and every move link another review
+through the bar's own address with `?go=<id>`, so a bar holds no token but its
+own.
+
 A review that is a page to read (`reviewlib.is_read_only`, `compass review
 --read-only`) has a bar of its own, drawn by `bar_html(..., read_only=True)`: the
 review's title on a line of its own, the tabs and a state line that reads "To
@@ -146,6 +160,12 @@ FINISH_LABEL = "Finish review"
 OPEN_GO_WORDS = "Go to the first"
 FINISH_HINT = "Approves anything not yet answered and closes the review. Nothing can be changed after."
 HOST_INSET_BOTTOM_PX = 72
+# What a review's page may do, on its frame and on the page's own answer: run its scripts and open
+# its source links in tabs of their own. With no `allow-same-origin` the page's origin is its own, so
+# its script reaches neither the bar nor the service.
+PAGE_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox"
+# What the bar's frame passes on to that origin, for the videos of a page.
+PAGE_ALLOW = "autoplay *; fullscreen *"
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 LAYER_DIR = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review"
 _WIDGET_TYPE_NAME = re.compile(r'\{\s*name:\s*"([a-z][a-z0-9-]*)"\s*,\s*fields:')
@@ -722,6 +742,8 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   // The list holds the newest of the reviews waiting: `__WAITING_SHOWN__`, or as many as the
   // human has asked to see (`asked`).
   var asked = 0;
+  // The bar holds no token but its own: a link to another review goes through the bar's `go` route.
+  function goTo(review) { return base + "?go=" + encodeURIComponent(review); }
   function waitingItems() {
     var list = waitingList.getElementsByTagName("ul")[0];
     if (!list) {
@@ -731,7 +753,8 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     }
     return list;
   }
-  function dropWaiting(list, address) {
+  function dropWaiting(list, review) {
+    var address = goTo(review);
     var links = list.getElementsByTagName("a");
     for (var k = links.length - 1; k >= 0; k--) {
       if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
@@ -740,7 +763,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   function waitingItem(entry) {
     var item = document.createElement("li");
     var link = document.createElement("a");
-    link.setAttribute("href", entry[0]);
+    link.setAttribute("href", goTo(entry[0]));
     link.textContent = entry[1];
     item.appendChild(link);
     return item;
@@ -789,7 +812,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     if (!waitingList || !document.createElement) return;
     var list = waitingItems();
     if (news.reset) { list.textContent = ""; asked = 0; }
-    (news.remove || []).forEach(function (address) { dropWaiting(list, address); });
+    (news.remove || []).forEach(function (review) { dropWaiting(list, review); });
     (news.add || []).slice().reverse().forEach(function (entry) {
       dropWaiting(list, entry[0]);
       list.insertBefore(waitingItem(entry), list.firstChild);
@@ -802,6 +825,145 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   };
 """.replace("__WAITING_HEAD__", WAITING_HEAD).replace(
     "__WAITING_MORE__", WAITING_MORE).replace("__WAITING_SHOWN__", str(WAITING_SHOWN))
+
+RELAY_SCRIPT = r"""
+// The bar's side of its pages' messages. A page runs in an origin of its own and calls nothing on the
+// service: the bar posts the note layer's messages for it, opens its event stream and hands it what
+// both answer. A page is heard only from its own frame and with that frame's channel key, and only
+// the address the bar gave the frame is ever called.
+(function () {
+  var scope = typeof window !== "undefined" ? window : {};
+  if (!scope.addEventListener || typeof document === "undefined") return;
+  var RELAYED = ["notes", "draft", "send", "tour", "move-accepted", "answer", "widget"];
+  var ANSWERED = ["notes", "answer", "widget"];
+  var links = [];
+  function frames() { return Array.prototype.slice.call(document.querySelectorAll(".stage iframe")); }
+  function linkOf(frame) {
+    for (var k = 0; k < links.length; k++) if (links[k].frame === frame) return links[k];
+    var link = { frame: frame, turn: Promise.resolve(), unsaved: false, source: null, instance: null, open: false };
+    links.push(link);
+    return link;
+  }
+  function tell(link, message) {
+    if (link.open && link.frame.contentWindow) link.frame.contentWindow.postMessage(message, "*");
+  }
+  function notice(link, show) { tell(link, { type: "compass-notice", show: show }); }
+  function close(link) {
+    if (link.source) link.source.close();
+    link.source = null;
+  }
+  // The page in the frame is gone: what its frame shows next is told nothing until it asks.
+  function leave(link) {
+    close(link);
+    link.open = false;
+    link.instance = null;
+  }
+  scope.compassDrop = function (frame) {
+    for (var k = links.length - 1; k >= 0; k--) {
+      if (links[k].frame !== frame) continue;
+      leave(links[k]);
+      links.splice(k, 1);
+    }
+  };
+  function lost(status) {
+    return status >= 500 || status === 403 || status === 404 || status === 410;
+  }
+  // A changed page loads again once what it posted is saved; one whose last post failed stays.
+  function reloadWhenSaved(link) {
+    var waited = link.turn;
+    waited.then(function () {
+      if (link.turn !== waited) reloadWhenSaved(link);
+      else if (!link.unsaved) tell(link, { type: "compass-reload-now" });
+    });
+  }
+  function listen(link, served) {
+    var dropped = false;
+    var source = new EventSource(link.frame.getAttribute("src") + "/events" + (served ? "?page=" + served : ""));
+    link.source = source;
+    source.onopen = function () {
+      notice(link, false);
+      if (dropped) tell(link, { type: "connection", state: "connected" });
+      dropped = false;
+    };
+    source.onerror = function () {
+      notice(link, true);
+      if (!dropped) tell(link, { type: "connection", state: "reconnecting" });
+      dropped = true;
+    };
+    source.onmessage = function (event) {
+      var message;
+      try { message = JSON.parse(event.data); } catch (e) { return; }
+      if (!message || typeof message !== "object") return;
+      tell(link, message);
+      if (message.type === "page-changed") {
+        close(link);
+        reloadWhenSaved(link);
+      } else if (message.type === "finished") close(link);
+    };
+  }
+  // The posts of one page follow one another, in the order the page made them.
+  function post(link, message) {
+    var address = link.frame.getAttribute("src") + "/message";
+    function failed(error) {
+      if (message.type === "send") tell(link, { type: "send-failed", n: message.n, error: error });
+    }
+    link.turn = link.turn.then(function () {
+      return fetch(address, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(message),
+        cache: "no-store",
+        referrerPolicy: "no-referrer"
+      }).then(function (response) {
+        notice(link, lost(response.status));
+        link.unsaved = !response.ok;
+        if (!response.ok) {
+          if (message.type !== "send") return null;
+          return response.json().catch(function () { return null; }).then(function (refusal) {
+            failed(refusal && typeof refusal.error === "string" ? refusal.error : "the service answered " + response.status);
+          });
+        }
+        if (message.type === "send") tell(link, { type: "send-saved", n: message.n });
+        return response.json().then(function (answer) {
+          if (answer && answer.type === "saved" && ANSWERED.indexOf(message.type) >= 0) tell(link, answer);
+        });
+      });
+    }).catch(function () {
+      link.unsaved = true;
+      notice(link, true);
+      failed("the review service did not answer");
+    });
+  }
+  scope.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!event.source || !data || typeof data !== "object") return;
+    var frame = frames().filter(function (held) { return held.contentWindow === event.source; })[0];
+    if (!frame) return;
+    var key = frame.getAttribute("data-channel");
+    if (!key || data.channel !== key) return;
+    var link = linkOf(frame);
+    if (data.type === "compass-ready") {
+      link.open = true;
+      tell(link, { type: "compass-relay" });
+      if (link.instance === data.instance) return;
+      close(link);
+      link.instance = data.instance;
+      link.open = true;
+      var served = typeof data.page === "string" && /^[0-9a-f]{64}$/.test(data.page) ? data.page : "";
+      if (data.finished !== true) listen(link, served);
+    } else if (data.type === "compass-bye") leave(link);
+    else if (data.type === "compass-post" && data.message && typeof data.message === "object" &&
+             RELAYED.indexOf(data.message.type) >= 0) {
+      link.open = true;
+      post(link, data.message);
+    }
+  });
+  // A page that booted before this script listens is asked to say it is there.
+  frames().forEach(function (frame) {
+    if (frame.contentWindow) frame.contentWindow.postMessage({ type: "compass-hello" }, "*");
+  });
+})();
+"""
 
 BAR_SCRIPT = r"""
 (function () {
@@ -964,11 +1126,17 @@ BAR_SCRIPT = r"""
     old.queued = old.queued || [];
     var next = document.createElement("iframe");
     next.setAttribute("title", old.getAttribute("title") || "");
+    // The new copy is held as the old one is, from before it loads.
+    ["sandbox", "allow", "data-channel"].forEach(function (name) {
+      var value = old.getAttribute(name);
+      if (value) next.setAttribute(name, value);
+    });
     next.setAttribute("style", "position:absolute;left:0;top:0;width:100%;height:100%;border:0;visibility:hidden");
     var settled = false;
     var timer = setTimeout(function () {
       if (settled) return;
       settled = true;
+      if (scope.compassDrop) scope.compassDrop(next);
       if (next.remove) next.remove();
       old.swapping = false;
       old.onload = function () {
@@ -982,6 +1150,7 @@ BAR_SCRIPT = r"""
       settled = true;
       clearTimeout(timer);
       next.removeAttribute("style");
+      if (scope.compassDrop) scope.compassDrop(old);
       old.remove();
       handOver(old, next);
       renderDeck();
@@ -1006,7 +1175,9 @@ BAR_SCRIPT = r"""
       var from = Array.prototype.some.call(document.querySelectorAll(".stage iframe"), function (frame) {
         return frame.contentWindow === event.source;
       });
-      if (from) moveTour(data);
+      // Only the page on screen moves the human to another document.
+      var section = from && frameOfWindow(event.source).closest("[role=tabpanel]");
+      if (from && !(section && section.hidden)) moveTour(data);
       return;
     }
     if (data && data.type === "compass-questions") {
@@ -1951,7 +2122,8 @@ def pair_documents(documents):
     `settled`: False for a pair whose halves hold different answers, so the
     shown verdict is not yet what a press would send. A pair
     is titled as its record, shows the page, and holds `approved` when both
-    halves do, `changes` when either does, else no verdict. A document with no
+    halves do, `changes` when either does, else no verdict; the page's `channel`
+    goes with its page. A document with no
     `rel`, a record with no page and a page with no record are entries of
     their own."""
     kinds = [_split_name(d["rel"]) if isinstance(d.get("rel"), str) else (None, None) for d in documents]
@@ -1975,7 +2147,8 @@ def pair_documents(documents):
             verdict = ("changes" if "changes" in halves else
                        "approved" if halves == {"approved"} else None)
             held = list(documents[record].get("open_questions") or []) + list(documents[page].get("open_questions") or [])
-            entries.append({**documents[record], "page": documents[page]["page"], "verdict": verdict,
+            entries.append({**documents[record], "page": documents[page]["page"],
+                            "channel": documents[page].get("channel"), "verdict": verdict,
                             "position": record, "paired": True, "settled": halves == {verdict}, "open": held})
         else:
             entries.append({**document, "position": at, "paired": False, "settled": True,
@@ -1989,12 +2162,20 @@ def _tab(position, title, selected):
             f'{html.escape(title)}</button>')
 
 
+def _build_page_frame(document, title):
+    """The sandboxed frame of a document's page. `channel` is the key the bar
+    asks of every message of the page (`RELAY_SCRIPT`)."""
+    channel = document.get("channel")
+    keyed = f' data-channel="{html.escape(channel)}"' if channel else ""
+    return (f'<div class="stage"><iframe src="{html.escape(document["page"])}" title="{title}" '
+            f'sandbox="{PAGE_SANDBOX}" allow="{PAGE_ALLOW}"{keyed}></iframe></div>')
+
+
 def _panel(document, question, selected, finished):
     position = document["position"]
     title = html.escape(document["title"])
     if document["page"]:
-        stage = (f'<div class="stage"><iframe src="{html.escape(document["page"])}" '
-                 f'title="{title}"></iframe></div>')
+        stage = _build_page_frame(document, title)
     else:
         stage = (f'<div class="stage"><div class="decision"><span class="callout">You decide</span>'
                  f'<p class="question">{html.escape(question)}</p>'
@@ -2119,8 +2300,7 @@ def _read_only_panel(document, selected):
     position = document["position"]
     title = html.escape(document["title"])
     if document["page"]:
-        stage = (f'<div class="stage"><iframe src="{html.escape(document["page"])}" '
-                 f'title="{title}"></iframe></div>')
+        stage = _build_page_frame(document, title)
     else:
         stage = f'<div class="stage"><div class="decision"><p class="record">{title}</p></div></div>'
     return (f'<section role="tabpanel" id="panel-{position}" aria-labelledby="tab-{position}" '
@@ -2196,6 +2376,8 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `project` is the name of the project folder the review came from, or None:
     it shows at the start of the top line and of the tab title, and never as a
     path.
+    A document with a page may hold `channel`, the key its frame's messages
+    carry (`RELAY_SCRIPT`).
     `waiting` lists the other reviews that wait on the human, newest first, as
     `{"title", "url"}`: each becomes a link in the "Waiting on you" list. The
     tab title opens with the count of every review that waits, theirs and, with
@@ -2258,4 +2440,4 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
             f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
-            f'{_script_tag(f"{layer_script}{chr(10)}{BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
+            f'{_script_tag(chr(10).join((layer_script, RELAY_SCRIPT, BAR_SCRIPT, FOLLOW_SCRIPT)), asset)}</body></html>')
