@@ -1,10 +1,12 @@
 """Page screenshots from one shared headless browser.
 
-`take` photographs a URL or a file into a PNG. The first call starts a
-headless Chrome or Edge with no window; later calls reuse it and its one tab.
-`stop` ends the browser.
+`take` photographs a URL or a file into a PNG. The first call of a command
+starts a headless Chrome or Edge with no window; later calls of that command
+reuse it and its one tab. The browser ends when the command ends, or at
+`stop`.
 """
 
+import atexit
 import re
 from collections import namedtuple
 from pathlib import Path
@@ -18,6 +20,19 @@ Shot = namedtuple("Shot", "path started")
 Shot.__doc__ = ("A written screenshot: `path` is the PNG file and `started` "
                 "is true when the call started the shared browser, false "
                 "when it reused the running one.")
+
+
+# Whether this process already ends the shared browser when it exits.
+_held = False
+
+
+def _end_browser() -> None:
+    """Stop the shared browser as the process exits; a browser that cannot be
+    ended keeps its record, so the next command takes it over."""
+    try:
+        shotlib.stop()
+    except shotlib.ShotError:
+        pass
 
 
 def _resolve_url(target: Union[str, Path]) -> str:
@@ -55,7 +70,11 @@ def take(target: Union[str, Path], out: Union[str, Path],
     missing file, ValueError for a bad number, and shotlib.ShotError when no
     browser can be started or the page cannot be opened.
     """
+    global _held
     url = _resolve_url(target)
+    if not _held:
+        atexit.register(_end_browser)
+        _held = True
     taken = shotlib.take_shot(
         url, out, width=_whole_number("width", width, 1),
         height=_whole_number("height", height, 1),
