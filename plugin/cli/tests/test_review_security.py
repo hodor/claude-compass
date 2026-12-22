@@ -207,7 +207,7 @@ class Waits(Secure):
         self.assertEqual(status, 200)
         self.assert_no_token_of(body, self.first, self.second)
         own = self.build_bar_path(self.third).encode()
-        self.assertIn(b'href="' + own + b"?go=" + self.second.encode() + b'"', body)
+        self.assertIn(b'href="' + own + b"?go=" + self.second.encode() + b'#first-question"', body)
 
     def test_the_live_answer_holds_no_token_of_another_review(self):
         for seen in ("0", "999999"):

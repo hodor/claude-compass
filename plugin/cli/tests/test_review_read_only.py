@@ -505,7 +505,7 @@ class ServiceList(ReadOnlyProject):
         nav = re.search(r'<nav class="waiting-on-you"[^>]*>', own).group(0)
         self.assertIn('data-count="1"', nav)
         self.assertRegex(nav, r'data-seen="\d+" data-at="[0-9a-f]{16}"')
-        self.assertIn(f'?go={asking}"', own)
+        self.assertIn(f'?go={asking}#first-question"', own)
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page scripts")
@@ -522,7 +522,7 @@ class PushedBar(unittest.TestCase):
         quiet, added, told = json.loads(done.stdout)
         self.assertEqual((quiet["fetches"], quiet["scheduled"]), (0, 0))
         self.assertEqual((added["links"], added["fetches"]),
-                         ([["/r/abc/tok?go=b", "Beta"], ["/r/abc/tok?go=a", "Alpha"]], 0))
+                         ([["/r/abc/tok?go=b#first-question", "Beta"], ["/r/abc/tok?go=a#first-question", "Alpha"]], 0))
         self.assertEqual(added["title"], "(2 waiting) Review")
         self.assertEqual((told["fetches"], told["scheduled"]), (1, 0))
 

@@ -206,7 +206,10 @@ def test_a_click_in_the_waiting_list_lands_on_that_reviews_first_open_question(b
     third = ".compass/specs/SPEC-003-paths.md"
     project.write_record("# Paths\n\nWhich path edge is used?\n", third)
     project.commit_all("paths record")
-    later = project.request_review((third,))
+    third_page = ".compass/specs/SPEC-003-paths.html"
+    (project.root / third_page).write_bytes((project.root / rb.PAGE_REL).read_bytes())
+    project.commit_all("paths page")
+    later = project.request_review((third, third_page))
     browser.wait(f"{HREFS}.some(function(h){{return h.indexOf({json.dumps(later)})>=0;}})", seconds=30,
                  what="the later review in the redrawn list")
     redrawn = browser.eval(HREFS)
