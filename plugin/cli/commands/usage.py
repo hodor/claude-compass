@@ -803,8 +803,7 @@ def _open_run(project, trial, run):
         # git refuses a path it still lists as a worktree: one whose folder
         # was deleted by hand, or one left locked by a `worktree add` that
         # was killed.
-        triallib._git(project, "worktree", "unlock", str(folder))
-        triallib._git(project, "worktree", "prune")
+        triallib.prune_worktree(project, folder)
         base = triallib.prepare(project, folder, task["start"], run["arm"])
         trials.open_run(project, trial["id"], run, folder, base)
     except BaseException:
@@ -914,6 +913,8 @@ def _finish_run(trial, out_dir, name, drop_command):
         if _is_run_folder(folder):
             result["removed"] = triallib.discard(
                 folder, opened["base"], out_dir, name + "-later")
+        else:
+            result["removed"] = not os.path.lexists(folder)
         return result
     if not _is_run_folder(folder):
         raise triallib.TrialRunError(
