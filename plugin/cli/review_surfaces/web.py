@@ -67,7 +67,8 @@ once when its review changed, and patches the list of other reviews waiting on
 the human from the difference the answer holds. Nothing in the page repeats on a
 timer while the request is up. A hidden tab reads nothing until its return; the
 request stays open while hidden, so a tab in the background still moves to the
-next review and counts the reviews waiting in its title.
+next review and counts the reviews waiting in its title. A request that fails is
+sent again, hidden or not, after a pause that doubles from 1 to 30 seconds.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
@@ -1648,7 +1649,9 @@ __WAITING_SCRIPT__  // The service tells this page when its review changes (`liv
   // return, and a read that failed is tried again, further apart each time.
   var delay = 3000;
   var paused = false;
+  var waiting = 0;
   function look() {
+    if (waiting) { clearTimeout(waiting); waiting = 0; }
     if (document.hidden) { paused = true; return; }
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       if (response.status >= 500) throw new Error("not served");
@@ -1658,13 +1661,14 @@ __WAITING_SCRIPT__  // The service tells this page when its review changes (`liv
       if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
       showWaiting(text);
     }).catch(function () {
-      setTimeout(look, delay);
+      if (waiting) clearTimeout(waiting);
+      waiting = setTimeout(look, delay);
       delay = Math.min(delay * 2, 30000);
     });
   }
   if (!closed) scope.compassChanged = look;
   if (document.addEventListener) document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && paused) { paused = false; look(); }
+    if (!document.hidden && (paused || waiting)) { paused = false; look(); }
   });
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
@@ -1714,14 +1718,16 @@ FOLLOW_SCRIPT = r"""
     if (at) query += "&at=" + at;
     return query;
   }
-  var retry = 5000;
-  var waitingForReturn = false;
-  function again() {
-    if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
+  // A request that failed is sent again, in a hidden tab too, further apart each time, and at once
+  // when the tab comes into view. `waiting` is the timer of that next try.
+  var retry = 1000;
+  var waiting = 0;
+  function sendAgain() {
+    waiting = 0;
     live();
   }
   if (document.addEventListener) document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && waitingForReturn) { waitingForReturn = false; live(); }
+    if (!document.hidden && waiting) { clearTimeout(waiting); sendAgain(); }
   });
   function live() {
     var asked = Date.now();
@@ -1729,7 +1735,7 @@ FOLLOW_SCRIPT = r"""
       if (!response.ok) throw new Error("refused");
       return response.json();
     }).then(function (answer) {
-      retry = 5000;
+      retry = 1000;
       var move = answer && answer.move;
       if (typeof move === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(move)) {
         if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(move);
@@ -1745,8 +1751,7 @@ FOLLOW_SCRIPT = r"""
       }
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
     }).catch(function () {
-      if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
-      setTimeout(again, retry);
+      waiting = setTimeout(sendAgain, retry);
       retry = Math.min(retry * 2, 30000);
     });
   }
