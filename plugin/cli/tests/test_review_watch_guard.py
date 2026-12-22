@@ -305,6 +305,112 @@ class ServiceThreads(Watched):
             code.write_text("x = 22\n", encoding="utf-8")
             self.assertTrue(wait_for(lambda: restarts))
 
+    def test_a_change_the_service_fails_to_take_in_leaves_a_line_in_its_log(self):
+        real = reviewserve.Service.on_files
+        raised = []
+
+        def fail_once(service, changes):
+            if not raised:
+                raised.append(True)
+                raise RuntimeError("first\nsecond")
+            real(service, changes)
+
+        with mock.patch.object(reviewserve.Service, "on_files", fail_once):
+            service = self.serve()
+            self.record_request("lost")
+            self.assertTrue(wait_for(self.read_log))
+            self.record_request("later")
+            self.assertTrue(wait_for(lambda: "later" in service.index().open))
+        lines = self.read_log()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("RuntimeError: first second", lines[0])
+
+
+class ServiceLog(Watched):
+    LIMIT = 256 * 1024
+
+    def open_log(self, held=None, former=None):
+        """A service and the paths of its log and former log, holding the given bytes."""
+        folder = reviewlib.review_dir(self.vault).parent
+        path, moved = folder / "review-service.log", folder / "review-service.log.1"
+        for target, content in ((path, held), (moved, former)):
+            if content is not None:
+                target.write_bytes(content)
+        return reviewserve.Service(self.vault), path, moved
+
+    def test_a_line_moves_the_log_only_when_it_would_take_it_past_256_kb(self):
+        # A line is a 19 character time, a space, the message and a newline.
+        service, path, moved = self.open_log(held=b"a" * (self.LIMIT - 22))
+        service.log("x")
+        self.assertEqual((path.stat().st_size, moved.exists()), (self.LIMIT, False))
+        service.log("y")
+        self.assertEqual(moved.stat().st_size, self.LIMIT)
+        self.assertEqual((path.stat().st_size, path.read_bytes()[-3:]), (22, b" y\n"))
+
+    def test_a_later_move_replaces_the_former_log_and_keeps_two_files(self):
+        service, path, moved = self.open_log(held=b"b" * self.LIMIT, former=b"a" * 10)
+        service.log("x")
+        self.assertEqual(moved.read_bytes(), b"b" * self.LIMIT)
+        self.assertEqual(sorted(one.name for one in path.parent.glob("review-service.log*")),
+                         ["review-service.log", "review-service.log.1"])
+
+    def test_a_log_that_cannot_be_moved_still_takes_the_line(self):
+        service, path, _ = self.open_log(held=b"a" * self.LIMIT)
+        with mock.patch.object(reviewserve.os, "replace", side_effect=PermissionError("held open")):
+            service.log("kept")
+        self.assertEqual(path.read_bytes()[self.LIMIT:][-6:], b" kept\n")
+
+    def test_a_line_longer_than_the_limit_leaves_the_former_log_when_there_is_no_log(self):
+        service, path, moved = self.open_log(former=b"former")
+        service.log("z" * self.LIMIT)
+        self.assertEqual(moved.read_bytes(), b"former")
+        self.assertGreater(path.stat().st_size, self.LIMIT)
+
+    def test_lines_written_at_once_move_the_full_log_only_once(self):
+        service, path, moved = self.open_log(held=b"a" * self.LIMIT)
+        real, moves = os.replace, []
+
+        def replace_slowly(source, target):
+            moves.append(source)
+            time.sleep(0.2)
+            real(source, target)
+
+        with mock.patch.object(reviewserve.os, "replace", replace_slowly):
+            threads = [threading.Thread(target=service.log, args=(word,)) for word in ("one", "two")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moved.read_bytes(), b"a" * self.LIMIT)
+        self.assertEqual(sorted(line[20:] for line in path.read_text(encoding="utf-8").split("\n")[:-1]),
+                         ["one", "two"])
+
+    def test_moving_the_log_wakes_no_review_watch(self):
+        service, _, moved = self.open_log(held=b"a" * self.LIMIT)
+        watch = self.watch(self.reviews)
+        service.log("x")
+        self.assertTrue(moved.exists())
+        self.assertEqual(watch.wait(0.5), [])
+
+
+class SwallowedErrors(unittest.TestCase):
+    ERROR = RuntimeError("first\nsecond")
+
+    def test_an_event_stream_that_closes_on_an_error_leaves_a_line_in_the_service_log(self):
+        held = mock.MagicMock()
+        held._send_news.side_effect = self.ERROR
+        reviewserve.EventRequest.check(held)
+        held.finish.assert_called_once_with()
+        held.service.log.assert_called_once_with("a page's event stream failed (RuntimeError: first second)")
+
+    def test_a_request_answered_as_not_handled_leaves_a_line_in_the_service_log(self):
+        handler = mock.MagicMock()
+        handler.dispatch.side_effect = self.ERROR
+        reviewserve.Handler.answer_verb(handler, "GET")
+        self.assertEqual(handler.answer.call_args.args[0], 500)
+        handler.service.log.assert_called_once_with("a request failed (RuntimeError: first second)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -300,6 +300,8 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
 # Beside the review folder, so a line written to it wakes no watch of the reviews.
 LOG_NAME = "review-service.log"
+# The size a log may reach before it is moved to `<LOG_NAME>.1`, over the one moved before it.
+LOG_BYTES = 256 * 1024
 PORTS_NAME = "review-ports.json"
 PORTS_LOCK_NAME = "review-ports.lock"
 # The longest a write of the port record waits for the writes before it.
@@ -1172,7 +1174,8 @@ class Handler:
             self.answer(refusal.status, {"error": refusal.text})
         except OSError:
             self.connection.close()
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            self.service.log(f"a request failed ({reviewloop.describe_error(error)})")
             self.answer(500, {"error": "the service could not handle this request"})
 
     def dispatch(self, verb):
@@ -1849,7 +1852,8 @@ class EventRequest(Held):
         try:
             with self.service.index().reading(self.review_id):
                 self._send_news()
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            self.service.log(f"a page's event stream failed ({reviewloop.describe_error(error)})")
             self.finish()
 
     def _send_news(self):
@@ -2062,6 +2066,7 @@ class Service:
         self.httpd = None
         self.thread = None
         self.lock = threading.RLock()
+        self.log_lock = threading.Lock()
         self.viewers = {}
         self.taken = set()
         self.superseded = set()
@@ -2649,7 +2654,8 @@ class Service:
                 listener.close()
                 raise
             reserve_port(self.vault, self.port)
-            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY)
+            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY,
+                                         log=self.log)
             self.httpd.hub = Hub(self.httpd)
 
     def take_held_port(self, port):
@@ -2746,9 +2752,12 @@ class Service:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             sys.stderr.write(f"compass review: {message}\n")
         path = reviewlib.review_dir(self.vault).parent / LOG_NAME
-        with contextlib.suppress(OSError, ValueError):
-            with open(path, "a", encoding="utf-8", errors="replace") as lines:
-                lines.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n".encode("utf-8", "replace")
+        with self.log_lock:
+            rotate_log(path, len(line))
+            with contextlib.suppress(OSError):
+                with open(path, "ab") as lines:
+                    lines.write(line)
 
     def on_request(self, connection, request):
         Handler(self, connection, request).handle()
@@ -3079,6 +3088,16 @@ def probe_service(info):
     return (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str) and hmac.compare_digest(body["proof"].encode("utf-8"),
                                                                               proof.encode("utf-8")))
+
+
+def rotate_log(path, added):
+    """Move the log at `path` to `<name>.1`, over any former one, when `added`
+    more bytes would take it past `LOG_BYTES`. A log that cannot be moved stays
+    where it is."""
+    with contextlib.suppress(OSError):
+        size = path.stat().st_size
+        if size and size + added > LOG_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
 
 
 def default_port():

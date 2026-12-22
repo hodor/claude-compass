@@ -162,6 +162,7 @@
     "test-smells",
     "touched",
     "tree",
+    "turn",
     "unit-check",
     "usage",
     "validate",
@@ -214,5 +215,8 @@
     "vault-health",
     "vision",
     "web-review"
+  ],
+  "slash_commands": [
+    "tree.md"
   ]
 }
