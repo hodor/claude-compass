@@ -21,7 +21,9 @@ reader judge each card, from the human's own words and that card alone
 after `--meaning`; `--words` names the file holding his words, else the file
 kept for the record under `~/.compass/private/words/`. A page built from a card file is also
 compared with the page that file builds: a missing, malformed or different
-card file is a problem.
+card file is a problem. A picture or a video the page names by a relative
+address is a problem unless the file is in the page's folder and of a type a
+review page serves.
 
 `build` reads the agent's card list, writes the page beside its record with
 the record's name and `.html`, runs `check` on it and exits 1 when the check
@@ -46,7 +48,8 @@ usage: compass deck check <page> [--json] [--units sections|plan] [--meaning]
        compass deck cards <page>
 
   check   Check a review page against the rules of its record. Exit 1 on any
-          problem.
+          problem. A picture or video named by a relative address must be a
+          file in the page's folder, of a type a review page serves.
     --json            print one JSON document instead of lines
     --units sections  every `##` section of the record is named by a card
     --units plan      every part of a plan page has a card

@@ -22,8 +22,15 @@ Card limits:
 Card options:
 
 - A card may list `options` for a pick between pictures, texts or videos: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. `id` is one word used once, `kind` is `picture`, `text` or `video`, `label` is optional. A card lists `choices` or `options`, not both; `recommended` may name an option id. The page draws the choice widget, with Other last; the pick and a text field save like an answer. The card file holds one `option: {json}` line each.
-- A video `src` is a `data:video/...;base64,` address: a review page loads no file that sits beside it. The saved pick holds only the head of that address.
+- A `src` is a file beside the record or a `data:` address: see "Pictures and videos". The saved pick of a `data:` video holds only the head of that address.
 - `"sync": true` on a card with at least two video options plays them in step: the videos sit side by side, carry no controls of their own, and share one play, pause and seek control. Each video keeps its own pick. The longest video sets the time, and only the first video is heard. The card file holds a `sync: yes` line. Use it when the reader compares the videos moment by moment.
+
+Pictures and videos:
+
+- A picture or a video may be a file in the record's folder or in a folder below it, named by a relative address: `"picture": "<img src=\"shots/list.png\" alt=\"The list\">"`, `<image href="shots/list.png">` inside an `svg`, or an option's `"src": "clips/run.webm"`. Write the address with `/`.
+- Name videos and large pictures as files: the page stays light and a video seeks. A small picture may be a `data:image/png;base64,` address.
+- `deck build` and `deck check` refuse a file that is missing, an address with `..` or one that starts at a root or a host, and a type the review page does not serve. Pictures are `.png`, `.jpg`, `.gif`, `.webp` and `.svg`; videos are `.mp4` and `.webm`.
+- Commit the files with the record and the page. Give a changed picture or video a new name: "Since your last review" compares the address, not the bytes of the file.
 
 Card list as JSON:
 

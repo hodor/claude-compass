@@ -34,7 +34,13 @@ def doc_with_options(options=None):
 
 @pytest.fixture
 def project(tmp_path):
-    return create_project(tmp_path)
+    made = create_project(tmp_path)
+    for option in OPTIONS:
+        if "src" in option:
+            named = made.record.parent / option["src"]
+            named.parent.mkdir(parents=True, exist_ok=True)
+            named.write_bytes(b"media")
+    return made
 
 
 def fieldset_of(page, card_id):
