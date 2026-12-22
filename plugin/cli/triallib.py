@@ -299,13 +299,22 @@ def _note_project(folder: Path, main: Path) -> None:
     note.write_bytes(os.fsencode(str(main)))
 
 
+def prune_worktree(project: Union[str, Path], folder: Union[str, Path]) -> bool:
+    """Unlock the project's worktree entry of the run folder `folder` and prune
+    its entries of folders that are gone. A `git worktree add` that was killed
+    leaves its entry locked, and prune passes over a locked entry. Returns
+    whether git pruned."""
+    _git(project, "worktree", "unlock", str(Path(folder).resolve()))
+    return _git(project, "worktree", "prune").returncode == 0
+
+
 def _prune_entry(folder: Path) -> None:
     """Prune the project's worktree entry of a run folder that is gone, then
     remove the file naming the project. The file stays when git fails."""
     note = _project_note(folder)
     try:
         main = os.fsdecode(note.read_bytes())
-        if _git(main, "worktree", "prune").returncode == 0:
+        if prune_worktree(main, folder):
             note.unlink()
     except (OSError, UnicodeError, TrialRunError):
         pass  # no note, or one a later removal reads again

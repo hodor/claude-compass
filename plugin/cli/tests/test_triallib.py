@@ -1201,6 +1201,40 @@ def test_a_result_that_cannot_be_kept_leaves_the_run_folder(root):
             if path.name.endswith(".tmp")] == []
 
 
+# ----- a locked worktree entry
+
+@pytest.mark.parametrize("releasing", ["prune_worktree", "remove"])
+def test_a_locked_entry_of_a_deleted_run_folder_is_released(root, releasing):
+    """Adversarial where: a `git worktree add` that was killed leaves the entry
+    locked, prune passes over it, and git refuses the path ever after."""
+    project, folder, _ = prepared(root)
+    git(project, "worktree", "lock", str(folder))
+    shutil.rmtree(folder)
+    assert folder.resolve() in worktrees(project)
+
+    if releasing == "remove":
+        assert lib().remove(folder) is True
+    else:
+        assert lib().prune_worktree(project, folder) is True
+
+    assert worktrees(project) == [project]
+
+
+def test_releasing_one_run_folder_leaves_another_locked_worktree_alone(root):
+    """Adversarial where: every locked entry of the project is unlocked, so a
+    worktree the person locked on an absent drive is lost from the list."""
+    project, folder, _ = prepared(root)
+    other = root / "theirs"
+    git(project, "worktree", "add", "-q", "--detach", str(other))
+    git(project, "worktree", "lock", str(other))
+    shutil.rmtree(other)
+    shutil.rmtree(folder)
+
+    assert lib().prune_worktree(project, folder) is True
+
+    assert worktrees(project) == [project, other.resolve()]
+
+
 # ----- long paths
 
 def path_of_length(root, length):
