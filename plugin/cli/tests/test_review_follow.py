@@ -490,7 +490,7 @@ class PageScript(WebProject):
             move = json.loads(http_request(self.service.port, "GET", after["urls"][0])[2])["move"]
             answers.append(move)
             if move is not None:
-                landed = http_request(self.service.port, "GET", move)[1]["location"]
+                landed = http_request(self.service.port, "GET", move, headers=NAVIGATION)[1]["location"]
                 answers.append(landed)
                 http_request(self.service.port, "GET", f"{landed}/live?page={PAGE_B}")
 
