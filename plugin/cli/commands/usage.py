@@ -21,6 +21,11 @@ the session files on this machine through `compassapi.tokens`, prints the exact
 totals, the share of each of the three groups and the dearest parts, and
 writes nothing but the command counter above. No path, session id, message
 text or name the person chose reaches the output.
+
+`--save` also writes the reading to Compass home through `compassapi.readings`,
+`--list` lists the saved readings, and `--compare OLD [NEW]` sets a saved
+reading beside another or beside a fresh one, per 1,000 requests, so a change
+to Compass shows its effect on each part.
 """
 
 import datetime
@@ -34,7 +39,9 @@ import vaultlib
 RECORD_FILE = "meta/usage.yaml"
 
 USAGE = """\
-usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]]
+usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]
+                      [--save [--label TEXT]] | --list |
+                      --compare OLD [NEW] [--same-period]]
 
   compass usage          the per-command record: commands run by judgment, run
                          by an automatic step, and commands you have not run
@@ -43,12 +50,26 @@ usage: compass usage [tokens [--days N] [--all-compass] [--top N] [--json]]
 
   --days N        the last N days (default 7)
   --all-compass   every project on this machine that has a vault
-  --top N         show the N dearest parts (default 15)
-  --json          print the reading as one JSON object
+  --top N         show the N dearest parts (default 15); with --compare, the
+                  N parts whose cost per 1,000 requests changed most
+  --json          print the reading, the list or the comparison as JSON
+  --save          also save the reading in Compass home
+  --label TEXT    name a saved reading (at most 80 printable ASCII characters)
+  --list          list the saved readings
+  --compare OLD [NEW]
+                  compare the saved reading OLD (an id, or latest) with the
+                  saved reading NEW, or with a fresh reading of OLD's days
+  --same-period   with --compare OLD: read OLD's own period again with the
+                  current method, so only the method and the files that have
+                  gone differ
 """
 
 TOKENS_USAGE_LINE = ("usage: compass usage tokens [--days N] [--all-compass] "
-                     "[--top N] [--json]")
+                     "[--top N] [--json] [--save [--label TEXT]] [--list] "
+                     "[--compare OLD [NEW] [--same-period]]")
+COMPARE_NOTE = ("Figures per 1,000 requests take out how much work each period "
+                "held. Costs are list price, and shares are estimates as in "
+                "the reading.")
 DEFAULT_DAYS = 7
 DEFAULT_TOP = 15
 # A count with more digits than this is refused before int() reads it.
@@ -191,7 +212,9 @@ def _count(raw, name, least):
 
 def _parse_tokens(args):
     options = {"days": DEFAULT_DAYS, "top": DEFAULT_TOP, "all": False,
-               "json": False, "help": False}
+               "json": False, "help": False, "save": False, "label": None,
+               "list": False, "compare": None, "compare_new": None,
+               "same_period": False, "given": set()}
     index = 0
     while index < len(args):
         arg = args[index]
@@ -202,30 +225,68 @@ def _parse_tokens(args):
             options["help"] = True
         elif arg == "--all-compass":
             options["all"] = True
+            options["given"].add("all")
         elif arg == "--json":
             options["json"] = True
+        elif arg == "--save":
+            options["save"] = True
+        elif arg == "--list":
+            options["list"] = True
+        elif arg == "--same-period":
+            options["same_period"] = True
         elif name in ("--days", "--top"):
             key = name[2:]
             options[key] = _count(following, name, 1 if key == "days" else 0)
+            options["given"].add(key)
             if not equals:
+                index += 1
+        elif name == "--label":
+            if following is None:
+                raise _UsageError("--label needs a text")
+            options["label"] = following
+            if not equals:
+                index += 1
+        elif name == "--compare":
+            if following is None or following.startswith("-"):
+                raise _UsageError("--compare needs the id of a saved reading")
+            options["compare"] = following
+            if not equals:
+                index += 1
+            nxt = args[index + 1] if index + 1 < len(args) else None
+            if nxt is not None and not nxt.startswith("-"):
+                options["compare_new"] = nxt
                 index += 1
         else:
             raise _UsageError("unknown argument")
         index += 1
+    _check_combination(options)
     return options
 
 
-def _sessions(reading):
-    """The number of sessions that made a request in the period: a session
-    file and the subagent files beside it count once."""
-    found = set()
-    for request in reading.requests:
-        path = request.file
-        if path is None:
-            continue
-        found.add(path.parent.parent if path.parent.name == "subagents"
-                  else path.with_suffix(""))
-    return len(found)
+def _check_combination(options):
+    """Refuse options that do not go together; the messages name only the
+    options."""
+    from compassapi import readings
+
+    given = options["given"]
+    if options["save"] + options["list"] + bool(options["compare"]) > 1:
+        raise _UsageError("--save, --list and --compare cannot be combined")
+    if options["compare"] and (given & {"days", "all"}):
+        raise _UsageError("--compare reads the days and scope of the saved "
+                          "reading; --days and --all-compass do not apply")
+    if options["list"] and given:
+        raise _UsageError("--list takes no --days, --all-compass or --top")
+    if options["same_period"] and not options["compare"]:
+        raise _UsageError("--same-period needs --compare")
+    if options["same_period"] and options["compare_new"]:
+        raise _UsageError("--same-period reads the old period again, so it "
+                          "takes no second reading")
+    if options["label"] is not None and not options["save"]:
+        raise _UsageError("--label needs --save")
+    try:
+        readings.check_label(options["label"])
+    except readings.ReadingError as exc:
+        raise _UsageError(str(exc)) from None
 
 
 def _plural(count, noun):
@@ -251,27 +312,41 @@ def _percent(share):
 
 
 def _tokens(args):
+    from compassapi import readings
+
+    saved = None
     try:
         options = _parse_tokens(args)
         if options["help"]:
             sys.stdout.write(USAGE)
             return 0
+        if options["list"]:
+            return _list(options)
+        if options["compare"]:
+            return _compare(options)
         reading = _read(options)
+        if options["save"]:
+            saved = readings.save(reading, Path.cwd(), options["label"])
     except _UsageError as exc:
         sys.stderr.write("compass usage tokens: %s\n%s\n"
                          % (exc, TOKENS_USAGE_LINE))
         return 1
-    except OSError as exc:
-        sys.stderr.write("compass usage tokens: could not read the session "
-                         "files (%s)\n" % type(exc).__name__)
+    except readings.ReadingError as exc:
+        sys.stderr.write("compass usage tokens: %s\n" % exc)
         return 1
-    sessions = _sessions(reading)
+    except OSError as exc:
+        sys.stderr.write("compass usage tokens: could not read or write the "
+                         "files it needs (%s)\n" % type(exc).__name__)
+        return 1
     if options["json"]:
         data = reading.as_dict()
-        data["sessions"] = sessions
+        if saved:
+            data["saved"] = saved
         sys.stdout.write(json.dumps(data) + "\n")
         return 0
-    sys.stdout.write(_text(reading, sessions, options))
+    sys.stdout.write(_text(reading, reading.sessions, options))
+    if saved:
+        sys.stdout.write("\nReading %s saved in Compass home.\n" % saved)
     return 0
 
 
@@ -364,3 +439,164 @@ def _parts(reading, priced, top):
             share_text.rjust(widths[0]), tokens_text.rjust(widths[1]),
             cost_text.rjust(widths[2]), name))
     return lines
+
+
+# ----- saved readings
+
+
+def _list(options):
+    from compassapi import readings
+
+    try:
+        rows = readings.listing(Path.cwd())
+    except OSError as exc:
+        sys.stderr.write("compass usage tokens: could not read the saved "
+                         "readings (%s)\n" % type(exc).__name__)
+        return 1
+    if options["json"]:
+        sys.stdout.write(json.dumps(rows) + "\n")
+        return 0
+    if not rows:
+        sys.stdout.write("no saved readings\n")
+        return 0
+    lines = ["Saved readings, oldest first"]
+    for row in rows:
+        if row["damaged"]:
+            lines.append("  %s  %s" % (row["id"], row["reason"]))
+            continue
+        lines.append("  %s  last %s  %s  method %d  %s%s" % (
+            row["id"], _plural(row["days"], "day"), row["scope"],
+            row["method"], _plural(row["requests"], "request"),
+            "  " + row["label"] if row["label"] else ""))
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def _compare(options):
+    from compassapi import readings
+
+    cwd = Path.cwd()
+    try:
+        old = readings.load(cwd, options["compare"])
+        if options["compare_new"]:
+            new = readings.load(cwd, options["compare_new"])
+        else:
+            new = readings.snapshot(
+                readings.fresh(old, cwd, options["same_period"]), cwd)
+    except readings.ReadingError as exc:
+        sys.stderr.write("compass usage tokens: %s\n" % exc)
+        return 1
+    except OSError as exc:
+        sys.stderr.write("compass usage tokens: could not read the files it "
+                         "needs (%s)\n" % type(exc).__name__)
+        return 1
+    result = readings.compare(old, new, options["same_period"])
+    result["parts_total"] = len(result["parts"])
+    result["parts"] = result["parts"][:options["top"]]
+    if options["json"]:
+        sys.stdout.write(json.dumps(result) + "\n")
+        return 0
+    sys.stdout.write(_compare_text(result, options["top"]))
+    return 0
+
+
+def _head_line(name, head, fresh_name):
+    what = head["id"] or fresh_name
+    if head["label"]:
+        what += " (%s)" % head["label"]
+    period = head["period"].get("to") or "?"
+    total = head["totals"]
+    tokens = (total["input"] + total["output"] + total["cache_read"]
+              + total["cache_write"] + total["cache_write_1h"])
+    return "%s: %s, last %s to %s, %s, Compass %s, method %d, %s, %s, %s tokens, %s" % (
+        name, what, _plural(head["days"], "day"), period[:10], head["scope"],
+        head["version"] or "unknown", head["method"],
+        _plural(head["sessions"], "session"),
+        _plural(head["requests"], "request"), "{:,}".format(tokens),
+        _money(head["cost_usd"]))
+
+
+def _number(value, kind):
+    if value is None:
+        return "-"
+    if kind == "money":
+        return "${:,.2f}".format(value) if value >= 0.005 else (
+            "$0.00" if value == 0 else "<$0.01")
+    if kind == "percent":
+        return "{:.1f}%".format(value)
+    if kind == "share":
+        return "{:.1f}%".format(value * 100)
+    return "{:,.0f}".format(value)
+
+
+def _grid(supers, rows):
+    """Aligned lines: a first column of names, then pairs of old and new
+    figures under the headings in `supers`."""
+    head1 = [""] + [t for title in supers for t in (title, "")]
+    head2 = [""] + ["old", "new"] * len(supers)
+    table = [head2] + rows
+    widths = [max(len(row[i]) for row in table) for i in range(len(head2))]
+    for i, title in enumerate(supers):
+        span = widths[1 + 2 * i] + 2 + widths[2 + 2 * i]
+        if len(title) > span:
+            widths[2 + 2 * i] += len(title) - span
+    lines = []
+    top = ["".ljust(widths[0])]
+    for i, title in enumerate(supers):
+        top.append(title.ljust(widths[1 + 2 * i] + 2 + widths[2 + 2 * i]))
+    lines.append("  " + "  ".join(top).rstrip())
+    for row in table:
+        cells = [row[0].ljust(widths[0])] + [
+            cell.rjust(widths[i + 1]) for i, cell in enumerate(row[1:])]
+        lines.append("  " + "  ".join(cells))
+    return lines
+
+
+def _share_range(entry):
+    if entry is None:
+        return "no days"
+    return "lowest {} on {}, highest {} on {}".format(
+        _number(entry["low"]["share"], "share"), entry["low"]["day"],
+        _number(entry["high"]["share"], "share"), entry["high"]["day"])
+
+
+def _compare_text(result, top):
+    fresh_name = "same period read again" if result["same_period"] \
+        else "fresh reading"
+    lines = [_head_line("Old", result["old"], "reading"),
+             _head_line("New", result["new"], fresh_name)]
+    for warning in result["warnings"]:
+        lines.append("Warning: " + warning["text"])
+    lines.append("")
+    rows = []
+    for name, group in result["groups"].items():
+        rows.append([name] + [
+            _number(group[side][key], kind) for key, kind in (
+                ("cost_share", "share"), ("tokens_per_1000", "count"),
+                ("cost_per_1000", "money")) for side in ("old", "new")])
+    lines.append("Groups")
+    lines.extend(_grid(("share of cost", "tokens per 1,000 requests",
+                        "cost per 1,000 requests"), rows))
+    lines.append("")
+    shown = result["parts"]
+    lines.append("Top %d of %d parts by change in cost per 1,000 requests"
+                 % (len(shown), result["parts_total"]))
+    rows = []
+    for part in shown:
+        tag = "" if part["status"] == "changed" else " (%s)" % part["status"]
+        cells = ["%s / %s%s" % (part["group"], part["part"], tag)]
+        for key, kind in (("carried_percent", "percent"),
+                          ("tokens_per_carrying_request", "count"),
+                          ("tokens_per_1000", "count"),
+                          ("cost_per_1000", "money")):
+            for side in ("old", "new"):
+                cells.append(_number((part[side] or {}).get(key), kind))
+        rows.append(cells)
+    lines.extend(_grid(("requests carrying it", "tokens per carrying request",
+                        "tokens per 1,000 requests", "cost per 1,000 requests"),
+                       rows))
+    lines.append("")
+    lines.append("Compass text share of cost by day, old: %s; new: %s" % (
+        _share_range(result["days"]["old"]), _share_range(result["days"]["new"])))
+    lines.append(COMPARE_NOTE)
+    return "\n".join(lines) + "\n"

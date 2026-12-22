@@ -6,6 +6,7 @@ const path = require("node:path");
 const COMPASS_REVIEW = path.join(__dirname, "..", "compass-review");
 const character = require(path.join(COMPASS_REVIEW, "character.js"));
 const notes = require(path.join(COMPASS_REVIEW, "notes.js"));
+const machine = require(path.join(COMPASS_REVIEW, "machine.js"));
 const { builtIns } = require(path.join(COMPASS_REVIEW, "widgets", "index.js"));
 
 const kit = (() => {
@@ -55,7 +56,7 @@ function layerWith({ module = character, hostFlags = {}, extraWidgets = [], sets
   const clock = kit.makeClock(Date.UTC(2026, 11, 19, 12, 0, 0), 1000);
   const layer = notes.mount({
     doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {},
-    character: module, widgets: builtIns.concat(extraWidgets),
+    character: module, machine, widgets: builtIns.concat(extraWidgets),
   });
   const words = () => kit.descendants(doc.body).filter((e) => e.classList.contains("cn-character-message") && !kit.isHidden(e));
   const mark = (kind, text = "mark") => {
@@ -157,7 +158,7 @@ describe("a page whose character module is missing or broken", () => {
 });
 
 describe("a done status of an earlier send round", () => {
-  it("says nothing and keeps the working look until the done of the newest send arrives", () => {
+  it("says nothing and keeps the send look until the done of the newest send arrives", () => {
     /** Adversarial where: a done written before the latest send (after_send below the send
      *  count) is spoken as "All done, thank you!" while Compass is working on the new send, so
      *  the page claims the work is finished and shows the done look over a pending send. */
@@ -166,9 +167,9 @@ describe("a done status of an earlier send round", () => {
     ctx.send();
     ctx.layer.receive({ type: "tour", steps: [{ note: "ghost", text: "An old change." }] });
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Done", step: null, of: null, after_send: 0 } });
-    assert.deepEqual(spoken(ctx), ["Working on your notes"], "an earlier round's done is not spoken; the working line stays");
+    assert.deepEqual(spoken(ctx), ["You pressed Send to Compass."], "an earlier round's done is not spoken; the send's own words stay");
     const looks = kit.descendants(ctx.doc.body).filter((e) => e.classList.contains("cn-character")).map((e) => e.getAttribute("data-look"));
-    assert.deepEqual(looks, ["working"], "the figure keeps working");
+    assert.deepEqual(looks, ["event_send_send_pressed"], "the figure keeps the send's look");
     ctx.layer.receive({ type: "status", status: { state: "done", text: "Done", step: null, of: null, after_send: 1 } });
     assert.equal(spoken(ctx).length, 1);
     assert.match(spoken(ctx)[0], /^All done, thank you!/);

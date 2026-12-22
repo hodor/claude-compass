@@ -1,32 +1,15 @@
-"""Export Pixel Buddy from draw.py as the pixel data of the review pages'
-character (plugin/obsidian/compass-review/character.js).
+"""Export Pixel Buddy from draw.py as the character of the review pages
+(plugin/obsidian/compass-review/character.js) and as the three looks of the
+deck pictures (plugin/cli/compassapi/character_looks.json).
 
-character.js holds one statement `const ART = {...};` between the lines
-`// ART begin` and `// ART end`. This script draws every look of Pixel Buddy
-with draw.py and writes that statement:
+character.js is the renderer of preview_character.js with one statement
+`const ART = {...};` between the lines `// ART begin` and `// ART end`. The
+statement holds the art of every look in draw.STATE_LOOKS, one for each state
+and event of the review state list (machine.js):
 
-  grid      the side of the grid in cells
-  palette   the colour of each letter the figure uses
-  arrow     the Map App arrow on its own 16 by 16 grid, by heading in degrees
-  looks     for each look: `under` (body, arms, disc and shadow) and `face`
-            as rows of letters, `disc` (the cell where the arrow grid's top
-            left sits), `headings` (the arrow's headings in the order they
-            play, one per step), `seconds` (one pass of the headings, or null
-            when the arrow holds still), `mark` (the corner mark as rows, or
-            null) and `blink` (the mark's opacity values and seconds, or null)
-
-Commands (run from the repository root):
-
-  python bench/compass-character/export_character.py           write character.js
-  python bench/compass-character/export_character.py --check   exit 1 when it differs
-  python bench/compass-character/export_character.py --out <file>
-                                                  write a preview character.js
-
-The preview is a whole character.js: the renderer of preview_character.js and
-the art of every look in draw.STATE_LOOKS, one for each state and event of
-the review state list (machine.js). Its ART statement holds:
-
-  grid, palette, arrow   as above
+  grid, palette, arrow   the side of the grid in cells, the colour of each
+                         letter the figure uses, and the Map App arrow on its
+                         own 16 by 16 grid by heading in degrees
   rows      the pool of distinct 32 letter rows every pose draws from
   poses     for each pose: `under` and `over`, 32 row indexes each, and
             `disc`, the cell where the arrow grid's top left sits
@@ -35,6 +18,19 @@ the review state list (machine.js). Its ART statement holds:
             heading in degrees and milliseconds for each step) and, for an
             event, `settle`, the state look that follows it
   rest      the state look a character starts in
+
+character_looks.json holds `looks`, `names` and `art` for compassapi/anim.py,
+which draws the older looks working, done and waiting into deck pictures:
+`art` holds `grid`, `palette`, `arrow` and, for each look, `under` and `face`
+(rows of letters), `disc`, `headings`, `seconds`, `mark` and `blink`.
+
+Commands (run from the repository root):
+
+  python bench/compass-character/export_character.py           write both files
+  python bench/compass-character/export_character.py --check   exit 1 when
+                                                  either differs from draw.py
+  python bench/compass-character/export_character.py --out <file>
+                                                  write a copy of character.js
 """
 
 import json
@@ -50,6 +46,13 @@ CHARACTER_JS = (draw.REPO / "plugin" / "obsidian" / "compass-review" /
                 "character.js")
 MACHINE_JS = (draw.REPO / "plugin" / "obsidian" / "compass-review" /
               "machine.js")
+DECK_JSON = (draw.REPO / "plugin" / "cli" / "compassapi" /
+             "character_looks.json")
+DECK_NAMES = {
+    "working": "Compass character, working",
+    "done": "Compass character, done",
+    "waiting": "Compass character, waiting on you",
+}
 PREVIEW_TEMPLATE = Path(__file__).resolve().with_name("preview_character.js")
 BEGIN = "// ART begin"
 END = "// ART end"
@@ -139,12 +142,6 @@ def _json(value, depth):
     return json.dumps(value)
 
 
-def statement():
-    """The lines from BEGIN to END as they belong in character.js."""
-    return "%s%s\n%sconst ART = %s;\n%s%s\n" % (
-        INDENT, BEGIN, INDENT, _json(art(), 1), INDENT, END)
-
-
 def _split(text):
     """character.js as (before, the ART lines, after)."""
     start = text.index(INDENT + BEGIN + "\n")
@@ -153,9 +150,20 @@ def _split(text):
 
 
 def written(text):
-    """`text` of character.js with its ART lines made from draw.py."""
+    """`text` of character.js with its ART lines made from draw.py and the
+    state list."""
     before, _, after = _split(text)
-    return before + statement() + after
+    return before + _statement() + after
+
+
+def deck_data():
+    """The three looks of the deck pictures, as the dict the deck file holds."""
+    return {"looks": list(draw.LOOKS), "names": dict(DECK_NAMES), "art": art()}
+
+
+def deck_text():
+    """The text of the deck file."""
+    return _json(deck_data(), 0) + "\n"
 
 
 def load_machine(path=None):
@@ -259,25 +267,42 @@ def _preview_json(art):
     return "{\n%s\n%s}" % (",\n".join(sections), INDENT)
 
 
+def _statement(machine=None):
+    """The lines from BEGIN to END as they belong in character.js."""
+    return "%s%s\n%sconst ART = %s;\n%s%s\n" % (
+        INDENT, BEGIN, INDENT, _preview_json(looks_art(machine)), INDENT, END)
+
+
 def preview_text(machine=None):
-    """The whole preview character.js: the renderer with the art of every look
-    between its ART lines."""
+    """The whole character.js: the renderer with the art of every look between
+    its ART lines."""
     text = PREVIEW_TEMPLATE.read_text(encoding="utf-8")
     start = text.index(INDENT + BEGIN + "\n")
-    stop = text.index(INDENT + END + "\n", start)
-    art = "%s%s\n%sconst ART = %s;\n" % (
-        INDENT, BEGIN, INDENT, _preview_json(looks_art(machine)))
-    return text[:start] + art + text[stop:]
+    stop = text.index(INDENT + END + "\n", start) + len(INDENT + END + "\n")
+    return text[:start] + _statement(machine) + text[stop:]
+
+
+def _stale():
+    """The names of the files that differ from what draw.py and the state
+    list make."""
+    found = []
+    if not CHARACTER_JS.is_file() or CHARACTER_JS.read_text(
+            encoding="utf-8") != preview_text():
+        found.append(CHARACTER_JS.name)
+    if not DECK_JSON.is_file() or DECK_JSON.read_text(
+            encoding="utf-8") != deck_text():
+        found.append(DECK_JSON.name)
+    return found
 
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    text = CHARACTER_JS.read_text(encoding="utf-8")
-    fresh = written(text)
     if args == ["--check"]:
-        if fresh != text:
-            print("character.js differs from draw.py's Pixel Buddy; run "
-                  "python bench/compass-character/export_character.py")
+        stale = _stale()
+        if stale:
+            print("%s differs from draw.py and machine.js; run python "
+                  "bench/compass-character/export_character.py" %
+                  " and ".join(stale))
             return 1
         return 0
     if len(args) == 2 and args[0] == "--out":
@@ -288,8 +313,10 @@ def main(argv=None):
     if args:
         print(__doc__)
         return 2
-    if fresh != text:
-        CHARACTER_JS.write_bytes(fresh.encode("utf-8"))
+    for path, text in ((CHARACTER_JS, preview_text()),
+                       (DECK_JSON, deck_text())):
+        if not path.is_file() or path.read_text(encoding="utf-8") != text:
+            path.write_bytes(text.encode("utf-8"))
     return 0
 
 

@@ -15,8 +15,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from compassapi import anim  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
-CHARACTER_JS = (REPO / "plugin" / "obsidian" / "compass-review" /
-                "character.js").read_text(encoding="utf-8")
+CHARACTER_FILE = (REPO / "plugin" / "cli" / "compassapi" /
+                  "character_looks.json")
+DECK = json.loads(CHARACTER_FILE.read_text(encoding="utf-8"))
 NOTES_JS = (REPO / "plugin" / "obsidian" / "compass-review" /
             "notes.js").read_text(encoding="utf-8")
 LOOKS = ("working", "done", "waiting")
@@ -26,23 +27,7 @@ NETWORK = re.compile(r"https?:|//[a-z0-9.-]+\.[a-z]|url\(|@import|href=|src=",
                      re.IGNORECASE)
 
 
-def read_block(name):
-    """The text of `const <name> = ...;` in character.js, found without the
-    code under test."""
-    start = CHARACTER_JS.index("const %s = " % name)
-    return CHARACTER_JS[start:CHARACTER_JS.index("\n  const ", start + 1)]
-
-
-def read_art():
-    """The ART object of character.js, read as JSON without the code under
-    test."""
-    match = re.search(r"const ART = (\{.*?\});\n\s*// ART end", CHARACTER_JS,
-                      re.DOTALL)
-    assert match, "character.js holds no ART statement"
-    return json.loads(match.group(1))
-
-
-ART = read_art()
+ART = DECK["art"]
 
 
 def collect_cells(grid_rows, at=(0, 0)):
@@ -133,7 +118,7 @@ def test_each_look_is_well_formed_svg_with_a_name_and_a_viewbox(look):
 
 
 @pytest.mark.parametrize("look", LOOKS)
-def test_the_body_and_face_pixels_equal_the_grids_in_character_js(look):
+def test_the_body_and_face_pixels_equal_the_grids_in_the_looks_file(look):
     data = ART["looks"][look]
     assert len(data["under"]) == 32
     expected = coloured(collect_cells(data["under"]))
@@ -282,14 +267,12 @@ def test_the_character_holds_no_script_and_fetches_nothing(look):
 
 
 @pytest.mark.parametrize("look", LOOKS)
-def test_the_aria_label_is_the_one_in_character_js(look):
-    names = dict(re.findall(r'(\w+): "(Compass character[^"]*)"', read_block("NAMES")))
-    assert ET.fromstring(anim.character(look)).get("aria-label") == names[look]
+def test_the_aria_label_is_the_one_in_the_looks_file(look):
+    assert ET.fromstring(anim.character(look)).get("aria-label") == DECK["names"][look]
 
 
-def test_the_looks_are_the_three_in_character_js():
-    listed = re.findall(r'"(\w+)"', read_block("LOOKS"))
-    assert tuple(listed) == LOOKS
+def test_the_looks_are_the_three_in_the_looks_file():
+    assert tuple(DECK["looks"]) == LOOKS
 
 
 # ----- the working band
@@ -380,13 +363,13 @@ def test_card_enter_fetches_nothing():
 # ----- one source
 
 def test_the_character_and_band_come_from_the_shipped_files():
-    assert anim.CHARACTER_FILE == REPO / "plugin" / "obsidian" / "compass-review" / "character.js"
+    assert anim.CHARACTER_FILE == CHARACTER_FILE
     assert anim.NOTES_FILE == REPO / "plugin" / "obsidian" / "compass-review" / "notes.js"
 
 
 def test_a_missing_character_file_is_a_clear_error(monkeypatch, tmp_path):
     anim._character_data.cache_clear()
-    monkeypatch.setattr(anim, "CHARACTER_FILE", tmp_path / "gone.js")
+    monkeypatch.setattr(anim, "CHARACTER_FILE", tmp_path / "gone.json")
     try:
         with pytest.raises(FileNotFoundError):
             anim.character("done")
@@ -395,8 +378,8 @@ def test_a_missing_character_file_is_a_clear_error(monkeypatch, tmp_path):
 
 
 def test_a_character_file_without_the_data_is_a_value_error(monkeypatch, tmp_path):
-    empty = tmp_path / "character.js"
-    empty.write_text("const GRID = 16;\n", encoding="utf-8")
+    empty = tmp_path / "character_looks.json"
+    empty.write_text('{"grid": 16}', encoding="utf-8")
     anim._character_data.cache_clear()
     monkeypatch.setattr(anim, "CHARACTER_FILE", empty)
     try:

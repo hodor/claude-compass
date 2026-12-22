@@ -275,7 +275,8 @@ def main_record(machine, commit="", branch=""):
                  "the first of the pair.")
     names = {item["look"]: item for item in
              machine["states"] + machine["events"]}
-    for number, (first, second) in enumerate(machine["proposed_pairs"], 1):
+    for number, (first, second) in enumerate(
+            [p["looks"] for p in machine["decided_pairs"]], 1):
         lines += ["", "### Pair %d" % number]
         start = len(lines) + 1
         for key in (first, second):
@@ -530,7 +531,8 @@ def main_cards(art, machine, cites):
                  "pairs that may share a look."],
         "sources": [], "lines": cites["overview"],
     }]
-    for number, (first, second) in enumerate(machine["proposed_pairs"], 1):
+    for number, (first, second) in enumerate(
+            [p["looks"] for p in machine["decided_pairs"]], 1):
         pair = [names[first], names[second]]
         cards.append({
             "id": "q-pair-%d" % number, "part": "question",
