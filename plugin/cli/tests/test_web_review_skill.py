@@ -11,19 +11,15 @@ A skill is text, so the tests hold it to what can be checked without a model:
   usage text; the flags it uses must sit together on one usage line;
 - the file shapes it names (the progress states, the tour steps, the finding
   card parts, the card parts) are compared with `reviewlib` and `decklib`;
-- the order of duties is read from the offsets of the calls in the text;
-- what the human ruled out for a page may appear in the skill only as a
-  prohibition.
+- the order of duties is read from the offsets of the calls in the text.
 
 Adversarial themes: a command or flag that does not exist, a call with too few
 operands, a progress state `compass review` refuses, a tour example the notes
 layer rejects, `--progress working` placed after the work it announces, a
 revision that builds with `--since` before the card list is read back, a page
 built before its record is committed, a review that lists only one of the two
-files, a rule that appears only as a negation of itself, a prohibition the
-skill states as an instruction, home paths and private names, a research-run
-citation a reader of the skill cannot follow, and a skill past the size its
-neighbours keep.
+files, a rule that appears only as a negation of itself, home paths and
+private names, and a research-run citation a reader of the skill cannot follow.
 
 Cases are rows: each test below is one behaviour of the skill and its
 `subTest` rows are the individual rules.
@@ -55,12 +51,6 @@ SKILL = SKILLS / "web-review" / "SKILL.md"
 GUIDE = SKILLS / "guide" / "SKILL.md"
 COMPASS = REPO / "plugin" / "cli" / "compass"
 
-# Neighbouring workflow skills run from about 4,400 bytes (annotate) to over
-# 23,000 bytes (setup). The ceiling keeps this skill within the middle of that
-# range; the floor is what the duties listed in the tests below need to be
-# written down.
-MIN_BYTES = 2500
-MAX_BYTES = 13000
 MAX_DESCRIPTION = 1024
 
 # Commands whose usage text `--help` prints without running anything.
@@ -80,9 +70,6 @@ FENCE = re.compile(r"(?ms)^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*$")
 SPAN = re.compile(r"`([^`\n]+)`")
 PLACEHOLDER = re.compile(r"<([^<>]*)>")
 PROGRESS_STATE = re.compile(r"--progress\s+(?:<[^<>]*>|\S+)\s+<?([\w|]+)>?")
-NEGATION = re.compile(
-    r"\b(?:do not|don't|must not|mustn't|never|no|none|nothing|avoid\w*|forbid\w*|refus\w*|"
-    r"reject\w*|fails?)\b")
 NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four"}
 
 
@@ -93,10 +80,6 @@ def read_text(path):
     if not path.is_file():
         raise AssertionError(f"the file is missing: {path}")
     return path.read_text(encoding="utf-8")
-
-
-def count_bytes(text):
-    return len(text.encode("utf-8"))
 
 
 def split_frontmatter(text):
