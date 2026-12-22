@@ -21,8 +21,10 @@ folder after the run.
 
 On Windows the run joins a job object of its own, which holds every process
 the run starts, also one whose parent has ended or that asked for no console.
-The job ends them when the run's process ends for any reason. Elsewhere the
-run finds its descendants through `ps`, and on Linux it adopts orphans.
+The job ends them when the run's process ends for any reason. A run ends only
+processes of its own job. Without a job it follows parent ids, and counts a
+process only when it started no earlier than the parent it names. Elsewhere it
+finds its descendants through `ps`, which leaves out an orphan.
 
 The repository's root `conftest.py` installs the run for pytest, and the tests
 packages install it for `python -m unittest`. A run that ends without pytest
@@ -53,7 +55,6 @@ TEMP_VARIABLES = ("TEMP", "TMP", "TMPDIR")
 END_SECONDS = 10
 POLL_SECONDS = 0.1
 CONSOLE_HOST = "conhost.exe"
-_PR_SET_CHILD_SUBREAPER = 36
 
 
 def base_folder():
@@ -117,21 +118,17 @@ class ProcessWatch:
                 self.job = job
             elif job is not None:
                 job.close()
-        elif sys.platform.startswith("linux"):
-            import ctypes
-
-            ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 
     def alive(self):
         """`{pid: program name}` of the watched processes that are running.
         The console host Windows starts beside a console program ends with it
         and is left out."""
         if sys.platform != "win32":
-            return _posix_descendants()
+            return _posix_descendants(os.getpid())
         table = proctree.process_table() or {}
         pids = None if self.job is None else self.job.pids()
         if pids is None:
-            pids = _descendants(table)
+            pids = find_descendants(table, os.getpid(), proctree.read_start_time)
         return {
             pid: table[pid][1]
             for pid in pids
@@ -148,27 +145,52 @@ class ProcessWatch:
             left = self.alive()
         if not left:
             return []
+        starts = self._read_starts(left)
         commands = _command_lines(left)
         lines = [f"  {pid} {name} {commands.get(pid, '')}".rstrip() for pid, name in sorted(left.items())]
-        for pid in {*left, *self.alive()}:
-            _end_process(pid)
+        starts.update(self._read_starts(pid for pid in self.alive() if pid not in starts))
+        for pid, started in starts.items():
+            self._end_one(pid, started)
         return lines
 
+    def _read_starts(self, pids):
+        """`{pid: start time}` for the pids a run without a job identifies by
+        their start."""
+        by_start = sys.platform == "win32" and self.job is None
+        return {pid: proctree.read_start_time(pid) if by_start else None for pid in pids}
 
-def _descendants(table):
-    """The pids of `table` whose chain of parents reaches this process."""
-    found = {os.getpid()}
+    def _end_one(self, pid, started):
+        """End `pid` if it is still the process that was listed."""
+        if sys.platform != "win32":
+            _end_posix(pid)
+        elif self.job is not None:
+            self.job.end_member(pid)
+        elif started is not None:
+            proctree.terminate_pid(pid, started)
+
+
+def find_descendants(table, root, read_start):
+    """The pids of `table`, `{pid: (parent pid, name)}`, whose chain of parents
+    reaches `root`. With `read_start`, which gives the start time of a pid or
+    None, a process counts only when it started no earlier than the parent it
+    names, since the id of an ended process passes to a new one."""
+    found = {root}
     grew = True
     while grew:
         grew = False
         for pid, (parent, _name) in table.items():
-            if parent in found and pid not in found:
-                found.add(pid)
-                grew = True
-    return found - {os.getpid()}
+            if parent not in found or pid in found:
+                continue
+            if read_start is not None:
+                started, parent_started = read_start(pid), read_start(parent)
+                if started is None or parent_started is None or started < parent_started:
+                    continue
+            found.add(pid)
+            grew = True
+    return found - {root}
 
 
-def _posix_descendants():
+def _posix_descendants(root):
     listing = subprocess.Popen(
         ["ps", "-eo", "pid=,ppid=,stat=,comm="], stdout=subprocess.PIPE, text=True)
     output = listing.communicate(timeout=proctree.KILL_WAIT_SECONDS)[0]
@@ -179,7 +201,7 @@ def _posix_descendants():
         table[int(pid)] = (int(parent), name)
         if state.startswith("Z"):
             zombies.add(int(pid))
-    return {pid: table[pid][1] for pid in _descendants(table) if pid not in zombies}
+    return {pid: table[pid][1] for pid in find_descendants(table, root, None) if pid not in zombies}
 
 
 def _command_lines(pids):
@@ -208,10 +230,7 @@ def _command_lines(pids):
     return found
 
 
-def _end_process(pid):
-    if sys.platform == "win32":
-        proctree.terminate_pid(pid)
-        return
+def _end_posix(pid):
     import signal
 
     try:
@@ -220,13 +239,34 @@ def _end_process(pid):
         pass
 
 
+def is_running(pid):
+    """Whether a process with the id `pid` is running."""
+    if sys.platform == "win32":
+        return pid in proctree.process_table()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def kill_tree(process, job=None):
+    """Kill the `subprocess.Popen` object `process` and everything it started;
+    `job` is the Windows job holding it, when there is one. Elsewhere the
+    descendants are listed first, so the ones outside its group go too."""
+    below = [] if sys.platform == "win32" else list(_posix_descendants(process.pid))
+    proctree.kill(process, job)
+    for pid in below:
+        _end_posix(pid)
+
+
 def end_trees(*processes):
     """End each of the `subprocess.Popen` objects `processes` that is still
     running, with everything it started, and close its pipes. The teardown of
     a test that starts processes."""
     for process in processes:
         if process.poll() is None:
-            proctree.kill(process)
+            kill_tree(process)
             process.wait(proctree.KILL_WAIT_SECONDS)
         for pipe in (process.stdin, process.stdout, process.stderr):
             if pipe is not None:
@@ -275,19 +315,23 @@ class TestRun:
         if os.environ.get(KEEP_ENV):
             return
         if not tmplib.remove_tree(self.path):
-            sys.stderr.write(f"compass test-tmp: could not remove {self.path}\n")
+            sys.stderr.write(f"compass test run: could not remove {self.path}\n")
 
     def finish(self):
         """End the run: processes first, since a live process can hold a file
         of the folder. Returns the report of the processes that were ended."""
         if self.released:
             return ""
-        report = self.end_processes()
-        self.release()
-        return report
+        try:
+            return self.end_processes()
+        finally:
+            self.release()
 
     def finish_at_exit(self):
-        report = self.finish()
+        try:
+            report = self.finish()
+        except Exception as error:
+            report = f"compass test run: could not end the run: {error!r}\n"
         if report:
             sys.stderr.write(report)
             sys.stdout.flush()

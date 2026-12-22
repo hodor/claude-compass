@@ -21,7 +21,6 @@ import copy
 import json
 import os
 import random
-import shutil
 import socket
 import subprocess
 import sys
@@ -34,6 +33,7 @@ sys.path.insert(0, str(CLI))
 
 import cdplib  # noqa: E402
 import shotlib  # noqa: E402
+import tmplib  # noqa: E402
 
 COMPASS = CLI / "compass"
 RESERVED_PORTS = frozenset(range(8760, 8800))
@@ -332,7 +332,7 @@ class GardenProject:
         return self.launches.read_text(encoding="utf-8").splitlines()
 
     def remove(self):
-        shutil.rmtree(self.base, ignore_errors=True)
+        tmplib.remove_tree(self.base)
 
 
 class HeadlessBrowser:

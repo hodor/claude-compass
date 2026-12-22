@@ -1,6 +1,6 @@
 """A test run leaves nothing behind: no temporary file and no process.
 
-Each test runs a small test run in a subprocess, whose `TEMP`, `TMP` and
+The run tests start a test run in a subprocess, whose `TEMP`, `TMP` and
 `TMPDIR` name a folder of the test, standing in for the system temp folder. A
 pytest run loads the repository's root `conftest.py` as a plugin; a
 `python -m unittest` run imports the tests package or a module that calls
@@ -243,16 +243,6 @@ def test_unittest_run_leaves_nothing_in_the_system_temp_folder(tmp_path, cwd, ar
     assert list_names(base) == []
 
 
-def is_running(pid):
-    if sys.platform == "win32":
-        return pid in proctree.process_table()
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 # One child of the test run, and one grandchild whose parent has already
 # ended, so no chain of parent ids leads from the run to it.
 LEAVE_PROCESSES = textwrap.dedent(
@@ -286,9 +276,14 @@ def assert_reported_and_ended(done, record):
     assert "left running" in output
     for pid in pids:
         assert str(pid) in output, output
-        assert not is_running(pid), f"process {pid} is still running"
+        assert not runtmp.is_running(pid), f"process {pid} is still running"
 
 
+ORPHANS_NEED_A_JOB = pytest.mark.skipif(
+    sys.platform != "win32", reason="an orphaned grandchild is found through a job object")
+
+
+@ORPHANS_NEED_A_JOB
 def test_session_that_leaves_processes_fails_and_ends_them(tmp_path):
     record = tmp_path / "pids.txt"
     source = LEAVE_PROCESSES + f"\n\ndef test_leaves_processes():\n    leave_processes({str(record)!r})\n"
@@ -299,6 +294,7 @@ def test_session_that_leaves_processes_fails_and_ends_them(tmp_path):
     assert list_names(base) == []
 
 
+@ORPHANS_NEED_A_JOB
 def test_unittest_run_that_leaves_processes_fails_and_ends_them(tmp_path):
     system_temp = tmp_path / "system-temp"
     base = tmp_path / "base"
@@ -333,7 +329,7 @@ def test_unittest_run_that_leaves_processes_fails_and_ends_them(tmp_path):
     assert list_names(base) == []
 
 
-def test_session_whose_processes_all_ended_passes(tmp_path):
+def test_session_whose_processes_end_within_the_grace_time_passes(tmp_path):
     source = textwrap.dedent(
         """
         import subprocess
@@ -382,9 +378,9 @@ def test_killed_run_takes_its_processes_with_it(tmp_path):
         run.wait(30)
         run.stdout.close()
     deadline = time.monotonic() + 30
-    while any(is_running(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(runtmp.is_running(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.1)
-    assert [pid for pid in pids if is_running(pid)] == []
+    assert [pid for pid in pids if runtmp.is_running(pid)] == []
 
 
 def test_end_trees_ends_a_process_and_what_it_started(tmp_path):
@@ -406,6 +402,72 @@ def test_end_trees_ends_a_process_and_what_it_started(tmp_path):
     runtmp.end_trees(running, ended)
     assert running.poll() is not None
     assert running.stdout.closed
-    while is_running(grandchild) and time.monotonic() < deadline:
+    while runtmp.is_running(grandchild) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert not is_running(grandchild)
+    assert not runtmp.is_running(grandchild)
+
+
+def test_the_parent_chain_leaves_out_a_process_older_than_its_listed_parent():
+    """An orphan keeps the id of its ended parent, which a process of the run
+    can be given later."""
+    table = {10: (1, "run.exe"), 20: (10, "child.exe"), 30: (20, "grandchild.exe"), 40: (20, "older.exe")}
+    started = {10: 100, 20: 200, 30: 300, 40: 150}
+    assert runtmp.find_descendants(table, 10, started.get) == {20, 30}
+
+
+def test_the_parent_chain_leaves_out_a_process_whose_start_cannot_be_read():
+    table = {10: (1, "run.exe"), 20: (10, "child.exe")}
+    assert runtmp.find_descendants(table, 10, {10: 100}.get) == set()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects are a Windows mechanism")
+def test_a_job_ends_its_own_processes_and_no_other():
+    outside = proctree.WindowsJob.create()
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        assert outside.end_member(sleeper.pid) is False
+        assert sleeper.poll() is None
+        assert outside.assign(sleeper.pid)
+        assert outside.end_member(sleeper.pid) is True
+        sleeper.wait(30)
+    finally:
+        runtmp.end_trees(sleeper)
+        outside.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="process start times are read on Windows")
+def test_a_process_with_another_start_time_is_not_terminated():
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        started = proctree.read_start_time(sleeper.pid)
+        assert proctree.terminate_pid(sleeper.pid, started + 1) is False
+        assert sleeper.poll() is None
+        assert proctree.terminate_pid(sleeper.pid, started) is True
+        sleeper.wait(30)
+    finally:
+        runtmp.end_trees(sleeper)
+
+
+def test_a_run_that_cannot_check_its_processes_exits_one(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    code = (
+        f"import sys; sys.path.insert(0, {str(PLUGIN_CLI)!r}); import runtmp; "
+        "run = runtmp.install(); run.watch.alive = lambda: 1 / 0"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=run_environment(tmp_path, base), capture_output=True, text=True, timeout=300,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "ZeroDivisionError" in done.stderr
+    assert list_names(base) == []
+
+
+def test_scratch_folder_names_a_folder_it_cannot_remove(monkeypatch, capsys):
+    remove = tmplib.remove_tree
+    monkeypatch.setattr(tmplib, "remove_tree", lambda path: False)
+    with tmplib.scratch_folder("compass-guard-") as folder:
+        pass
+    remove(folder)
+    assert folder in capsys.readouterr().err

@@ -64,4 +64,4 @@ function makeTempDir(prefix) {
   return mkdtempSync(path.join(runFolder, prefix));
 }
 
-module.exports = { makeTempDir, removeTree, runFolder };
+module.exports = { makeTempDir, removeTree };

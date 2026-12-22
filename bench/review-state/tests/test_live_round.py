@@ -244,3 +244,9 @@ def test_the_obsidian_scenario_folder_is_removed_with_read_only_files(monkeypatc
     monkeypatch.setattr(lr.subprocess, "run", run)
     assert "error" in lr.play_obsidian()
     assert seen and not seen[0].exists()
+
+
+def test_a_scratch_project_of_the_round_is_removed_with_its_git_objects():
+    project = review_browser.GardenProject()
+    project.remove()
+    assert not project.base.exists()

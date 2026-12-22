@@ -17,7 +17,7 @@ import pytest
 
 import fake_session_claude as fake
 import human
-import runtmp  # noqa: E402
+import runtmp
 from conftest import OVERHEAD_DIR, REPO_ROOT, TESTS_DIR
 
 WORKERS = 12

@@ -31,7 +31,6 @@ The Node project has no judge run.
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -739,8 +738,10 @@ def judge(project, *, repo_root, private_root=None, claude_cmd=None):
 
 
 def _remove_tree(path):
-    """Delete a scratch folder, git's read-only object files included."""
-    tmplib.remove_tree(path)
+    """Delete a scratch folder, git's read-only object files included, and
+    name a folder that stays."""
+    if not tmplib.remove_tree(path):
+        print(f"could not remove {path}", file=sys.stderr)
 
 
 def _judge_lines(result):

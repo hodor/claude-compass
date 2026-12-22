@@ -55,10 +55,10 @@ import tmplib  # noqa: E402
 
 def make_project(test_case):
     """A throwaway pair of directories in the temp folder: the git repository
-    to mine and the project whose vault receives the drafts and the pack. A
-    plain unique directory is used instead of `tempfile.mkdtemp()` because
-    some hosts deny child processes any write under a temp-created root; the
-    cleanup removes it, git's read-only objects included."""
+    to mine and the project whose vault receives the drafts and the pack. The
+    root has default permissions, so child processes can write under it on
+    hosts that deny writes under a `mkdtemp` root; the cleanup removes it,
+    git's read-only objects included."""
     root = Path(tempfile.gettempdir()) / f"convmine-{uuid.uuid4().hex}"
     project = root / "project"
     (project / ".compass").mkdir(parents=True)

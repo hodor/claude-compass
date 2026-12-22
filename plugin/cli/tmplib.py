@@ -69,9 +69,11 @@ def remove_tree(path):
 @contextlib.contextmanager
 def scratch_folder(prefix="compass-"):
     """A new temporary folder, removed with everything in it when the block
-    ends. Yields its path as a string."""
+    ends. Yields its path as a string. A folder that stays, because a process
+    holds it, is named on stderr."""
     folder = tempfile.mkdtemp(prefix=prefix)
     try:
         yield folder
     finally:
-        remove_tree(folder)
+        if not remove_tree(folder):
+            sys.stderr.write(f"compass: could not remove the scratch folder {folder}\n")

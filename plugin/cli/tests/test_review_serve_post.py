@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import proctree  # noqa: E402
 import reviewlib  # noqa: E402
+import runtmp  # noqa: E402
 from tests.test_review_notes import COMPASS, NotesProject, make_message, make_note  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, part  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
@@ -107,7 +108,7 @@ class WithdrawRule(NotesProject):
         self.send(str(self.plan))
         self.send(str(self.doc))
         waiter = self.run_compass("--wait", a, "--timeout", "40")
-        self.addCleanup(lambda: waiter.poll() is None and waiter.kill())
+        self.addCleanup(runtmp.end_trees, waiter)
         time.sleep(1.5)
         self.send(str(self.spec2))
         out, err = waiter.communicate(timeout=60)
@@ -367,6 +368,7 @@ class Detach(ServeProject):
         proc = subprocess.Popen([sys.executable, str(COMPASS), "review", "--serve", "--detach", "--port", str(port)],
                                 cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
         held = proctree.assign(proc) if job else None
+        self.addCleanup(runtmp.end_trees, proc)
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, (out, err))
         return held
@@ -406,6 +408,7 @@ class Detach(ServeProject):
                   "ok=k.AttachConsole(int(sys.argv[1]))\nb=(ctypes.c_ulong*64)()\n"
                   "n=k.GetConsoleProcessList(b,64) if ok else 0\nprint(sorted(b[:n]))\n")
         proc = subprocess.Popen([sys.executable, "-c", helper, str(pid)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(runtmp.end_trees, proc)
         out, _ = proc.communicate(timeout=30)
         listed = json.loads(out.strip() or "[]")
         others = [p for p in listed if p not in (pid, proc.pid)]
