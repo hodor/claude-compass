@@ -2610,7 +2610,8 @@ class Service:
                 listener.close()
                 raise
             reserve_port(self.vault, self.port)
-            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY)
+            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY,
+                                         log=self.log)
             self.httpd.hub = Hub(self.httpd)
 
     def take_held_port(self, port):
