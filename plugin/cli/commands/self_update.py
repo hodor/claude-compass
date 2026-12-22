@@ -53,6 +53,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import tmplib
 import vaultlib
 from commands import overlay as overlay_mod
 
@@ -869,7 +870,7 @@ def _perform(vault_root, project_root, force, apply_models):
             "notice": f"Compass updated {installed} -> {new_version}{clause}",
         }
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmplib.remove_tree(tmp)
 
 
 def keep_edits(project_root, src):

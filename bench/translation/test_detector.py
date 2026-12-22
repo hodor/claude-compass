@@ -10,7 +10,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / 'plugin' / 'cli'))
+
 import detector as d
+import runtmp
+
+runtmp.install()
 
 
 class AccuracyTests(unittest.TestCase):

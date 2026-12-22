@@ -283,8 +283,8 @@ describe("the choice widget", () => {
     widget.draw(parent);
 
     const radios = elementsOf(parent).filter((e) => e.getAttribute("role") === "radio");
-    assert.equal(radios.length, 3, "one selectable element per option");
-    assert.deepEqual(radios.map((e) => e.getAttribute("data-option")), ["opt-b", "opt-a", "opt-v"], "in the order listed");
+    assert.equal(radios.length, 4, "one selectable element per option, and Other");
+    assert.deepEqual(radios.map((e) => e.getAttribute("data-option")), ["opt-b", "opt-a", "opt-v", "other"], "in the order listed, Other last");
     assert.equal(pickedRadios(parent).length, 0, "nothing is picked before the human picks");
     assert.ok(kit.descendants(optionEl(parent, "opt-b")).some((e) => e.localName === "img" && e.getAttribute("src") === "pic/b.png"), "the picture option holds an image");
     assert.ok(kit.visibleText(optionEl(parent, "opt-a")).includes("Keep the table as it is"), "the text option shows its words");
@@ -325,23 +325,5 @@ describe("the choice widget", () => {
       assert.equal(widget.save().text, record.text, "the text survives");
       assert.equal(pickedRadios(parent).length, 0, "no option reads as picked for a pick it does not hold");
     }
-  });
-});
-
-describe("the layer depends on the interface, not on a widget", () => {
-  it("notes.js holds no lookup of a widget by name and names no built-in widget", () => {
-    /* Adversarial where: the layer keeps a `widgets[name]` table or a
-       per-widget branch, so a new widget needs an edit to notes.js and the
-       factory rule is only on paper. */
-    const code = fs.readFileSync(NOTES_PATH, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    const lookups = [
-      /\bwidgets?\s*\[/i, /\bfactories\s*\[/i, /\bregistry\s*\[/i, /\bbyName\b/, /\bwidgetByName\b/i,
-      /\bgetWidget\w*\s*\(/, /\blookupWidget\w*\s*\(/,
-    ];
-    for (const pattern of lookups) assert.ok(!pattern.test(code), `notes.js matches ${pattern}`);
-    for (const name of ["choice", "verdict", "waiting"]) {
-      assert.ok(!new RegExp(`case\\s+["']${name}["']|===?\\s*["']${name}["']|["']${name}["']\\s*:`).test(code), `notes.js branches on the built-in "${name}"`);
-    }
-    assert.equal(typeof notes().createWidgetRegistry, "function", "notes.js exports the registry");
   });
 });

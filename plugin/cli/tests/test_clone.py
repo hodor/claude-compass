@@ -130,7 +130,9 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import runtmp  # noqa: E402
 import sessionslib  # noqa: E402
+import tmplib  # noqa: E402
 
 try:
     from commands import clone
@@ -352,7 +354,7 @@ class CloneHarness(unittest.TestCase):
 
     def setUp(self):
         self.base = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.base, True)
+        self.addCleanup(lambda: self.assertTrue(tmplib.remove_tree(self.base), self.base))
         self.project = self.base / "proj"
         (self.project / ".compass").mkdir(parents=True)
         self.cfg = self.base / "cfg"
@@ -584,7 +586,7 @@ class ChildInvocationTests(CloneHarness):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        self.addCleanup(proc.kill)
+        self.addCleanup(runtmp.end_trees, proc)
         try:
             proc.wait(timeout=45)
         except subprocess.TimeoutExpired:
@@ -1028,7 +1030,7 @@ class RunRecordTests(CloneHarness):
             stdout=out_file,
             stderr=out_file,
         )
-        self.addCleanup(proc.kill)
+        self.addCleanup(runtmp.end_trees, proc)
         self.addCleanup(proc.stdin.close)
         record_path = self.run_dir("hold1") / "run.json"
         mid = None

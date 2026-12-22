@@ -38,7 +38,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,20 +50,19 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 
 def make_project(test_case):
-    """A throwaway pair of directories under `.compass/tmp/fixtures/`: the
-    git repository to mine and the project whose vault receives the drafts
-    and the pack. A plain unique directory is used instead of
-    `tempfile.mkdtemp()` because some hosts deny child processes any write
-    under a temp-created root; the cleanup removes it."""
-    base = Path(__file__).resolve().parents[3] / ".compass" / "tmp" / "fixtures"
-    base.mkdir(parents=True, exist_ok=True)
-    root = base / uuid.uuid4().hex
+    """A throwaway pair of directories in the temp folder: the git repository
+    to mine and the project whose vault receives the drafts and the pack. The
+    root has default permissions, so child processes can write under it on
+    hosts that deny writes under a `mkdtemp` root; the cleanup removes it,
+    git's read-only objects included."""
+    root = Path(tempfile.gettempdir()) / f"convmine-{uuid.uuid4().hex}"
     project = root / "project"
     (project / ".compass").mkdir(parents=True)
-    test_case.addCleanup(shutil.rmtree, root, True)
+    test_case.addCleanup(tmplib.remove_tree, root)
     return root
 
 
@@ -204,6 +202,22 @@ C_BODY = (
 STRENGTH_FORMS = ("7 of 8", "7/8", "87.5", "0.875")
 
 GIT_ID = ["-c", "user.name=tester", "-c", "user.email=tester@example.com"]
+
+
+class FixtureFolderTests(unittest.TestCase):
+    def test_fixtures_are_in_the_temp_folder_and_removed_with_read_only_files(self):
+        with mock.patch.object(unittest.TestCase, "addCleanup") as register:
+            root = make_project(self)
+        self.assertTrue(root.is_relative_to(Path(tempfile.gettempdir())), str(root))
+        repo = root / "repo"
+        repo.mkdir()
+        git_quiet(repo, "init", "-q")
+        write(repo, "a.txt", "a")
+        git_quiet(repo, "add", "-A")
+        git_quiet(repo, *GIT_ID, "commit", "-q", "-m", "first")
+        remove, *args = register.call_args.args
+        remove(*args)
+        self.assertFalse(root.exists(), "the fixture folder is left behind")
 
 
 class MineCommandTests(unittest.TestCase):

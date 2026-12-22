@@ -24,7 +24,6 @@ inside the gate exits 1, never 2.
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import convlib  # noqa: E402
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 GIT_ID = ["-c", "user.name=tester", "-c", "user.email=tester@example.com"]
 
@@ -111,7 +111,7 @@ def make_repo(test_case, changed):
     own `.compass` folder, so the gate reads the store beside it."""
     root = Path(tempfile.gettempdir()) / f"compass-gate-{uuid.uuid4().hex}"
     root.mkdir()
-    test_case.addCleanup(shutil.rmtree, root, True)
+    test_case.addCleanup(tmplib.remove_tree, root)
     repo = root / "repo"
     (repo / ".compass" / "conventions").mkdir(parents=True)
     write(repo, "base.txt", "base\n")

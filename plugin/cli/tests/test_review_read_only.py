@@ -22,15 +22,17 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import reviewindex  # noqa: E402
 import reviewlib  # noqa: E402
 from commands import review as review_command  # noqa: E402
+from review_surfaces import web  # noqa: E402
+from tests.test_review_lean import BAR_HARNESS  # noqa: E402
 from tests.test_review_serve import http_request  # noqa: E402
 from tests.test_review_web import WebProject  # noqa: E402
 
 TITLE = "Where Compass's tokens went"
 SKILL = Path(__file__).resolve().parents[2] / "skills" / "web-review" / "SKILL.md"
 NODE = shutil.which("node")
-CONTROLS = ("approve", "changes", "done", "edit")
 NOT_SHOWN = "not shown: a page to read opens in the browser (compass review --editor web)\n"
 
 
@@ -321,6 +323,7 @@ class Lifecycle(ReadOnlyProject):
         state = json.loads(out)
         self.assertIs(state["read_only"], True)
         self.assertEqual(state["allowed"], [])
+        self.assertEqual(state["parts"]["verdict"], [])
         self.assertTrue(all(reason == reviewlib.READ_ONLY_REFUSAL for reason in state["refused"].values()))
         self.assertIn("approve", state["refused"])
         self.assertIn(request["id"], out)
@@ -375,6 +378,45 @@ class BesideReviewsThatAskForAnAnswer(ReadOnlyProject):
         self.assertEqual(reviewlib.next_version(path, asked), {"id": None})
         self.assertFalse(reviewlib.is_closed(path, asked))
 
+    def test_a_page_to_read_takes_no_tab_of_a_review_that_waits_for_an_answer_or_a_next_version(self):
+        """Adversarial where: the tab a person is answering in, or waits in for
+        the next version, moves to a page that asks nothing."""
+        self.ids("20990101T000001", "20990101T000002", "20990101T000003")
+        self.serve()
+        asked = self.send(str(self.doc), str(self.page), "--title", "Ship it?")
+        path = self.request_path(asked["id"])
+        documents = set(reviewlib.request_files(asked))
+        older = self.sent()
+        self.assertFalse(self.service.leaves_for(asked["id"], documents, True))
+        self.assertTrue(self.service.leaves_for(older["id"], documents, True))
+        reviewlib.answer_document(path, asked, 0, "changes", "narrow it")
+        reviewlib.closed_path(path).write_bytes(b"")
+        self.assertFalse(self.service.leaves_for(asked["id"], documents, True))
+        self.assertTrue(self.service.leaves_for(asked["id"], documents))
+
+    def test_a_finished_review_with_nothing_to_come_gives_its_tab_to_a_page_to_read(self):
+        """Adversarial where: the rule that spares a waiting tab also strands a
+        finished one, so a second tab opens for every reading."""
+        self.serve()
+        asked = self.send(str(self.doc), str(self.page), "--title", "Ship it?")
+        reviewlib.closed_path(self.request_path(asked["id"])).write_bytes(b"")
+        self.assertTrue(self.service.leaves_for(asked["id"], set(), True))
+
+    def test_the_next_review_shows_the_changes_since_the_last_one_that_asked(self):
+        """Adversarial where: the commit of a page to read becomes the base of
+        the next diff, and what changed before it is lost from the review."""
+        self.ids("20990101T000001", "20990101T000002", "20990101T000003")
+        self.serve()
+        first = self.send(str(self.doc), str(self.page), "--title", "Ship it?")
+        reviewlib.answer_document(self.request_path(first["id"]), first, 0, "approved")
+        self.doc.write_text(self.doc.read_text(encoding="utf-8") + "added before the reading\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        self.sent()
+        later = self.send(str(self.doc), str(self.page), "--title", "Again")
+        record = reviewlib.changes_path(self.request_path(later["id"]))
+        self.assertIn("added before the reading", record.read_text(encoding="utf-8"))
+
     def test_a_review_after_a_page_to_read_is_not_marked_a_revision_of_it(self):
         """Adversarial where: a review is marked as a revision of a page that
         asked nothing, so its page opens with a box about changes since."""
@@ -382,6 +424,72 @@ class BesideReviewsThatAskForAnAnswer(ReadOnlyProject):
         self.sent()
         later = self.send(str(self.doc), str(self.page), "--title", "Again")
         self.assertNotIn("revision", later)
+
+
+class ServiceList(ReadOnlyProject):
+    def index(self):
+        index = reviewindex.ReviewIndex(self.vault, lazy=True)
+        index.finish()
+        return index
+
+    def test_the_index_holds_it_open_until_its_age_and_lists_it_as_nothing_waits(self):
+        """Adversarial where: a page to read has no answer file, so the index
+        takes it for an unanswered review that waits on the human."""
+        self.sent()
+        index = self.index()
+        self.assertNotIn(self.rid, index.waiting)
+        self.assertIn(self.rid, index.open)
+        self.assertEqual(index.ends[self.rid], self.request_file().stat().st_mtime + reviewlib.REVISE_SECONDS)
+        os.utime(self.request_file(), (1_000_000, 1_000_000))
+        aged = self.index()
+        self.assertNotIn(self.rid, aged.open)
+        self.assertNotIn(self.rid, aged.waiting)
+
+    def test_the_index_ends_the_older_page_when_a_newer_one_arrives(self):
+        """Adversarial where: the index judges only the new file, so the older
+        page stays open in the service."""
+        made = iter(("20990101T000001-aaaaaa", "20990101T000002-aaaaaa"))
+        patcher = mock.patch.object(reviewlib, "new_id", lambda: next(made))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.sent()
+        index = self.index()
+        newer = self.read()[1].split()[1]
+        index.update([f"{newer}.request.json"])
+        self.assertNotIn(self.rid, index.open)
+        self.assertIn(newer, index.open)
+
+    def test_the_served_bars_list_the_asking_review_and_never_the_page_to_read(self):
+        """Adversarial where: a bar of the service names a page to read under
+        "Waiting on you", or the page to read carries no mark to be pushed to."""
+        self.serve()
+        asking = self.send(str(self.doc), str(self.page), "--title", "Ship it?")["id"]
+        self.sent()
+        _, _, other = self.bar(rid=asking)
+        self.assertIn('<nav class="waiting-on-you" data-count="0"', other)
+        _, _, own = self.bar()
+        nav = re.search(r'<nav class="waiting-on-you"[^>]*>', own).group(0)
+        self.assertIn('data-count="1"', nav)
+        self.assertRegex(nav, r'data-seen="\d+" data-at="[0-9a-f]{16}"')
+        self.assertIn(f'href="/r/{asking}/', own)
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page scripts")
+class PushedBar(unittest.TestCase):
+    def test_it_reads_the_bar_only_on_the_services_word_and_patches_the_list(self):
+        """Adversarial where: the bar of a page to read reads itself on a
+        timer, or has no hook for the news the service sends."""
+        add = {"reset": False, "add": [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]], "remove": []}
+        config = {"script": "window.addEventListener = function () {};\n" + web.READ_ONLY_BAR_SCRIPT,
+                  "steps": [{"run": 6}, {"waiting": add}, {"changed": True}], "hidden": False, "pushed": True}
+        done = subprocess.run([NODE, "-e", BAR_HARNESS], input=json.dumps(config), capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        quiet, added, told = json.loads(done.stdout)
+        self.assertEqual((quiet["fetches"], quiet["scheduled"]), (0, 0))
+        self.assertEqual((added["links"], added["fetches"]), ([["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]], 0))
+        self.assertEqual(added["title"], "(2 waiting) Review")
+        self.assertEqual((told["fetches"], told["scheduled"]), (1, 0))
 
 
 class Skill(unittest.TestCase):

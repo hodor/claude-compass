@@ -38,7 +38,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,6 +47,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 from commands import validate  # noqa: E402
 
 DOC = ".compass/specs/s.md"
@@ -81,7 +81,7 @@ def commit(repo, message, *paths):
 
 def new_repo(case):
     repo = Path(tempfile.mkdtemp())
-    case.addCleanup(shutil.rmtree, repo, True)
+    case.addCleanup(tmplib.remove_tree, repo)
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.invalid")
@@ -398,7 +398,7 @@ class FailureTests(unittest.TestCase):
         hook. The temp directory's parent is a git ceiling so no outer
         repository is found."""
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         write(tmp, DOC, doc_citing("src/c.py:2"))
         code, out, err = run_drift(
             self, tmp, env={"GIT_CEILING_DIRECTORIES": str(tmp.parent)})
@@ -418,7 +418,7 @@ class FailureTests(unittest.TestCase):
         """Adversarial where: a project with no `.compass/` crashing or
         creating `.compass/archive/drift/` out of nothing."""
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         git(tmp, "init", "-q")
         saved = os.getcwd()
         self.addCleanup(os.chdir, saved)

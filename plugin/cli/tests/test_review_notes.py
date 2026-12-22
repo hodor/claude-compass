@@ -43,6 +43,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+import runtmp  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, PerDocument, part  # noqa: E402
 
 COMPASS = Path(__file__).resolve().parents[1] / "compass"
@@ -118,8 +119,10 @@ class NotesProject(PerDocument):
         return [ln for ln in out.splitlines() if ln.startswith(prefix)]
 
     def run_compass(self, *args):
-        return subprocess.Popen([sys.executable, str(COMPASS), "review", *args], cwd=self.tmp,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        process = subprocess.Popen([sys.executable, str(COMPASS), "review", *args], cwd=self.tmp,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        self.addCleanup(runtmp.end_trees, process)
+        return process
 
     def list_names(self):
         return sorted(p.name for p in reviewlib.review_dir(self.vault).iterdir())

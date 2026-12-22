@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import tmplib  # noqa: E402
 import vaultlib  # noqa: E402
 from commands import move  # noqa: E402
 
@@ -42,7 +43,7 @@ def domain_body(name):
 class MoveFixture(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(tmplib.remove_tree, tmp)
         self.project = tmp / "project"
         self.root = self.project / ".compass"
         (self.root / "meta").mkdir(parents=True)

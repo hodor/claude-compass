@@ -115,6 +115,21 @@ def consistent(card):
     return all(found) and sum(int(n.group()) for n in found) == wanted
 
 
+def assigned_versions(build, source, seed):
+    """The assignment and the versions `build_cards.build` makes for `source`
+    and `seed`, without writing a folder or building a page."""
+    cards = source["cards"]
+    design = source.get("design", {})
+    carries = {card["id"]: build.flaw_kinds(card, design.get(card["id"], {}).get("flaws")) for card in cards}
+    assignment = build.make_assignment([card["id"] for card in cards], seed, carries)
+    shapes = {card_id: entry["shape"] for card_id, entry in design.items() if entry.get("shape")}
+    versions = build.make_versions(cards, assignment, shapes)
+    for entry in assignment["cards"]:
+        if entry["flaw"]:
+            assert entry["flaw"] in carries[entry["id"]], (seed, entry)
+    return assignment, versions
+
+
 def test_a_second_build_into_a_folder_with_an_assignment_never_replaces_that_assignment(tmp_path):
     """Adversarial where: a judging run in progress is scored against the
     assignment file; a second build with another seed into the same folder
@@ -211,7 +226,7 @@ def test_a_card_that_cannot_carry_its_flaw_fails_the_build_naming_the_card_and_l
     assert sorted(out.glob("*.html")) == []
 
 
-def test_flaw_kinds_are_given_only_to_cards_that_can_carry_them(tmp_path):
+def test_flaw_kinds_are_given_only_to_cards_that_can_carry_them():
     """Adversarial where: six cards hold one item and a number (a number can
     change, no item can drop) and six hold three items and no digit (an item
     can drop, no number can change); the kind of flaw is drawn from the seed
@@ -220,12 +235,14 @@ def test_flaw_kinds_are_given_only_to_cards_that_can_carry_them(tmp_path):
     differ from its source by a kind it can carry."""
     cards = [("c%02d" % n, "The job has %d part." % n, ["Part %d." % n]) for n in range(1, 7)]
     cards += [("c%02d" % n, "The job has parts.", ["Open.", "Copy.", "Check."]) for n in range(7, 13)]
-    path = write_source(tmp_path / "source.json", make_source(cards))
+    build = load_module("build_cards")
+    source = make_source(cards)
     failures = []
-    for seed in range(6):
-        done = run_build(tmp_path / ("out%d" % seed), source=path, seed=seed)
-        if done.returncode != 0:
-            failures.append((seed, done.stderr.strip()))
+    for seed in range(60):
+        try:
+            assigned_versions(build, source, seed)
+        except ValueError as exc:
+            failures.append((seed, str(exc)))
     assert failures == []
 
 
@@ -257,18 +274,17 @@ def test_markup_characters_and_non_ascii_letters_survive_into_pictures_and_pages
 
 
 @pytest.mark.parametrize("seed", [0, 1, 570, 12345])
-def test_every_flawed_default_card_shows_a_wrong_count_or_sum_and_every_clean_one_is_consistent(tmp_path, seed):
+def test_every_flawed_default_card_shows_a_wrong_count_or_sum_and_every_clean_one_is_consistent(seed):
     """Adversarial where: a planted flaw that leaves the card consistent (a
     changed number that makes the count right again, a dropped item the total
     does not need) is no flaw, and a clean default card that already
     miscounts is a flaw the assignment does not know; for the cards the module
     ships, flawed means inconsistent and clean means consistent, every seed."""
-    out = tmp_path / "out"
-    done = run_default_build(out, seed)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assignment = {entry["id"]: entry for entry in read_json(out / "assignment.json")["cards"]}
-    versions = read_json(out / "versions.json")
-    assert len(assignment) == 12
+    build = load_module("build_cards")
+    source = build.default_source()
+    assignment, versions = assigned_versions(build, source, seed)
+    assignment = {entry["id"]: entry for entry in assignment["cards"]}
+    assert sorted(assignment) == sorted(card["id"] for card in source["cards"])
     for card_id, entry in assignment.items():
         shown = versions[card_id]["with_picture"]
         assert consistent(shown) is (entry["flaw"] is None), (seed, card_id, entry["flaw"], shown["headline"], shown["text"])

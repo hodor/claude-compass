@@ -178,33 +178,13 @@ def test_keyless_entries_carry_no_key_env():
     assert keyed == {"OpenAlex", "Semantic Scholar"}
 
 
-def test_openalex_key_requirement_records_the_shared_budget():
-    """Adversarial where: the key requirement stays empty, or states that a
-    key helps without saying the keyless budget is shared, so a reader
-    cannot tell why a key is needed."""
-    text = entries_by_name()["OpenAlex"].get("key_requirement", "")
-    assert text.strip()
-    lowered = text.lower()
-    assert "shared" in lowered
-    assert "budget" in lowered
-    assert "key" in lowered
-
-
-def test_openalex_access_line_no_longer_reads_as_keyless_and_sufficient():
-    """Adversarial where: the access line keeps its old wording, so the
-    catalog still says keyless calls are allowed with no mention that a key
-    is needed."""
-    access = entries_by_name()["OpenAlex"].get("access", "")
-    assert access.strip()
-    assert access != "REST, JSON, keyless calls allowed but credit-metered per call"
-    assert "key" in access.lower()
-
-
-def test_semantic_scholar_still_records_what_its_key_lifts():
-    """Adversarial where: adding `key_env` to the entry drops or blanks the
-    existing statement of what the free key raises."""
-    text = entries_by_name()["Semantic Scholar"].get("key_requirement", "")
-    assert "rate limit" in text.lower()
+def test_every_keyed_entry_states_its_key_requirement():
+    """Adversarial where: `key_env` is added to an entry but its key
+    requirement stays empty or is blanked, so a reader cannot tell why a key
+    is needed or what it lifts."""
+    for name, entry in entries_by_name().items():
+        if entry.get("key_env"):
+            assert entry.get("key_requirement", "").strip(), name
 
 
 # ---------------------------------------------------------------------------

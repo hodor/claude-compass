@@ -31,6 +31,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import idealib  # noqa: E402
+import runtmp  # noqa: E402
 import vaultlib  # noqa: E402
 
 CLI_DIR = Path(__file__).resolve().parents[1]
@@ -500,6 +501,7 @@ class ConcurrentAddTests(IdeaVault):
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for k in range(6)
             ]
+            self.addCleanup(runtmp.end_trees, *procs)
             time.sleep(1.5)
             go.write_text("go", encoding="utf-8")
             results = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in procs]

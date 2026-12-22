@@ -45,24 +45,18 @@ def assert_reports_advisory_and_passes(paths, skipped_path, capsys):
     assert "not checked" in finding["detail"]
 
 
-def test_reports_an_advisory_and_passes_for_a_js_file(tmp_path, capsys):
-    path = write_file(tmp_path, "frameCapture.test.js", JAVASCRIPT)
-    assert_reports_advisory_and_passes([path], path, capsys)
-
-
-def test_reports_an_advisory_and_passes_for_a_test_mjs_file(tmp_path, capsys):
-    path = write_file(tmp_path, "x.test.mjs", JAVASCRIPT)
-    assert_reports_advisory_and_passes([path], path, capsys)
-
-
-def test_reports_an_advisory_and_passes_for_a_ts_file(tmp_path, capsys):
-    path = write_file(tmp_path, "frameCapture.test.ts", TYPESCRIPT)
-    assert_reports_advisory_and_passes([path], path, capsys)
-
-
-@pytest.mark.parametrize("suffix", [".cjs", ".tsx", ".jsx", ".txt", ""])
-def test_reports_an_advisory_for_other_non_python_files(tmp_path, capsys, suffix):
-    path = write_file(tmp_path, "test_frame" + suffix, JAVASCRIPT)
+@pytest.mark.parametrize("name, source", [
+    ("frameCapture.test.js", JAVASCRIPT),
+    ("x.test.mjs", JAVASCRIPT),
+    ("frameCapture.test.ts", TYPESCRIPT),
+    ("test_frame.cjs", JAVASCRIPT),
+    ("test_frame.tsx", JAVASCRIPT),
+    ("test_frame.jsx", JAVASCRIPT),
+    ("test_frame.txt", JAVASCRIPT),
+    ("test_frame", JAVASCRIPT),
+])
+def test_reports_an_advisory_for_other_non_python_files(tmp_path, capsys, name, source):
+    path = write_file(tmp_path, name, source)
     assert_reports_advisory_and_passes([path], path, capsys)
 
 

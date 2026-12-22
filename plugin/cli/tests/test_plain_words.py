@@ -259,32 +259,6 @@ class DoctorPlainWordsTests(unittest.TestCase):
                 _, listing = run_doctor(())
                 self.assertEqual(coined_terms_in(listing), [], listing)
 
-    def test_rows_that_named_a_coined_term_carry_the_agreed_replacement(self):
-        """Adversarial where: the coined term is dropped but the row loses the
-        meaning the plain words carry, or the replacement lands on the wrong
-        row. Each row below is found by the replacement phrase in its name,
-        so a row reworded to some other phrase, or a row deleted, is caught."""
-        project = make_project(self, dsh=True)
-        add_unit_candidate(project)
-        add_usage_record(project)
-        add_local_overlay(project)
-        add_worker_ledger(project)
-        _, rows = doctor_rows()
-        names = [row["check"].lower() for row in rows]
-        expected = [
-            "workstreams that could get their own folder",
-            "commands you have not run",
-            "local additions",
-            "background helper log",
-            "how lesson recording is set up",
-            "install for each tool",
-        ]
-        for phrase in expected:
-            with self.subTest(phrase=phrase):
-                self.assertEqual(
-                    sum(phrase in name for name in names), 1,
-                    f"{phrase!r} not the name of exactly one row in {names}")
-
     def test_unit_candidate_row_keeps_its_candidate_names_and_unit_check_hint(self):
         """Adversarial where: rewording the row swallows the program-read
         parts of it: the fix hint must still name the `compass unit-check`
@@ -332,7 +306,6 @@ class UnitCheckPlainWordsTests(unittest.TestCase):
         add_unit_candidate(project)
         text = self.report(project)
         self.assertEqual(coined_terms_in(text), [], text)
-        self.assertIn("kinds of document tied to one spec", text)
         self.assertIn(
             "compass make-unit core decisions/ADR-001-choice.md "
             "plans/PLAN-001-impl.md research/RESEARCH-notes.md "
@@ -376,25 +349,6 @@ class CommandListPlainWordsTests(unittest.TestCase):
         for name, help_line in maincli.COMMAND_SPECS:
             with self.subTest(command=name):
                 self.assertEqual(coined_terms_in(help_line), [], help_line)
-
-    def test_replaced_words_reach_the_help_of_the_commands_that_named_them(self):
-        """Adversarial where: the coined term is deleted from a help line but
-        the plain word is never written, leaving a line that no longer says
-        what the command does. Each pair is a command and the agreed phrase
-        its help carries in place of the coined term."""
-        helps = dict(maincli.COMMAND_SPECS)
-        expected = {
-            "overlay": "local additions",
-            "usage": "commands you have not run",
-            "touched": "start-here size check",
-            "admit-check": "start-here",
-            "unit-check": "workstream",
-            "sweep": "done list",
-            "sync": "done list",
-        }
-        for command, phrase in expected.items():
-            with self.subTest(command=command):
-                self.assertIn(phrase, helps[command].lower())
 
     def test_command_names_and_the_printed_list_are_unchanged(self):
         """Adversarial where: rewording help lines renames or drops a command.

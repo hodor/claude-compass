@@ -277,16 +277,19 @@ editor, or when `--status`, `--cancel`, `--close`, `--wait`, `--install` or
 that is not revisable prints its answer again.
 """
 
+import contextlib
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
+import dirwatch
 import reviewlib
 import vaultlib
 
-POLL_SECONDS = 0.5
+# The pause after a change, so a burst of saves is read once.
+SETTLE_SECONDS = 0.2
 ACK_SECONDS = 60
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
@@ -880,31 +883,59 @@ def _hand_send(request, request_path, documents):
     return True
 
 
+def _wait_for_news(changes, request_id, until):
+    """Sleep until a file of review `request_id` or a request changes, or until
+    the monotonic time `until` (None: no time limit)."""
+    while not changes.closed:
+        left = None if until is None else until - time.monotonic()
+        if left is not None and left <= 0:
+            return
+        if any(name is None or name.startswith(f"{request_id}.") or name.endswith(".request.json")
+               for _, name in changes.wait(left)):
+            time.sleep(SETTLE_SECONDS)
+            return
+
+
+def _revision_end(request, request_path):
+    """The monotonic time at which the answered review ends by its age, or
+    None."""
+    left = reviewlib.seconds_until_aged(request_path, request)
+    return None if left is None else time.monotonic() + left + SETTLE_SECONDS
+
+
 def _wait(request, request_path, documents, timeout, root, vault, surface_root, surface):
     claim = reviewlib.seen_path(request_path)
     started = time.monotonic()
     deadline = None if timeout is None else started + timeout
     claimed = False
     hinted = False
-    while deadline is None or time.monotonic() < deadline:
-        if _hand_on(request, request_path, documents, root, vault, surface_root):
-            return 0
-        if _hand_send(request, request_path, documents):
-            return 0
-        closed = reviewlib.is_closed(request_path, request)
-        if not Path(request_path).exists():
-            print(f"withdrawn {request['id']}")
-            return 1
-        if closed:
-            print(f"closed {request['id']}", flush=True)
-            return 0
-        claimed = claimed or claim.exists()
-        if not claimed and not hinted and time.monotonic() - started >= ACK_SECONDS:
-            hinted = True
-            if not claim.exists() and Path(request_path).exists():
-                print(f"waiting: {surface.label} has not picked up review {request['id']} "
-                      f"yet; {surface.unconfirmed_fix()}", flush=True)
-        time.sleep(POLL_SECONDS)
+    asleep = False
+    with contextlib.closing(dirwatch.FolderWatch()) as changes:
+        changes.add(Path(request_path).parent)
+        while deadline is None or time.monotonic() < deadline:
+            if _hand_on(request, request_path, documents, root, vault, surface_root):
+                return 0
+            if _hand_send(request, request_path, documents):
+                return 0
+            closed = reviewlib.is_closed(request_path, request)
+            if not Path(request_path).exists():
+                print(f"withdrawn {request['id']}")
+                return 1
+            if closed:
+                print(f"closed {request['id']}", flush=True)
+                return 0
+            claimed = claimed or claim.exists()
+            if not claimed and not hinted and time.monotonic() - started >= ACK_SECONDS:
+                hinted = True
+                if not claim.exists() and Path(request_path).exists():
+                    print(f"waiting: {surface.label} has not picked up review {request['id']} "
+                          f"yet; {surface.unconfirmed_fix()}", flush=True)
+            limits = [deadline, _revision_end(request, request_path),
+                      None if claimed or hinted else started + ACK_SECONDS]
+            if not asleep:
+                asleep = True
+                dirwatch.give_back_memory()
+            _wait_for_news(changes, request["id"], min((at for at in limits if at is not None), default=None))
     print(f"timeout {request['id']}")
     return 1
 

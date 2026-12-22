@@ -6,10 +6,22 @@ layer posts into the review files through `reviewlib`, and sends Compass's
 replies, status, tour and move proposals to the open page as the files change.
 The committed page file is read and never written.
 
+One thread serves every connection (`reviewloop.Loop`) and nothing runs while
+nothing happens. A second thread sleeps in the operating system's notice of the
+review folder (`dirwatch.FolderWatch`); a changed file is read and sent to the
+connections of its review only. `reviewindex.ReviewIndex` holds what every
+review is, so the list of reviews waiting on the human is never read from the
+files of them all.
+
 Everything listens on 127.0.0.1 only. On Windows the listening socket sets
 `SO_EXCLUSIVEADDRUSE` and leaves address reuse off, so a port another program
-holds is never shared; the service takes the first free port from the one asked
-for upward.
+holds is never shared.
+
+A project keeps one port, so the address of a review holds across restarts. A
+start asked for the default port takes the port its `serve.json` names; a
+project that has none takes the first free port from the default upward that
+`<compass home>/review-ports.json` (`{vault folder: port}`) reserves for no
+other project. A start asked for another port searches from that one.
 
 `<vault>/tmp/review/serve.json` is `{"port", "pid", "secret"}`. The secret is
 made once per project and kept across restarts. A review's token is
@@ -40,17 +52,22 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        a server-sent event stream of the layer's
                                        host messages (`replies`, `status`,
                                        `tour`, `move-proposal`), sent as the
-                                       review's notes file changes. With
-                                       `page`, the hash the open page was served
-                                       with: once the page file's hash differs
-                                       and Compass is not answering a send, the
-                                       stream sends `{"type": "page-changed"}`
-                                       in place of those messages and ends; the
-                                       page loads again once its last post is
-                                       saved (a page whose last post failed
-                                       stays as it is) and boots from the saved
-                                       state, the words typed in a note or an
-                                       answer included.
+                                       review's notes file changes and holding
+                                       nothing else. With `page`, the hash the
+                                       open page was served with: once the page
+                                       file's hash differs and Compass is not
+                                       answering a send, the stream sends
+                                       `{"type": "page-changed"}` in place of
+                                       those messages and ends; the page loads
+                                       again once its last post is saved (a page
+                                       whose last post failed stays as it is) and
+                                       boots from the saved state, the words
+                                       typed in a note or an answer included.
+    GET  /r/<id>/<token>/waiting?after=<n>
+                                       `{"items": [[<bar address>, <title>]],
+                                       "count"}`: the reviews waiting on the
+                                       human after the first `<n>`, and how many
+                                       wait
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -115,20 +132,27 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        nothing.
     GET  /ping                         `{"service", "proof"}`, the proof being a
                                        token only a holder of the secret can make.
-    GET  /r/<id>/<token>/live?page=<page id>
+    GET  /r/<id>/<token>/live?page=<page id>[&seen=<version>&at=<mark>]
                                        the request a review bar keeps open while its
                                        page is shown (`<page id>` is 8 to 40 letters
                                        and digits the page made up). It is answered
-                                       `{"move": <address of a bar or null>}` when
-                                       a move is waiting for that page, and `{"move":
-                                       null}` after `HOLD_SECONDS`. A page whose
+                                       when there is news: `{"move": <address of a
+                                       bar>}` when a move is waiting for that page;
+                                       `{"move": null, "changed": <mark>}` when the
+                                       bar's state differs from the mark `at` it was
+                                       drawn with; `{"move": null, "waiting":
+                                       {"seen", "reset", "add": [[<bar address>,
+                                       <title>]], "remove": [<bar address>]}}` when
+                                       the other reviews waiting on the human differ
+                                       from version `seen` of that list. A page whose
                                        request is open, or ended within
                                        `LIVE_SECONDS`, is live. The route does not
                                        need the review's request file, so a page
                                        whose review was withdrawn stays live.
     POST /arrive                       `{"secret", "review"}`: the review `review`
                                        opened. A live page whose review is closed or
-                                       lists a document the new review lists is given
+                                       lists a document the new review lists (for a
+                                       page to read, see `Service.leaves_for`) is given
                                        the new bar's address in the answer to its
                                        `live` request, once. Answered `{"moved": <pages
                                        that took the address within
@@ -165,8 +189,8 @@ position past the last document is answered 404. Every answer carries
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and none carries a
 CORS header.
 
-A service started by the command line watches its own code (`list_code_files`)
-and, once one of those files differs from what it loaded, no ordinary request is
+A service started by the command line watches the folders of its own code files
+(`list_code_files`) and, once one of them differs from what it loaded, no ordinary request is
 in flight and the new code imports, starts `compass review --serve` on the same
 port and leaves; the secret in `serve.json` carries over, so open pages keep
 working.
@@ -177,13 +201,11 @@ import contextlib
 import copy
 import hashlib
 import hmac
-import http.client
 import itertools
 import json
 import os
 import re
 import secrets
-import select
 import shutil
 import socket
 import subprocess
@@ -191,13 +213,17 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
+import dirwatch
 import proctree
 import launchguard
+import reviewindex
 import reviewlib
+import reviewloop
 from review_surfaces import obsidian, vscode, web
 
 DEFAULT_PORT = 8770
@@ -211,26 +237,39 @@ PORT_TRIES = 200
 MAX_BODY = 4 * 1024 * 1024
 BAR_BODY = 1024 * 1024
 STOP_BODY = 4096
-DRAIN_LIMIT = 64 * 1024
+# The longest a client may take to send its request.
 REQUEST_SECONDS = 15
-POLL_SECONDS = 0.25
-KEEPALIVE_SECONDS = 5
-IDLE_TICK_SECONDS = 0.5
+# The pause after the last page leaves before the unused memory is given back.
+TRIM_SECONDS = 2
+# The longest the loop reads review files before it serves its sockets again.
+BUILD_SECONDS = 0.01
+# The pause between tries to watch a removed folder of an open page.
+REWATCH_SECONDS = 1
+# Changed files are gathered until none changes for this long, so one save in several files is read
+# once; never longer than the second figure.
+SETTLE_SECONDS = 0.02
+SETTLE_LIMIT_SECONDS = 0.5
+PAGE_WAIT_SECONDS = 0.5
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
 PROBE_SECONDS = 3
 LIVE_SECONDS = 3
-LIVE_TICK_SECONDS = 0.25
-HOLD_SECONDS = 20
+# A `live` request is held until there is news; a number of seconds bounds it.
+HOLD_SECONDS = None
 MOVE_WAIT_SECONDS = 3
 VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
+# The pause before a restart that waits for requests in flight is tried again.
 CODE_TICK_SECONDS = 1.0
 CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
+PORTS_NAME = "review-ports.json"
+# How long a start waits for its project's own port, which the closing
+# connections of the service before it can hold for a moment.
+HELD_PORT_SECONDS = 2.0
 LOCK_NAME = "serve.lock"
 LAYER_FILE = Path(__file__).resolve().parents[1] / "obsidian" / "compass-review" / "notes.js"
 WIDGETS_FILE = LAYER_FILE.with_name("widgets") / "index.js"
@@ -438,6 +477,32 @@ def write_info(compass_vault, info):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def ports_path():
+    """The record of the port each project on this machine keeps."""
+    return Path(os.environ.get("COMPASS_HOME", "").strip() or Path.home() / ".compass") / PORTS_NAME
+
+
+def read_reserved_ports():
+    """`{vault folder: port}` of the projects that keep a port, a project whose
+    `serve.json` is gone left out."""
+    body = reviewlib.read_json(ports_path()) or {}
+    return {vault: port for vault, port in body.items()
+            if type(port) is int and info_path(Path(vault)).is_file()}
+
+
+def reserve_port(compass_vault, port):
+    """Record that the project of `compass_vault` keeps `port`. A record that
+    cannot be written costs only the reservation."""
+    held = read_reserved_ports()
+    held[str(Path(compass_vault).resolve())] = port
+    target = ports_path()
+    draft = target.with_name(f"{PORTS_NAME}.{os.getpid()}.tmp")
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(json.dumps(held, indent=2), encoding="utf-8")
+        os.replace(draft, target)
 
 
 def mask_inert(text):
@@ -770,9 +835,14 @@ class Stream:
     def next_messages(self, page, body):
         """The host messages the notes `body` calls for (replies, tour, status, move proposals,
         in that order, so a done status finds its tour held), and note what is sent."""
-        with page.lock:
+        # A save that holds the page past this writes the notes file, which asks again.
+        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+            return []
+        try:
             ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
+        finally:
+            page.lock.release()
         notes = frame_notes(ids, body["notes"])
         out = []
         if holds_more(notes, [known, self.sent]):
@@ -794,60 +864,86 @@ class Stream:
         return out
 
 
-class Server(ThreadingHTTPServer):
-    """The listening server: never shares its port, serves each request on a
-    thread of its own."""
-
-    daemon_threads = True
-    allow_reuse_address = False
-    request_queue_size = 64
-
-    def __init__(self, address, handler, service):
-        self.service = service
-        super().__init__(address, handler)
-
-    def server_bind(self):
+def open_listener(port):
+    """A socket listening on `port` of 127.0.0.1 that shares it with no other
+    program; OSError when it is taken."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
         if sys.platform == "win32":
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         else:
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.socket.bind(self.server_address)
-        self.server_address = self.socket.getsockname()
-        self.server_name = HOST
-        self.server_port = self.server_address[1]
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((HOST, port))
+        listener.listen(socket.SOMAXCONN)
+    except OSError:
+        listener.close()
+        raise
+    return listener
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "CompassReview"
-    sys_version = ""
-    timeout = REQUEST_SECONDS
+class Body:
+    """The body bytes of a request. Reading past them raises TimeoutError when
+    the client stopped sending, and ends short when it closed."""
 
-    def log_message(self, format, *args):
-        """Requests are not logged."""
+    def __init__(self, data, timed_out):
+        self.data = data
+        self.timed_out = timed_out
 
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        super().end_headers()
+    def read(self, count):
+        if len(self.data) < count and self.timed_out:
+            raise TimeoutError
+        taken, self.data = self.data[:count], self.data[count:]
+        return taken
+
+
+def response_head(status, headers):
+    """The status line and headers of an answer. Every answer forbids storing it
+    and sending its address on."""
+    lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
+             f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
+             *(f"{name}: {value}" for name, value in headers),
+             "Cache-Control: no-store", "Referrer-Policy: no-referrer"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+
+class Reply:
+    """The answer written away from the loop, handed to its connection by
+    `send`."""
+
+    def __init__(self):
+        self.data = bytearray()
+        self.broken = False
+
+    def write(self, data):
+        self.data += data
+
+    def close(self):
+        self.broken = True
+
+    def send(self, connection):
+        if self.broken:
+            connection.close()
+        else:
+            connection.write(bytes(self.data))
+            connection.finish()
+
+
+class Handler:
+    """One request of `connection`, answered on the loop's thread unless it
+    is handled apart."""
+
+    def __init__(self, service, connection, request):
+        self.service = service
+        self.connection = connection
+        self.command = request.method
+        self.path = request.target
+        self.headers = request.headers
+        self.rfile = Body(request.body, request.timed_out)
 
     def answer(self, status, body, content_type="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def drain_body(self):
-        """Read a small declared body nobody wants, so closing the connection
-        does not reset it under the answer."""
-        if self.body_taken:
-            return
-        declared = (self.headers.get("Content-Length") or "").strip()
-        if re.fullmatch(r"[0-9]{1,5}", declared) and int(declared) <= DRAIN_LIMIT:
-            self.body_taken = True
-            with contextlib.suppress(OSError):
-                self.rfile.read(int(declared))
+        self.connection.write(response_head(status, [("Content-Type", content_type),
+                                                     ("Content-Length", len(data))]) + data)
 
     def read_body(self, limit):
         raw = self.headers.get("Content-Length")
@@ -858,7 +954,6 @@ class Handler(BaseHTTPRequestHandler):
         length = int(raw)
         if length > limit:
             raise Refusal(413, "the body is too large")
-        self.body_taken = True
         try:
             data = self.rfile.read(length)
         except TimeoutError:
@@ -868,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def check_host_and_origin(self, post):
-        port = self.server.service.port
+        port = self.service.port
         hosts = self.headers.get_all("Host") or []
         if len(hosts) != 1 or hosts[0].lower() not in (f"{HOST}:{port}", f"localhost:{port}"):
             raise Refusal(403, "this service answers its own address only")
@@ -877,34 +972,44 @@ class Handler(BaseHTTPRequestHandler):
             if len(origins) != 1 or origins[0].lower() not in (f"http://{HOST}:{port}", f"http://localhost:{port}"):
                 raise Refusal(403, "a post must come from this service's own page")
 
-    def handle_verb(self, verb):
-        self.body_taken = False
+    def handle(self):
         path = self.path.split("?", 1)[0]
-        service = self.server.service
-        with contextlib.nullcontext() if path.endswith(("/events", "/live")) else service.count_request():
-            self.answer_verb(verb)
+        if self.command == "POST" and path.startswith("/r/"):
+            return self.handle_apart()
+        held = path.endswith(("/events", "/live"))
+        with contextlib.nullcontext() if held else self.service.count_request():
+            self.answer_verb(self.command)
+
+    def handle_apart(self):
+        """Answer on a thread of its own: a post may wait its turn to write a
+        file, and the loop goes on serving meanwhile."""
+        connection, self.connection = self.connection, Reply()
+        connection.hold(None)
+        counted = self.service.count_request()
+        counted.__enter__()
+
+        def work():
+            try:
+                self.answer_verb(self.command)
+            finally:
+                connection.loop.call(self.connection.send, connection)
+                counted.__exit__(None, None, None)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def answer_verb(self, verb):
         try:
             self.dispatch(verb)
         except Refusal as refusal:
-            try:
-                if verb == "POST":
-                    self.drain_body()
-                self.answer(refusal.status, {"error": refusal.text})
-            except OSError:
-                self.close_connection = True
+            self.answer(refusal.status, {"error": refusal.text})
         except OSError:
-            self.close_connection = True
+            self.connection.close()
         except Exception:  # noqa: BLE001
-            try:
-                self.answer(500, {"error": "the service could not handle this request"})
-            except OSError:
-                self.close_connection = True
+            self.answer(500, {"error": "the service could not handle this request"})
 
     def dispatch(self, verb):
         self.check_host_and_origin(verb == "POST")
-        service = self.server.service
+        service = self.service
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if verb == "OPTIONS":
             raise Refusal(405, "no such method")
@@ -945,11 +1050,14 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(rest[1].encode("utf-8"), token_for(service.secret, review_id).encode("utf-8")):
             raise Refusal(403, "the token does not open this review")
         tail = rest[2] if len(rest) == 3 else ""
-        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("POST", "verdict"),
-                                ("POST", "open"), ("POST", "done"), ("POST", "close"), ("POST", "record")):
+        if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("GET", "waiting"),
+                                ("POST", "verdict"), ("POST", "open"), ("POST", "done"), ("POST", "close"),
+                                ("POST", "record")):
             raise Refusal(404, "not found")
         if tail == "live":
             return self.take_live(service, review_id)
+        if tail == "waiting":
+            return self.take_waiting(service, review_id)
         request_path, request = service.open_review(review_id, read_only=verb == "GET")
         if tail == "":
             return self.serve_bar(service, review_id, rest[1], request_path, request)
@@ -986,7 +1094,7 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def stop_service(self):
-        service = self.server.service
+        service = self.service
         self.read_secret_body(service)
         self.answer(200, {"stopping": True})
         threading.Thread(target=service.stop, daemon=True).start()
@@ -995,8 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
         review_id = self.read_secret_body(service).get("review")
         if not isinstance(review_id, str):
             raise Refusal(400, "the review is an id")
-        moved, here = service.arrive(review_id)
-        self.answer(200, {"moved": moved, "here": here})
+        ArrivalRequest(service, self.connection, service.begin_arrival(review_id)).open()
 
     def take_state_request(self, service):
         review_id = self.read_secret_body(service).get("review")
@@ -1004,37 +1111,28 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal(400, "the review is an id")
         self.answer(200, service.read_live_state(review_id))
 
-    def is_client_gone(self):
-        """Whether the browser closed the connection of the request being held."""
-        try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
-        except (OSError, ValueError):
-            return True
+    def take_waiting(self, service, review_id):
+        """The next reviews of the waiting list after the first `after`."""
+        after = parse_qs(urlsplit(self.path).query).get("after", [""])[0]
+        if not _LENGTH.fullmatch(after):
+            raise Refusal(400, "after is how many reviews the list holds")
+        service.catch_up()
+        found, total = service.index().read_waiting_page(review_id, int(after), web.WAITING_SHOWN)
+        self.answer(200, {"items": [[service.bar_address(rid), title] for rid, title in found if _ID.fullmatch(rid)],
+                          "count": total})
 
     def take_live(self, service, review_id):
-        """Hold the page's request open until a move is waiting for it, the
-        page goes, or `HOLD_SECONDS` pass; every tick tells the service the page
-        is there."""
+        """Hold the page's request open until there is news for it."""
         if not _ID.fullmatch(review_id):
             raise Refusal(404, "no such review")
-        found = parse_qs(urlsplit(self.path).query).get("page") or [""]
-        page_id = found[0]
+        query = parse_qs(urlsplit(self.path).query)
+        page_id = (query.get("page") or [""])[0]
         if not _PAGE.fullmatch(page_id):
             raise Refusal(400, "the page is 8 to 40 letters and digits")
-        until = time.monotonic() + HOLD_SECONDS
-        service.count_connection(1)
-        try:
-            while True:
-                if self.is_client_gone():
-                    self.close_connection = True
-                    return
-                move = service.beat(page_id, review_id)
-                if move is not None or service.halted.is_set() or time.monotonic() >= until:
-                    return self.answer(200, {"move": move})
-                service.halted.wait(LIVE_TICK_SECONDS)
-        finally:
-            service.count_connection(-1)
+        seen = (query.get("seen") or [""])[0]
+        mark = (query.get("at") or [""])[0]
+        LiveRequest(service, self.connection, page_id, review_id,
+                    int(seen) if _LENGTH.fullmatch(seen) else None, mark or None).open()
 
     def serve_page(self, service, review_id, index, request_path, request):
         located = reviewlib.locate(service.vault, request)
@@ -1075,6 +1173,14 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def serve_bar(self, service, review_id, token, request_path, request):
+        index = service.index()
+        service.catch_up()
+        # Taken before the review is read, so a change made while the bar is drawn reads as news.
+        seen, mark = index.version, service.bar_mark(review_id)
+        with index.reading(review_id):
+            self.draw_bar(service, review_id, token, request_path, request, {"seen": seen, "at": mark})
+
+    def draw_bar(self, service, review_id, token, request_path, request, push):
         located = reviewlib.locate(service.vault, request)
         if located is None:
             raise Refusal(404, "the review's documents cannot be placed")
@@ -1099,12 +1205,12 @@ class Handler(BaseHTTPRequestHandler):
             following = reviewlib.next_version(request_path, request)
             if following is not None and following["id"] is not None:
                 following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
-        waiting = [{"title": other["title"], "url": f"/r/{other['id']}/{token_for(service.secret, other['id'])}"}
-                   for other in reviewlib.list_waiting_reviews(service.vault, except_id=review_id)
-                   if _ID.fullmatch(other["id"])]
+        newest, total = service.index().read_waiting_page(review_id, 0, web.WAITING_SHOWN)
+        waiting = [{"title": title, "url": service.bar_address(other)}
+                   for other, title in newest if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
-                           waiting=waiting, read_only=read_only)
+                           waiting=waiting, push=push, waiting_count=total, read_only=read_only)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1424,54 +1530,230 @@ class Handler(BaseHTTPRequestHandler):
         located = reviewlib.locate(service.vault, request)
         document = Path(located[1][index][1]) if located is not None and _TOKEN.fullmatch(served) else None
         stream = Stream(page, document, served if document is not None else None)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        self.wfile.flush()
-        path = reviewlib.notes_path(request_path, index)
-        service.count_connection(1)
-        quiet_since = time.monotonic()
-        answer_sent = None
+        EventRequest(service, self.connection, review_id, index, request_path, page, stream).open()
+
+
+def build_json_answer(body):
+    """The bytes of a whole answer holding `body` as JSON."""
+    data = json.dumps(body).encode("utf-8")
+    return response_head(200, [("Content-Type", "application/json"), ("Content-Length", len(data))]) + data
+
+
+class Held:
+    """A request kept open. The service's hub calls `check` when the files of
+    its review change."""
+
+    def __init__(self, service, connection, review_id):
+        self.service = service
+        self.connection = connection
+        self.review_id = review_id
+        self.hub = service.httpd.hub
+        self.done = False
+
+    def keep(self, on_stop=None):
+        self.hub.add(self)
+        self.connection.hold(self.close, on_stop)
+
+    def close(self):
+        """Forget the request: its client went or its answer is sent."""
+        if not self.done:
+            self.done = True
+            self.hub.remove(self)
+
+    def finish(self):
+        self.close()
+        self.connection.finish()
+
+
+class EventRequest(Held):
+    """The event stream of one open page."""
+
+    def __init__(self, service, connection, review_id, index, request_path, page, stream):
+        super().__init__(service, connection, review_id)
+        self.index = index
+        self.request_path = request_path
+        self.page = page
+        self.stream = stream
+        self.answer_sent = None
+        self.watched = None
+
+    def open(self):
+        self.connection.write(response_head(200, [("Content-Type", "text/event-stream")]))
+        self.service.count_connection(1)
+        if self.stream.document is not None and self.hub.watch is not None:
+            folder = self.stream.document.parent
+            self.hub.watch.add(folder)
+            self.watched = (dirwatch.folder_key(folder), os.path.normcase(self.stream.document.name))
+        self.keep()
+        self.check()
+
+    def close(self):
+        if not self.done:
+            super().close()
+            self.service.count_connection(-1)
+
+    def send(self, message):
+        self.connection.write(b"data: " + json.dumps(message).encode("utf-8") + b"\n\n")
+
+    def check(self):
         try:
-            while not service.halted.is_set() and service.review_is_open(request_path):
-                text = read_text(path)
-                answer_now = answer_reading(request_path)
-                if answer_now is not None and answer_now != answer_sent:
-                    answer_sent = answer_now
-                    self.wfile.write(b"data: " + json.dumps({"type": "answer-state", "state": answer_now[0],
-                                                             "answers": answer_now[1]}).encode("utf-8") + b"\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                if stream.page_changed() and not reviewlib.compass_works(request_path):
-                    self.wfile.write(b'data: {"type": "page-changed"}\n\n')
-                    self.wfile.flush()
-                    return
-                body = parse_notes_text(text) if text is not None and text != stream.text else None
-                if body is not None:
-                    stream.text = text
-                    for message in stream.next_messages(page, body):
-                        self.wfile.write(b"data: " + json.dumps(message).encode("utf-8") + b"\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                if time.monotonic() - quiet_since >= KEEPALIVE_SECONDS:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                service.halted.wait(POLL_SECONDS)
-            if (not service.halted.is_set() and Path(request_path).exists()
-                    and reviewlib.has_ended(request_path)):
-                self.wfile.write(b'data: {"type": "finished"}\n\n')
-                self.wfile.flush()
+            with self.service.index().reading(self.review_id):
+                self._send_news()
         except Exception:  # noqa: BLE001
-            pass
-        finally:
-            service.count_connection(-1)
-            self.close_connection = True
+            self.finish()
+
+    def _send_news(self):
+        path = self.request_path
+        if not self.service.review_is_open(path):
+            if Path(path).exists() and reviewlib.has_ended(path):
+                self.send({"type": "finished"})
+            return self.finish()
+        stream = self.stream
+        text = read_text(reviewlib.notes_path(path, self.index))
+        answer_now = answer_reading(path)
+        if answer_now is not None and answer_now != self.answer_sent:
+            self.answer_sent = answer_now
+            self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
+        if stream.page_changed() and not reviewlib.compass_works(path):
+            self.send({"type": "page-changed"})
+            return self.finish()
+        body = parse_notes_text(text) if text is not None and text != stream.text else None
+        if body is not None:
+            stream.text = text
+            for message in stream.next_messages(self.page, body):
+                self.send(message)
 
 
-# `http.server` looks a method up by the request's verb, as `do_<VERB>`.
-for _verb in ("GET", "POST", "OPTIONS"):
-    setattr(Handler, f"do_{_verb}", lambda self, verb=_verb: self.handle_verb(verb))
+class LiveRequest(Held):
+    """The request a review bar keeps open for news."""
+
+    def __init__(self, service, connection, page_id, review_id, seen, mark):
+        super().__init__(service, connection, review_id)
+        self.page_id = page_id
+        self.seen = seen
+        self.mark = mark
+        self.timer = None
+
+    def open(self):
+        self.service.count_connection(1)
+        self.service.hold_page(self.page_id, self.review_id, 1)
+        self.keep(on_stop=lambda: self.send({"move": None}))
+        if HOLD_SECONDS is not None:
+            self.timer = self.connection.loop.after(HOLD_SECONDS, lambda: self.send({"move": None}))
+        self.check()
+
+    def close(self):
+        if not self.done:
+            super().close()
+            if self.timer is not None:
+                self.timer.cancel()
+            self.service.hold_page(self.page_id, self.review_id, -1)
+            self.service.count_connection(-1)
+
+    def send(self, body):
+        if not self.done:
+            self.connection.write(build_json_answer(body))
+            self.finish()
+
+    def check(self):
+        """Answer with what is new for this page, its own review included."""
+        self.check_others()
+        if not self.done and self.mark is not None:
+            mark = self.service.bar_mark(self.review_id)
+            if mark != self.mark:
+                self.send({"move": None, "changed": mark})
+
+    def check_others(self):
+        """Answer with a move or a change of the waiting list."""
+        if self.done:
+            return
+        move = self.service.beat(self.page_id, self.review_id)
+        if move is not None:
+            return self.send({"move": move})
+        if self.seen is not None:
+            news = self.service.waiting_news(self.review_id, self.seen)
+            if news is not None:
+                self.send({"move": None, "waiting": news})
+
+
+class ArrivalRequest(Held):
+    """`/arrive`: answered once the pages a new review was offered to have
+    shown up, or after `MOVE_WAIT_SECONDS`."""
+
+    def __init__(self, service, connection, arrival):
+        super().__init__(service, connection, arrival["review"])
+        self.arrival = arrival
+        self.timer = None
+
+    def open(self):
+        self.counted = self.service.count_request()
+        self.counted.__enter__()
+        self.keep(on_stop=self.answer)
+        self.timer = self.connection.loop.after(MOVE_WAIT_SECONDS, self.answer)
+        self.check()
+
+    def close(self):
+        if not self.done:
+            super().close()
+            if self.timer is not None:
+                self.timer.cancel()
+            self.service.end_arrival(self.arrival)
+            self.counted.__exit__(None, None, None)
+
+    def check(self):
+        if not self.done and self.service.step_arrival(self.arrival):
+            self.answer()
+
+    def answer(self):
+        if self.done:
+            return
+        moved, here = self.service.count_arrival(self.arrival)
+        data = json.dumps({"moved": moved, "here": here}).encode("utf-8")
+        self.connection.write(response_head(200, [("Content-Type", "application/json"),
+                                                  ("Content-Length", len(data))]) + data)
+        self.finish()
+
+
+class Hub:
+    """What a running service holds open: the requests by the review and page
+    file they wait on, the folder watch and the two timers."""
+
+    def __init__(self, loop):
+        self.loop = loop
+        self.watch = None
+        self.home = None
+        self.told_version = None
+        self.reviews = {}
+        self.pages = {}
+        self.live = set()
+        self.arrivals = set()
+        self.idle_timer = None
+        self.trim_timer = None
+        self.age_timer = None
+        self.age_due = None
+
+    def add(self, held):
+        self.reviews.setdefault(held.review_id, set()).add(held)
+        if isinstance(held, LiveRequest):
+            self.live.add(held)
+        elif isinstance(held, ArrivalRequest):
+            self.arrivals.add(held)
+        elif held.watched is not None:
+            self.pages.setdefault(held.watched, set()).add(held)
+
+    def remove(self, held):
+        for table, key in ((self.reviews, held.review_id), (self.pages, getattr(held, "watched", None))):
+            holders = table.get(key)
+            if holders is not None:
+                holders.discard(held)
+                if not holders:
+                    del table[key]
+        watched = getattr(held, "watched", None)
+        if (watched is not None and self.watch is not None and watched[0] != self.home
+                and not any(folder == watched[0] for folder, _ in self.pages)):
+            self.watch.remove(watched[0])
+        self.live.discard(held)
+        self.arrivals.discard(held)
 
 
 class Service:
@@ -1500,6 +1782,15 @@ class Service:
         self.requests = 0
         self.code_watch = None
         self.respawned = False
+        self.moved = threading.Condition()
+        self.moves = 0
+        self.index_held = None
+        self.pruned_at = 0.0
+        self.code_folders = None
+        self.trims = False
+        self.idle_posted = False
+        # Given the open reviews once, apart from the loop, when every review has been read.
+        self.on_ready = None
 
     @property
     def address(self):
@@ -1535,7 +1826,7 @@ class Service:
         with self.lock:
             tabs = sum(1 for viewer in self.viewers.values()
                        if viewer.get("review") == review_id and viewer["moving"] is None
-                       and now - viewer["beat"] <= LIVE_SECONDS)
+                       and self.is_live(viewer, now))
             pages = sum(1 for held, _ in self.pages if held == review_id)
         live = {"agent": "unknown", "connection": "connected" if tabs or pages else "unknown",
                 "page": "unknown", "tab": "owner" if tabs == 1 else "unknown"}
@@ -1575,16 +1866,101 @@ class Service:
         return {"saved": saved, "sends": sends, "seen_round": seen_round, "document": index,
                 "answer": answer, "answers": answers}, text, body
 
+    def index(self):
+        """The index of the project's reviews, watched from before its first
+        listing."""
+        with self.lock:
+            if self.index_held is None or self.index_held.vault != self.vault:
+                hub = self.httpd.hub if self.httpd is not None else None
+                if hub is not None and hub.watch is not None:
+                    hub.watch.add(reviewlib.review_dir(self.vault))
+                self.index_held = reviewindex.ReviewIndex(self.vault)
+            return self.index_held
+
+    def catch_up(self):
+        """Take in files the folder gained or lost that no notice has told of
+        yet, and have the requests that wait on them told."""
+        hub = self.httpd.hub if self.httpd is not None else None
+        if hub is not None and hub.watch is not None:
+            self.watch_reviews(hub)
+        if self.index().sync() and hub is not None:
+            self.httpd.call(self.tell_news)
+
+    def watch_reviews(self, hub):
+        """Watch the review folder. The folder of a page file is watched while
+        a page of it is open, so writes elsewhere in the vault wake nothing."""
+        hub.watch.add(reviewlib.review_dir(self.vault))
+
     def prune_pages(self):
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
-        directory = reviewlib.review_dir(self.vault)
+        self.catch_up()
+        index = self.index()
+        if not index.ready:
+            return
         with self.lock:
-            kept = list(self.pages)
-        for review_id, index in kept:
-            path = directory / f"{review_id}.request.json"
-            if not self.review_is_open(path):
-                with self.lock:
-                    self.pages.pop((review_id, index), None)
+            for key in [key for key in self.pages if key[0] not in index.open]:
+                del self.pages[key]
+
+    def bar_address(self, review_id):
+        return f"/r/{review_id}/{token_for(self.secret, review_id)}"
+
+    def bar_mark(self, review_id):
+        """A short digest of what the bar of `review_id` shows of its review."""
+        path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
+        with self.index().reading(review_id):
+            request = reviewlib.read_json(path)
+            if request is None:
+                return "gone"
+            ended = reviewlib.has_ended(path, request)
+            seen = [ended, reviewlib.current_verdicts(path, request), reviewlib.working_text(path)]
+            if ended:
+                seen.append(reviewlib.next_version(path, request))
+            else:
+                located = reviewlib.locate(self.vault, request)
+                seen += [reviewlib.compass_works(path),
+                         reviewlib.review_state(path, request, only=("answer",))["parts"]["answer"],
+                         None if located is None else
+                         reviewlib.open_questions(self.vault, path, request, range(len(located[1])))]
+        return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+    def waiting_news(self, review_id, seen):
+        """What a bar of `review_id` drawn with version `seen` of the waiting
+        list has to change, or None."""
+        change = self.find_waiting_change(seen, review_id)
+        if change is None:
+            return None
+        added, removed, reset, _ = change
+        index = self.index()
+        return {"seen": index.version, "reset": reset, "count": len(index.waiting) - (review_id in index.waiting),
+                "add": added, "remove": removed}
+
+    def find_waiting_change(self, seen, except_id=None):
+        """`(added [[bar address, title]], removed [bar address], reset, ids
+        named)` of the waiting list since version `seen`, or None when it stands.
+        With `reset`, `added` is the start of the whole list: so is a change of
+        more reviews than a bar shows. A review that leaves, or joins below the
+        newest, sends that start in `added` too, so a bar holds the newest in
+        their order."""
+        index = self.index()
+        if index.version == seen:
+            return None
+        since = index.waiting_since(seen)
+        reset = since is None or len(since[0]) > web.WAITING_SHOWN
+        if reset:
+            added, removed = index.read_waiting_page(except_id, 0, web.WAITING_SHOWN)[0], []
+        else:
+            added, removed = since
+        if not reset:
+            newest = index.read_waiting_page(except_id, 0, web.WAITING_SHOWN)[0]
+            joined = [pair for pair in added if pair[0] != except_id]
+            if removed or joined != newest[:len(joined)]:
+                added = newest + [pair for pair in joined if pair not in newest]
+        named = {rid for rid, _ in added} | set(removed)
+        added = [[self.bar_address(rid), title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
+        removed = [self.bar_address(rid) for rid in removed if rid != except_id]
+        if not (added or removed or reset):
+            return None
+        return added, removed, reset, named
 
     def replace_page(self, review_id, index, page):
         with self.lock:
@@ -1602,23 +1978,68 @@ class Service:
         for it meanwhile goes to the page that lands."""
         now = time.monotonic()
         with self.lock:
-            for key in [k for k, v in self.viewers.items() if now - v["beat"] > VIEWER_KEEP_SECONDS]:
-                del self.viewers[key]
+            if now - self.pruned_at > VIEWER_KEEP_SECONDS / 4:
+                self.pruned_at = now
+                for key in [k for k, v in self.viewers.items()
+                            if not v.get("open") and now - v["beat"] > VIEWER_KEEP_SECONDS]:
+                    del self.viewers[key]
             viewer = self.viewers.get(page_id)
+            landed = viewer is None or viewer["moving"] is not None
             if viewer is None:
-                viewer = self.viewers[page_id] = {"move": None, "moving": None}
+                viewer = self.viewers[page_id] = {"move": None, "moving": None, "open": 0}
                 viewer["move"] = self.settle_landing(page_id, review_id, now)
             viewer["moving"] = None
             viewer["review"] = review_id
             viewer["beat"] = now
             move = viewer["move"]
-            if move is None:
-                return None
-            viewer["move"] = None
-            viewer["moving"] = move[2]
-            viewer["review"] = move[2]
-            self.taken.add(move[1])
-            return move[0]
+            if move is not None:
+                viewer["move"] = None
+                viewer["moving"] = move[2]
+                viewer["review"] = move[2]
+                self.taken.add(move[1])
+        if move is not None or landed:
+            self.tell_moved()
+        return None if move is None else move[0]
+
+    def hold_page(self, page_id, review_id, change):
+        """Count a request the page holds open: a page with one is live however
+        long ago it asked."""
+        with self.lock:
+            viewer = self.viewers.get(page_id)
+            new = viewer is None
+            if new:
+                if change < 0:
+                    return
+                viewer = self.viewers[page_id] = {"move": None, "moving": None, "open": 0}
+                viewer["move"] = self.settle_landing(page_id, review_id, time.monotonic())
+                viewer["review"] = review_id
+            viewer["open"] = max(0, viewer.get("open", 0) + change)
+            viewer["beat"] = time.monotonic()
+        if new:
+            self.tell_moved()
+
+    @staticmethod
+    def is_live(viewer, now):
+        return bool(viewer.get("open")) or now - viewer["beat"] <= LIVE_SECONDS
+
+    def tell_moved(self):
+        """Release an arrival that waits for pages to take or land a move."""
+        with self.moved:
+            self.moves += 1
+            self.moved.notify_all()
+        if self.httpd is not None and self.httpd.hub.arrivals:
+            self.httpd.call(self.check_arrivals)
+
+    def check_arrivals(self):
+        for held in list(self.httpd.hub.arrivals):
+            held.check()
+
+    def offer_moves(self):
+        """Have every page that holds a request look for the move queued for it."""
+        for held in list(self.httpd.hub.live):
+            viewer = self.viewers.get(held.page_id)
+            if viewer is not None and viewer["move"] is not None:
+                held.check_others()
 
     def settle_landing(self, page_id, review_id, now):
         """Record that a page just loaded review `review_id`; the move queued for
@@ -1626,18 +2047,23 @@ class Service:
         page is dropped."""
         self.landings.append((now, review_id))
         for key, viewer in self.viewers.items():
-            if key != page_id and viewer["moving"] == review_id and now - viewer["beat"] <= LIVE_SECONDS:
+            if key != page_id and viewer["moving"] == review_id and self.is_live(viewer, now):
                 del self.viewers[key]
                 return viewer["move"]
         return None
 
-    def leaves_for(self, review_id, documents):
+    def leaves_for(self, review_id, documents, reading=False):
         """Whether a page showing review `review_id` moves to a review listing
-        `documents`: its review is closed or gone, or lists one of them."""
+        `documents`: its review is closed or gone, or lists one of them. A page
+        of a review that asks for an answer moves to a page to read (`reading`)
+        only once its review is over with no next version to come."""
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
-        if reviewlib.has_ended(path):
-            return True
+        ended = reviewlib.has_ended(path)
         request = reviewlib.read_json(path)
+        if reading and request is not None and not reviewlib.is_read_only(request):
+            return ended and reviewlib.next_version(path, request) is None
+        if ended:
+            return True
         return request is not None and bool(documents & set(reviewlib.request_files(request)))
 
     def count_arrived(self, started, review_id, picked):
@@ -1657,7 +2083,7 @@ class Service:
         now = time.monotonic()
         with self.lock:
             offered = {v["move"][1] for v in self.viewers.values()
-                       if v["move"] is not None and now - v["beat"] <= LIVE_SECONDS}
+                       if v["move"] is not None and self.is_live(v, now)}
             return [ticket for ticket in told.values()
                     if ticket in offered and ticket not in self.taken and ticket not in self.superseded]
 
@@ -1671,49 +2097,87 @@ class Service:
         vanishes, or does not poll within `MOVE_WAIT_SECONDS`, is not counted.
         `here` counts the live pages already showing the review or on their way
         to it."""
+        arrival = self.begin_arrival(review_id)
+        try:
+            while not self.halted.is_set():
+                seen = self.moves
+                left = arrival["deadline"] - time.monotonic()
+                if self.step_arrival(arrival) or left <= 0:
+                    break
+                with self.moved:
+                    self.moved.wait_for(lambda: self.moves != seen or self.halted.is_set(), left)
+            return self.count_arrival(arrival)
+        finally:
+            self.end_arrival(arrival)
+
+    def begin_arrival(self, review_id):
+        """Queue the move to review `review_id` for the live pages it is for and
+        offer it to those holding a request."""
         request_path, request = self.open_review(review_id)
-        address = f"/r/{review_id}/{token_for(self.secret, review_id)}"
+        address = self.bar_address(review_id)
         documents = set(reviewlib.request_files(request))
+        reading = reviewlib.is_read_only(request)
         here, told = 0, {}
         started = time.monotonic()
-        deadline = started + MOVE_WAIT_SECONDS
-        try:
-            with self.lock:
-                for page_id, viewer in self.viewers.items():
-                    if started - viewer["beat"] > LIVE_SECONDS:
-                        continue
-                    if viewer["moving"] == review_id or (viewer["moving"] is None and viewer["review"] == review_id):
-                        here += 1
-                        continue
-                    if viewer["move"] is not None and viewer["moving"] is None:
-                        continue
-                    if self.leaves_for(viewer["review"], documents):
-                        if viewer["move"] is not None:
-                            self.superseded.add(viewer["move"][1])
-                        ticket = next(self.tickets)
-                        viewer["move"] = (address, ticket, review_id)
-                        told[page_id] = ticket
-            while self.collect_waiting(told) and time.monotonic() < deadline and not self.halted.is_set():
-                self.halted.wait(0.05)
-            with self.lock:
-                picked = [(page_id, ticket) for page_id, ticket in told.items()
-                          if ticket in self.taken or ticket in self.superseded]
-            while (picked and self.count_arrived(started, review_id, picked) < len(picked)
-                   and time.monotonic() < deadline and not self.halted.is_set()):
-                self.halted.wait(0.05)
-            return min(len(picked), self.count_arrived(started, review_id, picked)) if picked else 0, here
-        finally:
-            with self.lock:
-                self.taken.difference_update(told.values())
-                self.superseded.difference_update(told.values())
-                for page_id, ticket in told.items():
-                    viewer = self.viewers.get(page_id)
-                    if viewer is not None and viewer["move"] is not None and viewer["move"][1] == ticket:
-                        viewer["move"] = None
+        with self.lock:
+            for page_id, viewer in self.viewers.items():
+                if not self.is_live(viewer, started):
+                    continue
+                if viewer["moving"] == review_id or (viewer["moving"] is None and viewer["review"] == review_id):
+                    here += 1
+                    continue
+                if viewer["move"] is not None and viewer["moving"] is None:
+                    continue
+                if self.leaves_for(viewer["review"], documents, reading):
+                    if viewer["move"] is not None:
+                        self.superseded.add(viewer["move"][1])
+                    ticket = next(self.tickets)
+                    viewer["move"] = (address, ticket, review_id)
+                    told[page_id] = ticket
+        if told and self.httpd is not None:
+            if self.httpd.is_own_thread():
+                self.offer_moves()
+            else:
+                self.httpd.call(self.offer_moves)
+        return {"review": review_id, "told": told, "here": here, "started": started,
+                "deadline": started + MOVE_WAIT_SECONDS}
+
+    def step_arrival(self, arrival):
+        """Whether every page given the move has taken it and shown up, so there
+        is nothing more to wait for."""
+        told = arrival["told"]
+        if self.collect_waiting(told):
+            return False
+        with self.lock:
+            picked = [(page_id, ticket) for page_id, ticket in told.items()
+                      if ticket in self.taken or ticket in self.superseded]
+        return not picked or self.count_arrived(arrival["started"], arrival["review"], picked) >= len(picked)
+
+    def count_arrival(self, arrival):
+        with self.lock:
+            picked = [(page_id, ticket) for page_id, ticket in arrival["told"].items()
+                      if ticket in self.taken or ticket in self.superseded]
+        found = self.count_arrived(arrival["started"], arrival["review"], picked) if picked else 0
+        return min(len(picked), found), arrival["here"]
+
+    def end_arrival(self, arrival):
+        told = arrival["told"]
+        with self.lock:
+            self.taken.difference_update(told.values())
+            self.superseded.difference_update(told.values())
+            for page_id, ticket in told.items():
+                viewer = self.viewers.get(page_id)
+                if viewer is not None and viewer["move"] is not None and viewer["move"][1] == ticket:
+                    viewer["move"] = None
 
     def count_connection(self, change):
         with self.lock:
             self.connections += change
+            post = self.httpd is not None and not self.idle_posted
+            if post:
+                self.idle_posted = True
+        if post:
+            self.httpd.call(self.arm_idle)
 
     @contextlib.contextmanager
     def count_request(self):
@@ -1731,31 +2195,86 @@ class Service:
     def watch_code(self, paths, interval=CODE_TICK_SECONDS, restart=None, baseline=None):
         """Start a thread that calls `restart` (by default `respawn`) once the
         contents of `paths` differ from `baseline` (what they are now when not
-        given), at a moment when no ordinary request is in flight. A Python
-        file that does not compile restarts nothing, and is looked at again
-        after its next change."""
+        given), at a moment when no ordinary request is in flight. The thread
+        sleeps until a folder of `paths` changes, and the contents are read only
+        when a size or a time differs from the last read. A Python file that
+        does not compile restarts nothing, and is looked at again after its next
+        change. `interval` is the pause before a restart held back by a request
+        in flight is tried again."""
         restart = restart or self.respawn
         if baseline is None:
             baseline = read_code_signature(paths)
+        folders = self.code_folders = dirwatch.FolderWatch()
+        parents = sorted({dirwatch.folder_key(Path(path).resolve().parent) for path in paths})
+        files = {(dirwatch.folder_key(Path(path).resolve().parent), os.path.normcase(Path(path).name))
+                 for path in paths}
+        # A folder of code inside another is covered by the other's tree, so an update can replace it.
+        # Writes beside these folders wake nothing.
+        tops = [folder for folder in parents
+                if not any(folder.startswith(other + os.sep) for other in parents)]
+
+        # The entry of each of those in the folder above it, watched alone, tells of one removed
+        # and made again.
+        entries = {(dirwatch.folder_key(Path(folder).parent), os.path.normcase(Path(folder).name)):
+                   next(top for top in tops if folder == top or folder.startswith(top + os.sep))
+                   for folder in parents}
+
+        def watch_folders():
+            for folder in tops:
+                folders.add(os.path.dirname(folder))
+            for folder in tops:
+                folders.add(folder, tree=True)
+            for folder in parents:
+                folders.add(folder)
+
+        def is_code(changes):
+            found = False
+            for folder, name in changes:
+                entry = None if name is None else (folder, os.path.normcase(name))
+                if entry in entries:
+                    top = entries[entry]
+                    for held in parents:
+                        if held == top or held.startswith(top + os.sep):
+                            folders.remove(held)
+                found = found or entry is None or entry in entries or entry in files
+            return found
+
+        watch_folders()
+        read = None
+
+        def look():
+            """Restart when the code differs; True while a request holds it back."""
+            nonlocal baseline, read
+            stamp = read_code_stamp(paths)
+            if stamp == read:
+                return False
+            signature = read_code_signature(paths)
+            if signature == baseline:
+                read = stamp
+                return False
+            if not check_syntax(paths):
+                baseline, read = signature, stamp
+                return False
+            with self.lock:
+                idle = self.requests == 0
+            if not idle:
+                return True
+            try:
+                restart()
+            except Exception as error:  # noqa: BLE001
+                sys.stderr.write(f"compass review: the service could not restart on its new code ({error})\n")
+            baseline, read = signature, stamp
+            return False
 
         def watch():
-            nonlocal baseline
-            while not self.halted.wait(interval):
-                signature = read_code_signature(paths)
-                if signature == baseline:
-                    continue
-                if not check_syntax(paths):
-                    baseline = signature
-                    continue
-                with self.lock:
-                    idle = self.requests == 0
-                if not idle:
-                    continue
-                try:
-                    restart()
-                except Exception as error:  # noqa: BLE001
-                    sys.stderr.write(f"compass review: the service could not restart on its new code ({error})\n")
-                baseline = signature
+            held = look()
+            while not self.halted.is_set():
+                changes = folders.wait(interval if held else None)
+                if folders.closed or self.halted.is_set():
+                    break
+                if held or is_code(changes):
+                    watch_folders()
+                    held = look()
 
         self.code_watch = threading.Thread(target=watch, daemon=True)
         self.code_watch.start()
@@ -1781,27 +2300,54 @@ class Service:
                       cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
 
     def bind(self):
-        """Take the first free port from `port` upward and write `serve.json`."""
+        """Take the project's port (see the module's words on ports) and write
+        `serve.json`."""
         with self.lock:
             if self.httpd is not None:
                 return
-            last = None
             first = self.port
-            for candidate in range(first, min(first + PORT_TRIES, 65536)):
+            own, others = None, set()
+            held = read_info(self.vault)
+            if first == default_port() or (held is not None and first == held["port"]):
+                own = held["port"] if held else None
+                mine = str(self.vault.resolve())
+                others = {port for vault, port in read_reserved_ports().items() if vault != mine}
+            listener, last = self.take_held_port(own)
+            searched = range(first, min(first + PORT_TRIES, 65536))
+            for candidate in searched if listener is None else ():
+                if candidate in others:
+                    continue
                 try:
-                    self.httpd = Server((HOST, candidate), Handler, self)
+                    listener = open_listener(candidate)
+                    break
                 except OSError as error:
                     last = error
-                    continue
-                self.port = self.httpd.server_address[1]
-                try:
-                    write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
-                except OSError:
-                    self.httpd.server_close()
-                    self.httpd = None
-                    raise
-                return
-            raise OSError(f"no free port from {first} upward ({last})")
+            if listener is None:
+                raise OSError(f"no free port from {first} upward ({last})")
+            self.port = listener.getsockname()[1]
+            try:
+                write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
+            except OSError:
+                listener.close()
+                raise
+            reserve_port(self.vault, self.port)
+            self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY)
+            self.httpd.hub = Hub(self.httpd)
+
+    def take_held_port(self, port):
+        """`(socket, error)`: a socket listening on `port`, tried for
+        `HELD_PORT_SECONDS`, or None with the last refusal; both None with no
+        port to take."""
+        if port is None:
+            return None, None
+        deadline = time.monotonic() + HELD_PORT_SECONDS
+        while True:
+            try:
+                return open_listener(port), None
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    return None, error
+                time.sleep(0.2)
 
     def start(self):
         """Bind and serve on background threads; returns once listening."""
@@ -1824,14 +2370,204 @@ class Service:
             if self.begun:
                 return
             self.begun = True
-        threading.Thread(target=self.watch_idle, daemon=True).start()
+        hub = self.httpd.hub
+        hub.watch = dirwatch.FolderWatch()
+        hub.home = dirwatch.folder_key(reviewlib.review_dir(self.vault))
+        self.watch_reviews(hub)
+        self.index_held = reviewindex.ReviewIndex(self.vault, lazy=True)
+        hub.told_version = self.index_held.version
+        threading.Thread(target=self.watch_files, args=(hub,), daemon=True).start()
+        self.httpd.call(self.build_index)
+
+    def build_index(self):
+        """Read the reviews in slices between the requests the loop serves."""
+        if self.index().step(BUILD_SECONDS):
+            self.tell_news()
+            self.schedule()
+            if self.on_ready is not None:
+                index = self.index()
+                named = (name_review(index.requests[rid]) for rid in sorted(index.open))
+                # Printed apart from the loop: a pipe no one reads would stall it.
+                threading.Thread(target=self.on_ready, args=([one for one in named if one],), daemon=True).start()
+        else:
+            self.tell_news()
+            self.httpd.after(0, self.build_index)
+
+    def watch_files(self, hub):
+        """Sleep until watched files change and hand their names to the loop."""
+        while not hub.watch.closed:
+            changes = hub.watch.wait(None)
+            if not changes:
+                continue
+            limit = time.monotonic() + SETTLE_LIMIT_SECONDS
+            while time.monotonic() < limit:
+                more = hub.watch.wait(SETTLE_SECONDS)
+                if not more:
+                    break
+                changes += more
+            hub.loop.call(self.on_files, changes)
+
+    def on_request(self, connection, request):
+        Handler(self, connection, request).handle()
+
+    def on_refuse(self, connection, status):
+        data = json.dumps({"error": "the request cannot be read"}).encode("utf-8")
+        connection.write(response_head(status, [("Content-Type", "application/json"),
+                                                ("Content-Length", len(data))]) + data)
+
+    def on_files(self, changes):
+        """Send what the changed files mean to the requests waiting on them."""
+        index = self.index()
+        hub = self.httpd.hub
+        home = dirwatch.folder_key(index.directory)
+        names, pages, rescan = set(), set(), False
+        for folder, name in changes:
+            if folder is None or (folder == home and name is None):
+                rescan = True
+            elif folder == home:
+                names.add(name)
+            else:
+                pages.add((folder, None if name is None else os.path.normcase(name)))
+        if names:
+            index.update(names)
+        if rescan:
+            self.watch_reviews(hub)
+            index.synced = None
+            index.sync()
+            pages |= {(folder, None) for folder, _ in hub.pages}
+        for folder in {folder for folder, name in pages if name is None}:
+            self.rewatch(folder)
+        self.tell_news(pages, set(hub.reviews) if rescan else set())
+
+    def rewatch(self, folder, told=False):
+        """Watch the folder of an open page again after it was removed, trying
+        every second until it is made again; with `told` its pages then look."""
+        hub = self.httpd.hub
+        if not any(held == folder for held, _ in hub.pages):
+            return
+        if not hub.watch.add(folder):
+            self.httpd.after(REWATCH_SECONDS, partial(self.rewatch, folder, True))
+        elif told:
+            self.tell_news({(folder, None)})
+
+    def tell_news(self, pages=(), also=()):
+        """Have every request that waits on a review judged since the last
+        call, on one of the page files `pages` or on the waiting list look."""
+        index = self.index()
+        hub = self.httpd.hub
+        judged = index.take() | set(also)
+        waiting_changed = index.version != hub.told_version
+        hub.told_version = index.version
+        if not (judged or pages or waiting_changed):
+            return
+        told = set()
+        for review_id in judged:
+            told |= hub.reviews.get(review_id, set())
+        for folder, name in pages:
+            if name is not None:
+                told |= hub.pages.get((folder, name), set())
+                continue
+            for key, holders in hub.pages.items():
+                if key[0] == folder:
+                    told |= holders
+        for held in told:
+            held.check()
+        if waiting_changed:
+            self.tell_waiting(hub.live - told)
+        with self.lock:
+            gone = judged - index.open if index.ready else set()
+            for key in [key for key in self.pages if key[0] in gone]:
+                del self.pages[key]
+        self.schedule()
+
+    def tell_waiting(self, requests):
+        """Tell every bar of `requests` what the waiting list gained and lost.
+        Bars that saw the same version get the same bytes, built once, and every
+        one is written before any connection is closed."""
+        since, frames, written = {}, {}, []
+        index = self.index()
+        for held in list(requests):
+            viewer = self.viewers.get(held.page_id)
+            if held.seen is None or (viewer is not None and viewer["move"] is not None):
+                held.check_others()
+                continue
+            if held.seen not in since:
+                since[held.seen] = self.find_waiting_change(held.seen)
+            change = since[held.seen]
+            if change is None:
+                continue
+            added, removed, reset, mentioned = change
+            if held.review_id in mentioned:
+                held.check_others()
+                continue
+            key = held.seen, held.review_id in index.waiting
+            if key not in frames:
+                frames[key] = build_json_answer({"move": None, "waiting": {
+                    "seen": index.version, "reset": reset, "count": len(index.waiting) - key[1],
+                    "add": added, "remove": removed}})
+            held.connection.write(frames[key])
+            written.append(held)
+        for held in written:
+            held.finish()
+
+    def schedule(self):
+        """Set the timer of the next review that ends by age, and the idle one."""
+        hub = self.httpd.hub
+        index = self.index()
+        due = min(index.ends.values(), default=None)
+        if due != hub.age_due:
+            if hub.age_timer is not None:
+                hub.age_timer.cancel()
+            hub.age_due = due
+            hub.age_timer = None if due is None else self.httpd.after(max(0, due - time.time()) + 0.01, self.age)
+        self.arm_idle()
+
+    def age(self):
+        index = self.index()
+        hub = self.httpd.hub
+        hub.age_due = None
+        hub.age_timer = None
+        index.refresh([rid for rid, end in index.ends.items() if end <= time.time()])
+        self.tell_news()
+
+    def arm_idle(self):
+        """Run the idle timer while, and only while, no page is connected and no
+        review is open; a service with no page connected also gives its unused
+        memory back, once."""
+        self.idle_posted = False
+        if self.stopped:
+            return
+        hub = self.httpd.hub
+        if not self.index().ready:
+            return
+        if self.trims and not self.connections and hub.trim_timer is None:
+            hub.trim_timer = self.httpd.after(TRIM_SECONDS, self.trim)
+        if self.idle_seconds is None:
+            return
+        if self.is_busy():
+            if hub.idle_timer is not None:
+                hub.idle_timer.cancel()
+                hub.idle_timer = None
+        elif hub.idle_timer is None:
+            hub.idle_timer = self.httpd.after(self.idle_seconds, self.idle_out)
+
+    def trim(self):
+        self.httpd.hub.trim_timer = None
+        dirwatch.give_back_memory()
+
+    def idle_out(self):
+        self.httpd.hub.idle_timer = None
+        if self.is_busy():
+            return
+        threading.Thread(target=self.stop, daemon=True).start()
 
     def loop(self):
+        """Serve, asleep in the poll between events, until stopped."""
         with self.lock:
             if self.stopped:
                 return
             self.entered = True
-        self.httpd.serve_forever(poll_interval=0.1)
+        self.httpd.run()
 
     def stop(self):
         with self.lock:
@@ -1841,10 +2577,18 @@ class Service:
             entered = self.entered
             httpd = self.httpd
         self.halted.set()
+        with self.moved:
+            self.moved.notify_all()
+        if self.code_folders is not None:
+            self.code_folders.close()
         if httpd is not None:
-            if entered:
-                httpd.shutdown()
-            httpd.server_close()
+            if httpd.hub.watch is not None:
+                httpd.hub.watch.close()
+            httpd.stop()
+            if not entered:
+                httpd.close()
+            elif not httpd.is_own_thread():
+                httpd.ended.wait(STOP_SECONDS)
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(5)
 
@@ -1853,34 +2597,20 @@ class Service:
         with self.lock:
             if self.connections > 0:
                 return True
-        directory = reviewlib.review_dir(self.vault)
-        try:
-            requests = list(directory.glob("*.request.json"))
-        except OSError:
-            return False
-        return any(not reviewlib.has_ended(path) for path in requests)
-
-    def watch_idle(self):
-        """Stop once, for `idle_seconds`, nothing has been open or connected."""
-        if self.idle_seconds is None:
-            return
-        busy_at = time.monotonic()
-        while not self.halted.wait(min(IDLE_TICK_SECONDS, max(self.idle_seconds / 4, 0.05))):
-            self.prune_pages()
-            if self.is_busy():
-                busy_at = time.monotonic()
-            elif time.monotonic() - busy_at >= self.idle_seconds:
-                self.stop()
-                return
+        self.catch_up()
+        index = self.index()
+        index.finish()
+        return bool(index.open)
 
 
 def list_code_files():
     """The files a running service is stale without: this module, the review
-    library, the launch guard, the process helper, the review surfaces it
-    imports and the four layer files."""
+    library, the loop, the index, the folder watch, the launch guard, the
+    process helper, the review surfaces it imports and the four layer files."""
     here = Path(__file__).resolve()
     surfaces = [Path(module.__file__).resolve() for module in (web, obsidian, vscode)]
-    return [here, here.with_name("reviewlib.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
+    return [here, here.with_name("reviewlib.py"), here.with_name("reviewloop.py"), here.with_name("reviewindex.py"),
+            here.with_name("dirwatch.py"), here.with_name("launchguard.py"), here.with_name("proctree.py"),
             *surfaces, MACHINE_FILE, LAYER_FILE, WIDGETS_FILE, CHARACTER_FILE]
 
 
@@ -1897,6 +2627,19 @@ def read_code_signature(paths):
         digest.update(b"-" if data is None else b"+%d:" % len(data))
         digest.update(data or b"")
     return digest.hexdigest()
+
+
+def read_code_stamp(paths):
+    """The size and time of each of `paths`, None for one that is not there."""
+    found = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            found.append(None)
+        else:
+            found.append((stat.st_size, stat.st_mtime_ns))
+    return found
 
 
 def imports_cleanly():
@@ -1972,6 +2715,8 @@ def hold_start_lock(compass_vault):
 
 def probe_service(info):
     """Whether the service `info` names answers and proves it holds the secret."""
+    import http.client
+
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
     try:
         connection.request("GET", "/ping")
@@ -2002,23 +2747,31 @@ def find_running(compass_vault):
     return info if info is not None and probe_service(info) else None
 
 
+def name_review(request):
+    """`(review id, title)` of a request, or None when it carries no usable
+    id; a review with no title is named by its first document. A title is one
+    line with no double quote."""
+    review_id = request.get("id")
+    if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
+        return None
+    title = request.get("title")
+    if not isinstance(title, str) or not title.strip():
+        files = reviewlib.request_files(request)
+        title = files[0] if files else review_id
+    return review_id, " ".join(title.replace('"', "'").split())
+
+
 def list_open_reviews(compass_vault):
-    """`(review id, title)` for each open review of the vault; a review with no
-    title is named by its first document. A title is one line with no double quote."""
+    """`name_review` of each open review of the vault."""
     directory = reviewlib.review_dir(compass_vault)
     found = []
     for path in sorted(directory.glob("*.request.json")):
         request = reviewlib.read_json(path)
         if request is None or reviewlib.has_ended(path, request):
             continue
-        review_id = request.get("id")
-        if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
-            continue
-        title = request.get("title")
-        if not isinstance(title, str) or not title.strip():
-            files = reviewlib.request_files(request)
-            title = files[0] if files else review_id
-        found.append((review_id, " ".join(title.replace('"', "'").split())))
+        named = name_review(request)
+        if named is not None:
+            found.append(named)
     return found
 
 
@@ -2026,7 +2779,12 @@ def announce(compass_vault, info):
     """Print the service's address and, for each open review, its id, title and
     the address of its review bar: the address a human opens."""
     print(f"http://{HOST}:{info['port']}", flush=True)
-    for review_id, title in list_open_reviews(compass_vault):
+    print_reviews(list_open_reviews(compass_vault), info)
+
+
+def print_reviews(reviews, info):
+    """Print the line of each of `reviews`, `(review id, title)`."""
+    for review_id, title in reviews:
         print(f'{review_id} "{title}": http://{HOST}:{info["port"]}/r/{review_id}/{token_for(info["secret"], review_id)}',
               flush=True)
 
@@ -2046,7 +2804,10 @@ def run_foreground(compass_vault, port):
     if running is not None:
         announce(compass_vault, running)
         return 0
-    announce(compass_vault, {"port": service.port, "secret": service.secret})
+    info = {"port": service.port, "secret": service.secret}
+    print(f"http://{HOST}:{service.port}", flush=True)
+    service.on_ready = lambda reviews: print_reviews(reviews, info)
+    service.trims = True
     service.watch_code(list_code_files(), baseline=LOADED_SIGNATURE)
     try:
         service.serve_forever()
@@ -2199,6 +2960,8 @@ def arrive(info, review_id):
     """How many live pages of the service `info` names took the address of the
     open review `review_id` or already show it; 0 when none did or the service
     does not answer."""
+    import http.client
+
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=MOVE_WAIT_SECONDS + PROBE_SECONDS)
     try:
         connection.request("POST", "/arrive", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
@@ -2218,6 +2981,8 @@ def request_state(info, review_id):
     """The answer of the service `info` names to a state request for review
     `review_id`, `{"review", "live", "tabs", "pages"}`, or None when the service
     does not answer or refuses."""
+    import http.client
+
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
     try:
         connection.request("POST", "/state", body=json.dumps({"secret": info["secret"], "review": review_id}).encode("utf-8"),
@@ -2238,6 +3003,8 @@ def stop_running(compass_vault):
     if info is None or not probe_service(info):
         print("no review service is running")
         return 0
+    import http.client
+
     connection = http.client.HTTPConnection(HOST, info["port"], timeout=PROBE_SECONDS)
     try:
         connection.request("POST", "/stop", body=json.dumps({"secret": info["secret"]}).encode("utf-8"),

@@ -85,6 +85,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "plugin" / "cli"))
+import tmplib  # noqa: E402
+
 REALBUGS_DIR = Path(__file__).resolve().parents[1]
 if str(REALBUGS_DIR) not in sys.path:
     sys.path.insert(0, str(REALBUGS_DIR))
@@ -173,7 +176,12 @@ def scratch():
     try:
         yield path
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        gone = tmplib.remove_tree(path)
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+        assert gone, "scratch folder left behind: %s" % path
 
 
 def git(cwd, *args):

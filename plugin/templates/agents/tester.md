@@ -127,6 +127,10 @@ Pre-build | Post-build
 - Not covered: [what's missing, why]
 ```
 
+## Temp folder
+
+Tests and scratch files go in the project temp folder, `.compass-test-runs/<project>/` beside the project. Run each test command as `compass with-tmp -- <command>`: it makes a run folder there, points TEMP at it for the command and removes it.
+
 ## Failure modes worth naming
 
 - Reading or guessing at implementation code in pre-build mode - the station only works if the implementation genuinely does not exist yet from your perspective.

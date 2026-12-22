@@ -15,6 +15,7 @@ replace.
 
 import importlib
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -307,7 +308,12 @@ def test_the_whole_input_holds_every_plan_line_and_names_no_slide_lines():
     for number, text in enumerate(folder_set["plan"], start=1):
         if text.strip():
             assert "%d: %s" % (number, text) in prompt
-    assert "Plan lines this slide cites" not in prompt
+    notes = run_checks.build_notes_prompt(folder_set).splitlines()
+    slide_labels = {notes[i + 1] for i, line in enumerate(notes[:-1]) if re.fullmatch(r"SLIDE \d+", line)}
+    assert slide_labels
+    whole = prompt.splitlines()
+    assert not [line for line in whole if re.fullmatch(r"SLIDE \d+", line)]
+    assert not slide_labels & set(whole)
     assert prompt.count("\nS") >= 29
 
 

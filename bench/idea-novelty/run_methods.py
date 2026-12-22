@@ -17,12 +17,15 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 
 from build_set import review_keys
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "plugin" / "cli"))
+
+import tmplib  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TMP_DIR = REPO_ROOT / ".compass" / "tmp" / "idea-novelty"
@@ -402,37 +405,37 @@ def make_ask(family):
     if executable is None:
         raise RuntimeError(f"{command[0]} is not on PATH")
     command[0] = executable
-    workdir = tempfile.TemporaryDirectory(prefix="idea-novelty-")
 
     def ask(prompt):
-        done = subprocess.run(
-            command,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=ASK_TIMEOUT_SECONDS,
-            cwd=workdir.name,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if done.returncode != 0:
-            raise RuntimeError(
-                f"{family} exited {done.returncode}: {done.stderr[:200]}"
+        with tmplib.scratch_folder("idea-novelty-") as workdir:
+            done = subprocess.run(
+                command,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=ASK_TIMEOUT_SECONDS,
+                cwd=workdir,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        if family == "claude":
-            data = json.loads(done.stdout)
-            usage = data.get("usage", {})
-            tokens = sum(
-                usage.get(key, 0)
-                for key in (
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                    "output_tokens",
+            if done.returncode != 0:
+                raise RuntimeError(
+                    f"{family} exited {done.returncode}: {done.stderr[:200]}"
                 )
-            )
-            return {"text": data.get("result", ""), "tokens": tokens}
-        return {"text": done.stdout, "tokens": _estimate_tokens(prompt, done.stdout)}
+            if family == "claude":
+                data = json.loads(done.stdout)
+                usage = data.get("usage", {})
+                tokens = sum(
+                    usage.get(key, 0)
+                    for key in (
+                        "input_tokens",
+                        "cache_creation_input_tokens",
+                        "cache_read_input_tokens",
+                        "output_tokens",
+                    )
+                )
+                return {"text": data.get("result", ""), "tokens": tokens}
+            return {"text": done.stdout, "tokens": _estimate_tokens(prompt, done.stdout)}
 
     return ask
 

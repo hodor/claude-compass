@@ -25,7 +25,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import driftlib  # noqa: E402
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 from commands import drift, validate  # noqa: E402
 
 DRIFT_DIR = ".compass/archive/drift"
@@ -66,7 +66,7 @@ def commit(repo, message):
 
 def new_repo(case):
     repo = Path(tempfile.mkdtemp())
-    case.addCleanup(shutil.rmtree, repo, True)
+    case.addCleanup(tmplib.remove_tree, repo)
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.invalid")

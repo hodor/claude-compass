@@ -62,7 +62,12 @@ answer to that request, the address of a review that opened for the same
 documents or after the page's review closed, and the page moves there with
 `location.replace`, so one tab follows the human from review to review. A page
 holding unsaved "Edit here" text stays and shows "A new review is waiting" with
-a link.
+a link. The same request carries the news of the bar: the page reads its bar
+once when its review changed, and patches the list of other reviews waiting on
+the human from the difference the answer holds. Nothing in the page repeats on a
+timer while the request is up. A hidden tab reads nothing until its return; the
+request stays open while hidden, so a tab in the background still moves to the
+next review and counts the reviews waiting in its title.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
@@ -124,7 +129,9 @@ CLOSE_LABEL = "Close"
 CLOSE_HINT = "Closes this page. Nothing is answered."
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
-WAITING_POLL_MS = 5000
+# The reviews of the waiting list a bar shows before it is asked for more.
+WAITING_SHOWN = 20
+WAITING_MORE = "Show more"
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
@@ -683,6 +690,110 @@ PREVIEW_SCRIPT = r"""
   });
 """
 
+WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you");
+  // A bar that carries the mark of its review (`data-at`) hears of every change from its `live`
+  // request, so it looks on no timer.
+  function pushed() {
+    return Boolean(waitingList && waitingList.getAttribute && waitingList.getAttribute("data-at"));
+  }
+  // The list of other reviews waiting on the human and the tab title's count come from each new
+  // copy of the bar.
+  function showWaiting(text) {
+    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
+    if (!found || !waitingList) return;
+    // A pushed bar keeps its list, with what it was asked to show, by difference.
+    if (!pushed()) {
+      waitingList.innerHTML = found[2];
+      waitingList.setAttribute("data-count", found[1]);
+      waitingList.hidden = found[1] === "0";
+      bindMore();
+    }
+    var title = /<title>([\s\S]*?)<\/title>/.exec(text);
+    if (title) document.title = unescapeText(title[1]);
+  }
+  // The list holds the newest of the reviews waiting: `__WAITING_SHOWN__`, or as many as the
+  // human has asked to see (`asked`).
+  var asked = 0;
+  function waitingItems() {
+    var list = waitingList.getElementsByTagName("ul")[0];
+    if (!list) {
+      waitingList.appendChild(document.createElement("p"));
+      list = document.createElement("ul");
+      waitingList.appendChild(list);
+    }
+    return list;
+  }
+  function dropWaiting(list, address) {
+    var links = list.getElementsByTagName("a");
+    for (var k = links.length - 1; k >= 0; k--) {
+      if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
+    }
+  }
+  function waitingItem(entry) {
+    var item = document.createElement("li");
+    var link = document.createElement("a");
+    link.setAttribute("href", entry[0]);
+    link.textContent = entry[1];
+    item.appendChild(link);
+    return item;
+  }
+  function bindMore() {
+    var button = waitingList && waitingList.getElementsByTagName && waitingList.getElementsByTagName("button")[0];
+    if (button) button.onclick = showMore;
+    return button;
+  }
+  function showCount(count) {
+    var shown = waitingItems().getElementsByTagName("a").length;
+    waitingList.getElementsByTagName("p")[0].textContent = "__WAITING_HEAD__ (" + count + ")";
+    var button = bindMore();
+    if (!button && count > shown) {
+      button = document.createElement("button");
+      button.setAttribute("type", "button");
+      button.textContent = "__WAITING_MORE__";
+      button.onclick = showMore;
+      waitingList.appendChild(button);
+    }
+    if (button) button.hidden = count <= shown;
+    waitingList.setAttribute("data-count", String(count));
+    waitingList.hidden = count === 0;
+    var title = String(document.title || "").replace(/^\(\d+ waiting\) /, "");
+    document.title = count ? "(" + count + " waiting) " + title : title;
+  }
+  function showMore() {
+    var from = waitingItems().getElementsByTagName("a").length;
+    fetch(base + "/waiting?after=" + from, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      return response.json();
+    }).then(function (more) {
+      var list = waitingItems();
+      more.items.forEach(function (entry) {
+        dropWaiting(list, entry[0]);
+        list.appendChild(waitingItem(entry));
+      });
+      asked = list.getElementsByTagName("a").length;
+      showCount(more.count);
+    }).catch(function () {});
+  }
+  bindMore();
+  // The reviews waiting on the human change by difference: `news` adds and removes links, newest
+  // first, and says how many there are.
+  scope.compassWaiting = function (news) {
+    if (!waitingList || !document.createElement) return;
+    var list = waitingItems();
+    if (news.reset) { list.textContent = ""; asked = 0; }
+    (news.remove || []).forEach(function (address) { dropWaiting(list, address); });
+    (news.add || []).slice().reverse().forEach(function (entry) {
+      dropWaiting(list, entry[0]);
+      list.insertBefore(waitingItem(entry), list.firstChild);
+    });
+    var links = list.getElementsByTagName("a");
+    for (var k = links.length - 1; k >= Math.max(__WAITING_SHOWN__, asked); k--) {
+      list.removeChild(links[k].parentNode);
+    }
+    showCount(typeof news.count === "number" ? news.count : list.getElementsByTagName("a").length);
+  };
+""".replace("__WAITING_HEAD__", WAITING_HEAD).replace(
+    "__WAITING_MORE__", WAITING_MORE).replace("__WAITING_SHOWN__", str(WAITING_SHOWN))
+
 BAR_SCRIPT = r"""
 (function () {
   var scope = typeof window !== "undefined" ? window : {};
@@ -965,11 +1076,20 @@ BAR_SCRIPT = r"""
   // Each look at the bar belongs to one generation; starting a new one (watchSoon) drops the
   // looks of the older one, so one chain of looks runs at a time.
   var pollGeneration = 0;
+  // A look is scheduled or running (`looking`), or was put off while the tab was hidden (`paused`).
+  var looking = false;
+  var paused = false;
   function lookAfter(delay) {
+    if (document.hidden) { paused = true; return; }
     var generation = pollGeneration;
+    looking = true;
     setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
   }
   function pollAgain() {
+    if (!pushed()) lookAgain();
+  }
+  // A read of the bar that failed is tried again, further apart each time.
+  function lookAgain() {
     lookAfter(pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
@@ -1030,7 +1150,9 @@ BAR_SCRIPT = r"""
   }
   // After an answer Compass usually starts work at once, so the bar looks again within a second
   // and then at the first interval.
+  // A service that pushes tells of that work itself.
   function watchSoon() {
+    if (pushed()) return;
     pollDelay = 3000;
     pollGeneration += 1;
     lookAfter(1000);
@@ -1038,31 +1160,24 @@ BAR_SCRIPT = r"""
   function moveTo(next) {
     if (/^\/r\/[^\/]+\/[^\/]+$/.test(next)) location.href = next;
   }
-  var waitingList = document.querySelector(".waiting-on-you");
-  // The list of other reviews waiting on the human and the tab title's count come from each new
-  // copy of the bar.
-  function showWaiting(text) {
-    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
-    if (!found || !waitingList) return;
-    waitingList.innerHTML = found[2];
-    waitingList.setAttribute("data-count", found[1]);
-    waitingList.hidden = found[1] === "0";
-    var title = /<title>([\s\S]*?)<\/title>/.exec(text);
-    if (title) document.title = unescapeText(title[1]);
-  }
-  // The list is read again every few seconds in every state, so a review sent or answered
-  // elsewhere shows on a page that is otherwise idle.
-  function lookAtWaiting() {
-    fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
-      return response.text();
-    }).then(showWaiting).catch(function () {}).then(function () {
-      setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
-    });
-  }
-  if (waitingList) setTimeout(lookAtWaiting, __WAITING_POLL_MS__);
+__WAITING_SCRIPT__  // The service's word that this review changed (`live`): read the bar once, or on the tab's
+  // return.
+  scope.compassChanged = function () {
+    pollDelay = 3000;
+    pollGeneration += 1;
+    lookAfter(0);
+  };
+  if (document.addEventListener) document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      if (looking) { pollGeneration += 1; looking = false; paused = true; }
+      return;
+    }
+    if (paused) { paused = false; pollDelay = 3000; pollGeneration += 1; lookAfter(0); }
+  });
   function watch() {
     var generation = pollGeneration;
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      if (response.status >= 500) throw new Error("not served");
       return response.text();
     }).then(function (text) {
       if (generation !== pollGeneration) return;
@@ -1071,6 +1186,7 @@ BAR_SCRIPT = r"""
       if (lastBar !== null && text !== lastBar) pollDelay = 3000;
       lastBar = text;
       var seen = readBanner(text);
+      looking = false;
       if (!seen) { pollAgain(); return; }
       var tag = /<button[^>]*data-action=.done.[^>]*>/.exec(text);
       if (tag && !/\bdisabled\b/.test(tag[0]) && doneButton.disabled && !closed && totalOpen() === 0) {
@@ -1083,7 +1199,7 @@ BAR_SCRIPT = r"""
       if (seen.state === "closed" || seen.state === "ready") return;
       if (seen.state === "working" || seen.state === "preparing") movable = true;
       pollAgain();
-    }).catch(function () { if (generation === pollGeneration) pollAgain(); });
+    }).catch(function () { if (generation === pollGeneration) lookAgain(); });
   }
   function failure(i, verdict, result) {
     var status = result ? result.status : 0;
@@ -1408,7 +1524,7 @@ __PREVIEW_SCRIPT__
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
-    "__WAITING_POLL_MS__", str(WAITING_POLL_MS)).replace(
+    "__WAITING_SCRIPT__", WAITING_SCRIPT).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1418,6 +1534,7 @@ __PREVIEW_SCRIPT__
 READ_ONLY_BAR_SCRIPT = r"""
 (function () {
   if (typeof navigator !== "undefined" && /Claude\/\d+/.test(navigator.userAgent)) document.documentElement.classList.add("in-claude-app");
+  var scope = typeof window !== "undefined" ? window : {};
   var base = location.pathname.replace(/\/+$/, "");
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role=tab]'));
   var closed = document.body.hasAttribute("data-finished");
@@ -1501,31 +1618,32 @@ READ_ONLY_BAR_SCRIPT = r"""
     return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
       .replace(/&#x27;/g, "'").replace(/&amp;/g, "&");
   }
-  var waitingList = document.querySelector(".waiting-on-you");
-  function showWaiting(text) {
-    var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
-    if (!found || !waitingList) return;
-    waitingList.innerHTML = found[2];
-    waitingList.setAttribute("data-count", found[1]);
-    waitingList.hidden = found[1] === "0";
-    var title = /<title>([\s\S]*?)<\/title>/.exec(text);
-    if (title) document.title = unescapeText(title[1]);
-  }
-  // The bar is read again every few seconds: a review closed by time or by a newer request shows
-  // as finished, and a review waiting elsewhere shows in the list.
+__WAITING_SCRIPT__  // The service tells this page when its review changes (`live`): the bar is read once, so a
+  // review closed by time or by a newer request shows as finished. A hidden tab reads on its
+  // return, and a read that failed is tried again, further apart each time.
+  var delay = 3000;
+  var paused = false;
   function look() {
+    if (document.hidden) { paused = true; return; }
     fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      if (response.status >= 500) throw new Error("not served");
       return response.text();
     }).then(function (text) {
+      delay = 3000;
       if (/<body[^>]*data-finished/.test(text)) { location.reload(); return; }
       showWaiting(text);
-      setTimeout(look, __WAITING_POLL_MS__);
-    }).catch(function () { setTimeout(look, __WAITING_POLL_MS__); });
+    }).catch(function () {
+      setTimeout(look, delay);
+      delay = Math.min(delay * 2, 30000);
+    });
   }
-  if (!closed) setTimeout(look, __WAITING_POLL_MS__);
+  if (!closed) scope.compassChanged = look;
+  if (document.addEventListener) document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && paused) { paused = false; look(); }
+  });
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
-""".replace("__WAITING_POLL_MS__", str(WAITING_POLL_MS))
+""".replace("__WAITING_SCRIPT__", WAITING_SCRIPT)
 
 
 FOLLOW_SCRIPT = r"""
@@ -1553,19 +1671,52 @@ FOLLOW_SCRIPT = r"""
     }
     notice.getElementsByTagName("a")[0].setAttribute("href", address);
   }
+  var nav = document.querySelector ? document.querySelector(".waiting-on-you") : null;
+  // The bar was drawn at version `data-seen` of the waiting list with `data-at` as its review's
+  // mark; the answer is news when either differs.
+  function address() {
+    var query = base + "/live?page=" + id;
+    var seen = nav && nav.getAttribute && nav.getAttribute("data-seen");
+    var at = nav && nav.getAttribute && nav.getAttribute("data-at");
+    if (seen) query += "&seen=" + seen;
+    if (at) query += "&at=" + at;
+    return query;
+  }
+  var retry = 5000;
+  var waitingForReturn = false;
+  function again() {
+    if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
+    live();
+  }
+  if (document.addEventListener) document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && waitingForReturn) { waitingForReturn = false; live(); }
+  });
   function live() {
     var asked = Date.now();
-    fetch(base + "/live?page=" + id, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+    fetch(address(), { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       if (!response.ok) throw new Error("refused");
       return response.json();
     }).then(function (answer) {
-      var address = answer && answer.move;
-      if (typeof address === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(address)) {
-        if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(address);
-        else { location.replace(address); return; }
+      retry = 5000;
+      var move = answer && answer.move;
+      if (typeof move === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(move)) {
+        if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(move);
+        else { location.replace(move); return; }
+      }
+      if (answer && answer.changed && nav) {
+        nav.setAttribute("data-at", answer.changed);
+        if (typeof scope.compassChanged === "function") scope.compassChanged();
+      }
+      if (answer && answer.waiting && nav) {
+        nav.setAttribute("data-seen", String(answer.waiting.seen));
+        if (typeof scope.compassWaiting === "function") scope.compassWaiting(answer.waiting);
       }
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
-    }).catch(function () { setTimeout(live, 5000); });
+    }).catch(function () {
+      if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
+      setTimeout(again, retry);
+      retry = Math.min(retry * 2, 30000);
+    });
   }
   live();
 })();
@@ -1887,17 +2038,23 @@ def _state_line(finished, working, activity, following, answer=None):
     return "open", STATE_WORDS["open"], None
 
 
-def render_waiting_list(entries):
+def render_waiting_list(entries, push=None, total=None):
     """The `<nav class="waiting-on-you">` element for `entries`, each
     `{"title", "url"}`: a heading and one link per entry, hidden and empty when
-    there are none."""
-    count = len(entries)
+    there are none. `push`, `{"seen", "at"}`, records the version of the list and
+    the mark of the review the page was drawn with. `total` is how many reviews
+    wait, `len(entries)` when not given; the first `WAITING_SHOWN` are listed
+    and a button asks for the rest."""
+    count = len(entries) if total is None else total
+    entries = entries[:WAITING_SHOWN]
+    drawn = "" if push is None else f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
     if not count:
-        return '<nav class="waiting-on-you" data-count="0" aria-label="Reviews waiting on you" hidden></nav>'
+        return f'<nav class="waiting-on-you" data-count="0"{drawn} aria-label="Reviews waiting on you" hidden></nav>'
     items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
                     for w in entries)
-    return (f'<nav class="waiting-on-you" data-count="{count}" aria-label="Reviews waiting on you">'
-            f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul></nav>')
+    more = f'<button type="button">{WAITING_MORE}</button>' if count > len(entries) else ""
+    return (f'<nav class="waiting-on-you" data-count="{count}"{drawn} aria-label="Reviews waiting on you">'
+            f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul>{more}</nav>')
 
 
 def _read_only_panel(document, selected):
@@ -1914,7 +2071,7 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
-def _read_only_bar_html(question, documents, finished, project, waiting):
+def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None):
     """The bar of a page to read (see `bar_html`): the title, the tabs, a state
     line that reads "To read: nothing to answer" (or the closed words once the
     review ended), the slide controls of a deck page and Close. It holds no
@@ -1938,8 +2095,9 @@ def _read_only_bar_html(question, documents, finished, project, waiting):
               if name else "")
     tab_title = f"{name} - {ask}" if name else ask
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
-    if entries_waiting:
-        tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
+    total = len(entries_waiting) if waiting_count is None else waiting_count
+    if total:
+        tab_title = f"({total} waiting) {tab_title}"
     marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1947,12 +2105,12 @@ def _read_only_bar_html(question, documents, finished, project, waiting):
             f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
-            f'{render_waiting_list(entries_waiting)}{panels}'
+            f'{render_waiting_list(entries_waiting, push, total)}{panels}'
             f'<script>{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, read_only=False):
+             waiting=None, answer=None, push=None, waiting_count=None, read_only=False):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1974,13 +2132,14 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `waiting` lists the other reviews that wait on the human, newest first, as
     `{"title", "url"}`: each becomes a link in the "Waiting on you" list, and
     the tab title opens with their count. The list element is always present
-    and hidden when empty, so the polling script can fill it.
+    and hidden when empty, so the script can fill it. `waiting_count` is how
+    many wait when `waiting` holds only the newest of them.
     `read_only` draws the bar of a page to read instead: see
     `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
     used.
     Every text goes through `html.escape`."""
     if read_only:
-        return _read_only_bar_html(question, documents, finished, project, waiting)
+        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count)
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
@@ -2015,9 +2174,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
               if name else "")
     tab_title = f"{name} - {ask}" if name else ask
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
-    if entries_waiting:
-        tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
-    waiting_list = render_waiting_list(entries_waiting)
+    total = len(entries_waiting) if waiting_count is None else waiting_count
+    if total:
+        tab_title = f"({total} waiting) {tab_title}"
+    waiting_list = render_waiting_list(entries_waiting, push, total)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'

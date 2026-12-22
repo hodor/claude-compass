@@ -1123,7 +1123,9 @@ def _build_parser():
     one.add_argument("--run-log", default=None)
     verbs.add_parser("ablate", help="run the ablation calls")
     verbs.add_parser("otel", help="try the console exporter once")
-    default_report = os.environ.get("COMPASS_BENCH_REPORT") or repo / ".compass" / "research" / "RESEARCH-overhead-pilot.md"
+    default_report = os.environ.get("COMPASS_BENCH_REPORT") or (
+        repo / ".compass" / "research" / "whole-overhead" / "RESEARCH-whole-overhead-pilot.md"
+    )
     write = verbs.add_parser("report", help="write the section into the pilot report")
     write.add_argument("--report", default=str(default_report))
     closing = verbs.add_parser("discard", help="discard every pilot project once the report is committed")

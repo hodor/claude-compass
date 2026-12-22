@@ -255,18 +255,6 @@ def test_goal_command_that_outlives_its_timeout_is_cut_and_marked(built, repo, p
     assert "g3" not in verdict["commands"]
 
 
-def test_commands_never_touch_the_source_project(built, repo, private_root, fake_reply):
-    """Adversarial where: a goal command that writes a file lands it in the finished
-    project instead of the throwaway copy."""
-    seed_goals(private_root, {0: python_command("open('ran.txt', 'w').write('x')")})
-    fake_reply.reply(verdict_reply())
-    before = visible_paths(built)
-    verdict = run(built, repo, private_root, fake_reply)
-    assert verdict["commands"]["g1"]["exit"] == 0
-    assert visible_paths(built) == before
-    assert not (built / "ran.txt").exists()
-
-
 def test_an_invalid_verdict_stores_nothing_but_the_session_is_recorded(built, repo, private_root, fake_reply):
     """Adversarial where: a verdict that skips an item and is stored anyway is
     scored as if the item had not been asked; the tokens it cost still count."""

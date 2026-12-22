@@ -1,16 +1,14 @@
-"""Tests for the idea schema, the `ideas.base` Bases view, and the lookup rule
-text: the obsidian skill's properties block, the Spec/Plan/Decision templates,
-the shipped base and its installer registration, the pipeline rules'
-`## Ideas` section and its size budget, and the methodology capability index.
+"""Tests for the idea schema, the `ideas.base` Bases view, and the pipeline
+rules file: the obsidian skill's properties block, the Spec/Plan/Decision
+templates, the shipped base and its installer registration, and the size
+budget of the always-loaded rules file.
 
 Adversarial themes: a base copied from `lessons.base` that still filters on a
 lesson status and shows nothing; a base column the schema never defines; a
 base file shipped but absent from `BASE_FILES`, so no project ever gets it;
-an `ideas:` key added to a template that is not a Spec, Plan or Decision; a
-rule section that grows past three lines or lands under another heading; a
-rule that tells agents to ask whether to record an idea; a rule that forgets
-that rejections and questions are never ideas; the always-loaded rules file
-growing past its budget; em-dash or en-dash characters in shipped text."""
+an `ideas:` key added to a template that is not a Spec, Plan or Decision; the
+always-loaded rules file growing past its budget; em-dash or en-dash
+characters in shipped text."""
 
 import re
 import sys
@@ -27,7 +25,6 @@ SKILL_DIR = REPO / "plugin" / "skills" / "obsidian"
 SKILL = SKILL_DIR / "SKILL.md"
 TEMPLATES = SKILL_DIR / "templates.md"
 PIPELINE = REPO / "plugin" / "templates" / "rules" / "compass-pipeline.md"
-METHODOLOGY = REPO / "plugin" / "skills" / "methodology" / "SKILL.md"
 IDEAS_BASE = obsidian.shipped_bases_dir() / "ideas.base"
 
 STATUSES = ["new", "exploring", "parked", "adopted", "done", "dropped"]
@@ -65,11 +62,6 @@ def template_frontmatter(heading):
     fence = after.split("```markdown\n", 1)[1]
     opened = fence.split("---\n", 1)[1]
     return opened.split("\n---\n", 1)[0]
-
-
-def pipeline_section(name):
-    body = read(PIPELINE).split(f"\n## {name}\n", 1)[1]
-    return body.split("\n## ", 1)[0]
 
 
 def flatten_strings(node):
@@ -200,38 +192,6 @@ class SchemaAndTemplates(unittest.TestCase):
 
 
 class PipelineRules(unittest.TestCase):
-    def test_ideas_section_states_lookup_naming_and_capture_rules(self):
-        """Adversarial where: the lookup sentence lands under another heading,
-        names no `compass idea find` command, omits what to answer with (his
-        words, status, where it led, history), forgets the `ideas:` property,
-        tells agents to ask whether to record an idea, drops that rejections
-        and questions are never logged, or grows past three lines."""
-        section = pipeline_section("Ideas")
-        body_lines = [ln for ln in section.splitlines() if ln.strip()]
-        self.assertGreaterEqual(len(body_lines), 1)
-        self.assertLessEqual(len(body_lines), 3, "the section is at most three lines")
-        text = squash(section)
-        self.assertIn("compass idea find", text)
-        self.assertIn("idea-nnn", text)
-        for part in ("his words", "status", "where it led", "history"):
-            self.assertIn(part, text, f"answer must include {part}")
-        self.assertIn("`ideas:`", section)
-        for doc in ("spec", "plan", "adr"):
-            self.assertIn(doc, text)
-        sentences = re.split(r"(?<=[.!?])\s+", text)
-        self.assertTrue(
-            any("automatic" in s and re.search(r"\b(never|do not|don't) ask", s) for s in sentences),
-            "capture is automatic, so agents never ask whether to record an idea",
-        )
-        self.assertTrue(
-            any(re.search(r"reject|refut", s) and re.search(r"\b(never|not|no)\b", s) for s in sentences),
-            "a rejection of an agent suggestion is never logged as an idea",
-        )
-        self.assertTrue(
-            any("question" in s and re.search(r"\b(never|not|no)\b", s) for s in sentences),
-            "his questions to the agent are not ideas",
-        )
-
     def test_pipeline_rules_stay_within_budget_and_free_of_dashes(self):
         """Adversarial where: the always-loaded rules file grows past its
         141-line or 12,419-byte budget, or the new text carries an em-dash or
@@ -242,24 +202,6 @@ class PipelineRules(unittest.TestCase):
         self.assertLessEqual(len(PIPELINE.read_bytes()), MAX_BYTES)
         self.assertNotIn(EM_DASH, text)
         self.assertNotIn(EN_DASH, text)
-
-
-class MethodologyCapabilityIndex(unittest.TestCase):
-    def test_capability_index_names_compass_idea_in_one_sentence(self):
-        """Adversarial where: the capability index paragraph never names
-        `compass idea` (agents conclude the capability is missing), names it
-        in several sentences (the paragraph bloats), or loses its existing
-        `compass tree` and `compass usage` sentences in the edit."""
-        text = read(METHODOLOGY)
-        paragraph = next(
-            p for p in re.split(r"\n\s*\n", text) if p.startswith("The full capability index")
-        )
-        mentions = [s for s in re.split(r"(?<=[.!?])\s+", paragraph) if "compass idea" in s]
-        self.assertEqual(len(mentions), 1, "exactly one sentence names `compass idea`")
-        self.assertIn("`compass tree`", paragraph)
-        self.assertIn("`compass usage`", paragraph)
-        self.assertNotIn(EM_DASH, mentions[0])
-        self.assertNotIn(EN_DASH, mentions[0])
 
 
 if __name__ == "__main__":

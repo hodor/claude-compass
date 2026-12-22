@@ -2,8 +2,8 @@
 the git work tree probe of `--save`, the argument scanner, the saved-file
 reader and the project discovery of `--all-compass`.
 
-Every invocation is a subprocess of `plugin/cli/compass`, built on the machine
-fixtures of `test_cache_command`.
+Every invocation runs the command in process through `World.run` of
+`test_cache_command`, built on its machine fixtures.
 """
 
 import json

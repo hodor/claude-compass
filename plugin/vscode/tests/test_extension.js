@@ -51,10 +51,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const Module = require("node:module");
+const { makeTempDir } = require("../../obsidian/tests/tmp_folders.js");
 
 const EXT_DIR = path.resolve(__dirname, "..", "compass-review");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -892,7 +892,7 @@ class Env {
 
 // Starts the extension in a window on one temporary project folder (or the given folders).
 async function begin(t, { folders = ["orchard"], files = {}, appName, populate = true } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compass-vscode-"));
+  const root = makeTempDir("compass-vscode-");
   const dirs = folders.map((name) => path.join(root, name));
   for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
   const host = new Host({ folders: dirs, appName });

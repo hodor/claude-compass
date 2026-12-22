@@ -1310,9 +1310,14 @@ class HotPathCapTests(SyncFixture):
         self.assertEqual(len(markers), 1)
         self.assertEqual(first, second)
 
-    def test_missing_index_does_not_crash_the_hot_path_check(self):
-        (self.root / "index.md").unlink()
-        sync_cmd._check_hot_path_cap(self.root, self.root / "index.md")  # must not raise
+    def test_missing_index_writes_no_marker_even_over_the_cap(self):
+        """Adversarial where: a vault with no index.md and an over-cap hot
+        path raises, or the check creates index.md to hold its marker."""
+        self._fill_over_cap("active.md")
+        index = self.root / "index.md"
+        index.unlink()
+        self.assertFalse(sync_cmd._check_hot_path_cap(self.root, index))
+        self.assertFalse(index.exists())
 
 
 class ConsolidateTriggerLiteralTests(unittest.TestCase):

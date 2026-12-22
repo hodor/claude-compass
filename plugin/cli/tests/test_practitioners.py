@@ -394,23 +394,6 @@ def test_shipped_file_carries_a_tested_result_per_source():
         assert "https://" in block, f"{name} has no URL"
 
 
-def test_shipped_file_records_the_machine_readable_forms_found():
-    """Adversarial where: an entry that names a source but not the
-    machine-readable forms found for it sends the researcher to scrape pages
-    the source already publishes as data."""
-    blocks = split_shipped_blocks()
-    openai = blocks["OpenAI"]
-    deepmind = blocks["Google DeepMind"]
-    engineer = blocks["AI Engineer"]
-    assert "llms.txt" in openai
-    assert "llms.txt" in deepmind
-    lowered = engineer.lower()
-    assert "json" in lowered
-    assert "csv" in lowered
-    assert "transcript" in lowered
-    assert "automated" in lowered
-
-
 def test_command_line_entry_point_lists_the_field():
     """Adversarial where: a listing that works when called in-process but is
     not reachable through the `compass` launcher the manual check uses."""

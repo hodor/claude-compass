@@ -1,6 +1,14 @@
 # Adding a widget: the full example
 
-The web-review skill's section "Adding a widget" in short; this file holds the whole counter widget.
+The rules of the web-review skill's section "Adding a widget", then a whole counter widget.
+
+- Declare the type `{ name, fields }`, a unique short `name` and the saved fields.
+- Write the factory `(host) => widget`; `host` is `{ doc, save(record) }`.
+- The widget has `draw(parent)`, `state()`, `save()` giving `{ type, ...state() }` and `restore(record)`; it calls `host.save(widget.save())` after each change, its one way to save.
+- Register each type once; a factory with no type or a taken type is refused. A saved record of an unregistered type stays in the file, drawn as a `data-widget-missing` marker.
+- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`.
+
+## The counter widget
 
 ```js
 const type = { name: "example-counter", fields: ["id", "count"] };

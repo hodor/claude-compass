@@ -185,9 +185,9 @@ Any ecosystem: `GET https://api.deps.dev/v3/projects/<url-encoded-repo>` (deps.d
 
 Go modules, and NuGet packages built with Source Link, record the exact source. Go's import path resolves natively to the VCS ref, and Source Link embeds the built commit in the `.nuspec`. No other packaging standard ties a published version to a git tag, so match by heuristic there: try `v<version>`, `<version>`, and a monorepo-prefixed tag like `<name>@<version>`.
 
-### 4. Clone into the scratchpad
+### 4. Clone into the project temp folder
 
-`git clone --branch <matched-tag-or-commit> --depth 1 <repo-url> <scratchpad>/codesource/<pkg>`. A plain clone is the zero-quota, full-fidelity path to any code host, unlike a registry API call.
+`git clone --branch <matched-tag-or-commit> --depth 1 <repo-url> <temp>/codesource/<pkg>`, where `<temp>` is what `compass with-tmp --folder` prints. A plain clone is the zero-quota, full-fidelity path to any code host, unlike a registry API call.
 
 ### 5. Read it the way you read this repo
 

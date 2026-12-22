@@ -1,0 +1,23 @@
+{
+  "id": "flow",
+  "title": "A four-step flow",
+  "shows": "a flow (the size of an animation that only helps follow a card)",
+  "headline": "You decide whether the four steps from plan to approval are in the right order: plan, page, review, approve.",
+  "decide": "whether the four steps from plan to approval are in the right order",
+  "record": [
+    "# From plan to approval",
+    "A plan is written first.",
+    "The plan becomes a page.",
+    "You review the page.",
+    "You approve the plan.",
+    "Are the four steps in the right order?"
+  ],
+  "lines": "2-5",
+  "steps": [
+    {"words": "Plan", "picture": "box one lights up", "ids": ["step-plan"]},
+    {"words": "Page", "picture": "an arrow carries the light to box two", "ids": ["step-page"]},
+    {"words": "Review", "picture": "an arrow carries the light to box three", "ids": ["step-review"]},
+    {"words": "Approve", "picture": "an arrow carries the light to box four, which turns green", "ids": ["step-approve"]}
+  ],
+  "seconds_per_step": 1.0
+}

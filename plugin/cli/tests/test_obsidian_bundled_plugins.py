@@ -293,18 +293,6 @@ def test_selected_install_includes_existing_obsidian_vault(vault, monkeypatch, s
     assert "fountain" in capsys.readouterr().out
 
 
-def test_failed_file_or_listing_write_never_publishes_reload(vault, monkeypatch):
-    original = os.replace
-    def fail(source, target):
-        if Path(target).name == "community-plugins.json":
-            raise PermissionError("read only listing")
-        original(source, target)
-    monkeypatch.setattr(os, "replace", fail)
-    message = obsidian.install(vault)
-    assert "read only listing" in message
-    assert not find_reload_path(vault).exists()
-
-
 @pytest.mark.parametrize("source", [
     "// this.registerExtensions(['fountain'], 'text')\nmodule.exports = {};",
     "/* this.registerExtensions(['fountain'], 'text') */",

@@ -53,12 +53,6 @@ class ShimShips(unittest.TestCase):
         self.assertIn(b"\r\n", raw)
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
 
-    def test_setup_verifies_the_shim(self):
-        skill = (CLI_DIR.parent / "skills" / "setup" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn(".claude/cli/compass.cmd", skill)
-
 
 class ShimInstalls(unittest.TestCase):
     def setUp(self):

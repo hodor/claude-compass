@@ -6,8 +6,8 @@ shows a note without five exclusive choices, and choices that the scorer does
 not accept.
 """
 
+import re
 from html.parser import HTMLParser
-
 
 from note_kind_helpers import load_module, make_notes, write_notes_file
 
@@ -89,7 +89,7 @@ def test_every_note_gets_five_exclusive_choices_the_scorer_accepts_and_hostile_t
     assert [t for t in parsed.tags if t in ("link", "img", "iframe", "form", "object", "embed", "base", "meta")] == ["meta"]
     assert not [a for a in parsed.attrs if a[1].startswith("on")]
     assert not [a for a in parsed.attrs if a[1] in ("src", "href", "action")]
-    assert len(parsed.fieldsets) == 30
+    assert len(parsed.fieldsets) == len(chosen)
     score = load_module("score")
     names = set()
     for note, fieldset in zip(chosen, parsed.fieldsets):
@@ -100,9 +100,11 @@ def test_every_note_gets_five_exclusive_choices_the_scorer_accepts_and_hostile_t
         assert {r[1] for r in fieldset["radios"]} == {note["id"]}
         assert sorted(r[2] for r in fieldset["radios"]) == sorted(score.LABELS + ("cannot tell",))
         names.add(note["id"])
-    assert len(names) == 30
+    assert len(names) == len(chosen)
     for forbidden in ("http://", "https://", "//cdn", "@import", "url(", "fetch(", "XMLHttpRequest"):
         assert forbidden not in page, forbidden
+    assert str(tmp_path) not in page
+    assert tmp_path.as_posix() not in page
 
 
 def test_the_page_saves_labels_and_comments_as_one_object_under_the_name_the_steps_use(tmp_path):
@@ -209,12 +211,6 @@ def note_slides(page):
     return [s for s in structure(page).slides if s["fieldset"] is not None]
 
 
-NOTE_BAR = (
-    "In one sentence: You wrote this note when Compass asked you a question. "
-    "Pick what kind of note it was; nothing is being approved."
-)
-
-
 def test_the_first_slide_says_in_one_sentence_what_the_page_is_for_and_draws_the_three_step_flow(tmp_path):
     """Adversarial where: the intro names a different count than the notes shown,
     loses the one-sentence bar saying nothing is approved, or loses the picture
@@ -243,13 +239,16 @@ def test_every_note_slide_has_the_kicker_the_same_h1_the_one_sentence_bar_and_a_
     the box holding the note is missing or not the last."""
     chosen, page = build(tmp_path, make_notes("g", 30))
     slides = note_slides(page)
-    assert len(slides) == 30 and len(structure(page).slides) == 32
+    assert len(slides) == len(chosen) and len(structure(page).slides) == len(chosen) + 2
+    first = slides[0]
+    assert first["h1"] and first["bar"]
     for position, (note, slide) in enumerate(zip(chosen, slides), start=1):
         assert slide["fieldset"] == note["id"]
-        assert slide["position"] == f"{position} / 30"
-        assert slide["kicker"] == f"{position} / 30 SORT YOUR OLD NOTES"
-        assert slide["h1"] == "What kind of note was this?"
-        assert slide["bar"] == NOTE_BAR
+        assert slide["position"] == f"{position} / {len(chosen)}"
+        assert slide["kicker"].startswith(slide["position"] + " ")
+        assert slide["kicker"][len(slide["position"]):] == first["kicker"][len(first["position"]):]
+        assert slide["h1"] == first["h1"]
+        assert slide["bar"] == first["bar"]
         assert [b["label"] for b in slide["boxes"]] == ["YOU WROTE"]
         assert slide["boxes"][0]["wrote"] == note["text"]
         assert "alone" in slide["boxes"][0]["classes"]
@@ -260,18 +259,19 @@ def test_every_note_has_five_choice_cards_each_holding_an_icon_a_word_a_one_line
     """Adversarial where: a choice is told apart by colour alone, loses its
     explanation or key, or a slide offers a different set of choices than the others."""
     _, page = build(tmp_path, make_notes("g", 30))
-    explanations = {
-        "needs research": "Compass must go and find something out",
-        "idea": "Something to keep and maybe do later",
-        "instruction": "Do this",
-        "correction": "This is wrong, fix it",
-        "I cannot tell": "Not enough here to judge",
-    }
+    sample = load_module("build_sample")
+    score = load_module("score")
+    words = [sample.CHOICE_WORDS.get(label, label) for label in score.LABELS + ("cannot tell",)]
+    meanings = None
     for slide in note_slides(page):
         choices = slide["choices"]
-        assert [c["word"] for c in choices] == list(explanations)
+        assert [c["word"] for c in choices] == words
         assert all(c["svg"] for c in choices)
-        assert [c["why"] for c in choices] == list(explanations.values())
+        whys = [c["why"] for c in choices]
+        assert all(why and why.strip() for why in whys)
+        assert len(set(whys)) == len(whys)
+        assert meanings in (None, whys)
+        meanings = whys
         assert [c["key"] for c in choices] == ["1", "2", "3", "4", "5"]
         assert all("card" in c["classes"] for c in choices)
         colours = [next(k for k in c["classes"] if k.startswith("c-")) for c in choices]
@@ -283,7 +283,7 @@ def test_the_navigation_has_one_dot_per_slide_between_a_back_and_a_next_arrow(tm
     """Adversarial where: the dots drop or double one so a jump lands on the wrong slide."""
     _, page = build(tmp_path, make_notes("g", 30))
     parsed = structure(page)
-    assert parsed.dots == len(parsed.slides) == 32
+    assert parsed.dots == len(parsed.slides)
     nav = page[page.index('<div class="nav">') : page.index("<script>")]
     assert nav.index('id="back"') < nav.index('class="dots"') < nav.index('id="next"') < nav.index('id="pos"')
     assert "&larr;" in nav and "&rarr;" in nav
@@ -343,8 +343,10 @@ def test_the_page_is_dark_has_no_table_and_uses_no_dash_characters(tmp_path):
     """Adversarial where: a white page, a plain table, or an em or en dash in any text."""
     _, page = build(tmp_path, make_notes("g", 30))
     assert "<table" not in page.lower()
-    assert "--bg:#0f1115" in page
-    assert "html,body { margin:0; height:100%; background:var(--bg);" in page
+    css = page.split("</style>")[0]
+    background = re.search(r"--bg:\s*#([0-9a-fA-F]{6})", css).group(1)
+    assert max(int(background[i:i + 2], 16) for i in (0, 2, 4)) < 0x40, background
+    assert re.search(r"html,\s*body\s*\{[^}]*background:\s*var\(--bg\)", css)
     assert "#fff;" not in page.split("</style>")[0].replace("color:#fff;", "")
     assert "\u2014" not in page and "\u2013" not in page
 
@@ -352,9 +354,11 @@ def test_the_page_is_dark_has_no_table_and_uses_no_dash_characters(tmp_path):
 def test_labels_are_kept_in_the_browser_and_the_final_screen_says_where_the_file_goes(tmp_path):
     """Adversarial where: a reload loses the labels, or the human is not told the file is picked up by itself."""
     _, page = build(tmp_path, make_notes("g", 30))
-    assert "localStorage.setItem(storeKey" in page
-    assert "localStorage.getItem(storeKey" in page
-    assert "The file goes to your Downloads folder and Compass picks it up by itself." in page
+    script = script_text(page)
+    key = re.search(r"var (\w+) = \"note-kind-labels-", script).group(1)
+    assert re.search(r"localStorage\.setItem\(%s\b" % key, script)
+    assert re.search(r"localStorage\.getItem\(%s\b" % key, script)
+    assert "Downloads" in page.split("<script>")[0]
     assert page.count("Save labels") >= 1
 
 

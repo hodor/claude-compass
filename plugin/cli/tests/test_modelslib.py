@@ -2,6 +2,7 @@
 and precedence resolution."""
 
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -11,6 +12,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import modelslib  # noqa: E402
+
+SHIPPED_AGENTS = Path(__file__).resolve().parents[2] / "templates" / "agents"
 
 
 def resolve(agent, config=None, environ=None, **kwargs):
@@ -24,31 +27,22 @@ def resolve(agent, config=None, environ=None, **kwargs):
 
 
 class RosterTests(unittest.TestCase):
-    def test_roster_matches_d03_assignments(self):
-        by_tier = {}
+    def test_every_roster_name_has_a_known_tier(self):
         for agent, tier in modelslib.DEFAULT_ROSTER.items():
-            by_tier.setdefault(tier, set()).add(agent)
-        self.assertEqual(by_tier["strong"], {"planner", "validator", "reviewer", "debug", "teacher"})
-        self.assertEqual(by_tier["balanced"], {
-            "builder", "researcher", "tester",
-            "vault-analyzer", "codebase-analyzer", "pattern-finder",
-            "capture-worker",
-        })
-        self.assertEqual(by_tier["cheap"], {
-            "vault-locator", "codebase-locator", "pr-describe", "index-summary",
-        })
+            with self.subTest(agent=agent):
+                self.assertIn(tier, modelslib.TIERS)
+                self.assertNotEqual(tier, "inherit")
 
-    def test_agent_files_are_the_14_known_agents(self):
-        self.assertEqual(len(modelslib.AGENT_FILES), 14)
-        self.assertNotIn("index-summary.md", modelslib.AGENT_FILES)
-        self.assertIn("planner.md", modelslib.AGENT_FILES)
-        self.assertIn("teacher.md", modelslib.AGENT_FILES)
-        self.assertIn("vault-locator.md", modelslib.AGENT_FILES)
-
-    def test_tier_effort_defaults(self):
-        self.assertEqual(modelslib.TIER_EFFORT["strong"], "high")
-        self.assertEqual(modelslib.TIER_EFFORT["balanced"], "high")
-        self.assertEqual(modelslib.TIER_EFFORT["cheap"], "low")
+    def test_agent_files_are_the_shipped_agents_that_declare_a_model(self):
+        shipped = {
+            path.name for path in SHIPPED_AGENTS.glob("*.md")
+            if re.search(r"(?m)^model:", path.read_text(encoding="utf-8"))
+        }
+        self.assertTrue(shipped, "no shipped agent declares a model")
+        self.assertEqual(set(modelslib.AGENT_FILES), shipped)
+        self.assertEqual(len(modelslib.AGENT_FILES), len(set(modelslib.AGENT_FILES)))
+        for name in modelslib.NON_AGENT_ROSTER_NAMES:
+            self.assertNotIn(f"{name}.md", modelslib.AGENT_FILES)
 
 
 class BuiltinResolutionTests(unittest.TestCase):

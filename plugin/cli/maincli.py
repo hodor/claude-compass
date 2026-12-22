@@ -30,6 +30,7 @@ COMMAND_SPECS = [
     ("validate", "Check links, properties, and the start-here size limit. Non-zero exit on any defect."),
     ("drift", "Check vault code references, index lines and catalog rows against git and the files they describe; write a dated report of what no longer matches."),
     ("fix-frontmatter", "Add missing properties / core fields to artifacts (dry-run; --apply to write)."),
+    ("with-tmp", "Run a command with a temp folder of the project, removed when it ends."),
     ("next-num", "Print the next local artifact number for a type."),
     ("usage", "Report the per-command invocation record: run by judgment, run by an automatic step, and commands you have not run; `usage tokens` reports where your Claude Code tokens and cost went, by part of Compass."),
     ("graph", "orphans | hubs [--top N] | impact <name> [--depth N] - link-graph queries computed from the markdown at invocation, every answer naming its edges."),

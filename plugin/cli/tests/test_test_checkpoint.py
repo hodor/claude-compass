@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import tmplib  # noqa: E402
 from commands import test_checkpoint  # noqa: E402
 
 INIT_SRC = "HELPER = 1\n"
@@ -83,7 +84,7 @@ def make_repo_vault(test_case):
     mixed with unrelated `.py` files would otherwise surface them as
     spurious checkpointed entries."""
     tmp = Path(tempfile.mkdtemp())
-    test_case.addCleanup(shutil.rmtree, tmp, True)
+    test_case.addCleanup(tmplib.remove_tree, tmp)
     (tmp / ".compass").mkdir()
     git_init(tmp)
     write_file(tmp, ".gitignore", ".compass/tmp/\n")

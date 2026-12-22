@@ -1,0 +1,25 @@
+{
+  "id": "process",
+  "title": "A note round",
+  "shows": "a process over time",
+  "headline": "You decide whether a note round reads clearly: you mark, it saves, you send, Compass answers, a tour shows what changed.",
+  "decide": "whether a note round reads clearly",
+  "record": [
+    "# A note round",
+    "A review page lets you mark a spot on a card and say what you think.",
+    "The page saves each note as you write it.",
+    "You press Send to hand your notes to Compass.",
+    "Compass answers each note, changes the record and the page, and sends the next version.",
+    "The next version opens with a tour that shows each change.",
+    "Which part of the round should be shown moving?"
+  ],
+  "lines": "2-6",
+  "steps": [
+    {"words": "You mark a spot", "picture": "a card with a pointer circling one spot", "ids": ["card", "pointer", "mark"]},
+    {"words": "The note saves", "picture": "the mark turns into a small note bubble and a check appears", "ids": ["note", "saved"]},
+    {"words": "You send", "picture": "the note bubble travels along an arrow to the Compass box", "ids": ["note", "compass", "arrow-send"]},
+    {"words": "Compass answers", "picture": "a reply bubble comes back from the Compass box to the card", "ids": ["reply", "compass"]},
+    {"words": "The tour shows the change", "picture": "the card's changed spot glows and a tour tag points at it", "ids": ["card", "tour"]}
+  ],
+  "seconds_per_step": 1.0
+}

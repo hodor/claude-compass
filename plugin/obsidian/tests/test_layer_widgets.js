@@ -108,7 +108,7 @@ describe("layer: a choice from the page's markup", () => {
        drawn, the pick posts a record that drops the options or the text, or
        mounting posts a record before the human acts. */
     const ctx = start();
-    assert.deepEqual(radios(ctx).map((e) => e.getAttribute("data-option")), ["opt-flat", "opt-keep", "opt-clip"]);
+    assert.deepEqual(radios(ctx).map((e) => e.getAttribute("data-option")), ["opt-flat", "opt-keep", "opt-clip", "other"]);
     assert.equal(kit.descendants(ctx.root).filter((e) => e.localName === "input").length, 0, "the page's plain radios are replaced");
     assert.deepEqual(ctx.host.of("widget"), [], "mounting posts nothing");
     radios(ctx)[1].click();

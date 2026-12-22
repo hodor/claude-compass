@@ -46,7 +46,7 @@ index = len(prior) + 1
 seen = sum(1 for p in prior if p["family"] == family and p["note"] == note)
 with open(log, "a", encoding="utf-8") as handle:
     handle.write(json.dumps({"family": family, "note": note, "cwd": os.getcwd(),
-                             "argv": sys.argv[2:]}) + "\n")
+                             "argv": sys.argv[2:], "pid": os.getpid()}) + "\n")
 fail_at = os.environ.get("FAKE_FAIL_AT")
 if fail_at and index == int(fail_at):
     sys.stderr.write("fake: not signed in\n")

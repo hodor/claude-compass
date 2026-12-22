@@ -23,7 +23,11 @@ instead of HEAD, a discard that removes more than its own worktree, and a
 shipped patch that no longer applies to HEAD or edits more than the tester spawns.
 """
 
+import contextlib
+import difflib
+import re
 import subprocess
+from collections import Counter
 
 import pytest
 
@@ -267,56 +271,97 @@ def test_the_post_tester_patch_applies_to_head_and_touches_only_the_tester_text(
     assert touched == PATCHED
 
 
-def test_the_post_tester_patch_leaves_no_cue_to_spawn_a_post_build_tester(tmp_path):
+def patch_changes(patch_text):
+    """{path: (removed lines, added lines)} of a unified diff, each a Counter."""
+    changes = {}
+    current = None
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            current = None
+        elif line.startswith("+++ b/"):
+            current = line[len("+++ b/"):]
+            changes[current] = (Counter(), Counter())
+        elif current is not None and line.startswith("-"):
+            changes[current][0][line[1:]] += 1
+        elif current is not None and line.startswith("+"):
+            changes[current][1][line[1:]] += 1
+    return changes
+
+
+def line_changes(before, after):
+    """(removed lines, added lines) between two texts, each a Counter."""
+    removed, added = Counter(), Counter()
+    for line in list(difflib.unified_diff(before.splitlines(), after.splitlines(), n=0, lineterm=""))[2:]:
+        if line.startswith("-"):
+            removed[line[1:]] += 1
+        elif line.startswith("+"):
+            added[line[1:]] += 1
+    return removed, added
+
+
+@contextlib.contextmanager
+def patch_applied(clone):
+    """Apply the shipped patch to `clone` for the block and yield the
+    (before, after) texts of every patched file; the clone is restored after."""
+    before = {name: (clone / name).read_text(encoding="utf-8") for name in PATCHED}
+    applied = subprocess.run(["git", "apply", str(PATCH)], cwd=clone, capture_output=True, text=True)
+    assert applied.returncode == 0, applied.stderr
+    try:
+        yield before, {name: (clone / name).read_text(encoding="utf-8") for name in PATCHED}
+    finally:
+        subprocess.run(["git", "checkout", "--", "."], cwd=clone, capture_output=True, check=True)
+
+
+def test_the_post_tester_patch_leaves_no_cue_to_spawn_a_post_build_tester(head_clone):
     """Adversarial where: the builder agent, the tester agent or the
     methodology skill still tells the orchestrator a post-build tester runs,
     so a variant build spawns one anyway and the arm measures less than the
-    part's removal."""
-    target = tmp_path / "head"
-    done = subprocess.run(
-        ["git", "clone", "-q", "--no-hardlinks", str(REPO_ROOT), str(target)], capture_output=True, text=True,
-    )
-    assert done.returncode == 0, done.stderr
-    before = {name: (target / name).read_text(encoding="utf-8") for name in PATCHED}
-    assert any(cue in text for cue in POST_TESTER_CUES for text in before.values())
-    applied = subprocess.run(["git", "apply", str(PATCH)], cwd=target, capture_output=True, text=True)
-    assert applied.returncode == 0, applied.stderr
-    for name in sorted(PATCHED):
-        after = (target / name).read_text(encoding="utf-8")
-        for cue in POST_TESTER_CUES:
-            assert cue not in after, (name, cue)
-    assert "pre-build" in (target / TESTER_AGENT).read_text(encoding="utf-8")
-    assert "You never run a test command yourself." in (target / BUILDER_AGENT).read_text(encoding="utf-8")
+    part's removal; or applying the patch changes a line outside its hunks."""
+    changes = patch_changes(PATCH.read_text(encoding="utf-8"))
+    with patch_applied(head_clone) as (before, after):
+        assert any(cue in text for cue in POST_TESTER_CUES for text in before.values())
+        for name in sorted(PATCHED):
+            for cue in POST_TESTER_CUES:
+                assert cue not in after[name], (name, cue)
+            assert line_changes(before[name], after[name]) == changes[name], name
 
 
 def test_the_post_tester_patch_removes_the_post_build_and_post_merge_spawns_and_keeps_pre_build(head_clone):
     """Adversarial where: a patch that also removes the pre-build tester spawn
     (the variant would drop a station it must keep), leaves the post-merge
-    spawn, or leaves the autopilot line that says the tester always runs."""
-    build = head_clone / BUILD_SKILL
-    autopilot = head_clone / AUTOPILOT_SKILL
-    before_build = build.read_text(encoding="utf-8")
-    before_autopilot = autopilot.read_text(encoding="utf-8")
-    assert "It always runs" in before_autopilot
-    assert "post-build mode against its diff" in before_build
-    assert "spawn the `tester` agent on the merged state" in before_build
+    spawn, or leaves the autopilot line that says the tester always runs; or
+    drops a numbered step or a code fence of the build skill, so the model
+    reads a broken workflow."""
+    changes = patch_changes(PATCH.read_text(encoding="utf-8"))
+    removed, added = changes[BUILD_SKILL]
+    assert any(cue in line for cue in POST_TESTER_CUES for line in removed)
+    assert not any(cue in line for cue in POST_TESTER_CUES for line in added)
+    assert sum(n for line, n in removed.items() if "pre-build" in line) <= sum(
+        n for line, n in added.items() if "pre-build" in line)
+    assert sum(changes[AUTOPILOT_SKILL][0].values()) > 0
+    steps = lambda text: re.findall(r"^(\d+)\. \*\*([^*]+)\*\*", text, re.M)  # noqa: E731
+    with patch_applied(head_clone) as (before, after):
+        for name in (BUILD_SKILL, AUTOPILOT_SKILL):
+            assert line_changes(before[name], after[name]) == changes[name], name
+        build_before, build_after = before[BUILD_SKILL], after[BUILD_SKILL]
+        assert steps(build_after) == steps(build_before)
+        assert [s[0] for s in steps(build_after)] == [str(n) for n in range(1, len(steps(build_after)) + 1)]
+        assert build_after.count("```") == build_before.count("```") and build_after.count("```") % 2 == 0
+        assert build_after.index("\n---\n", 4) == build_before.index("\n---\n", 4)
 
-    done = subprocess.run(["git", "apply", str(PATCH)], cwd=head_clone, capture_output=True, text=True)
-    assert done.returncode == 0, done.stderr
 
-    after_build = build.read_text(encoding="utf-8")
-    after_autopilot = autopilot.read_text(encoding="utf-8")
-    assert "post-build mode against its diff" not in after_build
-    assert "spawn the `tester` agent on the merged state" not in after_build
-    assert "Spawn the `tester` in pre-build mode" in after_build
-    assert "It always runs" not in after_autopilot
-
-
-def test_making_the_shipped_variant_of_this_repository_leaves_master_plugin_untouched(tmp_path):
+def test_making_the_shipped_variant_of_this_repository_leaves_master_plugin_untouched(tmp_path, monkeypatch):
     """Adversarial where: the variant built in place (editing this checkout's
     plugin/), or a worktree registration left behind in this repository after
     discard; master's plugin/ must show no diff and no extra worktree remains."""
     vroot = tmp_path / "variant-roots"
+    # The deepest fixture path of the repository, checked out under the
+    # pytest temp folder, passes the 260-character Windows path limit; git
+    # reads it only with long paths on, and the isolated home holds no global
+    # git config that would turn them on.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.longpaths")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
     registered = worktrees(REPO_ROOT)
     parent_head = run_git(REPO_ROOT, "rev-parse", "HEAD")
 
@@ -324,7 +369,9 @@ def test_making_the_shipped_variant_of_this_repository_leaves_master_plugin_unto
     try:
         assert run_git(tree, "rev-parse", "HEAD~1") == parent_head
         assert sh(tree, "status", "--porcelain", "plugin/")[1] == ""
-        assert "It always runs" not in (tree / AUTOPILOT_SKILL).read_text(encoding="utf-8")
+        landed = subprocess.run(["git", "diff", "HEAD~1", "HEAD"], cwd=tree, capture_output=True,
+                                check=True).stdout.decode("utf-8")
+        assert patch_changes(landed) == patch_changes(PATCH.read_text(encoding="utf-8"))
         assert launch.check_plugin_clean(tree) == run_git(tree, "rev-parse", "HEAD")
     finally:
         variants.discard("post-tester", repo_root=REPO_ROOT, variants_root=vroot)

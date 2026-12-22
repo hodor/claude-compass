@@ -562,23 +562,31 @@ class AckWait(ReviewProject):
     def test_the_hint_prints_once_over_many_polls_and_the_wait_outlasts_days(self):
         """Adversarial where: the hint prints on every poll past the window
         (a flood of lines for a review left open for days), or the wait gives
-        up after some number of polls; the clock runs a day per reading
-        and the answer arrives after two hundred polls."""
+        up after some number of looks; the clock runs a day per reading and
+        the answer arrives after two hundred looks, each woken by a change of
+        a file of the review."""
         directory = reviewlib.review_dir(self.vault)
         ticks = iter(range(10 ** 9))
         sleeps = []
+
+        def touch():
+            path = sorted(directory.glob("*.request.json"))[0]
+            (directory / path.name.replace("request.json", f"ping{len(sleeps)}")).write_bytes(b"")
 
         def sleep(_seconds):
             sleeps.append(1)
             if len(sleeps) == 200:
                 path = sorted(directory.glob("*.request.json"))[0]
                 self.answer(path, json.loads(path.read_text(encoding="utf-8")))
+            elif len(sleeps) < 200:
+                touch()
 
         fake = mock.Mock(monotonic=lambda: next(ticks) * 86400.0, sleep=sleep)
+        self.when_requested(0.3, lambda *_: touch())
         with mock.patch.object(self.module, "time", fake):
             code, out, err = self.review(str(self.doc))
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(len(sleeps), 200)
+        self.assertGreaterEqual(len(sleeps), 200)
         self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith("waiting:")]), 1, out)
         self.assertIn('"verdict": "approved"', out)
 

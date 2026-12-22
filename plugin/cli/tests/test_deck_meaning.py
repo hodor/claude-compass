@@ -16,7 +16,6 @@ the command-line test replaces `subprocess.run`.
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -27,7 +26,6 @@ from commands import deck
 from compassapi import meaning
 
 REAL_RUN_CLAUDE = meaning.run_claude
-LAUNCHER = Path(__file__).resolve().parent.parent / "compass"
 RECORD = ".compass/plans/rec.md"
 RECORD_TEXT = (
     "# Upload study\n"
@@ -504,19 +502,17 @@ def test_check_with_meaning_on_a_page_without_a_card_file_fails(
     assert "meaning" in capsys.readouterr().out
 
 
-def test_the_deck_usage_names_the_meaning_option():
-    done = subprocess.run([sys.executable, str(LAUNCHER), "deck"],
-                          capture_output=True, text=True, encoding="utf-8",
-                          timeout=60)
-    assert done.returncode == 1
-    assert "--meaning" in done.stderr
+def test_the_deck_usage_names_the_meaning_option(capsys):
+    assert deck.run([]) == 1
+    assert "--meaning" in capsys.readouterr().err
 
 
-def test_the_meaning_module_is_listed_by_compass_code():
-    done = subprocess.run([sys.executable, str(LAUNCHER), "code", "--list"],
-                          capture_output=True, text=True, encoding="utf-8",
-                          timeout=60)
-    assert any(line.startswith("meaning") for line in done.stdout.splitlines())
+def test_the_meaning_module_is_listed_by_compass_code(capsys):
+    from commands import code
+
+    assert code.run(["--list"]) == 0
+    assert any(line.startswith("meaning")
+               for line in capsys.readouterr().out.splitlines())
 
 
 # ----- number words, small unmatched numbers, range and quantity losses,

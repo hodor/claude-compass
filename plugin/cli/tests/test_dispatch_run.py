@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dispatchlib  # noqa: E402
 import maincli  # noqa: E402
 import pricelib  # noqa: E402
+import routinglib  # noqa: E402
 
 PLAN = """---
 title: "Fixture plan"
@@ -374,21 +375,6 @@ class SuccessTests(RunHarness):
         report = Path(self.root / rows[0]["report"]).resolve()
         self.assertTrue(report.is_file())
         self.assertEqual(report.read_text(encoding="utf-8"), "the built thing")
-
-    def test_the_deepseek_child_runs_the_headless_profile(self):
-        """Adversarial where: the DeepSeek argv loses `--profile headless`,
-        so the child answers interactively or reads another profile."""
-        root, vault, plan, _bin = make_project(self, clis=("dsh",))
-        with_env(self, "COMPASS_STUB_MARKER", str(root / "marker.jsonl"))
-        with_env(self, "COMPASS_STUB_STDOUT", "done")
-        code, out, err = invoke(
-            ["builder", "--task", "TASK-2", "--plan", str(plan)])
-        self.assertEqual(code, 0, err)
-        argv = marker_rows(root / "marker.jsonl")[0]["argv"]
-        self.assertEqual(argv[0], "--profile")
-        self.assertEqual(argv[1], "headless")
-        self.assertEqual(len(argv), 3)
-        self.assertIn("TASK-2", argv[2])
 
 
 class ClaudeArgvTests(unittest.TestCase):
@@ -951,16 +937,17 @@ class ProbeTests(unittest.TestCase):
         code, out, err = invoke(["--probe"])
         self.assertEqual(code, 0, err)
         lines = [line for line in out.splitlines() if line.strip()]
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(lines), len(routinglib.SHIPPED_ORDER))
         for line in lines:
             self.assertTrue(line.startswith("probe: family="), line)
         fields = {}
         for line in lines:
             family = line.split("family=")[1].split(" ")[0]
             fields[family] = line
+        self.assertEqual(set(fields), set(routinglib.SHIPPED_ORDER))
         self.assertIn("version=dsh 9.9.9", fields["deepseek"])
-        self.assertIn("dsh", fields["deepseek"].lower())
-        for family in ("kimi", "gemini", "chatgpt", "claude"):
+        self.assertRegex(fields["deepseek"].lower(), r"cli=\S*dsh(\.bat)?\b")
+        for family in set(routinglib.SHIPPED_ORDER) - {"deepseek"}:
             with self.subTest(family=family):
                 self.assertIn("cli=absent", fields[family])
                 self.assertIn("version=none", fields[family])

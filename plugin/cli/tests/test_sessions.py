@@ -106,6 +106,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sessionslib  # noqa: E402
+import tmplib  # noqa: E402
 
 STANDARD_MODEL = "claude-sonnet-4-6"
 EXTENDED_MODEL = "claude-opus-4-8"
@@ -168,7 +169,7 @@ def digest(path):
 class SessionsCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(tmplib.remove_tree, self.tmp)
         self.env_backup = dict(os.environ)
         for name in ("COMPASS_CONTEXT_WINDOW", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
                      "CLAUDE_CODE_MAX_CONTEXT_TOKENS"):

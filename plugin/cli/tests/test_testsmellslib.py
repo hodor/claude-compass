@@ -526,19 +526,32 @@ class CleanAndErrorCasesTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 class RegressionPinTests(unittest.TestCase):
-    def test_roster_tests_are_named_by_literal_only(self):
-        """Regression pin (D-05): the three known-WEAK tests in this repo's
-        own RosterTests class must still be named by literal-only. Matched
-        by test name, tolerant of line drift."""
-        target = Path(__file__).parent / "test_modelslib.py"
+    def test_tests_that_only_compare_literals_are_named_by_literal_only(self):
+        """Regression pin (D-05): a roster test that only reads a constant
+        and compares it with literals is named by literal-only, and a test
+        that calls into the code under test is not."""
+        tmp = make_tmp(self)
+        target = write_module(tmp, "test_roster.py", ROSTER_SRC)
         findings = testsmellslib.run_checks([str(target)])
         literal_only_tests = {f["test"] for f in findings if f["check"] == "literal-only"}
-        for name in (
-            "RosterTests.test_roster_matches_d03_assignments",
-            "RosterTests.test_agent_files_are_the_14_known_agents",
-            "RosterTests.test_tier_effort_defaults",
-        ):
-            self.assertIn(name, literal_only_tests)
+        self.assertIn("RosterTests.test_roster_is_pinned", literal_only_tests)
+        self.assertNotIn("RosterTests.test_roster_matches_its_source", literal_only_tests)
+
+
+ROSTER_SRC = """
+import unittest
+
+import rosterlib
+from rosterlib import ROSTER
+
+
+class RosterTests(unittest.TestCase):
+    def test_roster_is_pinned(self):
+        self.assertEqual(ROSTER, ("alpha", "beta"))
+
+    def test_roster_matches_its_source(self):
+        self.assertEqual(set(ROSTER), set(rosterlib.load_source()))
+"""
 
 
 # --------------------------------------------------------------------------

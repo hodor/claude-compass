@@ -128,6 +128,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+import runtmp  # noqa: E402
 from tests.test_review_notes import (  # noqa: E402
     COMPASS,
     NotesProject,
@@ -1190,6 +1191,7 @@ class CommandLine(ServeProject):
         proc = subprocess.Popen([sys.executable, str(COMPASS), "review", "--serve", "--detach", "--port", str(port)],
                                 cwd=self.tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding="utf-8")
+        self.addCleanup(runtmp.end_trees, proc)
         out, err = proc.communicate(timeout=DETACH_SECONDS + 10)
         elapsed = time.monotonic() - started
         self.assertEqual(proc.returncode, 0, (out, err))
@@ -1217,6 +1219,7 @@ class CommandLine(ServeProject):
         procs = [subprocess.Popen([sys.executable, str(COMPASS), "review", "--serve", "--detach", "--port", str(port)],
                                   cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                   encoding="utf-8") for _ in range(3)]
+        self.addCleanup(runtmp.end_trees, *procs)
         outputs = [p.communicate(timeout=60) for p in procs]
         for proc, (out, err) in zip(procs, outputs):
             self.assertEqual(proc.returncode, 0, (out, err))
@@ -1276,7 +1279,7 @@ class CommandLine(ServeProject):
         unrelated live process), or a start refuses to run because serve.json
         names a service that does not answer."""
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-        self.addCleanup(lambda: sleeper.poll() is None and sleeper.kill())
+        self.addCleanup(runtmp.end_trees, sleeper)
         dead = self.start_port(1)
         self.serve_json.write_text(json.dumps({"port": dead, "pid": sleeper.pid, "secret": "s" * 40}), encoding="utf-8")
         self.command("--serve", "--stop", timeout=30)
@@ -1296,7 +1299,7 @@ class CommandLine(ServeProject):
         port = self.start_port(2)
         proc = subprocess.Popen([sys.executable, str(COMPASS), "review", "--serve", "--port", str(port)], cwd=self.tmp,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.addCleanup(runtmp.end_trees, proc)
         lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
         seen = ""

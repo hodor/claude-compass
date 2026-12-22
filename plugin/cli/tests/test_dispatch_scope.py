@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dispatchlib  # noqa: E402
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 # The real git, resolved before a test replaces PATH with its fixture bin.
 GIT = shutil.which("git") or "git"
@@ -94,7 +95,7 @@ def work_root():
     try:
         yield root
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        tmplib.remove_tree(root)
 
 
 def git(repo, *args):

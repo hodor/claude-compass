@@ -9449,7 +9449,7 @@ describe("page: messages the add-on refuses", () => {
 // real `compass review` reading and writing the files the add-on writes.
 
 const pxChild = require("node:child_process");
-const pxOs = require("node:os");
+const { makeTempDir: pxTempDir, removeTree: pxRemoveTree } = require(path.join(__dirname, "tmp_folders.js"));
 
 const PX_CLI_DIR = path.join(__dirname, "..", "..", "cli");
 const PX_COMPASS = path.join(PX_CLI_DIR, "compass");
@@ -9481,8 +9481,8 @@ function pxAdapter(root) {
 // A project folder holding a `.compass` vault that is also the Obsidian vault,
 // with the record, its page, the layer and the review's request.
 function pxVault(t) {
-  const base = fs.mkdtempSync(path.join(pxOs.tmpdir(), "compass-page-adv-"));
-  t.after(() => { try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) { /* a child process may still hold a file */ } });
+  const base = pxTempDir("compass-page-adv-");
+  t.after(() => { pxRemoveTree(base); });
   const project = path.join(base, "project");
   const vault = path.join(project, ".compass");
   const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(vault, rel)), { recursive: true }); fs.writeFileSync(path.join(vault, rel), text); };
@@ -11296,4 +11296,22 @@ test("page questions: Approve all leaves a row with an open question out", async
   const sent = files.map((f) => JSON.parse(r.app.store.get(f)));
   const approved = sent.flatMap((s) => (s.files || []).map((e) => e.file));
   assert.deepEqual(approved, [PG_REC]);
+});
+
+// Adversarial where: a page's Other is refused because its radios do not list it, an Other with no
+// explanation lets the page be approved, or a marked guess takes the question's rule.
+test("page questions: Other is stored for a question and holds Approve until it is explained", async () => {
+  const other = (text) => ({ q1: { choice: "other", text, about: "first", at: pgAt(1) }, ...pgAnswered("q2") });
+  const unexplained = await pgOpen(pgSeed(pgBody([pgNote("n1")], { answers: other("  ") })), { page: PG_ASKED });
+  assert.equal(pgRowButton(unexplained.app, 1, "approved").disabled, true);
+  assert.equal(pgOpenText(unexplained.app).startsWith("Answer the 1 open question first."), true);
+  const explained = await pgOpen(pgSeed(pgBody([pgNote("n1")], { answers: other("on Fridays") })), { page: PG_ASKED });
+  assert.equal(pgRowButton(explained.app, 1, "approved").disabled, false);
+
+  const r = await pgOpen({}, { page: PG_ASKED });
+  await pgFromFrame(r.frame, { type: "answer", id: "q1", choice: "other", text: "a third way", rev: 4 });
+  await sleep();
+  const stored = [...r.app.store.values()].map(String).filter((v) => v.includes('"a third way"'));
+  assert.equal(stored.length, 1, "the notes file holds the answer");
+  assert.equal(JSON.parse(stored[0]).answers.q1.choice, "other");
 });

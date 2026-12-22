@@ -35,6 +35,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "plugin" / "cli"))
+import tmplib  # noqa: E402
+
 TESTS_DIR = Path(__file__).resolve().parent
 REALBUGS_DIR = TESTS_DIR.parent
 REPLAY_PY = REALBUGS_DIR / "replay.py"
@@ -151,7 +154,12 @@ def scratch():
     try:
         yield path
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        gone = tmplib.remove_tree(path)
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+        assert gone, "scratch folder left behind: %s" % path
 
 
 def require_clean_temp(scratch):

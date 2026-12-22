@@ -377,11 +377,10 @@ class ReadOnlyTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
 
     def test_the_command_is_registered(self):
-        """Adversarial where: the command module exists but `compass routing`
-        reports not implemented."""
+        """Adversarial where: the command module exists but is absent from the
+        command table, so bare `compass` never lists it."""
         self.assertIn("routing", maincli.VALID_COMMANDS)
-        source = dict(maincli.COMMAND_SPECS)["routing"]
-        self.assertIn("--json", source)
+        self.assertIn("routing", dict(maincli.COMMAND_SPECS))
 
 
 if __name__ == "__main__":

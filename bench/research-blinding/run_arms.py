@@ -30,6 +30,10 @@ from pathlib import Path
 
 import score
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "plugin" / "cli"))
+
+import tmplib  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ARMS = score.ARMS
 ARM_ALLOWED_FILES = frozenset({"BRIEF.md"})
@@ -643,18 +647,18 @@ def make_judge(family):
     executable = shutil.which("codex")
     if executable is None:
         raise RuntimeError("codex is not on PATH")
-    workdir = tempfile.TemporaryDirectory(prefix="research-blinding-judge-")
 
     def ask(prompt):
-        done = subprocess.run(
-            [executable, "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-"],
-            input=prompt, capture_output=True, text=True, encoding="utf-8",
-            timeout=JUDGE_TIMEOUT_SECONDS, cwd=workdir.name,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if done.returncode != 0:
-            raise RuntimeError(f"codex exited {done.returncode}: {done.stderr[:200]}")
-        return done.stdout
+        with tmplib.scratch_folder("research-blinding-judge-") as workdir:
+            done = subprocess.run(
+                [executable, "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-"],
+                input=prompt, capture_output=True, text=True, encoding="utf-8",
+                timeout=JUDGE_TIMEOUT_SECONDS, cwd=workdir,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if done.returncode != 0:
+                raise RuntimeError(f"codex exited {done.returncode}: {done.stderr[:200]}")
+            return done.stdout
 
     return ask
 

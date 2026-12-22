@@ -10,6 +10,7 @@ sets and one repeat, and the rule that decides the verdict.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -424,3 +425,23 @@ def test_the_hidden_brief_built_from_the_real_vault_names_no_spec_plan_or_task(a
         assert marker not in hidden
     for sentence in (axis["chosen_solution"], axis["draft_plan"][:80], axis["decisions"][:80]):
         assert sentence not in hidden
+
+
+def test_each_judge_call_removes_its_working_folder_with_read_only_files(monkeypatch):
+    run_arms = load("run_arms")
+    seen = []
+
+    def run(command, **kwargs):
+        folder = Path(kwargs["cwd"])
+        seen.append(folder)
+        (folder / "left-behind").write_text("x", encoding="utf-8")
+        os.chmod(folder / "left-behind", stat.S_IREAD)
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(run_arms.shutil, "which", lambda name: name)
+    monkeypatch.setattr(run_arms.subprocess, "run", run)
+    ask = run_arms.make_judge("codex")
+    ask("first")
+    ask("second")
+    assert len(seen) == 2
+    assert [folder for folder in seen if folder.exists()] == []

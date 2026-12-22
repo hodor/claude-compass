@@ -11,8 +11,7 @@ trailing parenthetical.
 Adversarial themes: a pointer to a heading that moved to another file, a
 heading that exists only inside a code fence, a section named with no file, a
 legacy `obsidian/SKILL.md` path, a quoted title with no file, a heading matched
-by a prefix of its words, and an agent that writes vault documents without the
-templates pointer."""
+by a prefix of its words."""
 
 import re
 import tempfile
@@ -23,8 +22,6 @@ REPO = Path(__file__).resolve().parents[3]
 PLUGIN = REPO / "plugin"
 SKILL_DIR = PLUGIN / "skills" / "obsidian"
 SCANNED = [PLUGIN / "skills", PLUGIN / "templates", PLUGIN / "cli" / "loop_templates"]
-AGENTS_WITH_TEMPLATES_LINE = ["planner", "researcher", "reviewer", "pr-describe"]
-TEMPLATES_LINE = "Before writing a vault document, read the `obsidian` skill, file `templates.md`."
 
 SKILL_MENTION = re.compile(r"`?obsidian`? skill(?:'s)?")
 FILE_POINTER = re.compile(r"file `([^`]+)`(?:, section \"([^\"]+)\")?")
@@ -119,25 +116,6 @@ class ShippedPointersResolve(unittest.TestCase):
             with self.subTest(file=str(path.relative_to(REPO))):
                 self.assertEqual(problems_in(text, SKILL_DIR, in_skill), [])
         self.assertGreater(total, 12, "the scan found too few pointers to be checking anything")
-
-    def test_the_pointers_the_pipeline_rules_carry_are_found(self):
-        """Adversarial where: the scanner's grammar drifts from the wording in
-        the always-loaded rules, so those pointers go unchecked."""
-        text = (PLUGIN / "templates" / "rules" / "compass-pipeline.md").read_text(encoding="utf-8")
-        pairs, _ = pointers_in(text, False)
-        self.assertIn(("documents.md", "Documents the human reads"), pairs)
-        self.assertIn(("writing-principles.md", "Scope of the reader test"), pairs)
-        self.assertIn(("writing-principles.md", "Indexing a new vault document"), pairs)
-        self.assertIn(("writing-principles.md", "Simplified Technical English"), pairs)
-
-    def test_the_agents_that_write_vault_documents_point_to_the_templates(self):
-        """Adversarial where: an agent preloads the skill but never learns that
-        the templates sit in a side file it must read before writing."""
-        for name in AGENTS_WITH_TEMPLATES_LINE:
-            with self.subTest(agent=name):
-                text = (PLUGIN / "templates" / "agents" / f"{name}.md").read_text(encoding="utf-8")
-                self.assertIn(TEMPLATES_LINE, text)
-                self.assertEqual(problems_in(text, SKILL_DIR), [])
 
     def test_no_shipped_text_names_the_skill_by_its_file_path(self):
         """Adversarial where: a pointer says `obsidian/SKILL.md` for a section

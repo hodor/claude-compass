@@ -33,6 +33,7 @@ TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 sys.path.insert(0, str(PLUGIN))
 
 import probe  # noqa: E402
+import runtmp  # noqa: E402
 
 
 @pytest.fixture
@@ -54,13 +55,26 @@ def run(args, stdin=None, timeout=60):
     )
 
 
+STARTED = []
+
+
+@pytest.fixture(autouse=True)
+def end_started_processes():
+    """End every process a test listed in `STARTED`, whether it passed or not."""
+    yield
+    runtmp.end_trees(*STARTED)
+    STARTED.clear()
+
+
 def spawn(args):
-    return subprocess.Popen(
+    process = subprocess.Popen(
         [sys.executable, str(PROBE)] + list(args),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         **TEXT,
     )
+    STARTED.append(process)
+    return process
 
 
 def wait_for(check, timeout=20.0, step=0.05):
@@ -221,6 +235,7 @@ def test_concurrent_hooks_never_break_a_line(state):
                     **TEXT,
                 )
             )
+            STARTED.append(procs[-1])
             procs[-1].stdin.write(payload)
             procs[-1].stdin.close()
     for proc in procs:
@@ -272,7 +287,7 @@ def test_lock_ends_when_the_holder_ends_on_its_own(tmp_path):
 # ---------------------------------------------------------------- survivor
 
 
-def test_survivor_heartbeat_arrives_then_stops_when_the_process_is_killed(state):
+def test_survivor_heartbeat_arrives_while_the_process_runs(state):
     assert run(["survive-check"]).stdout.startswith("no-heartbeat in ")
     proc = spawn(["survivor", "--interval", "0.1"])
     try:
@@ -285,12 +300,20 @@ def test_survivor_heartbeat_arrives_then_stops_when_the_process_is_killed(state)
     finally:
         proc.kill()
         proc.communicate(timeout=20)
-    time.sleep(1.2)
-    stopped = run(["survive-check", "--within", "0.5"])
-    assert stopped.stdout.startswith("stopped") and stopped.returncode == 1
     beats = [json.loads(t) for t in (state / probe.SURVIVOR_NAME).read_text().splitlines()]
     assert [b["n"] for b in beats] == list(range(1, len(beats) + 1))
     assert all(b["pid"] == proc.pid for b in beats)
+
+
+def test_survive_check_says_stopped_once_the_last_heartbeat_is_older_than_the_window(state, capsys):
+    state.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    beats = [{"ts": now - 10.0, "pid": 1, "ppid": 0, "n": 1}, {"ts": now - 2.0, "pid": 1, "ppid": 0, "n": 2}]
+    (state / probe.SURVIVOR_NAME).write_text("".join(json.dumps(b) + "\n" for b in beats), encoding="utf-8")
+    assert probe.run_survive_check(0.5) == 1
+    assert capsys.readouterr().out.startswith("stopped")
+    assert probe.run_survive_check(5.0) == 0
+    assert capsys.readouterr().out.startswith("alive")
 
 
 # ---------------------------------------------------------------- process lookup
@@ -299,6 +322,7 @@ def test_survivor_heartbeat_arrives_then_stops_when_the_process_is_killed(state)
 def test_pid_alive_is_true_for_a_live_process_and_false_after_it_ends():
     assert probe.pid_alive(os.getpid()) is True
     child = subprocess.Popen([sys.executable, "-c", "pass"])
+    STARTED.append(child)
     child.wait(timeout=30)
     assert probe.pid_alive(child.pid) is False
 

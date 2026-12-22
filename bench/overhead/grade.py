@@ -628,7 +628,8 @@ def main(argv=None):
     commands.add_parser("prepare", help="copy four builds and write their grading sheets")
     scoring = commands.add_parser("score", help="compare the filled sheets with the judge")
     default_report = os.environ.get("COMPASS_BENCH_REPORT") or (
-        Path(__file__).resolve().parents[2] / ".compass" / "research" / "RESEARCH-overhead-pilot.md"
+        Path(__file__).resolve().parents[2] / ".compass" / "research" / "whole-overhead"
+        / "RESEARCH-whole-overhead-pilot.md"
     )
     scoring.add_argument("--report", default=str(default_report))
     args = parser.parse_args(argv)

@@ -1,0 +1,21 @@
+{
+  "id": "change",
+  "title": "A revision, before and after",
+  "shows": "a change before and after",
+  "headline": "You decide whether the revised plan fixes your note: the review step now has a check before it and two open notes became none.",
+  "decide": "whether the revised plan fixes your note",
+  "record": [
+    "# The revised plan",
+    "Round 1 had three steps: draft, review, done, with two open notes.",
+    "Round 2 adds a check step before review, so a page is checked before you see it.",
+    "Round 2 has no open notes: both were answered.",
+    "Did the added check step fix your note?"
+  ],
+  "lines": "2-4",
+  "steps": [
+    {"words": "Round 1: draft, review, done, two open notes", "picture": "three boxes in a row, a badge reading 2 open notes", "ids": ["box-draft", "box-review", "box-done", "badge"]},
+    {"words": "The check step is added before review", "picture": "a new box check slides in between draft and review, the others move aside", "ids": ["box-check", "box-review", "box-done"]},
+    {"words": "Round 2: the badge reads 0 open notes", "picture": "the badge changes from 2 to 0 and turns green", "ids": ["badge"]}
+  ],
+  "seconds_per_step": 1.0
+}

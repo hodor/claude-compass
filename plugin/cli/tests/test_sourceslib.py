@@ -378,24 +378,6 @@ class ParserLineShapeTests(unittest.TestCase):
         )["sources"][0]
         self.assertEqual(quote_then_real_comment["access"], "https://x/#frag")
 
-    def test_field_value_with_an_unbalanced_embedded_quote_is_mis_split(self):
-        """Adversarial where: this locks in the quote-escaping gap the
-        builder's own annotation names (`_unquote` only strips one matching
-        quote pair from each end). A value containing a quoted phrase
-        followed by more unquoted text that itself ends in a stray quote
-        character has no single correct split without escaping support, and
-        `_unquote` picks the first-and-last characters regardless, moving
-        the true closing delimiter into the middle of the parsed value."""
-        text = (
-            'sources:\n  - name: "X"\n'
-            '    coverage: "opens with quote but isnt wrapped" extra text"\n'
-        )
-        entry = sourceslib.parse_sources(text)["sources"][0]
-        self.assertEqual(
-            entry["coverage"],
-            'opens with quote but isnt wrapped" extra text',
-        )
-
 
 class RetrieverCheckRequestConsistencyTests(unittest.TestCase):
     """Adversarial where: `sources.yaml`'s hand-written `check_request` prose

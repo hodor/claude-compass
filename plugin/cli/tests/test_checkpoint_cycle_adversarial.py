@@ -25,7 +25,9 @@ from pathlib import Path
 CLI_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLI_DIR))
 
+import runtmp  # noqa: E402
 from commands import test_checkpoint  # noqa: E402
+import tmplib  # noqa: E402
 
 TEST_FILE = "tests/test_widget.py"
 
@@ -313,6 +315,7 @@ class ConcurrencyTests(VaultCase):
                 )
                 for _ in range(workers)
             ]
+            self.addCleanup(runtmp.end_trees, *procs)
             numbers = []
             for proc in procs:
                 out, err = proc.communicate(timeout=120)
@@ -427,7 +430,7 @@ class RecordCommitTests(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(lambda: self.assertTrue(tmplib.remove_tree(self.root), self.root))
         (self.root / ".compass").mkdir()
         (self.root / ".gitignore").write_text(".compass/tmp/\n", encoding="utf-8")
         self.git("init", "-q")

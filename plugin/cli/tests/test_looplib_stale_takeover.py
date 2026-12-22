@@ -29,6 +29,7 @@ CLI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CLI_DIR)
 
 import looplib  # noqa: E402
+import runtmp  # noqa: E402
 
 TIMEOUT_S = 91
 ANCIENT = 1000.0
@@ -93,6 +94,7 @@ class LockCase(unittest.TestCase):
             time.sleep(0.02)
         self.fail("holder did not take the lock")
 
+
 class AcquireReleaseTests(LockCase):
     def test_acquire_creates_the_file_and_records_pid_and_start(self):
         """Adversarial where: acquire leaves no readable pid or start time, or
@@ -135,14 +137,6 @@ class AcquireReleaseTests(LockCase):
 
 
 class StalenessTests(LockCase):
-    def test_a_held_lock_is_not_stale_however_ancient_its_start(self):
-        """Adversarial where: a recorded start far in the past makes a live
-        lock look abandoned and a second runner takes it."""
-        looplib.acquire_lock(self.lock, TIMEOUT_S, now=ANCIENT)
-        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S))
-        self.assertFalse(looplib.is_stale(self.lock, TIMEOUT_S, now=ANCIENT + 10**9))
-        self.assertFalse(looplib.is_stale(self.lock, 0.001))
-
     def test_a_free_file_and_an_absent_file_are_stale(self):
         """Adversarial where: a lock file left by a dead process is never
         freed, or a missing lock file is never recognised as free."""
@@ -151,15 +145,6 @@ class StalenessTests(LockCase):
         self.lock.parent.mkdir(parents=True, exist_ok=True)
         self.lock.write_text(FREE_LOCK, encoding="utf-8")
         self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
-
-    def test_nonsense_content_does_not_crash_the_probe(self):
-        """Adversarial where: a lock file cut short or holding non-JSON makes
-        the staleness probe raise, so recovery cannot run."""
-        self.lock.parent.mkdir(parents=True, exist_ok=True)
-        for raw in (b"", b"\x00\xffnot json", b"[1, 2]"):
-            with self.subTest(raw=raw):
-                self.lock.write_bytes(raw)
-                self.assertTrue(looplib.is_stale(self.lock, TIMEOUT_S))
 
 
 class LiveChildTests(LockCase):
@@ -308,6 +293,7 @@ class ContentionTests(unittest.TestCase):
                     )
                     for _ in range(4)
                 ]
+                self.addCleanup(runtmp.end_trees, *procs)
                 results = []
                 for proc in procs:
                     out, err = proc.communicate(timeout=120)

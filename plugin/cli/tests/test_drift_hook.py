@@ -30,7 +30,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import maincli  # noqa: E402
+import tmplib  # noqa: E402
 
 DOC = ".compass/specs/s.md"
 DRIFT_DIR = ".compass/archive/drift"
@@ -72,7 +72,7 @@ def commit(repo, message):
 
 def new_repo(case):
     repo = Path(tempfile.mkdtemp())
-    case.addCleanup(shutil.rmtree, repo, True)
+    case.addCleanup(tmplib.remove_tree, repo)
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.invalid")
@@ -227,7 +227,7 @@ class HookGateTests(unittest.TestCase):
         """Adversarial where: the hook lets the missing-git error of a plain
         run (exit 1, stderr) reach a session start, which would fail it."""
         repo = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, repo, True)
+        self.addCleanup(tmplib.remove_tree, repo)
         write(repo, ".compass/index.md", ["# Index"])
         code, out, spawned = run_hook(self, repo)
         self.assertEqual((code, out, spawned), (0, "", []))

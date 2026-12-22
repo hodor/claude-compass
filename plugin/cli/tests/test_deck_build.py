@@ -29,14 +29,19 @@ host cannot theme; a sprite drawn twice, an icon that is an image or a shape of
 the page's own, or a sprite built without `iconlib.sprite`; a network load or a
 home path inside the file; a failed `deck check` that still exits 0.
 
-Every build runs the real launcher against a temporary git repository that
-holds `fixtures/deck/page.md` as its record and `fixtures/deck/cards.json` as
-its starting card list. The two icon tests run a copy of the command line with
-a stand-in `iconlib` appended. No test opens a connection.
+Every build runs against a temporary git repository that holds
+`fixtures/deck/page.md` as its record and `fixtures/deck/cards.json` as its
+starting card list. Builds call the deck command in process; the first build
+row and the bad-input test run the real launcher. The two icon tests run a copy
+of the command line with a stand-in `iconlib` appended. No test opens a
+connection.
 """
 
+import contextlib
 import copy
+import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -46,6 +51,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+
+from commands import deck
 
 from .test_deck_check import (
     FIXTURES,
@@ -128,7 +135,8 @@ def with_second_finding(doc=None):
     return doc
 
 
-def run_deck(project, *args, launcher=LAUNCHER):
+def run_deck_process(project, *args, launcher=LAUNCHER):
+    """`compass deck <args>` through a launcher in a child process."""
     result = subprocess.run(
         [sys.executable, str(launcher), "deck", *args],
         cwd=str(project.root), env=clean_environment(project.root),
@@ -137,7 +145,39 @@ def run_deck(project, *args, launcher=LAUNCHER):
                result.stdout + "\n" + result.stderr)
 
 
-def build(project, doc, *flags, launcher=LAUNCHER):
+def run_deck(project, *args, launcher=None):
+    """`compass deck <args>` with the project as working folder and vault.
+    With no `launcher` the command runs in this process, under the same
+    environment the launcher gets; an exception that escapes the command
+    exits 1 with the one-line message `maincli.main` prints for it. With a
+    `launcher` it runs in a child process through that file."""
+    if launcher is not None:
+        return run_deck_process(project, *args, launcher=launcher)
+    saved_env = dict(os.environ)
+    saved_cwd = os.getcwd()
+    out, err = io.StringIO(), io.StringIO()
+    environment = clean_environment(project.root)
+    os.environ.clear()
+    os.environ.update(environment)
+    os.chdir(project.root)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = deck.run(list(args))
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else 1
+            except Exception as exc:  # noqa: BLE001 - reported as maincli.main reports it
+                err.write("compass deck: %s\n" % exc)
+                code = 1
+    finally:
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+    stdout, stderr = out.getvalue(), err.getvalue()
+    return Run(code, stdout, stderr, stdout + "\n" + stderr)
+
+
+def build(project, doc, *flags, launcher=None):
     write_text(project.cards_file, json.dumps(doc, indent=2))
     return run_deck(project, "build", str(project.cards_file), *flags,
                     launcher=launcher)
@@ -505,7 +545,7 @@ def test_a_card_list_builds_a_page_beside_its_record_that_passes_the_check(
     beside the record under the record's name, builds a page that `deck check`
     refuses yet exits 0, or builds a page with the wrong number of cards for a
     short list."""
-    run = build(project, mutate(load_cards()))
+    run = build(project, mutate(load_cards()), launcher=LAUNCHER)
     assert run.code == 0, run.out
     assert project.page.is_file(), run.out
     assert "Traceback" not in run.out, run.out
@@ -930,15 +970,17 @@ def test_bad_input_is_an_error_naming_the_input_and_never_a_traceback(project):
     """Adversarial where: a missing card list, a list that is not JSON, a list
     naming a record that does not exist, or a page `deck cards` cannot read
     raises a traceback or exits 0."""
-    missing = run_deck(project, "build", str(project.root / "nowhere.json"))
+    missing = run_deck(project, "build", str(project.root / "nowhere.json"),
+                       launcher=LAUNCHER)
     broken_file = project.root / "broken.json"
     write_text(broken_file, '{"record": ".compass/plans/page.md", "cards": [')
-    broken = run_deck(project, "build", str(broken_file))
+    broken = run_deck(project, "build", str(broken_file), launcher=LAUNCHER)
     doc = load_cards()
     doc["record"] = ".compass/plans/ghost.md"
-    ghost = build(project, doc)
-    plain = run_deck(project, "cards", str(FIXTURES / "page.html"))
-    absent = run_deck(project, "cards", str(project.root / "none.html"))
+    ghost = build(project, doc, launcher=LAUNCHER)
+    plain = run_deck(project, "cards", str(FIXTURES / "page.html"), launcher=LAUNCHER)
+    absent = run_deck(project, "cards", str(project.root / "none.html"),
+                      launcher=LAUNCHER)
     for run, name in ((missing, "nowhere"), (broken, "broken"),
                       (ghost, "ghost"), (absent, "none")):
         assert run.code != 0, run.out

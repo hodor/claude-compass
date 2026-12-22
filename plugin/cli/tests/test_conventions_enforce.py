@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import re
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -202,9 +203,9 @@ def test_enforcement_without_paths_checks_governed_project_files(make_project):
 
 def test_builder_runs_enforcement_after_formatting():
     text = (ROOT / "plugin/templates/agents/builder.md").read_text(encoding="utf-8")
-    assert text.index("### 7. Format") < text.index("compass conventions enforce --paths")
-    assert text.index("compass conventions enforce --paths") < text.index("### 8. Code review")
-    assert "enforced_by" in text
+    format_step = re.search(r"^#+ .*\bFormat\b", text, re.MULTILINE)
+    assert format_step, "builder.md has no format step"
+    assert text.find("compass conventions enforce", format_step.end()) != -1
 
 
 def test_fetch_identifies_the_tool_enforcing_each_rule(make_project):

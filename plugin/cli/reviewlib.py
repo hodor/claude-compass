@@ -78,7 +78,7 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
 
 A review is open from its request until it closes. Every review closes when
 its request file is removed (withdrawn) or `<id>.closed` exists. A request
-whose `revisable` is not `true` also closes once every listed document is
+that is neither revisable nor a page to read also closes once every listed document is
 answered (the request is answered). A request with `"revisable": true`, which
 `compass review` writes, stays open after every document is answered and
 closes when a later request (one whose id starts with a later timestamp, the
@@ -191,6 +191,9 @@ handed on after it closes, by the next waiter.
   null, `text` a string, `about` the words of the question or guess answered and
   `at` an ISO time. The page's surface writes an answer whole each time, through
   `save_answer`; a write of notes, a draft or a send leaves `answers` as it is.
+  Every question also offers the choice `other`, whether or not the page's
+  radios list it; its text holds the explanation, and without one the question
+  is open.
 - Widgets: the notes file of a page also holds `widgets`, `{"[<type>, <id>]":
   {"record", "at"}}` (the key a JSON list of the type and the id), the whole record each widget of the page last saved, written
   through `save_widget` and read with `held_widgets`. A widget record whose id is
@@ -242,6 +245,7 @@ import posixpath
 import re
 import secrets
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -282,6 +286,7 @@ _ANSWER_ABOUT = re.compile(r'\bdata-about="([^"]*)"')
 _INPUT_TAG = re.compile(r"<input\b[^>]*>", re.I)
 _INPUT_TYPE = re.compile(r'\btype="radio"', re.I)
 _INPUT_VALUE = re.compile(r'\bvalue="([^"]*)"')
+OTHER_CHOICE = "other"
 _GUESS_ANSWER = re.compile(r"^(.*)\.g(\d+)$", re.S)
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
@@ -1063,14 +1068,16 @@ def _order(path):
 
 def _earlier_commits(compass_vault, documents):
     """`{index: commit}` for each of `documents` (resolved paths) that a
-    request in the vault lists: the `commit` of the newest such request."""
+    request in the vault lists: the `commit` of the newest such request. A page
+    to read asked nothing, so it gives no commit."""
     directory = review_dir(compass_vault)
     found = {}
     if not directory.is_dir():
         return found
     for path in sorted(directory.glob("*.request.json"), key=_order):
         request = read_json(path)
-        if request is None or not isinstance(request.get("commit"), str) or not _SHA.fullmatch(request["commit"]):
+        if (request is None or is_read_only(request) or not isinstance(request.get("commit"), str)
+                or not _SHA.fullmatch(request["commit"])):
             continue
         surface = review_surfaces.named(request.get("surface"))
         for name in request_files(request):
@@ -1113,6 +1120,31 @@ def read_json(path):
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+_LISTING = threading.local()
+
+
+@contextlib.contextmanager
+def listed_by(directory, listing):
+    """While the block runs, this thread's searches for a review's files in
+    `directory` are answered by `listing(prefix, suffix)`, a list of names, in
+    place of reading the folder."""
+    held = getattr(_LISTING, "held", None)
+    _LISTING.held = (Path(directory), listing)
+    try:
+        yield
+    finally:
+        _LISTING.held = held
+
+
+def _beside(directory, prefix, suffix):
+    """The files of `directory` whose names start with `prefix` and end with
+    `suffix`."""
+    held = getattr(_LISTING, "held", None)
+    if held is not None and held[0] == directory:
+        return [directory / name for name in held[1](prefix, suffix)]
+    return directory.glob(glob.escape(prefix) + "*" + suffix)
 
 
 def verdict_path(request_path):
@@ -1168,7 +1200,7 @@ def partial_verdicts(request_path, request):
     well-formed answer is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".verdict.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _PARTIAL_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".verdict." != prefix:
             continue
@@ -1282,7 +1314,7 @@ def revisions(request_path, request):
     prefix = Path(request_path).name.replace(".request.json", ".revision.")
     answered = answer_verdicts(request_path, request)
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _REVISION_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".revision." != prefix:
             continue
@@ -1383,7 +1415,7 @@ def _later_requests(request_path, request, only=None):
     if not mine:
         return []
     found = []
-    for other in sorted(Path(request_path).parent.glob("*.request.json")):
+    for other in sorted(_beside(Path(request_path).parent, "", ".request.json")):
         if other.name[:STAMP] <= stamp:
             continue
         later = read_json(other)
@@ -1399,6 +1431,18 @@ def _later_listing(request_path, request, only=None):
     of this request's documents; with `only`, a set of positions, one of those
     documents."""
     return bool(_later_requests(request_path, request, only))
+
+
+def seconds_until_aged(request_path, request):
+    """The seconds until the answered review ends by its age, or None when age
+    ends nothing."""
+    if not (is_revisable(request) and is_answered(request_path, request)):
+        return None
+    newest = _window_start(request_path, request)
+    if newest is None:
+        return None
+    left = newest + REVISE_SECONDS - time.time()
+    return left if left > 0 else None
 
 
 def changed_positions(request_path, request):
@@ -1514,10 +1558,20 @@ def list_waiting_reviews(compass_vault, except_id=None):
     closed, withdrawn or replaced. A review with no title is named by the file name of its
     first document, and a title is one line. `except_id` leaves one review out."""
     directory = review_dir(compass_vault)
-    if not directory.is_dir():
+    try:
+        with os.scandir(directory) as entries:
+            names = {entry.name for entry in entries}
+    except OSError:
         return []
     found = []
-    for path in directory.glob("*.request.json"):
+    for name in names:
+        if not name.endswith(".request.json"):
+            continue
+        # A closed marker or a whole verdict means the review no longer waits, so it is not read.
+        stem = name[: -len(".request.json")]
+        if f"{stem}.closed" in names or f"{stem}.verdict.json" in names:
+            continue
+        path = directory / name
         request = read_json(path)
         review_id = request.get("id") if isinstance(request, dict) else None
         if not isinstance(review_id, str) or review_id == except_id:
@@ -1630,7 +1684,7 @@ def notes_files(request_path):
     file, by index ascending."""
     prefix = Path(request_path).name.replace(".request.json", ".notes.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _NOTES_NAME.search(path.name)
         if named and path.name[: -len(named.group(0))] + ".notes." == prefix:
             found.append((int(named.group(1)), path))
@@ -2234,7 +2288,8 @@ def page_answers(page_text):
 
 def page_fields(page_text):
     """`{id: {"about", "choices"}}` for each answer of a page: the words
-    answered and the values of its radio choices, in page order."""
+    answered and the values of its radio choices, in page order. A question, any
+    answer but a marked guess's, also offers `other`."""
     fields = {}
     for tag in _FIELDSET_TAG.finditer(page_text):
         answer_id = _ANSWER_ID.search(tag.group(0))
@@ -2245,24 +2300,31 @@ def page_fields(page_text):
         inside = page_text[tag.end(): end if end >= 0 else len(page_text)]
         values = [html.unescape(value.group(1)) for radio in _INPUT_TAG.finditer(inside)
                   if _INPUT_TYPE.search(radio.group(0)) and (value := _INPUT_VALUE.search(radio.group(0)))]
-        fields[html.unescape(answer_id.group(1))] = {
-            "about": html.unescape(about.group(1)) if about else "", "choices": values}
+        name = html.unescape(answer_id.group(1))
+        if not _GUESS_ANSWER.match(name) and OTHER_CHOICE not in values:
+            values.append(OTHER_CHOICE)
+        fields[name] = {"about": html.unescape(about.group(1)) if about else "", "choices": values}
     return fields
 
 
 def _given(answer):
-    """Whether a stored answer holds a choice or a text."""
+    """Whether a stored answer holds a choice or a text; the choice `other`
+    counts only with the text that explains it."""
     if not isinstance(answer, dict):
         return False
     choice, text = answer.get("choice"), answer.get("text")
-    return (isinstance(choice, str) and choice.strip() not in ("", "-")) or (isinstance(text, str) and text.strip() != "")
+    written = isinstance(text, str) and text.strip() != ""
+    if isinstance(choice, str) and choice.strip().lower() == OTHER_CHOICE:
+        return written
+    return (isinstance(choice, str) and choice.strip() not in ("", "-")) or written
 
 
 def open_questions(compass_vault, request_path, request, positions):
     """`{position: [answer id]}` for the documents among `positions` whose
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
-    out. An answer is given once it holds a choice or a text."""
+    out. An answer is given once it holds a choice or a text, `other` once it
+    holds a text."""
     located = locate(compass_vault, request)
     if located is None:
         return {}
@@ -2863,7 +2925,9 @@ def _answer_state(request_path, request, lifecycle):
 def _verdict_states(request_path, request):
     """`[{"index", "file", "state", "moved"}]`, one per listed document: its
     current verdict as `unanswered`, `approved` or `changes`; `moved` is True
-    for a document a newer review took over."""
+    for a document a newer review took over. A page to read has no entry."""
+    if is_read_only(request):
+        return []
     current = current_verdicts(request_path, request)
     moved = moved_indexes(request_path, request)
     return [{"index": i, "file": name, "state": current.get(i, "unanswered"), "moved": i in moved}
@@ -3152,7 +3216,7 @@ def send_files(request_path):
     `n` or `index` is not an integer, is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".send.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _SEND_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".send." != prefix:
             continue

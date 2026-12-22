@@ -69,6 +69,7 @@ sys.path.insert(0, str(CLI_DIR))
 
 import maincli  # noqa: E402
 import sessionslib  # noqa: E402
+import tmplib  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "transcripts"
 STATE_FIXTURE = FIXTURES / "state-session.jsonl"
@@ -151,7 +152,7 @@ def items(lines):
 class StateFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(tmplib.remove_tree, self.root)
         self.project = self.root / "proj"
         self.project.mkdir()
         (self.project / ".compass").mkdir()
@@ -216,14 +217,11 @@ class StateFixture(unittest.TestCase):
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_command_is_registered_with_its_one_line_description(self):
+    def test_command_is_registered(self):
         """Adversarial where: the command module exists but `maincli` never lists it."""
         self.assertIn("session-state", maincli.VALID_COMMANDS)
         args = maincli.build_parser().parse_args(["session-state"])
         self.assertEqual(args.command, "session-state")
-        description = dict(maincli.COMMAND_SPECS)["session-state"]
-        self.assertIn("compaction", description)
-        self.assertIn("no model call", description)
 
     def test_cli_launcher_prints_the_block_for_the_fixture_transcript(self):
         """Adversarial where: registration resolves in the dispatcher but the launcher path

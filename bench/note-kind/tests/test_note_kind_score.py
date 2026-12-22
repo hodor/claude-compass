@@ -7,14 +7,12 @@ and a sample builder that must never write outside its scratch folder or put
 note text into a page unescaped.
 """
 
-import html
 import json
 import random
 
 import pytest
 
 from note_kind_helpers import (
-    CHOICE_LABELS,
     build_calls,
     build_gold,
     list_files,
@@ -282,29 +280,33 @@ def run_build(tmp_path, source_notes, *, out_dir=None):
     return sample.build_sample(paths, out), out
 
 
-def test_the_sample_has_30_notes_drawn_from_the_sources_with_no_repeats(tmp_path):
+def test_the_sample_is_full_size_drawn_from_the_sources_with_no_repeats(tmp_path):
     """Adversarial where: a note present in both sources is drawn twice, the
     sample is short when the pool is rich, or it holds a note that is in
     no source."""
     first = make_notes("g", 50)
     second = make_notes("n", 12) + first[:3]
     chosen, out = run_build(tmp_path, [first, second])
-    assert len(chosen) == 30
-    assert len({n["id"] for n in chosen}) == 30
+    size = load_module("build_sample").SAMPLE_SIZE
+    assert len(first) + len(second) - 3 > size
+    assert len(chosen) == size
+    assert len({n["id"] for n in chosen}) == size
     pool = {n["id"]: n["text"] for n in first + second}
     for note in chosen:
         assert pool[note["id"]] == note["text"]
     assert json.loads((out / "sample.json").read_text(encoding="utf-8")) == chosen
 
 
-def test_the_sample_size_is_30_at_the_pool_boundaries(tmp_path):
-    """Adversarial where: an off-by-one at the pool size, such as exactly 30
-    available notes yielding 29, or 31 available yielding 31."""
-    for pool_size in (30, 31):
+def test_the_sample_size_holds_at_the_pool_boundaries(tmp_path):
+    """Adversarial where: an off-by-one at the pool size, such as exactly
+    SAMPLE_SIZE available notes yielding one fewer, or one more available
+    yielding one more."""
+    size = load_module("build_sample").SAMPLE_SIZE
+    for pool_size in (size, size + 1):
         scratch = tmp_path / f"pool{pool_size}"
         chosen, _ = run_build(scratch, [make_notes("p", pool_size)])
-        assert len(chosen) == 30, pool_size
-        assert len({n["id"] for n in chosen}) == 30, pool_size
+        assert len(chosen) == size, pool_size
+        assert len({n["id"] for n in chosen}) == size, pool_size
 
 
 def test_building_writes_no_file_outside_the_scratch_folder(tmp_path, monkeypatch):
@@ -333,31 +335,3 @@ def test_an_out_dir_outside_the_scratch_folder_is_refused_and_left_empty(tmp_pat
         with pytest.raises(ValueError):
             sample.build_sample([source], target)
         assert not target.exists() or list_files(target) == set(), name
-
-
-def test_the_page_shows_every_note_with_the_four_choices_and_no_network_or_path(tmp_path):
-    """Adversarial where: the page drops a note, offers fewer than four choices
-    per note, loads a script or style from the network, or embeds the absolute
-    path of the folder it was built in."""
-    chosen, out = run_build(tmp_path, [make_notes("g", 30)])
-    page = (out / "page.html").read_text(encoding="utf-8")
-    for note in chosen:
-        assert html.escape(note["text"]) in page, note["id"]
-    for label in CHOICE_LABELS:
-        assert page.count(label) >= 30, label
-    assert "http://" not in page and "https://" not in page
-    assert str(tmp_path) not in page
-    assert tmp_path.as_posix() not in page
-
-
-def test_note_text_with_markup_is_escaped_in_the_page(tmp_path):
-    """Adversarial where: a note that quotes markup, such as a pasted tag or an
-    ampersand, is written raw, so the page renders it or loses the text."""
-    notes = make_notes("g", 30)
-    notes[0]["text"] = "Use <b>bold</b> & check <script>x</script>"
-    chosen, out = run_build(tmp_path, [notes])
-    page = (out / "page.html").read_text(encoding="utf-8")
-    assert "<script>x</script>" not in page
-    assert "<b>bold</b>" not in page
-    assert html.escape(notes[0]["text"]) in page
-    assert len(chosen) == 30
