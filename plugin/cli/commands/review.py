@@ -71,7 +71,7 @@ document whose current verdict no waiter has handed on yet (unanswered, or
 with an answer or revision not handed on); once the review is closed and
 everything is handed on, no `still open` line follows.
 
-Every request `compass review` writes carries `"revisable": true`, so the
+Every request `compass review` writes without `--read-only` carries `"revisable": true`, so the
 review stays open after every document is answered, until `--close`, a later
 request for one of its documents, or 24 hours after the newest answer or
 revision close it (the rule is in `reviewlib`). Sending a request for a
@@ -92,7 +92,8 @@ The review counts as answered from the moment it is written (see `reviewlib`):
 `--status <id>` shows `verdict: none (to read)`, the `--status` list leaves it
 out, and `--wait <id>` on it exits 1. It closes on Close, on `--close <id>`,
 when a later request lists one of its documents, or 24 hours after its request.
-`--read-only` goes with files, `--why` and `--title` only: with `--timeout`,
+A page to read never withdraws, replaces or lends notes to a review that asks for an
+answer. `--read-only` goes with files, `--why` and `--title` only: with `--timeout`,
 `--no-wait` or any separate-run option the command exits 1 with the usage line.
 
 `compass review --wait <id> [--timeout S]` waits on the same request again:
@@ -1150,8 +1151,9 @@ def run(args):
     if opts["editor"] is not None:
         return _editor(opts["editor"])
 
+    read_only = opts["read_only"]
     try:
-        documents, surface, context, compass_vault, root, commit = _prepare(given, opts["read_only"])
+        documents, surface, context, compass_vault, root, commit = _prepare(given, read_only)
     except NeedsPage as exc:
         print(exc)
         return 1
@@ -1166,15 +1168,14 @@ def run(args):
     # request is withdrawn, and its waiter reports it withdrawn; in a
     # several-document request only that document moves to the new review,
     # and the others stay open.
-    read_only = opts["read_only"]
     carried = None if read_only else reviewlib.carried_notes(compass_vault, documents)
     for document in documents:
-        while (older := reviewlib.under_review(compass_vault, document)) is not None:
+        while not read_only and (older := reviewlib.under_review(compass_vault, document)) is not None:
             if not _is_last_open_row(compass_vault, older) and reviewlib.move_out(compass_vault, older, document):
                 continue
             if not reviewlib.cancel(compass_vault, older.get("id")):
                 break
-        for path, _ in reviewlib.open_answered(compass_vault, document):
+        for path, _ in reviewlib.open_answered(compass_vault, document, read_only):
             reviewlib.closed_path(path).write_bytes(b"")
     several = len(documents) > 1
     changes = b"" if read_only else reviewlib.changes_record(compass_vault, root, documents)

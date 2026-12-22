@@ -15,8 +15,9 @@ A review is two JSON files in the Compass vault's `tmp/review/`:
   a document of the request, and absent otherwise. `read_only` is `true` on a
   page to read (`compass review --read-only`) and absent otherwise; such a
   request carries no `revisable`, no notes carried over from an earlier review
-  and no changes record, and is answered from the moment it is written (see
-  below). `commit` is the full sha of the git HEAD the
+  and no changes record, is answered from the moment it is written, and is
+  invisible to the reviews that ask for an answer: it is never their next
+  version, never replaces them and never lends them notes (see below). `commit` is the full sha of the git HEAD the
   request was sent at; the changes made during the review are everything that
   differs from it. A document git ignores has no commit of its own, so its
   request still records HEAD and its report simply differs from it in nothing.
@@ -795,7 +796,7 @@ def _earlier_bodies(compass_vault, paths, before=None):
         if limit is not None and path.name[:STAMP] >= limit:
             continue
         earlier = read_json(path)
-        if earlier is None or not isinstance(earlier.get("id"), str):
+        if earlier is None or not isinstance(earlier.get("id"), str) or is_read_only(earlier):
             continue
         for position, placed in enumerate(_listed_paths(earlier, compass_vault)):
             slot = next((i for i in sorted(unplaced) if placed is not None and _same_path(placed, wanted[i])), None)
@@ -1308,6 +1309,9 @@ def untaken_revisions(request_path, request):
     return {index for index, _, _, path in revisions(request_path, request) if not marker_of(path).exists()}
 
 
+READ_ONLY_REFUSAL = "This page is for reading; there is nothing to answer."
+
+
 def is_read_only(request):
     """Whether the request is a page to read: `"read_only": true`, with nothing
     to answer. A request that could not be read yet is not."""
@@ -1371,7 +1375,8 @@ def _window_start(request_path, request):
 def _later_requests(request_path, request, only=None):
     """The request files, oldest first, with a later timestamp in the same
     folder that list one of this request's documents; with `only`, a set of
-    positions, one of those documents."""
+    positions, one of those documents. A page to read is later only for a page
+    to read: it never replaces a review that asks for an answer."""
     stamp = Path(request_path).name[:STAMP]
     vault = vault_of_request(request_path)
     mine = _placed(request, vault, only)
@@ -1382,6 +1387,8 @@ def _later_requests(request_path, request, only=None):
         if other.name[:STAMP] <= stamp:
             continue
         later = read_json(other)
+        if is_read_only(later) and not is_read_only(request):
+            continue
         if later is not None and any(_same_path(a, b) for a in _placed(later, vault) for b in mine):
             found.append((other, later))
     return found
@@ -1446,9 +1453,10 @@ def is_closed(request_path, request, now=None):
     return has_ended(request_path, request, now)
 
 
-def open_answered(compass_vault, document):
+def open_answered(compass_vault, document, read_only=False):
     """`(path, request)` for every revisable request that lists `document`,
-    has every document answered and is not closed yet."""
+    has every document answered and is not closed yet. With `read_only`, the
+    page-to-read requests among them only."""
     directory = review_dir(compass_vault)
     target = Path(document).resolve()
     found = []
@@ -1457,7 +1465,7 @@ def open_answered(compass_vault, document):
     for path in sorted(directory.glob("*.request.json")):
         request = read_json(path)
         if (request is None or not is_revisable(request) or not is_answered(path, request)
-                or is_closed(path, request)):
+                or is_closed(path, request) or (read_only and not is_read_only(request))):
             continue
         if any(_same_path(listed, target) for listed in _placed(request, compass_vault)):
             found.append((path, request))
@@ -2698,7 +2706,6 @@ def load_machine(path=None):
     return machine
 
 
-READ_ONLY_REFUSAL = "This page is for reading; there is nothing to answer."
 # The states of the parts a review's files hold, as the table of `machine.js` names them.
 ENDED_LIFECYCLES = ("closed", "withdrawn", "replaced")
 WORKING_SENDS = ("saved_waiting", "saved_unheard", "taken", "working", "stranded")

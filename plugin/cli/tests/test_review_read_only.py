@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 from commands import review as review_command  # noqa: E402
 from tests.test_review_serve import http_request  # noqa: E402
-from tests.test_review_web import WebProject, serve_module, web_module  # noqa: E402
+from tests.test_review_web import WebProject  # noqa: E402
 
 TITLE = "Where Compass's tokens went"
 SKILL = Path(__file__).resolve().parents[2] / "skills" / "web-review" / "SKILL.md"
@@ -41,7 +41,7 @@ def actions(text):
 class ReadOnlyProject(WebProject):
     """A committed record and page reviewed in the browser."""
 
-    def read(self, *extra, **kw):
+    def read(self, *extra):
         """`compass review <record> <page> --read-only`; (code, out, err)."""
         return self.review(str(self.doc), str(self.page), "--read-only", "--title", TITLE, *extra)
 
@@ -158,7 +158,7 @@ class Bar(ReadOnlyProject):
         self.assertIn('data-state="to_read"', bar)
         self.assertIn("To read: nothing to answer", bar)
         self.assertRegex(bar, r'aria-label="Close"')
-        self.assertIn(f'class="review-title"', bar)
+        self.assertIn('class="review-title"', bar)
         self.assertIn("Where Compass&#x27;s tokens went", bar)
 
     def test_the_bar_loads_no_note_layer(self):
@@ -228,14 +228,11 @@ console.log(JSON.stringify(calls));
 
 
 class Refusals(ReadOnlyProject):
-    def files_now(self):
-        return self.snapshot()
-
     def test_an_approval_or_a_finish_gets_409_and_writes_no_file(self):
         """Adversarial where: an approval, a request for changes or a finish
         sent to the service is written as an answer or closes the review."""
         self.sent()
-        before = self.files_now()
+        before = self.snapshot()
         self.assertEqual(self.verdict(0, "approved"), 409)
         self.assertEqual(self.verdict(0, "changes", note="no"), 409)
         self.assertEqual(self.route("done", {})[0], 409)
@@ -243,7 +240,7 @@ class Refusals(ReadOnlyProject):
         status, _, _ = http_request(self.service.port, "POST", f"/r/{self.rid}/1/{self.token()}/message",
                                     body={"type": "send", "notes": []})
         self.assertEqual(status, 409)
-        self.assertEqual(self.files_now(), before)
+        self.assertEqual(self.snapshot(), before)
         self.assertFalse(reviewlib.closed_path(self.request_file()).exists())
 
     def test_the_library_refuses_an_answer_and_a_finish(self):
@@ -337,12 +334,54 @@ class Lifecycle(ReadOnlyProject):
         self.assertIn("nothing to wait for", err)
 
     def test_close_by_command_writes_the_marker(self):
-        """Adversarial where: `--close` refuses a review no document of which
-        waits."""
+        """Adversarial where: `--close` refuses a page to read that no document
+        waits on."""
         self.sent()
         code, _, err = self.review("--close", self.rid)
         self.assertEqual(code, 0, err)
         self.assertTrue(reviewlib.closed_path(self.request_file()).exists())
+
+
+class BesideReviewsThatAskForAnAnswer(ReadOnlyProject):
+    def ids(self, *stamps):
+        made = iter(f"{stamp}-aaaaaa" for stamp in stamps)
+        patcher = mock.patch.object(reviewlib, "new_id", lambda: next(made))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_page_to_read_of_a_waiting_record_leaves_that_review_waiting(self):
+        """Adversarial where: sending a page to read withdraws the review whose
+        answer a person still owes."""
+        self.serve()
+        waiting = self.send(str(self.doc), str(self.page), "--title", "Ship it?")
+        self.rid = waiting["id"]
+        code, out, _ = self.read()
+        self.assertEqual(code, 0, out)
+        path = self.request_path(waiting["id"])
+        self.assertTrue(path.exists())
+        self.assertEqual([r["id"] for r in reviewlib.pending(self.vault)], [waiting["id"]])
+        self.assertFalse(reviewlib.is_closed(path, waiting))
+
+    def test_a_page_to_read_is_not_the_next_version_of_a_review_that_asked_for_changes(self):
+        """Adversarial where: an older review that asked for changes offers a
+        page to read as its next version."""
+        self.ids("20990101T000001", "20990101T000002")
+        self.serve()
+        asked = self.send(str(self.doc), str(self.page), "--title", "Ship it?")
+        path = self.request_path(asked["id"])
+        reviewlib.answer_document(path, asked, 0, "changes", "narrow it")
+        self.assertEqual(reviewlib.next_version(path, asked), {"id": None})
+        self.read()
+        self.assertEqual(reviewlib.next_version(path, asked), {"id": None})
+        self.assertFalse(reviewlib.is_closed(path, asked))
+
+    def test_a_review_after_a_page_to_read_is_not_marked_a_revision_of_it(self):
+        """Adversarial where: a review is marked as a revision of a page that
+        asked nothing, so its page opens with a box about changes since."""
+        self.ids("20990101T000001", "20990101T000002")
+        self.sent()
+        later = self.send(str(self.doc), str(self.page), "--title", "Again")
+        self.assertNotIn("revision", later)
 
 
 class Skill(unittest.TestCase):
