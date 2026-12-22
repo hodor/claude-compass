@@ -87,11 +87,6 @@ amd64 and arm64).
 The 1,000 reviews cost 3.2 MB; the other 8.3 MB above the interpreter is what
 the service imports (`ctypes`, `reviewlib`, `tempfile`, `pathlib`, `socket`).
 
-## Not measured yet
-
-- Browser tab processor time against a blank page (`tabcpu.py`).
-- Bar page size.
-
 ## After
 
 ### Turn hook, per tool call (`hookcost.py`, the PreToolUse command; a tool call
@@ -115,19 +110,55 @@ about 25 MB per hook).
 | service running, a page just closed | 3486 | 466 |
 | no service | 5082 | 644 |
 
-### Latency, 14 runs, median ms
+### Latency, median ms
+
+`--reply`, `--progress`, page rebuild and Approve: the code before and after,
+run one after the other on the same machine, 8 runs each. The other flows: 14
+runs, against the first table.
 
 | Flow | Hop | before | after |
 |---|---|---|---|
-| Send | click to `--wait` printed | 221 | 84 |
+| Approve | click to `--wait` printed | 335 | 125 |
+| Approve | file on disk to `--wait` printed | 324 | 110 |
+| `--reply` | command start to page shows it | 180 | 93 |
+| `--reply` | file on disk to page shows it | 48 | 22 |
+| `--progress` | command start to page shows it | 226 | 140 |
+| page rebuild | command start to page shows it | 599 | 546 |
+| Needs changes | click to `--wait` printed | 298 | 92 |
+| Send | click to `--wait` printed | 221 | 78 |
 | Send | file on disk to `--wait` printed | 166 | 11 |
-| Approve | click to `--wait` printed | 312 | 132 |
-| Needs changes | click to `--wait` printed | 298 | 140 |
-| `--reply` | command start to page shows it | 152 | 83 |
-| `--reply` | file on disk to page shows it | 44 | 14 |
-| `--progress` | command start to page shows it | 184 | 110 |
-| Note save / Answer | click to file on disk | 14 / 12 | 16 / 13 |
+| Note save | click to file on disk | 14 | 13 |
+| Answer | click to file on disk | 12 | 10 |
 
-The 4 s slowest runs of the first table were one run during which other
-measurements loaded the machine; 14 runs after the change show none above
-0.3 s. Click to painted feedback stays at one frame, 16 to 18 ms.
+Click to painted feedback is one frame, 16 to 19 ms. The targets of 50 ms from
+click to `--wait` printed and from an agent's command to the page are not met.
+
+### Bar page
+
+| | before | after |
+|---|---|---|
+| bytes of the bar page | 249,629 | 6,956 |
+
+The script and the style are two files the browser keeps (`/static/`, `ETag`,
+`immutable`). The document page in the frame holds the note layer inline.
+
+### Browser tab, processor seconds per minute (`tabcpu.py`, 60 s; blank page 0.38)
+
+| State | before | after |
+|---|---|---|
+| ready | 2.73 | 0.47 |
+| working | 31.45 | 0.30 |
+| answered | 2.16 | 0.19 |
+
+The working band, the spinner and the character move for 5 to 6 s after a state
+starts, then rest.
+
+### Memory, private MB
+
+| Process | before | after |
+|---|---|---|
+| interpreter alone | 5.3 | 5.3 |
+| service, 0 reviews | 13.6 | 13.4 |
+| service, 1,000 reviews | 16.8 | 17.6 |
+
+The 1,000 reviews cost 0.8 MB more than before.
