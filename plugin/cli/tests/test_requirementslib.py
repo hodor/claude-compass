@@ -20,15 +20,10 @@ import hashlib
 import os
 import sys
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import requirementslib  # noqa: E402
-
-SAMPLE_SPEC = (
-    Path(__file__).resolve().parent / "fixtures" / "requirements" / "SPEC-sample-outcome-kpi.md"
-)
 
 SPEC = """---
 title: "Sample"
@@ -171,19 +166,6 @@ class ExtractRequirementsTest(unittest.TestCase):
         body = "# T\n\n## Problem\n\n- a bullet\n\nSome prose.\n"
         self.assertEqual(requirementslib.extract_requirements(body), [])
         self.assertEqual(requirementslib.extract_requirements(""), [])
-
-    def test_sample_spec_yields_outcome_constraint_and_kpi_without_decisions(self):
-        """Adversarial where: the sample spec has no D-NN, no Success
-        Criteria and one Constraints bullet; it must yield O-1, C-1 and K-1
-        and no decision or success row, with the KPI text on K-1."""
-        rows = requirementslib.extract_requirements(SAMPLE_SPEC.read_text(encoding="utf-8"))
-        found = ids(rows)
-        self.assertTrue({"O-1", "C-1", "K-1"} <= set(found), found)
-        self.assertFalse([i for i in found if i.startswith(("D-", "S-"))], found)
-        self.assertEqual(found.count("C-1"), 1)
-        self.assertEqual(found.count("K-1"), 1)
-        kpi = [row for row in rows if row["id"] == "K-1"][0]
-        self.assertIn("copying a figure by hand", kpi["text"])
 
 
 class RowsForTaskTest(unittest.TestCase):

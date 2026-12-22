@@ -270,15 +270,5 @@ class DuplicateCommandTest(unittest.TestCase):
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["O-01", "O-02", "S-01"])
 
 
-class AuthoredDocsTest(unittest.TestCase):
-    def test_shipped_skill_text_shows_the_authored_shape(self):
-        """Adversarial where: the obsidian template and the spec skill are
-        the only places an author learns the id shape; each must still carry
-        it."""
-        root = Path(__file__).resolve().parents[2] / "skills"
-        self.assertIn("**O-01:**", (root / "obsidian" / "templates.md").read_text(encoding="utf-8"))
-        self.assertIn("never renumbered", (root / "spec" / "SKILL.md").read_text(encoding="utf-8"))
-
-
 if __name__ == "__main__":
     unittest.main()

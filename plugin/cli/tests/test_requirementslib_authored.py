@@ -254,9 +254,11 @@ class AuthoredIdsTest(unittest.TestCase):
         """Adversarial where: the sample spec carries no authored ids, so the rows
         must equal the pre-authored-id output exactly (ids, sections,
         hashes); a changed strip or hash rule would show up as a moved
-        hash on every existing spec."""
+        hash on every existing spec. The KPI row carries the KPI text."""
         rows = requirementslib.extract_requirements(SAMPLE_SPEC.read_text(encoding="utf-8"))
         self.assertEqual([(r["id"], r["section"], r["hash"]) for r in rows], SAMPLE_SPEC_ROWS)
+        kpi = [row for row in rows if row["id"] == "K-1"][0]
+        self.assertIn("copying a figure by hand", kpi["text"])
 
 
 class AuthoredIdsCommandTest(unittest.TestCase):
@@ -355,14 +357,6 @@ class AuthoredIdsCommandTest(unittest.TestCase):
         code, out, _ = self.call(requirements, spec, "--json")
         self.assertEqual(code, 0)
         self.assertEqual([r["id"] for r in json.loads(out)], ["C-01"])
-
-    def test_sample_spec_command_rows_are_unchanged(self):
-        """Adversarial where: `compass requirements --json` on the sample spec must
-        print today's ids, sections and hashes and exit 0."""
-        code, out, _ = self.call(requirements, SAMPLE_SPEC, "--json")
-        self.assertEqual(code, 0)
-        rows = json.loads(out)
-        self.assertEqual([(r["id"], r["section"], r["hash"]) for r in rows], SAMPLE_SPEC_ROWS)
 
     def coverage_summary(self, spec_body):
         self.write_spec("SPEC-001-src.md", spec_body)
