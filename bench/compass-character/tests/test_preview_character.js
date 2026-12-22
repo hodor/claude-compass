@@ -54,7 +54,7 @@ const artOf = (api) => all(api.el).find((e) => e.getAttribute("class") === "cn-c
 describe("the preview character", () => {
   it("lists every state and event look", () => {
     const c = character();
-    assert.ok(c.STATES.length === 43 && c.EVENTS.length === 75);
+    assert.ok(c.STATES.length === 46 && c.EVENTS.length === 79);
     assert.deepEqual([...c.LOOKS].sort(), [...c.STATES, ...c.EVENTS].sort());
     assert.ok(c.STATES.every((id) => id.startsWith("state_")));
     assert.ok(c.EVENTS.every((id) => id.startsWith("event_")));

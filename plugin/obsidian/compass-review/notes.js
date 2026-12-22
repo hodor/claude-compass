@@ -45,6 +45,9 @@
 //                      { type: "finished-seen" } once the finished words are closed
 //   options.character  the character module (character.js; boot passes the page's CompassCharacter): the
 //                      layer draws the character in the look of the review's state and gives it its words
+//   options.answer     the state of the human's answer when the page loads: "idle", "saved_waiting" (an
+//                      answer is written and Compass has not taken it) or "taken" (Compass took it and is
+//                      acting); options.answers is how many answer files the review holds
 //   options.machine    the review state list module (machine.js; boot passes the page's CompassMachine): it
 //                      names the look and the words of each state and event the character shows
 //
@@ -113,6 +116,9 @@
 //               review finished with the send unanswered), idle
 //   connection  reconnecting and connected again (messages of type connection)
 //   page        stale and reloading (messages of type page)
+//   answer      saved_waiting and taken (a message of type answer-state { state, answers?, local? }; the
+//               page sends one with local true the moment an answer is accepted, and the service's own
+//               readings follow); idle once a done status counts every answer handed on
 // A change of state plays the look of the event that caused it once, with that event's words, and the
 // character then settles into the look of the state shown. A state no event leads to is shown at once.
 // Where no state is louder than the quiet ones the character shows the lifecycle state. A done status
@@ -991,10 +997,13 @@
     return out + (cut ? "..." : "");
   }
 
+  const ANSWER_STATES = ["idle", "saved_waiting", "taken"];
+
   function validStatus(raw) {
     if (!isObject(raw) || (raw.state !== "working" && raw.state !== "done")) return null;
-    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null };
+    const out = { state: raw.state, text: typeof raw.text === "string" ? raw.text : "", step: null, of: null, afterSend: null, afterAnswers: null };
     if (Number.isInteger(raw.after_send) && raw.after_send >= 0) out.afterSend = raw.after_send;
+    if (Number.isInteger(raw.after_answers) && raw.after_answers >= 0) out.afterAnswers = raw.after_answers;
     if (Number.isInteger(raw.step) && Number.isInteger(raw.of) && raw.step >= 1 && raw.of >= raw.step) {
       out.step = raw.step;
       out.of = raw.of;
@@ -2169,14 +2178,22 @@
     // ---- the character's state ----
     const machine = options.machine && options.machine.MACHINE && typeof options.machine.shown === "function" ? options.machine : null;
     const heldStates = { connection: "connected", page: "idle" };
+    let answerState = ANSWER_STATES.includes(options.answer) ? options.answer : "idle";
+    let answerCount = Number.isInteger(options.answers) && options.answers > 0 ? options.answers : 0;
     let sendPosting = false;
     let sendFailed = false;
     let shownStates = null;
     let shownKey = null;
     let eventHint = null;
 
+    // Whether the status was written after every answer was handed on; a status that counts none is read as
+    // covering them.
+    function answersCovered() {
+      return !status || status.afterAnswers === null || status.afterAnswers >= answerCount;
+    }
+
     function doneCurrent() {
-      return !!status && status.state === "done" && (status.afterSend === null || status.afterSend >= sends);
+      return !!status && status.state === "done" && (status.afterSend === null || status.afterSend >= sends) && answersCovered();
     }
 
     function sendState() {
@@ -2189,7 +2206,13 @@
     }
 
     function knownStates() {
-      return { lifecycle: finished ? "closed" : "open", send: sendState(), connection: heldStates.connection, page: heldStates.page };
+      return {
+        lifecycle: finished ? "closed" : "open",
+        send: sendState(),
+        answer: finished ? "idle" : answerState,
+        connection: heldStates.connection,
+        page: heldStates.page,
+      };
     }
 
     function keyOf(states) {
@@ -2318,6 +2341,7 @@
     }
 
     function speakRoundEnd() {
+      if (!answersCovered()) return;
       const words = doneWords();
       if (words === spoken) return;
       spoken = words;
@@ -2993,7 +3017,7 @@
       // A review opened with a stored tour and no send yet plays it as round 1,
       // so a revised page shows its tour the first time it is opened.
       const round = Math.max(sends, 1);
-      if (finished || tourActive || !status || status.state !== "done" || round <= seenRound) return;
+      if (finished || tourActive || !status || status.state !== "done" || !answersCovered() || round <= seenRound) return;
       if (typing()) return;
       if (planned() && !tourSteps.some((s) => s.order === 1)) return;
       const list = tourSteps.filter(stepAlive);
@@ -3188,6 +3212,23 @@
       renderStatus();
     }
 
+    function receiveAnswerState(message) {
+      if (finished || !ANSWER_STATES.includes(message.state)) return;
+      if (message.local === true) {
+        if (answerState !== "idle") return;
+        answerCount += 1;
+      } else if (Number.isInteger(message.answers) && message.answers >= 0) answerCount = message.answers;
+      if (answerState === message.state) return;
+      answerState = message.state;
+      eventHint = answerState === "saved_waiting" ? "answer_written" : answerState === "taken" ? "waiter_takes_answer" : "agent_done_with_answer";
+      renderStatus();
+      if (answerState === "idle" && doneCurrent()) {
+        spoken = null;
+        speakRoundEnd();
+        startTourIfReady();
+      }
+    }
+
     function receive(message) {
       if (!isObject(message)) return;
       if (message.type === "finished") {
@@ -3214,6 +3255,8 @@
           if (!next) return;
           // A done written before the latest send belongs to an earlier round.
           if (next.state === "done" && next.afterSend !== null && next.afterSend < sends) return;
+          // A done written before the newest answer was handed on does not answer it.
+          if (next.state === "done" && next.afterAnswers !== null && next.afterAnswers < answerCount) return;
           status = next;
           if (next.state === "done") sendPending = false;
           sendPosting = false;
@@ -3261,6 +3304,8 @@
         heldStates.page = message.state;
         eventHint = message.state === "stale" ? "page_file_changed" : "reload_when_quiet";
         refreshCharacter();
+      } else if (message.type === "answer-state") {
+        receiveAnswerState(message);
       } else if (message.type === "tour-at") {
         tourAt(message.order);
       } else if (message.type === "move-proposal") {
@@ -3441,6 +3486,8 @@
       seenRound: state.seen_round || 0,
       position: state.document,
       finished: state.finished === true,
+      answer: state.answer,
+      answers: state.answers,
       widgets: Array.isArray(window.CompassWidgets) ? window.CompassWidgets : [],
       character: window.CompassCharacter || null,
       machine: window.CompassMachine || null,

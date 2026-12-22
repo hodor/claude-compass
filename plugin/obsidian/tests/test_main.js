@@ -10043,7 +10043,7 @@ describe("page adversarial: the real command line and the add-on over one notes 
     assert.equal(progressed.code, 0, progressed.err);
     await pxModified(ctx);
     const status = await pgUntil(() => pxFresh(ctx.frame, base).find((m) => m.type === "status"), "the status on the page");
-    assert.deepEqual(status.status, { state: "working", text: "On it", step: 2, of: 5, after_send: 1 });
+    assert.deepEqual(status.status, { state: "working", text: "On it", step: 2, of: 5, after_send: 1, after_answers: 0 });
 
     const steps = path.join(ctx.base, "steps.json");
     fs.writeFileSync(steps, JSON.stringify([{ note: "n1", text: "The card now names the gate." }]));

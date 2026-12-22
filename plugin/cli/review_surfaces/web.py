@@ -106,6 +106,8 @@ STATE_WORDS = {
     "closed": "Review finished: closed, read-only",
     "preparing": "Compass is preparing the next version",
     "ready": "Next version is ready",
+    "saved": "Answer saved. Waiting for Compass to take it.",
+    "acting": "Compass took your answer and is acting on it.",
 }
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
@@ -206,7 +208,8 @@ BAND_STYLE = """
   white-space: nowrap; }
 @keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
 @media (prefers-reduced-motion: reduce) {
-  .review-band, .review-state[data-state=working]::before, .review-state[data-state=preparing]::before {
+  .review-band, .review-state[data-state=working]::before, .review-state[data-state=preparing]::before,
+  .review-state[data-state=acting]::before {
     animation: none; }
 }
 """
@@ -249,7 +252,7 @@ button.icon-only { padding: 6px; line-height: 0; }
   outline-offset: 2px; }
 [role=tabpanel] { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 [role=tabpanel][hidden] { display: none; }
-.stage { flex: 1; min-height: 0; display: flex; }
+.stage { flex: 1; min-height: 0; display: flex; position: relative; }
 .stage iframe { flex: 1; border: 0; background: #ffffff; }
 .decision { margin: auto; max-width: 42rem; padding: 32px; text-align: center; }
 .decision .callout { display: inline-block; padding: 2px 12px; border-radius: 999px;
@@ -347,9 +350,12 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
   color: #3ccf7f; background: #3ccf7f; box-shadow: 0 0 0 3px #12301f; text-indent: 100%; }
 .review-state[data-state=working] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=preparing] { color: #9dc0ff; background: #1d2a44; }
+.review-state[data-state=saved] { color: #ffd166; background: #3a3014; }
+.review-state[data-state=acting] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=ready] { color: #6fd39b; background: #12301f; }
 .review-state[data-state=closed] { color: #ffb4b4; background: #3a1a1a; }
-.review-state[data-state=working]::before, .review-state[data-state=preparing]::before {
+.review-state[data-state=working]::before, .review-state[data-state=preparing]::before,
+.review-state[data-state=acting]::before {
   content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
   vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: review-spin .9s linear infinite; }
@@ -796,8 +802,51 @@ BAR_SCRIPT = r"""
     since.hidden = !seen.since;
     since.setAttribute("aria-pressed", seen.sinceOpen ? "true" : "false");
   }
+  function frameOfWindow(source) {
+    var frames = Array.prototype.slice.call(document.querySelectorAll(".stage iframe"));
+    for (var k = 0; k < frames.length; k++) if (frames[k].contentWindow === source) return frames[k];
+    return null;
+  }
+  // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
+  // takes the old one's place once it has loaded, so the stage never shows a blank frame.
+  function swapFrame(old, source) {
+    source.postMessage({ type: "compass-reload-ack" }, "*");
+    if (old.swapping) return;
+    old.swapping = true;
+    var next = document.createElement("iframe");
+    next.setAttribute("title", old.getAttribute("title") || "");
+    next.setAttribute("style", "position:absolute;left:0;top:0;width:100%;height:100%;border:0;visibility:hidden");
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      if (next.remove) next.remove();
+      old.swapping = false;
+      old.setAttribute("src", old.getAttribute("src"));
+    }, 15000);
+    next.addEventListener("load", function () {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      next.removeAttribute("style");
+      old.parentNode.replaceChild(next, old);
+      renderDeck();
+    });
+    next.setAttribute("src", old.getAttribute("src"));
+    old.parentNode.appendChild(next);
+  }
+  function tellFrames(message) {
+    Array.prototype.forEach.call(document.querySelectorAll(".stage iframe"), function (frame) {
+      if (frame.contentWindow) frame.contentWindow.postMessage(message, "*");
+    });
+  }
   if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("message", function (event) {
     var data = event.data;
+    if (data && data.type === "compass-reload") {
+      var old = frameOfWindow(event.source);
+      if (old) swapFrame(old, event.source);
+      return;
+    }
     if (data && data.type === "compass-tour") {
       var from = Array.prototype.some.call(document.querySelectorAll(".stage iframe"), function (frame) {
         return frame.contentWindow === event.source;
@@ -1016,10 +1065,9 @@ BAR_SCRIPT = r"""
       showBanner(seen);
       syncBand(seen);
       if (seen.state === "ready" && seen.next && movable) { moveTo(seen.next); return; }
-      if (seen.state === "working" || seen.state === "preparing") {
-        movable = true;
-        pollAgain();
-      }
+      if (seen.state === "closed" || seen.state === "ready") return;
+      if (seen.state === "working" || seen.state === "preparing") movable = true;
+      pollAgain();
     }).catch(function () { if (generation === pollGeneration) pollAgain(); });
   }
   function failure(i, verdict, result) {
@@ -1065,6 +1113,8 @@ BAR_SCRIPT = r"""
         markSent(at, verdict);
         say(at, words[verdict] + ". Sent to Compass.", "sent", verdict);
       });
+      showBanner({ state: "saved", next: "", text: "__SAVED_WORDS__" });
+      tellFrames({ type: "compass-answered", verdict: verdict });
       watchSoon();
     }, function () { busy(i, false); failure(i, verdict, null); }).catch(function () {
       busy(i, false);
@@ -1337,6 +1387,8 @@ __PREVIEW_SCRIPT__
       (doneButton.disabled && !document.body.hasAttribute("data-finished"))) {
     movable = startState === "preparing" || startState === "working";
     watch();
+  } else if (startState !== null && startState !== "closed" && startState !== "ready") {
+    pollAgain();
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
@@ -1345,7 +1397,8 @@ __PREVIEW_SCRIPT__
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
-    "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"])
+    "__FINISH_LABEL__", FINISH_LABEL).replace("__CLOSED_WORDS__", STATE_WORDS["closed"]).replace(
+    "__SAVED_WORDS__", STATE_WORDS["saved"])
 
 FOLLOW_SCRIPT = r"""
 (function () {
@@ -1681,12 +1734,14 @@ def _activity_words(activity):
     return " ".join(activity.split())[:ACTIVITY_CHARS]
 
 
-def _state_line(finished, working, activity, following):
+def _state_line(finished, working, activity, following, answer=None):
     """`(state, text, next_url)` of the bar's top line: `closed` for a finished
     review, unless `following` says the human asked for changes
     (`preparing` while `following` has no `url`, `ready` once it has one);
     `working` while Compass answers a send or reports work under way
-    (`activity` is not None); else `open`."""
+    (`activity` is not None); `saved` while the human's answer waits for Compass
+    to take it and `acting` once Compass took it (`answer` names the state of
+    the review state list's answer part); else `open`."""
     words = _activity_words(activity)
     if finished:
         if following is None:
@@ -1697,6 +1752,10 @@ def _state_line(finished, working, activity, following):
         return "preparing", STATE_WORDS["preparing"] + (f": {words}" if words else ""), None
     if working or activity is not None:
         return "working", f"Compass is working: {words}" if words else STATE_WORDS["working"], None
+    if answer == "saved_waiting":
+        return "saved", STATE_WORDS["saved"], None
+    if answer == "taken":
+        return "acting", STATE_WORDS["acting"], None
     return "open", STATE_WORDS["open"], None
 
 
@@ -1714,7 +1773,7 @@ def render_waiting_list(entries):
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None):
+             waiting=None, answer=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1727,6 +1786,9 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     and None when it reports no work. `following` is, for a closed review whose
     human asked for changes, `{"url": None}` while the next version is being
     prepared and `{"url": <route of its bar>}` once it exists; None otherwise.
+    `answer` is the state of the human's answer, `saved_waiting` or `taken`, or
+    None; the top line then holds the words of that state in place of "Ready for
+    you".
     `project` is the name of the project folder the review came from, or None:
     it shows at the start of the top line and of the tab title, and never as a
     path.
@@ -1749,7 +1811,7 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
             f'aria-label="{FINISH_LABEL}" title="{tip}"{off}>{icon_svg("square-check.svg")}</button>'
             f'{_open_line([i for _, i in asked], "open-questions-all", asked[0][0] if asked else 0)}{note}</div>')
     marked = " data-finished" if finished else ""
-    state, words, url = _state_line(finished, working, activity, following)
+    state, words, url = _state_line(finished, working, activity, following, answer)
     if url:
         target = html.escape(url)
         banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}" '

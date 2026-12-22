@@ -144,3 +144,7 @@ Example, a question card with its own words and one recommended:
 ```
 
 A pick between pictures puts the options on the card in place of `choices`: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. The card format: `card-format.md`.
+
+## Reporting done after an answer
+
+Once a wait prints an answer, the bar and the character say "Compass took your answer and is acting on it" until a done status follows. After you act on the answer, or when there is nothing to do for it, run `compass review --progress <id> done "<what you did>"`. It works on a review with no notes file once any document is answered.

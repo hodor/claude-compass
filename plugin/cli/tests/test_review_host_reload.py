@@ -1,0 +1,277 @@
+"""The served page's host script and the review bar swap a rebuilt page in without a blank frame.
+
+When the stream reports the page file changed, the page tells its layer the page is reloading and then
+asks the bar around it (`compass-reload` to its parent) to load the new copy out of sight. The bar
+acknowledges, loads the page in a second frame that is hidden, and replaces the old frame once the new
+one has loaded; a page with no bar, or one the bar does not answer within half a second, reloads
+itself. The bar tells its page frames when the human's answer was accepted (`compass-answered`) and
+the page's layer hears it as a local `answer-state`.
+
+Adversarial themes: a page that reloads itself while its bar swaps it, a frame replaced before the new
+one has loaded, a frame left hidden for ever after a page that never loads, a bar that swaps a frame
+that did not ask, a page with no parent that waits for an answer nobody gives, and an answer message
+from a window that is not the page's parent.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import reviewserve  # noqa: E402
+from review_surfaces import web  # noqa: E402
+
+HOST_HARNESS = r"""
+const scenario = JSON.parse(process.env.SCENARIO);
+const delivered = [];
+const posts = [];
+const handlers = [];
+let reloads = 0;
+let source = null;
+global.CompassNotes = { boot(host) { host.listen((m) => delivered.push(m)); } };
+const parent = scenario.parent ? { postMessage(m) { posts.push(m); } } : null;
+global.window = { CompassNotes: global.CompassNotes, addEventListener(t, f) { if (t === "message") handlers.push(f); } };
+window.parent = scenario.parent ? parent : window;
+global.location = { pathname: "/r/abc/1/token", reload() { reloads += 1; } };
+global.document = {
+  createElement: () => ({ setAttribute() {}, style: {}, remove() {} }),
+  body: { appendChild() {} },
+  getElementById: () => ({ textContent: '{"finished": false, "page": ""}' }),
+};
+global.EventSource = function () { source = this; this.close = () => {}; };
+global.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(null) });
+eval(process.env.HOST_SCRIPT);
+const timers = [];
+global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); };
+const tick = () => new Promise((r) => setImmediate(r));
+(async () => {
+  for (const step of scenario.steps) {
+    if (step.kind === "stream") source.onmessage({ data: JSON.stringify(step.message) });
+    else if (step.kind === "window") for (const h of handlers) h({ source: step.from === "parent" ? parent : {}, data: step.message });
+    else if (step.kind === "timers") { for (const t of timers.splice(0)) t.fn(); }
+    for (let i = 0; i < 4; i++) await tick();
+  }
+  console.log(JSON.stringify({ delivered, posts, reloads, timers: timers.map((t) => t.ms) }));
+})();
+"""
+
+
+def run_host(steps, parent=True):
+    env = dict(os.environ, HOST_SCRIPT=reviewserve.HOST_SCRIPT, SCENARIO=json.dumps({"parent": parent, "steps": steps}))
+    done = subprocess.run([shutil.which("node"), "-e", HOST_HARNESS], env=env, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+CHANGED = {"kind": "stream", "message": {"type": "page-changed"}}
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the host script")
+class PageReload(unittest.TestCase):
+    def test_a_page_in_a_bar_shows_reloading_then_asks_the_bar_and_does_not_reload_itself(self):
+        """Adversarial where: the page reloads at once, so the frame goes white while it loads."""
+        out = run_host([CHANGED, {"kind": "window", "from": "parent", "message": {"type": "compass-reload-ack"}},
+                        {"kind": "timers"}])
+        states = [m["state"] for m in out["delivered"] if m["type"] == "page"]
+        self.assertEqual(states, ["stale", "reloading"])
+        self.assertEqual(out["posts"], [{"type": "compass-reload"}])
+        self.assertEqual(out["reloads"], 0)
+
+    def test_a_bar_that_does_not_answer_leaves_the_page_to_reload_itself(self):
+        """Adversarial where: a host that is not the review bar leaves the page stale for ever."""
+        out = run_host([CHANGED, {"kind": "timers"}])
+        self.assertEqual(out["posts"], [{"type": "compass-reload"}])
+        self.assertEqual(out["reloads"], 1)
+
+    def test_an_acknowledgement_from_another_window_is_not_an_answer(self):
+        """Adversarial where: any window can stop the page's own reload."""
+        out = run_host([CHANGED, {"kind": "window", "from": "other", "message": {"type": "compass-reload-ack"}},
+                        {"kind": "timers"}])
+        self.assertEqual(out["reloads"], 1)
+
+    def test_a_page_with_no_bar_reloads_at_once(self):
+        out = run_host([CHANGED], parent=False)
+        self.assertEqual(out["posts"], [])
+        self.assertEqual(out["reloads"], 1)
+        self.assertEqual([m["state"] for m in out["delivered"] if m["type"] == "page"], ["stale", "reloading"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the host script")
+class AnswerReachesThePage(unittest.TestCase):
+    def test_the_bars_message_becomes_a_local_saved_answer_state(self):
+        out = run_host([{"kind": "window", "from": "parent", "message": {"type": "compass-answered", "verdict": "approved"}}])
+        self.assertEqual([m for m in out["delivered"] if m["type"] == "answer-state"],
+                         [{"type": "answer-state", "state": "saved_waiting", "local": True}])
+
+    def test_a_message_from_a_window_that_is_not_the_parent_is_ignored(self):
+        """Adversarial where: another page tells this one an answer was saved."""
+        out = run_host([{"kind": "window", "from": "other", "message": {"type": "compass-answered"}}])
+        self.assertEqual([m for m in out["delivered"] if m["type"] == "answer-state"], [])
+
+
+BAR_HARNESS = r"""
+const vm = require("vm");
+const scenario = JSON.parse(process.env.SCENARIO);
+const script = process.env.BAR_SCRIPT;
+function El(attrs) {
+  this.attrs = Object.assign({}, attrs); this.textContent = ""; this.value = ""; this.disabled = false; this.hidden = false;
+  this.tabIndex = 0; this.listeners = {}; this.children = {}; this.kids = []; this.parentNode = null; this.style = {};
+}
+El.prototype.setAttribute = function (k, v) { this.attrs[k] = String(v); };
+El.prototype.getAttribute = function (k) { return k in this.attrs ? this.attrs[k] : null; };
+El.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
+El.prototype.hasAttribute = function (k) { return k in this.attrs; };
+El.prototype.addEventListener = function (t, f) { this.listeners[t] = f; };
+El.prototype.focus = function () {};
+El.prototype.appendChild = function (c) { c.parentNode = this; this.kids.push(c); return c; };
+El.prototype.replaceChild = function (n, o) { this.kids = this.kids.filter((k) => k !== n); const i = this.kids.indexOf(o); this.kids[i] = n; n.parentNode = this; o.parentNode = null; return o; };
+El.prototype.remove = function () { if (this.parentNode) this.parentNode.kids = this.parentNode.kids.filter((k) => k !== this); this.parentNode = null; };
+El.prototype.querySelector = function (s) { return this.children[s] || null; };
+El.prototype.closest = function () { return null; };
+const banner = new El({ "data-state": scenario.start });
+banner.textContent = "";
+const done = new El({ "data-action": "done" });
+const stage = new El({});
+const frames = scenario.frames.map((src, n) => {
+  const f = new El({ src, title: "Page " + n });
+  f.sent = [];
+  f.contentWindow = { postMessage(m) { f.sent.push(m); } };
+  stage.appendChild(f);
+  return f;
+});
+const panel = new El({ "data-document": "0" });
+panel.children[".state"] = new El({});
+panel.children[".aside"] = new El({});
+panel.children["textarea"] = new El({});
+const buttons = [done];
+["approve", "changes", "open"].forEach((a) => {
+  const b = new El({ "data-action": a, "data-document": "0" });
+  panel.children["[data-action=" + a + "]"] = b; buttons.push(b);
+});
+const tab = new El({ role: "tab", "data-document": "0" });
+const handlers = [];
+const created = [];
+const document = {
+  body: new El({}), documentElement: { classList: { add() {} } },
+  createElement(n) { const e = new El({ tag: n }); e.contentWindow = { postMessage() {} }; created.push(e); return e; },
+  createTextNode(text) { return { text }; },
+  querySelectorAll(sel) {
+    if (sel === "[role=tab]") return [tab];
+    if (sel === "[role=tabpanel]") return [panel];
+    if (sel === "[data-action]") return buttons;
+    if (sel === ".stage iframe") return stage.kids.filter((k) => k.attrs.tag === undefined || k.attrs.tag === "iframe" || k.attrs.src !== undefined);
+    return [];
+  },
+  getElementById() { return panel; },
+  querySelector(sel) {
+    return sel === "[data-action=done]" ? done : sel === ".done-note" ? new El({}) : sel === ".review-state" ? banner : null;
+  },
+};
+const fetched = [];
+const timers = [];
+let answered = scenario.verdictStatus || 200;
+function fetch(url, init) {
+  fetched.push(url);
+  if (/\/verdict$/.test(url)) return Promise.resolve({ status: answered, json: () => Promise.resolve({ type: "answered", documents: [] }) });
+  return Promise.resolve({ status: 200, text: () => Promise.resolve(scenario.bar) });
+}
+const window = { addEventListener(t, f) { if (t === "message") handlers.push(f); } };
+vm.runInNewContext(script, { document, fetch, window, navigator: { userAgent: "x" }, location: { pathname: "/r/old/token", reload() {}, href: "" },
+  Promise, JSON, Number, String, Math, RegExp, Array, Object, clearTimeout() {}, setTimeout(fn, delay) { timers.push({ fn, delay }); } });
+const tick = () => new Promise((r) => setImmediate(r));
+(async () => {
+  const out = {};
+  for (let i = 0; i < 4; i++) await tick();
+  out.fetchedAtStart = fetched.filter((u) => !/verdict/.test(u)).length;
+  out.timersAtStart = timers.map((t) => t.delay).filter((d) => d !== 5000);
+  if (scenario.press) {
+    buttons[1].listeners.click();
+    for (let i = 0; i < 6; i++) await tick();
+    out.sent = frames.map((f) => f.sent);
+    out.banner = { state: banner.getAttribute("data-state"), text: banner.textContent };
+    out.delays = timers.map((t) => t.delay);
+  }
+  if (scenario.reload !== undefined) {
+    const asker = frames[scenario.reload];
+    for (const h of handlers) h({ source: scenario.reload === -1 ? {} : asker.contentWindow, data: { type: "compass-reload" } });
+    out.acks = frames.map((f) => f.sent);
+    out.afterAsk = { kids: stage.kids.length, hidden: created.map((c) => c.attrs.style || null), srcs: created.map((c) => c.attrs.src) };
+    if (scenario.load !== false && created.length) {
+      created[0].listeners.load && created[0].listeners.load();
+      out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0 };
+    } else if (created.length) {
+      for (const t of timers.splice(0)) t.fn();
+      out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src };
+    }
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def run_bar(scenario):
+    bar = web.bar_html("Ship it?", [{"title": "Plan", "page": None, "verdict": None}])
+    env = dict(os.environ, BAR_SCRIPT=web.BAR_SCRIPT, SCENARIO=json.dumps({"bar": bar, "frames": ["/r/x/1/tok"], **scenario}))
+    done = subprocess.run([shutil.which("node"), "-e", BAR_HARNESS], env=env, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")
+class BarAnswersAtOnce(unittest.TestCase):
+    def test_an_accepted_answer_changes_the_bar_and_tells_every_page_frame_at_once(self):
+        """Adversarial where: the character learns of the answer only when a stream message arrives."""
+        out = run_bar({"start": "open", "press": True})
+        self.assertEqual(out["sent"], [[{"type": "compass-answered", "verdict": "approved"}]])
+        self.assertEqual(out["banner"]["state"], "saved")
+        self.assertEqual(out["banner"]["text"], web.STATE_WORDS["saved"])
+
+    def test_a_refused_answer_tells_no_frame(self):
+        """Adversarial where: a 409 or 410 marks the answer saved."""
+        out = run_bar({"start": "open", "press": True, "verdictStatus": 410})
+        self.assertEqual(out["sent"], [[]])
+        self.assertNotEqual(out["banner"]["state"], "saved")
+
+    def test_the_bar_plans_a_look_at_the_service_in_every_state_that_has_not_ended(self):
+        """Adversarial where: an idle review is never looked at again, so an answer taken or a done
+        written elsewhere shows only after a reload."""
+        for state in ("open", "saved", "acting"):
+            self.assertEqual(run_bar({"start": state})["timersAtStart"], [3000], state)
+        for state in ("working", "preparing"):
+            self.assertGreaterEqual(run_bar({"start": state})["fetchedAtStart"], 1, state)
+        for state in ("closed", "ready"):
+            out = run_bar({"start": state})
+            self.assertEqual((out["fetchedAtStart"], out["timersAtStart"]), (0, []), state)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the bar script")
+class BarSwapsTheFrame(unittest.TestCase):
+    def test_the_new_page_loads_hidden_and_takes_the_old_one_s_place_once_loaded(self):
+        """Adversarial where: the old frame goes before the new one has loaded, or the new one is shown at once."""
+        out = run_bar({"start": "closed", "reload": 0})
+        self.assertEqual(out["acks"], [[{"type": "compass-reload-ack"}]])
+        self.assertEqual(out["afterAsk"]["kids"], 2, "the old frame stays until the new one loads")
+        self.assertIn("visibility:hidden", out["afterAsk"]["hidden"][0])
+        self.assertEqual(out["afterAsk"]["srcs"], ["/r/x/1/tok"])
+        self.assertEqual(out["afterLoad"]["kids"], ["/r/x/1/tok"])
+        self.assertTrue(out["afterLoad"]["oldGone"])
+        self.assertIsNone(out["afterLoad"]["style"])
+
+    def test_a_page_that_never_loads_leaves_the_old_frame_and_reloads_it(self):
+        """Adversarial where: a failed load leaves the stage showing a hidden frame for ever."""
+        out = run_bar({"start": "closed", "reload": 0, "load": False})
+        self.assertEqual(out["afterTimeout"]["kids"], 1)
+
+    def test_a_window_that_is_not_a_page_frame_gets_no_swap(self):
+        out = run_bar({"start": "closed", "reload": -1})
+        self.assertEqual(out["afterAsk"]["kids"], 1)
+        self.assertEqual(out["afterAsk"]["srcs"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

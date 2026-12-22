@@ -51,3 +51,5 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **--editor** - looks: a word typed after the review command to open one review in a chosen place; say: the choice of where this review opens
 - **/compass:update** - looks: a command he types in Claude to bring a project's Compass files up to date; say: the Compass update command
 - **Waiting on you** - looks: a small warning icon with the words Waiting on you, drawn next to a point Compass did not check; say: the Waiting on you mark
+- **answer saved line** - looks: the top line of the review bar holding the words "Answer saved. Waiting for Compass to take it." in a yellow pill; the buddy shows its own look with the same words; say: the answer is saved line
+- **answer taken line** - looks: the top line of the review bar holding the words "Compass took your answer and is acting on it." in a blue pill with a turning ring; the buddy shows its own look with the same words; say: the answer is taken line

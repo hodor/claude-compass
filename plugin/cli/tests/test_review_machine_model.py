@@ -164,6 +164,7 @@ RANDOM_LAYER_REACHES = {
     ("send_pressed", "idle"), ("save_with_listener", "sending"), ("waiter_takes_send", "saved_waiting"),
     ("agent_working", "taken"), ("agent_done", "taken"), ("finish_pressed", "all_answered"),
     ("last_changes_approved", "preparing"),
+    ("answer_written", "idle"), ("waiter_takes_answer", "saved_waiting"),
     ("send_stranded", "saved_waiting"), ("newer_review", "all_answered"), ("close_command", "all_answered"),
     ("cancelled", "requested"),
 }
@@ -292,7 +293,8 @@ def test_a_withdrawn_review_lists_no_document_and_no_next_version():
     world = review_model.ReviewWorld(2)
     try:
         world.cancel()
-        assert world.parts() == {"lifecycle": "withdrawn", "send": "idle", "verdict": [], "next": "no_next"}
+        assert world.parts() == {"lifecycle": "withdrawn", "send": "idle", "answer": "idle", "verdict": [],
+                                 "next": "no_next"}
     finally:
         world.close_scratch()
 
@@ -315,7 +317,7 @@ def test_a_missing_hypothesis_fails_with_the_name_of_the_requirements_file():
 def test_random_calls_leave_the_files_reading_as_the_table_says():
     review_model.require_hypothesis()
     machine = review_model.make_machine(CODE_GAPS, set(TABLE_HOLES))
-    review_model.run_machine(machine, examples=40, steps=30)
+    review_model.run_machine(machine, examples=60, steps=30)
     assert RANDOM_LAYER_REACHES <= machine.reached, sorted(RANDOM_LAYER_REACHES - machine.reached)
     assert not machine.reached & CODE_GAPS
 

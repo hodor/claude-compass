@@ -478,7 +478,7 @@ def _live_parts(state, vault, review_id):
 
 def _state_lines(state, live, why, service, labels):
     lines = [f"review {state['id']}"]
-    for part in ("lifecycle", "send", "next"):
+    for part in ("lifecycle", "send", "answer", "next"):
         name = state["parts"][part]
         lines.append(f"{part}: {name} ({labels.get(f'{part}.{name}', name)})")
     for document in state["parts"]["verdict"]:
