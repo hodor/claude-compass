@@ -47,6 +47,10 @@ link sends `compass-question-go` to the page. The service refuses an approval or
 that arrives with an open question (409), so a stale page cannot bypass the rule. Needs
 changes stays available.
 
+The "Waiting on you" list, the next version and every move link another review
+through the bar's own address with `?go=<id>`, so a bar holds no token but its
+own.
+
 A review that is a page to read (`reviewlib.is_read_only`, `compass review
 --read-only`) has a bar of its own, drawn by `bar_html(..., read_only=True)`: the
 review's title on a line of its own, the tabs and a state line that reads "To
@@ -717,6 +721,8 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   // The list holds the newest of the reviews waiting: `__WAITING_SHOWN__`, or as many as the
   // human has asked to see (`asked`).
   var asked = 0;
+  // The bar holds no token but its own: a link to another review goes through the bar's `go` route.
+  function goTo(review) { return base + "?go=" + encodeURIComponent(review); }
   function waitingItems() {
     var list = waitingList.getElementsByTagName("ul")[0];
     if (!list) {
@@ -726,7 +732,8 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     }
     return list;
   }
-  function dropWaiting(list, address) {
+  function dropWaiting(list, review) {
+    var address = goTo(review);
     var links = list.getElementsByTagName("a");
     for (var k = links.length - 1; k >= 0; k--) {
       if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
@@ -735,7 +742,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
   function waitingItem(entry) {
     var item = document.createElement("li");
     var link = document.createElement("a");
-    link.setAttribute("href", entry[0]);
+    link.setAttribute("href", goTo(entry[0]));
     link.textContent = entry[1];
     item.appendChild(link);
     return item;
@@ -783,7 +790,7 @@ WAITING_SCRIPT = r"""  var waitingList = document.querySelector(".waiting-on-you
     if (!waitingList || !document.createElement) return;
     var list = waitingItems();
     if (news.reset) { list.textContent = ""; asked = 0; }
-    (news.remove || []).forEach(function (address) { dropWaiting(list, address); });
+    (news.remove || []).forEach(function (review) { dropWaiting(list, review); });
     (news.add || []).slice().reverse().forEach(function (entry) {
       dropWaiting(list, entry[0]);
       list.insertBefore(waitingItem(entry), list.firstChild);

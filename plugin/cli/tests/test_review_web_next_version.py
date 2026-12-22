@@ -165,7 +165,7 @@ class Successor(NextVersion):
         newer = self.successor(self.doc)
         attributes, text = self.line()
         self.assertEqual(attribute(attributes, "data-state"), "ready")
-        route = f"/r/{newer['id']}/{self.token(newer['id'])}"
+        route = f"/r/{self.rid}/{self.token(self.rid)}?go={newer['id']}"
         self.assertEqual(attribute(attributes, "data-next"), route)
         self.assertIn(READY, text)
         self.assertIn(f'<a href="{route}">', text)

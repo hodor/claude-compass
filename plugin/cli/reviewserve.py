@@ -68,10 +68,16 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        boots from the saved state, the words
                                        typed in a note or an answer included.
     GET  /r/<id>/<token>/waiting?after=<n>
-                                       `{"items": [[<bar address>, <title>]],
-                                       "count"}`: the reviews waiting on the
-                                       human after the first `<n>`, and how many
-                                       wait
+                                       `{"items": [[<id>, <title>]], "count"}`:
+                                       the reviews waiting on the human after the
+                                       first `<n>`, and how many wait
+    GET  /r/<id>/<token>?go=<other>    303 to the bar of `<other>`, an open
+                                       review or the next version of `<id>`; any
+                                       other `<other>` is answered with a 303 back
+                                       to the bar of `<id>`. Every
+                                       link and move from one bar to another
+                                       takes this route, so a bar holds no token
+                                       but its own.
     GET  /r/<id>/<token>               the review bar (`review_surfaces.web`): one
                                        tab per listed document with Approve,
                                        Needs changes and a control that opens the
@@ -142,13 +148,13 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        the request a review bar keeps open while its
                                        page is shown (`<page id>` is 8 to 40 letters
                                        and digits the page made up). It is answered
-                                       when there is news: `{"move": <address of a
-                                       bar>}` when a move is waiting for that page;
+                                       when there is news: `{"move": <`go` address of
+                                       a bar>}` when a move is waiting for that page;
                                        `{"move": null, "changed": <mark>}` when the
                                        bar's state differs from the mark `at` it was
                                        drawn with; `{"move": null, "waiting":
-                                       {"seen", "reset", "add": [[<bar address>,
-                                       <title>]], "remove": [<bar address>]}}` when
+                                       {"seen", "reset", "add": [[<id>, <title>]],
+                                       "remove": [<id>]}}` when
                                        the other reviews waiting on the human differ
                                        from version `seen` of that list. A page whose
                                        request is open, or ended within
@@ -159,8 +165,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        opened. A live page whose review is closed or
                                        lists a document the new review lists (for a
                                        page to read, see `Service.leaves_for`) is given
-                                       the new bar's address in the answer to its
-                                       `live` request, once. Answered `{"moved": <pages
+                                       its own `go` address of the new review in the
+                                       answer to its `live` request, once. Answered `{"moved": <pages
                                        that took the address within
                                        `MOVE_WAIT_SECONDS`>, "here": <live pages
                                        already showing the review>}`.
@@ -1122,6 +1128,9 @@ class Handler:
         the token and, for a button, its name."""
         review_id = self.check_token(service, rest[0], rest[1])
         tail = rest[2] if len(rest) == 3 else ""
+        target = parse_qs(urlsplit(self.path).query).get("go")
+        if target and (verb, tail) == ("GET", ""):
+            return self.take_go(service, review_id, target[0])
         if (verb, tail) not in (("GET", ""), ("GET", "record"), ("GET", "live"), ("GET", "waiting"),
                                 ("POST", "verdict"), ("POST", "open"), ("POST", "done"), ("POST", "close"),
                                 ("POST", "record")):
@@ -1163,6 +1172,14 @@ class Handler:
                 raise Refusal(400, "a nonce is 16 to 128 letters and digits")
             body["proof"] = ping_proof(service.secret, nonces[0])
         self.answer(200, body)
+
+    def take_go(self, service, review_id, target):
+        """Send the holder of one review's token on to the bar of another, so a
+        list of reviews names them and holds none of their tokens. A link to a
+        review it does not lead to brings the holder back to their own bar."""
+        if not _ID.fullmatch(target) or not service.leads_to(review_id, target):
+            target = review_id
+        self.answer(303, b"", "text/plain", [("Location", service.bar_address(target))])
 
     def document_index(self, request, text):
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -1209,8 +1226,7 @@ class Handler:
             raise Refusal(400, "after is how many reviews the list holds")
         service.catch_up()
         found, total = service.index().read_waiting_page(review_id, int(after), web.WAITING_SHOWN)
-        self.answer(200, {"items": [[service.bar_address(rid), title] for rid, title in found if _ID.fullmatch(rid)],
-                          "count": total})
+        self.answer(200, {"items": [[rid, title] for rid, title in found if _ID.fullmatch(rid)], "count": total})
 
     def take_live(self, service, review_id):
         """Hold the page's request open until there is news for it."""
@@ -1271,7 +1287,7 @@ class Handler:
         with index.reading(review_id):
             self.draw_bar(service, review_id, token, request_path, request, {"seen": seen, "at": mark})
 
-    def build_stalled_line(self, service, request_path):
+    def build_stalled_line(self, service, review_id, request_path):
         """What the bar's top line says when the review waits on the human
         rather than on Compass, or None."""
         shown = reviewlib.read_shown_status(request_path)
@@ -1281,7 +1297,7 @@ class Handler:
         state = "stopped" if shown["state"] == "session_gone" else shown["state"]
         other = shown.get("waiting_on")
         return {"state": state, "words": words,
-                "url": service.bar_address(other) if other and _ID.fullmatch(other) else None}
+                "url": service.build_go_address(review_id, other) if other and _ID.fullmatch(other) else None}
 
     def draw_bar(self, service, review_id, token, request_path, request, push):
         located = reviewlib.locate(service.vault, request)
@@ -1303,14 +1319,14 @@ class Handler:
         working = not closed and reviewlib.compass_works(request_path)
         answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
-        stalled = self.build_stalled_line(service, request_path)
+        stalled = self.build_stalled_line(service, review_id, request_path)
         following = None
         if closed:
             following = reviewlib.next_version(request_path, request)
             if following is not None and following["id"] is not None:
-                following = {"url": f"/r/{following['id']}/{token_for(service.secret, following['id'])}"}
+                following = {"url": service.build_go_address(review_id, following["id"])}
         newest, total = service.index().read_waiting_page(review_id, 0, web.WAITING_SHOWN)
-        waiting = [{"title": title, "url": service.bar_address(other)}
+        waiting = [{"title": title, "url": service.build_go_address(review_id, other)}
                    for other, title in newest if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
@@ -1807,7 +1823,7 @@ class LiveRequest(Held):
             return
         move = self.service.beat(self.page_id, self.review_id)
         if move is not None:
-            return self.send({"move": move})
+            return self.send({"move": self.service.build_go_address(self.review_id, move.rsplit("/", 2)[1])})
         if self.seen is not None:
             news = self.service.waiting_news(self.review_id, self.seen)
             if news is not None:
@@ -2045,6 +2061,26 @@ class Service:
     def bar_address(self, review_id):
         return f"/r/{review_id}/{token_for(self.secret, review_id)}"
 
+    def build_go_address(self, review_id, target):
+        """The address by which the bar of `review_id` leads to the bar of
+        `target`, holding the token of `review_id` alone."""
+        return f"{self.bar_address(review_id)}?go={target}"
+
+    def leads_to(self, review_id, target):
+        """Whether the bar of `review_id` may send its holder to the bar of
+        `target`: an open review, or the next version of `review_id`."""
+        directory = reviewlib.review_dir(self.vault)
+        path = directory / f"{target}.request.json"
+        request = reviewlib.read_json(path)
+        if request is None:
+            return False
+        if not reviewlib.has_ended(path, request):
+            return True
+        own_path = directory / f"{review_id}.request.json"
+        own = reviewlib.read_json(own_path)
+        following = None if own is None else reviewlib.next_version(own_path, own)
+        return following is not None and following["id"] == target
+
     def bar_mark(self, review_id):
         """A short digest of what the bar of `review_id` shows of its review."""
         path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
@@ -2083,8 +2119,8 @@ class Service:
                 "add": added, "remove": removed}
 
     def find_waiting_change(self, seen, except_id=None):
-        """`(added [[bar address, title]], removed [bar address], reset, ids
-        named)` of the waiting list since version `seen`, or None when it stands.
+        """`(added [[id, title]], removed [id], reset, ids named)` of the waiting
+        list since version `seen`, or None when it stands.
         With `reset`, `added` is the start of the whole list: so is a change of
         more reviews than a bar shows. A review that leaves, or joins below the
         newest, sends that start in `added` too, so a bar holds the newest in
@@ -2104,8 +2140,8 @@ class Service:
             if removed or joined != newest[:len(joined)]:
                 added = newest + [pair for pair in joined if pair not in newest]
         named = {rid for rid, _ in added} | set(removed)
-        added = [[self.bar_address(rid), title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
-        removed = [self.bar_address(rid) for rid in removed if rid != except_id]
+        added = [[rid, title] for rid, title in added if rid != except_id and _ID.fullmatch(rid)]
+        removed = [rid for rid in removed if rid != except_id]
         if not (added or removed or reset):
             return None
         return added, removed, reset, named

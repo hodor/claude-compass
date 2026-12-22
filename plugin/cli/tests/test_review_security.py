@@ -196,6 +196,80 @@ class Ping(Secure):
         self.assertEqual(status, 403)
 
 
+class Waits(Secure):
+    def test_the_waiting_route_answers_ids_and_titles(self):
+        status, _, body = self.ask(self.build_bar_path(self.third, "/waiting?after=0"))
+        self.assertEqual(status, 200)
+        found = json.loads(body)
+        self.assertEqual([rid for rid, _ in found["items"]], [self.second, self.first])
+        self.assertEqual(found["count"], 2)
+        self.assert_no_token_of(body, self.first, self.second)
+        self.assertNotIn(b"/r/", body)
+
+    def test_the_bar_holds_no_token_of_another_review(self):
+        status, _, body = self.ask(self.build_bar_path(self.third))
+        self.assertEqual(status, 200)
+        self.assert_no_token_of(body, self.first, self.second)
+        own = self.build_bar_path(self.third).encode()
+        self.assertIn(b'href="' + own + b"?go=" + self.second.encode() + b'"', body)
+
+    def test_the_live_answer_holds_no_token_of_another_review(self):
+        for seen in ("0", "999999"):
+            with self.subTest(seen=seen):
+                status, _, body = self.ask(self.build_bar_path(self.third, f"/live?page=abcdefgh{seen[:4]}&seen={seen}"))
+                self.assertEqual(status, 200)
+                self.assertIn(self.first.encode(), body)
+                self.assert_no_token_of(body, self.first, self.second)
+
+    def test_a_move_holds_no_token_of_the_review_it_moves_to(self):
+        """Adversarial where: a token of an old review, held open on `live`, is
+        handed the token of every later one."""
+        answers = []
+        thread = threading.Thread(
+            target=lambda: answers.append(self.ask(self.build_bar_path(self.first, "/live?page=moverpage01"))), daemon=True)
+        thread.start()
+        time.sleep(0.4)
+        self.end(self.first)
+        fresh = self.send(str(self.page), "--title", "Next one")["id"]
+        reviewserve.arrive(reviewserve.read_info(self.vault), fresh)
+        thread.join(10)
+        move = json.loads(answers[0][2])["move"]
+        self.assertEqual(move, self.build_bar_path(self.first, f"?go={fresh}"))
+
+    def test_the_redirect_leads_to_the_bar_of_the_other_review(self):
+        status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={self.first}"))
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["location"], self.build_bar_path(self.first))
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(headers["referrer-policy"], "no-referrer")
+
+    def test_the_redirect_refuses_a_bad_token(self):
+        for name, token in (("zeros", "0" * 64), ("the token of the target", self.token(self.first)),
+                            ("a short one", self.token(self.third)[:63]), ("none", "")):
+            with self.subTest(name):
+                status, headers, _ = self.ask(f"/r/{self.third}/{token}?go={self.first}")
+                self.assertIn(status, (403, 404))
+                self.assertNotIn("location", headers)
+
+    def test_the_redirect_refuses_a_target_that_is_not_an_open_review(self):
+        closed = self.second
+        self.end(closed)
+        own = self.build_bar_path(self.third)
+        for name, target in (("unknown", "20200101T000000-zzzzzz"), ("closed", closed), ("a path", "..%2F..%2Fserve"),
+                             ("a line break", "x%0D%0ASet-Cookie:%20a"), ("two parts", f"{self.first}%2Fx")):
+            with self.subTest(name):
+                status, headers, _ = self.ask(self.build_bar_path(self.third, f"?go={target}"))
+                self.assertEqual((status, headers.get("location")), (303, own))
+                self.assertNotIn("set-cookie", headers)
+
+    def test_the_redirect_takes_a_get_of_this_host_only(self):
+        path = self.build_bar_path(self.third, f"?go={self.first}")
+        self.assertEqual(self.ask(path, host="evil.test")[0], 403)
+        status, headers, _ = self.ask(path, method="POST", body={})
+        self.assertEqual(status, 404)
+        self.assertNotIn("location", headers)
+
+
 class Permissions(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())

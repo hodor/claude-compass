@@ -231,7 +231,7 @@ class Push(Served):
         self.record_request(self.OTHER, title="The second", file="specs/b.md")
         thread.join(10)
         news = json.loads(found[0][2])["waiting"]
-        self.assertEqual(news["add"], [[service.bar_address(self.OTHER), "The second"]])
+        self.assertEqual(news["add"], [[self.OTHER, "The second"]])
         self.assertGreater(news["seen"], seen)
 
     def test_a_verdict_answers_the_open_request_with_the_new_mark_of_its_review(self):
@@ -466,29 +466,29 @@ class HiddenBar(unittest.TestCase):
         self.assertEqual((after["fetches"], after["scheduled"]), (2, 0))
 
     def test_the_waiting_list_and_the_tab_title_follow_the_difference_with_no_read(self):
-        add = {"reset": False, "add": [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]], "remove": []}
-        drop = {"reset": False, "add": [], "remove": ["/r/b/t"]}
+        add = {"reset": False, "add": [["b", "Beta"], ["a", "Alpha"]], "remove": []}
+        drop = {"reset": False, "add": [], "remove": ["b"]}
         quiet, added, dropped = self.run_bar([{"run": 6}, {"waiting": add}, {"waiting": drop}], hidden=True)
-        self.assertEqual(added["links"], [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]])
+        self.assertEqual(added["links"], [["/r/abc/tok?go=b", "Beta"], ["/r/abc/tok?go=a", "Alpha"]])
         self.assertEqual(added["title"], "(2 waiting) Review")
-        self.assertEqual(dropped["links"], [["/r/a/t", "Alpha"]])
+        self.assertEqual(dropped["links"], [["/r/abc/tok?go=a", "Alpha"]])
         self.assertEqual(dropped["title"], "(1 waiting) Review")
         self.assertEqual(dropped["fetches"], quiet["fetches"])
 
 
     def test_the_list_shows_the_newest_twenty_and_the_rest_when_asked(self):
-        news = {"reset": True, "count": 22, "remove": [], "add": [[f"/r/{n}/t", f"R{n}"] for n in range(20)]}
+        news = {"reset": True, "count": 22, "remove": [], "add": [[f"{n}", f"R{n}"] for n in range(20)]}
         _, shown, asked = self.run_bar([{"run": 6}, {"waiting": news}, {"press": True}], pushed=True,
-                                       more=[["/r/20/t", "R20"], ["/r/21/t", "R21"]], total=22)
+                                       more=[["20", "R20"], ["21", "R21"]], total=22)
         self.assertEqual((len(shown["links"]), shown["more"], shown["title"]), (20, True, "(22 waiting) Review"))
         self.assertEqual((len(asked["links"]), asked["more"]), (22, False))
 
     def test_the_newest_of_the_list_takes_the_order_it_is_sent_in(self):
-        first = {"reset": True, "count": 3, "remove": [], "add": [["/r/3/t", "C"], ["/r/2/t", "B"], ["/r/1/t", "A"]]}
-        then = {"reset": False, "count": 3, "remove": ["/r/3/t"],
-                "add": [["/r/2/t", "B"], ["/r/4/t", "D"], ["/r/1/t", "A"]]}
+        first = {"reset": True, "count": 3, "remove": [], "add": [["3", "C"], ["2", "B"], ["1", "A"]]}
+        then = {"reset": False, "count": 3, "remove": ["3"], "add": [["2", "B"], ["4", "D"], ["1", "A"]]}
         _, _, shown = self.run_bar([{"run": 6}, {"waiting": first}, {"waiting": then}], pushed=True)
-        self.assertEqual([address for address, _ in shown["links"]], ["/r/2/t", "/r/4/t", "/r/1/t"])
+        self.assertEqual([address for address, _ in shown["links"]],
+                         ["/r/abc/tok?go=2", "/r/abc/tok?go=4", "/r/abc/tok?go=1"])
 
 
 class Paging(Served):
