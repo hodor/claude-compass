@@ -103,7 +103,6 @@ def assert_cards_match(doc, stored):
             assert by_id[card["id"]][key] == card[key], (card["id"], key)
 
 
-
 def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     """Adversarial where: a build that writes no card file, writes it under
     the gitignored `.compass/tmp/`, names it after something other than the
@@ -127,7 +126,6 @@ def test_a_build_writes_a_plain_markdown_card_file_beside_the_page(tmp_path):
     outside_pictures = FENCED_PICTURE.sub("", text)
     for markup in ("<html", "<script", "<style", "<section", "<svg"):
         assert markup not in outside_pictures, markup
-
 
 
 def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
@@ -154,7 +152,6 @@ def test_a_page_rebuilds_byte_for_byte_from_its_card_file_alone(tmp_path):
     assert EDITED_HEADLINE in html
     assert QUESTION_HEADLINE not in html
     assert EDITED_HEADLINE in card_file.read_text(encoding="utf-8")
-
 
 
 def page_headline_edit(project):
@@ -227,7 +224,6 @@ def test_deck_check_fails_exactly_when_the_page_and_its_card_file_differ(
         return
     assert_loud_failure(run)
     assert "cards.md" in run.out, run.out
-
 
 
 def test_deck_cards_reads_the_card_file_and_never_parses_the_html(tmp_path):
@@ -327,7 +323,6 @@ def test_text_the_card_file_cannot_carry_is_refused_loudly_with_no_page(
     assert_loud_failure(run)
     assert not project.page.exists()
     assert not card_file_of(project).exists()
-
 
 
 def damage_with_crlf(project):

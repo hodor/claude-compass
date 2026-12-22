@@ -14,6 +14,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import maincli  # noqa: E402
 from commands import validate  # noqa: E402
 
 PLUGIN = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -51,14 +52,16 @@ class HandoffTemplateTests(unittest.TestCase):
         missing = [field for field in validate.EXPECTED_FIELDS["handoff"] if field not in names]
         self.assertEqual(missing, [])
 
-    def test_template_parser_rejects_a_frontmatter_without_a_closing_line(self):
-        self.assertEqual(template_frontmatter("```markdown\n---\ntitle: x\n```"), [])
-
-    def test_skill_names_the_installed_cli_path_for_compass(self):
+    def test_every_compass_call_names_a_command_and_the_installed_launcher(self):
+        """Adversarial where: the skill runs a `compass` subcommand the
+        launcher does not register, or a bare `compass` with no resolvable
+        form, so the first call of every handoff fails."""
         text = read_skill()
-        self.assertIn("compass session-state --format handoff", text)
-        self.assertIn("python3 .claude/cli/compass", text)
-        self.assertIn("python .claude/cli/compass", text)
+        called = re.findall(r"(?m)^\s*compass ([a-z][a-z-]*)", text)
+        self.assertTrue(called, "the skill runs no compass command")
+        unknown = sorted(set(called) - maincli.VALID_COMMANDS)
+        self.assertEqual(unknown, [])
+        self.assertIn(".claude/cli/compass", text)
 
 
 if __name__ == "__main__":

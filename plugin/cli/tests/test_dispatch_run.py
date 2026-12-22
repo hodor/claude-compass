@@ -376,6 +376,7 @@ class SuccessTests(RunHarness):
         self.assertTrue(report.is_file())
         self.assertEqual(report.read_text(encoding="utf-8"), "the built thing")
 
+
 class ClaudeArgvTests(unittest.TestCase):
     def test_the_claude_child_gets_the_prompt_json_output_and_its_tools(self):
         """Adversarial where: the Claude child is started without the
