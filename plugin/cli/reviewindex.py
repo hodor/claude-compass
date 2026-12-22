@@ -3,7 +3,10 @@ it again: which reviews wait on the human, which are not over, and the files
 each one holds.
 
 The index is built by one listing of the review folder and kept by the names of
-the files that change. `reading(<id>)` makes `reviewlib`'s directory searches
+the files that change. A `lazy` index lists the names at once and reads the
+requests as `step` is called, newest first; until every one is read it judges no
+answered review, offers no change of the waiting list and leaves `reviewlib` to
+search the folder itself. `reading(<id>)` makes `reviewlib`'s directory searches
 answer from it, so reading one review costs the same beside a thousand others.
 """
 
@@ -31,7 +34,7 @@ def review_of(name):
 
 
 class ReviewIndex:
-    def __init__(self, vault):
+    def __init__(self, vault, lazy=False):
         self.vault = vault
         self.directory = reviewlib.review_dir(vault)
         self.lock = threading.RLock()
@@ -48,7 +51,17 @@ class ReviewIndex:
         self.history = collections.deque(maxlen=HISTORY)
         self.synced = None
         self._listed = None
-        self.sync()
+        # The ids whose request is still to be read, the newest last, and the answered reviews
+        # that wait for all of them to be read before they are judged.
+        self.unread = []
+        self.unjudged = set()
+        self.ready = not lazy
+        if lazy:
+            self.synced = self._stamp()
+            self.names = self._scan()
+            self.unread = sorted(rid for rid, names in self.names.items() if rid + REQUEST in names)
+        else:
+            self.sync()
 
     # ----- keeping up with the folder
 
@@ -65,19 +78,50 @@ class ReviewIndex:
             stamp = self._stamp()
             if stamp == self.synced:
                 return set()
-            found = {}
-            try:
-                with os.scandir(self.directory) as entries:
-                    for entry in entries:
-                        rid = review_of(entry.name)
-                        if rid is not None:
-                            found.setdefault(rid, set()).add(entry.name)
-            except OSError:
-                pass
+            found = self._scan()
             changed = {rid for rid in found.keys() | self.names.keys() if found.get(rid) != self.names.get(rid)}
             self.names = found
             self.synced = stamp
             return self.refresh(changed)
+
+    def _scan(self):
+        """`{review id: names}` of the files of the folder."""
+        found = {}
+        try:
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    rid = review_of(entry.name)
+                    if rid is not None:
+                        found.setdefault(rid, set()).add(entry.name)
+        except OSError:
+            pass
+        return found
+
+    def step(self, seconds):
+        """Read and judge what a lazy index still has to, for about `seconds`;
+        True once nothing is left."""
+        with self.lock:
+            until = time.monotonic() + seconds
+            while not self.ready:
+                if self.unread:
+                    rid = self.unread.pop()
+                    if rid not in self.requests and rid in self.names:
+                        self.refresh([rid])
+                elif self.unjudged:
+                    self._judge(self.unjudged.pop())
+                else:
+                    self.ready = True
+                    # A page drawn while the list was partial is given the whole one again.
+                    self.history.clear()
+                    self.version += 1
+                if time.monotonic() >= until:
+                    break
+            return self.ready
+
+    def finish(self):
+        """Read everything a lazy index still has to."""
+        while not self.step(1.0):
+            pass
 
     def update(self, names):
         """Take in the files `names` that changed; the ids of the reviews whose
@@ -150,6 +194,9 @@ class ReviewIndex:
         if request is not None and f"{rid}.closed" not in names:
             if any(name.startswith((f"{rid}.verdict.", f"{rid}.revision.")) and name.endswith(".json")
                    for name in names):
+                if self.unread:
+                    self.unjudged.add(rid)
+                    return
                 path = self.directory / (rid + REQUEST)
                 with self.reading(rid):
                     state = reviewlib.review_state(path, request, only=("lifecycle",), exact=False)
@@ -210,6 +257,8 @@ class ReviewIndex:
         """`(added [(id, title)], removed [id])` between `version` of the
         waiting list and now, or None when the history does not reach back."""
         with self.lock:
+            if not self.ready:
+                return [], []
             oldest = self.history[0][0] if self.history else self.version + 1
             if version > self.version or version < oldest - 1:
                 return None
@@ -239,5 +288,9 @@ class ReviewIndex:
     def reading(self, rid):
         """Answer the directory searches of `reviewlib` on this thread from the
         index while review `rid` is read."""
+        with self.lock:
+            if self.unread:
+                yield
+                return
         with self.lock, reviewlib.listed_by(self.directory, lambda prefix, suffix: self.names_of(rid, prefix, suffix)):
             yield

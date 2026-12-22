@@ -54,6 +54,7 @@ class ThousandReviews(unittest.TestCase):
         self.port = free_start_port(1)
         code = (f"import sys; sys.path.insert(0, {str(CLI)!r}); import reviewserve; "
                 f"sys.exit(reviewserve.run_foreground({str(self.vault)!r}, {self.port}))")
+        began = time.monotonic()
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL,
                                    env={**os.environ, "COMPASS_NO_LAUNCH": "1"})
         self.addCleanup(process.wait, 30)
@@ -64,9 +65,16 @@ class ThousandReviews(unittest.TestCase):
             info = reviewserve.read_info(self.vault)
             if info is not None and reviewserve.probe_service(info):
                 break
-            time.sleep(0.2)
+            time.sleep(0.02)
+        self.first_answer = (time.monotonic() - began) * 1000
         self.secret = info["secret"]
         self.port = info["port"]
+        newest = rid_of(REVIEWS - 1)
+        address = f"/r/{newest}/{reviewserve.token_for(self.secret, newest)}"
+        while f'data-count="{REVIEWS - 1}"'.encode() not in http_request(self.port, "GET", address)[2]:
+            time.sleep(0.1)
+        print(f"first answer {self.first_answer:.0f} ms after the start, "
+              f"whole waiting list {(time.monotonic() - began) * 1000:.0f} ms")
         self.sockets = []
         self.addCleanup(lambda: [held.close() for held in self.sockets])
 

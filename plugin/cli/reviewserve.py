@@ -228,6 +228,8 @@ STOP_BODY = 4096
 REQUEST_SECONDS = 15
 # The pause after the last page leaves before the unused memory is given back.
 TRIM_SECONDS = 2
+# The longest the loop reads review files before it serves its sockets again.
+BUILD_SECONDS = 0.01
 # Changed files are gathered until none changes for this long, so one save in several files is read
 # once; never longer than the second figure.
 SETTLE_SECONDS = 0.02
@@ -1715,6 +1717,8 @@ class Service:
         self.code_folders = None
         self.trims = False
         self.idle_posted = False
+        # Run once, apart from the loop, when every review has been read.
+        self.on_ready = None
 
     @property
     def address(self):
@@ -1818,6 +1822,8 @@ class Service:
         """Drop the page sessions of reviews that are withdrawn, closed or gone."""
         self.catch_up()
         index = self.index()
+        if not index.ready:
+            return
         with self.lock:
             for key in [key for key in self.pages if key[0] not in index.open]:
                 del self.pages[key]
@@ -2254,11 +2260,21 @@ class Service:
         hub = self.httpd.hub
         hub.watch = dirwatch.FolderWatch()
         self.watch_vault(hub)
-        self.index_held = None
-        self.index().take()
-        hub.told_version = self.index().version
+        self.index_held = reviewindex.ReviewIndex(self.vault, lazy=True)
+        hub.told_version = self.index_held.version
         threading.Thread(target=self.watch_files, args=(hub,), daemon=True).start()
-        self.httpd.call(self.schedule)
+        self.httpd.call(self.build_index)
+
+    def build_index(self):
+        """Read the reviews in slices between the requests the loop serves."""
+        if self.index().step(BUILD_SECONDS):
+            self.tell_news()
+            self.schedule()
+            if self.on_ready is not None:
+                threading.Thread(target=self.on_ready, daemon=True).start()
+        else:
+            self.tell_news()
+            self.httpd.after(0, self.build_index)
 
     def watch_files(self, hub):
         """Sleep until watched files change and hand their names to the loop."""
@@ -2329,7 +2345,8 @@ class Service:
         if waiting_changed:
             self.tell_waiting(hub.live - told)
         with self.lock:
-            for key in [key for key in self.pages if key[0] in judged and key[0] not in index.open]:
+            gone = judged - index.open if index.ready else set()
+            for key in [key for key in self.pages if key[0] in gone]:
                 del self.pages[key]
         self.schedule()
 
@@ -2391,6 +2408,8 @@ class Service:
         if self.stopped:
             return
         hub = self.httpd.hub
+        if not self.index().ready:
+            return
         if self.trims and not self.connections and hub.trim_timer is None:
             hub.trim_timer = self.httpd.after(TRIM_SECONDS, self.trim)
         if self.idle_seconds is None:
@@ -2449,7 +2468,9 @@ class Service:
             if self.connections > 0:
                 return True
         self.catch_up()
-        return bool(self.index().open)
+        index = self.index()
+        index.finish()
+        return bool(index.open)
 
 
 def list_code_files():
@@ -2620,6 +2641,11 @@ def announce(compass_vault, info):
     """Print the service's address and, for each open review, its id, title and
     the address of its review bar: the address a human opens."""
     print(f"http://{HOST}:{info['port']}", flush=True)
+    announce_reviews(compass_vault, info)
+
+
+def announce_reviews(compass_vault, info):
+    """Print the line of each open review."""
     for review_id, title in list_open_reviews(compass_vault):
         print(f'{review_id} "{title}": http://{HOST}:{info["port"]}/r/{review_id}/{token_for(info["secret"], review_id)}',
               flush=True)
@@ -2640,7 +2666,9 @@ def run_foreground(compass_vault, port):
     if running is not None:
         announce(compass_vault, running)
         return 0
-    announce(compass_vault, {"port": service.port, "secret": service.secret})
+    info = {"port": service.port, "secret": service.secret}
+    print(f"http://{HOST}:{service.port}", flush=True)
+    service.on_ready = lambda: announce_reviews(compass_vault, info)
     service.trims = True
     service.watch_code(list_code_files(), baseline=LOADED_SIGNATURE)
     try:

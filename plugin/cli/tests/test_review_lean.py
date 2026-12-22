@@ -497,6 +497,30 @@ class Paging(Served):
         self.assertEqual((status, len(more["items"]), more["count"]), (200, 4, 24))
 
 
+class Startup(Served):
+    def test_a_service_answers_before_it_has_read_every_request_and_then_holds_them_all(self):
+        rids = [f"20260101T000{n:03d}-aaaaaa" for n in range(150)]
+        self.record_request(rids[-1])
+        for rid in rids[:-1]:
+            self.request(rid, file="specs/b.md")
+        real = reviewlib.read_json
+
+        def slow(path):
+            time.sleep(0.02)
+            return real(path)
+
+        with mock.patch.object(reviewlib, "read_json", slow):
+            began = time.monotonic()
+            service = self.serve()
+            self.assertEqual(http_request(service.port, "GET", "/ping")[0] // 100, 2)
+            self.assertLess(time.monotonic() - began, 2.0)
+            self.assertFalse(service.index().ready)
+            thread, found = self.live(service, rids[-1], f"&seen={service.index().version}")
+            thread.join(20)
+        news = json.loads(found[0][2])["waiting"]
+        self.assertEqual((news["reset"], news["count"], len(news["add"])), (True, 149, web.WAITING_SHOWN))
+
+
 class Screenshots(unittest.TestCase):
     def test_a_command_that_took_a_shot_stops_the_browser_when_it_ends_once(self):
         registered = []
