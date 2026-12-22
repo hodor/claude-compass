@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -238,9 +239,14 @@ class DueTests(unittest.TestCase):
         self.assertIn("disabled", reason)
 
     def test_due_is_pure_no_filesystem_touch(self):
-        # No vault_root is even passed in; a real I/O call would TypeError.
         state = self._state(turns_since_capture=12, signals=[{"kind": "vault-write"}])
-        capturelib.due(state, self._config())
+        refused = OSError("due() touched the filesystem")
+        with mock.patch("builtins.open", side_effect=refused), \
+                mock.patch.object(Path, "write_text", side_effect=refused), \
+                mock.patch.object(Path, "read_text", side_effect=refused), \
+                mock.patch.object(Path, "mkdir", side_effect=refused):
+            ok, reason = capturelib.due(state, self._config())
+        self.assertTrue(ok, reason)
 
     def test_non_dict_signal_entry_ignored_not_crashed(self):
         state = self._state(turns_since_capture=1, signals=["not-a-dict"])
@@ -295,9 +301,15 @@ class OpportunityLifecycleTests(unittest.TestCase):
         state = capturelib.load_state(root)
         self.assertEqual(state["open_opportunity"], opp_id)
 
-    def test_close_missing_opportunity_file_does_not_raise(self):
+    def test_close_missing_opportunity_file_leaves_the_state_and_open_mutex_alone(self):
         root = make_vault(self)
+        directory = capturelib.open_opportunity(root, "phase", [], [])
+        before = capturelib.load_state(root)
         capturelib.close_opportunity(root, "OPP-never-existed", "abandoned")
+        after = capturelib.load_state(root)
+        self.assertEqual(after["open_opportunity"], directory.name)
+        self.assertEqual(after, before)
+        self.assertFalse((capturelib._opportunities_dir(root) / "OPP-never-existed").exists())
 
     def test_two_opportunities_get_distinct_ids(self):
         root = make_vault(self)
