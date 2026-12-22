@@ -261,12 +261,13 @@ def agent_writes(s, files, run):
 def cold(s, files, ids, run):
     p = s.project
     for mode in ("service running", "no service"):
+        # The page leaves first, so the service holds no page that is on its way out.
+        s.browser.open("about:blank")
         for rid in ids:
             p.compass("review", "--cancel", rid, check=False)
         if mode == "no service":
             p.stop_service()
             p.stopped = False
-        s.browser.open("about:blank")
         t0 = time.time() * 1000
         env = dict(p.env, COMPASS_REVIEW_PORT=str(p.port))
         done = subprocess.run([sys.executable, str(rb.COMPASS), "review", rb.RECORD_REL, rb.PAGE_REL, "--title", rb.TITLE,
