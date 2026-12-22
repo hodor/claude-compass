@@ -82,7 +82,17 @@ def main():
         for label, owner in (("review of another session", "session-two"), ("review of this session", "session-one")):
             subprocess.run([sys.executable, "-c", setup, str(cli), str(project / ".compass"), owner], check=True,
                            env=env)
-            measure(label)
+            if owner == "session-one":
+                # A turn under way in a process that runs, as a tool call finds it.
+                record = project / ".compass" / "tmp" / "turns" / f"{owner}.json"
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.write_text(json.dumps({"state": "running", "at": 1.0, "ended_at": None, "pid": os.getpid(),
+                                              "last": ""}), encoding="utf-8")
+                measure(label)
+                if json.loads(record.read_text(encoding="utf-8"))["at"] == 1.0:
+                    raise SystemExit("the hook did not record the tool call")
+            else:
+                measure(label)
 
 
 main()

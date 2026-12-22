@@ -296,7 +296,7 @@ import vaultlib
 AGE_MARGIN_SECONDS = 0.2
 # The files of a review that hold nothing for its waiter: claims, locks and
 # files still being written.
-QUIET_SUFFIXES = (".seen", ".lock", ".tmp")
+QUIET_SUFFIXES = (".seen", ".lock", ".tmp", ".owner", ".turn", ".woke", ".settled")
 ACK_SECONDS = 60
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 

@@ -112,6 +112,9 @@ handed on after it closes, by the next waiter.
 - `<id>.owner`, the id of the Claude Code session that asked for the review,
   or that took it over with `--wait` or after its owner was gone.
 
+- `owners/<session id>`, an empty file held while that session may own an open
+  review, which its turn hooks look for before they start Python.
+
 - `<id>.waiter.<pid>`, an empty file held by a `compass review --wait` or the
   `compass turn --wake` hook while process `<pid>` waits on the review.
 
@@ -2107,9 +2110,25 @@ def set_owner(request_path, session):
     """Record `session` as the owner of the review."""
     if session:
         _write_atomic(owner_path(request_path), session.encode("utf-8"))
+        mark_owner(Path(request_path).parent, session)
 
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
+def mark_owner(directory, session, owns=True):
+    """Write, or with `owns` False remove, the empty `owners/<session>` file of
+    the review folder `directory`. The turn hooks of a session start Python only
+    while it is there. An id that is not a plain name is left unmarked."""
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        return
+    path = Path(directory) / "owners" / session
+    with contextlib.suppress(OSError):
+        if not owns:
+            path.unlink(missing_ok=True)
+        elif not path.exists():
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"")
 
 
 def turn_path(directory, session):

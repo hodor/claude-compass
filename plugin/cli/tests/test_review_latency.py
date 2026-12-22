@@ -16,10 +16,12 @@ What they pin.
 
 import json
 import os
+import shutil
 import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -203,6 +205,45 @@ class GonePage(ServeProject):
         while service.read_live_state(self.rid)["tabs"] and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(service.read_live_state(self.rid)["tabs"], 0)
+
+
+BASH = shutil.which("bash")
+STUB = """import os, sys
+seen = os.environ.get("COMPASS_HOOK_HEAD", "").encode() + sys.stdin.buffer.read()
+open(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], "ran"), "wb").write(seen)
+"""
+
+
+@unittest.skipUnless(BASH, "the hooks run under bash")
+class TurnGate(unittest.TestCase):
+    def test_a_tool_call_starts_python_only_for_a_session_that_owns_a_review(self):
+        """Adversarial where: every tool call of every session starts Python, or
+        the start of the event the shell read never reaches the command."""
+        manifest = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
+        hooks = json.loads(manifest.read_text(encoding="utf-8"))["hooks"]
+        command = next(h["command"] for group in hooks["PreToolUse"] for h in group["hooks"]
+                       if " turn " in h["command"])
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            cli = project / ".claude" / "cli"
+            (cli / "commands").mkdir(parents=True)
+            (cli / "commands" / "turn.py").write_text("", encoding="utf-8")
+            (cli / "compass").write_text(STUB, encoding="utf-8")
+            review = project / ".compass" / "tmp" / "review"
+            review.mkdir(parents=True)
+            event = json.dumps({"session_id": "mine-1", "tool_input": {"content": "é" * 4000}},
+                               ensure_ascii=False).encode("utf-8")
+
+            def call():
+                subprocess.run([BASH, "-c", command], input=event, check=True, timeout=60,
+                               env={**os.environ, "CLAUDE_PROJECT_DIR": project.as_posix()})
+                return (project / "ran").read_bytes() if (project / "ran").exists() else None
+
+            self.assertIsNone(call())
+            reviewlib.mark_owner(review, "another-2")
+            self.assertIsNone(call())
+            reviewlib.mark_owner(review, "mine-1")
+            self.assertEqual(call(), event)
 
 
 class DeadPort(ServeProject):

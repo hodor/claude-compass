@@ -91,3 +91,43 @@ the service imports (`ctypes`, `reviewlib`, `tempfile`, `pathlib`, `socket`).
 
 - Browser tab processor time against a blank page (`tabcpu.py`).
 - Bar page size.
+
+## After
+
+### Turn hook, per tool call (`hookcost.py`, the PreToolUse command; a tool call
+runs it twice)
+
+| Case | wall ms before | after | processor ms before | after |
+|---|---|---|---|---|
+| no review folder | 18 | 19 | 15 | 15 |
+| open review of another session | 222 | 21 | 201 | 17 |
+| open review of this session, turn running | 220 | 117 | 209 | 106 |
+
+Memory: a session that owns no review starts no interpreter (before: one of
+about 25 MB per hook).
+
+### A new review (`compass review`, no waiter)
+
+| Case | before ms | after ms |
+|---|---|---|
+| one review in the folder | 440 to 470 | 232 |
+| 140 answered reviews in the folder | 620 to 870 | 295 |
+| service running, a page just closed | 3486 | 466 |
+| no service | 5082 | 644 |
+
+### Latency, 14 runs, median ms
+
+| Flow | Hop | before | after |
+|---|---|---|---|
+| Send | click to `--wait` printed | 221 | 84 |
+| Send | file on disk to `--wait` printed | 166 | 11 |
+| Approve | click to `--wait` printed | 312 | 132 |
+| Needs changes | click to `--wait` printed | 298 | 140 |
+| `--reply` | command start to page shows it | 152 | 83 |
+| `--reply` | file on disk to page shows it | 44 | 14 |
+| `--progress` | command start to page shows it | 184 | 110 |
+| Note save / Answer | click to file on disk | 14 / 12 | 16 / 13 |
+
+The 4 s slowest runs of the first table were one run during which other
+measurements loaded the machine; 14 runs after the change show none above
+0.3 s. Click to painted feedback stays at one frame, 16 to 18 ms.
