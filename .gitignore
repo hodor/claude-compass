@@ -18,6 +18,8 @@ __pycache__/
 .venv/
 venv/
 .claude/
+# Temporary files of test runs
+.tmp-tests/
 .compass/meta/installed.json
 .agents/
 .codex/

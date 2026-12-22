@@ -1,16 +1,16 @@
 """One test run's temporary files and processes.
 
 `install()` turns the current process into a test run. The run keeps all its
-temporary files in one run folder under a Compass-owned base and removes it at
+temporary files in one run folder under a base of its own and removes it at
 the end, so it leaves nothing in the system's temp folder (`%TEMP%` on
 Windows). It also ends, and reports, every process it started that is still
 alive at the end.
 
-The base is `~/.cache/compass-test-tmp`, or the folder `COMPASS_TEST_TMP`
-names. It is a fixed place on the user's profile, so a run can sweep the run
-folders an earlier, killed run left behind: any run folder older than one day
-goes. No part of the default base is named `.compass`, since the vault lookups
-read a path under such a folder as a file of that vault.
+The base is the project temp folder, `.tmp-tests/` at the root of the project
+that holds this module, or the folder `COMPASS_TEST_TMP` names. A run sweeps
+the run folders an earlier, killed run left there: any run folder older than
+one day goes. git, run from a run folder, finds no repository above the base,
+and the vault lookups stop at the project temp folder.
 
 The run folder becomes `tempfile.tempdir` and the value of `TEMP`, `TMP` and
 `TMPDIR`, so child processes (the compass CLI, git, node) write there too.
@@ -56,6 +56,7 @@ STALE_SECONDS = 24 * 60 * 60
 TEMP_VARIABLES = ("TEMP", "TMP", "TMPDIR")
 END_SECONDS = 10
 POLL_SECONDS = 0.1
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONSOLE_HOST = "conhost.exe"
 
 
@@ -64,7 +65,7 @@ def base_folder():
     configured = os.environ.get(BASE_ENV, "").strip()
     if configured:
         return Path(configured)
-    return Path.home() / ".cache" / "compass-test-tmp"
+    return PROJECT_ROOT / tmplib.PROJECT_TEMP
 
 
 def _run_started(name):
@@ -101,9 +102,25 @@ def _create_run_folder():
     if is_worker:
         return Path(tempfile.mkdtemp(prefix=WORKER_PREFIX, dir=inherited))
     base = base_folder()
-    base.mkdir(parents=True, exist_ok=True)
+    if base.name == tmplib.PROJECT_TEMP:
+        tmplib.project_temp(base.parent)
+    else:
+        base.mkdir(parents=True, exist_ok=True)
+    return new_run_folder(base)
+
+
+def new_run_folder(base):
+    """A new run folder under `base`, after `base` is swept of stale runs."""
     sweep_stale_runs(base)
     return Path(tempfile.mkdtemp(prefix=f"{RUN_PREFIX}{int(time.time())}-{os.getpid()}-", dir=base))
+
+
+def point_temp_at(folder, environment):
+    """Set `environment` so its processes keep their temporary files in
+    `folder` and git finds no repository above the folder's base."""
+    for name in TEMP_VARIABLES:
+        environment[name] = str(folder)
+    tmplib.stop_git_at(Path(folder).parent, environment)
 
 
 class ProcessWatch:
@@ -295,8 +312,7 @@ class TestRun:
     def redirect(self):
         """Point `tempfile` and the temp environment variables at the folder."""
         tempfile.tempdir = str(self.path)
-        for name in TEMP_VARIABLES:
-            os.environ[name] = str(self.path)
+        point_temp_at(self.path, os.environ)
         os.environ[RUN_ENV] = str(self.path)
 
     def end_processes(self):

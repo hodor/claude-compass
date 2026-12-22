@@ -82,6 +82,7 @@ from pathlib import Path
 import cachelib
 import sensorlib
 import sessionslib
+import tmplib
 
 USAGE = """\
 usage: compass cache [--all-compass] [--days N] [--json] [--save [FILE]] [--compare FILE]
@@ -523,12 +524,13 @@ def report_lines(data):
 
 
 def _inside_git_work_tree(path):
-    """True when `path` or any folder above it holds a `.git` entry."""
+    """True when a folder above `path`, up to any project temp folder, holds
+    a `.git` entry."""
     try:
         probe = Path(path).resolve()
     except (OSError, ValueError):
         probe = Path(path).absolute()
-    return any((folder / ".git").exists() for folder in probe.parents)
+    return any((folder / ".git").exists() for folder in tmplib.below_project_temp(probe.parents))
 
 
 def _save_path(choice):

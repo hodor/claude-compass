@@ -9,6 +9,8 @@ import os
 import re
 from pathlib import Path
 
+import tmplib
+
 # Reserved infrastructure directories: never artifact type directories, never
 # units, skipped by classification wherever they appear.
 NON_TYPE_DIRS = {"meta", "tmp", "archive", ".annotations"}
@@ -234,7 +236,8 @@ def find_vault_root(start=None, honor_env=True):
     kept session clones and private stores, is never a project vault. The
     walk stops below a drive root: a `.compass` there is a vault only for a
     session started in the root itself, so a folder under it with no vault
-    of its own finds none.
+    of its own finds none. It also stops at a project temp folder, so a
+    scratch folder with no vault of its own finds none.
     Raises FileNotFoundError if none is found.
     """
     homes = _compass_homes()
@@ -244,7 +247,7 @@ def find_vault_root(start=None, honor_env=True):
         if candidate.is_dir() and not _is_compass_home(candidate, homes):
             return candidate
     current = Path(start or os.getcwd()).resolve()
-    for directory in [current, *current.parents]:
+    for directory in tmplib.below_project_temp([current, *current.parents]):
         if directory != current and directory.parent == directory:
             break
         candidate = directory / ".compass"

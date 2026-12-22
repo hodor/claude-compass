@@ -61,17 +61,29 @@ test("a script that throws still removes its folders", () => {
   assert.deepEqual(fs.readdirSync(base), []);
 });
 
-test("the default base is outside every .compass folder", () => {
-  const home = makeTempDir("home-");
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
+test("the default base is the project temp folder", () => {
+  const env = { ...process.env };
   delete env.COMPASS_TEST_TMP;
   delete env.COMPASS_TEST_RUN_TMP;
-  const script = `process.stdout.write(require(${JSON.stringify(HELPER)}).makeTempDir("x-"))`;
+  delete env.GIT_CEILING_DIRECTORIES;
+  const script = `const made = require(${JSON.stringify(HELPER)}).makeTempDir("x-");`
+    + "process.stdout.write(JSON.stringify([made, process.env.GIT_CEILING_DIRECTORIES]))";
   const done = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
   assert.equal(done.status, 0, done.stderr);
-  const parts = path.relative(home, done.stdout).split(path.sep);
-  assert.equal(parts.includes(".compass"), false, done.stdout);
-  assert.deepEqual(parts.slice(0, 2), [".cache", "compass-test-tmp"]);
+  const [made, ceiling] = JSON.parse(done.stdout);
+  const base = path.resolve(__dirname, "..", "..", "..", ".tmp-tests");
+  assert.equal(path.relative(base, made).startsWith(".."), false, made);
+  assert.equal(ceiling, base);
+});
+
+test("a project temp base is kept out of git", () => {
+  const base = path.join(makeTempDir("project-"), ".tmp-tests");
+  const env = { ...process.env, COMPASS_TEST_TMP: base };
+  delete env.COMPASS_TEST_RUN_TMP;
+  const done = spawnSync(process.execPath, ["-e", `require(${JSON.stringify(HELPER)})`], { env, encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(fs.readdirSync(base), [".gitignore"]);
+  assert.equal(fs.readFileSync(path.join(base, ".gitignore"), "utf8"), "*\n");
 });
 
 test("removeTree removes a tree of read-only files", () => {

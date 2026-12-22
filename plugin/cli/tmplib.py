@@ -7,6 +7,11 @@ the object files of a git repository are read-only, and a plain
 word. Here every failed removal clears the read-only bit of the path and runs
 again, and a folder a process still holds is tried a few times before the
 function returns False.
+
+A project keeps its temporary files in one folder of its own, `.tmp-tests/`,
+which `project_temp` makes and ignores in git. A walk up from a file in it
+ends there (`below_project_temp`), and `stop_git_at` ends git's walk the same
+way, so a scratch folder is part of no vault and no repository of the project.
 """
 
 import contextlib
@@ -20,6 +25,35 @@ from pathlib import Path
 
 ATTEMPTS = 5
 PAUSE_SECONDS = 0.2
+PROJECT_TEMP = ".tmp-tests"
+CEILING_ENV = "GIT_CEILING_DIRECTORIES"
+
+
+def project_temp(root):
+    """The temp folder of the project at `root`, made if absent, with a
+    `.gitignore` that keeps all of it out of git."""
+    base = Path(root) / PROJECT_TEMP
+    base.mkdir(parents=True, exist_ok=True)
+    ignore = base / ".gitignore"
+    if not ignore.exists():
+        ignore.write_bytes(b"*\n")
+    return base
+
+
+def below_project_temp(folders):
+    """The folders of an upward walk that come before the project temp folder."""
+    for folder in folders:
+        if folder.name == PROJECT_TEMP:
+            return
+        yield folder
+
+
+def stop_git_at(folder, environment):
+    """Set `environment` so git, run below `folder`, finds no repository
+    above it."""
+    ceilings = [c for c in environment.get(CEILING_ENV, "").split(os.pathsep) if c]
+    if str(folder) not in ceilings:
+        environment[CEILING_ENV] = os.pathsep.join([*ceilings, str(folder)])
 
 
 def _make_writable(path):
