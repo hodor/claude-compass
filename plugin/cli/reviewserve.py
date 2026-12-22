@@ -1358,7 +1358,8 @@ class Handler:
         if word == "approved":
             self.refuse_open_questions(service, request_path, request, reviewlib.unit_positions(request, position))
         try:
-            positions = reviewlib.answer_document(request_path, request, position, word, note)
+            with service.writing:
+                positions = reviewlib.answer_document(request_path, request, position, word, note)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "settled": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
@@ -1389,7 +1390,8 @@ class Handler:
                                    [i for i in range(len(reviewlib.request_files(request)))
                                     if i not in moved and current.get(i) != "approved"])
         try:
-            positions = reviewlib.finish(request_path)
+            with service.writing:
+                positions = reviewlib.finish(request_path)
         except reviewlib.AnswerRefused as refused:
             raise Refusal({"closed": 410, "working": 409, "read_only": 409}.get(refused.reason, 400), str(refused))
         except reviewlib.LockTimeout as error:
@@ -1904,6 +1906,8 @@ class Service:
         self.halted = threading.Event()
         # `{name: bytes}` of the scripts and styles the bars it drew load.
         self.assets = {}
+        # Held while an answer's files are written, so they are told as one change.
+        self.writing = threading.Lock()
         self.pages = {}
         self.connections = 0
         self.httpd = None
@@ -2564,6 +2568,9 @@ class Service:
             changes = hub.watch.wait(None)
             if not changes:
                 continue
+            # A write of several files ends before its changes are gathered.
+            with self.writing:
+                pass
             limit = time.monotonic() + SETTLE_LIMIT_SECONDS
             home = dirwatch.folder_key(reviewlib.review_dir(self.vault))
             while time.monotonic() < limit:

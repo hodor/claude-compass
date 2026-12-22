@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import time
+import urllib.request
 from ctypes import wintypes
 from pathlib import Path
 
@@ -84,6 +85,7 @@ def main():
                 session.url = project.bar_url(session.review_id)
                 browser.open("about:blank")
                 session.open_bar()
+                print(f"{state:10} bar page {len(urllib.request.urlopen(session.url).read())} bytes", flush=True)
                 if state == "working":
                     session.draw_note("pic-k-overview", "Keep the bin covered.")
                     session.start_wait()
