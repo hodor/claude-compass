@@ -420,8 +420,11 @@ class Loop:
                     fn, args = self.calls.popleft()
                     self._guarded(fn, *args)
                 now = time.monotonic()
+                due = []
                 while self.timers and self.timers[0][0] <= now:
-                    timer = heapq.heappop(self.timers)[2]
+                    due.append(heapq.heappop(self.timers)[2])
+                # A timer set by one of these waits for the next poll, so sockets are served between.
+                for timer in due:
                     if not timer.cancelled:
                         self._guarded(timer.fn)
         finally:

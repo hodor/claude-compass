@@ -116,6 +116,9 @@ STATE_WORDS = {
 }
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
+# The reviews of the waiting list a bar shows before it is asked for more.
+WAITING_SHOWN = 20
+WAITING_MORE = "Show more"
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
@@ -1049,45 +1052,95 @@ BAR_SCRIPT = r"""
   function showWaiting(text) {
     var found = /<nav class="waiting-on-you" data-count="(\d+)"[^>]*>([\s\S]*?)<\/nav>/.exec(text);
     if (!found || !waitingList) return;
-    waitingList.innerHTML = found[2];
-    waitingList.setAttribute("data-count", found[1]);
-    waitingList.hidden = found[1] === "0";
+    // A pushed bar keeps its list, with what it was asked to show, by difference.
+    if (!pushed()) {
+      waitingList.innerHTML = found[2];
+      waitingList.setAttribute("data-count", found[1]);
+      waitingList.hidden = found[1] === "0";
+      bindMore();
+    }
     var title = /<title>([\s\S]*?)<\/title>/.exec(text);
     if (title) document.title = unescapeText(title[1]);
   }
-  // The reviews waiting on the human change by difference: `news` adds and removes links, newest
-  // first, in the list and in the count of the tab title.
-  scope.compassWaiting = function (news) {
-    if (!waitingList || !document.createElement) return;
+  // The list holds the newest of the reviews waiting: `__WAITING_SHOWN__`, or as many as the
+  // human has asked to see (`asked`).
+  var asked = 0;
+  function waitingItems() {
     var list = waitingList.getElementsByTagName("ul")[0];
     if (!list) {
       waitingList.appendChild(document.createElement("p"));
       list = document.createElement("ul");
       waitingList.appendChild(list);
     }
-    function drop(address) {
-      var links = list.getElementsByTagName("a");
-      for (var k = links.length - 1; k >= 0; k--) {
-        if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
-      }
+    return list;
+  }
+  function dropWaiting(list, address) {
+    var links = list.getElementsByTagName("a");
+    for (var k = links.length - 1; k >= 0; k--) {
+      if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
     }
-    if (news.reset) list.textContent = "";
-    (news.remove || []).forEach(drop);
-    (news.add || []).slice().reverse().forEach(function (entry) {
-      drop(entry[0]);
-      var item = document.createElement("li");
-      var link = document.createElement("a");
-      link.setAttribute("href", entry[0]);
-      link.textContent = entry[1];
-      item.appendChild(link);
-      list.insertBefore(item, list.firstChild);
-    });
-    var count = list.getElementsByTagName("a").length;
+  }
+  function waitingItem(entry) {
+    var item = document.createElement("li");
+    var link = document.createElement("a");
+    link.setAttribute("href", entry[0]);
+    link.textContent = entry[1];
+    item.appendChild(link);
+    return item;
+  }
+  function bindMore() {
+    var button = waitingList && waitingList.getElementsByTagName && waitingList.getElementsByTagName("button")[0];
+    if (button) button.onclick = showMore;
+    return button;
+  }
+  function showCount(count) {
+    var shown = waitingItems().getElementsByTagName("a").length;
     waitingList.getElementsByTagName("p")[0].textContent = "__WAITING_HEAD__ (" + count + ")";
+    var button = bindMore();
+    if (!button && count > shown) {
+      button = document.createElement("button");
+      button.setAttribute("type", "button");
+      button.textContent = "__WAITING_MORE__";
+      button.onclick = showMore;
+      waitingList.appendChild(button);
+    }
+    if (button) button.hidden = count <= shown;
     waitingList.setAttribute("data-count", String(count));
     waitingList.hidden = count === 0;
     var title = String(document.title || "").replace(/^\(\d+ waiting\) /, "");
     document.title = count ? "(" + count + " waiting) " + title : title;
+  }
+  function showMore() {
+    var from = waitingItems().getElementsByTagName("a").length;
+    fetch(base + "/waiting?after=" + from, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+      return response.json();
+    }).then(function (more) {
+      var list = waitingItems();
+      more.items.forEach(function (entry) {
+        dropWaiting(list, entry[0]);
+        list.appendChild(waitingItem(entry));
+      });
+      asked = list.getElementsByTagName("a").length;
+      showCount(more.count);
+    }).catch(function () {});
+  }
+  bindMore();
+  // The reviews waiting on the human change by difference: `news` adds and removes links, newest
+  // first, and says how many there are.
+  scope.compassWaiting = function (news) {
+    if (!waitingList || !document.createElement) return;
+    var list = waitingItems();
+    if (news.reset) { list.textContent = ""; asked = 0; }
+    (news.remove || []).forEach(function (address) { dropWaiting(list, address); });
+    (news.add || []).slice().reverse().forEach(function (entry) {
+      dropWaiting(list, entry[0]);
+      list.insertBefore(waitingItem(entry), list.firstChild);
+    });
+    var links = list.getElementsByTagName("a");
+    for (var k = links.length - 1; k >= Math.max(__WAITING_SHOWN__, asked); k--) {
+      list.removeChild(links[k].parentNode);
+    }
+    showCount(typeof news.count === "number" ? news.count : list.getElementsByTagName("a").length);
   };
   // The service's word that this review changed (`live`): read the bar once, or on the tab's
   // return.
@@ -1454,6 +1507,7 @@ __PREVIEW_SCRIPT__
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
     "__WAITING_HEAD__", WAITING_HEAD).replace(
+    "__WAITING_MORE__", WAITING_MORE).replace("__WAITING_SHOWN__", str(WAITING_SHOWN)).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1852,23 +1906,27 @@ def _state_line(finished, working, activity, following, answer=None):
     return "open", STATE_WORDS["open"], None
 
 
-def render_waiting_list(entries, push=None):
+def render_waiting_list(entries, push=None, total=None):
     """The `<nav class="waiting-on-you">` element for `entries`, each
     `{"title", "url"}`: a heading and one link per entry, hidden and empty when
     there are none. `push`, `{"seen", "at"}`, records the version of the list and
-    the mark of the review the page was drawn with."""
-    count = len(entries)
+    the mark of the review the page was drawn with. `total` is how many reviews
+    wait, `len(entries)` when not given; the first `WAITING_SHOWN` are listed
+    and a button asks for the rest."""
+    count = len(entries) if total is None else total
+    entries = entries[:WAITING_SHOWN]
     drawn = "" if push is None else f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
     if not count:
         return f'<nav class="waiting-on-you" data-count="0"{drawn} aria-label="Reviews waiting on you" hidden></nav>'
     items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
                     for w in entries)
+    more = f'<button type="button">{WAITING_MORE}</button>' if count > len(entries) else ""
     return (f'<nav class="waiting-on-you" data-count="{count}"{drawn} aria-label="Reviews waiting on you">'
-            f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul></nav>')
+            f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul>{more}</nav>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None):
+             waiting=None, answer=None, push=None, waiting_count=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1890,7 +1948,8 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `waiting` lists the other reviews that wait on the human, newest first, as
     `{"title", "url"}`: each becomes a link in the "Waiting on you" list, and
     the tab title opens with their count. The list element is always present
-    and hidden when empty, so the polling script can fill it.
+    and hidden when empty, so the script can fill it. `waiting_count` is how
+    many wait when `waiting` holds only the newest of them.
     Every text goes through `html.escape`."""
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
@@ -1926,9 +1985,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
               if name else "")
     tab_title = f"{name} - {ask}" if name else ask
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
-    if entries_waiting:
-        tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
-    waiting_list = render_waiting_list(entries_waiting, push)
+    total = len(entries_waiting) if waiting_count is None else waiting_count
+    if total:
+        tab_title = f"({total} waiting) {tab_title}"
+    waiting_list = render_waiting_list(entries_waiting, push, total)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'

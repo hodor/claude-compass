@@ -14,10 +14,11 @@ with one handle, so folders inside it can be renamed, removed and made again;
 elsewhere each folder added under it is watched by itself.
 
 A watched folder that is removed is named `(folder, None)` once and forgotten;
-`add` watches it again.
+`add` watches it again. `remove` stops watching one, which on Windows frees the
+folders above it to be renamed.
 
-One thread calls `wait`; `add`, `interrupt` and `close` may be called from any
-thread.
+One thread calls `wait`; `add`, `remove`, `interrupt` and `close` may be called
+from any thread.
 """
 
 import collections
@@ -105,6 +106,8 @@ class _WindowsWatch:
         if not self.port:
             raise OSError(ctypes.get_last_error(), "no completion port")
         self.folders = {}
+        # Stopped watches whose cancelled read has not completed yet.
+        self.closing = {}
         self.numbers = itertools.count(1)
         self.dropped = []
 
@@ -140,6 +143,12 @@ class _WindowsWatch:
         self.kernel.CloseHandle(folder[1])
         self.dropped.append(folder[0])
 
+    def stop(self, key):
+        for number in [n for n, folder in self.folders.items() if folder[0] == key]:
+            folder = self.closing[number] = self.folders.pop(number)
+            self.kernel.CancelIoEx(folder[1], None)
+            self.kernel.CloseHandle(folder[1])
+
     def _completion(self, millis):
         size, key, overlapped = ctypes.c_uint32(), ctypes.c_size_t(), ctypes.c_void_p()
         done = self.kernel.GetQueuedCompletionStatus(self.port, ctypes.byref(size), ctypes.byref(key),
@@ -150,6 +159,8 @@ class _WindowsWatch:
         """`[(folder key, name or None)]`, empty on a timeout or a posted wake-up."""
         millis = 0xFFFFFFFF if timeout is None else max(0, int(timeout * 1000 + 0.999))
         done, size, number, overlapped = self._completion(millis)
+        if overlapped:
+            self.closing.pop(number, None)
         folder = self.folders.get(number)
         if folder is None or (not done and not overlapped):
             if not done and not overlapped and ctypes.get_last_error() != self._TIMEOUT:
@@ -191,6 +202,7 @@ class _WindowsWatch:
         pending = set(self.folders)
         for number in pending:
             self.kernel.CancelIoEx(self.folders[number][1], None)
+        pending |= set(self.closing)
         deadline = time.monotonic() + FALLBACK_SECONDS * 5
         while pending and time.monotonic() < deadline:
             _, _, number, overlapped = self._completion(100)
@@ -198,7 +210,8 @@ class _WindowsWatch:
                 pending.discard(number)
         for folder in self.folders.values():
             self.kernel.CloseHandle(folder[1])
-        _ABANDONED.extend(self.folders[number] for number in pending)
+        _ABANDONED.extend({**self.folders, **self.closing}[number] for number in pending
+                          if number in self.folders or number in self.closing)
         self.kernel.CloseHandle(self.port)
 
 
@@ -227,6 +240,11 @@ class _InotifyWatch:
 
     def start(self, key, number):
         self.folders[number] = key
+
+    def stop(self, key):
+        for number in [n for n, held in self.folders.items() if held == key]:
+            del self.folders[number]
+            self.libc.inotify_rm_watch(self.queue, number)
 
     def wait(self, timeout):
         ready, _, _ = select.select([self.queue, self.read_end], [], [], timeout)
@@ -279,11 +297,14 @@ class _ListingWatch:
     def start(self, key, held):
         self.folders[key] = list(held)
 
+    def stop(self, key):
+        self.folders.pop(key, None)
+
     def wait(self, timeout):
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             found = []
-            for key, held in self.folders.items():
+            for key, held in list(self.folders.items()):
                 now = read_listing(held[0])
                 if now != held[1]:
                     before = {entry[0]: entry for entry in held[1] or ()}
@@ -332,6 +353,13 @@ class FolderWatch:
                 return False
             if key in self._keys or any(key.startswith(root + os.sep) for root in self._trees):
                 return True
+            try:
+                self._added.remove((key, None, None))
+            except ValueError:
+                pass
+            else:
+                self._keys.add(key)
+                return True
             held = self._watch.open(directory, tree and self._watch.trees)
             if held is None:
                 listed = self._refused.open(directory)
@@ -352,6 +380,21 @@ class FolderWatch:
             self._watch.post()
         started.wait(FALLBACK_SECONDS * 5)
         return True
+
+    def remove(self, directory):
+        """Stop watching `directory`."""
+        key = folder_key(directory)
+        with self._lock:
+            if self.closed:
+                return
+            self._keys.discard(key)
+            self._trees.discard(key)
+            if self._turn.acquire(blocking=False):
+                self._stop(key)
+                self._turn.release()
+            else:
+                self._added.append((key, None, None))
+                self._watch.post()
 
     def wait(self, timeout=None):
         """The `(folder key, name or None)` of the changes, empty after
@@ -383,11 +426,19 @@ class FolderWatch:
                     self._trees.discard(key)
                 self._watch.dropped.clear()
 
+    def _stop(self, key):
+        """Stop watching `key`; the thread that holds `_turn` calls this."""
+        self._refused.stop(key)
+        self._watch.stop(key)
+
     def _start_added(self):
         while self._added:
             key, held, started = self._added.popleft()
-            self._watch.start(key, held)
-            started.set()
+            if held is None:
+                self._stop(key)
+            else:
+                self._watch.start(key, held)
+                started.set()
         self._forget_dropped()
 
     def interrupt(self):
