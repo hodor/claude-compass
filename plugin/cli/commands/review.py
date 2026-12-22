@@ -292,11 +292,13 @@ import dirwatch
 import reviewlib
 import vaultlib
 
+# The pause after a change, so the files one action writes are read once.
+SETTLE_SECONDS = 0.005
 # The time past a review's age at which the waiter looks at it again.
 AGE_MARGIN_SECONDS = 0.2
-# The files of a review that hold nothing for its waiter: claims, locks and
-# files still being written.
-QUIET_SUFFIXES = (".seen", ".lock", ".tmp", ".owner", ".turn", ".woke", ".settled")
+# The files of a review that hold nothing for its waiter: locks, the marks of
+# its owner's turns and files still being written.
+QUIET_SUFFIXES = (".lock", ".tmp", ".owner", ".turn", ".woke", ".settled")
 ACK_SECONDS = 60
 NOT_SHOWN = "a page to read opens in the browser (compass review --editor web)"
 
@@ -918,13 +920,14 @@ def _is_news(name, request_id):
 
 def _wait_for_news(changes, request_id, until):
     """Sleep until a file of review `request_id` or a request changes, or until
-    the monotonic time `until` (None: no time limit). Changes already noticed
-    are taken with it."""
+    the monotonic time `until` (None: no time limit). The changes noticed within
+    `SETTLE_SECONDS` of it are taken with it."""
     while not changes.closed:
         left = None if until is None else until - time.monotonic()
         if left is not None and left <= 0:
             return
         if any(_is_news(name, request_id) for _, name in changes.wait(left)):
+            time.sleep(SETTLE_SECONDS)
             for _ in range(64):
                 if not changes.wait(0):
                     break

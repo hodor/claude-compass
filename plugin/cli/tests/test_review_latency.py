@@ -93,14 +93,14 @@ class Waiter(NotesProject):
         self.assertLess(statistics.median(delays), 0.12, delays)
 
     def test_files_that_hold_nothing_for_a_waiter_leave_it_asleep(self):
-        """Adversarial where: the claim a surface writes, a lock or a half
-        written file wakes the waiter, which reads every file of its review."""
+        """Adversarial where: a lock, a turn mark or a half written file wakes
+        the waiter, which reads every file of its review."""
 
         class Changes:
             closed = False
 
             def __init__(self):
-                self.batches = [[("f", "r1.seen")], [("f", "r1.notes.0.json.lock")], [("f", "r1.notes.0.json.9.tmp")]]
+                self.batches = [[("f", "r1.turn")], [("f", "r1.notes.0.json.lock")], [("f", "r1.notes.0.json.9.tmp")]]
 
             def wait(self, timeout=None):
                 if self.batches:
