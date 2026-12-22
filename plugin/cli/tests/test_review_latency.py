@@ -268,6 +268,19 @@ class TurnGate(unittest.TestCase):
             self.assertEqual(call(), event)
 
 
+class HeldOpen(NotesProject):
+    def test_a_review_that_is_being_read_is_withdrawn_once_it_is_let_go(self):
+        """Adversarial where: the service, told of the first removed file, reads
+        the request while the command removes it, and the command fails."""
+        rid = self.start_review([open_note()])
+        path = reviewlib.review_dir(self.vault) / f"{rid}.request.json"
+        handle = open(path, "rb")
+        self.addCleanup(handle.close)
+        threading.Timer(0.2, handle.close).start()
+        self.assertTrue(reviewlib.cancel(self.vault, rid))
+        self.assertFalse(path.exists())
+
+
 class DeadPort(ServeProject):
     def test_a_service_that_is_gone_is_judged_at_once(self):
         """Adversarial where: the start connects to the port of an ended

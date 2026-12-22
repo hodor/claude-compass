@@ -618,7 +618,7 @@ def _replace_file(path, data):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        _when_released(lambda: os.replace(tmp, path))
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -795,10 +795,22 @@ def _drop_orphan_claims(directory):
             continue
 
 
+def _when_released(action):
+    """`action()`, tried again while another process holds its file open:
+    Windows refuses to delete or rename over a file the service is reading."""
+    for attempt in range(RENAME_TRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(0.02)
+
+
 def _write_atomic(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    _when_released(lambda: os.replace(tmp, path))
 
 
 def _listed_paths(request, compass_vault):
@@ -1727,7 +1739,7 @@ def cancel(compass_vault, request_id):
                          path.with_name(stem + ".woke"), *path.parent.glob(glob.escape(stem) + ".waiter.*")):
                 mark.unlink(missing_ok=True)
             try:
-                path.unlink()
+                _when_released(path.unlink)
             except FileNotFoundError:
                 return False
             return True
