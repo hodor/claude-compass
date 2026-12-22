@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -613,12 +614,22 @@ class OldHelpersAgree(StateProject):
         self.assertFalse(reviewlib.send_round_open(path))
         self.assertTrue(reviewlib.compass_works(path))
 
-    def test_every_state_reading_goes_through_the_one_function(self):
-        """Adversarial where: a helper keeps its own copy of the reading, so the
-        two drift apart again."""
-        import inspect
-        for helper in (reviewlib.compass_works, reviewlib.send_round_open, reviewlib.is_closed):
-            self.assertIn("review_state", inspect.getsource(helper), helper.__name__)
+    def test_each_helper_answers_from_the_state_reading(self):
+        """Adversarial where: a helper keeps its own copy of the reading, so its
+        answer stays with the files when `review_state` reads otherwise."""
+        rid = self.start()
+        path = self.path_of(rid)
+        request = json.loads(path.read_text("utf-8"))
+        readings = [("idle", "open", (False, False, False)),
+                    ("taken", "closed", (True, True, True)),
+                    ("saved_waiting", "replaced", (True, False, True))]
+        for send, lifecycle, expected in readings:
+            with self.subTest(send=send, lifecycle=lifecycle):
+                reading = {"parts": {"send": send, "lifecycle": lifecycle}}
+                with mock.patch.object(reviewlib, "review_state", return_value=reading):
+                    got = (reviewlib.compass_works(path), reviewlib.send_round_open(path),
+                           reviewlib.is_closed(path, request))
+                self.assertEqual(got, expected)
 
 
 class OnlyParts(StateProject):

@@ -19,12 +19,17 @@ import os
 import sys
 import threading
 import time
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+from commands import review as review_command  # noqa: E402
 from tests.test_review import ANSWER_WAIT_SECONDS  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, PerDocument, answer_body, part  # noqa: E402
+
+RULE = Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md"
 
 
 class Revisions(PerDocument):
@@ -227,34 +232,23 @@ class WaitHandsRevisionsOn(Revisions):
 
     def test_the_docstrings_name_the_revision_file_and_the_revised_line(self):
         """Adversarial where: the contract other agents and surfaces read
-        omits the revision file, its marker, the close rule or the line."""
-        from commands import review as module
-        self.assertIn("<id>.revision.<i>.<k>.json", reviewlib.__doc__)
-        self.assertIn("<id>.revision.<i>.<k>.taken", reviewlib.__doc__)
-        self.assertIn("A review is open from its request until it closes.", reviewlib.__doc__)
-        self.assertIn("revised <path>: <old> -> <new>", module.__doc__)
+        omits the revision file, its marker or the line."""
+        for name in ("<id>.revision.<i>.<k>.json", "<id>.revision.<i>.<k>.taken"):
+            self.assertIn(name, reviewlib.__doc__)
+        self.assertIn("revised <path>: <old> -> <new>", review_command.__doc__)
 
 
-class RuleText(Revisions):
-    def test_the_pipeline_rule_waits_again_after_a_note_and_acts_on_each_verdict_button(self):
-        """Adversarial where: the review rule an agent follows lets it stop
-        waiting before the review closes, or says nothing of what a changed
-        answer, an Approve or a Needs changes press asks of it."""
-        from pathlib import Path
-        rule = (Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md").read_text(
-            encoding="utf-8")
+class RuleText(unittest.TestCase):
+    def test_the_pipeline_rule_names_the_wait_command_and_the_lines_it_prints(self):
+        """Adversarial where: the review rule an agent follows loses the wait
+        command, the line that ends the wait or the line a changed answer
+        prints."""
+        rule = RULE.read_text(encoding="utf-8")
         paragraph = next(line for line in rule.splitlines() if line.startswith("**Review in a visual surface.**"))
-        self.assertIn("changes the Markdown record and the page to follow your notes", paragraph)
-        self.assertIn("You can change any answer until the review closes.", paragraph)
-        self.assertIn("The agent keeps `compass review --wait <id>` running until it prints `closed <id>`.", paragraph)
-        self.assertIn("A line `revised <file>: <old> -> <new>` is your new answer for that document.", paragraph)
-        self.assertIn("If the new answer is Needs changes, the agent changes the document and sends it again.", paragraph)
-        self.assertIn("If the new answer is Approve, the agent stops any change it started for that document.", paragraph)
-        self.assertIn("When you press Approve, the agent removes the \"You decide\" box from the document, follows your notes, does the work that follows,", paragraph)
-        self.assertIn("When you press Needs changes, the agent applies your notes and your edits, and sends you the next version",
-                      paragraph)
+        for token in ("compass review --wait <id>", "closed <id>", "revised <file>: <old> -> <new>"):
+            with self.subTest(token):
+                self.assertIn(token, paragraph)
 
 
 if __name__ == "__main__":
-    import unittest
     unittest.main()

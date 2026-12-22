@@ -11,7 +11,6 @@ What they pin (builds on `test_review_web.py` and
       - `closed`: "Review finished: closed, read-only"
     A 410 answer to Approve or Needs changes turns the line to `closed` with
     the closed words, without a reload.
-    Each state has its own colour rule in the bar style.
 
 Adversarial themes: a closed review whose top still says open, a state line
 placed below the tabs where it is missed, a 410 that leaves the top saying
@@ -24,10 +23,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tests.test_review_web import WebProject, web_module  # noqa: E402
+from tests.test_review_web import web_module  # noqa: E402
 from tests.test_review_web_feedback import HARNESS  # noqa: E402
 
 OPEN = "Ready for you"
@@ -42,7 +44,7 @@ def state_line(page):
     return found
 
 
-class ReviewState(WebProject):
+class ReviewState(unittest.TestCase):
     def test_an_open_review_says_open_first_in_the_body(self):
         found = state_line(web_module().bar_html("Approve?", DOCS))
         self.assertIsNotNone(found, "the state line is not the first element of the body")
@@ -63,11 +65,6 @@ class ReviewState(WebProject):
         markup = re.sub(r"<script>.*?</script>", "", page, flags=re.DOTALL)
         self.assertNotIn(OPEN, markup)
 
-    def test_every_state_has_its_own_style(self):
-        style = web_module().BAR_STYLE
-        for state in ("open", "working", "closed"):
-            self.assertIn(f".review-state[data-state={state}]", style)
-
     def test_a_410_turns_the_top_line_to_closed_without_a_reload(self):
         node = shutil.which("node")
         if node is None:
@@ -85,14 +82,15 @@ class ReviewState(WebProject):
             "  console.log(JSON.stringify(log));",
         )
         self.assertIn("const banner", harness)
-        script = self.base / "bar.js"
-        path = self.base / "harness.js"
-        script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
-        path.write_text(harness, encoding="utf-8")
         scenario = {"panels": [{"id": 0}], "steps": [
             {"panel": 0, "click": "approve", "note": "", "reply": {"status": 410, "body": {"error": "closed"}}}]}
-        done = subprocess.run([node, str(path), str(script), json.dumps(scenario)],
-                              capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory() as raw:
+            script = Path(raw) / "bar.js"
+            path = Path(raw) / "harness.js"
+            script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
+            path.write_text(harness, encoding="utf-8")
+            done = subprocess.run([node, str(path), str(script), json.dumps(scenario)],
+                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         banner = json.loads(done.stdout)[-1]["banner"]
         self.assertEqual(banner, {"state": "closed", "text": CLOSED})

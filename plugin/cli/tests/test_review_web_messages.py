@@ -22,6 +22,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -32,18 +35,19 @@ RELOAD_PHRASE = re.compile(r"reload\s+(?:the\s+page|to\s+see)", re.IGNORECASE)
 ANY_RELOAD = re.compile(r"reload", re.IGNORECASE)
 
 
-class AnswerMessage(WebProject):
+class AnswerMessage(unittest.TestCase):
     def run_script(self, panels, steps):
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not installed")
-        script = self.base / "bar.js"
-        harness = self.base / "harness.js"
-        script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
-        harness.write_text(HARNESS, encoding="utf-8")
-        done = subprocess.run(
-            [node, str(harness), str(script), json.dumps({"panels": panels, "steps": steps, "finished": False})],
-            capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory() as raw:
+            script = Path(raw) / "bar.js"
+            harness = Path(raw) / "harness.js"
+            script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
+            harness.write_text(HARNESS, encoding="utf-8")
+            done = subprocess.run(
+                [node, str(harness), str(script), json.dumps({"panels": panels, "steps": steps, "finished": False})],
+                capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -75,6 +79,8 @@ class AnswerMessage(WebProject):
                     self.assertNotRegex(after["text"], ANY_RELOAD)
                     self.assertNotRegex(after["aside"], ANY_RELOAD)
 
+
+class ServedPage(WebProject):
     def test_the_bar_script_and_the_served_page_carry_no_reload_instruction(self):
         """Adversarial where: a reload instruction lives in a string no scripted
         click reaches (another verdict path, the page's own markup) and shows

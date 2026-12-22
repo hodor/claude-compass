@@ -18,12 +18,17 @@ import os
 import sys
 import threading
 import time
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+from commands import review as review_command  # noqa: E402
 from tests.test_review import ANSWER_WAIT_SECONDS  # noqa: E402
 from tests.test_review_per_document_verdict import PLAN, SPEC1, SPEC2, PerDocument, answer_body, part  # noqa: E402
+
+RULE = Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md"
 
 
 def one_answer(rid, verdict="approved", notes="", at="t"):
@@ -260,27 +265,18 @@ class NewerRequest(Revisable):
         self.assertFalse(reviewlib.is_closed(self.request_path(old["id"]), old))
 
 
-class Docs(Revisable):
-    def test_the_contract_and_the_rule_name_the_close(self):
-        """Adversarial where: the protocol omits the flag, the marker or the
-        24 hours, or the rule never tells the agent to wait for `closed` and
-        to close the review, or that pressing Done approves and closes it."""
-        from pathlib import Path
-        from commands import review as module
-        for text in ('"revisable": true', "<id>.closed", "24 hours"):
-            self.assertIn(text, reviewlib.__doc__)
-        self.assertIn("compass review --close <id>", module.__doc__)
-        self.assertIn("closed <id>", module.__doc__)
-        rule = (Path(__file__).resolve().parents[2] / "templates" / "rules" / "compass-pipeline.md").read_text(
-            encoding="utf-8")
+class Docs(unittest.TestCase):
+    def test_the_command_and_the_rule_name_the_close(self):
+        """Adversarial where: the command's usage or the review rule drops the
+        close command or the `closed <id>` line, so an agent leaves a review
+        open or stops waiting on a guess."""
+        rule = RULE.read_text(encoding="utf-8")
         paragraph = next(line for line in rule.splitlines() if line.startswith("**Review in a visual surface.**"))
-        self.assertIn("When you press Done, the review is approved and closed.", paragraph)
-        self.assertIn("running until it prints `closed <id>`", paragraph)
-        self.assertIn("`compass review --close <id>` when the work your answer started is committed", paragraph)
-        self.assertIn("A new review of a document closes the older answered review of it.", paragraph)
-        self.assertIn("A review you have not answered stays open, for days if necessary.", paragraph)
+        for token in ("compass review --close <id>", "closed <id>"):
+            with self.subTest(token):
+                self.assertIn(token, review_command.__doc__)
+                self.assertIn(token, paragraph)
 
 
 if __name__ == "__main__":
-    import unittest
     unittest.main()

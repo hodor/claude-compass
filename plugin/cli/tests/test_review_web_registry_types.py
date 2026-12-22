@@ -15,8 +15,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from review_surfaces import web  # noqa: E402
 
-BUILT_IN = ["note", "mark", "answer", "choice", "waiting", "verdict", "done"]
-
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the layer")
 class RegistryTypes(unittest.TestCase):
@@ -24,14 +22,19 @@ class RegistryTypes(unittest.TestCase):
         """Adversarial where: the list is a scan of the widgets file's text, so a
         type declared in a shape the scan misses, or built by code, is not
         announced although the registry holds it."""
+        with mock.patch.object(web, "registry_types", return_value=None):
+            scanned = web.widget_layer()[1]
+        self.assertTrue(scanned)
         with mock.patch.object(web, "_WIDGET_TYPE_NAME", re.compile(r"(?!x)x")):
-            self.assertEqual(web.widget_layer()[1], BUILT_IN)
+            self.assertEqual(web.widget_layer()[1], scanned)
 
     def test_a_node_that_cannot_answer_leaves_the_scan_of_the_file(self):
         """Adversarial where: with no Node (or a failed run) the bar announces
         no types at all, so a probe cannot tell what the page understands."""
+        registered = web.registry_types()
+        self.assertTrue(registered)
         with mock.patch.object(web, "registry_types", return_value=None):
-            self.assertEqual(web.widget_layer()[1], BUILT_IN)
+            self.assertEqual(web.widget_layer()[1], registered)
 
     def test_a_run_that_prints_no_list_is_no_answer(self):
         """Adversarial where: a probe that exits cleanly with a non-list (or a

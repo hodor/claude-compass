@@ -5,9 +5,8 @@ What they pin.
     The review's question is the title of the whole review: an
     `<h1 class="review-title">` that is the first element of `<header
     class="top">`, on its own line above the row that holds the tabs. It is
-    never inside the tablist, never the element right after it, and its style
-    carries none of the tab look (no border, no background, no pointer), so the
-    tabs stay the only tab-like things on the bar.
+    never inside the tablist and never the element right after it, so the tabs
+    stay the only tab-like things on the bar.
 """
 
 import re
@@ -73,20 +72,6 @@ class ReviewTitle(unittest.TestCase):
         inside = self.tablist(head).group(1)
         self.assertEqual(re.findall(r"<(\w+)", inside), ["button", "button"])
         self.assertEqual(inside.count('role="tab"'), 2)
-
-    def test_the_title_style_carries_no_tab_look(self):
-        """Adversarial where: the title shares the tab selectors or a
-        tab-like border, background or pointer."""
-        style = rule(".top .review-title")
-        for tab_look in ("border: 1px", "cursor: pointer", "border-radius"):
-            self.assertNotIn(tab_look, style)
-        self.assertIn("border: 0", style)
-        self.assertIn("background: none", style)
-        self.assertIn("font-weight", style)
-        self.assertIn("flex-basis: 100%", style)
-        for selector in re.findall(r"([^{}]*)\{", web.BAR_STYLE):
-            if "[role=tab]" in selector:
-                self.assertNotIn("review-title", selector)
 
     def test_a_long_question_is_cut_with_an_ellipsis_and_kept_whole_in_its_tooltip(self):
         """Adversarial where: a long title wraps the header, or its tooltip

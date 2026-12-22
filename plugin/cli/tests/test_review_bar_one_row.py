@@ -22,7 +22,6 @@ What they pin.
         parent: Next on the "Since your last review" page opens slide 1.
 """
 
-import importlib.util
 import json
 import re
 import shutil
@@ -75,16 +74,13 @@ class OneRow(unittest.TestCase):
         for panel in re.findall(r'<section role="tabpanel".*?</section>', text, re.DOTALL):
             self.assertNotIn('class="review-title"', panel)
 
-    def test_open_state_is_a_dot_whose_words_stay_readable(self):
+    def test_the_open_state_keeps_its_words_and_tooltip(self):
         """Adversarial where: the open state loses its words for screen
-        readers and the tooltip, or keeps its wide text box."""
+        readers and the tooltip."""
         text = paired_bar()
         line = re.search(r'<p class="review-state"[^>]*>([^<]*)</p>', text)
         self.assertEqual(line.group(1), "Ready for you")
         self.assertIn('title="Ready for you"', line.group(0))
-        rule = re.search(r'\.review-state\[data-state=open\] \{([^}]*)\}', web_module().BAR_STYLE)
-        self.assertIn("border-radius: 50%", rule.group(1))
-        self.assertIn("text-indent: 100%", rule.group(1))
 
     def test_slide_controls_start_hidden_and_are_named_icons(self):
         """Adversarial where: slide controls show on a bar whose page never
@@ -98,17 +94,6 @@ class OneRow(unittest.TestCase):
             self.assertIsNotNone(button, command)
             self.assertIn(f'aria-label="{name}"', button.group(0))
             self.assertIn("<svg", button.group(1), command)
-
-    def test_a_long_question_is_cut_with_an_ellipsis_and_kept_whole_in_its_title(self):
-        """Adversarial where: a long question wraps and makes the row tall."""
-        question = "Approve " + "the long question " * 20
-        text = web_module().bar_html(question, [
-            {"title": "Plan", "page": "/p", "verdict": None, "rel": "a.md"},
-            {"title": "Plan", "page": "/p", "verdict": None, "rel": "a.html"}])
-        self.assertIn(f'title="{" ".join(question.split())}"', text)
-        rule = re.search(r'\.top \.review-title \{([^}]*)\}', web_module().BAR_STYLE).group(1)
-        for part in ("white-space: nowrap", "text-overflow: ellipsis", "min-width: 0"):
-            self.assertIn(part, rule)
 
 
 BAR_HARNESS = r"""

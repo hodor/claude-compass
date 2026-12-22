@@ -26,6 +26,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -57,7 +60,7 @@ def block(css, head):
     return None
 
 
-class BandInTheBar(NextVersion):
+class BandInTheBar(unittest.TestCase):
     def test_the_band_is_first_in_the_body_with_its_words_exactly_while_working(self):
         """Adversarial where: a working review shows no band, the band has no
         role or words, it sits below the header where it is not the top edge,
@@ -96,23 +99,6 @@ class BandInTheBar(NextVersion):
                 markup = re.sub(r"<script>.*?</script>", "", page, flags=re.DOTALL)
                 self.assertNotIn("review-band", markup)
 
-    def test_the_band_follows_progress_working_and_done_on_an_open_review(self):
-        """Adversarial where: the band shows from the page build and ignores
-        the review's own status, or stays after `--progress ... done`."""
-        self.start(self.doc)
-        status, _, idle = self.bar()
-        self.assertEqual(status, 200)
-        self.assertIsNone(band_of(idle))
-        self.write_notes(self.rid, [])
-        self.assertEqual(self.review("--progress", self.rid, "working", "Revising the plan")[0], 0)
-        _, _, working = self.bar()
-        found = band_of(working)
-        self.assertIsNotNone(found)
-        self.assertIn("Compass is working", found.group(2))
-        self.assertEqual(self.review("--progress", self.rid, "done", "Plan revised")[0], 0)
-        _, _, settled = self.bar()
-        self.assertIsNone(band_of(settled))
-
     def test_the_band_style_moves_it_and_stands_still_under_reduced_motion(self):
         """Adversarial where: the band has no animation or names a keyframe
         that does not exist, reduced motion leaves it moving, reduced motion
@@ -135,6 +121,25 @@ class BandInTheBar(NextVersion):
         self.assertNotRegex(still, r"display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\s*[;}]")
 
 
+class BandFollowsTheReview(NextVersion):
+    def test_the_band_follows_progress_working_and_done_on_an_open_review(self):
+        """Adversarial where: the band shows from the page build and ignores
+        the review's own status, or stays after `--progress ... done`."""
+        self.start(self.doc)
+        status, _, idle = self.bar()
+        self.assertEqual(status, 200)
+        self.assertIsNone(band_of(idle))
+        self.write_notes(self.rid, [])
+        self.assertEqual(self.review("--progress", self.rid, "working", "Revising the plan")[0], 0)
+        _, _, working = self.bar()
+        found = band_of(working)
+        self.assertIsNotNone(found)
+        self.assertIn("Compass is working", found.group(2))
+        self.assertEqual(self.review("--progress", self.rid, "done", "Plan revised")[0], 0)
+        _, _, settled = self.bar()
+        self.assertIsNone(band_of(settled))
+
+
 BAND_HARNESS_HEAD = NODE_HARNESS.replace(
     "const done = new El({ \"data-action\": \"done\" });",
     'const bandEl = new El({ role: "status" });\nbandEl.textContent = "Compass is working";\n'
@@ -149,22 +154,23 @@ BAND_HARNESS_HEAD = NODE_HARNESS.replace(
 )
 
 
-class BandWhilePolling(NextVersion):
+class BandWhilePolling(unittest.TestCase):
     def run_band(self, replies, rounds):
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not installed")
         self.assertIn("bandEl", BAND_HARNESS_HEAD)
-        script = self.base / "bar.js"
-        harness = self.base / "band_harness.js"
-        script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
-        harness.write_text(BAND_HARNESS_HEAD, encoding="utf-8")
         scenario = {"start": "working", "startText": "Compass is working: Reading", "replies": replies,
                     "rounds": rounds, "finished": False, "doneOff": True}
-        given = self.base / "band_scenario.json"
-        given.write_text(json.dumps(scenario), encoding="utf-8")
-        done = subprocess.run([node, str(harness), str(script), str(given)],
-                              capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory() as raw:
+            script = Path(raw) / "bar.js"
+            harness = Path(raw) / "band_harness.js"
+            given = Path(raw) / "band_scenario.json"
+            script.write_text(web_module().BAR_SCRIPT, encoding="utf-8")
+            harness.write_text(BAND_HARNESS_HEAD, encoding="utf-8")
+            given.write_text(json.dumps(scenario), encoding="utf-8")
+            done = subprocess.run([node, str(harness), str(script), str(given)],
+                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 

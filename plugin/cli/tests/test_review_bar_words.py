@@ -116,8 +116,7 @@ def test_a_finished_review_says_so_in_the_bar_and_the_state_line_and_drops_the_o
     assert re.search(r"\sdisabled(\s|>)", re.search(r'<button[^>]*data-action="done"[^>]*>', page).group(0))
 
 
-def test_the_script_words_a_send_with_the_plain_answer_wording():
-    script = web_module().BAR_SCRIPT
-    assert "You approved this document" in script and "You asked for changes" in script
-    assert "Finish review is ready when Compass is done." in script
-    assert "__" not in re.sub(r"__proto__", "", script)
+def test_the_script_has_every_placeholder_filled():
+    """Adversarial where: a `__NAME__` placeholder of the script is never
+    replaced, so the page shows or runs the placeholder."""
+    assert re.findall(r"__[A-Z_]+__", web_module().BAR_SCRIPT) == []

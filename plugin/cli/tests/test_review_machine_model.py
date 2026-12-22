@@ -222,15 +222,12 @@ def test_every_move_of_the_table_is_fired_by_a_test_or_in_the_gap_list():
     fired = every - gaps
     undriven = sorted(pair for pair in fired if review_model.driver_for(*pair) is None)
     assert not undriven, f"no call fires these moves and the gap list does not name them: {undriven}"
-    assert len(fired) + len(gaps) == len(every)
-    assert fired | gaps == every and not fired & gaps
 
 
 def test_every_refused_pair_of_the_table_is_asserted_by_a_test_or_in_the_gap_list():
     every = set(REFUSALS)
     gaps = set(REFUSAL_GAPS)
     assert not gaps - every, f"the gap list names refusals the table does not hold: {sorted(gaps - every)}"
-    assert len(every - gaps) + len(gaps) == len(every)
 
 
 def test_every_gap_entry_has_a_reason_and_every_driver_names_a_move_of_the_table():

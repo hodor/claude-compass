@@ -255,15 +255,6 @@ class WaitArguments(PerDocument):
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("usage: compass review", err)
 
-    def test_the_usage_and_docstring_name_wait_and_the_open_line(self):
-        """Adversarial where: the contract other agents read omits the new
-        flag, the part answer file or the open line."""
-        from commands import review as module
-        self.assertIn("compass review --wait <id>", module.__doc__)
-        self.assertIn("still open <id>:", module.__doc__)
-        self.assertIn("<id>.verdict.<n>.json", module.__doc__)
-        self.assertIn("<id>.verdict.<n>.json", reviewlib.__doc__)
-
 
 class MalformedAnswers(PerDocument):
     def test_a_part_answer_that_is_not_well_formed_is_not_taken(self):

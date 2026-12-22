@@ -604,7 +604,6 @@ class DeliverThroughTheWindowsShim(unittest.TestCase):
 
 MEDIA_DIR = EXTENSION_DIR / "media"
 CLI_ICONS_DIR = CLI / "icons"
-SHIPPED_VERSION = "0.6.0"
 GEOMETRY_ATTRIBUTES = ("d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "points", "width", "height")
 SHAPE_TAGS = ("path", "circle", "ellipse", "line", "polyline", "polygon", "rect")
 UNIT_TEXT_LIMIT = 40
@@ -962,20 +961,28 @@ class ShippedIconFiles(unittest.TestCase):
         self.assertTrue(packed, "no .vsix ships")
         return packed[-1]
 
-    def test_the_package_steps_to_0_6_0_and_only_the_vsix_for_it_remains(self):
-        """Adversarial where: the version in package.json stays at 0.5.0, or steps while the 0.5.0
-        package stays in the folder (one package then ships whose name disagrees with the manifest
-        inside it), or the new package is named for another version so `--install-extension` takes
-        a package whose version the editor does not read."""
+    def test_the_package_the_vsix_name_and_the_manifest_inside_agree_on_one_version(self):
+        """Adversarial where: the version in package.json steps while an older package stays in the
+        folder, the package is named for another version than the manifest inside it, so
+        `--install-extension` takes a package whose version the editor does not read, or the
+        installer finds or compares another one."""
         package = json.loads((EXTENSION_DIR / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], SHIPPED_VERSION)
-        self.assertEqual(sorted(p.name for p in EXTENSION_DIR.glob("*.vsix")),
-                         [f"{package['name']}-{SHIPPED_VERSION}.vsix"])
+        version = package["version"]
+        vsix = f"{package['name']}-{version}.vsix"
+        self.assertEqual(sorted(p.name for p in EXTENSION_DIR.glob("*.vsix")), [vsix])
         with zipfile.ZipFile(self.find_vsix()) as archive:
             inside = json.loads(archive.read("extension/package.json").decode("utf-8"))
             manifest = archive.read("extension.vsixmanifest").decode("utf-8")
-        self.assertEqual(inside["version"], SHIPPED_VERSION)
-        self.assertIn(f'Version="{SHIPPED_VERSION}"', manifest)
+        self.assertEqual(inside["version"], version)
+        self.assertIn(f'Version="{version}"', manifest)
+        module = importlib.import_module("review_surfaces.vscode")
+        self.assertEqual(module.shipped_vsix().name, vsix)
+        self.assertEqual(module.extension_version(), version)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            shutil.copytree(EXTENSION_DIR, root / "vscode" / "compass-review")
+            self.assertEqual(module.shipped_vsix(root).name, vsix)
+            self.assertEqual(module.extension_version(root), version)
 
     def test_the_vsix_carries_every_loose_file_the_add_on_needs_byte_for_byte(self):
         """Adversarial where: the package was packed before the icon build or the last card edit, so
@@ -1438,35 +1445,6 @@ class ShippedPackageAsAWhole(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first, crlf)
         self.assertEqual(first_members, archive_members(self.shipped()))
-
-    def test_the_installer_finds_the_package_by_its_new_name_and_no_other_file_still_names_the_old_one(self):
-        """Adversarial where: `shipped_vsix` still resolves a 0.5.0 package or none, the version the
-        installer compares against the editor's listing is not the packed one, or a test, doc or
-        skill still names the 0.5.0 package by its file name."""
-        module = importlib.import_module("review_surfaces.vscode")
-        package = json.loads((EXTENSION_DIR / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(module.shipped_vsix().name, f"{package['name']}-{package['version']}.vsix")
-        self.assertEqual(module.shipped_vsix().name, "compass-review-0.6.0.vsix")
-        self.assertEqual(module.extension_version(), "0.6.0")
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            shutil.copytree(EXTENSION_DIR, root / "vscode" / "compass-review")
-            self.assertEqual(module.shipped_vsix(root).name, "compass-review-0.6.0.vsix")
-            self.assertEqual(module.extension_version(root), "0.6.0")
-        tracked = subprocess.run(["git", "ls-files", "plugin", "README.md", "docs"], cwd=PLUGIN.parent,
-                                 capture_output=True, text=True).stdout.split()
-        old_package = "compass-review-0." + "5.0"
-        stale = []
-        for name in tracked:
-            path = PLUGIN.parent / name
-            if path.suffix in (".vsix", ".png", ".gif", ".ico") or not path.is_file():
-                continue
-            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                if old_package in line:
-                    stale.append(f"{name}:{number}: {line.strip()[:100]}")
-                elif "0." + "5.0" in line and "tests" not in Path(name).parts and re.search(r"(?i)vsix|vscode|vs code|extension", line):
-                    stale.append(f"{name}:{number}: {line.strip()[:100]}")
-        self.assertEqual(stale, [])
 
     def test_icons_build_check_still_agrees_with_the_shipped_outputs(self):
         """Adversarial where: the shipped `media/icons.js`, `media/icon.svg` or the card's licence

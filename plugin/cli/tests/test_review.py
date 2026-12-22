@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +43,21 @@ from review_surfaces import obsidian as obsidian_surface  # noqa: E402
 # windows must be far wider than the unloaded case needs; the waiter returns
 # the moment the answer arrives.
 ANSWER_WAIT_SECONDS = 60
+
+
+@contextmanager
+def ids_ahead(seconds):
+    """Requests made in this process inside the block carry an id stamp
+    `seconds` after now. An id stamp resolves one second, so a request counts as
+    later than an earlier one only when its stamp is a later second."""
+    real = reviewlib.new_id
+
+    def ahead():
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(time.time() + seconds))
+        return stamp + "-" + real().split("-", 1)[1]
+
+    with mock.patch.object(reviewlib, "new_id", ahead):
+        yield
 
 
 class ReviewProject(unittest.TestCase):
