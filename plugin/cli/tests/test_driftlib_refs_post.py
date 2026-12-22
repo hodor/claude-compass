@@ -269,20 +269,21 @@ class ContentEncodingTests(unittest.TestCase):
 
 
 class BaseSelectionTests(unittest.TestCase):
-    def test_path_added_after_the_base_commit_is_unclassifiable_without_crash(self):
+    def test_path_added_after_the_base_commit_moves_the_base_forward(self):
         """Adversarial where: the cited path does not exist at the base commit
         (citation written before the file); reading the base blob fails and
-        must produce a record, not an exception or a bogus unchanged."""
+        must give the record the commit that adds the file as its base, not
+        an exception, a bogus unchanged or an unclassifiable record."""
         repo = new_repo(self)
         write(repo, "README.md", ["readme"])
         write(repo, DOC_PATH, ["# Doc", "", "See `src/late.py:2`."])
-        base = commit(repo, "seed", "README.md", ".compass")
+        commit(repo, "seed", "README.md", ".compass")
         write(repo, "src/late.py", A_LINES)
-        commit(repo, "add late", "src")
+        added = commit(repo, "add late", "src")
         (rec,) = scan(repo)
-        self.assertEqual(rec["class"], "unclassifiable")
-        self.assertEqual(rec["base"], base)
-        self.assertIsNone(rec["current_text"])
+        self.assertEqual(rec["class"], "unchanged")
+        self.assertEqual(rec["base"], added)
+        self.assertEqual(rec["current_text"], A_LINES[1])
 
     def test_same_path_cited_at_two_base_commits_classifies_each_separately(self):
         """Adversarial where: refs to one path from lines with different base

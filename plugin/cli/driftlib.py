@@ -70,6 +70,7 @@ _TOKEN = re.compile(r"\S+")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BLAME_HEADER = re.compile(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_SHA_PREFIX = re.compile(r"[0-9a-fA-F]{4,40}")
 _INDEX_ENTRY = re.compile(
     r"^\s*-\s+\[\[[^\]]+\]\]\s*(?:\((?:folder, )?\d+ children\))?"
     r"\s*(?:[-\u2014\u2013]\s+(?P<desc>.*\S))?\s*$"
@@ -89,24 +90,30 @@ def scan_refs(repo_root, vault_dir, base_from="blame"):
     """Return one classified record per code reference found under `vault_dir`.
 
     `base_from` is "blame" (base = commit that last changed the citing line)
-    or "add" (base = commit that added the citing document). Records are
-    sorted by (file, line, ref_start).
+    or "add" (base = commit that added the citing document). A document whose
+    frontmatter `git_commit` names a project commit later than that base uses
+    the named commit. A reference whose cited path is absent or too short at
+    its base moves the base forward to the first later commit where the path
+    covers the cited range. Records are sorted by (file, line, ref_start).
     """
     if base_from not in ("blame", "add"):
         raise ValueError(f"base_from must be 'blame' or 'add', got {base_from!r}")
     repo = str(repo_root)
     tops = _top_level_entries(repo)
-    refs = _collect_refs(repo, Path(vault_dir), tops)
+    refs, docs = _collect_refs(repo, Path(vault_dir), tops)
     head = _rev_parse(repo, "HEAD")
     workers = max(2, min(8, os.cpu_count() or 4))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        bases = _resolve_bases(repo, refs, base_from, head, pool)
-        diffs, renames = _gather_history(repo, refs, bases, head, pool)
     blobs = _Blobs(repo)
     try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            bases = _resolve_bases(repo, refs, base_from, head, pool)
+            pinned = _prefer_written_commits(repo, docs, bases)
+            for ref in refs:
+                ref["base_commit"] = bases.get((ref["file"], ref["line"]))
+            _advance_bases(repo, refs, pinned, head, blobs)
+            diffs, renames = _gather_history(repo, refs, head, pool)
         records = [
-            _classify(ref, bases.get((ref["file"], ref["line"])), head,
-                      diffs, renames, blobs)
+            _classify(ref, ref["base_commit"], head, diffs, renames, blobs)
             for ref in refs
         ]
     finally:
@@ -293,8 +300,19 @@ def _document_refs(rel, text, tops):
     return refs
 
 
+def _git_commit_of(data):
+    """The abbreviated or full commit sha a document's frontmatter names in
+    `git_commit`, or None."""
+    value = data.get("git_commit")
+    if isinstance(value, str) and _SHA_PREFIX.fullmatch(value.strip()):
+        return value.strip()
+    return None
+
+
 def _collect_refs(repo, vault_dir, tops):
-    refs = []
+    """`(refs, docs)`: every code reference under `vault_dir` and, per citing
+    document, the commit its frontmatter names."""
+    refs, docs = [], {}
     for path in _vault_documents(vault_dir):
         try:
             with open(path, "rb") as handle:
@@ -302,8 +320,12 @@ def _collect_refs(repo, vault_dir, tops):
         except OSError:
             continue
         rel = os.path.relpath(path, repo).replace(os.sep, "/")
-        refs.extend(_document_refs(rel, text, tops))
-    return refs
+        found = _document_refs(rel, text, tops)
+        if found:
+            data, _error = vaultlib.parse_frontmatter_text(text)
+            docs[rel] = {"git_commit": _git_commit_of(data)}
+            refs.extend(found)
+    return refs, docs
 
 
 # Base commits -------------------------------------------------------------
@@ -407,6 +429,73 @@ def _resolve_bases(repo, refs, base_from, head, pool):
     return bases
 
 
+def _is_ancestor(repo, older, newer, cache):
+    """True when commit `older` is a proper ancestor of commit `newer`."""
+    key = (older, newer)
+    if key not in cache:
+        cache[key] = older != newer and _git(
+            repo, "merge-base", "--is-ancestor", older, newer)[0] == 0
+    return cache[key]
+
+
+def _prefer_written_commits(repo, docs, bases):
+    """Replace, in `bases`, the base of each citing line of a document whose
+    frontmatter `git_commit` resolves to a project commit later than that
+    base: the document was written against the named commit. Returns the set
+    of `(document, line)` keys replaced."""
+    resolved, ancestry, pinned = {}, {}, set()
+    for key, base in list(bases.items()):
+        sha = (docs.get(key[0]) or {}).get("git_commit")
+        if sha is None:
+            continue
+        if sha not in resolved:
+            resolved[sha] = _rev_parse(repo, sha)
+        full = resolved[sha]
+        if full is not None and _is_ancestor(repo, base, full, ancestry):
+            bases[key] = full
+            pinned.add(key)
+    return pinned
+
+
+def _covering_commit(repo, base, head, path, last, blobs, cache):
+    """The first commit after `base` up to `head` that changes `path` and
+    leaves at least `last` lines in it, or None."""
+    key = (base, path, last)
+    if key not in cache:
+        commits = (base, path)
+        if commits not in cache:
+            code, out = _git(repo, "log", "--reverse", "--format=%H",
+                             f"{base}..{head}", "--", path)
+            cache[commits] = out.split() if code == 0 else []
+        cache[key] = None
+        for sha in cache[commits]:
+            lines = blobs.lines(sha, path)
+            if lines is not None and len(lines) >= last:
+                cache[key] = sha
+                break
+    return cache[key]
+
+
+def _advance_bases(repo, refs, pinned, head, blobs):
+    """Move `base_commit` of each reference whose cited path is absent at its
+    base, or shorter there than the cited range, to the first later commit
+    where the path covers the range. A line whose base `_prefer_written_commits`
+    replaced stays."""
+    cache = {}
+    for ref in refs:
+        base = ref["base_commit"]
+        if (ref["malformed"] or base is None or head is None or base == head
+                or (ref["file"], ref["line"]) in pinned):
+            continue
+        lines = blobs.lines(base, ref["norm"])
+        if lines is not None and len(lines) >= ref["ref_end"]:
+            continue
+        found = _covering_commit(
+            repo, base, head, ref["norm"], ref["ref_end"], blobs, cache)
+        if found is not None:
+            ref["base_commit"] = found
+
+
 # Diffs --------------------------------------------------------------------
 
 
@@ -487,11 +576,11 @@ def _rename_log(repo, base, head):
     return renames
 
 
-def _gather_history(repo, refs, bases, head, pool):
+def _gather_history(repo, refs, head, pool):
     """Return ({base: {path: diff entry} or None}, {base: rename list})."""
     paths_by_base = {}
     for ref in refs:
-        base = bases.get((ref["file"], ref["line"]))
+        base = ref["base_commit"]
         if base and not ref["malformed"] and base != head:
             paths_by_base.setdefault(base, set()).add(ref["norm"])
     order = sorted(paths_by_base)

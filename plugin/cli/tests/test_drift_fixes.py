@@ -41,6 +41,7 @@ from commands import drift  # noqa: E402
 
 DRIFT_DIR = ".compass/archive/drift"
 LOG = f"{DRIFT_DIR}/log.jsonl"
+EPOCH = 1_700_000_000
 
 
 def git(repo, *args):
@@ -92,6 +93,48 @@ def run_drift(repo, *args):
         else:
             os.environ["CLAUDE_PROJECT_DIR"] = saved
     return code, out.getvalue(), err.getvalue()
+
+
+def commit_at(repo, message, when):
+    """Commit everything under `repo` with author and committer time `when`
+    seconds after `EPOCH`; return the full sha."""
+    git(repo, "add", "-A", "--", ".")
+    stamp = f"@{EPOCH + when} +0000"
+    done = subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", message],
+        capture_output=True, text=True, encoding="utf-8",
+        env=dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp),
+    )
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def nested_vault(case):
+    """A project repository whose `.compass` vault is a repository of its own
+    that the project ignores; return `(project, vault)`."""
+    project = new_repo(case)
+    write(project, ".gitignore", [".compass/"])
+    vault = project / ".compass"
+    vault.mkdir()
+    git(vault, "init", "-q")
+    git(vault, "config", "user.name", "Tester")
+    git(vault, "config", "user.email", "tester@example.invalid")
+    git(vault, "config", "core.autocrlf", "false")
+    git(vault, "config", "commit.gpgsign", "false")
+    return project, vault
+
+
+def doc_lines(cite, git_commit=None):
+    head = ["---", 'title: "d"', "type: spec", "status: draft"]
+    if git_commit:
+        head.append(f'git_commit: "{git_commit}"')
+    return head + ["---", "", cite]
+
+
+def only(records):
+    assert len(records) == 1, records
+    return records[0]
 
 
 def classes(records):
@@ -199,6 +242,200 @@ class HiddenFolderTests(unittest.TestCase):
             sorted({r["file"] for r in found}),
             [".compass/specs/s.md", ".compass/specs/v1.2/n.md"],
         )
+
+
+class BaseTests(unittest.TestCase):
+    """The base of a reference is the project commit the citing text was
+    written against."""
+
+    def test_base_moves_forward_to_the_commit_that_adds_the_cited_path(self):
+        """Adversarial where: the vault commit predates the cited file, the
+        base stays at a commit without it and the reference is unclassifiable
+        for the rest of its life."""
+        project, vault = nested_vault(self)
+        write(project, "src/other.py", source("O"))
+        commit_at(project, "first", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:3`."))
+        commit_at(vault, "doc", 2000)
+        write(project, "src/new.py", source("N"))
+        added = commit_at(project, "add new", 3000)
+        later = source("N")
+        later[8] = "N9 edited"
+        write(project, "src/new.py", later)
+        commit_at(project, "edit below", 4000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], added)
+        self.assertEqual(record["class"], "changed-elsewhere")
+
+    def test_base_moves_forward_to_the_first_commit_that_covers_the_range(self):
+        """Adversarial where: the cited file exists at the base but is shorter
+        than the cited range, which reads as malformed instead of as a file
+        that had not yet grown to that line."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N", 2))
+        commit_at(project, "short", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:5`."))
+        commit_at(vault, "doc", 2000)
+        write(project, "src/new.py", source("N", 4))
+        commit_at(project, "grow a little", 3000)
+        write(project, "src/new.py", source("N", 8))
+        covers = commit_at(project, "covers line 5", 4000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], covers)
+        self.assertEqual(record["class"], "unchanged")
+
+    def test_base_moves_forward_in_one_repository_too(self):
+        """Adversarial where: the forward move is made only for a nested
+        vault, so a document committed before the code it cites stays
+        unclassifiable."""
+        repo = new_repo(self)
+        write(repo, ".compass/specs/s.md", doc_lines("See `src/new.py:3`."))
+        commit_at(repo, "doc first", 1000)
+        write(repo, "src/new.py", source("N"))
+        added = commit_at(repo, "code later", 2000)
+        record = only(driftlib.scan_refs(repo, repo / ".compass"))
+        self.assertEqual(record["base"], added)
+        self.assertEqual(record["class"], "unchanged")
+
+    def test_a_base_that_already_holds_the_range_does_not_move(self):
+        """Adversarial where: the forward move fires for every reference and
+        hides a real change between the base and HEAD."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N"))
+        first = commit_at(project, "add", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:3`."))
+        commit_at(vault, "doc", 2000)
+        edited = source("N")
+        edited[2] = "N3 edited"
+        write(project, "src/new.py", edited)
+        commit_at(project, "edit cited line", 3000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], first)
+        self.assertEqual(record["class"], "changed")
+
+    def test_frontmatter_git_commit_later_than_the_base_is_the_base(self):
+        """Adversarial where: the document names the commit it was written at
+        and the base ignores it, so code that changed between the vault
+        commit and that commit reads as drift."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N"))
+        commit_at(project, "add", 1000)
+        edited = source("N")
+        edited[2] = "N3 edited"
+        write(project, "src/new.py", edited)
+        written_at = commit_at(project, "edit cited line", 3000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:3`.", written_at[:10]))
+        commit_at(vault, "doc", 2000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], written_at)
+        self.assertEqual(record["class"], "unchanged")
+
+    def test_frontmatter_git_commit_older_than_the_base_is_ignored(self):
+        """Adversarial where: an old `git_commit` pulls the base back behind
+        the commit the citing line was written against, so every later edit
+        of the code reads as drift and an applied rewrite would not hold."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N"))
+        old = commit_at(project, "add", 500)
+        edited = source("N")
+        edited[2] = "N3 edited"
+        write(project, "src/new.py", edited)
+        current = commit_at(project, "edit cited line", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:3`.", old[:10]))
+        commit_at(vault, "doc", 2000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], current)
+        self.assertEqual(record["class"], "unchanged")
+
+    def test_unresolvable_git_commit_falls_back_to_the_base(self):
+        """Adversarial where: a `git_commit` naming no commit of the project
+        leaves the reference with no base."""
+        project, vault = nested_vault(self)
+        write(project, "src/new.py", source("N"))
+        added = commit_at(project, "add", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/new.py:3`.", "deadbeef"))
+        commit_at(vault, "doc", 2000)
+        record = only(driftlib.scan_refs(project, vault))
+        self.assertEqual(record["base"], added)
+        self.assertEqual(record["class"], "unchanged")
+
+    def test_two_references_on_one_line_get_their_own_bases(self):
+        """Adversarial where: the forward move is made per citing line, so a
+        second reference on the line that needs no move is carried along."""
+        project, vault = nested_vault(self)
+        write(project, "src/old.py", source("O"))
+        first = commit_at(project, "old", 1000)
+        write(vault, "specs/s.md", doc_lines("See `src/old.py:3` and `src/new.py:3`."))
+        commit_at(vault, "doc", 2000)
+        write(project, "src/new.py", source("N"))
+        added = commit_at(project, "new", 3000)
+        found = {r["ref_path"]: r for r in driftlib.scan_refs(project, vault)}
+        self.assertEqual(found["src/old.py"]["base"], first)
+        self.assertEqual(found["src/new.py"]["base"], added)
+
+
+class ForeignPathTests(unittest.TestCase):
+    def cite(self, repo, cite):
+        write(repo, ".compass/specs/s.md", doc_lines(cite))
+        commit(repo, "doc")
+
+    def test_path_absent_everywhere_and_never_in_history_is_foreign(self):
+        """Adversarial where: a path of another project, under a folder name
+        this repository also has, is reported as unclassifiable for good."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        commit(repo, "code")
+        self.cite(repo, "See `src/other_project.py:3`.")
+        record = only(driftlib.scan_refs(repo, repo / ".compass"))
+        self.assertEqual(record["class"], "foreign")
+
+    def test_foreign_path_is_not_a_finding_of_the_command(self):
+        """Adversarial where: the foreign class reaches the report and the
+        validate warning."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        commit(repo, "code")
+        self.cite(repo, "See `src/other_project.py:3`.")
+        self.assertEqual(drift.collect_records(repo, repo / ".compass"), [])
+        code, out, _err = run_drift(repo, "--print")
+        self.assertEqual(code, 0)
+        self.assertIn("clean", out)
+
+    def test_path_deleted_before_the_base_stays_unclassifiable(self):
+        """Adversarial where: any path missing at the base and at HEAD is
+        called foreign, hiding a citation of code the repository once held."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        write(repo, "src/gone.py", source("G"))
+        commit(repo, "code")
+        git(repo, "rm", "-q", "src/gone.py")
+        commit(repo, "remove")
+        self.cite(repo, "See `src/gone.py:3`.")
+        record = only(driftlib.scan_refs(repo, repo / ".compass"))
+        self.assertEqual(record["class"], "unclassifiable")
+
+    def test_path_present_only_in_the_working_tree_stays_unclassifiable(self):
+        """Adversarial where: a cited file that is written but not yet
+        committed is taken for another project's file."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        commit(repo, "code")
+        self.cite(repo, "See `src/draft.py:3`.")
+        write(repo, "src/draft.py", source("D"))
+        record = only(driftlib.scan_refs(repo, repo / ".compass"))
+        self.assertEqual(record["class"], "unclassifiable")
+
+    def test_path_that_exists_at_head_is_never_foreign(self):
+        """Adversarial where: a path added after the document is read as
+        foreign before the base moves forward."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        commit(repo, "code")
+        self.cite(repo, "See `src/later.py:3`.")
+        write(repo, "src/later.py", source("L"))
+        commit(repo, "later")
+        record = only(driftlib.scan_refs(repo, repo / ".compass"))
+        self.assertEqual(record["class"], "unchanged")
 
 
 if __name__ == "__main__":
