@@ -82,6 +82,15 @@ of tokens by their list rates, and each kind's part goes to the parts in
 proportion to their tokens of that kind. A part with no priced request has no
 cost.
 
+Comparison. `METHOD` is a number that every change to how a reading counts or
+shares raises, so two readings made by different methods can be told apart.
+`Reading.sessions` counts the sessions that made a request. A part row carries
+`requests`, the number of requests whose context carried the part (or, for the
+model's own output, that wrote it), so a part that loaded less often differs
+from a part that got smaller. `Reading.by_day` gives, for each UTC day, the
+requests, the exact totals and cost, and each group's estimated tokens and
+cost.
+
 A request with no request-shape record in its session cannot be split: its
 system prompt and tools have no known size. Its tokens and cost belong to the
 part `UNSPLIT` of the group "everything else".
@@ -100,6 +109,9 @@ import pricelib
 import sessionslib
 from commands import capture_worker
 from compassapi import parts
+
+# Raised by every change to how a reading counts or shares its tokens.
+METHOD = 1
 
 MAIN = "main"
 SUBAGENT = "subagent"
@@ -224,7 +236,12 @@ class Reading:
     unsplit_requests: int = 0
     unpriced_models: List[str] = field(default_factory=list)
     reconciliation: List[Dict[str, Any]] = field(default_factory=list)
+    all_compass: bool = False
     _parts: Dict[Tuple[str, str], "_PartRow"] = field(
+        default_factory=dict, repr=False)
+    _carried: Dict[Tuple[str, str], int] = field(
+        default_factory=dict, repr=False)
+    _days: Dict[str, Dict[str, "_PartRow"]] = field(
         default_factory=dict, repr=False)
     _rate_cache: Dict[Tuple[str, Optional[float]], Optional[Tuple[Optional[float], ...]]] = field(
         default_factory=dict, repr=False)
@@ -240,6 +257,19 @@ class Reading:
         priced."""
         return _sum_cost(self.requests)
 
+    @property
+    def sessions(self) -> int:
+        """The number of sessions that made a request in the period: a
+        session file and the subagent files beside it count once."""
+        found = set()
+        for request in self.requests:
+            path = request.file
+            if path is None:
+                continue
+            found.add(path.parent.parent if path.parent.name == "subagents"
+                      else path.with_suffix(""))
+        return len(found)
+
     def by_kind(self) -> Dict[str, Dict[str, Any]]:
         """Totals and cost per session kind that made a request."""
         found: Dict[str, Dict[str, Any]] = {}
@@ -254,16 +284,18 @@ class Reading:
     def by_part(self) -> List[Dict[str, Any]]:
         """The estimated share of each Compass part, one row per part with its
         `group`, `part`, `tokens` (`input`, `output`, `cache_read`,
-        `cache_write` including the 1-hour writes, and their `total`) and
-        `cost_usd` (None when no priced request fed the part), the dearest
-        first. The rows add up to the exact totals."""
+        `cache_write` including the 1-hour writes, and their `total`),
+        `cost_usd` (None when no priced request fed the part) and `requests`
+        (the requests whose context carried the part), the dearest first. The
+        rows add up to the exact totals."""
         rows = []
         for (group, part), row in self._parts.items():
             rows.append({
                 "group": group, "part": part,
                 "tokens": _kinds(row.input, row.output, row.cache_read,
                                  row.cache_write),
-                "cost_usd": row.cost if row.priced else None})
+                "cost_usd": row.cost if row.priced else None,
+                "requests": self._carried.get((group, part), 0)})
         rows.sort(key=lambda r: (-(r["cost_usd"] or 0.0), -r["tokens"]["total"],
                                  r["group"], r["part"]))
         return rows
@@ -291,11 +323,38 @@ class Reading:
                 "cost_share": row.cost / whole_cost if priced and whole_cost else None}
         return found
 
+    @property
+    def by_day(self) -> List[Dict[str, Any]]:
+        """One row per UTC day that held a request, earliest first: `day`
+        (`YYYY-MM-DD`), `requests`, the exact `totals` and `cost_usd` of the
+        day, and `groups`, each group's estimated `tokens` and `cost_usd`
+        (None when no request of the day is priced)."""
+        chosen: Dict[str, List[Request]] = {}
+        for request in self.requests:
+            day = _day_of(request.timestamp)
+            chosen.setdefault(day, []).append(request)
+        rows = []
+        for day in sorted(chosen):
+            requests = chosen[day]
+            cost = _sum_cost(requests)
+            groups = {}
+            for name in (parts.GROUP_COMPASS, parts.GROUP_AGENTS,
+                         parts.GROUP_OTHER):
+                row = self._days.get(day, {}).get(name, _PartRow())
+                groups[name] = {"tokens": row.tokens,
+                                "cost_usd": row.cost if cost is not None else None}
+            rows.append({"day": day, "requests": len(requests),
+                         "totals": _sum_requests(requests), "cost_usd": cost,
+                         "groups": groups})
+        return rows
+
     def as_dict(self) -> Dict[str, Any]:
-        """The reading as plain JSON values: the totals, the cost, the shares
-        of the parts and groups, the counts of what was skipped; no path,
-        session id or message text."""
+        """The reading as plain JSON values: the method, the totals, the cost,
+        the shares of the parts and groups and of each day, the counts of what
+        was skipped; no path, session id or message text."""
         return {
+            "method": METHOD,
+            "sessions": self.sessions,
             "days": self.days,
             "projects": self.projects,
             "period": {"from": _iso(self.period_start),
@@ -306,6 +365,7 @@ class Reading:
             "by_kind": self.by_kind(),
             "by_group": self.by_group,
             "by_part": self.by_part,
+            "by_day": self.by_day,
             "unsplit_requests": self.unsplit_requests,
             "unpriced_models": list(self.unpriced_models),
             "skipped_lines": self.skipped_lines,
@@ -315,10 +375,17 @@ class Reading:
         }
 
     def add_shares(self, request: Request,
-                   shares: Dict[parts.Label, List[float]]) -> None:
+                   shares: Dict[parts.Label, List[float]],
+                   carried: Optional[Set[parts.Label]] = None) -> None:
         """Add the shares of one request, label by label: tokens `[input,
         output, cache read, cache write]`, and the request's cost shared by
-        the kind weights of `_cost_weights`."""
+        the kind weights of `_cost_weights`. `carried` holds the labels of the
+        text in the request's context; each label of it and of `shares` counts
+        the request once in its part's `requests`."""
+        for label in set(shares) | (carried or set()):
+            key = (label.group, label.part)
+            self._carried[key] = self._carried.get(key, 0) + 1
+        day = self._days.setdefault(_day_of(request.timestamp), {})
         totals = [request.input_tokens, request.output_tokens,
                   request.cache_read_tokens,
                   request.cache_write_tokens + request.cache_write_1h_tokens]
@@ -327,15 +394,20 @@ class Reading:
             weights = _cost_weights(request, totals, self._rate_cache)
         for label, kinds in shares.items():
             row = self._parts.setdefault((label.group, label.part), _PartRow())
-            row.input += kinds[0]
-            row.output += kinds[1]
-            row.cache_read += kinds[2]
-            row.cache_write += kinds[3]
+            group_row = day.setdefault(label.group, _PartRow())
+            cost = None
             if weights is not None and request.cost_usd is not None:
-                row.cost += request.cost_usd * sum(
+                cost = request.cost_usd * sum(
                     weight * kinds[index] / totals[index]
                     for index, weight in enumerate(weights) if totals[index] > 0)
-                row.priced = True
+            for target in (row, group_row):
+                target.input += kinds[0]
+                target.output += kinds[1]
+                target.cache_read += kinds[2]
+                target.cache_write += kinds[3]
+                if cost is not None:
+                    target.cost += cost
+                    target.priced = True
 
 
 @dataclass
@@ -430,6 +502,11 @@ def _cost_weights(request: Request, totals: List[int],
 
 def _iso(moment: Optional[datetime]) -> Optional[str]:
     return moment.isoformat() if moment else None
+
+
+def _day_of(moment: datetime) -> str:
+    """The UTC day of a moment as `YYYY-MM-DD`."""
+    return moment.astimezone(timezone.utc).date().isoformat()
 
 
 def _when(value: Any) -> Optional[datetime]:
@@ -1132,14 +1209,16 @@ def read_project(project: Union[str, Path], days: int = 7,
     """Read the sessions of the project holding `project` (any folder under
     its `.compass` vault, or a project folder without one) and return every
     request made in the last `days` days. `all_compass` reads every project on
-    the machine that has a vault. `now` fixes the end of the period."""
+    the machine that has a vault. `now` fixes the end of the period: when it
+    is given, a request after it is left out."""
     if isinstance(days, bool) or not isinstance(days, int) or days < 1:
         raise ValueError("days must be an integer of at least 1")
     end = now or datetime.now(timezone.utc)
+    until = end if now is not None else None
     cutoff = end - timedelta(days=days)
     groups = _project_folders(project, all_compass)
     reading = Reading(days=days, projects=len(groups), period_start=cutoff,
-                      period_end=end)
+                      period_end=end, all_compass=bool(all_compass))
     manifest = parts.load_manifest()
     claimed: Set[str] = set()
     unpriced: Set[str] = set()
@@ -1148,12 +1227,13 @@ def read_project(project: Union[str, Path], days: int = 7,
         for top_path, side_paths in _families(folders, cutoff):
             top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed)
             kind = CAPTURE_WORKER if top.is_capture else MAIN
-            _claim(reading, top, kind, None, cutoff, claimed, unpriced)
+            _claim(reading, top, kind, None, cutoff, until, claimed, unpriced)
             subagents = []
             for side_path in side_paths:
                 agent = _agent_type(side_path)
                 side = _Scan(side_path, agent, True, manifest, cutoff, claimed)
-                _claim(reading, side, SUBAGENT, agent, cutoff, claimed, unpriced)
+                _claim(reading, side, SUBAGENT, agent, cutoff, until, claimed,
+                       unpriced)
                 subagents.append(side)
             responses = _family_responses(top, subagents)
             runs = sorted(top.cost_runs.values(),
@@ -1183,9 +1263,11 @@ def _fork_parent(responses: Dict[str, _Response],
 
 
 def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
-           cutoff: datetime, claimed: Set[str], unpriced: Set[str]) -> None:
+           cutoff: datetime, until: Optional[datetime], claimed: Set[str],
+           unpriced: Set[str]) -> None:
     """Add the requests of one file that no earlier file claimed and that fall
-    in the period, and share each out over the parts of its context."""
+    in the period (after `cutoff`, and not after `until` when it is given),
+    and share each out over the parts of its context."""
     reading.files += 1
     reading.skipped_lines += scan.skipped
     reading.unknown_records += scan.unknown
@@ -1197,7 +1279,7 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
         if response.when is None:
             reading.undated_requests += 1
             continue
-        if response.when < cutoff:
+        if response.when < cutoff or (until is not None and response.when > until):
             continue
         cost = _price(response.model, response.usage)
         if cost is None:
@@ -1210,10 +1292,13 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
             file=scan.path)
         reading.requests.append(request)
         shares = _shares(scan, response, request)
+        carried = None
         if shares is None:
             reading.unsplit_requests += 1
             shares = _unsplit_shares(request)
-        reading.add_shares(request, shares)
+        elif response.context is not None:
+            carried = set(response.context[0]) | set(response.context[1])
+        reading.add_shares(request, shares, carried)
     for response in scan.responses.values():
         response.context = None
 
