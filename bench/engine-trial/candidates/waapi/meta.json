@@ -1,0 +1,9 @@
+{
+  "engine": "waapi",
+  "name": "Web Animations (no library)",
+  "package": null,
+  "license": "none (browser built-in)",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "script"
+}

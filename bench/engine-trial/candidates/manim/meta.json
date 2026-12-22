@@ -1,0 +1,9 @@
+{
+  "engine": "manim",
+  "name": "Manim video (rendered baseline)",
+  "package": "manim",
+  "version": "0.22.1",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "video"
+}

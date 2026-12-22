@@ -1,0 +1,9 @@
+{
+  "engine": "motion-canvas",
+  "name": "Motion Canvas",
+  "package": "@motion-canvas/core",
+  "version": "3.17.2",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "scene"
+}

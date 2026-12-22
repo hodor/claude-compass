@@ -1,0 +1,9 @@
+{
+  "engine": "rive",
+  "name": "Rive web runtime",
+  "package": "@rive-app/canvas",
+  "version": "2.61.0",
+  "open_source": true,
+  "editor_only": true,
+  "kind": "editor"
+}

@@ -1,0 +1,9 @@
+{
+  "engine": "revideo",
+  "name": "Revideo",
+  "package": "@revideo/core",
+  "version": "0.11.0",
+  "open_source": true,
+  "editor_only": false,
+  "kind": "scene"
+}
