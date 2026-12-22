@@ -152,7 +152,7 @@ def _path_source(path):
     return "project"
 
 
-def source_name(kind, name, how=""):
+def name_source(kind, name, how=""):
     """The source name of one piece of text, from the kind, name and `how` the
     reader gives a label function."""
     if kind == "agent_prompt":
@@ -186,10 +186,10 @@ def source_name(kind, name, how=""):
     return _TEXT_SOURCES.get(head) or f"attachment:{name}"
 
 
-def _label(kind, name, how):
+def _make_label(kind, name, how):
     """The label of one piece of text: its source as the part, the family of the
     source as the group."""
-    found = source_name(kind, name, how)
+    found = name_source(kind, name, how)
     return parts.Label(group(found), found)
 
 
@@ -252,7 +252,7 @@ def _weight(model, kinds):
     )
 
 
-def _weighed(model, input_=0.0, cache_read=0.0, cache_write=0.0, output=0.0):
+def _weigh_tokens(model, input_=0.0, cache_read=0.0, cache_write=0.0, output=0.0):
     """The tokens by kind, with their weighted total at `model`'s weights."""
     kinds = {"input": float(input_), "cache_read": float(cache_read),
              "cache_write": float(cache_write), "output": float(output)}
@@ -260,10 +260,10 @@ def _weighed(model, input_=0.0, cache_read=0.0, cache_write=0.0, output=0.0):
     return kinds
 
 
-def spent(request):
+def weigh_request(request):
     """(model id, tokens by kind and weighted) of one request of a reading."""
     model = records._model_key(request.model)
-    return model, _weighed(
+    return model, _weigh_tokens(
         model, request.input_tokens, request.cache_read_tokens,
         request.cache_write_tokens + request.cache_write_1h_tokens, request.output_tokens,
     )
@@ -306,32 +306,32 @@ def profile_folder(folder):
     if not sessionslib.top_level_transcripts(folder):
         raise ValueError("the folder holds no session transcript")
     heard = []
-    reading = tokens.read_folder(folder, label=_label, on_request=lambda request, shares: heard.append((request, shares)))
+    reading = tokens.read_folder(folder, label=_make_label, on_request=lambda request, shares: heard.append((request, shares)))
     sessions = {}
     for path in sessionslib.top_level_transcripts(folder):
-        sessions[path] = _session(session_kind(_read_lines(path)))
+        sessions[path] = _open_session(session_kind(_read_lines(path)))
         agent_paths = sessionslib.subagent_transcripts(path)
         kinds = _subagent_kinds(agent_paths)
-        sessions.update((agent_path, _session(kinds[agent_path])) for agent_path in agent_paths)
+        sessions.update((agent_path, _open_session(kinds[agent_path])) for agent_path in agent_paths)
     for request, shares in heard:
         _count(sessions[request.file], request, shares)
     return summarize(list(sessions.values()), reading.reconciliation)
 
 
-def _session(kind):
+def _open_session(kind):
     return {"kind": kind, "models": {}, "by_source": {}, "by_phase": {}}
 
 
 def _count(session, request, shares):
     """Add one request and its shares to the aggregates of its session."""
-    model, whole = spent(request)
+    model, whole = weigh_request(request)
     phase = session["kind"]
     if phase in ("build", "setup"):
         phase = _skill(request.skill) if request.skill else "none"
     for label, (input_, _, cache_read, cache_write) in shares.items():
         if input_ or cache_read or cache_write:
-            _add(session["by_source"], label.part, _weighed(model, input_, cache_read, cache_write))
-    _add(session["by_source"], f"output:{phase}", _weighed(model, output=request.output_tokens))
+            _add(session["by_source"], label.part, _weigh_tokens(model, input_, cache_read, cache_write))
+    _add(session["by_source"], f"output:{phase}", _weigh_tokens(model, output=request.output_tokens))
     _add(session["by_phase"], phase, whole)
     _add(session["models"], model, whole)
 

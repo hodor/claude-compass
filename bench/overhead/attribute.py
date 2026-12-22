@@ -125,17 +125,17 @@ def _family(requests, path, lines, cut=None):
         }
         limit = tokens._when(stamp)
 
-        def before(request):
+        def is_before(request):
             if request.file == path:
                 return request.response_id in kept
             if limit is None:
                 return False
             return request.timestamp < limit if strict else request.timestamp <= limit
 
-        mine = [request for request in mine if before(request)]
+        mine = [request for request in mine if is_before(request)]
     models = {}
     for request in mine:
-        model, kinds = token_profile.spent(request)
+        model, kinds = token_profile.weigh_request(request)
         token_profile._add(models, model, kinds)
     return models, len(mine)
 

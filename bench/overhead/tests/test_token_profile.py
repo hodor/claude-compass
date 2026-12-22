@@ -775,7 +775,7 @@ def test_the_builder_review_kind_passes_the_public_vocabulary_without_widening_i
     assert token_profile.public_source(source, frozenset({"builder"})) == expected
 
 
-def attachment(kind, rendered_chars, **fields):
+def make_attachment(kind, rendered_chars, **fields):
     return {"type": "attachment", "timestamp": stamp(), "attachment": {"type": kind, **fields},
             "rendered": [{"content": "a" * rendered_chars}]}
 
@@ -784,7 +784,7 @@ def call(tool_id, name, **given):
     return {"type": "tool_use", "id": tool_id, "name": name, "input": given}
 
 
-def command(name):
+def make_command_text(name):
     return f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>"
 
 
@@ -793,20 +793,20 @@ def write_invented_build(folder):
     body_start = tokens.SKILL_BODY_START
     write_session(folder, SECRET_SESSION, [
         shape(), request("r1"),
-        attachment("skill_listing", 300, content="- spec: write\n- build: build"),
-        attachment("agent_listing_delta", 120, addedLines=["- builder: builds"]),
-        attachment("instructions", 500, files=[{"path": "p/.claude/rules/compass-pipeline.md", "content": "x" * 200}]),
-        attachment("nested_memory", 90, path="p/.claude/rules/x.md"),
-        attachment("hook_additional_context", 150, content=["Compass conventions for a.py:"]),
-        attachment("invoked_skills", 200, skills=[{"name": "spec", "content": "y" * 100}]),
-        attachment("todo_reminder", 60),
-        attachment("queued_command", 40, origin={"kind": "task-notification"}),
-        attachment("edited_text_file", 30),
+        make_attachment("skill_listing", 300, content="- spec: write\n- build: build"),
+        make_attachment("agent_listing_delta", 120, addedLines=["- builder: builds"]),
+        make_attachment("instructions", 500, files=[{"path": "p/.claude/rules/compass-pipeline.md", "content": "x" * 200}]),
+        make_attachment("nested_memory", 90, path="p/.claude/rules/x.md"),
+        make_attachment("hook_additional_context", 150, content=["Compass conventions for a.py:"]),
+        make_attachment("invoked_skills", 200, skills=[{"name": "spec", "content": "y" * 100}]),
+        make_attachment("todo_reminder", 60),
+        make_attachment("queued_command", 40, origin={"kind": "task-notification"}),
+        make_attachment("edited_text_file", 30),
         user_text("u" * 700),
         user_text("<task-notification>" + "n" * 80),
         user_text("<system-reminder>" + "s" * 90),
         user_text("Caveat: " + "c" * 50, meta=True),
-        user_text(command("compass:plan")),
+        user_text(make_command_text("compass:plan")),
         user_text(body_start + "p" * 900, meta=True),
         assistant("m1", usage(input_=5, write=4000, output=40), [
             {"type": "thinking", "thinking": "h" * 120}, {"type": "text", "text": "t" * 60},
@@ -839,7 +839,7 @@ def write_invented_build(folder):
     write_session(agents, "agent-b1", [
         shape(), request("r1"),
         user_text("build the task" * 20),
-        user_text(command("obsidian") + "o" * 500, meta=True),
+        user_text(make_command_text("obsidian") + "o" * 500, meta=True),
         assistant("b1", usage(input_=3, write=900, output=12), [
             call("u1", "Read", file_path="C:/p/.compass/plans/PLAN-1.md")], sidechain=True),
         tool_result("u1", "p" * 600),
@@ -1008,4 +1008,4 @@ def test_a_session_with_no_request_shape_and_an_image_have_sources_of_their_own(
     ("command_output", "compass review", "PowerShell", "tool result:PowerShell"),
 ])
 def test_a_piece_of_text_takes_its_source_name_from_what_the_reader_tells(kind, name, how, expected):
-    assert token_profile.source_name(kind, name, how) == expected
+    assert token_profile.name_source(kind, name, how) == expected

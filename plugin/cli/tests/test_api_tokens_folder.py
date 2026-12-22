@@ -789,7 +789,7 @@ FILE_CALLS = (("Read", {"file_path": "proj/.compass/specs/SPEC-1.md"}),
               ("Grep", {"pattern": "p", "path": "src"}))
 
 
-def meta_text(body, seconds=0):
+def say_meta(body, seconds=0):
     return {"type": "user", "isMeta": True, "timestamp": stamp(seconds),
             "message": {"role": "user", "content": body}}
 
@@ -804,9 +804,9 @@ def write_marked(world):
         typed(200, 90),
         say("m1", 80, calls, inp=10, out=20, write=900),
         *[result("f%d" % index, size, 70) for index, size in enumerate(sizes)],
-        meta_text("m" * 110, 60),
-        meta_text("<task-notification>" + "n" * 120, 55),
-        meta_text("<system-reminder>" + "s" * 130, 50),
+        say_meta("m" * 110, 60),
+        say_meta("<task-notification>" + "n" * 120, 55),
+        say_meta("<system-reminder>" + "s" * 130, 50),
         say("m2", 40, [text(10)], inp=7, out=5, read=900, write=800),
         say("m3", 30, [text(3)], inp=3, out=2, read=1700, write=40),
     ])
@@ -879,7 +879,7 @@ def test_the_default_labels_give_each_part_its_tokens_whatever_paths_and_marks_s
 
 # ----- a caller's view of each request
 
-def heard(world, **kwargs):
+def hear_requests(world, **kwargs):
     calls = []
     reading = read_by_folder(
         world, on_request=lambda request, shares: calls.append((request, shares)),
@@ -888,7 +888,7 @@ def heard(world, **kwargs):
 
 
 def test_a_listener_hears_each_request_of_the_reading_once(rich):
-    reading, calls = heard(rich)
+    reading, calls = hear_requests(rich)
 
     assert sorted(request.response_id for request, _ in calls) == sorted(
         request.response_id for request in reading.requests)
@@ -896,7 +896,7 @@ def test_a_listener_hears_each_request_of_the_reading_once(rich):
 
 
 def test_the_shares_a_listener_hears_add_up_to_each_requests_exact_tokens(rich):
-    _, calls = heard(rich)
+    _, calls = hear_requests(rich)
 
     for request, shares in calls:
         summed = [sum(kinds[index] for kinds in shares.values())
@@ -908,7 +908,7 @@ def test_the_shares_a_listener_hears_add_up_to_each_requests_exact_tokens(rich):
 
 
 def test_the_shares_a_listener_hears_add_up_to_the_part_rows(rich):
-    reading, calls = heard(rich, label=Namer())
+    reading, calls = hear_requests(rich, label=Namer())
 
     summed = {}
     for _, shares in calls:
@@ -930,6 +930,6 @@ def test_a_listener_hears_nothing_of_a_request_outside_the_period(world):
         say("old", 10, [text(5)], inp=4, out=2, write=30, days=400),
         say("new", 10, [text(5)], inp=4, out=2, write=30)])
 
-    _, calls = heard(world)
+    _, calls = hear_requests(world)
 
     assert [request.response_id for request, _ in calls] == ["new"]

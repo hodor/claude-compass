@@ -1141,7 +1141,7 @@ class _Scan:
             return
         detail = ""
         if name in _FILE_TOOLS:
-            detail = _file_path(given)
+            detail = _find_file_path(given)
         if name in _SHELL_TOOLS:
             command = parts.compass_command(str(given.get("command") or ""))
             detail = "compass " + command if command else ""
@@ -1310,7 +1310,7 @@ def _add_detail(name: str, detail: Any) -> str:
     return "%s:%s" % (name, detail) if isinstance(detail, str) and detail else name
 
 
-def _file_path(given: Dict[str, Any]) -> str:
+def _find_file_path(given: Dict[str, Any]) -> str:
     """The file a file tool's input names, or an empty string when it names none
     or names one `host`, the `how` of Claude Code's own text."""
     path = given.get("file_path") or given.get("path")
