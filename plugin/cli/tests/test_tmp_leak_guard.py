@@ -471,3 +471,10 @@ def test_scratch_folder_names_a_folder_it_cannot_remove(monkeypatch, capsys):
         pass
     remove(folder)
     assert folder in capsys.readouterr().err
+
+
+def test_the_default_base_is_outside_every_compass_folder(monkeypatch):
+    """The vault lookups read a path under a `.compass` folder as a file of
+    that vault."""
+    monkeypatch.delenv("COMPASS_TEST_TMP", raising=False)
+    assert ".compass" not in runtmp.base_folder().parts

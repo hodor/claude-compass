@@ -1,7 +1,7 @@
 // The temporary folders of a node test process.
 //
 // Requiring this file gives the process a run folder under the Compass test
-// temp base (`~/.compass/test-tmp`, or `COMPASS_TEST_TMP`) and points TEMP,
+// temp base (`~/.cache/compass-test-tmp`, or `COMPASS_TEST_TMP`) and points TEMP,
 // TMP and TMPDIR at it, so `os.tmpdir()` and every child process write there.
 // A process that inherits `COMPASS_TEST_RUN_TMP` makes its folder inside that
 // run folder instead. The folder is removed when the process exits, read-only
@@ -46,7 +46,7 @@ function removeTree(target) {
 function createRunFolder() {
   const inherited = process.env[RUN_ENV];
   if (inherited && existsSync(inherited)) return mkdtempSync(path.join(inherited, "node-"));
-  const base = process.env.COMPASS_TEST_TMP || path.join(os.homedir(), ".compass", "test-tmp");
+  const base = process.env.COMPASS_TEST_TMP || path.join(os.homedir(), ".cache", "compass-test-tmp");
   mkdirSync(base, { recursive: true });
   return mkdtempSync(path.join(base, `run-${Math.floor(Date.now() / 1000)}-${process.pid}-`));
 }
@@ -56,7 +56,7 @@ for (const name of ["TEMP", "TMP", "TMPDIR", RUN_ENV]) process.env[name] = runFo
 
 process.on("exit", () => {
   if (process.env.COMPASS_TEST_KEEP) return;
-  if (!removeTree(runFolder)) process.stderr.write(`compass test-tmp: could not remove ${runFolder}\n`);
+  if (!removeTree(runFolder)) process.stderr.write(`compass test run: could not remove ${runFolder}\n`);
 });
 
 // A new temporary folder of this process, removed with it at the latest.

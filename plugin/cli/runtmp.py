@@ -6,9 +6,11 @@ the end, so it leaves nothing in the system's temp folder (`%TEMP%` on
 Windows). It also ends, and reports, every process it started that is still
 alive at the end.
 
-The base is `~/.compass/test-tmp`, or the folder `COMPASS_TEST_TMP` names. It
-is a fixed place on the user's profile, so a run can sweep the run folders an
-earlier, killed run left behind: any run folder older than one day goes.
+The base is `~/.cache/compass-test-tmp`, or the folder `COMPASS_TEST_TMP`
+names. It is a fixed place on the user's profile, so a run can sweep the run
+folders an earlier, killed run left behind: any run folder older than one day
+goes. No part of the default base is named `.compass`, since the vault lookups
+read a path under such a folder as a file of that vault.
 
 The run folder becomes `tempfile.tempdir` and the value of `TEMP`, `TMP` and
 `TMPDIR`, so child processes (the compass CLI, git, node) write there too.
@@ -58,11 +60,11 @@ CONSOLE_HOST = "conhost.exe"
 
 
 def base_folder():
-    """The Compass-owned folder that holds the run folders."""
+    """The folder that holds the run folders."""
     configured = os.environ.get(BASE_ENV, "").strip()
     if configured:
         return Path(configured)
-    return Path.home() / ".compass" / "test-tmp"
+    return Path.home() / ".cache" / "compass-test-tmp"
 
 
 def _run_started(name):

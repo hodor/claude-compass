@@ -61,6 +61,19 @@ test("a script that throws still removes its folders", () => {
   assert.deepEqual(fs.readdirSync(base), []);
 });
 
+test("the default base is outside every .compass folder", () => {
+  const home = makeTempDir("home-");
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  delete env.COMPASS_TEST_TMP;
+  delete env.COMPASS_TEST_RUN_TMP;
+  const script = `process.stdout.write(require(${JSON.stringify(HELPER)}).makeTempDir("x-"))`;
+  const done = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+  const parts = path.relative(home, done.stdout).split(path.sep);
+  assert.equal(parts.includes(".compass"), false, done.stdout);
+  assert.deepEqual(parts.slice(0, 2), [".cache", "compass-test-tmp"]);
+});
+
 test("removeTree removes a tree of read-only files", () => {
   const root = makeTempDir("read-only-");
   const inner = path.join(root, "a", "b");
