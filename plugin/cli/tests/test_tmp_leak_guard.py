@@ -244,7 +244,7 @@ def test_unittest_run_leaves_nothing_in_the_system_temp_folder(tmp_path, cwd, ar
 
 def is_running(pid):
     if sys.platform == "win32":
-        return pid in proctree._process_parents()
+        return pid in proctree.process_table()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

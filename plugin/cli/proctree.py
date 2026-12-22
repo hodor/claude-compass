@@ -31,6 +31,7 @@ import threading
 
 KILL_WAIT_SECONDS = 30
 
+_JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS = 3
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_SET_QUOTA = 0x0100
@@ -38,6 +39,7 @@ _PROCESS_TERMINATE = 0x0001
 _TH32CS_SNAPPROCESS = 0x00000002
 _TASKKILL_PROCESS_NOT_FOUND = 128
 _SNAPSHOT_PASSES = 5
+_JOB_PROCESS_IDS = 4096
 
 
 def popen_kwargs():
@@ -107,6 +109,9 @@ class WindowsJob:
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID]
 
         handle = kernel32.CreateJobObjectW(None, None)
         if not handle:
@@ -133,6 +138,31 @@ class WindowsJob:
             return bool(self._kernel32.AssignProcessToJobObject(self._handle, process))
         finally:
             self._kernel32.CloseHandle(process)
+
+    def pids(self):
+        """The ids of the processes in the job and in the jobs nested in it,
+        or None when the job cannot be queried."""
+        import ctypes
+        from ctypes import wintypes
+
+        class ProcessIds(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * _JOB_PROCESS_IDS),
+            ]
+
+        found = ProcessIds()
+        with self._lock:
+            if not self._handle or not self._kernel32.QueryInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
+                ctypes.byref(found),
+                ctypes.sizeof(found),
+                None,
+            ):
+                return None
+        return list(found.ProcessIdList[:found.NumberOfProcessIdsInList])
 
     def terminate(self):
         """End every process in the job. Returns False when it could not."""
@@ -174,9 +204,9 @@ def release(job):
         job.close()
 
 
-def _process_parents():
-    """Map every running pid to its parent pid from a process snapshot, or
-    None when the snapshot cannot be taken (Windows only)."""
+def process_table():
+    """Map every running pid to `(parent pid, program name)` from a process
+    snapshot, or None when the snapshot cannot be taken (Windows only)."""
     import ctypes
     from ctypes import wintypes
 
@@ -210,17 +240,27 @@ def _process_parents():
     try:
         entry = ProcessEntry()
         entry.dwSize = ctypes.sizeof(entry)
-        parents = {}
+        table = {}
         more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            table[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
             more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        return parents
+        return table
     finally:
         kernel32.CloseHandle(snapshot)
 
 
-def _terminate_pid(pid):
+def _process_parents():
+    """Map every running pid to its parent pid, or None when the snapshot
+    cannot be taken (Windows only)."""
+    table = process_table()
+    if table is None:
+        return None
+    return {pid: parent for pid, (parent, _name) in table.items()}
+
+
+def terminate_pid(pid):
+    """Terminate the process `pid` alone (Windows only)."""
     import ctypes
     from ctypes import wintypes
 
@@ -260,7 +300,7 @@ def _terminate_descendants(root_pid):
         if not found:
             return
         for pid in found:
-            _terminate_pid(pid)
+            terminate_pid(pid)
 
 
 def _kill_windows_tree(pid):
