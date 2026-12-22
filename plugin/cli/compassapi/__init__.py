@@ -20,4 +20,5 @@ Modules:
 - render: Render tools: run a build command with stdin closed and a time limit, and install Manim and LaTeX under the Compass system folder.
 - shot: Page screenshots from one shared headless browser.
 - tokens: Token reading: every request of a project's Claude Code sessions, counted once, with exact tokens and list-price cost.
+- usagepage: Reading pages: draw a token reading, or a comparison of two, as a Markdown record and a page with bars.
 """

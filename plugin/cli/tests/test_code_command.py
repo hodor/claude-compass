@@ -210,6 +210,14 @@ def test_the_package_docstring_names_every_module_with_its_summary():
         assert f"- {name}: {summary}" in index
 
 
+def test_the_reading_page_module_is_listed_and_importable(capsys):
+    assert "usagepage" in [name for name, _ in code.list_modules()]
+    exit_code, out, err = run_code(
+        ["-c", "from compassapi import usagepage; "
+               "print(usagepage.write.__name__)"], capsys)
+    assert (exit_code, out, err) == (0, "write\n", "")
+
+
 def test_every_api_function_has_a_docstring_and_type_hints():
     for path in API_DIR.glob("[!_]*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
