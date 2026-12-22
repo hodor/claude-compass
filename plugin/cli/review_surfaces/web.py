@@ -224,7 +224,7 @@ BAND_STYLE = """
   pointer-events: none; background-color: #3a66c4; background-color: color-mix(in srgb, #3a66c4 30%, transparent);
   background-image: linear-gradient(90deg, transparent 0, #3a66c4 35%, #9dc0ff 50%, #3a66c4 65%, transparent 100%);
   background-size: 40% 100%; background-repeat: no-repeat; background-position: 50% 0;
-  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out infinite; }
+  box-shadow: 0 0 12px #6c9bff; animation: review-sweep 1.8s ease-in-out 3; }
 .review-band span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
   white-space: nowrap; }
 @keyframes review-sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
@@ -384,7 +384,7 @@ button[data-action=close] { display: inline-flex; align-items: center; gap: 6px;
 .review-state[data-state=acting]::before {
   content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .6em;
   vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent;
-  border-radius: 50%; animation: review-spin .9s linear infinite; }
+  border-radius: 50%; animation: review-spin .9s linear 6; }
 @keyframes review-spin { to { transform: rotate(360deg); } }
 .review-state a { margin-left: 12px; color: inherit; text-decoration: underline; }
 .review-waiting { margin: 0; padding: 6px 12px; background: #1d2a44; color: #dbe6ff; font-size: 13px; }

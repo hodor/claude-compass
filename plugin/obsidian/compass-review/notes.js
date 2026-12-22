@@ -759,6 +759,9 @@
     ".cn-callout,.cn-proposal{padding:6px 8px;border-radius:6px;border:1px solid var(--cn-accent);background:var(--cn-bg)}",
     ".cn-thread textarea{width:100%;font:inherit;color:var(--cn-fg);background:var(--cn-bg);border:1px solid var(--cn-line);border-radius:6px;padding:6px 8px;resize:vertical}",
     ".cn-actions{display:flex;flex-wrap:wrap;gap:6px}",
+    // The working band and spinner move as the state is entered, then stand still.
+    ".cn-layer .cn-band{animation-iteration-count:3}",
+    ".cn-layer .cn-status[data-state=working]:not([data-finished]) .cn-status-mark{animation-iteration-count:4}",
     "@media (prefers-reduced-motion:reduce){.cn-layer .cn-band,.cn-layer .cn-status .cn-status-mark{animation:none}}"
   ].join("\n");
 
