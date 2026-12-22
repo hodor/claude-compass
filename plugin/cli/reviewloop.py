@@ -308,17 +308,30 @@ class Connection:
         self.loop.handle(self, request)
 
 
+def describe_error(error):
+    """The type and message of `error` on one line."""
+    return " ".join(f"{type(error).__name__}: {error}".split())
+
+
+def write_error(message):
+    """Write `message` to stderr, where there is one."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        sys.stderr.write(f"compass review: {message}\n")
+
+
 class Loop:
     """The poll loop over `listener`; `handle(connection, request)` answers each
-    request and `refuse(connection, status)` one that cannot be read."""
+    request and `refuse(connection, status)` one that cannot be read. `log` gets
+    one line for each callback that raises."""
 
-    def __init__(self, listener, handle, refuse, request_seconds, body_limit):
+    def __init__(self, listener, handle, refuse, request_seconds, body_limit, log=write_error):
         self.listener = listener
         listener.setblocking(False)
         self.on_request = handle
         self.on_refuse = refuse
         self.request_seconds = request_seconds
         self.body_limit = body_limit
+        self.log = log
         self.connections = {}
         self.poller = _WsaPoller() if sys.platform == "win32" else _SelectorPoller()
         self.wake_in, self.wake_out = socket.socketpair()
@@ -392,7 +405,7 @@ class Loop:
         try:
             fn(*args)
         except Exception as error:  # noqa: BLE001
-            sys.stderr.write(f"compass review: {type(error).__name__}: {error}\n")
+            self.log(describe_error(error))
 
     def run(self):
         """Serve until `stop`; a signal wakes the poll when this is the main

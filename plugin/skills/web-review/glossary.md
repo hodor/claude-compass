@@ -21,7 +21,7 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 
 ## Moving pictures
 
-- **working band (working_band)** - looks: a light that runs along the top of the page while Compass works, and stops when Compass is done; say: the light along the top of the page
+- **working band (working_band)** - looks: a light that runs along the top of the page three times as Compass starts to work, then stands still there until Compass is done; say: the light along the top of the page
 - **card_enter** - looks: each card slides in and fades up when he moves to it; say: the card sliding in
 - **character** - looks: the small round blue buddy with a compass disc on its belly, in a corner of a review page, showing the look and the words of the state the review is in; hovering over it shows the id of its look, such as state_send_working; say: the Compass drawing. The deck pictures (`anim.character`) draw it in three looks, working, done and waiting
 - **flow_steps** - looks: boxes joined by arrows that light up one after another and stay lit; say: the steps lighting up
@@ -34,7 +34,7 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **character working** - looks: in a deck picture, the needle turns a full circle; say: Compass is working
 - **character done** - looks: in a deck picture, the needle points up, the face smiles and a small spark twinkles; say: Compass is done
 - **character waiting** - looks: in a deck picture, the needle swings, the brows lift and an exclamation mark blinks; say: Compass is waiting for you
-- **character state look** - looks: the same round blue buddy with its own face, hands, disc rim colour and top corner mark for each state of a review, such as sending, saved, stopped or reconnecting, moving in a loop while the state lasts, with the state's own words beside it; say: the buddy's look for that state
+- **character state look** - looks: the same round blue buddy with its own face, hands, disc rim colour and top corner mark for each state of a review, such as sending, saved, stopped or reconnecting, moving for about six seconds when the state begins and then resting, with the state's own words beside it; say: the buddy's look for that state
 - **character event animation** - looks: a short move of the buddy that plays once when something happens, such as a send failing or a tab taking over, and then gives way to the look of the state that follows, with the event's own words beside it; say: the buddy's reaction to that event
 - **shared look pair** - looks: two states or events shown side by side with a question whether they should use one look; say: two looks that may be the same
 
@@ -56,7 +56,7 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **tab count** - looks: a number such as (2 waiting) before the name of the browser tab, counting every review that needs you, the one on the page included; say: the count on the tab
 - **Waiting on you** - looks: a small warning icon with the words Waiting on you, drawn next to a point Compass did not check; say: the Waiting on you mark
 - **answer saved line** - looks: the top line of the review bar holding the words "Answer saved. Waiting for Compass to take it." in a yellow pill; the buddy shows its own look with the same words; say: the answer is saved line
-- **answer taken line** - looks: the top line of the review bar holding the words "Compass took your answer and is acting on it." in a blue pill with a turning ring; the buddy shows its own look with the same words; say: the answer is taken line
+- **answer taken line** - looks: the top line of the review bar holding the words "Compass took your answer and is acting on it." in a blue pill with a ring that turns for a few seconds and then stands still; the buddy shows its own look with the same words; say: the answer is taken line
 - **stopped line** - looks: the top line of the review bar in a yellow box with the words "Compass stopped." and then the last words Compass wrote; the buddy says the same words; say: the Compass stopped line
 - **not running line** - looks: the top line of the review bar in a yellow box with the words "Compass is not running. Open Claude Code here and send any message."; say: the Compass is not running line
 - **waiting in another review line** - looks: the top line of the review bar in a yellow box with the words "Waiting for your answer in" and the title of the other review, and a link "Open it"; say: the line that sends you to the other review
@@ -66,3 +66,4 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 - **--read-only** - looks: a word typed after the review command that opens a page with nothing to answer: no Approve, no Needs changes, no notes, only Close; say: the read-only option
 - **reading line** - looks: a line of the list of reviews in the terminal that starts with the word reading, then the review's code, its file and a web address; it is a page to read that is still open; say: the reading line
 - **compass usage tokens --page** - looks: a page of coloured bars showing where the tokens and cost went, with only a Close button; say: the token page
+- **trial page** - looks: a page titled "Your tasks with and without Compass", with three bars for each task, green pass or red fail boxes, and a dark bar over a light blue band that shows Compass's change against chance; say: the trial page

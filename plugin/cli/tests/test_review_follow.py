@@ -437,7 +437,7 @@ class PageScript(WebProject):
         got = self.run_follow({"unsaved": False, "rounds": 3, "answers": [{"body": {"move": None}}, {"ok": False, "body": {}}]})
         self.assertEqual(got["log"][0]["delays"], [250])
         self.assertEqual(got["log"][1]["urls"], 2)
-        self.assertEqual(got["log"][1]["delays"], [5000])
+        self.assertEqual(got["log"][1]["delays"], [1000])
         self.assertEqual(got["log"][2]["urls"], 3)
 
     def test_a_held_request_that_ends_is_asked_again_at_once_so_a_hidden_tab_keeps_polling(self):

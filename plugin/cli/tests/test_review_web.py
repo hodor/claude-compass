@@ -238,7 +238,17 @@ class WebProject(NotesProject):
         rid = rid or self.rid
         status, headers, body = http_request(self.service.port, "GET",
                                              f"/r/{rid}/{self.token(rid) if token is None else token}", **kw)
-        return status, headers, body.decode("utf-8", "replace")
+        return status, headers, self.with_shared_files(body.decode("utf-8", "replace"))
+
+    def with_shared_files(self, page):
+        """`page` with the service's own script and style files written into it,
+        so an assertion reads everything the browser loads for the bar."""
+        def inline(found):
+            held = http_request(self.service.port, "GET", found.group(1) or found.group(2))[2].decode("utf-8")
+            return f"<style>{held}</style>" if found.group(1) else f"<script>{held}</script>"
+
+        return re.sub(r'<link rel="stylesheet" href="(/static/[^"]+)">|<script src="(/static/[^"]+)"></script>',
+                      inline, page)
 
     def route(self, tail, body, rid=None, token=None, **kw):
         rid = rid or self.rid

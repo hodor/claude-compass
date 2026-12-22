@@ -12,6 +12,28 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# A note to the human is one request to the running review service.
+if sys.argv[1:2] == ["review"] and sys.argv[2:3] in (["--reply"], ["--progress"]):
+    import reviewpost  # noqa: E402
+
+    code = reviewpost.send(sys.argv[2:])
+    if code is not None:
+        raise SystemExit(code)
+
+# A hook on every tool call starts without the command table.
+if sys.argv[1:2] == ["turn"] and "--hook" in sys.argv:
+    # The hook's shell may have read the start of the event to see whose it is.
+    head = os.environ.pop("COMPASS_HOOK_HEAD", "")
+    data = head.encode("utf-8", "surrogateescape") + sys.stdin.buffer.read()
+    if "--wake" not in sys.argv:
+        import turnpost  # noqa: E402
+
+        if turnpost.touch(data):
+            raise SystemExit(0)
+    from commands import turn  # noqa: E402
+
+    raise SystemExit(turn.run(sys.argv[2:], data))
+
 from maincli import main  # noqa: E402
 
 raise SystemExit(main())

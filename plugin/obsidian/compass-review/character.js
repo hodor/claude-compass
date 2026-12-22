@@ -8,7 +8,7 @@
 // plugin/obsidian/compass-review/machine.js; the page hands them over through `words`.
 //
 // A look is a list of steps, each a pose, a heading of the arrow in degrees and a time in
-// milliseconds. A state's look loops. An event's look plays once, holds its last step and then
+// milliseconds. A state's look plays for a few seconds and rests on its first step. An event's look plays once, holds its last step and then
 // gives way to the look of the state it leads to (its `settle`). The figure is an inline SVG on a
 // 32 by 32 grid of whole-cell rects with crisp edges, drawn at 64 by 64 pixels. A pose is two
 // layers, `under` (body, disc and shadow) and `over` (arms, face and mark), with the arrow between
@@ -1658,6 +1658,10 @@
       for (const group of byLetter.values()) parent.appendChild(group);
     }
 
+    // A state's look moves for about this long after it is entered, then rests on its first
+    // step, so a page nobody changes draws nothing.
+    const LOOK_PLAY_MS = 6000;
+
     // The group that shows while `shownAt(step)` is true, with the animate that switches it on
     // and off at the step times; a group shown at every step is plain.
     function timed(group, steps, shownAt, once) {
@@ -1677,7 +1681,7 @@
         values: values.join(";"),
         keyTimes: times.join(";"),
         dur: `${total}ms`,
-        repeatCount: once ? "1" : "indefinite",
+        repeatCount: once ? "1" : String(Math.max(1, Math.ceil(LOOK_PLAY_MS / total))),
       };
       if (once) attributes.fill = "freeze";
       group.appendChild(svg("animate", attributes));

@@ -19,6 +19,9 @@ folders above it to be renamed.
 
 One thread calls `wait`; `add`, `remove`, `interrupt` and `close` may be called
 from any thread.
+
+`keep_watching` runs the thread of a watch: a failure is logged, and the watch is
+restarted after a pause.
 """
 
 import collections
@@ -33,6 +36,10 @@ import threading
 import time
 
 FALLBACK_SECONDS = 1.0
+# The pause before a failed watch is restarted; it doubles up to the second figure while failures
+# follow each other, and starts over once a watch has run that long without one.
+RESTART_SECONDS = 1
+RESTART_LIMIT_SECONDS = 30
 BUFFER_BYTES = 64 * 1024
 # The buffers of reads that never completed, kept alive for the system to write into.
 _ABANDONED = []
@@ -161,10 +168,10 @@ class _WindowsWatch:
         done, size, number, overlapped = self._completion(millis)
         if overlapped:
             self.closing.pop(number, None)
+        if not done and not overlapped and ctypes.get_last_error() != self._TIMEOUT:
+            raise OSError(ctypes.get_last_error(), "the completion port failed")
         folder = self.folders.get(number)
         if folder is None or (not done and not overlapped):
-            if not done and not overlapped and ctypes.get_last_error() != self._TIMEOUT:
-                time.sleep(FALLBACK_SECONDS)
             return []
         key, _, buffer, _, directory, tree = folder
         if not done or not size or not os.path.isdir(directory):
@@ -205,9 +212,11 @@ class _WindowsWatch:
         pending |= set(self.closing)
         deadline = time.monotonic() + FALLBACK_SECONDS * 5
         while pending and time.monotonic() < deadline:
-            _, _, number, overlapped = self._completion(100)
+            done, _, number, overlapped = self._completion(100)
             if overlapped:
                 pending.discard(number)
+            elif not done and ctypes.get_last_error() != self._TIMEOUT:
+                break
         for folder in self.folders.values():
             self.kernel.CloseHandle(folder[1])
         _ABANDONED.extend({**self.folders, **self.closing}[number] for number in pending
@@ -342,6 +351,8 @@ class FolderWatch:
         self._keys = set()
         self._trees = set()
         self._refused = _ListingWatch()
+        self._restarted = False
+        self._closing = threading.Event()
         self.closed = False
 
     def add(self, directory, tree=False):
@@ -402,6 +413,9 @@ class FolderWatch:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._turn:
             while not self.closed:
+                if self._restarted:
+                    self._restarted = False
+                    return [(None, None)]
                 self._start_added()
                 left = None if deadline is None else max(0, deadline - time.monotonic())
                 listed = bool(self._refused.folders)
@@ -441,6 +455,66 @@ class FolderWatch:
                 started.set()
         self._forget_dropped()
 
+    def pause(self, seconds):
+        """Sleep for `seconds`; True, and at once, when the watch is closed."""
+        return self._closing.wait(seconds)
+
+    def restart(self):
+        """Watch the same folders with a new native watch, for use after a failed
+        `wait`. A folder that is gone is dropped. The next `wait` answers
+        `(None, None)`: any folder may have changed."""
+        with self._turn:
+            old = self._replace_watch()
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    old.release()
+
+    def _replace_watch(self):
+        """Put a new native watch of the same folders in place and return the
+        former one, or None when closed; the thread that holds `_turn` calls
+        this."""
+        with self._lock:
+            if self.closed:
+                return None
+            while self._added:
+                key, held, started = self._added.popleft()
+                if held is None:
+                    self._refused.stop(key)
+                    continue
+                with contextlib.suppress(Exception):
+                    self._watch.start(key, held)  # so `release` gives its handle back
+                started.set()
+            native = [(key, key in self._trees) for key in self._keys]
+            listed = list(self._refused.folders)
+            old, fresh = self._watch, _open_watch()
+            self._watch, self._refused = fresh, _ListingWatch()
+            self._keys, self._trees = set(), set()
+            for key, tree in native:
+                if not os.path.isdir(key):
+                    continue
+                tree = tree and fresh.trees
+                try:
+                    held = fresh.open(key, tree)
+                    if held is not None:
+                        fresh.start(key, held)
+                except Exception:  # noqa: BLE001
+                    held = None
+                if key in fresh.dropped:
+                    fresh.dropped.remove(key)
+                    held = None
+                if held is None:
+                    listed.append(key)
+                    continue
+                self._keys.add(key)
+                if tree:
+                    self._trees.add(key)
+            for key in listed:
+                held = self._refused.open(key)
+                if held is not None:
+                    self._refused.start(key, held)
+            self._restarted = True
+            return old
+
     def interrupt(self):
         """End the wait in progress, or the next one."""
         with self._lock:
@@ -453,7 +527,31 @@ class FolderWatch:
             if self.closed:
                 return
             self.closed = True
+            self._closing.set()
             self._watch.post()
         with self._turn:
             self._start_added()
             self._watch.release()
+
+
+def keep_watching(watch, step, log):
+    """Call `step`, which waits on `watch` and hands on what it hears, until the
+    watch is closed. When a step or a restart raises, `log` gets one line and the
+    watch is restarted after a pause."""
+    pause, resumed, failed = RESTART_SECONDS, time.monotonic(), False
+    while not watch.closed:
+        try:
+            if failed:
+                watch.restart()
+                failed, resumed = False, time.monotonic()
+            step()
+        except Exception as error:  # noqa: BLE001
+            if watch.closed:
+                return
+            if time.monotonic() - resumed >= RESTART_LIMIT_SECONDS:
+                pause = RESTART_SECONDS
+            detail = " ".join(f"{type(error).__name__}: {error}".split())
+            log(f"the folder watch failed and restarts in {pause:g} s ({detail})")
+            if watch.pause(pause):
+                return
+            pause, resumed, failed = min(pause * 2, RESTART_LIMIT_SECONDS), time.monotonic(), True
