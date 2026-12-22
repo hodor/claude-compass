@@ -90,9 +90,11 @@ def test_relative_files_load_and_the_page_keeps_its_own_address(session):
                        what="the linked card")
     assert session.frame_eval("[F.location.pathname, F.probeMark]") == [address, 1]
     # A string timer runs as the frame's own script, so the address resolves as the page resolves it.
+    # A sandboxed page gets no navigation events, so this jump reloads the page: it reaches its card
+    # at the page's own address, and the page's script state starts again.
     session.frame_eval('(F.setTimeout("location.href = \'#slide-c-idea\'"), 1)')
     session.frame_wait("F.deckCurrent() === 'slide-c-idea'", what="the card the page sent itself to")
-    assert session.frame_eval("[F.location.pathname, F.probeMark]") == [address, 1]
+    assert session.frame_eval("F.location.pathname") == address
 
 
 @pytest.mark.skipif(FFMPEG is None, reason="no ffmpeg to make a video")
