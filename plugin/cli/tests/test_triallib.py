@@ -913,3 +913,231 @@ def test_a_folder_in_use_is_reported_and_removed_on_a_later_try(root):
     assert lib().remove(folder) is True
     assert not folder.exists()
     assert worktrees(project) == [project]
+
+
+# ----- links
+
+def make_link(target, link):
+    """Make `link` a junction on Windows and a symbolic link elsewhere, or
+    where a junction cannot be made; skip when neither can."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    reasons = []
+    if sys.platform == "win32":
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+            return link
+        except (ImportError, OSError) as exc:
+            reasons.append("junction: %s" % exc)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        reasons.append("symbolic link: %s" % exc)
+        pytest.skip("no link can be made (%s)" % "; ".join(reasons))
+    return link
+
+
+def link_points_somewhere(path):
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+@pytest.fixture
+def links():
+    """`make_link`, with every link it made taken down after the test, so no
+    loop stays in the temporary folder."""
+    made = []
+
+    def make(target, link):
+        made.append(make_link(target, link))
+        return link
+
+    yield make
+    for link in reversed(made):
+        if link_points_somewhere(link):
+            try:
+                os.unlink(link)
+            except OSError:
+                os.rmdir(link)
+
+
+@pytest.mark.parametrize("case", [
+    "to-its-own-folder", "two-folders-to-each-other", "to-a-folder-above",
+    "one-folder-linked-twice"])
+def test_a_link_under_claude_that_loops_back_is_not_followed_again(
+        root, links, case):
+    """Adversarial where: a link leading back to a folder already being copied,
+    or above it, must end the descent there or the copy nests folders until the
+    system refuses the path; two links to one folder are no loop and both are
+    copied."""
+    project = make_project(root)
+    skills = project / ".claude" / "skills"
+    outside = root / "outside"
+    put(outside, "a/a.md", "a\n")
+    put(outside, "b/b.md", "b\n")
+    absent = None
+    if case == "to-its-own-folder":
+        links(skills, skills / "again")
+        copied, absent = ["my-notes/SKILL.md"], "again"
+    elif case == "two-folders-to-each-other":
+        links(outside / "a", skills / "shared")
+        links(outside / "b", outside / "a" / "to-b")
+        links(outside / "a", outside / "b" / "to-a")
+        copied = ["shared/a.md", "shared/to-b/b.md"]
+        absent = "shared/to-b/to-a"
+    elif case == "to-a-folder-above":
+        links(project, skills / "up")
+        copied, absent = ["my-notes/SKILL.md"], "up"
+    else:
+        links(outside / "a", skills / "first")
+        links(outside / "a", skills / "second")
+        copied = ["first/a.md", "second/a.md"]
+    folder = run_folder(root)
+
+    lib().prepare(project, folder, git(project, "rev-parse", "HEAD"), "with")
+
+    for relative in copied:
+        assert (folder / ".claude/skills" / relative).is_file(), relative
+    if absent:
+        assert not os.path.lexists(folder / ".claude/skills" / absent)
+
+
+@pytest.mark.parametrize("points_at", ["plain-folder", "run-folder"])
+def test_remove_given_a_link_leaves_the_folder_it_points_at(
+        root, links, points_at):
+    """Adversarial where: a link in place of the run folder must be refused, not
+    resolved and its target deleted, whether the target is a folder of files or
+    a run folder."""
+    if points_at == "plain-folder":
+        project = None
+        target = root / "keep"
+        put(target, "work/notes.md", "the only copy\n")
+    else:
+        project, target, _ = prepared(root)
+    link = links(target, root / "alias")
+    before = tree_bytes(target)
+    assert before
+
+    assert lib().remove(link) is False
+    assert lib().remove(str(link) + "/") is False
+    assert lib().remove(str(link) + os.sep) is False
+
+    assert target.is_dir()
+    assert tree_bytes(target) == before
+    assert link_points_somewhere(link)
+    if project:
+        assert target.resolve() in worktrees(project)
+
+
+@pytest.mark.parametrize("closing", ["finish", "discard"])
+def test_a_link_given_as_the_run_folder_is_refused(root, links, closing):
+    """Adversarial where: a link to a run folder must not end that run: no test
+    run, no saved file, and the folder and its worktree entry stay."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    link = links(folder, root / "alias")
+    before = tree_bytes(folder)
+    marker = script(root, "mark.py", "open('ran.txt', 'w').close()\n")
+    triallib = lib()
+
+    with pytest.raises(triallib.TrialRunError, match="is a link"):
+        if closing == "finish":
+            finish(root, link, base, marker)
+        else:
+            triallib.discard(link, base, root / "out", NAME)
+
+    assert tree_bytes(folder) == before
+    assert folder.resolve() in worktrees(project)
+    assert list((root / "out").iterdir()) == []
+
+
+@pytest.mark.parametrize("closing", ["finish", "discard", "remove"])
+def test_a_run_folder_reached_through_a_linked_parent_is_closed(
+        root, links, closing):
+    """Adversarial where: only the run folder itself being a link is refused; a
+    link above it, as when the folder of the runs is moved to another drive,
+    must not stop the run from ending."""
+    project, folder, base = prepared(root)
+    give_session(folder)
+    through = links(folder.parent, root / "moved-runs") / folder.name
+
+    if closing == "finish":
+        assert finish(root, through, base)["removed"] is True
+    elif closing == "discard":
+        assert lib().discard(through, base, root / "out", NAME) is True
+    else:
+        assert lib().remove(through) is True
+
+    assert not folder.exists()
+    assert worktrees(project) == [project]
+
+
+@pytest.mark.parametrize("record", [
+    None, "{\"installed\": ", "{\"other\": 1}", "[\"installed\"]",
+    "made-by-hand"],
+    ids=["gone", "cut-short", "no-installed", "not-an-object",
+         "worktree-made-by-hand"])
+def test_a_run_folder_with_no_record_of_its_preparation_is_refused(
+        root, record):
+    """Adversarial where: a record that is gone, damaged or never written must
+    give the module's refusal before any test runs or any file is saved, not a
+    raw file or key error."""
+    if record == "made-by-hand":
+        project = make_project(root)
+        folder = run_folder(root)
+        base = git(project, "rev-parse", "HEAD")
+        git(project, "worktree", "add", "-q", "--detach", str(folder), base)
+    else:
+        project, folder, base = prepared(root)
+        kept = Path(git(folder, "rev-parse", "--absolute-git-dir"),
+                    "compass-trial.json")
+        assert kept.is_file()
+        if record is None:
+            kept.unlink()
+        else:
+            kept.write_text(record, encoding="utf-8")
+    give_session(folder)
+    marker = script(root, "mark.py", "open('ran.txt', 'w').close()\n")
+    triallib = lib()
+
+    with pytest.raises(triallib.TrialRunError,
+                       match="no record of its preparation"):
+        finish(root, folder, base, marker)
+
+    assert folder.resolve() in worktrees(project)
+    assert not (folder / "ran.txt").exists()
+    assert list((root / "out").iterdir()) == []
+
+
+@pytest.mark.parametrize("which", ["main-file", "subagent-file"])
+def test_a_session_file_that_vanishes_during_finish_is_a_refusal(
+        root, monkeypatch, which):
+    """Adversarial where: a session file listed and then gone before it is read
+    belongs to a running session, so the finish must refuse and leave the run,
+    not raise a `FileNotFoundError`."""
+    project, folder, base = prepared(root)
+    main = give_session(folder)
+    side = session_file(subagent_path(session_dir(folder)),
+                        request(folder, "m2"))
+    gone = main if which == "main-file" else side
+    listed = Path.is_file
+
+    def listed_then_gone(path):
+        found = listed(path)
+        if found and path.name == gone.name:
+            os.remove(path)
+        return found
+
+    monkeypatch.setattr(Path, "is_file", listed_then_gone)
+    triallib = lib()
+
+    with pytest.raises(triallib.TrialRunError,
+                       match="close the Claude Code session"):
+        finish(root, folder, base)
+
+    assert not gone.exists()
+    assert folder.resolve() in worktrees(project)
+    assert list((root / "out").iterdir()) == []
