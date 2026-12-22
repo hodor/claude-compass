@@ -269,6 +269,7 @@ describe("videos played in step: the saved pick", () => {
       doc, root, host, now: kit.makeClock(Date.UTC(2026, 0, 5), 1000).now, slide: "s1",
       measure: () => ({ slides: [] }), goTo: () => {}, saved: {}, widgets: builtIns,
     });
+    stub(kit.descendants(root).filter((e) => e.localName === "video"), [10, 10]);
     layer.goWithRecommended();
     kit.descendants(root).filter((e) => e.getAttribute("role") === "radio")[0].click();
     const records = host.of("widget").map((m) => m.record);

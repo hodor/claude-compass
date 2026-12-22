@@ -430,7 +430,9 @@
     return {
       root: bar,
       attach(list) {
+        const replaced = videos;
         videos = list;
+        for (const video of replaced) video.pause();
         playing = false;
         videos.forEach((video, i) => {
           // One sound track is heard: the first video's.
@@ -470,7 +472,7 @@
     "border:1px solid var(--border,#46546a);border-radius:8px;background:var(--surface,#1b212a);color:var(--fg,#f1f4f8);font:inherit}",
     ".cw-synced{grid-column:1/-1;min-width:0}",
     ".cw-synced .cw-options{grid-template-columns:repeat(var(--cw-videos,2),minmax(0,1fr))}",
-    ".cw-synced .cw-option:not([data-media=video]){grid-column:1/-1}",
+    ".cw-synced .cw-option:not([data-media=video]){grid-column:1/-1;order:1}",
     ".cw-synced .cw-media video{object-fit:contain}",
     ".cw-sync{display:flex;align-items:center;gap:.75rem;margin:0 0 .75rem}",
     ".cw-play{min-width:6rem;padding:.4rem .9rem;cursor:pointer;font:inherit;border:1px solid var(--border,#46546a);border-radius:8px;",
