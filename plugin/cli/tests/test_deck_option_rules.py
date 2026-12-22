@@ -4,15 +4,8 @@ share an id."""
 import copy
 import re
 
-import pytest
-
-from .test_deck_build import build, create_project, load_cards, pick_card, read_html
-from .test_deck_options import OPTIONS, doc_with_options, fieldset_of
-
-
-@pytest.fixture
-def project(tmp_path):
-    return create_project(tmp_path)
+from .test_deck_build import build, load_cards, pick_card, read_html
+from .test_deck_options import OPTIONS, doc_with_options, fieldset_of, project  # noqa: F401 - a fixture
 
 
 def test_recommended_names_an_option_id_and_the_page_marks_it(project):

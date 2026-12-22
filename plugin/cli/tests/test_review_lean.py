@@ -598,6 +598,19 @@ class UnrelatedWrites(Served):
 
 
 class ListOrder(Served):
+    def wait_for_waiting_change(self, service, seen):
+        """The change of the waiting list since `seen`, once the folder watch
+        has given notice of it."""
+        found = []
+
+        def arrived():
+            service.catch_up()
+            found[:] = [service.find_waiting_change(seen)]
+            return found[0] is not None
+
+        self.assertTrue(wait_for(arrived))
+        return found[0]
+
     def test_a_review_that_leaves_sends_the_newest_twenty_and_a_new_one_only_itself(self):
         rids = [f"20260101T0000{n:02d}-aaaaaa" for n in range(30)]
         for rid in rids[:-1]:
@@ -606,13 +619,11 @@ class ListOrder(Served):
         self.assertTrue(wait_for(lambda: service.index().ready))
         seen = service.index().version
         self.request(rids[-1], file="specs/b.md")
-        service.catch_up()
-        added, removed, reset, _ = service.find_waiting_change(seen)
+        added, removed, reset, _ = self.wait_for_waiting_change(service, seen)
         self.assertEqual((len(added), removed, reset), (1, [], False))
         seen = service.index().version
         (reviewlib.review_dir(self.vault) / f"{rids[-1]}.closed").write_text("{}", encoding="utf-8")
-        service.catch_up()
-        added, removed, reset, _ = service.find_waiting_change(seen)
+        added, removed, reset, _ = self.wait_for_waiting_change(service, seen)
         self.assertEqual((len(added), len(removed), reset), (web.WAITING_SHOWN, 1, False))
 
 

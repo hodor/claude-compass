@@ -1,7 +1,9 @@
-// Tests of the preview character.js written by
-// `python bench/compass-character/export_character.py --out <file>`, run with
-// `node --test`. The file to test is named by the environment variable
-// PREVIEW_JS; bench/compass-character/tests/test_preview_renderer.py sets it.
+// Tests of the character.js written by
+// `python bench/compass-character/export_character.py`, run with
+// `node --test`. The file to test is the one the review pages use
+// (plugin/obsidian/compass-review/character.js), or the one the environment
+// variable PREVIEW_JS names; bench/compass-character/tests/
+// test_preview_renderer.py names a fresh export.
 //
 // Adversarial themes: an event animation that loops instead of playing once; a
 // settle that never comes or comes twice; a state that restarts its animation
@@ -13,7 +15,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const PREVIEW = process.env.PREVIEW_JS;
+const PREVIEW = process.env.PREVIEW_JS
+  || path.join(__dirname, "..", "..", "..", "plugin", "obsidian", "compass-review", "character.js");
 const kit = (() => {
   const source = fs.readFileSync(path.join(__dirname, "..", "..", "..", "plugin", "obsidian", "tests", "test_notes.js"), "utf8");
   const start = source.indexOf("const kit = (() => {");
@@ -24,7 +27,6 @@ const kit = (() => {
 })();
 
 function character() {
-  assert.ok(PREVIEW, "PREVIEW_JS names the file to test");
   return require(path.resolve(PREVIEW));
 }
 const all = (scope) => kit.descendants(scope);
