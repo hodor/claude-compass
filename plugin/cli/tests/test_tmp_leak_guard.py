@@ -111,7 +111,7 @@ def run_session(tmp_path, test_source, extra_env=None, extra_args=(), prepare=No
     return done, system_temp, base
 
 
-def names(folder):
+def list_names(folder):
     return sorted(entry.name for entry in Path(folder).iterdir())
 
 
@@ -119,28 +119,28 @@ def test_session_leaves_nothing_in_the_system_temp_folder(tmp_path):
     done, system_temp, base = run_session(tmp_path, LEAKING_TEST)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "4 passed" in done.stdout
-    assert names(system_temp) == []
+    assert list_names(system_temp) == []
 
 
 def test_session_removes_its_run_folder_from_the_base(tmp_path):
     done, system_temp, base = run_session(tmp_path, LEAKING_TEST)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert names(base) == []
+    assert list_names(base) == []
 
 
 def test_session_with_no_test_run_removes_its_run_folder(tmp_path):
     done, system_temp, base = run_session(tmp_path, COLLECTING_ONLY_TEST, extra_args=("-k", "no_such_test"))
     assert done.returncode == 5, done.stdout + done.stderr
-    assert names(system_temp) == []
-    assert names(base) == []
+    assert list_names(system_temp) == []
+    assert list_names(base) == []
 
 
 def test_keep_flag_leaves_the_run_folder(tmp_path):
     done, system_temp, base = run_session(tmp_path, LEAKING_TEST, extra_env={"COMPASS_TEST_KEEP": "1"})
     assert done.returncode == 0, done.stdout + done.stderr
-    kept = names(base)
+    kept = list_names(base)
     assert len(kept) == 1 and kept[0].startswith("run-")
-    assert names(system_temp) == []
+    assert list_names(system_temp) == []
 
 
 def make_old_run(base, name, age_seconds):
@@ -166,7 +166,7 @@ def test_run_sweeps_run_folders_older_than_a_day_and_keeps_newer_ones(tmp_path):
     assert not folders["stale"].exists()
     assert folders["recent"].exists()
     assert folders["unrelated"].exists()
-    assert names(base) == sorted([folders["recent"].name, "not-a-run"])
+    assert list_names(base) == sorted([folders["recent"].name, "not-a-run"])
 
 
 def test_xdist_worker_folder_lives_inside_the_controller_folder_and_is_removed(tmp_path):
@@ -177,9 +177,9 @@ def test_xdist_worker_folder_lives_inside_the_controller_folder_and_is_removed(t
         extra_env={"PYTEST_XDIST_WORKER": "gw0", "COMPASS_TEST_RUN_TMP": str(controller)},
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert names(controller) == []
-    assert names(system_temp) == []
-    assert names(base) == []
+    assert list_names(controller) == []
+    assert list_names(system_temp) == []
+    assert list_names(base) == []
 
 
 def test_remove_tree_removes_a_folder_of_read_only_files(tmp_path):
