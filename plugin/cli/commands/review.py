@@ -165,7 +165,7 @@ one outside a git repository, a repository with no commits, and a machine
 without git all print `not configured: <why>`.
 
 The first stdout line is always one of:
-  `requested <id> <file>`   the request went out
+  `requested <id> <file>`   the request went out (a page to read adds `<address>`)
   `not configured: <why>`   nothing was sent; ask in the terminal instead
 
 The line `review_prefers: markdown` in the vault's `meta/plugin.yaml` records
