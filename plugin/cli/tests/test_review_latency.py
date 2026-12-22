@@ -16,6 +16,7 @@ What they pin.
 
 import json
 import os
+import re
 import shutil
 import socket
 import statistics
@@ -33,7 +34,8 @@ import reviewlib  # noqa: E402
 import reviewserve  # noqa: E402
 from commands import review  # noqa: E402
 from tests.test_review_notes import NotesProject, make_message, make_note  # noqa: E402
-from tests.test_review_serve import COMPASS, EventStream, ServeProject, free_start_port  # noqa: E402
+from tests.test_review_serve import (COMPASS, EventStream, ServeProject, free_start_port,  # noqa: E402
+                                     http_request)
 
 
 def dead_pid():
@@ -205,6 +207,26 @@ class GonePage(ServeProject):
         while service.read_live_state(self.rid)["tabs"] and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(service.read_live_state(self.rid)["tabs"], 0)
+
+
+class BarShell(ServeProject):
+    def test_the_bar_is_a_small_page_whose_script_and_style_are_cached_files(self):
+        """Adversarial where: every load of a bar sends the layer again, or a
+        kept file is sent again when the browser already holds it."""
+        service = self.serve()
+        status, headers, body = http_request(service.port, "GET", f"/r/{self.rid}/{self.token()}")
+        self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+        self.assertLess(len(body), 20_000)
+        addresses = re.findall(rb'(?:src|href)="(/static/[0-9a-f]{16}\.(?:js|css))"', body)
+        self.assertEqual(len(addresses), 2, addresses)
+        for address in addresses:
+            status, headers, held = http_request(service.port, "GET", address.decode("ascii"))
+            self.assertEqual(status, 200)
+            self.assertIn("immutable", headers["cache-control"])
+            self.assertGreater(len(held), 1000)
+            status, _, again = http_request(service.port, "GET", address.decode("ascii"),
+                                            headers={"If-None-Match": headers["etag"]})
+            self.assertEqual((status, again), (304, b""))
 
 
 BASH = shutil.which("bash")

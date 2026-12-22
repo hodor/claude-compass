@@ -2108,7 +2108,15 @@ def _read_only_panel(document, selected):
             f'data-document="{position}"{"" if selected else " hidden"}>{stage}</section>')
 
 
-def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None):
+def _style_tag(text, asset):
+    return f"<style>{text}</style>" if asset is None else f'<link rel="stylesheet" href="{asset("css", text)}">'
+
+
+def _script_tag(text, asset):
+    return f"<script>{text}</script>" if asset is None else f'<script src="{asset("js", text)}"></script>'
+
+
+def _read_only_bar_html(question, documents, finished, project, waiting, push=None, waiting_count=None, asset=None):
     """The bar of a page to read (see `bar_html`): the title, the tabs, a state
     line that reads "To read: nothing to answer" (or the closed words once the
     review ended), the slide controls of a deck page and Close. It holds no
@@ -2138,16 +2146,16 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
     marked = " data-finished" if finished else ""
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE.replace(BAND_STYLE, "")}</style></head>'
+            f'<title>{html.escape(tab_title)}</title>{_style_tag(BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head>'
             f'<body{marked} data-read-only><header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this page">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{close}</header>'
             f'{render_waiting_list(entries_waiting, push, total)}{panels}'
-            f'<script>{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{READ_ONLY_BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None):
+             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None, asset=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -2176,9 +2184,11 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     `read_only` draws the bar of a page to read instead: see
     `_read_only_bar_html`; `working`, `activity`, `following` and `answer` are not
     used.
-    Every text goes through `html.escape`."""
+    With `asset`, the style and the script are not written into the page:
+    `asset(extension, text)` keeps `text` and returns the address the page loads
+    it from. Every text goes through `html.escape`."""
     if read_only:
-        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count)
+        return _read_only_bar_html(question, documents, finished, project, waiting, push, waiting_count, asset)
     ask = " ".join(question.split()) if isinstance(question, str) and question.strip() else UNTITLED_QUESTION
     entries = pair_documents(documents)
     tabs = "".join(_tab(d["position"], d["title"], i == 0) for i, d in enumerate(entries))
@@ -2220,9 +2230,10 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     waiting_list = render_waiting_list(entries_waiting, push, total)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
+            f'<title>{html.escape(tab_title)}</title>'
+            f'{_style_tag(BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, ""), asset)}</head><body{marked}>'
             f'{band}<header class="top">{heading}{origin}{banner}'
             f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
             f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
-            f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')
+            f'{_script_tag(f"{layer_script}{chr(10)}{BAR_SCRIPT}{chr(10)}{FOLLOW_SCRIPT}", asset)}</body></html>')

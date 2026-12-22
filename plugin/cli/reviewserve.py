@@ -176,6 +176,8 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        `X-Compass-Proof` header in place of the secret.
                                        Answered `<exit code>\n<line for stderr>` with the
                                        proof of the answer.
+    GET /static/<digest>.<js|css>      a script or style of the review bar, kept by the
+                                       browser (`ETag`, `immutable`).
     POST /stop                         `{"secret"}` ends the service.
 
 A review that is a page to read (`reviewlib.is_read_only`) is served without the note
@@ -917,13 +919,13 @@ class Body:
         return taken
 
 
-def response_head(status, headers):
-    """The status line and headers of an answer. Every answer forbids storing it
-    and sending its address on."""
+def response_head(status, headers, cache="no-store"):
+    """The status line and headers of an answer. Every answer forbids sending
+    its address on, and storing it unless `cache` says otherwise."""
     lines = [f"HTTP/1.0 {status} {HTTPStatus(status).phrase}", "Server: CompassReview",
              f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())}",
              *(f"{name}: {value}" for name, value in headers),
-             "Cache-Control: no-store", "Referrer-Policy: no-referrer"]
+             f"Cache-Control: {cache}", "Referrer-Policy: no-referrer"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -1053,6 +1055,8 @@ class Handler:
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if verb == "OPTIONS":
             raise Refusal(405, "no such method")
+        if path.startswith("/static/") and verb == "GET":
+            return self.serve_asset(service, path[len("/static/"):])
         if path == "/ping" and verb == "GET":
             return self.answer(200, {"service": SERVICE_NAME, "proof": ping_proof(service.secret)})
         if path == "/stop" and verb == "POST":
@@ -1134,6 +1138,20 @@ class Handler:
         if not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), service.secret.encode("utf-8")):
             raise Refusal(403, "the secret is needed")
         return body
+
+    def serve_asset(self, service, name):
+        """A shared script or style of the bar. Its name carries a digest of
+        its bytes, so a browser keeps it for as long as it likes."""
+        held = service.assets.get(name)
+        if held is None:
+            raise Refusal(404, "not found")
+        etag = f'"{name.partition(".")[0]}"'
+        cache = "max-age=31536000, immutable"
+        if self.headers.get("If-None-Match") == etag:
+            return self.connection.write(response_head(304, [("ETag", etag)], cache))
+        kind = "text/javascript" if name.endswith(".js") else "text/css"
+        self.connection.write(response_head(200, [("Content-Type", f"{kind}; charset=utf-8"), ("ETag", etag),
+                                                  ("Content-Length", len(held))], cache) + held)
 
     def take_command(self, service):
         """Carry out the `review --reply` or `--progress` a command line hands
@@ -1286,7 +1304,7 @@ class Handler:
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
                            waiting=waiting, push=push, waiting_count=total, read_only=read_only,
-                           stalled=stalled)
+                           stalled=stalled, asset=service.keep_asset)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1884,6 +1902,8 @@ class Service:
         held = read_info(self.vault)
         self.secret = held["secret"] if held else secrets.token_urlsafe(32)
         self.halted = threading.Event()
+        # `{name: bytes}` of the scripts and styles the bars it drew load.
+        self.assets = {}
         self.pages = {}
         self.connections = 0
         self.httpd = None
@@ -2021,6 +2041,13 @@ class Service:
         with self.lock:
             for key in [key for key in self.pages if key[0] not in index.open]:
                 del self.pages[key]
+
+    def keep_asset(self, extension, text):
+        """Keep `text` to be served as a `.<extension>` file; its address."""
+        data = text.encode("utf-8")
+        name = f"{hashlib.sha256(data).hexdigest()[:16]}.{extension}"
+        self.assets.setdefault(name, data)
+        return f"/static/{name}"
 
     def bar_address(self, review_id):
         return f"/r/{review_id}/{token_for(self.secret, review_id)}"
