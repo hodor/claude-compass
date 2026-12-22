@@ -1717,7 +1717,7 @@ class Service:
         self.code_folders = None
         self.trims = False
         self.idle_posted = False
-        # Run once, apart from the loop, when every review has been read.
+        # Given the open reviews once, apart from the loop, when every review has been read.
         self.on_ready = None
 
     @property
@@ -2271,7 +2271,10 @@ class Service:
             self.tell_news()
             self.schedule()
             if self.on_ready is not None:
-                threading.Thread(target=self.on_ready, daemon=True).start()
+                index = self.index()
+                named = (name_review(index.requests[rid]) for rid in sorted(index.open))
+                # Printed apart from the loop: a pipe no one reads would stall it.
+                threading.Thread(target=self.on_ready, args=([one for one in named if one],), daemon=True).start()
         else:
             self.tell_news()
             self.httpd.after(0, self.build_index)
@@ -2617,23 +2620,31 @@ def find_running(compass_vault):
     return info if info is not None and probe_service(info) else None
 
 
+def name_review(request):
+    """`(review id, title)` of a request, or None when it carries no usable
+    id; a review with no title is named by its first document. A title is one
+    line with no double quote."""
+    review_id = request.get("id")
+    if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
+        return None
+    title = request.get("title")
+    if not isinstance(title, str) or not title.strip():
+        files = reviewlib.request_files(request)
+        title = files[0] if files else review_id
+    return review_id, " ".join(title.replace('"', "'").split())
+
+
 def list_open_reviews(compass_vault):
-    """`(review id, title)` for each open review of the vault; a review with no
-    title is named by its first document. A title is one line with no double quote."""
+    """`name_review` of each open review of the vault."""
     directory = reviewlib.review_dir(compass_vault)
     found = []
     for path in sorted(directory.glob("*.request.json")):
         request = reviewlib.read_json(path)
         if request is None or reviewlib.has_ended(path, request):
             continue
-        review_id = request.get("id")
-        if not isinstance(review_id, str) or not _ID.fullmatch(review_id):
-            continue
-        title = request.get("title")
-        if not isinstance(title, str) or not title.strip():
-            files = reviewlib.request_files(request)
-            title = files[0] if files else review_id
-        found.append((review_id, " ".join(title.replace('"', "'").split())))
+        named = name_review(request)
+        if named is not None:
+            found.append(named)
     return found
 
 
@@ -2641,12 +2652,12 @@ def announce(compass_vault, info):
     """Print the service's address and, for each open review, its id, title and
     the address of its review bar: the address a human opens."""
     print(f"http://{HOST}:{info['port']}", flush=True)
-    announce_reviews(compass_vault, info)
+    print_reviews(list_open_reviews(compass_vault), info)
 
 
-def announce_reviews(compass_vault, info):
-    """Print the line of each open review."""
-    for review_id, title in list_open_reviews(compass_vault):
+def print_reviews(reviews, info):
+    """Print the line of each of `reviews`, `(review id, title)`."""
+    for review_id, title in reviews:
         print(f'{review_id} "{title}": http://{HOST}:{info["port"]}/r/{review_id}/{token_for(info["secret"], review_id)}',
               flush=True)
 
@@ -2668,7 +2679,7 @@ def run_foreground(compass_vault, port):
         return 0
     info = {"port": service.port, "secret": service.secret}
     print(f"http://{HOST}:{service.port}", flush=True)
-    service.on_ready = lambda: announce_reviews(compass_vault, info)
+    service.on_ready = lambda reviews: print_reviews(reviews, info)
     service.trims = True
     service.watch_code(list_code_files(), baseline=LOADED_SIGNATURE)
     try:
