@@ -11502,3 +11502,57 @@ describe("the status of a review no one reports on", () => {
     assert.equal(told().length, count, "an unchanged status is told once");
   });
 });
+
+describe("page: files beside the page load in the frame", () => {
+  const address = (p) => `app://vault-id/C:/garden%20vault/${p}?1700000000000`;
+  const page = '<!doctype html><html><head><meta charset="utf-8"></head><body>' +
+    '<section data-slide-id="s1"><article data-card-id="c-finding"><img src="probe/size-10.png">' +
+    '<a href="#s1">here</a></article></section></body></html>';
+  const openWithAddresses = async (html) => {
+    pgFresh();
+    const r = await loaded(pgFiles({}, { page: html }));
+    r.app.vault.adapter.getResourcePath = address;
+    await r.plugin.handler({ request: `${PG_DIR}/1.request.json` });
+    await click(button(cardFor(r.app, "1"), "Next"));
+    await sleep();
+    return pgDoc(await pgUntil(() => pgFrameIn(panelEl(r.app)), "the page frame"));
+  };
+
+  test("page: the frame's base is the page file's address in the vault, ahead of every relative address", async () => {
+    const doc = await openWithAddresses(page);
+    const base = `<base href="${address(PG_PAGE)}">`;
+    assert.equal(doc.split("<base ").length - 1, 1);
+    assert.ok(doc.indexOf(base) >= 0 && doc.indexOf(base) < doc.indexOf('src="probe/size-10.png"'), doc.slice(0, 200));
+    assert.equal(new URL("probe/size-10.png", address(PG_PAGE)).href, "app://vault-id/C:/garden%20vault/specs/probe/size-10.png");
+  });
+
+  test("page: a fragment link and a history change stay in the frame's own document under the base", async () => {
+    const doc = await openWithAddresses(page);
+    const source = /<base [^>]*><script>([\s\S]*?)<\/script>/.exec(doc)[1];
+    const calls = [];
+    const clicks = [];
+    const history = { pushState: () => {}, replaceState: (state, title, url) => calls.push(url) };
+    const location = { href: "about:srcdoc#old", hash: "#old" };
+    const window = { addEventListener: (type, fn) => type === "click" && clicks.push(fn) };
+    new Function("history", "location", "window", source)(history, location, window);
+    history.replaceState(null, "", "#s1");
+    history.replaceState(null, "", "other");
+    assert.deepEqual(calls, ["about:srcdoc#s1", "other"]);
+    let prevented = false;
+    const link = { getAttribute: (name) => (name === "href" ? "#s1" : null) };
+    clicks[0]({ button: 0, target: { closest: () => link }, preventDefault: () => { prevented = true; } });
+    assert.equal(location.hash, "#s1");
+    assert.ok(prevented);
+  });
+
+  test("page: a page with no head or html tag keeps its doctype first", async () => {
+    const doc = await openWithAddresses('<!doctype html><section data-slide-id="s1"><img src="a.png"></section>');
+    assert.ok(doc.startsWith("<!doctype html><base "), doc.slice(0, 80));
+  });
+
+  test("page: a page that sets its own base keeps it", async () => {
+    const doc = await openWithAddresses(page.replace("<head>", '<head><base href="https://example.invalid/">'));
+    assert.equal(doc.split("<base ").length - 1, 1);
+    assert.ok(doc.includes('<base href="https://example.invalid/">'));
+  });
+});

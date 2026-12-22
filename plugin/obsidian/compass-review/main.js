@@ -2362,10 +2362,32 @@ function machineGuardSource(message) {
 })(${JSON.stringify(message || null)});`;
 }
 
+// Keeps an address that is only a fragment on the page itself: under a base
+// that names a file, a link or a history change would take it there.
+function keepFragmentsInPage() {
+  ["pushState", "replaceState"].forEach(function (name) {
+    var made = history[name];
+    history[name] = function (state, title, url) {
+      if (typeof url === "string" && url.charAt(0) === "#") url = location.href.split("#")[0] + url;
+      return made.call(history, state, title, url);
+    };
+  });
+  window.addEventListener("click", function (event) {
+    if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    var link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    var href = link && link.getAttribute("href");
+    if (!href || href.charAt(0) !== "#" || (link.getAttribute("target") || "_self") !== "_self") return;
+    event.preventDefault();
+    location.hash = href;
+  });
+}
+
 // The text of the frame: `pageText` with a dark background rule at the top of
 // its head, so the frame never shows white while it loads, and the state, the
 // layer and the call that boots it before its last closing body tag.
-function pageDocument(pageText, layerSource, state) {
+// `baseAddress`, the address of the page file, is what the page's relative
+// addresses resolve against; a page that sets a base of its own keeps it.
+function pageDocument(pageText, layerSource, state, baseAddress) {
   const dark = `<style>html{color-scheme:dark;background:${PAGE_BACKGROUND}}</style>`;
   const live = maskInert(pageText);
   const tail =
@@ -2374,10 +2396,16 @@ function pageDocument(pageText, layerSource, state) {
     `<script>(${bootInFrame.toString()})();</script>`;
   const closes = [...live.matchAll(/<\/body\s*>/gi)];
   const end = closes.length ? closes[closes.length - 1].index : pageText.length;
-  const opener = /<head(\s[^>]*)?>/i.exec(live) || /<html(\s[^>]*)?>/i.exec(live);
+  // A `>` inside a quoted attribute does not end the tag.
+  const opener = /<head(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/i.exec(live) ||
+    /<html(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/i.exec(live) || /<!doctype[^>]*>/i.exec(live);
   const top = opener ? opener.index + opener[0].length : 0;
   if (top > end) return pageText.slice(0, end) + tail + pageText.slice(end);
-  return pageText.slice(0, top) + dark + pageText.slice(top, end) + tail + pageText.slice(end);
+  const base = baseAddress && !/<base\b[^>]*\shref\s*=/i.test(live)
+    ? `<base href="${baseAddress.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">` +
+      `<script>(${keepFragmentsInPage.toString()})();</script>`
+    : "";
+  return pageText.slice(0, top) + base + dark + pageText.slice(top, end) + tail + pageText.slice(end);
 }
 
 class CompassReview extends Plugin {
@@ -3427,7 +3455,9 @@ class CompassReview extends Plugin {
     }
     rec.openIds = openQuestionIds(rec.answerFields, saved.answers);
     rec.pageText = pageText;
-    return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound, document: rec.i });
+    const adapter = this.app.vault.adapter;
+    const address = typeof adapter.getResourcePath === "function" ? adapter.getResourcePath(rec.file) : "";
+    return pageDocument(pageText, layer, { saved, sends, seen_round: seenRound, document: rec.i }, address);
   }
 
   // Makes the frame of the page of `rec` in `slot`, once. The frame stays where

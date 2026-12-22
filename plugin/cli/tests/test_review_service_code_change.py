@@ -116,6 +116,7 @@ class Signature(Project):
         a file that is not there."""
         names = {path.name for path in reviewserve.list_code_files()}
         self.assertEqual(names, {"reviewserve.py", "reviewlib.py", "reviewloop.py", "reviewindex.py", "dirwatch.py",
+                                 "reviewfiles.py",
                                  "launchguard.py", "proctree.py", "web.py",
                                  "obsidian.py", "vscode.py", "machine.js", "notes.js", "index.js", "character.js"})
         for path in reviewserve.list_code_files():
