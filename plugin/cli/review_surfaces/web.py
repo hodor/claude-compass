@@ -1387,7 +1387,7 @@ __PREVIEW_SCRIPT__
       (doneButton.disabled && !document.body.hasAttribute("data-finished"))) {
     movable = startState === "preparing" || startState === "working";
     watch();
-  } else if (startState !== "closed" && startState !== "ready") {
+  } else if (startState !== null && startState !== "closed" && startState !== "ready") {
     pollAgain();
   }
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
