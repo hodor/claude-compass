@@ -181,5 +181,25 @@ class IdeaIndexLineTests(unittest.TestCase):
         self.assertEqual(classes(found), ["index-drift"])
 
 
+class HiddenFolderTests(unittest.TestCase):
+    def test_references_under_hidden_folders_are_not_scanned(self):
+        """Adversarial where: tool state under `.obsidian/` or a nested
+        hidden folder is read as vault documents; a visible sibling folder
+        whose name merely contains a dot is still scanned."""
+        repo = new_repo(self)
+        write(repo, "src/a.py", source("A"))
+        cite = ["# Doc", "See `src/a.py:3`."]
+        write(repo, ".compass/specs/s.md", cite)
+        write(repo, ".compass/.obsidian/plugins/n.md", cite)
+        write(repo, ".compass/specs/.cache/n.md", cite)
+        write(repo, ".compass/specs/v1.2/n.md", cite)
+        commit(repo, "base")
+        found = driftlib.scan_refs(repo, repo / ".compass")
+        self.assertEqual(
+            sorted({r["file"] for r in found}),
+            [".compass/specs/s.md", ".compass/specs/v1.2/n.md"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

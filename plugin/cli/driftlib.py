@@ -201,12 +201,16 @@ def _chunks(items, limit=_MAX_ARG_CHARS):
 
 
 def _vault_documents(vault_dir):
+    """Every markdown file under the vault, skipping the vault-root `archive/`
+    and `tmp/` and any hidden directory."""
     root = os.fspath(vault_dir)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        if os.path.relpath(dirpath, root) == ".":
-            dirnames[:] = [d for d in dirnames if d not in SKIPPED_VAULT_DIRS]
-        dirnames.sort()
+        at_root = os.path.relpath(dirpath, root) == "."
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not (at_root and d in SKIPPED_VAULT_DIRS)
+        )
         for name in sorted(filenames):
             if name.lower().endswith(".md"):
                 found.append(os.path.join(dirpath, name))
