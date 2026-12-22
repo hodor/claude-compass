@@ -103,7 +103,12 @@ article h2 { grid-area: head; margin: 0; font-size: var(--fs-head); line-height:
   display: block; width: 100%; height: auto; max-height: 55vh;
   color: var(--fg); fill: var(--surface-2); stroke: var(--accent); stroke-width: 1.5;
 }
-.picture svg text { fill: var(--fg); stroke: none; }
+/* Words take the text colour unless the picture colours them. The rule skips
+   words under a `fill` or an inline fill, and weighs nothing, so the picture's
+   own style sheet wins. */
+:where(.picture svg text:not([fill], [fill]:not(svg, [fill="none"]) *,
+  :is([style*="fill:" i], [style*="fill :" i]):not(svg, [style*="fill:none" i], [style*="fill: none" i]) *)) { fill: var(--fg); }
+.picture svg text { stroke: none; }
 .picture img { display: block; width: 100%; height: auto; }
 .body { grid-area: body; min-width: 0; }
 .body p { margin: 0 0 1rem; }
