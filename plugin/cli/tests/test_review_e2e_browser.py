@@ -266,10 +266,17 @@ def test_chosen_and_typed_answers_reach_the_waiting_agent(session):
     assert 'c-question no "South beds get the evening sun."' in out, out
 
 
-def test_finish_review_ends_the_wait_with_the_approval_and_then_closed(session):
-    """Adversarial where: Finish review closes the page but writes no answer,
-    so the agent's wait never ends, or the next wait does not print closed."""
+def test_finish_review_stays_off_until_the_question_is_answered_then_ends_the_wait_and_closes(session):
+    """Adversarial where: Finish review is on while a question is open, stays
+    off once the human answers it, or closes the page but writes no answer, so
+    the agent's wait never ends, or the next wait does not print closed."""
+    done_off = "document.querySelector('[data-action=done]').disabled"
     session.open_bar()
+    assert session.browser.eval(done_off), "Finish review is on while the page's question is open"
+    session.go_to_card("c-question")
+    radio = session.rect_of("[data-answer-id=c-question] input[type=radio][value=no]")
+    session.browser.click(radio[0] + radio[2] / 2, radio[1] + radio[3] / 2)
+    session.browser.wait("!" + done_off, what="Finish review on once the question is answered")
     session.start_wait()
     session.press_bar_button("done")
     out = session.wait_output()

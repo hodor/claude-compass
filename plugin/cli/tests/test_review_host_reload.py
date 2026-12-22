@@ -127,8 +127,8 @@ El.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
 El.prototype.hasAttribute = function (k) { return k in this.attrs; };
 El.prototype.addEventListener = function (t, f) { this.listeners[t] = f; };
 El.prototype.focus = function () {};
-El.prototype.appendChild = function (c) { c.parentNode = this; this.kids.push(c); return c; };
-El.prototype.replaceChild = function (n, o) { this.kids = this.kids.filter((k) => k !== n); const i = this.kids.indexOf(o); this.kids[i] = n; n.parentNode = this; o.parentNode = null; return o; };
+El.prototype.appendChild = function (c) { c.parentNode = this; c.inserts = (c.inserts || 0) + 1; this.kids.push(c); return c; };
+El.prototype.replaceChild = function (n, o) { this.kids = this.kids.filter((k) => k !== n); const i = this.kids.indexOf(o); this.kids[i] = n; n.parentNode = this; n.inserts = (n.inserts || 0) + 1; o.parentNode = null; return o; };
 El.prototype.remove = function () { if (this.parentNode) this.parentNode.kids = this.parentNode.kids.filter((k) => k !== this); this.parentNode = null; };
 El.prototype.querySelector = function (s) { return this.children[s] || null; };
 El.prototype.closest = function () { return null; };
@@ -202,7 +202,8 @@ const tick = () => new Promise((r) => setImmediate(r));
     out.afterAsk = { kids: stage.kids.length, hidden: created.map((c) => c.attrs.style || null), srcs: created.map((c) => c.attrs.src) };
     if (scenario.load !== false && created.length) {
       created[0].listeners.load && created[0].listeners.load();
-      out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0 };
+      out.afterLoad = { kids: stage.kids.map((k) => k.attrs.src), style: created[0].attrs.style || null, oldGone: stage.kids.indexOf(frames[scenario.reload]) < 0,
+        inserts: created[0].inserts };
     } else if (created.length) {
       for (const t of timers.splice(0)) t.fn();
       out.afterTimeout = { kids: stage.kids.length, src: frames[scenario.reload].attrs.src };
@@ -261,6 +262,7 @@ class BarSwapsTheFrame(unittest.TestCase):
         self.assertEqual(out["afterLoad"]["kids"], ["/r/x/1/tok"])
         self.assertTrue(out["afterLoad"]["oldGone"])
         self.assertIsNone(out["afterLoad"]["style"])
+        self.assertEqual(out["afterLoad"]["inserts"], 1, "a frame moved in the document loads its page again")
 
     def test_a_page_that_never_loads_leaves_the_old_frame_and_reloads_it(self):
         """Adversarial where: a failed load leaves the stage showing a hidden frame for ever."""
