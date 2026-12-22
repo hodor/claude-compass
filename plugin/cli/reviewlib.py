@@ -309,6 +309,8 @@ LAST_WORDS_CHARS = 240
 TOUR_STEP_SENTENCES = 2
 LOCK_SECONDS = 30
 RENAME_TRIES = 50
+# The folder of the sessions that own a review, beside the review folder.
+OWNERS_NAME = "owners"
 READ_TRIES = 50
 _NOTES_NAME = re.compile(r"\.notes\.(\d+)\.json$")
 _SEND_NAME = re.compile(r"\.send\.(\d+)\.json$")
@@ -1148,6 +1150,9 @@ def changes_since(root, commit, show=(), skip=None):
             failure = f"(git diff failed: {_text(diff.stderr).strip()})"
             lines.append(failure)
     hidden = _inside(root, skip) if skip else None
+    if hidden:
+        # The session marks sit beside the review folder.
+        hidden = (hidden, f"{hidden[:-len(Path(skip).name) - 1]}{OWNERS_NAME}/")
     shown = {os.path.normcase(path) for path in show}
     if changed.returncode == 0:
         names = [name for name in _text(changed.stdout).split("\0") if name]
@@ -2156,7 +2161,7 @@ def mark_owner(directory, session, owns=True):
     unmarked."""
     if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
         return
-    path = Path(directory).parent / "owners" / session
+    path = Path(directory).parent / OWNERS_NAME / session
     with contextlib.suppress(OSError):
         if not owns:
             path.unlink(missing_ok=True)
