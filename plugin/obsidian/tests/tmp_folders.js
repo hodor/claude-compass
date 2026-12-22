@@ -1,7 +1,8 @@
 // The temporary folders of a node test process.
 //
 // Requiring this file gives the process a run folder under the Compass test
-// temp base (`.tmp-tests/` at the repository root, or `COMPASS_TEST_TMP`) and points TEMP,
+// temp base (`.compass-test-runs/<name>/` beside the repository, or
+// `COMPASS_TEST_TMP`) and points TEMP,
 // TMP and TMPDIR at it, so `os.tmpdir()` and every child process write there.
 // A process that inherits `COMPASS_TEST_RUN_TMP` makes its folder inside that
 // run folder instead. The folder is removed when the process exits, read-only
@@ -16,7 +17,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 // Bound here, so a test that stands in for `fs` functions changes nothing below.
-const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = fs;
+const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } = fs;
 
 const RUN_ENV = "COMPASS_TEST_RUN_TMP";
 
@@ -43,21 +44,27 @@ function removeTree(target) {
   return false;
 }
 
+// `.compass-test-runs/<name>` beside the outermost git work tree around `root`,
+// as `tmplib.project_temp` computes it.
+function projectTemp(root) {
+  let outermost = root;
+  for (let folder = path.dirname(root); folder !== path.dirname(folder) && folder !== os.homedir();
+    folder = path.dirname(folder)) {
+    if (existsSync(path.join(folder, ".git"))) outermost = folder;
+  }
+  return path.join(path.dirname(outermost), ".compass-test-runs", path.basename(outermost));
+}
+
 function createRunFolder() {
   const inherited = process.env[RUN_ENV];
   if (inherited && existsSync(inherited)) return mkdtempSync(path.join(inherited, "node-"));
-  const base = process.env.COMPASS_TEST_TMP || path.resolve(__dirname, "..", "..", "..", ".tmp-tests");
+  const base = process.env.COMPASS_TEST_TMP || projectTemp(path.resolve(__dirname, "..", "..", ".."));
   mkdirSync(base, { recursive: true });
-  const ignore = path.join(base, ".gitignore");
-  if (path.basename(base) === ".tmp-tests" && !existsSync(ignore)) writeFileSync(ignore, "*\n");
   return mkdtempSync(path.join(base, `run-${Math.floor(Date.now() / 1000)}-${process.pid}-`));
 }
 
 const runFolder = createRunFolder();
 for (const name of ["TEMP", "TMP", "TMPDIR", RUN_ENV]) process.env[name] = runFolder;
-// git, run from a run folder, finds no repository above the base.
-const ceilings = (process.env.GIT_CEILING_DIRECTORIES || "").split(path.delimiter).filter(Boolean);
-process.env.GIT_CEILING_DIRECTORIES = [...ceilings, path.dirname(runFolder)].join(path.delimiter);
 
 process.on("exit", () => {
   if (process.env.COMPASS_TEST_KEEP) return;

@@ -8,10 +8,11 @@ word. Here every failed removal clears the read-only bit of the path and runs
 again, and a folder a process still holds is tried a few times before the
 function returns False.
 
-A project keeps its temporary files in one folder of its own, `.tmp-tests/`,
-which `project_temp` makes and ignores in git. A walk up from a file in it
-ends there (`below_project_temp`), and `stop_git_at` ends git's walk the same
-way, so a scratch folder is part of no vault and no repository of the project.
+A project keeps its temporary files in one folder of its own,
+`project_temp`: `.compass-test-runs/<name>/` beside the project's outermost git
+work tree. It lies in no work tree and below none of the project's files, so
+git, the vault lookups and tools that read the memory files above their folder
+see nothing of the project from inside it.
 """
 
 import contextlib
@@ -25,35 +26,21 @@ from pathlib import Path
 
 ATTEMPTS = 5
 PAUSE_SECONDS = 0.2
-PROJECT_TEMP = ".tmp-tests"
-CEILING_ENV = "GIT_CEILING_DIRECTORIES"
+TEST_RUNS = ".compass-test-runs"
 
 
 def project_temp(root):
-    """The temp folder of the project at `root`, made if absent, with a
-    `.gitignore` that keeps all of it out of git."""
-    base = Path(root) / PROJECT_TEMP
-    base.mkdir(parents=True, exist_ok=True)
-    ignore = base / ".gitignore"
-    if not ignore.exists():
-        ignore.write_bytes(b"*\n")
-    return base
-
-
-def below_project_temp(folders):
-    """The folders of an upward walk that come before the project temp folder."""
-    for folder in folders:
-        if folder.name == PROJECT_TEMP:
-            return
-        yield folder
-
-
-def stop_git_at(folder, environment):
-    """Set `environment` so git, run below `folder`, finds no repository
-    above it."""
-    ceilings = [c for c in environment.get(CEILING_ENV, "").split(os.pathsep) if c]
-    if str(folder) not in ceilings:
-        environment[CEILING_ENV] = os.pathsep.join([*ceilings, str(folder)])
+    """The temp folder of the project at `root`. A worktree or repository
+    nested in another shares the folder of the outermost one; a repository at
+    the home folder or above counts for no project."""
+    outermost = Path(root).resolve()
+    home = Path.home().resolve()
+    for folder in outermost.parents:
+        if folder == home or folder.parent == folder:
+            break
+        if (folder / ".git").exists():
+            outermost = folder
+    return outermost.parent / TEST_RUNS / outermost.name
 
 
 def _make_writable(path):

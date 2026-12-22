@@ -10,8 +10,8 @@ or guts a vault document, an Edit that blanks a long vault passage. A
 denial is the JSON permission decision on stdout with exit 0 (the CLI never
 exits 2); the reason names the rule and the colder home for the text.
 
-Scratch areas stay open, so cleanup keeps working: `.compass/tmp/`,
-`.tmp-tests/`, agent worktrees under `.claude/worktrees/`, the session scratchpad and system
+Scratch areas stay open, so cleanup keeps working: `.compass/tmp/`, agent
+worktrees under `.claude/worktrees/`, `.compass-test-runs/` beside the project, the session scratchpad and system
 temp dirs, and Python bytecode caches.
 
 A document under review in Obsidian (a pending `compass review` request)
@@ -66,8 +66,7 @@ RULE = "nothing destroys information (the Data rule)"
 COLDER = (
     "Move it colder instead: `git mv` into .compass/archive/ or a Record "
     "section, or ask the human; scratch stays deletable (.compass/tmp/, "
-    ".tmp-tests/, "
-    ".claude/worktrees/, the session scratchpad)"
+    ".compass-test-runs/, .claude/worktrees/, the session scratchpad)"
 )
 
 
@@ -75,15 +74,11 @@ def _posix(path):
     return str(path).replace("\\", "/")
 
 
-_WORKTREE_ROOT = re.compile(r"/\.claude/worktrees/(?!.*/\.tmp-tests/)")
-
-
 def _is_scratch(raw, project_root):
-    """True when a path names a scratch area: deletable by design. A path
-    inside the project is judged by its place in it: `.compass/tmp/`,
-    `.tmp-tests/`, `.claude/worktrees/` and bytecode caches are scratch, and
-    so is all of a project that is itself a worktree. Outside the project the
-    system temp dirs (wherever TEMP points) and the session scratchpad are."""
+    """True when a path names a scratch area: deletable by design. Inside
+    the project that is `.compass/tmp/`, `.claude/worktrees/`, and bytecode
+    caches; outside it, `.compass-test-runs/`, the system temp dirs (wherever TEMP
+    points) and the session scratchpad."""
     text = _posix(raw).strip().strip("'\"")
     low = text.lower()
     if low.startswith("/tmp/") or low.startswith("/var/folders/"):
@@ -92,10 +87,7 @@ def _is_scratch(raw, project_root):
     try:
         resolved = (root / text).resolve()
         cand = _posix(resolved).lower()
-        top = root.resolve()
-        inside = resolved.is_relative_to(top)
-        if inside and not _WORKTREE_ROOT.search(_posix(top).lower() + "/"):
-            cand = "/" + _posix(resolved.relative_to(top.parent)).lower()
+        inside = resolved.is_relative_to(root.resolve())
     except (OSError, ValueError):
         cand, inside = low, True
     base = cand.rstrip("/").rsplit("/", 1)[-1]
@@ -105,7 +97,9 @@ def _is_scratch(raw, project_root):
         return True
     if "/.compass/tmp/" in cand or cand.endswith("/.compass/tmp"):
         return True
-    if "/.claude/worktrees/" in cand or f"/{tmplib.PROJECT_TEMP}/" in cand + "/":
+    if "/.claude/worktrees/" in cand:
+        return True
+    if not inside and f"/{tmplib.TEST_RUNS}/" in cand:
         return True
     if not inside and ("/appdata/local/temp/" in cand or "/temp/claude/" in cand or "/tmp/" in cand):
         return True

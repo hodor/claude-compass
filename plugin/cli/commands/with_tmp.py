@@ -1,9 +1,11 @@
-"""`compass with-tmp -- <command>` - run a command with a temp folder inside the project.
+"""`compass with-tmp -- <command>` - run a command with a temp folder of the project.
 
-The command runs with `TEMP`, `TMP` and `TMPDIR` set to a new run folder under
-`.tmp-tests/` at the project root, which is removed when the command ends. The
-project root is the nearest folder holding `.git`, else the folder of the
-vault, else the current folder. The exit code is the command's.
+The command runs with `TEMP`, `TMP` and `TMPDIR` set to a new run folder in the
+project temp folder, `.compass-test-runs/<name>/` beside the project, and the
+run folder is removed when the command ends. The project root is the nearest
+folder holding `.git`, else the folder of the vault, else the current folder.
+The exit code is the command's. `compass with-tmp --folder` prints the project
+temp folder, for a file that has to outlast one command.
 
 Every argument after the command name reaches the command unchanged. A batch
 file, which npm and npx are on Windows, runs through `cmd.exe` with each
@@ -20,12 +22,12 @@ import runtmp
 import tmplib
 import vaultlib
 
-SYNOPSIS = "usage: compass with-tmp -- <command> [args...]\n"
+SYNOPSIS = "usage: compass with-tmp -- <command> [args...] | --folder\n"
 NOT_STARTED = 127
 
 
 def project_root(start):
-    for folder in tmplib.below_project_temp([start, *start.parents]):
+    for folder in [start, *start.parents]:
         if folder.name != ".compass" and (folder / ".git").exists():
             return folder
     try:
@@ -65,6 +67,11 @@ def _wait(process):
 def run(args):
     if args[:1] in (["-h"], ["--help"]):
         sys.stdout.write(SYNOPSIS)
+        return 0
+    if args == ["--folder"]:
+        base = tmplib.project_temp(project_root(Path.cwd()))
+        base.mkdir(parents=True, exist_ok=True)
+        print(base)
         return 0
     command = args[1:] if args[:1] == ["--"] else args
     if not command:
