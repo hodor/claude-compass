@@ -39,6 +39,9 @@ Every path exits 0 and stays silent unless an update landed - SessionStart
 stdout enters model context, so the single "updated X -> Y" line reaches the
 session exactly when its tooling changed. Updates and failures append to
 `.compass/tmp/self-update.log`; no-op checks are not logged.
+
+The hook run (`--hook`) also adds the session's project to the machine's
+project list (`reviewprojects`), whether or not a check is due.
 """
 
 import datetime
@@ -887,6 +890,17 @@ def keep_edits(project_root, src):
     return kept
 
 
+def _add_project(vault_root):
+    """Add the project of `vault_root` to the machine's project list. It runs
+    after the update, so the modules it loads are the installed ones."""
+    try:
+        import reviewprojects
+
+        reviewprojects.add(vault_root)
+    except Exception as exc:  # session start must never depend on this
+        _log(vault_root, f"project-list {exc}")
+
+
 def run(args):
     if "--install-tree" in args:
         return install_tree(args)
@@ -917,4 +931,6 @@ def run(args):
     result = perform(vault_root, force=force)
     if result.get("notice"):
         sys.stdout.write(result["notice"] + "\n")
+    if "--hook" in args:
+        _add_project(vault_root)
     return 0
