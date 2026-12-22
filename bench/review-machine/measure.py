@@ -54,6 +54,8 @@ DRAW_SECONDS = 30
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 MACHINE_RECORD = "review-service.json"
 DRAWN = "!!(D && D.querySelector('.cn-mode') && F.CompassNotes)"
+LOADED_BYTES = ("performance.getEntriesByType('navigation').concat(performance.getEntriesByType('resource'))"
+                ".reduce(function (sum, entry) { return sum + entry.encodedBodySize; }, 0)")
 HOME_DRAWN = "document.readyState === 'complete' && !!document.querySelector('a[href*=\"/go/\"]')"
 FIGURES = re.compile(r"^```json\n(.*?)^```", re.M | re.S)
 
@@ -383,8 +385,7 @@ def measure_home(project, pid, env, rate, idle_seconds):
     begin = time.perf_counter()
     fetch(url)
     cold = (time.perf_counter() - begin) * 1000
-    figures = {"home_list_cold_ms": cold, "home_list_warm_ms": median_ms(lambda: fetch(url), WARM_ASKS),
-               "home_page_bytes": page_bytes(url)}
+    figures = {"home_list_cold_ms": cold, "home_list_warm_ms": median_ms(lambda: fetch(url), WARM_ASKS)}
     browser = open_browser()
     try:
         begin = time.perf_counter()
@@ -392,15 +393,17 @@ def measure_home(project, pid, env, rate, idle_seconds):
         if not is_drawn(browser, HOME_DRAWN, DRAW_SECONDS):
             raise SystemExit(f"the page for every project did not draw in {DRAW_SECONDS} s")
         figures["home_draw_s"] = time.perf_counter() - begin
+        figures["home_page_bytes"] = browser.eval(LOADED_BYTES)
         browser.link.call("Performance.enable")
 
-        def busy_seconds():
+        def read_metric(name):
             found = browser.link.call("Performance.getMetrics")["metrics"]
-            return next(m["value"] for m in found if m["name"] == "TaskDuration")
+            return next(m["value"] for m in found if m["name"] == name)
 
-        before, cycles = busy_seconds(), read_counters(pid)[1]
+        before, cycles = read_metric("TaskDuration"), read_counters(pid)[1]
         time.sleep(idle_seconds)
-        figures["home_tab_cpu_s"] = (busy_seconds() - before) * IDLE_SECONDS / idle_seconds
+        figures["home_tab_cpu_s"] = (read_metric("TaskDuration") - before) * IDLE_SECONDS / idle_seconds
+        figures["home_tab_heap_mb"] = read_metric("JSHeapUsedSize") / 1048576
         figures["home_open_service_cpu_s"] = (read_counters(pid)[1] - cycles) / rate * IDLE_SECONDS / idle_seconds
         previous = browser.eval("location.pathname")
         figures["home_click_ms"] = time_until_drawn(

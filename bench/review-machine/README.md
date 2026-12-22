@@ -54,4 +54,5 @@ change of what `reviewlib` writes calls for.
 - `COMPASS_HOME/review-service.json` holds the service's `pid`.
 - `compass review --all` prints the page's address, `/home/<token>`, or hands
   it to the browser. The page's rows link to `/go/` addresses.
-- `--home` times the list as a GET of the page's address.
+- `--home` times the list as a GET of the page's address and counts the bytes
+  the browser loaded to draw it.
