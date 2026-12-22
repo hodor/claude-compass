@@ -456,3 +456,27 @@ def test_the_session_start_hook_adds_its_project(machine, session):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_a_project_another_process_adds_during_a_slow_read_is_checked_in_full(machine, monkeypatch):
+    """Adversarial where: the check of entries another process wrote while
+    the folders were being checked reuses the first check's deadline, which
+    a slow folder has already spent, so a healthy local project added in
+    that time reads not reachable now."""
+    module = projects_module()
+    first, later = project(machine, "first"), project(machine, "later")
+    module.add(first / ".compass")
+    monkeypatch.setattr(module, "CHECK_SECONDS", 0.3)
+    real_update = module._update
+    reads = []
+
+    def update_while_another_process_adds(change, *args, **kwargs):
+        if not reads:
+            reads.append(1)
+            time.sleep(0.4)  # the first check spent its whole time
+            module.add(later / ".compass")
+        return real_update(change, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_update", update_while_another_process_adds)
+    found = entries(module)
+    assert entry_for(later, found)["state"] == PRESENT

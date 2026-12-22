@@ -159,7 +159,8 @@ def read():
             looks.setdefault(key_of(look.home), look)
     # Entries another process wrote while the folders were being checked.
     looks.update(_inspect({key: entry["path"] for key, entry in body["projects"].items()
-                           if key not in looks and key not in folders}, deadline))
+                           if key not in looks and key not in folders},
+                          time.monotonic() + CHECK_SECONDS))
     listed = []
     for key, entry in body["projects"].items():
         look = looks.get(key)
