@@ -126,3 +126,22 @@ def test_a_file_that_cannot_be_copied_is_named(tmp_path, folder, renders, monkey
     with pytest.raises(coldread.ColdReadError, match="shot.png"):
         coldread.render_picture(make_card("shot.png"), tmp_path / "out.png", folder)
     assert renders == []
+
+
+@pytest.mark.parametrize("markup", [
+    '<image href="shot.png"><set attributeName="href" to="swap.png"/></image>',
+    '<image href="shot.png"><animate attributeName="xlink:href" values="shot.png;swap.png"/></image>',
+    '<foreignObject><table background="swap.png"></table></foreignObject>',
+    '<foreignObject><body background="https://img.example.test/swap.png"></body></foreignObject>',
+], ids=["set", "animate", "table background", "body background"])
+def test_an_address_an_animation_or_a_background_attribute_loads_is_refused(tmp_path, folder, renders, markup):
+    card = {"picture": '<svg viewBox="0 0 4 4">%s</svg>' % markup}
+    with pytest.raises(coldread.ColdReadError, match="swap.png"):
+        coldread.render_picture(card, tmp_path / "out.png", folder)
+    assert renders == []
+
+
+def test_an_animation_of_a_position_or_a_fragment_address_renders(tmp_path, renders):
+    card = {"picture": '<svg viewBox="0 0 4 4"><rect><animate attributeName="x" values="0;2"/></rect>'
+                       '<use href="#a"><set attributeName="href" to="#b"/></use></svg>'}
+    assert coldread.render_picture(card, tmp_path / "out.png")

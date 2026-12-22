@@ -140,7 +140,11 @@ LOAD_ATTRIBUTES = {
     "use": ("href", "xlink:href"),
     "image": ("href", "xlink:href"),
     "feimage": ("href", "xlink:href"),
+    **{tag: ("background",) for tag in ("body", "table", "thead", "tbody",
+                                        "tfoot", "tr", "td", "th")},
 }
+# SVG elements that write another address into the element they animate.
+ANIMATION_TAGS = ("set", "animate")
 NOT_LOADING_TAGS = {"a"}
 LIST_ATTRIBUTES = {"srcset"}
 SRCSET_DESCRIPTOR = re.compile(r"[\d.]+[wx],?$")
@@ -603,6 +607,8 @@ class _PageParser(HTMLParser):
                     self._note_address(tag + " " + name, address)
         if tag == "base" and "href" in attrs:
             self.bases.append(attrs["href"])
+        if tag in ANIMATION_TAGS:
+            self._note_animation(tag, attrs)
         if "data-options" in attrs:
             self._note_options(attrs["data-options"])
         for name in CSS_ATTRIBUTES:
@@ -623,6 +629,17 @@ class _PageParser(HTMLParser):
             self.files.extend(inner.files)
             self.unresolved.update(inner.unresolved)
             self.path_texts.extend(inner.path_texts)
+
+    def _note_animation(self, tag, attrs):
+        """The addresses an animation of a `href` puts in place of the
+        first."""
+        if (attrs.get("attributename") or "").strip() not in ("href",
+                                                            "xlink:href"):
+            return
+        for name in ("from", "to"):
+            self._note_address(tag + " " + name, attrs.get(name, ""))
+        for address in attrs.get("values", "").split(";"):
+            self._note_address(tag + " values", address)
 
     def _note_options(self, listed):
         """The addresses of the picture and video options the review layer
