@@ -269,6 +269,8 @@ CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
+# Beside the review folder, so a line written to it wakes no watch of the reviews.
+LOG_NAME = "review-service.log"
 PORTS_NAME = "review-ports.json"
 # How long a start waits for its project's own port, which the closing
 # connections of the service before it can hold for a moment.
@@ -2332,21 +2334,23 @@ class Service:
             try:
                 restart()
             except Exception as error:  # noqa: BLE001
-                sys.stderr.write(f"compass review: the service could not restart on its new code ({error})\n")
+                self.log(f"the service could not restart on its new code ({error})")
             baseline, read = signature, stamp
             return False
 
-        def watch():
-            held = look()
-            while not self.halted.is_set():
-                changes = folders.wait(interval if held else None)
-                if folders.closed or self.halted.is_set():
-                    break
-                if held or is_code(changes):
-                    watch_folders()
-                    held = look()
+        held = None  # None until the first look
 
-        self.code_watch = threading.Thread(target=watch, daemon=True)
+        def take_code_changes():
+            nonlocal held
+            if held is not None:
+                changes = folders.wait(interval if held else None)
+                if folders.closed or self.halted.is_set() or not (held or is_code(changes)):
+                    return
+                watch_folders()
+            held = look()
+
+        self.code_watch = threading.Thread(target=dirwatch.keep_watching, args=(folders, take_code_changes, self.log),
+                                          daemon=True)
         self.code_watch.start()
 
     def respawn(self):
@@ -2465,17 +2469,31 @@ class Service:
 
     def watch_files(self, hub):
         """Sleep until watched files change and hand their names to the loop."""
-        while not hub.watch.closed:
-            changes = hub.watch.wait(None)
-            if not changes:
-                continue
-            limit = time.monotonic() + SETTLE_LIMIT_SECONDS
-            while time.monotonic() < limit:
-                more = hub.watch.wait(SETTLE_SECONDS)
-                if not more:
-                    break
-                changes += more
-            hub.loop.call(self.on_files, changes)
+        dirwatch.keep_watching(hub.watch, partial(self.take_changes, hub), self.log)
+
+    def take_changes(self, hub):
+        """Wait for the next changes and hand them to the loop as one."""
+        changes = hub.watch.wait(None)
+        if not changes:
+            return
+        limit = time.monotonic() + SETTLE_LIMIT_SECONDS
+        while time.monotonic() < limit:
+            more = hub.watch.wait(SETTLE_SECONDS)
+            if not more:
+                break
+            changes += more
+        hub.loop.call(self.on_files, changes)
+
+    def log(self, message):
+        """Write one line of the service's log to stderr and to
+        `<vault>/tmp/review-service.log`, which a service started with no output
+        keeps."""
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            sys.stderr.write(f"compass review: {message}\n")
+        path = reviewlib.review_dir(self.vault).parent / LOG_NAME
+        with contextlib.suppress(OSError, ValueError):
+            with open(path, "a", encoding="utf-8", errors="replace") as lines:
+                lines.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
 
     def on_request(self, connection, request):
         Handler(self, connection, request).handle()
