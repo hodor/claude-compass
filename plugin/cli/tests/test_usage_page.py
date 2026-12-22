@@ -148,6 +148,13 @@ def test_the_group_bar_is_cut_in_three_that_fill_it(world):
     assert sum(cut) == pytest.approx(100, abs=0.1)
 
 
+def test_every_part_row_gives_its_bar_the_same_room(world):
+    many_part_session(world)
+    _, page, _, _ = write_reading(world, reading_data(world))
+    columns = re.search(r"\.row\{[^}]*grid-template-columns:([^;]*);", page)
+    assert columns and "auto" not in columns.group(1)
+
+
 def test_there_is_one_bar_for_each_day(world):
     from tests.test_usage_tokens import api_call, say, shape, stamp, write_lines
 
@@ -193,6 +200,7 @@ def test_a_reading_with_no_price_draws_bars_by_tokens(world):
     listed = section(page, "parts")
     assert "estimated tokens" in listed
     assert max(widths(listed, "part")) > 0
+    assert "list price" not in section(page, "head")
     assert "No price for model" in page
 
 
@@ -292,6 +300,13 @@ def test_the_comparison_leads_with_both_readings_and_the_warnings(world):
     assert "Figures per 1,000 requests" in record.read_text(encoding="utf-8")
 
 
+def test_a_comparison_that_lists_no_part_still_speaks_of_cost(world):
+    result = compared(world)
+    result["parts_total"], result["parts"] = len(result["parts"]), []
+    _, page = usagepage.write(result, world["project"] / ".compass")
+    assert "change in cost" in section(page.read_text(encoding="utf-8"), "parts")
+
+
 def test_the_daily_range_of_each_reading_is_a_band(world):
     result = compared(world)
     _, page = usagepage.write(result, world["project"] / ".compass")
@@ -379,13 +394,29 @@ def test_a_service_that_does_not_start_is_not_reported_as_shown(shown, monkeypat
     assert last_line(out).startswith("page not shown: the review service did not start")
 
 
-def test_a_refusal_of_the_review_names_no_folder_of_the_machine(shown):
+def test_a_vault_that_does_not_ignore_tmp_still_shows_the_page(shown):
     plain_session(shown)
     (shown["vault"] / ".gitignore").write_bytes(b"")
     git(shown["vault"], "commit", "-aqm", "tmp not ignored")
     code, out, _ = invoke("tokens", "--page")
     assert code == 0
-    assert last_line(out).startswith("page not shown: ")
+    assert last_line(out).startswith("page: ")
+    assert len(shown["delivered"]) == 1
+
+
+def test_a_refusal_of_the_review_names_no_folder_and_closes_no_older_page(
+        shown, monkeypatch):
+    plain_session(shown)
+    invoke("tokens", "--page")
+
+    def refuse(document, label=None):
+        raise reviewlib.GitUnavailable("%s is not in a git repository" % label)
+
+    monkeypatch.setattr(reviewlib, "repo_of", refuse)
+    code, out, _ = invoke("tokens", "--page")
+    assert code == 0
+    assert last_line(out).startswith("page not shown: .compass")
+    assert not reviewlib.closed_path(shown["delivered"][0]).exists()
     assert str(shown["root"]) not in out
     assert str(shown["root"]).replace("\\", "/") not in out
 

@@ -27,10 +27,10 @@ python3 .claude/cli/compass usage tokens --days 7 --page
 
 Use `python` where `python3` is absent. Replace `7` with the days the person gave; with none, leave `--days 7` as it is. `--all-compass` reads every project on the machine that has a vault.
 
-Show the output as printed. The command opens the page itself: the page asks nothing, so wait for no answer. When the last line is `page not shown`, the terminal output is the whole answer.
+Show the output as printed. Wait for no answer on the page the command opens. When the last line is `page not shown`, give the terminal output as the whole answer.
 
 ## Then say
 
 At most three plain lines: the largest part under "Compass text" with its share, and that shares are estimates, the exact tokens and cost being the counted figures.
 
-Do not run the command again and do not open any other page.
+Run the command once. Open no other page.
