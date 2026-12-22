@@ -349,12 +349,125 @@ def test_a_reading_with_no_command_result_still_prints_the_measured_line(world):
 def test_the_json_reading_carries_the_method_the_result_counts_and_measured_tokens(world):
     measured_session(world)
     data = as_json(world)
-    assert data["method"] == 2
+    assert data["method"] == 3
     assert data["command_results"] == {"measured": 1, "estimated": 0}
     rows = {(r["group"], r["part"]): r for r in data["by_part"]}
     assert rows[(COMPASS, "command review")]["measured_tokens"] == pytest.approx(130)
     assert all(r["measured_tokens"] == 0 for key, r in rows.items()
                if key != (COMPASS, "command review"))
+
+
+# ----- general-purpose agents started under a Compass skill
+
+BOUND_LINE = ("General-purpose agents started under a Compass skill, link not "
+              "certain: %s of %s (upper bound), counted in everything else.")
+
+
+def blocks_say(msg, seconds, blocks, model=SONNET, inp=0, out=0, read=0,
+               write=0, extra=None):
+    record = {
+        "type": "assistant", "timestamp": stamp(seconds), "requestRef": "q1",
+        "requestId": "req-" + msg,
+        "message": {"id": msg, "model": model, "content": blocks,
+                    "usage": {"input_tokens": inp, "output_tokens": out,
+                              "cache_read_input_tokens": read,
+                              "cache_creation_input_tokens": write}}}
+    record.update(extra or {})
+    return record
+
+
+def started_session(world, skill="build", extra=None, model=SONNET):
+    """A session that loads `skill`, then starts a general-purpose agent whose
+    one request holds 1,000,000 tokens beside the session's own 1,000."""
+    write_lines(world["folder"] / "agents1.jsonl", [
+        shape("h1", 100), api_call("q1", "h1"),
+        blocks_say("m1", 90, [{"type": "tool_use", "id": "sk1", "name": "Skill",
+                               "input": {"skill": skill}}],
+                   model=model, out=100, write=400),
+        blocks_say("m2", 80, [{"type": "tool_use", "id": "tg", "name": "Agent",
+                               "input": {"subagent_type": "general-purpose",
+                                         "prompt": "go"}}],
+                   model=model, out=100, read=400, extra=extra)])
+    side = world["folder"] / "agents1" / "subagents"
+    write_lines(side / "agent-gp.jsonl", [
+        shape("h1", 100), api_call("q1", "h1"), typed(40, 70),
+        blocks_say("gp1", 60, [{"type": "text", "text": "t" * 10}],
+                   model=model, inp=100_000, out=300_000, write=600_000)])
+    (side / "agent-gp.meta.json").write_text(
+        json.dumps({"agentType": "general-purpose", "toolUseId": "tg"}),
+        encoding="utf-8")
+
+
+def bound_share(data):
+    bound = sum(r["cost_usd"] or 0.0 for r in data["by_part"]
+                if r["part"].endswith("(upper bound)"))
+    return bound / data["cost_usd"]
+
+
+def test_the_text_report_gives_the_cost_not_certain_under_the_group_line(world):
+    started_session(world)
+    data = as_json(world)
+    share = bound_share(data)
+    assert 0.9 < share < 1.0
+    _, out, _ = invoke("tokens")
+    lines = out.splitlines()
+    group = next(i for i, row in enumerate(lines) if row.startswith("Share of cost"))
+    assert lines[group + 1] == BOUND_LINE % ("{:.1f}%".format(share * 100), "cost")
+    assert lines[group + 2].startswith("Compass command output:")
+
+
+def test_a_reading_with_no_price_gives_the_share_of_tokens(world):
+    started_session(world, model=UNPRICED)
+    _, out, _ = invoke("tokens")
+    data = as_json(world)
+    bound = sum(r["tokens"]["total"] for r in data["by_part"]
+                if r["part"].endswith("(upper bound)"))
+    whole = sum(data["totals"][k] for k in
+                ("input", "output", "cache_read", "cache_write", "cache_write_1h"))
+    assert BOUND_LINE % ("{:.1f}%".format(bound / whole * 100), "tokens") \
+        in out.splitlines()
+
+
+def test_a_certain_link_adds_no_line_and_moves_its_cost_to_work_in_compass_agents(world):
+    started_session(world, extra={"attributionSkill": "compass:build"})
+    _, out, _ = invoke("tokens")
+    assert "link not certain" not in out
+    data = as_json(world)
+    names = {(r["group"], r["part"]) for r in data["by_part"]}
+    assert (AGENTS, "general-purpose agents started by skill build") in names
+    assert data["by_group"][AGENTS]["cost_share"] > 0.9
+    assert data["agent_links"] == {"agents": 1, "calls_found": 1, "exact": 1,
+                                   "upper_bound": 0, "unlinked": 0}
+
+
+def test_a_reading_with_no_general_purpose_agent_adds_no_line(world):
+    plain_session(world)
+    _, out, _ = invoke("tokens")
+    assert "link not certain" not in out
+    assert as_json(world)["agent_links"]["agents"] == 0
+
+
+def test_the_json_reading_carries_the_agent_link_counts(world):
+    started_session(world)
+    data = as_json(world)
+    assert data["agent_links"] == {"agents": 1, "calls_found": 1, "exact": 0,
+                                   "upper_bound": 1, "unlinked": 0}
+    assert data["method"] == 3
+
+
+def test_an_own_skill_started_under_gives_no_link_and_its_name_stays_out(world):
+    started_session(world, skill="my-notes")
+    _, text_out, _ = invoke("tokens")
+    _, json_out, _ = invoke("tokens", "--json")
+    assert "link not certain" not in text_out
+    for output in (text_out, json_out):
+        assert "my-notes" not in output
+        assert "general-purpose agents started" not in output
+    assert json.loads(json_out)["agent_links"]["unlinked"] == 1
+    denylist = privacy.Denylist(
+        patterns=(re.compile("my-notes"),), skipped=0)
+    for output in (text_out, json_out):
+        assert privacy.scan_text(output, denylist=denylist, own=()) == []
 
 
 # ----- models with no price
