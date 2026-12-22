@@ -776,7 +776,7 @@ def _listed_paths(request, compass_vault):
         for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
-                placed = Path(listed).resolve()
+                placed = _resolve(listed)
                 break
         found.append(placed)
     return found
@@ -936,18 +936,59 @@ def _text(data):
     return data.decode("utf-8", errors="replace")
 
 
+_ONCE = threading.local()
+
+
+@contextlib.contextmanager
+def resolved_once():
+    """A `with` block inside which this thread resolves each path, and asks git
+    for each folder's repository, once: for a command, during which no file
+    moves."""
+    held = getattr(_ONCE, "held", None)
+    _ONCE.held = ({}, {}) if held is None else held
+    try:
+        yield
+    finally:
+        _ONCE.held = held
+
+
+def forget_resolved():
+    """Drop what `resolved_once` holds, keeping the block open."""
+    held = getattr(_ONCE, "held", None)
+    if held is not None:
+        for table in held:
+            table.clear()
+
+
+def _resolve(path):
+    """`Path(path).resolve()`."""
+    held = getattr(_ONCE, "held", None)
+    if held is None:
+        return Path(path).resolve()
+    key = str(path)
+    found = held[0].get(key)
+    if found is None:
+        found = held[0][key] = Path(path).resolve()
+    return found
+
+
 def repo_of(document, label=None):
     """`(root, relative_path)` of `document` inside its git repository: the
     repository's top directory and the document's path from it, forward
     slashes. Raises `GitUnavailable` outside a repository or without git;
     `label` is how its message names the document."""
     document = Path(document)
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(document.parent), "rev-parse", "--show-toplevel", "--show-prefix"],
-            capture_output=True)
-    except OSError as exc:
-        raise GitUnavailable(f"git cannot be run ({exc})")
+    held = getattr(_ONCE, "held", None)
+    result = None if held is None else held[1].get(str(document.parent))
+    if result is None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(document.parent), "rev-parse", "--show-toplevel", "--show-prefix"],
+                capture_output=True)
+        except OSError as exc:
+            raise GitUnavailable(f"git cannot be run ({exc})")
+        if held is not None:
+            held[1][str(document.parent)] = result
     if result.returncode != 0:
         raise GitUnavailable(f"{label or document} is not in a git repository")
     lines = _text(result.stdout).splitlines()
@@ -964,20 +1005,18 @@ def committed_head(root, rel, label=None):
     reviewed as it is and the sha is only the baseline the review report
     diffs against. Raises `GitUnavailable` naming the problem otherwise,
     `label` being how it names the document."""
-    status = _git(root, "--literal-pathspecs", "status", "--porcelain", "-z",
-                  "--untracked-files=all", "--", rel)
+    status = _git(root, "--literal-pathspecs", "status", "--porcelain=v2", "--branch", "-z",
+                  "--ignored", "--untracked-files=all", "--", rel)
     if status.returncode != 0:
         raise GitUnavailable(f"git status failed: {_text(status.stderr).strip()}")
-    if status.stdout:
-        raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
-    tracked = _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", rel)
-    if tracked.returncode != 0:
-        ignored = _git(root, "check-ignore", "--quiet", "--", "./" + rel)
-        if ignored.returncode != 0:
+    # Header lines start "# " and an ignored path "! "; any other line is a change.
+    sha = ""
+    for entry in _text(status.stdout).split("\0"):
+        if entry.startswith("# branch.oid "):
+            sha = entry.rsplit(" ", 1)[1]
+        elif entry and not entry.startswith(("# ", "! ")):
             raise GitUnavailable(f"{label or rel} has uncommitted changes; commit first")
-    head = _git(root, "rev-parse", "--verify", "HEAD")
-    sha = _text(head.stdout).strip()
-    if head.returncode != 0 or not sha:
+    if sha in ("", "(initial)"):
         raise GitUnavailable("the repository has no commits yet; commit first")
     return sha
 
@@ -1074,7 +1113,10 @@ def _earlier_commits(compass_vault, documents):
     found = {}
     if not directory.is_dir():
         return found
-    for path in sorted(directory.glob("*.request.json"), key=_order):
+    unfound = set(range(len(documents)))
+    for path in sorted(directory.glob("*.request.json"), key=_order, reverse=True):
+        if not unfound:
+            break
         request = read_json(path)
         if (request is None or is_read_only(request) or not isinstance(request.get("commit"), str)
                 or not _SHA.fullmatch(request["commit"])):
@@ -1086,8 +1128,9 @@ def _earlier_commits(compass_vault, documents):
                 if listed is None:
                     continue
                 for i, document in enumerate(documents):
-                    if _same_path(Path(listed).resolve(), document):
+                    if i in unfound and _same_path(_resolve(listed), document):
                         found[i] = request["commit"]
+                        unfound.discard(i)
     return found
 
 
@@ -1482,7 +1525,7 @@ def _placed(request, compass_vault, only=None):
         for candidate in _pick_resolvers(surface):
             listed = candidate.resolve({**request, "file": name}, compass_vault)
             if listed is not None:
-                found.append(Path(listed).resolve())
+                found.append(_resolve(listed))
                 break
     return found
 
@@ -1507,6 +1550,9 @@ def open_answered(compass_vault, document, read_only=False):
     if not directory.is_dir():
         return found
     for path in sorted(directory.glob("*.request.json")):
+        # A closed review is passed over unread.
+        if closed_path(path).exists():
+            continue
         request = read_json(path)
         if (request is None or not is_revisable(request) or not is_answered(path, request)
                 or is_closed(path, request) or (read_only and not is_read_only(request))):
@@ -1536,8 +1582,10 @@ def _pending_entries(compass_vault):
         return []
     out = []
     for path in sorted(directory.glob("*.request.json")):
+        if closed_path(path).exists():
+            continue
         request = read_json(path)
-        if request is None or is_answered(path, request) or closed_path(path).exists():
+        if request is None or is_answered(path, request):
             continue
         out.append((path, request))
     return out

@@ -1212,6 +1212,13 @@ def run(args):
     if opts["editor"] is not None:
         return _editor(opts["editor"])
 
+    with reviewlib.resolved_once():
+        return _send(opts, given, reasons)
+
+
+def _send(opts, given, reasons):
+    """Write the review request for the files `given`, hand it to its surface
+    and, unless `--no-wait`, wait for the answer."""
     read_only = opts["read_only"]
     try:
         documents, surface, context, compass_vault, root, commit = _prepare(given, read_only)
@@ -1253,5 +1260,7 @@ def run(args):
     if read_only or not opts["wait"]:
         return 0
     rels = [entry["file"] for entry in request["files"]] if several else [request["file"]]
+    # Files may move while the human reads, so the wait resolves them afresh.
+    reviewlib.forget_resolved()
     return _wait(request, request_path, list(zip(rels, documents)), opts["timeout"], root, compass_vault,
                  _file_root(context), surface)

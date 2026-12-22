@@ -78,6 +78,7 @@ browser only when no live page of the project took it (`reviewserve.arrive`).
 
 import html
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -1763,9 +1764,17 @@ def _is_console_browser(browser):
     return name in CONSOLE_BROWSERS
 
 
+_STANDARD_GET = webbrowser.get
+
+
 def find_browser():
     """The browser `webbrowser.get()` finds, or None on a machine with none,
     such as a server or a container, or with only a text-mode browser."""
+    # Windows has its own handler for a web address, and `webbrowser.get()`
+    # spends about 0.1 s searching the PATH for named browsers before it
+    # answers with it.
+    if sys.platform == "win32" and webbrowser.get is _STANDARD_GET and not os.environ.get("BROWSER"):
+        return os.startfile
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
