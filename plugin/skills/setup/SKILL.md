@@ -249,11 +249,12 @@ Don't stub empty sections. They appear when content arrives. Then create empty `
 **Git.** `compass review` sends only committed documents and diffs the human's changes against the commit, so the project needs a repository with a commit. When `git rev-parse --is-inside-work-tree` fails, run `git init`. When the repository has no commit yet, commit the scaffolded vault locally, without asking and without pushing:
 
 ```bash
-git add -- .compass ':!.compass/tmp'
+git add -- .compass
+git reset -q -- .compass/tmp
 git commit -m "Scaffold the Compass vault"
 ```
 
-A vault that is a repository of its own (its folder holds a `.git`) is committed in that repository with `git -C .compass`. A repository that already has commits is left as it is. When the commit fails because git has no `user.name` or `user.email`, tell the human and go on: reviews then fall back to questions in the terminal until a commit exists.
+A vault that is a repository of its own (its folder holds a `.git`) is committed in that repository, with the same three commands run inside its folder: the path added is `.` and the path reset is `tmp`. A repository that already has commits is left as it is. When the commit fails because git has no `user.name` or `user.email`, tell the human and go on: reviews then fall back to questions in the terminal until a commit exists.
 
 ### 3B. Existing project - migrate
 
