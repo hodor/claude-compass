@@ -934,7 +934,8 @@ BAR_SCRIPT = r"""
     return null;
   }
   // A page that is about to reload asks for it here: the new copy loads in a frame nobody sees and
-  // takes the old one's place once it has loaded, so the stage never shows a blank frame.
+  // takes the old one's place once it has loaded, so the stage never shows a blank frame. The new
+  // frame stays where it was added: a frame moved in the document loads its page again.
   function swapFrame(old, source) {
     source.postMessage({ type: "compass-reload-ack" }, "*");
     if (old.swapping) return;
@@ -955,7 +956,7 @@ BAR_SCRIPT = r"""
       settled = true;
       clearTimeout(timer);
       next.removeAttribute("style");
-      old.parentNode.replaceChild(next, old);
+      old.remove();
       renderDeck();
     });
     next.setAttribute("src", old.getAttribute("src"));
