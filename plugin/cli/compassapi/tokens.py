@@ -111,6 +111,26 @@ of a request of the reading that could be split, those measured and those
 estimated by characters, each result once;
 a part row's `measured_tokens` are the tokens it holds from measured results.
 
+General-purpose agents. A subagent of Claude Code's own type `general-purpose`
+can be started by Compass or by anyone. Its `.meta.json` names the tool call
+that started it (`toolUseId`); the reader finds that call in the session's own
+file or in a sibling subagent file and gives the agent a link, the first of:
+(1) the call carries an `attributionSkill` that names a shipped skill (exact);
+(2) the call is made inside the session of a shipped agent or of the
+lesson-capture worker (exact, the agent); (3) the call is made inside a linked
+general-purpose agent, whose link it takes; (4) the last skill loaded in the
+calling session since its last compaction, through a `Skill` call, a typed
+command or a preload, is a shipped skill (an upper bound: the last skill may
+not be the one that started the agent); otherwise the agent is unlinked. A
+subagent file that holds a starting call is read before the file it started, so
+the files of a session are read in that order; a file whose call is never found
+is read last. Which sibling counts a response that two siblings repeat can
+change with this order, the totals cannot. The work of a linked agent, every
+item of its session that is not Compass text, takes the part of its link
+(`parts.link_label`). `agent_links` counts the agents that made a request in the
+reading: those whose starting call was found, and those linked exactly, linked
+by an upper bound or not at all.
+
 A request with no request-shape record in its session cannot be split: its
 system prompt and tools have no known size. Its tokens and cost belong to the
 part `UNSPLIT` of the group "everything else".
@@ -131,7 +151,7 @@ from commands import capture_worker
 from compassapi import parts
 
 # Raised by every change to how a reading counts or shares its tokens.
-METHOD = 2
+METHOD = 3
 
 MAIN = "main"
 SUBAGENT = "subagent"
@@ -174,6 +194,8 @@ _LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\-]*)[\s>]")
 _LISTED_NAME = re.compile(
     r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
 _SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
+# Tool calls that start a subagent.
+_AGENT_TOOLS = frozenset(("Agent", "Task"))
 _READ_TOOL = "Read"
 _LABEL_CACHE_LIMIT = 5000
 # Attachments that carry the person's or an agent's own material; every other
@@ -259,6 +281,10 @@ class Reading:
     all_compass: bool = False
     results_measured: int = 0
     results_estimated: int = 0
+    agents_read: int = 0
+    agents_called: int = 0
+    agents_exact: int = 0
+    agents_bound: int = 0
     _parts: Dict[Tuple[str, str], "_PartRow"] = field(
         default_factory=dict, repr=False)
     _carried: Dict[Tuple[str, str], int] = field(
@@ -299,6 +325,16 @@ class Reading:
         `estimated` by characters."""
         return {"measured": self.results_measured,
                 "estimated": self.results_estimated}
+
+    @property
+    def agent_links(self) -> Dict[str, int]:
+        """The general-purpose agents that made a request in the reading:
+        `agents` read, `calls_found` (their starting call was found), `exact`
+        and `upper_bound` links, and `unlinked` (the rest)."""
+        return {"agents": self.agents_read, "calls_found": self.agents_called,
+                "exact": self.agents_exact, "upper_bound": self.agents_bound,
+                "unlinked": self.agents_read - self.agents_exact
+                - self.agents_bound}
 
     def by_kind(self) -> Dict[str, Dict[str, Any]]:
         """Totals and cost per session kind that made a request."""
@@ -399,6 +435,7 @@ class Reading:
             "by_part": self.by_part,
             "by_day": self.by_day,
             "command_results": self.command_results,
+            "agent_links": self.agent_links,
             "unsplit_requests": self.unsplit_requests,
             "unpriced_models": list(self.unpriced_models),
             "skipped_lines": self.skipped_lines,
@@ -684,9 +721,11 @@ class _Context:
     added since the last counted request is new, the rest old; the request
     prefix (system prompt and tool definitions) is held apart."""
 
-    def __init__(self, agent: str, manifest: parts.Manifest) -> None:
+    def __init__(self, agent: str, manifest: parts.Manifest,
+                 link: Optional[parts.Link] = None) -> None:
         self.agent = agent
         self.manifest = manifest
+        self.link = link
         self.old: Dict[parts.Label, int] = {}
         self.new: Dict[parts.Label, int] = {}
         self.old_results: List[_Result] = []
@@ -705,7 +744,8 @@ class _Context:
             if len(self._labels) >= _LABEL_CACHE_LIMIT:
                 self._labels.clear()
             self._labels[key] = parts.label(
-                parts.Item(kind, name, 1, how, self.agent), self.manifest)
+                parts.Item(kind, name, 1, how, self.agent), self.manifest,
+                self.link)
         return self._labels[key]
 
     def add(self, kind: str, name: str, chars: int, how: str = "",
@@ -735,7 +775,7 @@ class _Context:
         """The characters of `items` summed by label."""
         found: Dict[parts.Label, int] = {}
         for item in items:
-            labelled = parts.label(item, self.manifest)
+            labelled = parts.label(item, self.manifest, self.link)
             if labelled is not None and item.chars > 0:
                 found[labelled] = found.get(labelled, 0) + item.chars
         return found
@@ -776,6 +816,26 @@ class _Context:
         self.foreign += 1
 
 
+@dataclass(frozen=True)
+class _Call:
+    """A call that starts a subagent: the `attributionSkill` of its record and
+    the last skill loaded in its session before it (None when absent)."""
+
+    attribution: Optional[str]
+    last_skill: Optional[str]
+
+
+@dataclass(frozen=True)
+class _Starter:
+    """A starting call with the session that made it: that session's agent type
+    ("" for a main session) and its link when it is a linked general-purpose
+    agent."""
+
+    call: _Call
+    agent: str
+    link: Optional[parts.Link]
+
+
 class _Scan:
     """One pass over a session file: its responses by id in file order, its
     `cost-state` runs (the last record of each distinct `startTime`), whether
@@ -783,14 +843,25 @@ class _Scan:
     at each response that is in the period and not in `skip`.
 
     `agent` is the agent type of a subagent file; a top-level file is the
-    lesson-capture worker or a main session."""
+    lesson-capture worker or a main session. `link` is the link of a
+    general-purpose agent: its work takes the part of the link. The file's
+    calls that start a subagent are kept in `agent_calls` by tool-use id, with
+    the last skill loaded in the session before each (a compaction forgets it).
+    `call_found` is set by the reader when the call that started the file was
+    found."""
 
     def __init__(self, path: Path, agent: str = "", subagent: bool = False,
                  manifest: Optional[parts.Manifest] = None,
                  cutoff: Optional[datetime] = None,
-                 skip: Container[str] = frozenset()) -> None:
+                 skip: Container[str] = frozenset(),
+                 link: Optional[parts.Link] = None) -> None:
         self.path = path
         self.subagent = subagent
+        self.link = link
+        self.call_found = False
+        self.agent_calls: Dict[str, _Call] = {}
+        self.last_skill: Optional[str] = None
+        self.attribution: Optional[str] = None
         self.is_capture = False if subagent else _starts_with_capture_prompt(path)
         self.agent = agent if subagent else (CAPTURE_WORKER if self.is_capture else "")
         self.responses: Dict[str, _Response] = {}
@@ -800,7 +871,7 @@ class _Scan:
         self.cutoff = cutoff
         self.skip = skip
         self.context = _Context(self.agent, manifest if manifest is not None
-                                else parts.load_manifest())
+                                else parts.load_manifest(), link)
         self.shapes: Dict[str, Dict[parts.Label, int]] = {}
         self.requests: Dict[str, str] = {}
         self.calls: Dict[str, Tuple[str, str]] = {}
@@ -867,6 +938,7 @@ class _Scan:
             if record.get("subtype") == "compact_boundary":
                 self.context.clear()
                 self.last_request = None
+                self.last_skill = None
         elif kind == "api-request-shape" and isinstance(record.get("shapeHash"), str):
             self.shapes[record["shapeHash"]] = self._prefix_of(record.get("shape"))
         elif kind == "api-request" and isinstance(record.get("id"), str) \
@@ -906,6 +978,8 @@ class _Scan:
         if key not in self.started:
             self.started.add(key)
             self.pending = None
+        attribution = record.get("attributionSkill")
+        self.attribution = attribution if isinstance(attribution, str) else None
         usage = _usage_of(message)
         if usage is not None:
             model = message.get("model")
@@ -977,6 +1051,10 @@ class _Scan:
         elif name == "Skill" and isinstance(given.get("skill"), str):
             self.skill_calls[identifier] = given["skill"]
             self.pending = (given["skill"], "skill_call")
+            self.last_skill = given["skill"]
+        elif name in _AGENT_TOOLS:
+            self.agent_calls.setdefault(
+                identifier, _Call(self.attribution, self.last_skill))
         self.calls[identifier] = (name, detail)
 
     def _user(self, record: Dict[str, Any]) -> None:
@@ -1021,9 +1099,11 @@ class _Scan:
             how = "preload" if self.subagent else "command"
             self.context.add("skill_body", tag.group(1), len(text), how)
             self.pending = (tag.group(1), how)
+            self.last_skill = tag.group(1)
         elif tag:
             self.context.add("other", "command", len(text))
             self.pending = (tag.group(1), "command")
+            self.last_skill = tag.group(1)
         elif meta and (text.lstrip().startswith(SKILL_BODY_START)
                        or (isinstance(source, str) and source in self.skill_calls)
                        or (self.pending and self.pending[1] == "skill_call")):
@@ -1159,14 +1239,38 @@ def _first_text(record: Dict[str, Any]) -> str:
     return ""
 
 
-def _agent_type(path: Path) -> str:
+def _agent_meta(path: Path) -> Tuple[str, Optional[str]]:
+    """The agent type of a subagent file and the id of the tool call that
+    started it, from its `.meta.json`: `UNKNOWN_AGENT` and None when the
+    record is missing or has neither."""
     meta = path.with_name(path.name[: -len(".jsonl")] + ".meta.json")
     try:
         data = json.loads(meta.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-        return UNKNOWN_AGENT
-    kind = data.get("agentType") if isinstance(data, dict) else None
-    return kind if isinstance(kind, str) and kind else UNKNOWN_AGENT
+        return UNKNOWN_AGENT, None
+    if not isinstance(data, dict):
+        return UNKNOWN_AGENT, None
+    kind = data.get("agentType")
+    started = data.get("toolUseId")
+    return (kind if isinstance(kind, str) and kind else UNKNOWN_AGENT,
+            started if isinstance(started, str) and started else None)
+
+
+def _link_of(starter: _Starter, manifest: parts.Manifest) -> Optional[parts.Link]:
+    """The link of the agent a call started, the first that applies: the
+    call's attribution to a shipped skill, a shipped agent or the capture
+    worker that made the call, the link of the general-purpose agent that made
+    it, or (an upper bound) the last skill loaded in the calling session when
+    it is a shipped one."""
+    call = starter.call
+    for found in (
+            parts.link_to("skill", call.attribution or "", True, manifest),
+            parts.link_to("agent", starter.agent, True, manifest),
+            starter.link,
+            parts.link_to("skill", call.last_skill or "", False, manifest)):
+        if found is not None:
+            return found
+    return None
 
 
 def _price(model: str, usage: Tuple[int, int, int, int, int]) -> Optional[float]:
@@ -1353,13 +1457,11 @@ def read_project(project: Union[str, Path], days: int = 7,
             top = _Scan(top_path, manifest=manifest, cutoff=cutoff, skip=claimed)
             kind = CAPTURE_WORKER if top.is_capture else MAIN
             _claim(reading, top, kind, None, cutoff, until, claimed, unpriced)
-            subagents = []
-            for side_path in side_paths:
-                agent = _agent_type(side_path)
-                side = _Scan(side_path, agent, True, manifest, cutoff, claimed)
-                _claim(reading, side, SUBAGENT, agent, cutoff, until, claimed,
-                       unpriced)
-                subagents.append(side)
+            starters: Dict[str, _Starter] = {}
+            _register(starters, top)
+            scans = _read_subagents(reading, side_paths, starters, manifest,
+                                    cutoff, until, claimed, unpriced)
+            subagents = [scans[path] for path in side_paths]
             responses = _family_responses(top, subagents)
             runs = sorted(top.cost_runs.values(),
                           key=lambda r: -1 if r.start_ms is None else r.start_ms)
@@ -1373,6 +1475,53 @@ def read_project(project: Union[str, Path], days: int = 7,
     reading.requests.sort(key=lambda r: r.timestamp)
     reading.unpriced_models = sorted(unpriced)
     return reading
+
+
+def _register(starters: Dict[str, _Starter], scan: _Scan) -> None:
+    """Record the calls of a scanned file that start a subagent, each under its
+    tool-use id; the first file to hold a call keeps it."""
+    for identifier, call in scan.agent_calls.items():
+        starters.setdefault(identifier, _Starter(call, scan.agent, scan.link))
+
+
+def _read_subagents(reading: Reading, paths: List[Path],
+                    starters: Dict[str, _Starter], manifest: parts.Manifest,
+                    cutoff: datetime, until: Optional[datetime],
+                    claimed: Set[str], unpriced: Set[str]) -> Dict[Path, _Scan]:
+    """Scan and count the subagent files of one session, each general-purpose
+    agent after the file that holds the call that started it: the agents of
+    other types first, in the order given, then each general-purpose agent whose
+    call is known, until none is left that can be linked. A file whose call is
+    never found is read last, unlinked. Returns the scans by path."""
+    metas = {path: _agent_meta(path) for path in paths}
+    scans: Dict[Path, _Scan] = {}
+
+    def read_one(path: Path, link: Optional[parts.Link], found: bool) -> None:
+        agent = metas[path][0]
+        side = _Scan(path, agent, True, manifest, cutoff, claimed, link)
+        side.call_found = found
+        _claim(reading, side, SUBAGENT, agent, cutoff, until, claimed, unpriced)
+        _register(starters, side)
+        scans[path] = side
+
+    waiting = []
+    for path in paths:
+        if metas[path][0] == parts.GENERAL_PURPOSE:
+            waiting.append(path)
+        else:
+            read_one(path, None, False)
+    progress = True
+    while waiting and progress:
+        progress = False
+        for path in list(waiting):
+            starter = starters.get(metas[path][1] or "")
+            if starter is not None:
+                waiting.remove(path)
+                read_one(path, _link_of(starter, manifest), True)
+                progress = True
+    for path in waiting:
+        read_one(path, None, False)
+    return scans
 
 
 def _fork_parent(responses: Dict[str, _Response],
@@ -1396,6 +1545,7 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
     reading.files += 1
     reading.skipped_lines += scan.skipped
     reading.unknown_records += scan.unknown
+    before = len(reading.requests)
     for key, response in scan.responses.items():
         if key in claimed:
             continue
@@ -1435,6 +1585,15 @@ def _claim(reading: Reading, scan: _Scan, kind: str, agent: Optional[str],
         reading.add_shares(request, shares, carried, measured)
     for response in scan.responses.values():
         response.context = None
+    if (scan.subagent and scan.agent == parts.GENERAL_PURPOSE
+            and len(reading.requests) > before):
+        reading.agents_read += 1
+        reading.agents_called += scan.call_found
+        if scan.link is not None:
+            if scan.link.exact:
+                reading.agents_exact += 1
+            else:
+                reading.agents_bound += 1
 
 
 def _unsplit_shares(request: Request) -> Dict[parts.Label, List[float]]:
