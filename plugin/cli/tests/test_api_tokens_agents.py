@@ -280,6 +280,41 @@ def test_a_skill_a_subagent_preloads_is_the_last_skill_of_that_subagent(world):
     assert_adds_up(reading)
 
 
+@pytest.mark.parametrize("builtin", ["model", "clear", "compact", "usage"])
+@pytest.mark.parametrize("meta", [False, True])
+def test_a_built_in_command_typed_after_a_skill_leaves_the_last_skill_as_it_was(
+        world, builtin, meta):
+    main_file(world, [
+        command_tag("compass:build", 96),
+        command_tag(builtin, 94, meta=meta),
+        say("m2", 80, [agent_use("tg")], out=5, write=20)])
+    gp_file(world, "a", "tg")
+    reading = read(world)
+    assert linked_parts(reading) == [(OTHER, UPPER_BUILD)]
+    assert_adds_up(reading)
+
+
+def test_a_built_in_command_alone_gives_no_link(world):
+    main_file(world, [
+        command_tag("model", 94),
+        say("m2", 80, [agent_use("tg")], out=5, write=20)])
+    gp_file(world, "a", "tg")
+    assert linked_parts(read(world)) == []
+
+
+def test_a_command_with_a_plugin_prefix_is_not_a_built_in_command(world):
+    main_file(world, [
+        command_tag("compass:build", 96),
+        command_tag("someplugin:model", 94),
+        say("m2", 80, [agent_use("tg")], out=5, write=20)])
+    gp_file(world, "a", "tg")
+    assert linked_parts(read(world)) == []
+
+
+def test_no_built_in_command_is_the_name_of_a_shipped_skill():
+    assert not tokens.BUILTIN_COMMANDS & set(parts.load_manifest()["skills"])
+
+
 def test_the_last_of_two_skills_is_the_one_that_links(world):
     main_file(world, [
         say("m1", 95, [skill_use("sk1", "build")], out=5, write=100),

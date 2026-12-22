@@ -194,6 +194,17 @@ _LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\-]*)[\s>]")
 _LISTED_NAME = re.compile(
     r"^- ([A-Za-z0-9_.\-]+(?::[A-Za-z0-9_.\-]+)*)(?::\s|\s|$)")
 _SHELL_TOOLS = frozenset(("Bash", "PowerShell"))
+# Commands built into Claude Code, typed as `/name` with no plugin prefix. They
+# act on the session and load no skill, so none of them is the last skill.
+BUILTIN_COMMANDS = frozenset((
+    "add-dir", "agents", "bashes", "bug", "clear", "compact", "config",
+    "context", "cost", "doctor", "effort", "exit", "export", "fast", "help",
+    "hooks", "ide", "init", "install-github-app", "login", "logout", "mcp",
+    "memory", "model", "output-style", "permissions", "plugin", "plugins",
+    "pr-comments", "privacy-settings", "quit", "release-notes", "rename",
+    "resume", "rewind", "status", "statusline", "tasks", "terminal-setup",
+    "theme", "todos", "upgrade", "usage", "vim",
+))
 # Tool calls that start a subagent.
 _AGENT_TOOLS = frozenset(("Agent", "Task"))
 _READ_TOOL = "Read"
@@ -1093,17 +1104,24 @@ class _Scan:
         else:
             self.context.add("other", "tool result", size)
 
+    def _loaded_skill(self, name: str) -> None:
+        """Remember `name`, a typed command or a preload, as the last skill
+        loaded; a built-in command of Claude Code starts no work and leaves the
+        last skill as it was."""
+        if name.lower().lstrip("/") not in BUILTIN_COMMANDS:
+            self.last_skill = name
+
     def _text(self, text: str, meta: bool, source: Any) -> None:
         tag = _COMMAND_NAME.search(text)
         if tag and meta:
             how = "preload" if self.subagent else "command"
             self.context.add("skill_body", tag.group(1), len(text), how)
             self.pending = (tag.group(1), how)
-            self.last_skill = tag.group(1)
+            self._loaded_skill(tag.group(1))
         elif tag:
             self.context.add("other", "command", len(text))
             self.pending = (tag.group(1), "command")
-            self.last_skill = tag.group(1)
+            self._loaded_skill(tag.group(1))
         elif meta and (text.lstrip().startswith(SKILL_BODY_START)
                        or (isinstance(source, str) and source in self.skill_calls)
                        or (self.pending and self.pending[1] == "skill_call")):
