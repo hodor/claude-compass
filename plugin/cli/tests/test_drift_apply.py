@@ -251,10 +251,10 @@ class ShiftRewriteTests(unittest.TestCase):
         ]
         self.assertEqual(lines_of(read_bytes(repo, DOC)), expected + [""])
 
-    def test_research_and_handoff_documents_are_rewritten_like_any_other(self):
-        """Adversarial where: documents of `type: research` or `handoff`
-        are treated as read-only history and left stale, or only the first
-        document of the run is rewritten."""
+    def test_research_and_handoff_documents_are_left_as_written(self):
+        """Adversarial where: documents of `type: research` or `handoff` are
+        records of their date and are rewritten like living documents, or the
+        record rule stops the rewrite of the spec beside them."""
         repo = new_repo(self)
         write(repo, "src/a.py", source("A"))
         docs = {}
@@ -269,7 +269,8 @@ class ShiftRewriteTests(unittest.TestCase):
         run_drift(repo, "--apply")
         for rel, lines in docs.items():
             with self.subTest(rel):
-                want = lines[:-1] + ["Cites `src/a.py:6` here."]
+                cited = "5" if "/spec/" not in rel else "6"
+                want = lines[:-1] + [f"Cites `src/a.py:{cited}` here."]
                 self.assertEqual(lines_of(read_bytes(repo, rel)), want + [""])
 
     def test_a_run_without_apply_rewrites_nothing(self):
