@@ -256,8 +256,9 @@ class Streams(ServeProject):
             time.sleep(0.2)
         self.assertLessEqual(threading.active_count(), gone, "threads of vanished clients are still there after 15 s")
         reviewlib.closed_path(self.request_path(self.rid)).write_bytes(b"")
-        time.sleep(3)
-        time.sleep(1)
+        deadline = time.monotonic() + 15
+        while threading.active_count() > base and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertLessEqual(threading.active_count(), base, "threads are left after every stream ended")
 
     def test_stop_returns_while_streams_are_open(self):

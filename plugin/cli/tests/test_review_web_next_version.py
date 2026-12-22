@@ -38,11 +38,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewlib  # noqa: E402
+from tests.test_review import ids_ahead  # noqa: E402
 from tests.test_review_web import WebProject, serve_module, web_module  # noqa: E402
 
 PREPARING = "Compass is preparing the next version"
 READY = "Next version is ready"
-STAMP_SECONDS = 1.1  # a request id's stamp has a one second resolution
 
 
 def top_line(page):
@@ -56,6 +56,8 @@ def attribute(attributes, name):
 
 
 class NextVersion(WebProject):
+    successors = 0
+
     def asked_for_changes(self, *docs):
         """A web review of `docs` whose first document holds `changes` and is
         closed with no successor; the others are approved."""
@@ -73,9 +75,11 @@ class NextVersion(WebProject):
         return top_line(page)
 
     def successor(self, *docs, title=None):
-        time.sleep(STAMP_SECONDS)
+        """A request later than the review and than every successor before it."""
+        self.successors += 1
         args = list(map(str, docs)) + (["--title", title] if title else [])
-        return self.send(*args)
+        with ids_ahead(self.successors):
+            return self.send(*args)
 
 
 class Preparing(NextVersion):

@@ -71,7 +71,7 @@ from tests.test_review_notes import (  # noqa: E402
 from tests.test_review_per_document_verdict import SPEC1  # noqa: E402
 
 CASES_PATH = Path(__file__).resolve().parent / "fixtures" / "notes_merge" / "cases.json"
-CASES = json.loads(CASES_PATH.read_text(encoding="utf-8")) if CASES_PATH.exists() else None
+CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 TORN_TEXT = '{"id": "x", "index": 0, "notes": [{"id": "n1", "ki'
 HELD_SECONDS = 0.5
 JOIN_SECONDS = 15
@@ -135,7 +135,6 @@ class PageProject(NotesProject):
         self.assertEqual(self.leftovers(), [])
 
 
-@unittest.skipUnless(CASES is not None, f"{CASES_PATH} is not on this branch yet")
 class SharedMergeCases(PageProject):
     def test_every_shared_case_gives_the_notes_file_its_after(self):
         """Adversarial where: the Python port of the add-on's merge differs from
