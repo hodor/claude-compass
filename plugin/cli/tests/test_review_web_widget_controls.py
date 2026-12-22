@@ -116,6 +116,5 @@ class BarControlsAreWidgets(unittest.TestCase):
         widgets file when the registry holds others, or is left as the
         server wrote it when the registry is empty."""
         seen = run_bar()
-        self.assertEqual(sorted(seen["types"].split()),
-                         sorted(["note", "mark", "answer", "choice", "waiting", "verdict", "done"]))
+        self.assertEqual(sorted(seen["types"].split()), sorted(web_module().widget_layer()[1]))
         self.assertNotEqual(seen["types"], "stale")

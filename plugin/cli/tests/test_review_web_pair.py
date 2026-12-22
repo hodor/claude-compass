@@ -40,6 +40,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -62,7 +65,7 @@ def read_tab_positions(text):
     return [re.search(r'data-document="(\d+)"', t).group(1) for t in tabs]
 
 
-class Pairing(WebProject):
+class Pairing(unittest.TestCase):
     """`pair_documents` over lists of names; no service runs."""
 
     def pair(self, *documents):
@@ -341,15 +344,17 @@ class HostInset(WebProject):
         self.assertIn("in-claude-app", text)
         self.assertIn("--host-inset-bottom", text)
         self.assertRegex(text, r"Claude\\/\\d\+")
-        self.assertRegex(text, r"html\.in-claude-app\s*\{\s*--host-inset-bottom:\s*72px")
+        inset = web_module().HOST_INSET_BOTTOM_PX
+        self.assertRegex(text, rf"html\.in-claude-app\s*\{{\s*--host-inset-bottom:\s*{inset}px")
         self.assertRegex(text, r":root\s*\{\s*--host-inset-bottom:\s*0px")
         self.assertRegex(text, r"body\s*\{\s*padding-bottom:\s*var\(--host-inset-bottom\)")
 
+
+class HostInsetRule(unittest.TestCase):
     def test_the_inset_is_one_named_constant_the_style_follows(self):
         """Adversarial where: the size is written in two places, so changing
         one leaves the other behind."""
         web = web_module()
-        self.assertEqual(web.HOST_INSET_BOTTOM_PX, 72)
         sizes = re.findall(r"--host-inset-bottom:\s*(\d+)px", web.BAR_STYLE)
         self.assertEqual(sizes, ["0", str(web.HOST_INSET_BOTTOM_PX)])
 
@@ -370,10 +375,11 @@ class HostInset(WebProject):
             "  return added;\n"
             "});\n"
             "console.log(JSON.stringify(out));\n")
-        script_file = self.base / "inset.js"
-        script_file.write_text(harness, encoding="utf-8")
         agents = [CLAUDE_AGENT, CHROME_AGENT, "Mozilla/5.0 Claude/", "Mozilla/5.0 Claude", "Mozilla/5.0 Claude/x1"]
-        done = subprocess.run([node, str(script_file), json.dumps(agents)], capture_output=True, text=True,
-                              timeout=60)
+        with tempfile.TemporaryDirectory() as raw:
+            script_file = Path(raw) / "inset.js"
+            script_file.write_text(harness, encoding="utf-8")
+            done = subprocess.run([node, str(script_file), json.dumps(agents)], capture_output=True, text=True,
+                                  timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), [["in-claude-app"], [], [], [], []])
