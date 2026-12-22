@@ -963,9 +963,8 @@ BAR_SCRIPT = r"""
     looking = true;
     setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
   }
-  // A page whose `live` request is up hears of every change, so it asks on no timer.
   function pollAgain() {
-    if (scope.compassLive) return;
+    if (pushed()) return;
     lookAfter(pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
@@ -1026,7 +1025,9 @@ BAR_SCRIPT = r"""
   }
   // After an answer Compass usually starts work at once, so the bar looks again within a second
   // and then at the first interval.
+  // A service that pushes tells of that work itself.
   function watchSoon() {
+    if (pushed()) return;
     pollDelay = 3000;
     pollGeneration += 1;
     lookAfter(1000);
@@ -1035,6 +1036,11 @@ BAR_SCRIPT = r"""
     if (/^\/r\/[^\/]+\/[^\/]+$/.test(next)) location.href = next;
   }
   var waitingList = document.querySelector(".waiting-on-you");
+  // A bar that carries the mark of its review (`data-at`) hears of every change from its `live`
+  // request, so it looks on no timer.
+  function pushed() {
+    return Boolean(waitingList && waitingList.getAttribute && waitingList.getAttribute("data-at"));
+  }
   // The list of other reviews waiting on the human and the tab title's count come from each new
   // copy of the bar.
   function showWaiting(text) {
@@ -1517,11 +1523,11 @@ FOLLOW_SCRIPT = r"""
       }
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
     }).catch(function () {
+      if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
       setTimeout(again, retry);
       retry = Math.min(retry * 2, 30000);
     });
   }
-  scope.compassLive = true;
   live();
 })();
 """.replace("__WAITING_WORDS__", WAITING_WORDS).replace("__WAITING_LINK__", WAITING_LINK)

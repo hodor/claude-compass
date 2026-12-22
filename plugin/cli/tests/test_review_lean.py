@@ -357,6 +357,7 @@ function element(tag) {
   };
 }
 const list = element("nav");
+if (cfg.pushed) list.setAttribute("data-at", "0123456789abcdef");
 const done = { disabled: true, addEventListener() {}, getAttribute() { return null; } };
 global.location = { pathname: "/r/abc/tok", reload() {} };
 global.window = global;
@@ -395,8 +396,8 @@ new Function(cfg.script)();
 
 @unittest.skipUnless(NODE, "node is needed to run the page scripts")
 class HiddenBar(unittest.TestCase):
-    def run_bar(self, steps, hidden=False):
-        config = {"script": web.BAR_SCRIPT, "steps": steps, "hidden": hidden}
+    def run_bar(self, steps, hidden=False, pushed=False):
+        config = {"script": web.BAR_SCRIPT, "steps": steps, "hidden": hidden, "pushed": pushed}
         done = subprocess.run([NODE, "-e", BAR_HARNESS], input=json.dumps(config), capture_output=True, text=True,
                               encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -414,6 +415,12 @@ class HiddenBar(unittest.TestCase):
         self.assertEqual(told["fetches"], quiet["fetches"])
         self.assertEqual(told["scheduled"], 0)
         self.assertEqual(back["scheduled"], 1)
+
+    def test_a_bar_the_service_pushes_to_schedules_no_look_until_it_is_told_of_a_change(self):
+        quiet, told, after = self.run_bar([{"run": 6}, {"changed": True}, {"run": 6}], pushed=True)
+        self.assertEqual((quiet["fetches"], quiet["scheduled"]), (1, 0))
+        self.assertEqual(told["scheduled"], 1)
+        self.assertEqual((after["fetches"], after["scheduled"]), (2, 0))
 
     def test_the_waiting_list_and_the_tab_title_follow_the_difference_with_no_read(self):
         add = {"reset": False, "add": [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]], "remove": []}
