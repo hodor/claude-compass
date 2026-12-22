@@ -6,6 +6,7 @@ const path = require("node:path");
 const COMPASS_REVIEW = path.join(__dirname, "..", "compass-review");
 const character = require(path.join(COMPASS_REVIEW, "character.js"));
 const notes = require(path.join(COMPASS_REVIEW, "notes.js"));
+const machine = require(path.join(COMPASS_REVIEW, "machine.js"));
 
 const kit = (() => {
   const source = fs.readFileSync(path.join(__dirname, "test_notes.js"), "utf8");
@@ -23,7 +24,7 @@ function layerWith(hostFlags) {
   const host = Object.assign(kit.makeHost(), hostFlags);
   const clock = kit.makeClock(Date.UTC(2026, 11, 19, 12, 0, 0), 1000);
   const page = { slides: [{ id: "s1", title: "Budget", number: 1, cards: [] }] };
-  const layer = notes.mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character });
+  const layer = notes.mount({ doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character, machine });
   const words = () => kit.descendants(doc.body).filter((e) => e.classList.contains("cn-character-message"))[0];
   return { layer, host, words };
 }

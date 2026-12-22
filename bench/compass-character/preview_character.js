@@ -2,9 +2,10 @@
 // list (plugin/obsidian/compass-review/machine.js). The figure is Pixel Buddy: a round blue buddy
 // with its eyes and mouth on its head and a Map App disc on its belly whose arrow turns.
 //
-// This file is written by bench/compass-character/export_character.py --out; the code around the
-// ART statement is bench/compass-character/preview_character.js. The pixels in ART come from the
-// looks of bench/compass-character/draw.py (`STATE_LOOKS`).
+// This file is written by bench/compass-character/export_character.py: the code around the ART
+// statement is bench/compass-character/preview_character.js and the pixels in ART come from the
+// looks of bench/compass-character/draw.py (`STATE_LOOKS`). The words of each look are held by
+// plugin/obsidian/compass-review/machine.js; the page hands them over through `words`.
 //
 // A look is a list of steps, each a pose, a heading of the arrow in degrees and a time in
 // milliseconds. A state's look loops. An event's look plays once, holds its last step and then
@@ -17,17 +18,20 @@
 // With the reader's reduced-motion setting on, a state holds still on its first step and an event
 // shows its held reaction.
 //
-//   create({ doc, root, look, onChange, words, timer }) -> { el, setState(id), playEvent(id),
+//   create({ doc, root, look, onChange, words, timer }) -> { el, setState(id), playEvent(id, settle),
 //                                                          say(text), dismiss(), dispose() }
 //     draws one element of class "cn-character" into `root`. It carries data-look, the id of the
 //     look shown, and holds the figure (class "cn-character-art", role "img", named by the look)
-//     and the message (class "cn-character-message", role "status", aria-live "polite"). `look`
-//     is a state id; any other value starts in the rest state. setState(id) shows a state's look
-//     and ignores an id that is not a state. playEvent(id) plays an event's look once and returns
-//     true, then settles into the state it leads to; a second event cancels the first settle; an
-//     id that is not an event returns false and changes nothing. `words(id)` gives the line to
-//     say for a look, or nothing. `timer` is { set(fn, ms), clear(id) }; it defaults to the
-//     window's timers. A click, Enter, Space or Escape on the message hides it.
+//     and the message (class "cn-character-message", role "status", aria-live "polite"). The
+//     figure carries a title attribute (and an svg title element) holding the id of the look
+//     shown, so hovering it names the state or event. `look` is a state id; any other value
+//     starts in the rest state. setState(id) shows a state's look and ignores an id that is not
+//     a state. playEvent(id, settle) plays an event's look once and returns true, then settles
+//     into the state it leads to, or into the state look `settle` names when it is given; a
+//     second event cancels the first settle; an id that is not an event returns false and
+//     changes nothing. `words(id)` gives the line to say for a look, or nothing. `timer` is
+//     { set(fn, ms), clear(id) }; it defaults to the window's timers. A click, Enter, Space or
+//     Escape on the message hides it.
 //   place({ view, size, avoid }) -> { x, y, w, h, overlap }
 //     the spot of a box `size` inside `view` ({ x, y, w, h }, x and y 0 when absent) that
 //     covers the least area of the rects in `avoid`. A spot that only touches a rect is free.
@@ -51,7 +55,7 @@
     ".cn-character{position:fixed;right:12px;bottom:12px;width:max-content;max-width:calc(100vw - 24px);display:flex;flex-direction:column;align-items:flex-end;gap:6px;pointer-events:none;font:13px/1.4 var(--font-interface,system-ui,sans-serif)}",
     ".cn-character[data-side=left]{align-items:flex-start}",
     ".cn-character [hidden]{display:none !important}",
-    ".cn-character-art{display:block;flex:none;width:64px;height:64px}",
+    ".cn-character-art{display:block;flex:none;width:64px;height:64px;pointer-events:auto}",
     ".cn-character-message{box-sizing:border-box;max-width:15rem;padding:6px 10px;color:var(--cn-fg,#f1f4f8);background:var(--cn-bg2,#1b212a);border:1px solid var(--cn-line,#46546a);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.35);cursor:pointer;pointer-events:auto;animation:cn-character-pop .25s ease-out}",
     ".cn-character-message:focus-visible{outline:2px solid var(--cn-accent,#82c4ff);outline-offset:2px}",
     "@keyframes cn-character-pop{from{transform:translateY(4px);opacity:0}to{transform:none;opacity:1}}",
@@ -221,7 +225,11 @@
         role: "img",
         "aria-label": `Compass character, ${data.name}`,
         focusable: "false",
+        title: id,
       });
+      const hover = svg("title");
+      hover.textContent = id;
+      picture.appendChild(hover);
       const body = svg("g", { stroke: "none" });
       const layer = (key) => {
         for (const poseId of new Set(steps.map((step) => step[0]))) {
@@ -305,12 +313,12 @@
       sayLook(id);
     }
 
-    function playEvent(id) {
+    function playEvent(id, settleInto) {
       if (!EVENTS.includes(id)) return false;
       cancel();
       draw(id);
       sayLook(id);
-      const settle = ART.looks[id].settle;
+      const settle = STATES.includes(settleInto) ? settleInto : ART.looks[id].settle;
       waiting = clock.set(() => {
         waiting = null;
         draw(settle);

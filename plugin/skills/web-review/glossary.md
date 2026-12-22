@@ -22,7 +22,7 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 
 - **working band (working_band)** - looks: a light that runs along the top of the page while Compass works, and stops when Compass is done; say: the light along the top of the page
 - **card_enter** - looks: each card slides in and fades up when he moves to it; say: the card sliding in
-- **character** - looks: the small Compass drawing, a compass needle in a round face, shown in three looks, working, done and waiting; say: the Compass drawing
+- **character** - looks: the small round blue buddy with a compass disc on its belly, in a corner of a review page, showing the look and the words of the state the review is in; hovering over it shows the id of its look, such as state_send_working; say: the Compass drawing. The deck pictures (`anim.character`) draw it in three looks, working, done and waiting
 - **flow_steps** - looks: boxes joined by arrows that light up one after another and stay lit; say: the steps lighting up
 - **before_after** - looks: two small pictures side by side with the words Before and After, the second one fading in after the first; say: the before and after pictures
 - **bars_grow** - looks: bars that grow from the left to their length, each with its number at the end; say: the growing bars
@@ -30,11 +30,11 @@ The plain name holds no underscore, no `--` and no `/compass:`. A project's own 
 
 ## Compass figure looks
 
-- **character working** - looks: the needle turns a full circle; say: Compass is working
-- **character done** - looks: the needle points up, the face smiles and a small spark twinkles; say: Compass is done
-- **character waiting** - looks: the needle swings, the brows lift and an exclamation mark blinks; say: Compass is waiting for you
-- **character state look** - looks: the same round blue buddy with its own face, hands, disc rim colour and top corner mark for each state of a review, such as sending, saved, stopped or reconnecting, moving in a loop while the state lasts; say: the buddy's look for that state
-- **character event animation** - looks: a short move of the buddy that plays once when something happens, such as a send failing or a tab taking over, and then gives way to the look of the state that follows; say: the buddy's reaction to that event
+- **character working** - looks: in a deck picture, the needle turns a full circle; say: Compass is working
+- **character done** - looks: in a deck picture, the needle points up, the face smiles and a small spark twinkles; say: Compass is done
+- **character waiting** - looks: in a deck picture, the needle swings, the brows lift and an exclamation mark blinks; say: Compass is waiting for you
+- **character state look** - looks: the same round blue buddy with its own face, hands, disc rim colour and top corner mark for each state of a review, such as sending, saved, stopped or reconnecting, moving in a loop while the state lasts, with the state's own words beside it; say: the buddy's look for that state
+- **character event animation** - looks: a short move of the buddy that plays once when something happens, such as a send failing or a tab taking over, and then gives way to the look of the state that follows, with the event's own words beside it; say: the buddy's reaction to that event
 - **shared look pair** - looks: two states or events shown side by side with a question whether they should use one look; say: two looks that may be the same
 
 ## Review bar controls

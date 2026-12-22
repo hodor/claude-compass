@@ -18,7 +18,7 @@ Details the web-review skill points to.
 
 - The four last functions return one standalone `<svg>` with an id, `role="img"`, an `aria-label` and its own `<style>`, so a card takes it as its picture and `compass deck check` accepts it (3 or more drawn shapes, labels of at most 3 words). Give each a different set of inputs on one page; the id comes from the inputs.
 - Each one shows its finished state from the first moment under `prefers-reduced-motion`: steps lit, both sides of the change shown, bars full, every piece in a column, each with its counter. A label that is empty, over 3 words or holds a control character raises ValueError; the pieces and numbers are checked the same way.
-- The band and the character come from the files the review layer ships (`plugin/obsidian/compass-review/notes.js` and `character.js`), so a page and the layer move the same way.
+- The band comes from the file the review layer ships (`plugin/obsidian/compass-review/notes.js`) and the character's three looks from `plugin/cli/compassapi/character_looks.json`, which the character exporter writes from the same drawing as the layer's character, so a page and the layer move the same way.
 
 Example: a page head with the band, a card that slides in and the done character.
 
