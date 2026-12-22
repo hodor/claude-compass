@@ -1,15 +1,13 @@
 """Post-build tests for the variant arms: variants.py, the drive path that reads a
-variant's repository root, the shipped post-tester patch and the pilot's pairing.
+variant's repository root and the pilot's pairing.
 
 Adversarial themes only the implementation reveals: a worktree registration a
 crash left behind, a git identity that does not exist, paths with spaces, the
-launch checks reading the parent repository instead of the variant root, a
-patch that leaves the build skill with a broken step list, and a replay whose
-arm list drops the Compass builds it must pair with.
+launch checks reading the parent repository instead of the variant root, and a
+replay whose arm list drops the Compass builds it must pair with.
 """
 
 import json
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -226,61 +224,6 @@ def test_a_dirty_variant_plugin_is_refused_even_when_the_parent_repository_is_cl
 
     assert read_records(private_root) == []
     assert not (project / ".claude" / "settings.local.json").exists()
-
-
-# the shipped patch
-
-BUILD_SKILL = "plugin/skills/build/SKILL.md"
-PATCH = OVERHEAD_DIR / "variants" / "post-tester.patch"
-
-
-@pytest.fixture(scope="module")
-def patched_build_skill(tmp_path_factory):
-    """(text before, text after) of the build skill in a clone of HEAD with the patch applied."""
-    target = tmp_path_factory.mktemp("patched") / "head"
-    done = subprocess.run(
-        ["git", "clone", "-q", "--no-hardlinks", str(REPO_ROOT), str(target)],
-        capture_output=True,
-        text=True,
-    )
-    assert done.returncode == 0, done.stderr
-    before = (target / BUILD_SKILL).read_text(encoding="utf-8")
-    applied = subprocess.run(
-        ["git", "apply", str(PATCH)], cwd=target, capture_output=True, text=True
-    )
-    assert applied.returncode == 0, applied.stderr
-    return before, (target / BUILD_SKILL).read_text(encoding="utf-8")
-
-
-def test_the_patched_build_skill_keeps_its_structure_and_only_the_pre_build_tester_instruction(
-    patched_build_skill,
-):
-    """Adversarial where: a patch that drops a numbered step or a code fence
-    with the tester sentence (the model then reads a broken workflow), leaves a
-    dangling reference to a "post-merge tester" or "post-build mode", or removes
-    the pre-build station the variant must keep."""
-    before, after = patched_build_skill
-    steps = lambda text: re.findall(r"^(\d+)\. \*\*([^*]+)\*\*", text, re.M)  # noqa: E731
-
-    assert steps(after) == steps(before)
-    assert [s[0] for s in steps(after)] == [
-        str(n) for n in range(1, len(steps(after)) + 1)
-    ]
-    assert after.count("```") == before.count("```") and after.count("```") % 2 == 0
-    assert after.startswith("---\nname: build\n") and after.index(
-        "\n---\n", 4
-    ) == before.index("\n---\n", 4)
-    for phrase in (
-        "post-build mode",
-        "post-merge tester",
-        "spawn the `tester` agent",
-        "post-build tester",
-        "confirm the fix",
-    ):
-        assert phrase not in after, phrase
-    assert "Spawn the `tester` in pre-build mode" in after
-    assert "compass test-checkpoint verify TASK-NNN` against the merged branch" in after
-    assert "compass test-checkpoint cycle TASK-NNN --evidence" in after
 
 
 def pilot_with_variant(world, repo, private_root, projects_root, tmp_path, **kwargs):

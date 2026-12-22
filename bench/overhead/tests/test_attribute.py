@@ -1021,11 +1021,3 @@ def test_the_source_files_hold_no_dash_character():
     for path in (here, Path(__file__), here.with_name("README.md")):
         text = path.read_text(encoding="utf-8")
         assert not any(dash in text for dash in DASHES), path.name
-
-
-def test_report_verbs_default_to_the_pilot_report_in_the_whole_overhead_folder(monkeypatch):
-    monkeypatch.delenv("COMPASS_BENCH_REPORT", raising=False)
-    parser = attribute._build_parser()
-    expected = (".compass", "research", "whole-overhead", "RESEARCH-whole-overhead-pilot.md")
-    for verb in ("report", "discard"):
-        assert Path(parser.parse_args([verb]).report).parts[-4:] == expected

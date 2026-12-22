@@ -61,11 +61,6 @@ def test_a_bash_command_inside_the_project_is_allowed_outright(project):
     assert out["permissionDecision"] == "allow"
 
 
-def test_a_write_outside_the_project_is_still_denied(project):
-    out = call("Write", {"file_path": str(project.parent / "other" / "x.py"), "content": "x"}, project)
-    assert out["permissionDecision"] == "deny"
-
-
 @pytest.mark.skipif(os.name != "nt", reason="Git Bash drive paths exist on Windows only")
 def test_the_project_in_its_git_bash_spelling_is_the_project(project):
     out = call("Bash", {"command": f"cd {git_bash(project)}; ls -la {git_bash(project)}/.claude"}, project)

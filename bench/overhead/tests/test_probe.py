@@ -2798,8 +2798,7 @@ def test_handoff_arm_writes_a_handoff_from_the_history_then_asks_from_it_alone(
     writer, answerer = fake_reply.calls()
     assert "--resume" in writer["argv"]
     assert writer["argv"][writer["argv"].index("--tools") + 1] == ""
-    for heading in ("## Start Here", "## Session Summary", "## Context for Resuming"):
-        assert heading in writer["stdin"]
+    assert probe._handoff_template(handoff_repo).rstrip() in writer["stdin"]
     assert "## Recent Changes" in writer["stdin"]
     assert EDITED_PATH in writer["stdin"]
     assert OPEN_TASK in writer["stdin"]
@@ -2824,14 +2823,23 @@ def test_handoff_arm_with_no_commit_at_the_boundary_starts_no_session(
     assert fake_reply.calls() == []
 
 
-def test_handoff_template_is_the_skills_step_six_fence():
+def test_handoff_template_is_the_skills_step_six_fence(tmp_path):
     """Adversarial where: the template is read from the wrong fence (the step 2 bash
-    commands or the resume report) or loses its frontmatter."""
-    template = probe._handoff_template(Path(__file__).resolve().parents[3])
-    assert template.lstrip().startswith("---")
-    assert "## Context for Resuming" in template
-    assert "compass session-state" not in template
-    assert "situational" not in template.lower()
+    commands or the resume report) or loses its frontmatter or its indentation is kept."""
+    skill = tmp_path / "plugin" / "skills" / "handoff" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "# Handoff\n\n"
+        "2. **Gather state.**\n\n"
+        "   ```bash\n   STEP-TWO-COMMAND\n   ```\n\n"
+        + probe.HANDOFF_STEP + " Fill the template.\n\n"
+        "   ```markdown\n   ---\n   kind: handoff\n   ---\n   # STEP-SIX-TEMPLATE\n\n   - item\n   ```\n\n"
+        "7. **Resume.**\n\n"
+        "   ```markdown\n   RESUME-REPORT\n   ```\n",
+        encoding="utf-8",
+    )
+    template = probe._handoff_template(tmp_path)
+    assert template == "---\nkind: handoff\n---\n# STEP-SIX-TEMPLATE\n\n- item\n"
 
 
 def test_a_resumed_session_counts_its_own_turn_not_the_history_it_resumed(point, repo, private_root, fake_reply):

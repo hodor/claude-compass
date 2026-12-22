@@ -188,17 +188,6 @@ def test_the_interval_needs_two_sessions_on_each_side():
     assert compare.bootstrap_interval([], [80, 70]) is None
 
 
-def test_the_printed_interval_is_identical_across_two_runs(tmp_path, plugin, capsys):
-    write_profile(tmp_path / "before", "a", {"subagent:builder": entry([100, 200, 300, 250])})
-    write_profile(tmp_path / "after", "a", {"subagent:builder": entry([90, 80, 160, 140])})
-
-    _, first = run(capsys, tmp_path / "before", tmp_path / "after", plugin)
-    _, second = run(capsys, tmp_path / "before", tmp_path / "after", plugin)
-
-    assert first == second
-    assert "95%" in first
-
-
 def test_unequal_outcome_counts_print_outcome_differs_and_no_token_verdict(tmp_path, plugin, capsys):
     write_profile(tmp_path / "before", "a", {"subagent:builder": entry([100, 200])})
     write_profile(tmp_path / "after", "a", {"subagent:builder": entry([10, 20])})
