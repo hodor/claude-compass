@@ -413,6 +413,217 @@
     return [facts.open_notes ? "stopped" : "done", null];
   }
 
+  const WAITING_STATES = {
+    stopped: ["send", "stopped"], session_gone: ["agent", "session_gone"],
+    handed_off: ["send", "handed_off"], unheard: ["send", "saved_unheard"],
+  };
+
+  // What a page says of a status that waits on the human (stopped,
+  // session_gone, handed_off or unheard), or null for any other. The same
+  // words as `status_words` in plugin/cli/reviewlib.py.
+  function statusWords(status, m = MACHINE) {
+    const key = status && Object.prototype.hasOwnProperty.call(WAITING_STATES, status.state)
+      ? WAITING_STATES[status.state] : null;
+    if (!key) return null;
+    if (status.state === "handed_off") return `Waiting for your answer in ${String(status.title || "").replace(/\.+$/, "")}.`;
+    const words = m.states.find((s) => s.part === key[0] && s.id === key[1]).message;
+    return status.last ? `${words} Last words: ${status.last}` : words;
+  }
+
+  const LAST_WORDS_CHARS = 240;
+
+  // What a page is told of Compass on the review at `requestPath`, gathered
+  // from the files of the review folder and the turn records beside it: the
+  // judged status object, or null where the status file says it all. `now` is in
+  // seconds. `io` reads the files, with paths separated by "/": read(path) and
+  // list(folder) (the file paths) reject for what is not there, mtime(path)
+  // gives milliseconds or null, alive(pid) tells whether a process runs.
+  // `review_facts` and `judge_status` in plugin/cli/reviewlib.py read the same.
+  async function readShown(io, requestPath, now, m = MACHINE) {
+    const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+    const json = async (path) => {
+      try {
+        const value = JSON.parse(await io.read(path));
+        return isObject(value) ? value : null;
+      } catch (e) {
+        return null;
+      }
+    };
+    const namesIn = async (folder) => {
+      try {
+        return (await io.list(folder)).map((path) => path.slice(path.lastIndexOf("/") + 1));
+      } catch (e) {
+        return [];
+      }
+    };
+    const request = await json(requestPath);
+    if (!request || request.read_only) return null;
+    const dir = requestPath.slice(0, requestPath.lastIndexOf("/"));
+    const suffix = ".request.json";
+    const id = requestPath.slice(dir.length + 1, -suffix.length);
+    const at = (name) => `${dir}/${name}`;
+    const names = await namesIn(dir);
+    const held = new Set(names);
+    const listed = (req) => (Array.isArray(req.files) ? req.files.map((f) => f.file) : [req.file]);
+    const files = listed(request);
+
+    const numbered = (kind) => names
+      .filter((n) => n.startsWith(`${id}.${kind}.`))
+      .map((name) => ({ name, rest: /^(\d+(?:\.\d+)?)\.json$/.exec(name.slice(id.length + kind.length + 2)) }))
+      .filter((e) => e.rest)
+      .map((e) => ({ name: e.name, order: e.rest[1].split(".").map(Number) }))
+      .sort((a, b) => a.order[0] - b.order[0] || (a.order[1] || 0) - (b.order[1] || 0));
+    const taken = (name) => name.replace(/\.json$/, ".taken");
+    const mtime = async (name) => {
+      const time = await io.mtime(at(name));
+      return typeof time === "number" ? time / 1000 : null;
+    };
+    const stamped = async (body, name) => {
+      const stamp = body && typeof body.at === "string" && /(Z|[+-]\d\d:?\d\d)$/.test(body.at) ? Date.parse(body.at) : NaN;
+      return Number.isNaN(stamp) ? mtime(name) : stamp / 1000;
+    };
+    const newest = (times) => {
+      const known = times.filter((t) => typeof t === "number");
+      return known.length ? Math.max(...known) : null;
+    };
+
+    const sends = numbered("send");
+    const takenSends = sends.filter((s) => held.has(taken(s.name)));
+    const answers = [];
+    if (held.has(`${id}.verdict.json`)) answers.push({ name: `${id}.verdict.json`, kind: "whole" });
+    for (const e of numbered("verdict")) answers.push({ name: e.name, kind: "partial" });
+    for (const e of numbered("revision")) answers.push({ name: e.name, kind: "revision", index: e.order[0] });
+    for (const a of answers) a.body = await json(at(a.name));
+    const words = new Map();
+    for (const a of answers.filter((x) => x.body)) {
+      const entries = Array.isArray(a.body.files) ? a.body.files : [];
+      if (a.kind === "whole") files.forEach((f, i) => words.set(i, (entries[i] || {}).verdict || a.body.verdict));
+      else if (a.kind === "revision") words.set(a.index, (entries[0] || {}).verdict || a.body.verdict);
+      else for (const entry of entries) if (!words.has(entry.index)) words.set(entry.index, entry.verdict || a.body.verdict);
+    }
+    if (!sends.length && !answers.length) return null;
+
+    const notes = [];
+    for (const e of numbered("notes")) notes.push({ name: e.name, body: await json(at(e.name)) });
+    let status = null;
+    let statusName = null;
+    for (const file of [...notes, { name: `${id}.progress.json`, body: null }]) {
+      const body = file.body || (file.name.endsWith(".progress.json") && held.has(file.name) ? { status: await json(at(file.name)) } : null);
+      const found = body && isObject(body.status) ? body.status : null;
+      if (found && (found.state === "working" || found.state === "done")) {
+        status = found;
+        statusName = file.name;
+        break;
+      }
+    }
+
+    // A newer review that lists one of these documents has taken this one over.
+    const stamp = id.slice(0, 15);
+    const others = [];
+    for (const name of names) {
+      if (!name.endsWith(suffix) || name === `${id}${suffix}`) continue;
+      const other = await json(at(name));
+      if (other) others.push({ id: name.slice(0, -suffix.length), request: other });
+    }
+    const mine = new Set(files);
+    if (others.some((o) => o.id.slice(0, 15) > stamp && listed(o.request).some((f) => mine.has(f)))) return null;
+
+    const ownerOf = async (reviewId, req) => {
+      let session = "";
+      try {
+        session = (await io.read(at(`${reviewId}.owner`))).trim();
+      } catch (e) {
+        session = "";
+      }
+      return session || (typeof req.session === "string" ? req.session : "");
+    };
+    const session = await ownerOf(id, request);
+    const verdict = answers.length ? ([...words.values()].includes("changes") ? "changes" : "approved") : null;
+    const answeredAt = newest(await Promise.all(answers.map((a) => stamped(a.body, a.name))));
+
+    // The newest review the same session asked for after the answer that still waits on the human.
+    let handoff = null;
+    if (verdict === "changes" && session && answeredAt !== null) {
+      for (const other of others.filter((o) => o.id.slice(0, 15) >= stamp).sort((a, b) => (a.id < b.id ? 1 : -1))) {
+        const written = await mtime(`${other.id}${suffix}`);
+        if (written === null || written < answeredAt || other.request.read_only) continue;
+        if ((await ownerOf(other.id, other.request)) !== session) continue;
+        if (held.has(`${other.id}.closed`) || held.has(`${other.id}.verdict.json`)) continue;
+        const count = listed(other.request).length;
+        const covered = new Set();
+        for (const name of names.filter((n) => n.startsWith(`${other.id}.verdict.`) && n.endsWith(".json"))) {
+          const body = await json(at(name));
+          for (const entry of (body && body.files) || []) covered.add(entry.index);
+        }
+        if (covered.size >= count) continue;
+        const title = typeof other.request.title === "string" && other.request.title.trim()
+          ? other.request.title : listed(other.request)[0].split("/").pop();
+        handoff = { id: other.id, title: title.split(/\s+/).filter(Boolean).join(" ") };
+        break;
+      }
+    }
+
+    let turn = null;
+    let last = "";
+    if (/^[A-Za-z0-9_-]{1,100}$/.test(session)) {
+      const body = await json(`${dir.slice(0, dir.lastIndexOf("/"))}/turns/${session}.json`);
+      if (body && typeof body.at === "number") {
+        const running = body.state === "running" || (body.state === "woken" && now - body.at < m.wake_grace_seconds);
+        const gone = body.state === "closed" || (Number.isInteger(body.pid) && body.pid > 0 && !io.alive(body.pid));
+        turn = { running, at: body.at, gone, ended_at: typeof body.ended_at === "number" ? body.ended_at : null };
+        if (typeof body.last === "string") last = body.last.split(/\s+/).filter(Boolean).join(" ").slice(0, LAST_WORDS_CHARS);
+      }
+    }
+
+    let statusFacts = null;
+    if (status) {
+      statusFacts = { state: status.state, at: await stamped(status, statusName), after_send: status.after_send,
+        after_answers: status.after_answers };
+    }
+    const settledMark = await json(at(`${id}.settled`));
+    const open = (n) => {
+      if (!isObject(n) || n.resolved || n.deleted || !Array.isArray(n.messages)) return false;
+      const lastMessage = n.messages[n.messages.length - 1];
+      if (!isObject(lastMessage)) return false;
+      return lastMessage.author === "human" || Date.parse(n.confidence_at) > Date.parse(lastMessage.at);
+    };
+    const takenAnswers = answers.filter((a) => held.has(taken(a.name)));
+    const sendNumber = (list) => (list.length ? Math.max(...list.map((s) => s.order[0])) : 0);
+    const facts = {
+      now,
+      status: statusFacts,
+      newest_send: sendNumber(sends),
+      taken_send: sendNumber(takenSends),
+      answers: answers.length,
+      taken_answers: takenAnswers.length,
+      verdict,
+      answered_at: answeredAt,
+      send_taken_at: newest(await Promise.all(takenSends.map((s) => mtime(taken(s.name))))),
+      answer_taken_at: newest(await Promise.all(takenAnswers.map((a) => mtime(taken(a.name))))),
+      open_notes: notes.some((f) => f.body && Array.isArray(f.body.notes) && f.body.notes.some(open)),
+      followed: false,
+      settled: false,
+      handoff: !!handoff,
+      waiter: names.some((n) => n.startsWith(`${id}.waiter.`) && /^\d+$/.test(n.slice(id.length + 8)) &&
+        io.alive(Number(n.slice(id.length + 8)))),
+      turn,
+    };
+    facts.settled = !!settledMark && Number.isInteger(settledMark.send) && settledMark.send >= facts.taken_send &&
+      Number.isInteger(settledMark.answers) && settledMark.answers >= facts.taken_answers;
+    const state = judgeFacts(facts, m)[0];
+    if (state === null) return null;
+    const working = !!status && status.state === "working";
+    const text = status && typeof status.text === "string" ? status.text.trim() : "";
+    const shown = { state, text, step: working ? status.step : null, of: working ? status.of : null,
+      after_send: facts.newest_send, after_answers: facts.answers, judged: true };
+    if (state === "stopped" || state === "session_gone" || state === "handed_off") shown.last = text || last;
+    if (state === "handed_off") {
+      shown.waiting_on = handoff.id;
+      shown.title = handoff.title;
+    }
+    return shown;
+  }
+
   const keyOf = (s) => `${s.part}.${s.id}`;
 
   function problems(m) {
@@ -511,5 +722,6 @@
   }
 
   const found = problems(MACHINE);
-  return { MACHINE, problems, shown, can, judgeFacts, error: found.length ? found.join("; ") : null };
+  return { MACHINE, problems, shown, can, judgeFacts, statusWords, readShown,
+    error: found.length ? found.join("; ") : null };
 });

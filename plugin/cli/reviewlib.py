@@ -2131,7 +2131,7 @@ def handoff_of(request_path, request, answered_at):
     session = owner_of(request_path, request)
     if not session or answered_at is None:
         return None
-    others = sorted(_beside(Path(request_path).parent, "", ".request.json"), reverse=True)
+    others = sorted(Path(request_path).parent.glob("*.request.json"), reverse=True)
     stamp = Path(request_path).name[:STAMP]
     for other_path in others:
         if other_path.name[:STAMP] < stamp:
@@ -2146,7 +2146,10 @@ def handoff_of(request_path, request, answered_at):
         other = read_json(other_path)
         if other is None or is_read_only(other) or owner_of(other_path, other) != session:
             continue
-        if _lifecycle(other_path, other, None, True) not in WAITING_LIFECYCLES + ("part_answered",):
+        with listed_by(other_path.parent, lambda prefix, suffix: (
+                path.name for path in other_path.parent.glob(glob.escape(prefix) + "*" + suffix))):
+            lifecycle = _lifecycle(other_path, other, None, True)
+        if lifecycle not in WAITING_LIFECYCLES + ("part_answered",):
             continue
         review_id = other_path.name[: -len(".request.json")]
         return review_id, review_title(other, review_id)
@@ -2312,12 +2315,32 @@ def judge_status(request_path, request=None, now=None, held=None):
     if state is None:
         return (held[1] if held else None), again
     shown = {"state": state, "text": extra["text"], "step": extra["step"], "of": extra["of"],
-             "after_send": facts["newest_send"], "after_answers": facts["answers"]}
+             "after_send": facts["newest_send"], "after_answers": facts["answers"], "judged": True}
     if state in ("stopped", "session_gone", "handed_off"):
         shown["last"] = extra["text"] or extra["last"]
     if state == "handed_off":
         shown["waiting_on"], shown["title"] = extra["handoff"]
     return shown, again
+
+
+# The table state whose message words each judged state that waits on the human.
+_WAITING_STATES = {"stopped": ("send", "stopped"), "session_gone": ("agent", "session_gone"),
+                   "handed_off": ("send", "handed_off"), "unheard": ("send", "saved_unheard")}
+
+
+def status_words(shown, machine=None):
+    """What a page says of a `shown` status that waits on the human (`stopped`,
+    `session_gone`, `handed_off` or `unheard`), or None for any other.
+    `statusWords` in `machine.js` words it the same way."""
+    key = _WAITING_STATES.get(shown.get("state") if shown else None)
+    if key is None:
+        return None
+    if key == ("send", "handed_off"):
+        return f"Waiting for your answer in {str(shown.get('title') or '').rstrip('.')}."
+    machine = machine or load_machine()
+    words = next(s["message"] for s in machine["states"] if (s["part"], s["id"]) == key)
+    last = shown.get("last")
+    return f"{words} Last words: {last}" if last else words
 
 
 def shown_status(request_path, request=None, now=None, held=None):

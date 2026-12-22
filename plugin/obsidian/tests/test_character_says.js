@@ -131,16 +131,49 @@ describe("the line on the review layer", () => {
     assert.equal(layer().line(), WORDS.state_lifecycle_open);
   });
 
-  it("says the working event's words when Compass starts, keeps them on a repeat, and replaces them with the done words", () => {
-    /** Adversarial where: the layer closes the working line in the same step that draws it, or
-     *  the done state shows the working line. */
+  it("says Compass's progress text while it works, a newer text in its place, and the done words after", () => {
+    /** Adversarial where: the generic working line hides what Compass wrote, a newer text is
+     *  never said because the state did not change, or the done state keeps a working line. */
     const { layer: l, line } = layer();
     l.receive({ type: "status", status: WORKING });
-    assert.equal(line(), WORDS.event_send_agent_working);
+    assert.equal(line(), "Compass is working: Revising the plan");
     l.receive({ type: "status", status: WORKING });
-    assert.equal(line(), WORDS.event_send_agent_working, "a second working status keeps the line");
+    assert.equal(line(), "Compass is working: Revising the plan", "a second working status keeps the line");
+    l.receive({ type: "status", status: { ...WORKING, text: "Building the page" } });
+    assert.equal(line(), "Compass is working: Building the page");
     l.receive({ type: "status", status: DONE });
-    assert.ok(line() && line() !== WORDS.event_send_agent_working, `done shows its own words, got ${line()}`);
+    assert.ok(line() && !line().startsWith("Compass is working"), `done shows its own words, got ${line()}`);
+  });
+
+  it("says the working event's words when Compass starts and wrote nothing", () => {
+    /** Adversarial where: an empty text leaves "Compass is working: " with nothing after it. */
+    const { layer: l, line } = layer();
+    l.receive({ type: "status", status: { ...WORKING, text: "" } });
+    assert.equal(line(), WORDS.event_send_agent_working);
+  });
+
+  it("says that Compass stopped, with its last words, in place of the working line", () => {
+    /** Adversarial where: a stopped status is dropped as unknown and the working line stays, or
+     *  the generic stopped line hides the words Compass left. */
+    const { layer: l, line } = layer();
+    l.receive({ type: "status", status: WORKING });
+    l.receive({ type: "status", status: { state: "stopped", text: "Waiting for the seeds", last: "Waiting for the seeds",
+      judged: true, after_send: 0, after_answers: 1 } });
+    assert.equal(line(), "Compass stopped. Last words: Waiting for the seeds");
+  });
+
+  it("says how to wake a session that is gone", () => {
+    /** Adversarial where: a gone session reads like a stopped turn and names no next step. */
+    const { layer: l, line } = layer();
+    l.receive({ type: "status", status: { state: "session_gone", last: "", judged: true, after_send: 0 } });
+    assert.match(line(), /Open Claude Code here and send any message\./);
+  });
+
+  it("says which review it waits on", () => {
+    /** Adversarial where: the hand off reads as stopped or names no review. */
+    const { layer: l, line } = layer();
+    l.receive({ type: "status", status: { state: "handed_off", title: "The planting plan", judged: true, after_send: 0 } });
+    assert.equal(line(), "Waiting for your answer in The planting plan.");
   });
 
   it("returns to the open review's words when the status is cleared", () => {

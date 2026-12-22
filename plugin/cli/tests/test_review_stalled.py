@@ -13,10 +13,12 @@ a wake that repeats, and a hook that blocks or speaks where it has nothing to do
 """
 
 import contextlib
+import html
 import io
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -32,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reviewlib  # noqa: E402
 from commands import turn  # noqa: E402
 from tests.test_review_notes import NotesProject, make_note  # noqa: E402
-from tests.test_review_serve import ServeProject  # noqa: E402
+from tests.test_review_serve import EventStream, ServeProject, http_request  # noqa: E402
 from tests.test_review_web_next_version import ids_ahead  # noqa: E402
 
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -529,6 +531,117 @@ class TurnHook(Turns, ServeProject):
         for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionEnd"):
             self.assertEqual(len(entries(event)), 1, event)
         self.assertEqual([h.get("asyncRewake", False) for h in entries("Stop")], [False, True])
+
+
+class WhatThePageIsTold(Turns, ServeProject):
+    def bar(self, service):
+        status, _, body = http_request(service.port, "GET", f"/r/{self.rid}/{self.token()}")
+        self.assertEqual(status, 200)
+        line = re.search(r'<p class="review-state"[^>]*data-state="([^"]*)"[^>]*>(.*?)</p>', body.decode("utf-8"), re.S)
+        return line.group(1), html.unescape(line.group(2))
+
+    def status_told(self, service, state):
+        stream = EventStream(service.port, self.path(tail="/events"))
+        self.addCleanup(stream.close)
+        found = stream.wait_for(lambda m: m["type"] == "status" and (m["status"] or {}).get("state") == state, 10)
+        self.assertIsNotNone(found, f"the page was not told {state}")
+        return found[1]["status"]
+
+    def test_the_bar_shows_that_compass_stopped_with_its_last_words(self):
+        self.owned()
+        self.record("ended")
+        state, line = self.bar(self.serve())
+        self.assertEqual((state, line), ("stopped", f"Compass stopped. Last words: {WORDS}"))
+
+    def test_the_bar_of_a_session_that_is_gone_says_how_to_wake_it(self):
+        self.owned()
+        self.record("closed")
+        state, line = self.bar(self.serve())
+        self.assertEqual(state, "stopped")
+        self.assertIn("Open Claude Code here and send any message.", line)
+
+    def test_the_bar_links_the_review_this_one_waits_behind(self):
+        self.owned()
+        other = self.newer_review()
+        self.record("ended")
+        service = self.serve()
+        state, line = self.bar(service)
+        self.assertEqual(state, "handed_off")
+        self.assertTrue(line.startswith("Waiting for your answer in "), line)
+        self.assertIn(f'href="/r/{other}/', line)
+
+    def test_the_page_stream_tells_the_stopped_status(self):
+        self.owned()
+        self.record("ended")
+        status = self.status_told(self.serve(), "stopped")
+        self.assertEqual((status["text"], status["last"]), (WORDS, WORDS))
+
+    def test_the_page_boots_from_the_judged_status(self):
+        self.owned()
+        self.record("ended")
+        _, _, page = self.get_page(self.serve())
+        self.assertEqual(self.page_state(page)["saved"]["status"]["state"], "stopped")
+
+    def test_an_open_stream_is_told_when_the_turn_ends(self):
+        self.owned()
+        self.record("running")
+        service = self.serve()
+        stream = EventStream(service.port, self.path(tail="/events"))
+        self.addCleanup(stream.close)
+        self.assertIsNotNone(stream.wait_for(
+            lambda m: m["type"] == "status" and m["status"]["state"] == "working", 10))
+        reviewlib.write_turn(self.turns_dir(), SESSION, "ended")
+        self.assertIsNotNone(stream.wait_for(
+            lambda m: m["type"] == "status" and m["status"]["state"] == "stopped", 10))
+
+
+EDITOR_READ = r"""
+const fs = require('fs');
+const m = require(process.argv[1]);
+const io = {
+  read: async (p) => fs.readFileSync(p, 'utf8'),
+  list: async (d) => fs.readdirSync(d).map((n) => d + '/' + n),
+  mtime: async (p) => { try { return fs.statSync(p).mtimeMs; } catch (e) { return null; } },
+  alive: (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } },
+};
+m.readShown(io, process.argv[2], Date.now() / 1000).then((s) => console.log(JSON.stringify(s)));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TheEditorReadsTheSameFiles(Turns, ServeProject):
+    """The status Obsidian reads from the review folder against the library's,
+    over one review as its files change."""
+
+    def assert_same(self, step):
+        source = Path(__file__).resolve().parents[2] / "obsidian" / "compass-review" / "machine.js"
+        done = subprocess.run(["node", "-e", EDITOR_READ, str(source), self.request_file().as_posix()],
+                              capture_output=True, text=True, encoding="utf-8", check=True)
+        editor = json.loads(done.stdout)
+        shown = self.shown()
+        library = shown if shown and shown.get("judged") else None
+        self.assertEqual(editor, library, step)
+        return library and library["state"]
+
+    def test_every_step_of_a_review_reads_the_same_in_both(self):
+        self.owned()
+        steps = []
+        for name, change in (
+            ("no turn record", lambda: None),
+            ("a turn runs", lambda: self.record("running")),
+            ("the turn ended", lambda: self.record("ended", last="Waiting  for the seeds")),
+            ("a send nobody can take", lambda: self.send_note()),
+            ("a waiter waits", lambda: reviewlib.waiter_path(self.request_file(), os.getpid()).write_bytes(b"")),
+            ("the send is taken", lambda: self.send_taken_path(self.rid).write_bytes(b"")),
+            ("the turn that took it ended", lambda: self.record("ended", ago=-5)),
+            ("every note is answered", self.drop_notes),
+            ("the session is gone", lambda: self.record("closed")),
+            ("another review is waited on", self.newer_review),
+        ):
+            change()
+            steps.append(self.assert_same(name))
+        self.assertEqual(steps, [None, "working", "stopped", "unheard", None,
+                                 "taken", "stopped", "done", None, "handed_off"])
 
 
 def fact_cases(count=4000):

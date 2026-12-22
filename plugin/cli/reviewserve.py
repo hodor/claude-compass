@@ -833,8 +833,9 @@ class Stream:
         return self.stale
 
     def next_messages(self, page, body):
-        """The host messages the notes `body` calls for (replies, tour, status, move proposals,
-        in that order, so a done status finds its tour held), and note what is sent."""
+        """The host messages the notes `body` calls for (replies, tour, move proposals,
+        in that order), and note what is sent. The status follows them, so a done
+        status finds its tour held."""
         # A save that holds the page past this writes the notes file, which asks again.
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return []
@@ -852,10 +853,6 @@ class Stream:
         if isinstance(tour, list) and tour and tour_key(body) != self.tour:
             self.tour = tour_key(body)
             out.append({"type": "tour", "steps": tour, "plan": tour_plan(body)})
-        status = body.get("status")
-        if isinstance(status, dict) and json.dumps(status, sort_keys=True) != self.status:
-            self.status = json.dumps(status, sort_keys=True)
-            out.append({"type": "status", "status": status})
         back = {file_id: page_id for page_id, file_id in ids.items()}
         current = proposals_of(body["notes"])
         for note_id, card_id, _ in sorted(current - self.proposals, key=str):
@@ -1180,6 +1177,18 @@ class Handler:
         with index.reading(review_id):
             self.draw_bar(service, review_id, token, request_path, request, {"seen": seen, "at": mark})
 
+    def stalled_line(self, service, request_path):
+        """What the bar's top line says when the review waits on the human
+        rather than on Compass, or None."""
+        shown = reviewlib.shown_status(request_path)
+        words = reviewlib.status_words(shown)
+        if words is None:
+            return None
+        state = "stopped" if shown["state"] == "session_gone" else shown["state"]
+        other = shown.get("waiting_on")
+        return {"state": state, "words": words,
+                "url": service.bar_address(other) if other and _ID.fullmatch(other) else None}
+
     def draw_bar(self, service, review_id, token, request_path, request, push):
         located = reviewlib.locate(service.vault, request)
         if located is None:
@@ -1200,6 +1209,7 @@ class Handler:
         working = not closed and reviewlib.compass_works(request_path)
         answer = None if closed else reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
         activity = reviewlib.working_text(request_path)
+        stalled = self.stalled_line(service, request_path)
         following = None
         if closed:
             following = reviewlib.next_version(request_path, request)
@@ -1210,7 +1220,8 @@ class Handler:
                    for other, title in newest if _ID.fullmatch(other)]
         bar = web.bar_html(request.get("title"), listed, finished=closed, working=working, answer=answer,
                            activity=activity, following=following, project=service.vault.resolve().parent.name,
-                           waiting=waiting, push=push, waiting_count=total, read_only=read_only)
+                           waiting=waiting, push=push, waiting_count=total, read_only=read_only,
+                           stalled=stalled)
         self.answer(200, bar.encode("utf-8"), "text/html; charset=utf-8")
 
     def read_object(self, keys, limit=BAR_BODY, exact=False):
@@ -1576,6 +1587,7 @@ class EventRequest(Held):
         self.stream = stream
         self.answer_sent = None
         self.watched = None
+        self.again_timer = None
 
     def open(self):
         self.connection.write(response_head(200, [("Content-Type", "text/event-stream")]))
@@ -1590,6 +1602,8 @@ class EventRequest(Held):
     def close(self):
         if not self.done:
             super().close()
+            if self.again_timer is not None:
+                self.again_timer.cancel()
             self.service.count_connection(-1)
 
     def send(self, message):
@@ -1622,6 +1636,22 @@ class EventRequest(Held):
             stream.text = text
             for message in stream.next_messages(self.page, body):
                 self.send(message)
+        self._send_status()
+
+    def _send_status(self):
+        """Send what the page is told of Compass when it differs from what the
+        stream last told, and look again when time alone may change it."""
+        shown, again = reviewlib.judge_status(self.request_path)
+        if not (shown and shown.get("judged")):
+            own = parse_notes_text(self.stream.text) if self.stream.text is not None else None
+            shown = own.get("status") if own and isinstance(own.get("status"), dict) else None
+        told = json.dumps(shown, sort_keys=True)
+        if told != self.stream.status:
+            self.stream.status = told
+            self.send({"type": "status", "status": shown})
+        if self.again_timer is not None:
+            self.again_timer.cancel()
+        self.again_timer = None if again is None else self.connection.loop.after(max(1, again), self.check)
 
 
 class LiveRequest(Held):
@@ -1633,6 +1663,7 @@ class LiveRequest(Held):
         self.seen = seen
         self.mark = mark
         self.timer = None
+        self.again_timer = None
 
     def open(self):
         self.service.count_connection(1)
@@ -1641,12 +1672,27 @@ class LiveRequest(Held):
         if HOLD_SECONDS is not None:
             self.timer = self.connection.loop.after(HOLD_SECONDS, lambda: self.send({"move": None}))
         self.check()
+        self.look_again()
+
+    def look_again(self):
+        """Check once more after the time that alone may change the bar."""
+        self.again_timer = None
+        if self.done or self.mark is None:
+            return
+        again = self.service.judge_again(self.review_id)
+        if again is not None:
+            self.again_timer = self.connection.loop.after(max(1, again), self.look_later)
+
+    def look_later(self):
+        self.check()
+        self.look_again()
 
     def close(self):
         if not self.done:
             super().close()
-            if self.timer is not None:
-                self.timer.cancel()
+            for timer in (self.timer, self.again_timer):
+                if timer is not None:
+                    timer.cancel()
             self.service.hold_page(self.page_id, self.review_id, -1)
             self.service.count_connection(-1)
 
@@ -1863,6 +1909,9 @@ class Service:
         answer = (reviewlib.review_state(request_path, request, only=("answer",))["parts"]["answer"]
                   if request is not None else "idle")
         answers = reviewlib.answer_count(request_path, request) if request is not None else 0
+        shown = reviewlib.shown_status(request_path, request)
+        if shown and shown.get("judged"):
+            saved["status"] = shown
         return {"saved": saved, "sends": sends, "seen_round": seen_round, "document": index,
                 "answer": answer, "answers": answers}, text, body
 
@@ -1912,7 +1961,7 @@ class Service:
             if request is None:
                 return "gone"
             ended = reviewlib.has_ended(path, request)
-            seen = [ended, reviewlib.current_verdicts(path, request), reviewlib.working_text(path)]
+            seen = [ended, reviewlib.current_verdicts(path, request), reviewlib.shown_status(path, request)]
             if ended:
                 seen.append(reviewlib.next_version(path, request))
             else:
@@ -1922,6 +1971,13 @@ class Service:
                          None if located is None else
                          reviewlib.open_questions(self.vault, path, request, range(len(located[1])))]
         return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+    def judge_again(self, review_id):
+        """The seconds after which time alone may change what the bar of
+        `review_id` shows, or None."""
+        path = reviewlib.review_dir(self.vault) / f"{review_id}.request.json"
+        with self.index().reading(review_id):
+            return reviewlib.judge_status(path)[1]
 
     def waiting_news(self, review_id, seen):
         """What a bar of `review_id` drawn with version `seen` of the waiting

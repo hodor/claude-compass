@@ -374,6 +374,9 @@ button[data-sent] { opacity: .55; cursor: default; box-shadow: inset 0 0 0 2px #
 .review-state[data-state=acting] { color: #9dc0ff; background: #1d2a44; }
 .review-state[data-state=ready] { color: #6fd39b; background: #12301f; }
 .review-state[data-state=closed] { color: #ffb4b4; background: #3a1a1a; }
+.review-state[data-state=stopped], .review-state[data-state=handed_off], .review-state[data-state=unheard] {
+  color: #ffd166; background: #3a3014; max-width: 70%; max-height: 4.2em; overflow-y: auto;
+  border-radius: 10px; white-space: normal; }
 .review-state[data-state=to_read] { color: #b9e8d3; background: #12302a; }
 button[data-action=close] { display: inline-flex; align-items: center; gap: 6px; }
 .review-state[data-state=working]::before, .review-state[data-state=preparing]::before,
@@ -1137,7 +1140,7 @@ BAR_SCRIPT = r"""
     if (seen.next && document.createElement) {
       var link = document.createElement("a");
       link.setAttribute("href", seen.next);
-      link.textContent = "__NEXT_LINK__";
+      link.textContent = seen.state === "handed_off" ? "__WAITING_LINK__" : "__NEXT_LINK__";
       banner.appendChild(document.createTextNode(" "));
       banner.appendChild(link);
     }
@@ -1544,6 +1547,7 @@ __PREVIEW_SCRIPT__
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
+    "__WAITING_LINK__", WAITING_LINK).replace(
     "__WAITING_SCRIPT__", WAITING_SCRIPT).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
@@ -2033,15 +2037,19 @@ def _activity_words(activity):
     return " ".join(activity.split())[:ACTIVITY_CHARS]
 
 
-def _state_line(finished, working, activity, following, answer=None):
+def _state_line(finished, working, activity, following, answer=None, stalled=None):
     """`(state, text, next_url)` of the bar's top line: `closed` for a finished
     review, unless `following` says the human asked for changes
     (`preparing` while `following` has no `url`, `ready` once it has one);
     `working` while Compass answers a send or reports work under way
     (`activity` is not None); `saved` while the human's answer waits for Compass
     to take it and `acting` once Compass took it (`answer` names the state of
-    the review state list's answer part); else `open`."""
+    the review state list's answer part); else `open`. `stalled`, `{"state",
+    "words", "url"}` for a review that waits on the human, takes the line over
+    for a review that is open or preparing its next version."""
     words = _activity_words(activity)
+    if stalled and not (finished and (following is None or following.get("url"))):
+        return stalled["state"], stalled["words"], stalled.get("url")
     if finished:
         if following is None:
             return "closed", STATE_WORDS["closed"], None
@@ -2130,7 +2138,7 @@ def _read_only_bar_html(question, documents, finished, project, waiting, push=No
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None, push=None, waiting_count=None, read_only=False):
+             waiting=None, answer=None, push=None, waiting_count=None, read_only=False, stalled=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -2145,7 +2153,9 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     prepared and `{"url": <route of its bar>}` once it exists; None otherwise.
     `answer` is the state of the human's answer, `saved_waiting` or `taken`, or
     None; the top line then holds the words of that state in place of "Ready for
-    you".
+    you". `stalled` is `{"state": "stopped" | "handed_off" | "unheard",
+    "words", "url"}` when Compass does not work on the review, with the route of
+    the bar it waits behind as `url`; None otherwise.
     `project` is the name of the project folder the review came from, or None:
     it shows at the start of the top line and of the tab title, and never as a
     path.
@@ -2174,12 +2184,13 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
             f'aria-label="{FINISH_LABEL}" title="{tip}"{off}>{icon_svg("square-check.svg")}</button>'
             f'{_open_line([i for _, i in asked], "open-questions-all", asked[0][0] if asked else 0)}{note}</div>')
     marked = " data-finished" if finished else ""
-    state, words, url = _state_line(finished, working, activity, following, answer)
+    state, words, url = _state_line(finished, working, activity, following, answer, stalled)
+    link = WAITING_LINK if state == "handed_off" else NEXT_LINK_WORDS
     if url:
         target = html.escape(url)
         banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}" '
                   f'data-next="{target}">'
-                  f'{html.escape(words)} <a href="{target}">{html.escape(NEXT_LINK_WORDS)}</a></p>')
+                  f'{html.escape(words)} <a href="{target}">{html.escape(link)}</a></p>')
     else:
         banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}">'
                   f'{html.escape(words)}</p>')
