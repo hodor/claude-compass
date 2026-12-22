@@ -7,8 +7,10 @@ dry-run/apply split are each a class of defect the sweep must survive.
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -272,6 +274,60 @@ class ValidateDriftWarningTests(SweepFixture):
         (self.root / "index.md").write_text("# Index\n", encoding="utf-8")
         errors, warnings = validate_cmd.check_vault(self.root)
         self.assertFalse(any(w.startswith("active_done:") for w in warnings))
+
+
+CLI = Path(__file__).resolve().parents[1]
+
+# One `compass sync` in its own process. It waits for the `go` file so every
+# process starts together, and holds its rewrite of active.md back by the given
+# delay: processes that sweep unserialised have all read active.md before the
+# first one rewrites it, and a later one appends to done.md after an earlier one.
+SYNC_CHILD = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import vaultlib
+from commands import sync
+root, ready, go, delay = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), float(sys.argv[5])
+real_write = vaultlib.write_text_lf
+def slow_write(path, text):
+    if Path(path).name == "active.md":
+        time.sleep(delay)
+    real_write(path, text)
+vaultlib.write_text_lf = slow_write
+ready.write_text("", encoding="utf-8")
+while not go.exists():
+    time.sleep(0.005)
+sync.sync(root)
+"""
+
+
+class ConcurrentSyncTests(SweepFixture):
+    def test_syncs_run_at_once_sweep_each_block_once(self):
+        (self.root / "meta").mkdir()
+        scratch = self.root.parent
+        go = scratch / "go"
+        ready = [scratch / f"ready-{n}" for n in range(3)]
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-c", SYNC_CHILD, str(CLI), str(self.root), str(mark), str(go), str(0.5 * turn)],
+                cwd=scratch, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for turn, mark in enumerate(ready, start=1)
+        ]
+        for child in children:
+            self.addCleanup(child.kill)
+        deadline = time.monotonic() + 30
+        while not all(mark.exists() for mark in ready) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        go.write_text("", encoding="utf-8")
+        for child in children:
+            _, errors = child.communicate(timeout=60)
+            self.assertEqual(child.returncode, 0, errors)
+
+        done = self.done()
+        for block in ("- [x] done leaf", "### Shipped", "- [x] [[PLAN-001]] - first",
+                      "- [x] preamble done item with a [[WIKI-link]]"):
+            self.assertEqual(done.count(block), 1, f"{block!r} in done.md:\n{done}")
 
 
 if __name__ == "__main__":

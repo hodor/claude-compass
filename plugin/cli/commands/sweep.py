@@ -14,7 +14,9 @@ stays in place.
 
 `compass sync` calls `sweep_active(apply=True)` on every run, which makes the
 PostToolUse hook the guaranteed zero-token trigger. The standalone command
-dry-runs by default; `--apply` performs the move.
+dry-runs by default; `--apply` performs the move. A move holds `tmp/sweep.lock`
+from reading active.md to writing done.md, so runs started together move each
+block once.
 """
 
 import datetime
@@ -25,6 +27,8 @@ import vaultlib
 
 ACTIVE_FILE = "active.md"
 DONE_FILE = "archive/done.md"
+LOCK_FILE = "tmp/sweep.lock"
+LOCK_SECONDS = 10
 
 TASK_LINE = re.compile(r"^- \[( |x|X)\] ")
 ANY_TASK = re.compile(r"^\s*- \[( |x|X)\] ")
@@ -141,6 +145,16 @@ def sweep_active(vault_root, apply=True, today=None):
     """Reap done items (and fully-done sections) from active.md into
     archive/done.md. Returns {"items", "sections", "moved"} where moved is a
     list of human-readable descriptions. `apply=False` reports only."""
+    report = _sweep(vault_root, False, today)
+    if not apply or not report["moved"]:
+        return report
+    import reviewserve  # loaded only by a run that has blocks to move
+    with reviewserve.hold_file_lock(vault_root / LOCK_FILE, LOCK_SECONDS):
+        return _sweep(vault_root, True, today)
+
+
+def _sweep(vault_root, apply, today):
+    """One pass of `sweep_active` over active.md as it is on disk."""
     today = today or datetime.date.today().isoformat()
     front, sections = collect(vault_root)
     if front is None and not sections:
