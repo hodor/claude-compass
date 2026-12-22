@@ -1,9 +1,12 @@
-"""Text contracts for byte-safe Fountain editing and vault navigation.
+"""Text contracts for byte-safe Fountain editing, vault navigation and the
+setup and update guidance that installs Fountain.
 
 Adversarial cases include formatting that changes screenplay meaning, checking
 against a CRLF baseline, misleading link behavior, and a pointer outside the
 Obsidian link table. Related instructions must occur together, so isolated
-syntax examples cannot satisfy the editing rules.
+syntax examples cannot satisfy the editing rules. The install guidance must
+keep the Fountain WARN the human clears apart from the one that needs a
+printed repair, and Obsidian's reload apart from the live agent refresh.
 """
 
 import re
@@ -14,6 +17,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 FOUNTAIN = REPO / "plugin" / "skills" / "fountain" / "SKILL.md"
 OBSIDIAN = REPO / "plugin" / "skills" / "obsidian" / "SKILL.md"
+SETUP = REPO / "plugin" / "skills" / "setup" / "SKILL.md"
+VERIFY = REPO / "plugin" / "skills" / "setup" / "verify.md"
+UPDATE = REPO / "plugin" / "skills" / "update" / "SKILL.md"
 
 
 def read(path):
@@ -301,12 +307,7 @@ class ObsidianFountainPointerTest(unittest.TestCase):
             self.assertNotIn(character, row)
 
 
-SETUP = REPO / "plugin" / "skills" / "setup" / "SKILL.md"
-VERIFY = REPO / "plugin" / "skills" / "setup" / "verify.md"
-UPDATE = REPO / "plugin" / "skills" / "update" / "SKILL.md"
-
-
-def section(text, heading):
+def read_section(text, heading):
     """The lines from the `###` heading starting with `heading` to the next
     heading of the same or a higher level."""
     lines = text.splitlines()
@@ -318,7 +319,7 @@ def section(text, heading):
     return "\n".join(lines[start:end])
 
 
-def block_indexes(text, *patterns):
+def find_block_indexes(text, *patterns):
     """Indexes of the paragraphs in which every pattern matches."""
     return [
         index
@@ -335,12 +336,12 @@ class FountainInstallGuidanceTest(unittest.TestCase):
         self.setup = read(SETUP)
         self.verify = read(VERIFY)
         self.update = read(UPDATE)
-        self.choice = section(self.setup, "4b.")
+        self.choice = read_section(self.setup, "4b.")
 
     def test_setup_installs_bundled_plugins_after_the_editor_choice_and_before_doctor(self):
         editor = re.search(r"compass review --editor <answer>", self.choice)
         install = re.search(r"compass review --install --selected", self.choice)
-        self.assertIsNotNone(editor, "the editor choice command must stay in step 4b")
+        self.assertIsNotNone(editor, "step 4b must run the editor choice command")
         self.assertIsNotNone(install, "step 4b must run the selected install")
         self.assertLess(editor.start(), install.start(), "the install follows the editor choice")
         self.assertNotRegex(
@@ -389,11 +390,11 @@ class FountainInstallGuidanceTest(unittest.TestCase):
         )
 
     def test_verify_separates_warns_the_human_clears_from_warns_that_need_a_repair(self):
-        human = block_indexes(
+        human = find_block_indexes(
             self.verify, r"`obsidian fountain`", r"warn", r"only the human|only him|human",
             r"off|pending|reload|trust", r"relay|give|as it is|as they are|as printed",
         )
-        repair = block_indexes(
+        repair = find_block_indexes(
             self.verify, r"`obsidian fountain`", r"warn", r"missing|incomplete",
             r"unreadable", r"conflict|owner", r"repair|fix", r"printed",
         )
@@ -414,7 +415,7 @@ class FountainInstallGuidanceTest(unittest.TestCase):
         )
 
     def test_update_hands_fountain_human_steps_over_like_the_review_row(self):
-        report = section(self.update, "7.")
+        report = read_section(self.update, "7.")
         self.assertTrue(
             has_block(
                 report, r"`obsidian review`", r"`obsidian fountain`", r"warn",
@@ -424,18 +425,17 @@ class FountainInstallGuidanceTest(unittest.TestCase):
         )
 
     def test_update_does_not_present_a_fountain_repair_as_a_human_step(self):
-        report = section(self.update, "7.")
+        report = read_section(self.update, "7.")
         self.assertTrue(
             has_block(
                 report, r"`obsidian fountain`", r"missing|incomplete", r"unreadable",
-                r"conflict|owner", r"fix command|printed|repair", r"name",
+                r"conflict|owner", r"fix command|printed|repair", r"name the failing check",
             ),
             "missing files, unreadable settings and extension conflicts are named with the printed repair",
         )
 
     def test_update_restart_wording_separates_live_refresh_from_obsidian_reload(self):
-        text = self.update[self.update.index("### 8."):]
-        text = text.split("\n## ", 1)[0]
+        text = read_section(self.update, "8.")
         self.assertTrue(
             has_block(text, r"hooks?", r"agents?", r"live|hot", r"without restart"),
             "the live agent and hook refresh stays described",
