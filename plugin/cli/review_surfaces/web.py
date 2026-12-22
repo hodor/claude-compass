@@ -53,10 +53,12 @@ answer to that request, the address of a review that opened for the same
 documents or after the page's review closed, and the page moves there with
 `location.replace`, so one tab follows the human from review to review. A page
 holding unsaved "Edit here" text stays and shows "A new review is waiting" with
-a link. The same answer says when the list of other reviews waiting on the human
-changed, and the page reads its bar once. A hidden tab schedules no look at its
-bar; it looks again on its return. The `live` request stays open while hidden,
-so a tab in the background still moves to the next review.
+a link. The same request carries the news of the bar: the page reads its bar
+once when its review changed, and patches the list of other reviews waiting on
+the human from the difference the answer holds. Nothing in the page repeats on a
+timer while the request is up. A hidden tab reads nothing until its return; the
+request stays open while hidden, so a tab in the background still moves to the
+next review and counts the reviews waiting in its title.
 
 The browser is configured for a document when the document sits below a
 `.compass` vault and the machine has a browser (`find_browser`), whatever
@@ -114,7 +116,6 @@ STATE_WORDS = {
 }
 NEXT_LINK_WORDS = "Open the next version"
 WAITING_HEAD = "Waiting on you"
-WAITING_CHECK_MS = 5000
 WAITING_WORDS = "A new review is waiting "
 WAITING_LINK = "Open it"
 ACTIVITY_CHARS = 300
@@ -962,7 +963,9 @@ BAR_SCRIPT = r"""
     looking = true;
     setTimeout(function () { if (generation === pollGeneration) watch(); }, delay);
   }
+  // A page whose `live` request is up hears of every change, so it asks on no timer.
   function pollAgain() {
+    if (scope.compassLive) return;
     lookAfter(pollDelay);
     pollDelay = Math.min(pollDelay * 2, 30000);
   }
@@ -1043,23 +1046,53 @@ BAR_SCRIPT = r"""
     var title = /<title>([\s\S]*?)<\/title>/.exec(text);
     if (title) document.title = unescapeText(title[1]);
   }
-  // The list is read once shortly after the page loads and again each time the service says it
-  // changed (`compassChanged`, which the `live` request calls), so a review sent or answered
-  // elsewhere shows on a page that is otherwise idle, its tab hidden or not.
-  function lookAtWaiting() {
-    fetch(base, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
-      return response.text();
-    }).then(showWaiting).catch(function () {});
-  }
-  scope.compassChanged = lookAtWaiting;
-  if (waitingList) setTimeout(function () { if (!document.hidden) lookAtWaiting(); }, __WAITING_CHECK_MS__);
+  // The reviews waiting on the human change by difference: `news` adds and removes links, newest
+  // first, in the list and in the count of the tab title.
+  scope.compassWaiting = function (news) {
+    if (!waitingList || !document.createElement) return;
+    var list = waitingList.getElementsByTagName("ul")[0];
+    if (!list) {
+      waitingList.appendChild(document.createElement("p"));
+      list = document.createElement("ul");
+      waitingList.appendChild(list);
+    }
+    function drop(address) {
+      var links = list.getElementsByTagName("a");
+      for (var k = links.length - 1; k >= 0; k--) {
+        if (links[k].getAttribute("href") === address) list.removeChild(links[k].parentNode);
+      }
+    }
+    if (news.reset) list.textContent = "";
+    (news.remove || []).forEach(drop);
+    (news.add || []).slice().reverse().forEach(function (entry) {
+      drop(entry[0]);
+      var item = document.createElement("li");
+      var link = document.createElement("a");
+      link.setAttribute("href", entry[0]);
+      link.textContent = entry[1];
+      item.appendChild(link);
+      list.insertBefore(item, list.firstChild);
+    });
+    var count = list.getElementsByTagName("a").length;
+    waitingList.getElementsByTagName("p")[0].textContent = "__WAITING_HEAD__ (" + count + ")";
+    waitingList.setAttribute("data-count", String(count));
+    waitingList.hidden = count === 0;
+    var title = String(document.title || "").replace(/^\(\d+ waiting\) /, "");
+    document.title = count ? "(" + count + " waiting) " + title : title;
+  };
+  // The service's word that this review changed (`live`): read the bar once, or on the tab's
+  // return.
+  scope.compassChanged = function () {
+    pollDelay = 3000;
+    pollGeneration += 1;
+    lookAfter(0);
+  };
   if (document.addEventListener) document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       if (looking) { pollGeneration += 1; looking = false; paused = true; }
       return;
     }
     if (paused) { paused = false; pollDelay = 3000; pollGeneration += 1; lookAfter(0); }
-    else if (waitingList) lookAtWaiting();
   });
   function watch() {
     var generation = pollGeneration;
@@ -1410,7 +1443,7 @@ __PREVIEW_SCRIPT__
   show(tabs.length ? tabs[0].getAttribute("data-document") : 0);
 })();
 """.replace("__PREVIEW_SCRIPT__", PREVIEW_SCRIPT).replace("__NEXT_LINK__", NEXT_LINK_WORDS).replace(
-    "__WAITING_CHECK_MS__", str(WAITING_CHECK_MS)).replace(
+    "__WAITING_HEAD__", WAITING_HEAD).replace(
     "__BAND_STYLE__", json.dumps(BAND_STYLE)).replace(
     "__VERDICT_APPROVED__", VERDICT_WORDS["approved"]).replace(
     "__VERDICT_CHANGES__", VERDICT_WORDS["changes"]).replace(
@@ -1442,21 +1475,53 @@ FOLLOW_SCRIPT = r"""
     }
     notice.getElementsByTagName("a")[0].setAttribute("href", address);
   }
+  var nav = document.querySelector ? document.querySelector(".waiting-on-you") : null;
+  // The bar was drawn at version `data-seen` of the waiting list with `data-at` as its review's
+  // mark; the answer is news when either differs.
+  function address() {
+    var query = base + "/live?page=" + id;
+    var seen = nav && nav.getAttribute && nav.getAttribute("data-seen");
+    var at = nav && nav.getAttribute && nav.getAttribute("data-at");
+    if (seen) query += "&seen=" + seen;
+    if (at) query += "&at=" + at;
+    return query;
+  }
+  var retry = 5000;
+  var waitingForReturn = false;
+  function again() {
+    if (document.hidden && document.addEventListener) { waitingForReturn = true; return; }
+    live();
+  }
+  if (document.addEventListener) document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && waitingForReturn) { waitingForReturn = false; live(); }
+  });
   function live() {
     var asked = Date.now();
-    fetch(base + "/live?page=" + id, { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
+    fetch(address(), { cache: "no-store", referrerPolicy: "no-referrer" }).then(function (response) {
       if (!response.ok) throw new Error("refused");
       return response.json();
     }).then(function (answer) {
-      var address = answer && answer.move;
-      if (typeof address === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(address)) {
-        if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(address);
-        else { location.replace(address); return; }
+      retry = 5000;
+      var move = answer && answer.move;
+      if (typeof move === "string" && /^\/r\/[^\/]+\/[^\/]+$/.test(move)) {
+        if (typeof scope.compassUnsaved === "function" && scope.compassUnsaved()) offer(move);
+        else { location.replace(move); return; }
       }
-      if (answer && answer.waiting && typeof scope.compassChanged === "function") scope.compassChanged();
+      if (answer && answer.changed && nav) {
+        nav.setAttribute("data-at", answer.changed);
+        if (typeof scope.compassChanged === "function") scope.compassChanged();
+      }
+      if (answer && answer.waiting && nav) {
+        nav.setAttribute("data-seen", String(answer.waiting.seen));
+        if (typeof scope.compassWaiting === "function") scope.compassWaiting(answer.waiting);
+      }
       if (Date.now() - asked < 250) setTimeout(live, 250); else live();
-    }).catch(function () { setTimeout(live, 5000); });
+    }).catch(function () {
+      setTimeout(again, retry);
+      retry = Math.min(retry * 2, 30000);
+    });
   }
+  scope.compassLive = true;
   live();
 })();
 """.replace("__WAITING_WORDS__", WAITING_WORDS).replace("__WAITING_LINK__", WAITING_LINK)
@@ -1777,21 +1842,23 @@ def _state_line(finished, working, activity, following, answer=None):
     return "open", STATE_WORDS["open"], None
 
 
-def render_waiting_list(entries):
+def render_waiting_list(entries, push=None):
     """The `<nav class="waiting-on-you">` element for `entries`, each
     `{"title", "url"}`: a heading and one link per entry, hidden and empty when
-    there are none."""
+    there are none. `push`, `{"seen", "at"}`, records the version of the list and
+    the mark of the review the page was drawn with."""
     count = len(entries)
+    drawn = "" if push is None else f' data-seen="{int(push["seen"])}" data-at="{html.escape(str(push["at"]))}"'
     if not count:
-        return '<nav class="waiting-on-you" data-count="0" aria-label="Reviews waiting on you" hidden></nav>'
+        return f'<nav class="waiting-on-you" data-count="0"{drawn} aria-label="Reviews waiting on you" hidden></nav>'
     items = "".join(f'<li><a href="{html.escape(str(w.get("url", "")))}">{html.escape(str(w.get("title", "")))}</a></li>'
                     for w in entries)
-    return (f'<nav class="waiting-on-you" data-count="{count}" aria-label="Reviews waiting on you">'
+    return (f'<nav class="waiting-on-you" data-count="{count}"{drawn} aria-label="Reviews waiting on you">'
             f'<p>{html.escape(WAITING_HEAD)} ({count})</p><ul>{items}</ul></nav>')
 
 
 def bar_html(question, documents, finished=False, working=False, activity=None, following=None, project=None,
-             waiting=None, answer=None):
+             waiting=None, answer=None, push=None):
     """The review bar page. `question` is the review's title, or None;
     `documents` lists, in review order, `{"title", "page", "verdict", "rel"}`:
     the document's name, the route of its page or None, its current verdict
@@ -1851,7 +1918,7 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     entries_waiting = [w for w in (waiting or []) if isinstance(w, dict)]
     if entries_waiting:
         tab_title = f"({len(entries_waiting)} waiting) {tab_title}"
-    waiting_list = render_waiting_list(entries_waiting)
+    waiting_list = render_waiting_list(entries_waiting, push)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'

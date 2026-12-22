@@ -228,6 +228,7 @@ import posixpath
 import re
 import secrets
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1094,6 +1095,31 @@ def read_json(path):
     return value if isinstance(value, dict) else None
 
 
+_LISTING = threading.local()
+
+
+@contextlib.contextmanager
+def listed_by(directory, listing):
+    """While the block runs, this thread's searches for a review's files in
+    `directory` are answered by `listing(prefix, suffix)`, a list of names, in
+    place of reading the folder."""
+    held = getattr(_LISTING, "held", None)
+    _LISTING.held = (Path(directory), listing)
+    try:
+        yield
+    finally:
+        _LISTING.held = held
+
+
+def _beside(directory, prefix, suffix):
+    """The files of `directory` whose names start with `prefix` and end with
+    `suffix`."""
+    held = getattr(_LISTING, "held", None)
+    if held is not None and held[0] == directory:
+        return [directory / name for name in held[1](prefix, suffix)]
+    return directory.glob(glob.escape(prefix) + "*" + suffix)
+
+
 def verdict_path(request_path):
     name = Path(request_path).name.replace(".request.json", ".verdict.json")
     return Path(request_path).with_name(name)
@@ -1147,7 +1173,7 @@ def partial_verdicts(request_path, request):
     well-formed answer is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".verdict.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _PARTIAL_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".verdict." != prefix:
             continue
@@ -1259,7 +1285,7 @@ def revisions(request_path, request):
     prefix = Path(request_path).name.replace(".request.json", ".revision.")
     answered = answer_verdicts(request_path, request)
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _REVISION_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".revision." != prefix:
             continue
@@ -1336,7 +1362,7 @@ def _later_requests(request_path, request, only=None):
     if not mine:
         return []
     found = []
-    for other in sorted(Path(request_path).parent.glob("*.request.json")):
+    for other in sorted(_beside(Path(request_path).parent, "", ".request.json")):
         if other.name[:STAMP] <= stamp:
             continue
         later = read_json(other)
@@ -1590,7 +1616,7 @@ def notes_files(request_path):
     file, by index ascending."""
     prefix = Path(request_path).name.replace(".request.json", ".notes.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _NOTES_NAME.search(path.name)
         if named and path.name[: -len(named.group(0))] + ".notes." == prefix:
             found.append((int(named.group(1)), path))
@@ -3100,7 +3126,7 @@ def send_files(request_path):
     `n` or `index` is not an integer, is left out."""
     prefix = Path(request_path).name.replace(".request.json", ".send.")
     found = []
-    for path in Path(request_path).parent.glob(glob.escape(prefix) + "*.json"):
+    for path in _beside(Path(request_path).parent, prefix, ".json"):
         named = _SEND_NAME.search(path.name)
         if not named or path.name[: -len(named.group(0))] + ".send." != prefix:
             continue

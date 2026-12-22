@@ -2,25 +2,25 @@
 
 What they pin.
 
-    DirWatch and follow       a wait ends on a change of the folder, on a change
-                              made since the last wait, on close, and on its
-                              timeout; one watch serves every follower of a
-                              folder and ends with the last.
-    intervals                 no recurring wait of the service or the waiter is
-                              shorter than one second.
-    ports                     a project keeps its port across restarts, so a review
-                              address still answers, and no other project takes it.
-    code watcher              files whose size and time stand still are not read.
-    idle and streams          reviews are not read while no file changes.
-    waiting list              a closed or answered review is not read.
-    waiter                    `review --wait` looks again when a file changes, not
-                              on a clock.
-    bar script                no look at the bar is scheduled or sent while the
-                              tab is hidden; a return to the tab looks again; the
-                              service's word that the waiting list changed looks
-                              once; no timer repeats the waiting list.
-    screenshots               a command that used the shared browser ends it when
-                              it ends.
+    FolderWatch       a wait names the files changed in any watched folder, ends
+                      on its timeout and on close, and takes folders added while
+                      another thread waits.
+    idle              a service with nothing to do stays asleep in one poll with
+                      no timer.
+    push              a page's open request is answered by a change of its review
+                      or of the waiting list, and by nothing else.
+    ports             a project keeps its port across restarts, so a review
+                      address still answers, and no other project takes it.
+    code watcher      files whose size and time stand still are not read.
+    index             reviews are not read while no file changes, and the waiting
+                      list reads no closed or answered review.
+    waiter            `review --wait` looks again when a file changes, not on a
+                      clock.
+    bar script        nothing is scheduled or read while the tab is hidden; a
+                      return to the tab looks again; the waiting list is patched
+                      from what the service says.
+    screenshots       a command that used the shared browser ends it when it
+                      ends.
 """
 
 import json
@@ -90,33 +90,42 @@ class Folder(unittest.TestCase):
 
 class Watch(Folder):
     def watch(self):
-        watch = dirwatch.DirWatch(self.reviews)
+        watch = dirwatch.FolderWatch()
         self.addCleanup(watch.close)
+        self.assertTrue(watch.add(self.reviews))
         return watch
 
-    def test_a_folder_that_stands_still_answers_false_after_the_timeout(self):
+    def names(self, watch, wanted, seconds=10.0):
+        found = set()
+        deadline = time.monotonic() + seconds
+        while wanted - found and time.monotonic() < deadline:
+            found |= {name for _, name in watch.wait(max(0, deadline - time.monotonic()))}
+        return found
+
+    def test_a_folder_that_stands_still_names_nothing_after_the_timeout(self):
         watch = self.watch()
         began = time.monotonic()
-        self.assertFalse(watch.wait(0.3))
+        self.assertEqual(watch.wait(0.3), [])
         self.assertGreaterEqual(time.monotonic() - began, 0.25)
 
-    def test_a_new_file_ends_the_wait(self):
+    def test_a_new_file_and_a_renamed_one_are_named(self):
         watch = self.watch()
-        threading.Timer(0.2, lambda: (self.reviews / "one").write_text("x", encoding="utf-8")).start()
-        self.assertTrue(watch.wait(10))
+        (self.reviews / "one.tmp").write_text("x", encoding="utf-8")
+        os.replace(self.reviews / "one.tmp", self.reviews / "one")
+        self.assertIn("one", self.names(watch, {"one"}))
 
-    def test_a_file_written_in_place_ends_the_wait(self):
-        target = self.reviews / "one"
-        target.write_text("x", encoding="utf-8")
+    def test_a_folder_added_while_a_thread_waits_is_watched(self):
         watch = self.watch()
-        threading.Timer(0.2, lambda: target.write_text("longer", encoding="utf-8")).start()
-        self.assertTrue(watch.wait(10))
-
-    def test_a_change_made_between_two_waits_answers_the_next(self):
-        watch = self.watch()
-        (self.reviews / "one").write_text("x", encoding="utf-8")
+        other = self.base / "other"
+        other.mkdir()
+        found = []
+        thread = threading.Thread(target=lambda: found.extend(watch.wait(10)), daemon=True)
+        thread.start()
         time.sleep(0.2)
-        self.assertTrue(watch.wait(5))
+        self.assertTrue(watch.add(other))
+        (other / "two").write_text("x", encoding="utf-8")
+        thread.join(10)
+        self.assertIn((dirwatch.folder_key(other), "two"), found)
 
     def test_close_releases_a_waiting_thread(self):
         watch = self.watch()
@@ -126,41 +135,89 @@ class Watch(Folder):
         time.sleep(0.2)
         watch.close()
         thread.join(5)
-        self.assertEqual(ended, [False])
+        self.assertEqual(ended, [[]])
 
-    def test_the_listing_fallback_sees_a_change(self):
+    def test_the_listing_fallback_names_a_change(self):
         with mock.patch.object(dirwatch, "_open_watch", dirwatch._ListingWatch), \
                 mock.patch.object(dirwatch, "FALLBACK_SECONDS", 0.05):
             watch = self.watch()
-            self.assertFalse(watch.wait(0.15))
+            self.assertEqual(watch.wait(0.15), [])
             (self.reviews / "one").write_text("x", encoding="utf-8")
-            self.assertTrue(watch.wait(5))
-
-    def test_followers_of_one_folder_share_a_feed_that_ends_with_the_last(self):
-        with dirwatch.follow(self.reviews) as first:
-            with dirwatch.follow(str(self.reviews)) as second:
-                self.assertIs(first, second)
-                seen = first.count
-                (self.reviews / "one").write_text("x", encoding="utf-8")
-                self.assertNotEqual(first.wait(seen, 10), seen)
-            self.assertFalse(first._ended)
-        self.assertTrue(first._ended)
-
-    def test_wake_releases_the_followers_with_no_file_change(self):
-        with dirwatch.follow(self.reviews) as feed:
-            seen = feed.count
-            threading.Timer(0.2, lambda: dirwatch.wake(self.reviews)).start()
-            self.assertNotEqual(feed.wait(seen, 10), seen)
+            self.assertIn("one", self.names(watch, {"one"}))
 
 
-class Intervals(unittest.TestCase):
-    def test_no_recurring_wait_is_shorter_than_a_second(self):
-        for module, names in ((reviewserve, ("POLL_SECONDS", "LIVE_TICK_SECONDS", "CODE_TICK_SECONDS",
-                                             "IDLE_TICK_SECONDS", "SERVE_TICK_SECONDS")),
-                              (review, ("POLL_SECONDS",)), (dirwatch, ("FALLBACK_SECONDS",))):
-            for name in names:
-                with self.subTest(module=module.__name__, name=name):
-                    self.assertGreaterEqual(getattr(module, name), 1.0)
+class Served(Folder):
+    def serve(self, idle_seconds=None):
+        first = free_start_port(1)
+        patch = mock.patch.dict(os.environ, {"COMPASS_HOME": str(self.base / "home")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        service = reviewserve.Service(self.vault, port=first, idle_seconds=idle_seconds)
+        service.start()
+        self.addCleanup(service.stop)
+        time.sleep(0.3)
+        return service
+
+    def record_request(self, rid, **extra):
+        record = self.vault / "specs" / "a.md"
+        record.parent.mkdir(exist_ok=True)
+        record.write_text("# A\n", encoding="utf-8")
+        return self.request(rid, **extra)
+
+    def live(self, service, rid, query):
+        address = f"{service.bar_address(rid)}/live?page=abcdefgh12{query}"
+        found = []
+        thread = threading.Thread(target=lambda: found.append(http_request(service.port, "GET", address)),
+                                  daemon=True)
+        thread.start()
+        return thread, found
+
+
+class Idle(Served):
+    def test_a_service_with_nothing_to_do_does_not_wake(self):
+        for idle_seconds in (None, 3600):
+            with self.subTest(idle_seconds=idle_seconds):
+                self.record_request("20260101T000000-aaaaaa")
+                service = self.serve(idle_seconds)
+                self.assertIsNone(service.httpd._next_wait())
+                polls = []
+                real = service.httpd.poller.poll
+                service.httpd.poller.poll = lambda timeout: polls.append(timeout) or real(timeout)
+                time.sleep(1.5)
+                self.assertEqual(polls, [])
+                service.stop()
+
+    def test_a_service_with_no_open_review_and_no_page_stops_after_its_idle_time(self):
+        service = self.serve(idle_seconds=0.5)
+        self.assertTrue(wait_for(lambda: service.stopped))
+
+
+class Push(Served):
+    RID, OTHER = "20260101T000000-aaaaaa", "20260101T000001-bbbbbb"
+
+    def test_a_new_review_answers_the_open_request_with_the_difference_of_the_waiting_list(self):
+        self.record_request(self.RID)
+        service = self.serve()
+        seen = service.index().version
+        thread, found = self.live(service, self.RID, f"&seen={seen}&at={service.bar_mark(self.RID)}")
+        time.sleep(0.5)
+        self.assertEqual(found, [])
+        self.record_request(self.OTHER, title="The second", file="specs/b.md")
+        thread.join(10)
+        news = json.loads(found[0][2])["waiting"]
+        self.assertEqual(news["add"], [[service.bar_address(self.OTHER), "The second"]])
+        self.assertGreater(news["seen"], seen)
+
+    def test_a_verdict_answers_the_open_request_with_the_new_mark_of_its_review(self):
+        path = self.record_request(self.RID)
+        service = self.serve()
+        mark = service.bar_mark(self.RID)
+        thread, found = self.live(service, self.RID, f"&seen={service.index().version}&at={mark}")
+        time.sleep(0.5)
+        self.assertEqual(found, [])
+        reviewlib.closed_path(path).write_bytes(b"")
+        thread.join(10)
+        self.assertNotEqual(json.loads(found[0][2])["changed"], mark)
 
 
 class Ports(unittest.TestCase):
@@ -240,12 +297,14 @@ class Reading(Folder):
             (self.reviews / f"{rid}.closed").write_bytes(b"")
         service = reviewserve.Service(self.vault, idle_seconds=None)
         self.assertFalse(service.is_busy())
-        reads = self.count_calls(reviewlib, "has_ended")
+        reads = self.count_calls(reviewlib, "read_json")
         for _ in range(10):
             self.assertFalse(service.is_busy())
         self.assertEqual(reads, [])
+        time.sleep(0.05)
         self.request("20260101T000009-bbbbbb")
         self.assertTrue(service.is_busy())
+        self.assertEqual(len(reads), 1)
 
     def test_the_waiting_list_reads_no_closed_or_answered_review(self):
         self.request("20260101T000000-aaaaaa")
@@ -283,7 +342,21 @@ const cfg = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const listeners = {};
 const timers = [];
 let fetches = 0;
-const list = { innerHTML: "", hidden: false, setAttribute() {} };
+function element(tag) {
+  return {
+    tag, children: [], attributes: {}, parentNode: null, hidden: false, own: "",
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    insertBefore(c, before) { c.parentNode = this; const at = before ? this.children.indexOf(before) : this.children.length; this.children.splice(at, 0, c); return c; },
+    removeChild(c) { this.children.splice(this.children.indexOf(c), 1); return c; },
+    get firstChild() { return this.children[0] || null; },
+    set textContent(v) { this.own = v; this.children = []; },
+    get textContent() { return this.own + this.children.map((c) => c.textContent).join(""); },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] === undefined ? null : this.attributes[k]; },
+    getElementsByTagName(t) { const found = []; for (const c of this.children) { if (c.tag === t) found.push(c); found.push(...c.getElementsByTagName(t)); } return found; },
+  };
+}
+const list = element("nav");
 const done = { disabled: true, addEventListener() {}, getAttribute() { return null; } };
 global.location = { pathname: "/r/abc/tok", reload() {} };
 global.window = global;
@@ -294,6 +367,8 @@ global.document = {
   querySelectorAll() { return []; },
   getElementById() { return null; },
   body: { hasAttribute() { return false; } },
+  createElement: element,
+  title: "Review",
 };
 global.fetch = () => { fetches += 1; return Promise.resolve({ text: () => Promise.resolve(
   '<nav class="waiting-on-you" data-count="1" x><a>one</a></nav><button data-action=done disabled>Done</button>') }); };
@@ -303,11 +378,13 @@ new Function(cfg.script)();
   const log = [];
   const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
   const run = async (rounds) => { for (let r = 0; r < rounds; r++) { await flush(); timers.splice(0).forEach((t) => t.fn()); } await flush(); };
-  const note = async () => { log.push({ fetches, scheduled: timers.length, list: list.innerHTML }); };
+  const note = async () => { log.push({ fetches, scheduled: timers.length, title: document.title,
+    links: list.getElementsByTagName("a").map((a) => [a.getAttribute("href"), a.textContent]) }); };
   for (const step of cfg.steps) {
     if (step.run) await run(step.run);
     if (step.hide !== undefined) { document.hidden = step.hide; if (listeners.visibilitychange) listeners.visibilitychange(); }
     if (step.changed) window.compassChanged();
+    if (step.waiting) window.compassWaiting(step.waiting);
     await flush();
     await note();
   }
@@ -326,21 +403,27 @@ class HiddenBar(unittest.TestCase):
         return json.loads(done.stdout)
 
     def test_a_hidden_tab_sends_and_schedules_no_look_and_looks_on_its_return(self):
-        first, hidden, back = self.run_bar([{"run": 3}, {"hide": True, "run": 0}, {"hide": False}])
-        later = self.run_bar([{"run": 3}, {"hide": True}, {"run": 5}, {"hide": False}, {"run": 1}])
-        self.assertEqual(later[2]["fetches"], later[1]["fetches"])
-        self.assertEqual(later[2]["scheduled"], 0)
-        self.assertGreater(later[4]["fetches"], later[2]["fetches"])
+        log = self.run_bar([{"run": 3}, {"hide": True}, {"run": 5}, {"hide": False}, {"run": 1}])
+        self.assertEqual(log[2]["fetches"], log[1]["fetches"])
+        self.assertEqual(log[2]["scheduled"], 0)
+        self.assertGreater(log[4]["fetches"], log[2]["fetches"])
 
-    def test_the_waiting_list_is_looked_at_once_after_load_and_not_on_a_repeat(self):
-        log = self.run_bar([{"run": 1}, {"run": 8}], hidden=True)
-        self.assertEqual(log[1]["scheduled"], 0)
-        self.assertLessEqual(log[1]["fetches"], 2)
+    def test_the_services_word_of_a_change_in_a_hidden_tab_is_read_on_its_return(self):
+        quiet, told, back = self.run_bar([{"run": 6}, {"changed": True, "run": 0}, {"hide": False, "run": 0}],
+                                         hidden=True)
+        self.assertEqual(told["fetches"], quiet["fetches"])
+        self.assertEqual(told["scheduled"], 0)
+        self.assertEqual(back["scheduled"], 1)
 
-    def test_the_services_word_of_a_change_looks_once_even_in_a_hidden_tab(self):
-        quiet, told = self.run_bar([{"run": 6}, {"changed": True}], hidden=True)
-        self.assertEqual(told["fetches"], quiet["fetches"] + 1)
-        self.assertIn("one", told["list"])
+    def test_the_waiting_list_and_the_tab_title_follow_the_difference_with_no_read(self):
+        add = {"reset": False, "add": [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]], "remove": []}
+        drop = {"reset": False, "add": [], "remove": ["/r/b/t"]}
+        quiet, added, dropped = self.run_bar([{"run": 6}, {"waiting": add}, {"waiting": drop}], hidden=True)
+        self.assertEqual(added["links"], [["/r/b/t", "Beta"], ["/r/a/t", "Alpha"]])
+        self.assertEqual(added["title"], "(2 waiting) Review")
+        self.assertEqual(dropped["links"], [["/r/a/t", "Alpha"]])
+        self.assertEqual(dropped["title"], "(1 waiting) Review")
+        self.assertEqual(dropped["fetches"], quiet["fetches"])
 
 
 class Screenshots(unittest.TestCase):
