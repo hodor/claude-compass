@@ -21,7 +21,7 @@ The human reads a record and answers on a page beside it: notes on any area, Goo
 6. Commit the record, the page and the card file `<record>.cards.md` in one commit, so `git diff` shows what the human answered about.
 7. Send both in one review: `compass review <record> <page> --title "<the question>"`. One review holds both files, and one verdict covers them.
 
-The card file `<record>.cards.md` is the page's text source: read and edit it, search it with `grep` and `git log -S`, never read the page's HTML; `compass deck check <page>` fails when they differ. Its format: `plugin/skills/web-review/card-format.md`.
+The card file `<record>.cards.md` is the page's text source: read and edit it, search it with `grep` and `git log -S`, never read the page's HTML; `compass deck check <page>` fails when they differ. Its format: `card-format.md`.
 
 The card list is JSON with `record` and `cards`, one object per card with `id`, `part`, `headline`, `picture`, `text`, `sources` and `lines`; its shape: `card-format.md`.
 
@@ -37,7 +37,7 @@ Card rules, each with its reason:
 - Convert the content into the picture: sentences placed inside boxes are still text. Numbers are drawn as bars.
 - `compass deck check` fails a picture that holds a text of more than 3 words, draws fewer than 3 shapes, or uses words covering more than 40% of the card's own key words. Before sending, screenshot the page with `compass code` (see `screenshots.md`) and have a fresh-context subagent answer, for each card, "if the picture were removed, would anything be lost?"; redraw each card answered no.
 - Never ask the human to download, save or move a file; the page saves each answer.
-- Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`.
+- Before writing text, pick a ready tool or picture kind from `tools.md`; for motion, `animations.md`. Changing the character: `changing-the-character.md`.
 - Keep task numbers and other internal ids out of pictures and headlines. Name each step by what it does; draw a plan's order as a Gantt chart or a critical path.
 - The picture's kind follows the card's shape. Steps are drawn as a flow, parts as a grid, options side by side.
 - A picture on a claim sits with its source, because pictures raise belief more than understanding.
@@ -106,7 +106,7 @@ A widget is a control made by one factory registered with one type; the layer ne
 - Write the factory `(host) => widget`; `host` is `{ doc, save(record) }`.
 - The widget has `draw(parent)`, `state()`, `save()` giving `{ type, ...state() }` and `restore(record)`; it calls `host.save(widget.save())` after each change, its one way to save.
 - Register each type once; a factory with no type or a taken type is refused. A saved record of an unregistered type stays in the file, drawn as a `data-widget-missing` marker.
-- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `plugin/skills/web-review/widget-example.md`.
+- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `widget-example.md`.
 
 ```js
 CompassNotes.createWidgetRegistry().register({ name: "example-counter", fields: ["id", "count"] }, factory);

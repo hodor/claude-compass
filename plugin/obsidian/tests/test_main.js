@@ -9394,6 +9394,24 @@ describe("page: messages the add-on refuses", () => {
     assert.deepEqual(pgErrors, [], "no listener threw");
   });
 
+  // Adversarial where: the page is never told its send was written, so its character stays in
+  // the sending look; or it is told before the file exists; or a send that failed to write is
+  // reported as saved; or a send with no number is reported with a made-up one.
+  test("page: a written send is reported to the frame as send-saved with the page's own number", async () => {
+    const { app, frame } = await pgOpen();
+    await pgFromFrame(frame, pgNotesMsg(1, [pgNote("n1")]));
+    await pgFromFrame(frame, { type: "send", n: 4, at: pgAt(2), notes: ["n1"] });
+    await pgUntil(() => app.store.has(`${PG_DIR}/1.send.1.json`), "the send");
+    await pgUntil(() => pgPosted(frame, "send-saved").length > 0, "the send-saved report");
+    assert.deepEqual(pgPosted(frame, "send-saved").map((p) => p.message), [{ type: "send-saved", n: 4 }]);
+    await pgFromFrame(frame, { type: "send", at: pgAt(3), notes: ["n1"] });
+    await pgQuiet();
+    assert.equal(pgPosted(frame, "send-saved").length, 1, "a send with no number is not reported");
+    await pgFromFrame(frame, { type: "send", n: 5, at: pgAt(4), notes: ["n-missing"] });
+    await pgQuiet();
+    assert.equal(pgPosted(frame, "send-saved").length, 1, "a send that was not written is not reported");
+  });
+
   // Adversarial where: a page that adds fields of its own to a documented message
   // (`file`, `path`, `id`, `index`, `target`) steers the write: the record or the
   // verdict is overwritten, another review's notes file is replaced, or the

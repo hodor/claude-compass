@@ -217,12 +217,13 @@ BAR_STYLE = """
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: #0e1116; color: #e6e9ef;
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.top { display: flex; align-items: center; gap: 10px; padding-left: 12px; background: #151a22;
-  border-bottom: 1px solid #262e3a; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; padding-left: 12px;
+  background: #151a22; border-bottom: 1px solid #262e3a; }
 [role=tablist] { flex: 0 1 auto; align-self: flex-end; min-width: 0; display: flex; gap: 4px;
   padding: 8px 0 0; overflow-x: auto; }
-.top .ask { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; background: none; border: 0;
-  color: #e6e9ef; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top .review-title { flex-basis: 100%; min-width: 0; margin: 0; padding: 8px 12px 0 0; background: none;
+  border: 0; color: #ffffff; font-size: 17px; font-weight: 600; line-height: 1.3; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
 .top .spacer { flex: 1 1 0; }
 .top .project { flex: 0 0 auto; margin: 0; padding: 2px 8px; border: 1px solid #3a4558; border-radius: 4px;
   color: #cfd6e2; font-size: 12px; font-weight: 600; white-space: nowrap; }
@@ -1757,8 +1758,8 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     else:
         banner = (f'<p class="review-state" role="status" title="{html.escape(words)}" data-state="{state}">'
                   f'{html.escape(words)}</p>')
-    heading = (f'<p class="ask" title="{html.escape(ask)}">{html.escape(ask)}</p>'
-               if any(d["paired"] for d in entries) else '<span class="spacer"></span>')
+    heading = (f'<h1 class="review-title" title="{html.escape(ask)}">{html.escape(ask)}</h1>'
+               if any(d["paired"] for d in entries) else "")
     band = ('<div class="review-band" role="status"><span>Compass is working</span></div>'
             if state in ("working", "preparing") else "")
     layer_script, widget_names = widget_layer()
@@ -1774,7 +1775,8 @@ def bar_html(question, documents, finished=False, working=False, activity=None, 
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{html.escape(tab_title)}</title><style>{BAR_STYLE if band else BAR_STYLE.replace(BAND_STYLE, "")}</style></head><body{marked}>'
-            f'{band}<header class="top">{origin}{banner}<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
-            f'{heading}{DECK_NAV}{done}</header>'
+            f'{band}<header class="top">{heading}{origin}{banner}'
+            f'<div role="tablist" aria-label="Documents of this review">{tabs}</div>'
+            f'<span class="spacer"></span>{DECK_NAV}{done}</header>'
             f'{waiting_list}{panels}<div hidden data-widget-types="{types}"></div>'
             f'<script>{layer_script}\n{BAR_SCRIPT}\n{FOLLOW_SCRIPT}</script></body></html>')

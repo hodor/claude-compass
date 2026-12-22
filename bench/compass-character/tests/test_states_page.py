@@ -124,7 +124,7 @@ def test_the_pictures_hold_one_figure_for_every_look_and_a_still_copy_each(
                 continue
             figures += len(FIGURE.findall(card["picture"]))
             stills += card["picture"].count('class="cn-still"')
-    pairs = len(MACHINE["proposed_pairs"]) * 2
+    pairs = len(MACHINE["decided_pairs"]) * 2
     assert figures == len(ITEMS) + pairs
     assert stills == figures
 
@@ -152,7 +152,7 @@ def test_the_pair_cards_ask_share_or_separate_and_recommend_share(lists):
     cards, _ = lists
     pairs = [c for c in cards[states_page.STEM]
              if c["id"].startswith("q-pair-")]
-    assert len(pairs) == len(MACHINE["proposed_pairs"]) == 5
+    assert len(pairs) == len(MACHINE["decided_pairs"]) == 5
     for card in pairs:
         assert card["choices"] == ["Share", "Separate"]
         assert card["recommended"] == "Share"

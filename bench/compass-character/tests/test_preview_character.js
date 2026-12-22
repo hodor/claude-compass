@@ -223,6 +223,36 @@ describe("the preview character", () => {
     }
   });
 
+  it("names the look it shows on the figure so a hover tells the state or event", () => {
+    const { api, clock } = made("state_send_working");
+    const figure = artOf(api);
+    assert.equal(figure.getAttribute("title"), "state_send_working");
+    assert.equal(withTag(figure, "title")[0].textContent, "state_send_working");
+    api.playEvent("event_send_send_failed");
+    assert.equal(artOf(api).getAttribute("title"), "event_send_send_failed");
+    clock.fire();
+    assert.equal(artOf(api).getAttribute("title"), "state_send_refused");
+  });
+
+  it("lets the figure take the pointer so its title shows on hover", () => {
+    const { doc } = made("state_send_idle");
+    const css = all(doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
+    assert.match(css, /\.cn-character-art\{[^}]*pointer-events:auto/);
+  });
+
+  it("settles an event into the state the caller names, and into its own when the name is not a state", () => {
+    const { api, clock } = made("state_send_idle");
+    api.playEvent("event_send_send_refused_nothing", "state_send_done");
+    clock.fire();
+    assert.equal(api.el.getAttribute("data-look"), "state_send_done");
+    api.playEvent("event_send_send_refused_nothing", "event_send_send_failed");
+    clock.fire();
+    assert.equal(api.el.getAttribute("data-look"), "state_send_idle", "an event id is not a state to settle into");
+    api.playEvent("event_send_send_refused_nothing", "nonsense");
+    clock.fire();
+    assert.equal(api.el.getAttribute("data-look"), "state_send_idle");
+  });
+
   it("keeps the place helper of the shipped character", () => {
     const { place } = character();
     const spot = place({ view: { w: 100, h: 100 }, size: { w: 20, h: 20 }, avoid: [{ x: 80, y: 80, w: 20, h: 20 }] });

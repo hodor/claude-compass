@@ -80,7 +80,7 @@ def test_a_look_is_shared_only_by_a_pair_the_table_proposes():
     users = {}
     for look_id, item in ITEMS:
         users.setdefault(item["look"], []).append(look_id)
-    proposed = {frozenset(pair) for pair in MACHINE.get("proposed_pairs", [])}
+    proposed = {frozenset(pair) for pair in [p["looks"] for p in MACHINE["decided_pairs"]]}
     for look, items in users.items():
         if len(items) > 1:
             assert frozenset(items) in proposed, (look, items)
@@ -91,7 +91,7 @@ def test_a_look_is_shared_only_by_a_pair_the_table_proposes():
 
 def test_every_proposed_pair_names_two_items_with_different_messages():
     messages = {look_id: item["message"] for look_id, item in ITEMS}
-    for first, second in MACHINE.get("proposed_pairs", []):
+    for first, second in [p["looks"] for p in MACHINE["decided_pairs"]]:
         assert messages[first] != messages[second]
 
 

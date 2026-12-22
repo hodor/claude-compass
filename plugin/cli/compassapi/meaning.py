@@ -103,7 +103,7 @@ SMALL_NUMBER_LIMIT = 10
 NUMBER = re.compile(
     r"\d+(?:[.,]\d+)*|\b(?:%s)\b" % "|".join(NUMBER_WORDS), re.I)
 SVG_LABEL = re.compile(r"<(text|title|desc)\b[^>]*>(.*?)</\1>", re.S | re.I)
-ARIA_LABEL = re.compile(r'aria-label="([^"]*)"')
+ARIA_LABEL = re.compile(r'aria-label=(?:"([^"]*)"|\'([^\']*)\')')
 TAG = re.compile(r"<[^>]+>")
 
 
@@ -141,7 +141,8 @@ def read_card_words(card: Dict[str, Any]) -> str:
         parts.extend(str(option.get(key, "")) for key in ("label", "text")
                      if option.get(key))
     picture = card.get("picture") or ""
-    parts.extend(html.unescape(label) for label in ARIA_LABEL.findall(picture))
+    parts.extend(html.unescape(double or single)
+                 for double, single in ARIA_LABEL.findall(picture))
     for _, found in SVG_LABEL.findall(picture):
         parts.append(html.unescape(TAG.sub("", found)))
     words = []

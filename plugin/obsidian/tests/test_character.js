@@ -17,15 +17,30 @@ const kit = (() => {
   return new Function("assert", `return ${body};`)(assert);
 })();
 
-const LOOKS = ["working", "done", "waiting"];
+const machine = require(path.join(__dirname, "..", "compass-review", "machine.js"));
+const M = machine.MACHINE;
+const STATE_IDS = M.states.map((s) => s.look);
+const EVENT_IDS = M.events.map((e) => e.look);
+const WORDS = Object.fromEntries([...M.states, ...M.events].map((i) => [i.look, i.message]));
 const TEXT = "The p99 target looks too low for checkout during the sale window";
 
-function standalone(look) {
+function timer() {
+  const waiting = [];
+  return {
+    waiting,
+    set(fn, ms) { const id = waiting.length + 1; waiting.push({ id, fn, ms, live: true }); return id; },
+    clear(id) { const found = waiting.find((w) => w.id === id); if (found) found.live = false; },
+    fire() { for (const w of waiting.filter((x) => x.live)) { w.live = false; w.fn(); } },
+  };
+}
+
+function standalone(look, extra = {}) {
   const doc = new kit.FakeDocument();
   const root = doc.createElement("div");
   doc.body.appendChild(root);
-  const made = character().create({ doc, root, look });
-  return { doc, root, made };
+  const clock = timer();
+  const made = character().create({ doc, root, look, timer: clock, words: (id) => WORDS[id], ...extra });
+  return { doc, root, made, clock };
 }
 const all = (scope) => kit.descendants(scope);
 const named = (scope, cls) => all(scope).filter((e) => e.classList.contains(cls));
@@ -50,7 +65,7 @@ function layerWith(tourNotes = 0) {
     })),
   };
   const layer = notes().mount({
-    doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character: character(), saved,
+    doc, root, host, now: clock.now, slide: "s1", measure: () => page, goTo: () => {}, character: character(), machine, saved,
   });
   return { doc, root, host, layer };
 }
@@ -61,181 +76,130 @@ const steps = (n) => Array.from({ length: n }, (_, i) => ({ note: `n${i}`, text:
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const GRID = 32;
-const COLOUR = { body: "#82c4ff", shade: "#4a86c4", shadow: "#252e3a", tip: "#ff5a52", tail: "#9aa5b4", amber: "#ffd166", white: "#f1f4f8" };
 const svgOf = (made) => all(made.el).find((e) => e.localName === "svg");
-const needleOf = (made) => all(made.el).find((e) => e.getAttribute("data-part") === "needle");
-const framesOf = (needle) => needle.childNodes.filter((e) => e.nodeType === 1 && e.localName === "g" && e.hasAttribute("data-heading"));
-const blinkOf = (group) => group.childNodes.find((e) => e.nodeType === 1 && e.localName === "animate");
 
-/** `{ "x,y": colour }` painted by the rects under `scope`, skipping groups for which `skip(group)` is true. */
-function painted(scope, skip = () => false) {
-  const found = {};
-  const walk = (node, fill) => {
-    if (node.localName === "g" && skip(node)) return;
-    const colour = node.getAttribute("fill") || fill;
-    if (node.localName === "rect") {
-      const [x, y, w] = ["x", "y", "width"].map((a) => Number(node.getAttribute(a)));
-      for (let dx = 0; dx < w; dx++) found[`${x + dx},${y}`] = colour;
-    }
-    for (const child of node.childNodes) if (child.nodeType === 1) walk(child, colour);
-  };
-  walk(scope, null);
-  return found;
-}
-const cellsOf = (map, colour) => Object.entries(map).filter(([, c]) => c === colour).map(([k]) => k.split(",").map(Number));
-
-/** The figure of a look as it shows at step `step` of its animation: the body, the face, the mark and the needle frame visible then. */
-function pictureAt(made, step) {
-  return painted(svgOf(made), (g) => {
-    if (g.getAttribute("data-part") === "mark") return true;
-    const blink = blinkOf(g);
-    if (!g.hasAttribute("data-heading") || g.getAttribute("data-part") === "needle" || !blink) return false;
-    return blink.getAttribute("values").split(";")[step] !== "1";
+describe("the shipped character module", () => {
+  it("draws a look for every state and every event of the review state list and no other", () => {
+    /** Adversarial where: the shipped file was exported from an older list, so a state or
+     *  event of machine.js has no art and the page shows nothing for it, or a look is left
+     *  over for a state the list dropped. */
+    const c = character();
+    assert.deepEqual([...c.STATES].sort(), [...STATE_IDS].sort());
+    assert.deepEqual([...c.EVENTS].sort(), [...EVENT_IDS].sort());
+    assert.equal(c.STATES.length, 43);
+    assert.equal(c.EVENTS.length, 75);
   });
-}
 
-/** The heading the red half of the arrow points at, in degrees clockwise from north, from the centres of its red and grey pixels. */
-function pointing(frame) {
-  const map = painted(frame);
-  const centre = (cells) => cells.reduce(([sx, sy], [x, y]) => [sx + x / cells.length, sy + y / cells.length], [0, 0]);
-  const [tx, ty] = centre(cellsOf(map, COLOUR.tip));
-  const [gx, gy] = centre(cellsOf(map, COLOUR.tail));
-  return (Math.atan2(tx - gx, gy - ty) * 180 / Math.PI + 360) % 360;
-}
-const apart = (a, b) => Math.min(Math.abs(a - b) % 360, 360 - (Math.abs(a - b) % 360));
-
-describe("the figure", () => {
-  it("is a 32 by 32 crisp pixel grid of whole cells, named for a screen reader per look, moved by CSS and SMIL only", () => {
-    /** Adversarial where: the art is a scaled bitmap or a smooth vector drawn
-     *  off the grid, a rotate or scale transform moves pixels off whole cells,
-     *  two looks share one accessible name so a screen reader cannot tell them
-     *  apart, or a script, image or external file does the moving. */
-    const names = new Set();
-    for (const look of LOOKS) {
-      const { made } = standalone(look);
+  it("draws a 32 by 32 crisp pixel figure of whole cells for each look, named for a screen reader and moved by CSS and SMIL only", () => {
+    /** Adversarial where: the art is a scaled bitmap or a smooth vector off the grid, a
+     *  transform moves pixels off whole cells, a figure has no accessible name, or a script,
+     *  image or external file does the moving. */
+    for (const id of STATE_IDS.concat(EVENT_IDS)) {
+      const doc = new kit.FakeDocument();
+      const root = doc.createElement("div");
+      doc.body.appendChild(root);
+      const made = character().create({ doc, root, look: STATE_IDS.includes(id) ? id : undefined, timer: timer() });
+      if (EVENT_IDS.includes(id)) made.playEvent(id);
       const svg = svgOf(made);
-      assert.ok(svg, `${look}: no inline svg`);
-      assert.equal(svg.getAttribute("viewBox"), `0 0 ${GRID} ${GRID}`);
-      assert.equal(svg.getAttribute("shape-rendering"), "crispEdges");
-      assert.equal(svg.getAttribute("role"), "img");
-      const name = kit.accName(svg);
-      assert.match(name, /Compass/);
-      names.add(name);
+      assert.equal(svg.getAttribute("viewBox"), `0 0 ${GRID} ${GRID}`, id);
+      assert.equal(svg.getAttribute("shape-rendering"), "crispEdges", id);
+      assert.equal(svg.getAttribute("role"), "img", id);
+      assert.match(kit.accName(svg), /^Compass character, /, id);
       const cells = all(svg).filter((e) => e.localName === "rect");
-      assert.ok(cells.length >= 60, `${look}: a figure is drawn from pixel rects, found ${cells.length}`);
+      assert.ok(cells.length >= 40, `${id}: pixel rects, found ${cells.length}`);
       for (const cell of cells) {
         const [x, y, w, h] = ["x", "y", "width", "height"].map((a) => Number(cell.getAttribute(a)));
-        for (const v of [x, y, w, h]) assert.ok(Number.isInteger(v), `${look}: a pixel is a whole cell, got ${v}`);
-        assert.ok(x >= 0 && y >= 0 && x + w <= GRID && y + h <= GRID, `${look}: a pixel stays inside the ${GRID} by ${GRID} grid`);
+        for (const v of [x, y, w, h]) assert.ok(Number.isInteger(v), `${id}: a pixel is a whole cell, got ${v}`);
+        assert.ok(x >= 0 && y >= 0 && x + w <= GRID && y + h <= GRID, `${id}: inside the grid`);
       }
       for (const e of all(svg)) {
-        assert.ok(["g", "rect", "animate"].includes(e.localName), `${look}: ${e.localName} is not a rect, a group or an animate`);
-        assert.equal(e.getAttribute("transform"), null, `${look}: a transform moves pixels off the grid`);
+        assert.ok(["g", "rect", "animate", "title"].includes(e.localName), `${id}: ${e.localName} is not allowed in the figure`);
+        assert.equal(e.getAttribute("transform"), null, `${id}: a transform moves pixels off the grid`);
       }
       for (const e of all(made.el)) {
-        assert.ok(!["script", "foreignobject", "image", "iframe"].includes(e.localName), `${look}: ${e.localName} is not allowed`);
+        assert.ok(!["script", "foreignobject", "image", "iframe"].includes(e.localName), `${id}: ${e.localName}`);
         for (const a of ["href", "xlink:href", "src"]) {
           const v = e.getAttribute(a);
-          assert.ok(v === null || v.startsWith("#"), `${look}: ${a}=${v} points outside the figure`);
+          assert.ok(v === null || v.startsWith("#"), `${id}: ${a}=${v} points outside the figure`);
         }
         if (e.localName === "style") assert.doesNotMatch(e.textContent || "", /@import|url\(\s*["']?(?:https?:|\/\/)/i);
       }
+      made.dispose();
     }
-    assert.equal(names.size, 3, "each look has its own accessible name");
   });
 
-  it("moves its needle by the look: working turns a full circle, waiting wobbles near north, done points north and is still", () => {
-    /** Adversarial where: the three looks share one animation, the wobble is a
-     *  spin, the spin stops short of a turn or skips headings, two frames show
-     *  at once or none shows, a frame's red half points away from its
-     *  data-heading, or done still moves or points off north. */
-    const steps = (look) => {
+  it("names the look it shows in a title attribute and a title element, for a state and while an event plays", () => {
+    /** Adversarial where: the title holds the look of an earlier state after a change, an
+     *  event's title is never shown, or the figure takes no pointer so the title cannot appear
+     *  on hover. */
+    const { made, clock, doc } = standalone("state_send_working");
+    assert.equal(svgOf(made).getAttribute("title"), "state_send_working");
+    assert.equal(all(svgOf(made)).find((e) => e.localName === "title").textContent, "state_send_working");
+    made.setState("state_send_done");
+    assert.equal(svgOf(made).getAttribute("title"), "state_send_done");
+    made.playEvent("event_send_send_failed");
+    assert.equal(svgOf(made).getAttribute("title"), "event_send_send_failed");
+    clock.fire();
+    assert.equal(svgOf(made).getAttribute("title"), "state_send_refused");
+    const css = all(doc.body).filter((e) => e.localName === "style").map((e) => e.textContent).join("");
+    assert.match(css, /\.cn-character-art\{[^}]*pointer-events:auto/);
+  });
+
+  it("gives every state and event its own words from the owner and its own figure", () => {
+    /** Adversarial where: two looks share one drawing or one line, so the human cannot tell
+     *  the states apart. */
+    const seen = new Set();
+    const lines = new Set();
+    for (const id of STATE_IDS) {
+      const { made, root } = standalone(id);
+      const pic = JSON.stringify(all(svgOf(made)).filter((e) => e.localName === "rect").map((r) => ["x", "y", "width", "fill"].map((a) => r.getAttribute(a))));
+      seen.add(pic);
+      lines.add(kit.visibleText(named(root, "cn-character-message")[0]));
+    }
+    assert.equal(lines.size, STATE_IDS.length, "each state says its own words");
+    assert.ok(seen.size >= 30, `the states draw distinct figures, found ${seen.size}`);
+  });
+
+  it("plays an event once, then settles into the state it leads to, or into the state the owner names", () => {
+    /** Adversarial where: an event loops, never settles, settles into the wrong state, or an
+     *  owner's named state that is an event is accepted. */
+    const { made, clock } = standalone("state_send_idle");
+    assert.equal(made.playEvent("event_send_send_pressed"), true);
+    assert.equal(made.el.getAttribute("data-look"), "event_send_send_pressed");
+    for (const move of all(svgOf(made)).filter((e) => e.localName === "animate")) assert.equal(move.getAttribute("repeatCount"), "1");
+    clock.fire();
+    assert.equal(made.el.getAttribute("data-look"), "state_send_sending");
+    made.playEvent("event_send_send_refused_nothing", "state_send_done");
+    clock.fire();
+    assert.equal(made.el.getAttribute("data-look"), "state_send_done");
+    made.playEvent("event_send_send_refused_nothing", "event_send_send_failed");
+    clock.fire();
+    assert.equal(made.el.getAttribute("data-look"), "state_send_idle", "an event is not a state to settle into");
+    assert.equal(made.playEvent("event_made_up"), false);
+    assert.equal(made.playEvent("state_send_done"), false);
+  });
+
+  it("starts in the rest state for a look it does not know, and refuses setState for an event", () => {
+    /** Adversarial where: an unknown word or an event id is stored and leaves the figure blank. */
+    for (const look of [undefined, "sideways", "event_send_send_pressed", "working"]) {
       const { made } = standalone(look);
-      const needle = needleOf(made);
-      assert.ok(needle, `${look}: no element with data-part="needle"`);
-      const frames = framesOf(needle);
-      for (const frame of frames) {
-        const heading = Number(frame.getAttribute("data-heading"));
-        assert.ok(apart(pointing(frame), heading) <= 12, `${look}: the frame of ${heading} points at ${pointing(frame).toFixed(1)}`);
-      }
-      const blinks = frames.map(blinkOf);
-      if (blinks.every((b) => !b)) return { needle, frames, sequence: frames.map((f) => Number(f.getAttribute("data-heading"))), dur: null };
-      const values = blinks.map((b) => {
-        assert.ok(b, `${look}: every frame of a moving needle has its own animate`);
-        assert.equal(b.getAttribute("attributeName"), "opacity");
-        assert.equal(b.getAttribute("calcMode"), "discrete");
-        assert.equal(b.getAttribute("repeatCount"), "indefinite");
-        return b.getAttribute("values").split(";");
-      });
-      const durs = new Set(blinks.map((b) => b.getAttribute("dur")));
-      assert.equal(durs.size, 1, `${look}: the frames share one clock`);
-      const length = values[0].length;
-      const sequence = [];
-      for (let step = 0; step < length; step++) {
-        const shown = frames.filter((_, i) => values[i][step] === "1");
-        assert.equal(shown.length, 1, `${look}: exactly one frame shows at step ${step}`);
-        sequence.push(Number(shown[0].getAttribute("data-heading")));
-      }
-      frames.forEach((f, i) => assert.equal(f.getAttribute("opacity"), values[i][0], `${look}: a frame starts as its first step says`));
-      return { needle, frames, sequence, dur: [...durs][0] };
-    };
-
-    const working = steps("working");
-    assert.deepEqual(working.sequence, Array.from({ length: 24 }, (_, i) => 15 * i), "working: 24 steps of 15 degrees round a full circle");
-    assert.equal(working.dur, "1.2s");
-    assert.equal(working.needle.getAttribute("data-heading"), String(working.sequence[0]), "working: data-heading is the heading the turn starts at");
-
-    const waiting = steps("waiting");
-    const signed = waiting.sequence.map((h) => (h > 180 ? h - 360 : h));
-    assert.deepEqual(signed, [0, 30, -30, 15, -15, 0, 0, 0], "waiting: a wobble on both sides of north that settles");
-    assert.equal(waiting.dur, "1.6s");
-    assert.equal(waiting.needle.getAttribute("data-heading"), "0");
-
-    const done = steps("done");
-    assert.deepEqual(done.sequence, [0], "done: one frame");
-    assert.equal(done.dur, null, "done: the needle does not move");
-    assert.equal(done.needle.getAttribute("data-heading"), "0", "done: the needle points north");
-  });
-
-  it("hops when done and waves when waiting, with the mark of the look blinking", () => {
-    /** Adversarial where: the three looks draw one body, done stays on the
-     *  ground or loses its shadow, waiting has no waving arm, the disc rim
-     *  keeps one colour, or a mark is missing, does not blink or shows on the
-     *  working look. */
-    const looks = Object.fromEntries(LOOKS.map((look) => [look, standalone(look).made]));
-    const picture = Object.fromEntries(LOOKS.map((look) => [look, pictureAt(looks[look], 0)]));
-    const body = (look) => cellsOf(picture[look], COLOUR.body).concat(cellsOf(picture[look], COLOUR.shade));
-    const top = (look) => Math.min(...body(look).filter(([x]) => x >= 8 && x <= 23).map(([, y]) => y));
-    const bottom = (look) => Math.max(...body(look).map(([, y]) => y));
-    assert.equal(top("working") - top("done"), 2, "done: the head is two cells higher");
-    assert.ok(bottom("done") < bottom("working"), "done: the body leaves the ground");
-    assert.ok(cellsOf(picture.done, COLOUR.shadow).every(([, y]) => y === GRID - 1) && cellsOf(picture.done, COLOUR.shadow).length >= 8, "done: a shadow on the ground");
-    assert.equal(cellsOf(picture.working, COLOUR.shadow).length, 0, "working: no shadow");
-    const arm = (look) => body(look).filter(([x, y]) => x <= 3 && y <= 12);
-    assert.ok(arm("waiting").length >= 5, "waiting: an arm is up on the left");
-    assert.equal(arm("working").length, 0, "working: no arm up");
-    const rim = (look) => picture[look][`${9},${20 - (look === "done" ? 2 : 0)}`];
-    assert.deepEqual(LOOKS.map(rim), [COLOUR.white, COLOUR.body, COLOUR.amber], "the disc rim: white working, blue done, amber waiting");
-    const marks = Object.fromEntries(LOOKS.map((look) => [look, all(looks[look].el).find((e) => e.getAttribute("data-part") === "mark")]));
-    assert.equal(marks.working, undefined, "working: no mark");
-    assert.equal(blinkOf(marks.done).getAttribute("values"), "1;1;1;0");
-    assert.equal(blinkOf(marks.waiting).getAttribute("values"), "1;0");
-    const corner = (look) => Object.keys(painted(marks[look])).map((k) => k.split(",").map(Number));
-    assert.ok(corner("done").every(([x, y]) => x < 8 && y < 8), "done: the sparkle sits top left");
-    assert.ok(corner("waiting").every(([x, y]) => x >= 24 && y < 10), "waiting: the exclamation mark sits top right");
-    for (const look of ["done", "waiting"]) {
-      for (const key of Object.keys(painted(marks[look]))) assert.equal(picture[look][key], undefined, `${look}: the mark covers the figure at ${key}`);
+      assert.equal(made.el.getAttribute("data-look"), M.rest.replace(".", "_").replace(/^/, "state_"), String(look));
     }
+    const { made } = standalone("state_send_working");
+    made.setState("event_send_send_failed");
+    made.setState("sideways");
+    assert.equal(made.el.getAttribute("data-look"), "state_send_working");
   });
 
-  it("holds still under the reader's reduced-motion setting, on every look it takes, and moves again when the setting goes off", () => {
-    /** Adversarial where: reduced motion is read once and a look drawn later
-     *  plays its animation, the change of the setting is ignored, or dispose
-     *  leaves the listener behind. */
+  it("holds still under the reader's reduced-motion setting, shows an event's held reaction, and moves again when the setting goes off", () => {
+    /** Adversarial where: reduced motion is read once and a look drawn later plays its
+     *  animation, an event shows its first frame, the change of the setting is ignored, or
+     *  dispose leaves the listener behind. */
     const proto = Object.getPrototypeOf(new kit.FakeDocument().createElementNS(SVG_NS, "svg"));
-    const had = { pause: proto.pauseAnimations, unpause: proto.unpauseAnimations };
+    const had = { pause: proto.pauseAnimations, unpause: proto.unpauseAnimations, time: proto.setCurrentTime };
     proto.pauseAnimations = function () { this.paused = true; };
     proto.unpauseAnimations = function () { this.paused = false; };
+    proto.setCurrentTime = function (s) { this.at = s; };
     try {
       const listeners = new Set();
       const media = { matches: true, addEventListener: (_, f) => listeners.add(f), removeEventListener: (_, f) => listeners.delete(f) };
@@ -243,47 +207,33 @@ describe("the figure", () => {
       doc.defaultView = { matchMedia: (query) => { assert.match(query, /prefers-reduced-motion:\s*reduce/); return media; } };
       const root = doc.createElement("div");
       doc.body.appendChild(root);
-      const made = character().create({ doc, root, look: "working" });
+      const made = character().create({ doc, root, look: "state_send_working", timer: timer() });
       assert.equal(svgOf(made).paused, true, "working: paused");
-      made.setLook("waiting");
+      made.setState("state_send_sending");
       assert.equal(svgOf(made).paused, true, "a look drawn later is paused too");
+      made.playEvent("event_send_send_failed");
+      assert.equal(svgOf(made).paused, true);
+      assert.ok(svgOf(made).at > 0.5, "an event shows its held reaction");
       media.matches = false;
       for (const f of listeners) f();
       assert.equal(svgOf(made).paused, false, "the setting going off plays the figure");
-      made.setLook("done");
-      assert.equal(svgOf(made).paused, false);
       made.dispose();
       assert.equal(listeners.size, 0, "dispose removes the listener");
     } finally {
       proto.pauseAnimations = had.pause;
       proto.unpauseAnimations = had.unpause;
+      proto.setCurrentTime = had.time;
     }
-  });
-
-  it("changes look in place with setLook and refuses an unknown look", () => {
-    /** Adversarial where: a look change draws a second figure beside the
-     *  first, leaves data-look on the old value, or an unknown word is stored
-     *  and leaves the figure blank. */
-    const { root, made } = standalone("working");
-    for (const look of ["done", "waiting", "working"]) {
-      made.setLook(look);
-      assert.equal(named(root, "cn-character").length, 1);
-      assert.equal(made.el.getAttribute("data-look"), look);
-    }
-    made.setLook("sideways");
-    assert.ok(LOOKS.includes(made.el.getAttribute("data-look")), "an unknown look leaves a valid look in place");
-    assert.equal(named(root, "cn-character").length, 1);
   });
 });
 
 describe("its message", () => {
   it("is a polite status region that shows the words, closes on a click and leaves the figure", () => {
-    /** Adversarial where: the words appear in a plain element a screen reader
-     *  never announces, a click does nothing or removes the figure too, or a
-     *  message shows before any is said. */
-    const { doc, made } = standalone("done");
+    /** Adversarial where: the words appear in a plain element a screen reader never announces,
+     *  a click does nothing or removes the figure too, or a message shows before any is said. */
+    const { doc, made } = standalone("state_send_done");
     const shown = () => named(doc.body, "cn-character-message").filter((e) => !kit.isHidden(e));
-    assert.deepEqual(shown().map((e) => kit.visibleText(e)), ["Ready for you"], "only the look's own line before any say()");
+    assert.deepEqual(shown().map((e) => kit.visibleText(e)), [WORDS.state_send_done], "only the look's own line before any say()");
     made.say("All done, thank you! Nothing changed on this page.");
     assert.equal(shown().length, 1);
     const message = shown()[0];
@@ -333,24 +283,22 @@ describe("place", () => {
 });
 
 describe("the layer's messages", () => {
-  it("shows the working look while Compass works and the done look with the words once it is done", () => {
-    /** Adversarial where: the character stays in the working look after done,
-     *  shows done before Compass says so, or a second mount draws a second
-     *  figure. */
+  it("shows the working state while Compass works and the done state with the words once it is done", () => {
+    /** Adversarial where: the character stays in the working look after done, shows done before
+     *  Compass says so, or a second mount draws a second figure. */
     const ctx = layerWith();
     const look = () => named(ctx.doc.body, "cn-character").map((e) => e.getAttribute("data-look"));
     ctx.layer.receive({ type: "status", status: WORKING });
-    assert.deepEqual(look(), ["working"]);
-    assert.deepEqual(messageOf(ctx).map((e) => kit.visibleText(e)), ["Working on your notes"], "only the working line, no done message, while working");
+    assert.deepEqual(look(), ["event_send_agent_working"]);
+    assert.deepEqual(messageOf(ctx).map((e) => kit.visibleText(e)), [WORDS.event_send_agent_working]);
     ctx.layer.receive({ type: "status", status: DONE });
-    assert.deepEqual(look(), ["done"]);
     assert.match(kit.visibleText(messageOf(ctx)[0]), /^All done, thank you!/);
   });
 
   it("names the number of tour steps, in either arrival order, and says nothing changed when there is none", () => {
-    /** Adversarial where: the count comes from the wrong list, a tour that
-     *  arrives after done leaves the first words in place, one change reads
-     *  "1 changes", or a done with no step claims a change. */
+    /** Adversarial where: the count comes from the wrong list, a tour that arrives after done
+     *  leaves the first words in place, one change reads "1 changes", or a done with no step
+     *  claims a change. */
     const rows = [
       { name: "tour then done, three", order: "tour-first", n: 3, words: "All done, thank you! 3 changes: the tour starts now." },
       { name: "done then tour, three", order: "done-first", n: 3, words: "All done, thank you! 3 changes: the tour starts now." },

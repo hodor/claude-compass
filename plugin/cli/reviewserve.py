@@ -298,6 +298,7 @@ HOST_SCRIPT = r"""
               return null;
             });
           }
+          if (response.ok && message && message.type === "send") deliver({ type: "send-saved", n: message.n });
           return response.ok ? response.json() : null;
         }).then(function (answer) {
           if (answer && answer.type === "saved" && message && (message.type === "notes" || message.type === "answer" || message.type === "widget")) deliver(answer);
@@ -341,16 +342,29 @@ HOST_SCRIPT = r"""
     var waited = turn;
     waited.then(function () {
       if (turn !== waited) reloadWhenSaved();
-      else if (!unsaved) location.reload();
+      else if (!unsaved) {
+        deliver({ type: "page", state: "reloading" });
+        location.reload();
+      }
     });
   }
-  source.onopen = function () { showNotice(false); };
-  source.onerror = function () { showNotice(true); };
+  var streamLost = false;
+  source.onopen = function () {
+    showNotice(false);
+    if (streamLost) deliver({ type: "connection", state: "connected" });
+    streamLost = false;
+  };
+  source.onerror = function () {
+    showNotice(true);
+    if (!streamLost) deliver({ type: "connection", state: "reconnecting" });
+    streamLost = true;
+  };
   source.onmessage = function (event) {
     try {
       var message = JSON.parse(event.data);
       if (message && message.type === "page-changed") {
         source.close();
+        deliver({ type: "page", state: "stale" });
         reloadWhenSaved();
         return;
       }

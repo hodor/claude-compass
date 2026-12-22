@@ -28,6 +28,11 @@ COMPASS = parts.GROUP_COMPASS
 AGENTS = parts.GROUP_AGENTS
 OTHER = parts.GROUP_OTHER
 
+SYSTEM = "Claude Code's system prompt"
+NOTICES = "Claude Code notices"
+MESSAGES = "your messages"
+MODEL_OUTPUT = "the model's own output"
+
 
 def stamp(seconds=0):
     return (NOW - timedelta(days=1, seconds=seconds)).isoformat().replace(
@@ -209,20 +214,33 @@ def test_a_request_is_shared_out_by_characters_and_the_parts_add_up(world):
     reading = read(world)
     rule = tokens_of(reading, COMPASS, "rule compass-pipeline")
     own = tokens_of(reading, OTHER, parts.OWN)
-    rest = tokens_of(reading, OTHER, parts.OTHER)
+    system = tokens_of(reading, OTHER, SYSTEM)
+    notices = tokens_of(reading, OTHER, NOTICES)
+    typed_text = tokens_of(reading, OTHER, MESSAGES)
+    written = tokens_of(reading, OTHER, MODEL_OUTPUT)
     # request 1: input 60 and cache write 600 over the 600 characters present
-    # (rule 300, own 100, the rest 200); request 2: input 5 and write 60 over
-    # the 60 new characters, read 600 over the 600 already there.
+    # (rule 300, own 100, prompt 100, 50 left in the instructions, typed 50);
+    # request 2: input 5 and write 60 over the 60 new characters (typed 20,
+    # reply 40), read 600 over the 600 already there.
     assert rule["input"] == pytest.approx(30)
     assert rule["cache_write"] == pytest.approx(300)
     assert rule["cache_read"] == pytest.approx(300)
     assert own["input"] == pytest.approx(10)
     assert own["cache_write"] == pytest.approx(100)
     assert own["cache_read"] == pytest.approx(100)
-    assert rest["input"] == pytest.approx(20 + 5)
-    assert rest["cache_write"] == pytest.approx(200 + 60)
-    assert rest["cache_read"] == pytest.approx(200)
-    assert rest["output"] == pytest.approx(10)
+    assert system["input"] == pytest.approx(10)
+    assert system["cache_write"] == pytest.approx(100)
+    assert system["cache_read"] == pytest.approx(100)
+    assert notices["input"] == pytest.approx(5)
+    assert notices["cache_write"] == pytest.approx(50)
+    assert notices["cache_read"] == pytest.approx(50)
+    assert typed_text["input"] == pytest.approx(5 + 5 * 20 / 60)
+    assert typed_text["cache_write"] == pytest.approx(50 + 20)
+    assert typed_text["cache_read"] == pytest.approx(50)
+    assert written["input"] == pytest.approx(5 * 40 / 60)
+    assert written["cache_write"] == pytest.approx(40)
+    assert written["output"] == pytest.approx(10)
+    assert tokens_of(reading, OTHER, parts.OTHER)["total"] == 0
     assert_adds_up(reading)
 
 
@@ -271,7 +289,8 @@ def test_text_sent_again_after_compaction_counts_to_its_own_part(world):
     ])
     reading = read(world)
     rule = tokens_of(reading, COMPASS, "rule compass-pipeline")
-    other = tokens_of(reading, OTHER, parts.OTHER)
+    summary = tokens_of(reading, OTHER, MODEL_OUTPUT)
+    system = tokens_of(reading, OTHER, SYSTEM)
     # request 1 wrote 10,400 characters, 300 of them the rule. Request 2 holds
     # the prompt (100, already cached), the summary (200) and the rule (300)
     # again: input 100 splits 60 to the rule and 40 to the summary, and the
@@ -280,8 +299,8 @@ def test_text_sent_again_after_compaction_counts_to_its_own_part(world):
     assert rule["cache_write"] == pytest.approx(300)
     assert rule["input"] == pytest.approx(60)
     assert rule["cache_read"] == pytest.approx(0)
-    assert other["input"] == pytest.approx(40)
-    assert other["cache_read"] == pytest.approx(100)
+    assert summary["input"] == pytest.approx(40)
+    assert system["cache_read"] == pytest.approx(100)
     assert_adds_up(reading)
 
 
@@ -333,8 +352,8 @@ def test_output_goes_to_the_group_of_the_session_that_wrote_it(world):
         shape("h4", 10), api_call("q4", "h4"),
         say("m4", 60, "q4", [text(1)], out=19, write=10)])
     reading = read(world)
-    assert tokens_of(reading, AGENTS, parts.OTHER)["output"] == pytest.approx(13 + 19)
-    assert tokens_of(reading, OTHER, parts.OTHER)["output"] == pytest.approx(11 + 17)
+    assert tokens_of(reading, AGENTS, MODEL_OUTPUT)["output"] == pytest.approx(13 + 19)
+    assert tokens_of(reading, OTHER, MODEL_OUTPUT)["output"] == pytest.approx(11 + 17)
     assert_adds_up(reading)
 
 
@@ -360,9 +379,9 @@ def test_a_compass_agent_splits_body_skills_and_work_into_their_groups(world):
     assert written(COMPASS, "skill obsidian") == pytest.approx(
         lead_chars + prefix + 800)
     # the rest of its system prompt (500) and the main session's prompt (10)
-    assert written(OTHER, parts.OTHER) == pytest.approx(510)
+    assert written(OTHER, SYSTEM) == pytest.approx(510)
     # the brief it was given
-    assert written(AGENTS, parts.OTHER) == pytest.approx(200)
+    assert written(AGENTS, MESSAGES) == pytest.approx(200)
     assert_adds_up(reading)
 
 
@@ -391,8 +410,9 @@ def test_skill_and_agent_lines_split_into_one_part_each(world):
     assert written(COMPASS, "agent builder") == pytest.approx(len(agent_lines[0]) + 1)
     assert written(OTHER, parts.OWN) == pytest.approx(
         len(skill_lines[2]) + 1 + len(agent_lines[1]) + 1)
-    # the prompt and the text around the lists
-    assert written(OTHER, parts.OTHER) == pytest.approx(10 + 40 + 15)
+    # the prompt, and the text around the lists
+    assert written(OTHER, SYSTEM) == pytest.approx(10)
+    assert written(OTHER, NOTICES) == pytest.approx(40 + 15)
     assert_adds_up(reading)
 
 
@@ -426,8 +446,11 @@ def test_skill_bodies_arrive_by_call_command_and_after_compaction(world):
     assert written(OTHER, parts.OWN) == pytest.approx(60)
     # the prompt (10, written by request 1), the call, its result, the typed
     # command and the wrapper of the invoked skills (500 less the two bodies)
-    assert written(OTHER, parts.OTHER) == pytest.approx(
-        10 + call_chars + 20 + tag_chars + 40)
+    assert written(OTHER, SYSTEM) == pytest.approx(10)
+    assert written(OTHER, parts.TOOL_CALLS) == pytest.approx(call_chars)
+    assert written(OTHER, parts.TOOL_RESULTS) == pytest.approx(20)
+    assert written(OTHER, MESSAGES) == pytest.approx(tag_chars)
+    assert written(OTHER, NOTICES) == pytest.approx(40)
     assert_adds_up(reading)
 
 
@@ -458,7 +481,9 @@ def test_a_compass_command_result_and_a_hook_text_are_parts_of_their_own(world):
     assert written(OTHER, parts.OWN) == pytest.approx(33)
     # the prompt (10, written by request 1), the two calls and the result of
     # the other command
-    assert written(OTHER, parts.OTHER) == pytest.approx(10 + calls + 100)
+    assert written(OTHER, SYSTEM) == pytest.approx(10)
+    assert written(OTHER, parts.TOOL_CALLS) == pytest.approx(calls)
+    assert written(OTHER, parts.TOOL_RESULTS) == pytest.approx(100)
     assert_adds_up(reading)
 
 
@@ -469,8 +494,8 @@ def test_a_hook_success_record_never_counts_toward_a_part(world):
         api_call("q1", "h1"),
         say("m1", 80, "q1", [text(1)], write=10)])
     reading = read(world)
-    assert tokens_of(reading, OTHER, parts.OTHER)["cache_write"] == pytest.approx(10)
-    assert [r["part"] for r in reading.by_part] == [parts.OTHER]
+    assert tokens_of(reading, OTHER, SYSTEM)["cache_write"] == pytest.approx(10)
+    assert [r["part"] for r in reading.by_part] == [SYSTEM]
 
 
 # ----- sums, models and what is printed
@@ -490,7 +515,7 @@ def test_a_model_without_a_price_keeps_part_tokens_and_no_cost(world):
         shape("h1", 10), api_call("q1", "h1"),
         say("m1", 80, "q1", [text(1)], model=UNPRICED, inp=10, write=10)])
     reading = read(world)
-    row = part_of(reading, OTHER, parts.OTHER)
+    row = part_of(reading, OTHER, SYSTEM)
     assert row["tokens"]["total"] == pytest.approx(20)
     assert row["cost_usd"] is None
     assert all(g["cost_usd"] is None for g in reading.by_group.values())
@@ -580,5 +605,7 @@ def test_records_of_the_wrong_shape_are_skipped_and_the_rest_still_splits(world)
                                           "usage": "none"}}])
     reading = read(world)
     assert reading.totals["requests"] == 1
-    assert tokens_of(reading, OTHER, parts.OTHER)["cache_write"] == pytest.approx(10)
+    assert {row["group"] for row in reading.by_part} == {OTHER}
+    assert part_of(reading, OTHER, SYSTEM) is not None
+    assert tokens_of(reading, OTHER, parts.OTHER)["total"] == 0
     assert_adds_up(reading)
