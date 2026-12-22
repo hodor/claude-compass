@@ -308,6 +308,11 @@ class Connection:
         self.loop.handle(self, request)
 
 
+def describe_error(error):
+    """The type and message of `error` on one line."""
+    return " ".join(f"{type(error).__name__}: {error}".split())
+
+
 def write_error(message):
     """Write `message` to stderr, where there is one."""
     with contextlib.suppress(OSError, ValueError, AttributeError):
@@ -400,7 +405,7 @@ class Loop:
         try:
             fn(*args)
         except Exception as error:  # noqa: BLE001
-            self.log(" ".join(f"{type(error).__name__}: {error}".split()))
+            self.log(describe_error(error))
 
     def run(self):
         """Serve until `stop`; a signal wakes the poll when this is the main

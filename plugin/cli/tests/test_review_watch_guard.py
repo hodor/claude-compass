@@ -326,5 +326,23 @@ class ServiceThreads(Watched):
         self.assertIn("RuntimeError: first second", lines[0])
 
 
+class SwallowedErrors(unittest.TestCase):
+    ERROR = RuntimeError("first\nsecond")
+
+    def test_an_event_stream_that_closes_on_an_error_leaves_a_line_in_the_service_log(self):
+        held = mock.MagicMock()
+        held._send_news.side_effect = self.ERROR
+        reviewserve.EventRequest.check(held)
+        held.finish.assert_called_once_with()
+        held.service.log.assert_called_once_with("a page's event stream failed (RuntimeError: first second)")
+
+    def test_a_request_answered_as_not_handled_leaves_a_line_in_the_service_log(self):
+        handler = mock.MagicMock()
+        handler.dispatch.side_effect = self.ERROR
+        reviewserve.Handler.answer_verb(handler, "GET")
+        self.assertEqual(handler.answer.call_args.args[0], 500)
+        handler.service.log.assert_called_once_with("a request failed (RuntimeError: first second)")
+
+
 if __name__ == "__main__":
     unittest.main()
