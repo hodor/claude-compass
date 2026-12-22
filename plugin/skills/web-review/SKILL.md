@@ -49,7 +49,7 @@ Card rules, each with its reason:
 
 ## A page with nothing to decide
 
-A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line and returns: wait for nothing, and run no `--wait`. Leave the "You decide" box out of the record and the page, because no decision is asked. Only the browser shows such a page; any other editor gets `not shown`.
+A page that only shows the human something, with no question to answer, goes with `compass review <record> <page> --read-only --title "<what it shows>"`. The command prints one line and returns: wait for nothing, and run no `--wait`. Leave the "You decide" box out of the record and the page, because no decision is asked. The bar shows only Close and the line "To read: nothing to answer". Only the browser shows such a page; any other editor gets `not shown`.
 
 ## Waiting for a send
 
@@ -106,7 +106,11 @@ A revision never drops what the human approved or liked without saying so. Its t
 
 A widget is a control made by one factory registered with one type; the layer needs no other change.
 
-Its rules and a whole counter widget: `widget-example.md`. Read it before writing one. In short, register a factory with its type:
+- Declare the type `{ name, fields }`, a unique short `name` and the saved fields.
+- Write the factory `(host) => widget`; `host` is `{ doc, save(record) }`.
+- The widget has `draw(parent)`, `state()`, `save()` giving `{ type, ...state() }` and `restore(record)`; it calls `host.save(widget.save())` after each change, its one way to save.
+- Register each type once; a factory with no type or a taken type is refused. A saved record of an unregistered type stays in the file, drawn as a `data-widget-missing` marker.
+- Built-ins: `plugin/obsidian/compass-review/widgets/index.js`. A whole counter widget: `widget-example.md`.
 
 ```js
 CompassNotes.createWidgetRegistry().register({ name: "example-counter", fields: ["id", "count"] }, factory);
