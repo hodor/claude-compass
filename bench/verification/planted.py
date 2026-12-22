@@ -34,7 +34,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -43,9 +42,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "bench" / "overhead"))
+sys.path.append(str(REPO_ROOT / "plugin" / "cli"))
 
 import launch  # noqa: E402
 import records  # noqa: E402
+import tmplib  # noqa: E402
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -737,17 +738,9 @@ def judge(project, *, repo_root, private_root=None, claude_cmd=None):
 # ------------------------------------------------------------------------ main
 
 
-def _forget_readonly(function, path, _excinfo):
-    os.chmod(path, stat.S_IWRITE)
-    function(path)
-
-
 def _remove_tree(path):
-    """Delete a scratch folder, clearing the read-only flag git sets on object files."""
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_forget_readonly)
-    else:
-        shutil.rmtree(path, onerror=_forget_readonly)
+    """Delete a scratch folder, git's read-only object files included."""
+    tmplib.remove_tree(path)
 
 
 def _judge_lines(result):
@@ -780,18 +773,31 @@ def main(argv=None):
     if args.json and not Path(args.json).absolute().parent.is_dir():
         print(f"the folder of --json {args.json} does not exist", file=sys.stderr)
         return 2
-    made_here = args.root is None
-    root = Path(tempfile.mkdtemp(prefix="tally-probe-")) if made_here else Path(args.root)
+    if args.root is not None:
+        return _probe(args, Path(args.root), started, lang_kwargs)[0]
+    root = Path(tempfile.mkdtemp(prefix="tally-probe-"))
+    holds_evidence = False
+    try:
+        code, holds_evidence = _probe(args, root, started, lang_kwargs)
+    finally:
+        if not holds_evidence:
+            _remove_tree(root)
+    if holds_evidence:
+        print(f"probe folder kept: {root}", file=sys.stderr)
+    return code
+
+
+def _probe(args, root, started, lang_kwargs):
+    """Build the probe project in `root`, run its suite and checks and print
+    the report. Returns `(exit code, whether the folder holds evidence)`."""
     try:
         project = build(root, repo_root=REPO_ROOT, **lang_kwargs)
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
-        return 2
+        return 2, False
     except ProbeError as error:
         print(f"build failed: {error}", file=sys.stderr)
-        if made_here:
-            print(f"probe folder kept: {root}", file=sys.stderr)
-        return 1
+        return 1, True
     green, suite_line = run_suite(project, **lang_kwargs)
     cli = project / ".claude" / "cli" / "compass"
     checks = run_checks(project, cli=cli, **lang_kwargs)
@@ -823,12 +829,7 @@ def main(argv=None):
             "judge": judged,
             "wall_seconds": wall,
         }, indent=2) + "\n", encoding="utf-8")
-    if made_here:
-        if ok:
-            _remove_tree(root)
-        else:
-            print(f"probe folder kept: {root}", file=sys.stderr)
-    return 0 if ok else 1
+    return (0, False) if ok else (1, True)
 
 
 if __name__ == "__main__":

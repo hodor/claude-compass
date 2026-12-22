@@ -40,6 +40,7 @@ sys.path.insert(0, str(TRIAL.parents[1] / "plugin" / "cli"))
 
 import build_pages  # noqa: E402
 import score  # noqa: E402
+import tmplib  # noqa: E402
 
 CANDIDATES = ("waapi", "lottie", "theatre", "motion-canvas", "revideo", "manim")
 EDITOR_ONLY = ("rive",)
@@ -113,27 +114,27 @@ def make_ask(model=None):
     if executable is None:
         raise RuntimeError("claude is not on PATH")
     command[0] = executable
-    workdir = tempfile.TemporaryDirectory(prefix="engine-trial-", ignore_cleanup_errors=True)
 
     def ask(prompt):
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            done = subprocess.run(command, input=prompt, text=True, encoding="utf-8", stdout=out, stderr=err,
-                                  timeout=ASK_TIMEOUT_SECONDS, cwd=workdir.name,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            out.seek(0)
-            err.seek(0)
-            stdout = out.read().decode("utf-8", errors="replace")
-            stderr = err.read().decode("utf-8", errors="replace")
-        if done.returncode != 0:
-            raise RuntimeError(f"claude exited {done.returncode}: {stderr[:200]}")
-        data = json.loads(stdout)
-        if data.get("is_error") or not isinstance(data.get("result"), str):
-            raise RuntimeError("claude reported an error")
-        usage = data.get("usage", {})
-        total_input = sum(usage.get(key, 0) for key in
-                          ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-        return data["result"], {"input_tokens": total_input, "output_tokens": usage.get("output_tokens", 0),
-                                "model": next(iter(data.get("modelUsage", {})), None)}
+        with tmplib.scratch_folder("engine-trial-") as workdir:
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                done = subprocess.run(command, input=prompt, text=True, encoding="utf-8", stdout=out, stderr=err,
+                                      timeout=ASK_TIMEOUT_SECONDS, cwd=workdir,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                out.seek(0)
+                err.seek(0)
+                stdout = out.read().decode("utf-8", errors="replace")
+                stderr = err.read().decode("utf-8", errors="replace")
+            if done.returncode != 0:
+                raise RuntimeError(f"claude exited {done.returncode}: {stderr[:200]}")
+            data = json.loads(stdout)
+            if data.get("is_error") or not isinstance(data.get("result"), str):
+                raise RuntimeError("claude reported an error")
+            usage = data.get("usage", {})
+            total_input = sum(usage.get(key, 0) for key in
+                              ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            return data["result"], {"input_tokens": total_input, "output_tokens": usage.get("output_tokens", 0),
+                                    "model": next(iter(data.get("modelUsage", {})), None)}
 
     return ask
 

@@ -37,6 +37,10 @@ from pathlib import Path
 
 from build_sample import DEFAULT_OUT, check_out_dir
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "plugin" / "cli"))
+
+import tmplib  # noqa: E402
+
 RUNS = 2
 ASK_TIMEOUT_SECONDS = 900
 METHODS = ("claude", "second", "both")
@@ -273,39 +277,39 @@ def make_ask(family):
     if executable is None:
         raise RuntimeError(f"{command[0]} is not on PATH")
     command[0] = executable
-    workdir = tempfile.TemporaryDirectory(prefix="note-kind-", ignore_cleanup_errors=True)
 
     def ask(prompt):
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            done = subprocess.run(
-                command,
-                input=prompt,
-                text=True,
-                encoding="utf-8",
-                stdout=out,
-                stderr=err,
-                timeout=ASK_TIMEOUT_SECONDS,
-                cwd=workdir.name,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            stdout = done.stdout if done.stdout is not None else _read_back(out)
-            stderr = done.stderr if done.stderr is not None else _read_back(err)
-        if done.returncode != 0:
-            raise RuntimeError(f"{family} exited {done.returncode}: {stderr[:200]}")
-        if family == "claude":
-            try:
-                data = json.loads(stdout)
-            except ValueError:
-                raise RuntimeError("claude printed output that is not JSON") from None
-            if not isinstance(data, dict):
-                raise RuntimeError("claude printed JSON that is not an object")
-            if data.get("is_error"):
-                raise RuntimeError("claude reported an error")
-            result = data.get("result")
-            if not isinstance(result, str):
-                raise RuntimeError("claude reply holds no result text")
-            return result
-        return stdout
+        with tmplib.scratch_folder("note-kind-") as workdir:
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                done = subprocess.run(
+                    command,
+                    input=prompt,
+                    text=True,
+                    encoding="utf-8",
+                    stdout=out,
+                    stderr=err,
+                    timeout=ASK_TIMEOUT_SECONDS,
+                    cwd=workdir,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                stdout = done.stdout if done.stdout is not None else _read_back(out)
+                stderr = done.stderr if done.stderr is not None else _read_back(err)
+            if done.returncode != 0:
+                raise RuntimeError(f"{family} exited {done.returncode}: {stderr[:200]}")
+            if family == "claude":
+                try:
+                    data = json.loads(stdout)
+                except ValueError:
+                    raise RuntimeError("claude printed output that is not JSON") from None
+                if not isinstance(data, dict):
+                    raise RuntimeError("claude printed JSON that is not an object")
+                if data.get("is_error"):
+                    raise RuntimeError("claude reported an error")
+                result = data.get("result")
+                if not isinstance(result, str):
+                    raise RuntimeError("claude reply holds no result text")
+                return result
+            return stdout
 
     return ask
 
