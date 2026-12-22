@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -99,8 +100,9 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
 
 
 class ColdReadError(Exception):
-    """The reader could not be run or its answer is not the expected form;
-    the message is a plain sentence."""
+    """The reader could not be run, its answer is not the expected form, or a
+    picture loads what cannot be rendered; the message is a plain
+    sentence."""
 
 
 def hash_prompt() -> str:
@@ -254,15 +256,22 @@ def describe_page(title: str, cards: Sequence[Dict[str, Any]],
     return "\n".join(lines)
 
 
-def render_picture(card: Dict[str, Any],
-                   out: Union[str, Path]) -> Optional[Path]:
+def render_picture(card: Dict[str, Any], out: Union[str, Path],
+                   folder: Union[str, Path, None] = None) -> Optional[Path]:
     """Render a card's picture to the PNG `out` with the shared headless
     browser, on the page's own background and at the size of its view box.
-    Returns `out`, or None when the card has no picture (no browser starts).
-    Raises shotlib.ShotError when no browser can be started or opened."""
+    `folder` is the record's folder, where the files the picture names by a
+    relative address are read from. Returns `out`, or None when the card has
+    no `svg` picture (no browser starts). Raises ColdReadError for a load the
+    deck check refuses, and shotlib.ShotError when no browser can be started
+    or opened."""
     picture = card.get("picture") or ""
     if "<svg" not in picture:
         return None
+    files, problems = decklib.find_named_files(picture, folder)
+    if problems:
+        raise ColdReadError("the picture cannot be rendered: %s"
+                            % "; ".join(problems))
     found = VIEW_BOX.search(picture)
     width, height = (math.ceil(float(found.group(1))),
                      math.ceil(float(found.group(2)))) if found \
@@ -274,13 +283,24 @@ def render_picture(card: Dict[str, Any],
             '%s' % (PICTURE_BACKGROUND, width, height, picture))
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    folder = tempfile.mkdtemp(prefix="compass-picture-")
+    scratch = Path(tempfile.mkdtemp(prefix="compass-picture-"))
     try:
-        source = Path(folder) / "picture.html"
+        for name in files:
+            try:
+                (scratch / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(folder) / name, scratch / name)
+            except OSError as exc:
+                raise ColdReadError(
+                    "the picture cannot be rendered: %s could not be copied: "
+                    "%s" % (name.as_posix(), exc.strerror or exc))
+        # A new name, so the page takes the place of no copied file or folder.
+        handle, made = tempfile.mkstemp(suffix=".html", dir=str(scratch))
+        os.close(handle)
+        source = Path(made)
         source.write_text(page, encoding="utf-8")
         shot.take(str(source), out, width=width, height=height, wait_ms=100)
     finally:
-        tmplib.remove_tree(folder)
+        tmplib.remove_tree(str(scratch))
     return out
 
 

@@ -248,6 +248,14 @@ def _has_media_type(path, family):
     return PurePosixPath(unquote(path)).suffix.lower() in _list_media_suffixes(family)
 
 
+def _split_path(address):
+    """The segments of a relative address as a browser asks for them: no
+    query or fragment, and no `.` segment before the last, which stays because
+    a browser reads it as a folder."""
+    segments = _strip_query(address).split("/")
+    return [part for part in segments[:-1] if unquote(part) != "."] + segments[-1:]
+
+
 def _find_file_problem(folder, address, family):
     """Why a page in `folder` cannot show the file the relative address
     `address` names as `family` (`image` or `video`), or None when it can."""
@@ -256,9 +264,7 @@ def _find_file_problem(folder, address, family):
         return "starts at a root; name the file from the page's folder"
     if "\\" in path or any(ord(c) < 32 for c in path):
         return "holds a backslash or a control character"
-    segments = path.split("/")
-    # A browser reads a `.` at the end as a folder, so that one stays.
-    parts = [part for part in segments[:-1] if unquote(part) != "."] + segments[-1:]
+    parts = _split_path(address)
     if any(unquote(part) == ".." for part in parts):
         return "leaves the page's folder"
     if any(set(unquote(part)) & set("/\\:\0") for part in parts):
@@ -1074,8 +1080,34 @@ def _check_loads(parser, problems, folder):
         seen.add((kind, target))
         problems.append("%s loads %s from outside the file; a page opened "
                         "from disk cannot load it" % (kind, target))
+
+
+def _check_local_paths(parser, problems):
     for path in _local_paths(parser.path_texts):
         problems.append("local absolute path in the page: %s" % path)
+
+
+def find_named_files(markup, folder):
+    """`(files, problems)` for what `markup` loads: the path under `folder`,
+    the record's folder, of each picture or video file it names, and the
+    problem lines the page check has for its loads. With `folder` None a
+    named file is a problem, and `files` is empty when there is any
+    problem."""
+    parser = _PageParser()
+    parser.feed(markup)
+    parser.close()
+    parser.finish()
+    named = list(dict.fromkeys(parser.files))
+    if folder is None and named:
+        return [], ["%s loads %s, and no record folder is given" % load
+                    for load in named]
+    problems = []
+    _check_loads(parser, problems,
+                 None if folder is None else Path(folder).resolve())
+    if problems:
+        return [], problems
+    return list(dict.fromkeys(Path(*map(unquote, _split_path(address)))
+                              for _, address in named)), []
 
 
 def _unresolved_warnings(parser):
@@ -1575,6 +1607,7 @@ def check_page(page, units=None):
     records = _Records(page.resolve().parent)
     problems = []
     _check_loads(parser, problems, page.resolve().parent)
+    _check_local_paths(parser, problems)
     _check_ids(parser, problems)
     _check_cards(parser, problems)
     _check_answers(parser, problems)
