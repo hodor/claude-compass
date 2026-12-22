@@ -21,7 +21,7 @@ Card limits:
 
 Card options:
 
-- A card may list `options` for a pick between pictures, texts or videos: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. `id` is one word used once, `kind` is `picture`, `text` or `video`, `label` is optional. A card lists `choices` or `options`, not both; `recommended` may name an option id. The page draws the choice widget; the pick and a text field save like an answer. The card file holds one `option: {json}` line each.
+- A card may list `options` for a pick between pictures, texts or videos: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. `id` is one word used once, `kind` is `picture`, `text` or `video`, `label` is optional. A card lists `choices` or `options`, not both; `recommended` may name an option id. The page draws the choice widget, with Other last; the pick and a text field save like an answer. The card file holds one `option: {json}` line each.
 
 Card list as JSON:
 
@@ -37,6 +37,7 @@ Card list as JSON:
 Question choices:
 
 - A `question` card may list `choices`, one-word strings: `"choices": ["Flat", "Nested", "Neither"]`. The page draws them as one group of choices with a text field under the question. With none listed it offers Yes, No and Not sure. A `recommended` field names one of those choices as the one to go with; the review bar's "Go with recommended" sets it on every question still unanswered, and sets Right on every unanswered guess answer.
+- Never list Other on a card. The page adds it last to every question, with `choices` or `options`, and takes a listed Other, in any case, as that one. Read `other` as his own answer, explained in its text. Expect the card to stay open until he writes that text. A marked guess offers no Other.
 - A marked guess draws the Waiting on you mark on every card. On a card with `"ask_guesses": "yes"` each guess also gets Right, Wrong and Not sure and its own text field, right after the guess. The card file holds it as an `ask_guesses: yes` line.
 
 

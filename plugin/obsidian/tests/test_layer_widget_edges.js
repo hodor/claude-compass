@@ -50,7 +50,7 @@ describe("layer: a choice whose stored pick is no longer an option of the card",
       ["from a widget record", { widgets: [{ type: "choice", id: "c-q", options: OPTIONS, picked: "opt-gone", text: "earlier" }] }],
     ]) {
       const ctx = start(saved);
-      assert.deepEqual(tiles(ctx).map((t) => t.getAttribute("aria-checked")), ["false", "false"], label);
+      assert.deepEqual(tiles(ctx).map((t) => t.getAttribute("aria-checked")), ["false", "false", "false"], label);
       kit.type(kit.descendants(ctx.root).find((e) => e.localName === "textarea"), "more words");
       const record = ctx.host.of("widget").pop().record;
       assert.equal(record.text, "more words", label);

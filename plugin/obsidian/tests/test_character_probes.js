@@ -209,7 +209,7 @@ describe("the Got it words", () => {
     const ctx = layerWith({ extraWidgets: [{ type: boom, factory: boomFactory }], sets: [(doc) => widgetSet(doc, "boom", "boom-1"), (doc) => choiceSet(doc, "c-q")] });
     for (const kind of ["good", "good", "bad", "research", "note"]) ctx.mark(kind);
     const choice = kit.descendants(ctx.root).filter((e) => e.getAttribute("role") === "radio");
-    assert.equal(choice.length, 3, "the choice widget is drawn");
+    assert.equal(choice.length, 4, "the choice widget is drawn, Other last");
     choice[0].click();
     const before = ctx.host.of("widget").length;
     ctx.layer.receive({ type: "finished" });

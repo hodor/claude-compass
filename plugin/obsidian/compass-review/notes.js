@@ -1685,11 +1685,17 @@
       if (finished) return 0;
       let set = 0;
       for (const view of answerViews.values()) {
-        if (chosenOf(view) !== null) continue;
-        const want = view.set.getAttribute("data-recommended");
-        const radio = nonEmptyString(want) ? view.radios.find((r) => r.value === want) : null;
-        if (!radio) continue;
-        view.widget.restore({ ...view.widget.save(), choice: radio.value });
+        const listed = view.set.getAttribute("data-recommended");
+        if (!nonEmptyString(listed)) continue;
+        const want = isOtherChoice(listed) ? "other" : listed;
+        const record = view.widget.save();
+        // A pick between options is drawn as tiles, the other answers as radios.
+        let patch = null;
+        if (Array.isArray(record.options)) {
+          if (!nonEmptyString(record.picked) && record.options.some((o) => isObject(o) && o.id === want)) patch = { picked: want };
+        } else if (chosenOf(view) === null && view.radios.some((r) => r.value === want)) patch = { choice: want };
+        if (!patch) continue;
+        view.widget.restore({ ...record, ...patch });
         saveWidget(view.widget.save(), view);
         set += 1;
       }
@@ -1700,11 +1706,18 @@
       return set;
     }
 
-    // Whether a widget record holds an answer: a choice other than none, or a text.
+    function isOtherChoice(word) {
+      return typeof word === "string" && word.trim().toLowerCase() === "other";
+    }
+
+    // Whether a widget record holds an answer: a choice other than none, or a text. Other is an
+    // answer only with the text that explains it.
     function recordAnswered(record) {
       const word = isObject(record) ? (record.choice !== undefined ? record.choice : record.picked) : null;
       const text = isObject(record) ? record.text : null;
-      return (nonEmptyString(word) && word !== "-") || (typeof text === "string" && text.trim() !== "");
+      const written = typeof text === "string" && text.trim() !== "";
+      if (isOtherChoice(word)) return written;
+      return (nonEmptyString(word) && word !== "-") || written;
     }
 
     // The questions of the page (the fieldsets named by data-answer-id) and those with no answer, in
@@ -1763,7 +1776,7 @@
         if (declared.includes("text") && typeof have.text === "string") record.text = have.text;
       }
       if (declared.includes("picked") && Array.isArray(record.options) && record.picked !== null && record.picked !== undefined &&
-          !record.options.some((o) => isObject(o) && o.id === record.picked)) record.picked = null;
+          !isOtherChoice(record.picked) && !record.options.some((o) => isObject(o) && o.id === record.picked)) record.picked = null;
       return { record, stored: !!have || !!savedWidget(type, id) };
     }
 
@@ -2362,7 +2375,8 @@
         }
         if (!isObject(record) || !Array.isArray(record.options) || !nonEmptyString(record.picked)) continue;
         const option = record.options.find((o) => isObject(o) && o.id === record.picked);
-        const label = option && nonEmptyString(option.label) ? option.label : option && nonEmptyString(option.text) ? option.text : record.picked;
+        const label = option && nonEmptyString(option.label) ? option.label : option && nonEmptyString(option.text) ? option.text
+          : isOtherChoice(record.picked) ? "Other" : record.picked;
         const words = label.replace(/[.\s]+$/, "");
         if (words !== "") chosen.push(`Chosen: ${words}.`);
       }

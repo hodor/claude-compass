@@ -5009,7 +5009,7 @@ describe("layer: answers on questions and guesses", () => {
     };
     const ctx = startAnswerLayer(saved);
     const q1 = radiosOf(answerSet(ctx, "q1"));
-    assert.deepEqual(q1.map((r) => [r.value, !!r.checked]), [["yes", true], ["no", false], ["not-sure", false]]);
+    assert.deepEqual(q1.map((r) => [r.value, !!r.checked]), [["yes", true], ["no", false], ["not-sure", false], ["other", false]]);
     assert.equal(answerSet(ctx, "q1").querySelector("textarea").value, "stored\nwords \"q\"");
     assert.deepEqual(radiosOf(answerSet(ctx, "q1.g1")).map((r) => !!r.checked), [false, false, false]);
     assert.equal(answerSet(ctx, "q1.g1").querySelector("textarea").value, "only text");

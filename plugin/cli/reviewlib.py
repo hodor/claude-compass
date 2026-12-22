@@ -186,6 +186,9 @@ handed on after it closes, by the next waiter.
   null, `text` a string, `about` the words of the question or guess answered and
   `at` an ISO time. The page's surface writes an answer whole each time, through
   `save_answer`; a write of notes, a draft or a send leaves `answers` as it is.
+  Every question also offers the choice `other`, whether or not the page's
+  radios list it; its text holds the explanation, and without one the question
+  is open.
 - Widgets: the notes file of a page also holds `widgets`, `{"[<type>, <id>]":
   {"record", "at"}}` (the key a JSON list of the type and the id), the whole record each widget of the page last saved, written
   through `save_widget` and read with `held_widgets`. A widget record whose id is
@@ -269,6 +272,7 @@ _ANSWER_ABOUT = re.compile(r'\bdata-about="([^"]*)"')
 _INPUT_TAG = re.compile(r"<input\b[^>]*>", re.I)
 _INPUT_TYPE = re.compile(r'\btype="radio"', re.I)
 _INPUT_VALUE = re.compile(r'\bvalue="([^"]*)"')
+OTHER_CHOICE = "other"
 _GUESS_ANSWER = re.compile(r"^(.*)\.g(\d+)$", re.S)
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
 _REVISION_NAME = re.compile(r"\.revision\.(\d+)\.(\d+)\.json$")
@@ -2232,7 +2236,8 @@ def page_answers(page_text):
 
 def page_fields(page_text):
     """`{id: {"about", "choices"}}` for each answer of a page: the words
-    answered and the values of its radio choices, in page order."""
+    answered and the values of its radio choices, in page order. A question, any
+    answer but a marked guess's, also offers `other`."""
     fields = {}
     for tag in _FIELDSET_TAG.finditer(page_text):
         answer_id = _ANSWER_ID.search(tag.group(0))
@@ -2243,24 +2248,31 @@ def page_fields(page_text):
         inside = page_text[tag.end(): end if end >= 0 else len(page_text)]
         values = [html.unescape(value.group(1)) for radio in _INPUT_TAG.finditer(inside)
                   if _INPUT_TYPE.search(radio.group(0)) and (value := _INPUT_VALUE.search(radio.group(0)))]
-        fields[html.unescape(answer_id.group(1))] = {
-            "about": html.unescape(about.group(1)) if about else "", "choices": values}
+        name = html.unescape(answer_id.group(1))
+        if not _GUESS_ANSWER.match(name) and OTHER_CHOICE not in values:
+            values.append(OTHER_CHOICE)
+        fields[name] = {"about": html.unescape(about.group(1)) if about else "", "choices": values}
     return fields
 
 
 def _given(answer):
-    """Whether a stored answer holds a choice or a text."""
+    """Whether a stored answer holds a choice or a text; the choice `other`
+    counts only with the text that explains it."""
     if not isinstance(answer, dict):
         return False
     choice, text = answer.get("choice"), answer.get("text")
-    return (isinstance(choice, str) and choice.strip() not in ("", "-")) or (isinstance(text, str) and text.strip() != "")
+    written = isinstance(text, str) and text.strip() != ""
+    if isinstance(choice, str) and choice.strip().lower() == OTHER_CHOICE:
+        return written
+    return (isinstance(choice, str) and choice.strip() not in ("", "-")) or written
 
 
 def open_questions(compass_vault, request_path, request, positions):
     """`{position: [answer id]}` for the documents among `positions` whose
     `.html` page holds a question (a `data-answer-id` fieldset) with no answer
     in the document's notes file, in page order; a document with none is left
-    out. An answer is given once it holds a choice or a text."""
+    out. An answer is given once it holds a choice or a text, `other` once it
+    holds a text."""
     located = locate(compass_vault, request)
     if located is None:
         return {}
