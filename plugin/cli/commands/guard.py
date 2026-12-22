@@ -10,8 +10,8 @@ or guts a vault document, an Edit that blanks a long vault passage. A
 denial is the JSON permission decision on stdout with exit 0 (the CLI never
 exits 2); the reason names the rule and the colder home for the text.
 
-Scratch areas stay open, so cleanup keeps working: `.compass/tmp/`, agent
-`.tmp-tests/`, worktrees under `.claude/worktrees/`, the session scratchpad and system
+Scratch areas stay open, so cleanup keeps working: `.compass/tmp/`,
+`.tmp-tests/`, agent worktrees under `.claude/worktrees/`, the session scratchpad and system
 temp dirs, and Python bytecode caches.
 
 A document under review in Obsidian (a pending `compass review` request)
@@ -82,8 +82,8 @@ def _is_scratch(raw, project_root):
     """True when a path names a scratch area: deletable by design. A path
     inside the project is judged by its place in it: `.compass/tmp/`,
     `.tmp-tests/`, `.claude/worktrees/` and bytecode caches are scratch, and
-    so is all of a project that is itself a worktree; outside it, the system temp dirs (wherever TEMP points) and the
-    session scratchpad."""
+    so is all of a project that is itself a worktree. Outside the project the
+    system temp dirs (wherever TEMP points) and the session scratchpad are."""
     text = _posix(raw).strip().strip("'\"")
     low = text.lower()
     if low.startswith("/tmp/") or low.startswith("/var/folders/"):
@@ -95,7 +95,7 @@ def _is_scratch(raw, project_root):
         top = root.resolve()
         inside = resolved.is_relative_to(top)
         if inside and not _WORKTREE_ROOT.search(_posix(top).lower() + "/"):
-            cand = "/" + _posix(resolved.relative_to(top)).lower()
+            cand = "/" + _posix(resolved.relative_to(top.parent)).lower()
     except (OSError, ValueError):
         cand, inside = low, True
     base = cand.rstrip("/").rsplit("/", 1)[-1]

@@ -524,13 +524,18 @@ def report_lines(data):
 
 
 def _inside_git_work_tree(path):
-    """True when a folder above `path`, up to any project temp folder, holds
-    a `.git` entry."""
+    """True when a folder above `path` holds a `.git` entry and no project
+    temp folder that git ignores lies between them."""
     try:
         probe = Path(path).resolve()
     except (OSError, ValueError):
         probe = Path(path).absolute()
-    return any((folder / ".git").exists() for folder in tmplib.below_project_temp(probe.parents))
+    for folder in probe.parents:
+        if folder.name == tmplib.PROJECT_TEMP and (folder / ".gitignore").is_file():
+            return False
+        if (folder / ".git").exists():
+            return True
+    return False
 
 
 def _save_path(choice):

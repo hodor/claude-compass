@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import runtmp
+import tmplib
 import vaultlib
 from commands import cache, guard
 
@@ -100,6 +101,7 @@ def test_a_path_in_the_project_temp_folder_is_in_no_git_work_tree(tmp_path):
     """Adversarial where: the check for a committable place reads a scratch
     path as part of the project's repository."""
     (tmp_path / "project" / ".git").mkdir(parents=True)
+    tmplib.project_temp(tmp_path / "project")
 
     assert not cache._inside_git_work_tree(tmp_path / "project" / PROJECT_TEMP / "a" / "f.json")
     assert cache._inside_git_work_tree(tmp_path / "project" / "a" / "f.json")
@@ -206,3 +208,87 @@ def test_the_default_base_is_the_project_temp_folder(monkeypatch):
     monkeypatch.delenv("COMPASS_TEST_TMP", raising=False)
 
     assert runtmp.base_folder() == REPO_ROOT / PROJECT_TEMP
+
+
+def git_project(tmp_path):
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    return project
+
+
+def test_with_tmp_hands_help_flags_to_the_command(tmp_path):
+    """Adversarial where: `-h` or `--help` of the wrapped command is answered
+    by compass, so the command never runs and the exit code is 0."""
+    project = git_project(tmp_path)
+
+    done = with_tmp(project, "--", sys.executable, "-c", "import sys; print(sys.argv[1:])", "-h", "--help")
+    own = with_tmp(project, "--help")
+
+    assert done.stdout.strip() == "['-h', '--help']", done.stderr
+    assert own.returncode == 0
+    assert "compass with-tmp --" in own.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="batch shims are a Windows thing")
+def test_with_tmp_passes_arguments_through_a_batch_shim_unchanged(tmp_path):
+    """Adversarial where: npm and npx are `.cmd` files, and cmd.exe reads `|`,
+    `&` and `>` in their arguments as operators."""
+    project = git_project(tmp_path)
+    (project / "show.py").write_text("import sys, json; print(json.dumps(sys.argv[1:]))", encoding="utf-8")
+    shim = project / "shim.cmd"
+    shim.write_text(f'@"{sys.executable}" "{project / "show.py"}" %*\n', encoding="utf-8")
+    arguments = ["foo|bar", "a&b", "x>made", "two words", "C:\\dir\\"]
+
+    done = with_tmp(project, "--", str(shim), *arguments)
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == arguments
+    assert not (project / "made").exists()
+
+
+def test_with_tmp_inside_a_vault_repository_uses_the_project_temp_folder(tmp_path):
+    """Adversarial where: a vault that is its own repository gets a temp folder
+    inside it, whose files the vault lookups read as documents."""
+    project = git_project(tmp_path)
+    (project / ".compass" / ".git").mkdir(parents=True)
+
+    done = with_tmp(project / ".compass", "--", sys.executable, "-c",
+                    "import tempfile; print(tempfile.gettempdir())")
+
+    assert Path(done.stdout.strip()).resolve().is_relative_to((project / PROJECT_TEMP).resolve()), done.stderr
+
+
+@pytest.mark.parametrize("folder, scratch", [(".compass", "tmp/x"), (".claude", "worktrees/w/x")])
+def test_the_guard_keeps_scratch_when_the_project_root_is_a_dot_folder(tmp_path, folder, scratch):
+    """Adversarial where: a path judged relative to such a root loses the name
+    that makes it scratch."""
+    root = tmp_path / folder
+    root.mkdir()
+
+    assert guard._is_scratch(scratch, root)
+    assert not guard._is_scratch("notes.md", root)
+
+
+def test_a_temp_folder_git_does_not_ignore_stays_part_of_the_work_tree(tmp_path):
+    """Adversarial where: a private file saved into a `.tmp-tests` folder that
+    nothing ignores can be committed."""
+    project = git_project(tmp_path)
+
+    assert cache._inside_git_work_tree(project / PROJECT_TEMP / "m.json")
+    (project / PROJECT_TEMP).mkdir()
+    (project / PROJECT_TEMP / ".gitignore").write_text("*\n", encoding="utf-8")
+    assert not cache._inside_git_work_tree(project / PROJECT_TEMP / "m.json")
+
+
+ELSEWHERE = re.compile(r"(?i)<scratchpad>|\b(?:a|the) (?:session scratchpad|temp (?:folder|dir|directory)\b)")
+
+
+def test_no_shipped_agent_or_skill_sends_temporary_files_elsewhere():
+    """Adversarial where: a guide names the scratchpad or an unnamed temp
+    folder as the place for an agent's files."""
+    offenders = [
+        f"{path.parent.name}/{path.name}: {match.group(0)}"
+        for path in shipped_documents() if path.parent.name != "rules"
+        for match in ELSEWHERE.finditer(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
