@@ -11,12 +11,14 @@ The main port is `COMPASS_REVIEW_HOME_PORT`, else `HOME_PORT`, else the next
 free one below it. A client that cannot attach a project starts that project's
 Python service, and `review-service-<YYYY-MM>.log` in the Compass home says why.
 
-One machine service runs at a time: a recorded one whose process runs its binary
-is asked for `SILENT_SECONDS`, and a send it does not answer uses the Python
-service. A start that fails is written to `review-service.failure`, so the sends
-that waited for it on the lock start nothing themselves. A project held by a
-live Python service stays with it: the machine's service releases a project that
-a Python service took while it was being attached.
+A service whose process runs and does not answer is asked for `SILENT_SECONDS`
+and is never doubled: a send the machine's service does not answer uses the
+Python service, and a send of a project whose Python service does not answer
+stays with that one. A start that fails is written to `review-service.failure`,
+so the sends that waited for it on the lock, and would start the same binary,
+start nothing themselves. A project held by a live Python service stays with it:
+the machine's service releases a project that a Python service took while it was
+being attached, and until it confirms the release `serve.json` names it.
 
 A Compass install holds `service/bin/` beside the folder of this module:
 `manifest.json`, which names the file and SHA-256 of each target's binary, and
@@ -62,9 +64,9 @@ HOME_PORT = 8769
 HOME_PORT_TRIES = 10
 RECORD_NAME = "review-service.json"
 LOCK_NAME = "review-service.lock"
-# `{id, why}` of the last start that failed.
+# `{id, why, build}` of the last start that failed.
 FAILURE_NAME = "review-service.failure"
-# How long a recorded service that runs and does not answer is asked again.
+# How long a service that runs and does not answer is asked again.
 SILENT_SECONDS = 10
 # The longest a client waits for the starts before its own.
 LOCK_SECONDS = 60
@@ -91,6 +93,14 @@ _PID = re.compile(r"[1-9][0-9]{0,8}")
 
 class _NoService(Exception):
     """The machine's service cannot serve the project; the text says why."""
+
+
+class _NoBuild(_NoService):
+    """This install gives no binary to start."""
+
+
+class _Silent(_NoService):
+    """The recorded service runs and does not answer, whatever the install."""
 
 
 def find_compass_home():
@@ -308,18 +318,20 @@ def start(vault):
 
 
 def _find_own_service(vault):
-    """The `serve.json` of the project when it names a live process, other than
-    the machine's service, that proves the project's secret; else None."""
-    import reviewpost
+    """The `serve.json` of the project when it names a live service of its own,
+    other than the machine's: one that proves the project's secret, or one that
+    runs and does not answer; else None."""
     import reviewserve
 
     info = reviewserve.read_info(vault)
-    if info is None or not reviewpost.is_alive(info["pid"]):
-        return None
     record = _read_record()
-    if record is not None and record["pid"] == info["pid"]:
+    if info is None or (record is not None and record["pid"] == info["pid"]):
         return None
-    return info if reviewserve.probe_service(info) else None
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    if state == reviewserve.SILENT:
+        log(f"{vault}: the project's service, process {info['pid']}, does not answer on port {info['port']}; "
+            "the send stays with it")
+    return None if state == reviewserve.ABSENT else info
 
 
 def _list_project(vault):
@@ -390,27 +402,30 @@ def _is_service_process(pid):
         return False
 
 
+def may_be_service(info, answered):
+    """Whether the live process `info` names can be a project's service that is
+    slow to answer: nothing answered, the process runs Python or the review
+    service binary, and its port is taken."""
+    if answered:
+        return False
+    name = Path(_find_image(info["pid"])).name
+    return (name.lower().startswith("python") or name.startswith(BINARY)) and _is_taken(info["port"])
+
+
 def _ask_recorded_service():
     """`(record, challenge)` of the service the machine record names; the
-    challenge is None when no such service runs. `_NoService` when the recorded
+    challenge is None when no such service runs. `_Silent` when the recorded
     process runs the service's binary and does not prove the secret in time."""
-    import reviewpost
     import reviewserve
 
     record = _read_record()
     if record is None:
         return None, None
-    deadline = time.monotonic() + SILENT_SECONDS
-    while reviewpost.is_alive(record["pid"]):
-        challenge = reviewserve.ask_service_challenge(record)
-        if challenge is not None:
-            return record, challenge
-        if not _is_service_process(record["pid"]):
-            break
-        if time.monotonic() > deadline:
-            raise _NoService(f"the review service, process {record['pid']}, does not answer on port {record['port']}")
-        time.sleep(0.2)
-    return record, None
+    state, challenge = reviewserve.wait_for_service(record, SILENT_SECONDS,
+                                                    lambda info, answered: _is_service_process(info["pid"]))
+    if state == reviewserve.SILENT:
+        raise _Silent(f"the review service, process {record['pid']}, does not answer on port {record['port']}")
+    return record, challenge
 
 
 def _read_failure():
@@ -419,40 +434,47 @@ def _read_failure():
     return reviewlib.read_json(find_compass_home() / FAILURE_NAME)
 
 
-def _note_failure(why):
+def _note_failure(why, build):
     import reviewserve
 
     with contextlib.suppress(OSError):
-        reviewserve.write_ports(find_compass_home() / FAILURE_NAME, {"id": os.urandom(8).hex(), "why": str(why)})
+        reviewserve.write_ports(find_compass_home() / FAILURE_NAME,
+                                {"id": os.urandom(8).hex(), "why": str(why), "build": build})
+
+
+def _name_build(digest):
+    """What a failed start is kept under: the SHA-256 of the binary a send
+    starts, or this install, which gives none."""
+    return digest or f"no build in {SERVICE_BIN}"
 
 
 def _reach_service():
     """`(record, challenge)` of the machine's service, started when none runs,
-    under the start lock. A start that failed while this call waited for the lock
-    is its failure too."""
+    under the start lock. A start that failed while this call waited for the
+    lock is its failure too, when this call would start the same binary."""
     import reviewserve
 
     seen = _read_failure()
+    build = _name_build(_read_build()[2])
     with reviewserve.hold_file_lock(find_compass_home() / LOCK_NAME, LOCK_SECONDS):
         failed = _read_failure()
-        if failed is not None and failed != seen:
+        if failed is not None and failed != seen and failed.get("build") in (None, build):
             raise _NoService(f"the start this send waited for failed: {failed.get('why')}")
         try:
             service, challenge = _ask_recorded_service()
             if challenge is None:
                 service, challenge = _start_service()
         except (_NoService, OSError, RuntimeError) as why:
-            _note_failure(why)
+            _note_failure(why, None if isinstance(why, _Silent)
+                          else _name_build(None) if isinstance(why, _NoBuild) else build)
             raise
     return service, challenge
 
 
-def _find_python_service(vault, attached):
-    """The `{port, pid, secret}` of a live Python service of the project, other
-    than the machine's service that `attached` names, that proves its secret;
-    else None."""
+def read_python_info(vault):
+    """`{port, pid, secret}` of the Python service `serve-python.json` records
+    for the project, or None."""
     import reviewlib
-    import reviewpost
     import reviewserve
 
     held = reviewlib.read_json(reviewserve.build_python_info_path(vault))
@@ -462,23 +484,44 @@ def _find_python_service(vault, attached):
     port, pid, secret = held.get("port"), held.get("pid"), held.get("secret")
     if not (type(port) is int and 0 < port < 65536 and type(pid) is int and pid > 0 and isinstance(secret, str)):
         return None
-    if port == attached["port"] or pid == attached["pid"] or not reviewpost.is_alive(pid):
+    return {"port": port, "pid": pid, "secret": secret}
+
+
+def _find_python_service(vault, attached):
+    """The `{port, pid, secret}` of a live Python service of the project, other
+    than the machine's service that `attached` names: one that proves its
+    secret, or runs and does not answer; else None."""
+    import reviewserve
+
+    info = read_python_info(vault)
+    if info is None or info["port"] == attached["port"] or info["pid"] == attached["pid"]:
         return None
-    info = {"port": port, "pid": pid, "secret": secret}
-    return info if reviewserve.probe_service(info) else None
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    return None if state == reviewserve.ABSENT else info
 
 
 def _give_back(vault, attached, python):
     """Have the machine's service release the project it serves as `attached`
-    names, and name the Python service `python` in `serve.json` again."""
+    names, and then name the Python service `python` in `serve.json`; whether it
+    confirmed the release. With no confirmation `serve.json` keeps naming the
+    machine's service, so the next send attaches and asks for the release
+    again."""
     import reviewserve
 
     challenge = reviewserve.ask_service_challenge(attached)
-    if challenge:
-        reviewserve.post_call(attached, "stop", {}, challenge, reviewserve.PROBE_SECONDS)
-    reviewserve.write_info(vault, python)
-    reviewserve.reserve_port(vault, python["port"])
+    answer = reviewserve.post_call(attached, "stop", {}, challenge,
+                                   reviewserve.STOP_ANSWER_SECONDS) if challenge else None
+    if answer is None or answer[0] != 200:
+        log(f"{vault}: a Python service holds the project on port {python['port']}, and the machine service did not "
+            "confirm its release")
+        return False
+    try:
+        reviewserve.retry_while_open(lambda: reviewserve.write_info(vault, python))
+        reviewserve.reserve_port(vault, python["port"])
+    except OSError as error:
+        log(f"{vault}: serve.json cannot name the Python service: {error}")
     log(f"{vault}: a Python service holds the project on port {python['port']}; the machine service released it")
+    return True
 
 
 def _attach(vault):
@@ -486,7 +529,7 @@ def _attach(vault):
     `serve.json`; `_NoService` when it is not attached."""
     import reviewserve
 
-    give_up = None
+    give_up, repeats = None, 2
     while True:
         service, challenge = _reach_service()
         if not challenge:
@@ -496,7 +539,12 @@ def _attach(vault):
         if answer is None:
             raise _NoService(f"the review service on port {service['port']} dropped the attach")
         if answer[0] == 200:
-            break
+            info = reviewserve.read_info(vault)
+            # A service that bound meanwhile wrote over `serve.json`: an attach writes it again.
+            if info is None or info["pid"] == service["pid"] or not repeats:
+                break
+            repeats -= 1
+            continue
         refused = f"the review service on port {service['port']} answered the attach with {answer[0]}"
         if answer[0] != 503:
             raise _NoService(refused)
@@ -504,14 +552,18 @@ def _attach(vault):
         if time.monotonic() > give_up:
             raise _NoService(f"{refused} for {BUSY_SECONDS} s")
         time.sleep(0.2)
-    info = reviewserve.read_info(vault)
-    if info is None or not reviewserve.probe_service(info):
+    state = reviewserve.ABSENT if info is None else reviewserve.wait_for_service(info, SILENT_SECONDS,
+                                                                                 may_be_service)[0]
+    if state == reviewserve.ABSENT:
         raise _NoService("the project was attached and no service proves the secret of its serve.json")
-    python = _find_python_service(vault, info)
-    if python is None:
+    if state == reviewserve.SILENT:
+        log(f"{vault}: the project was attached, and process {info['pid']} does not answer on port {info['port']}; "
+            "the send stays with it")
         return info
-    _give_back(vault, info, python)
-    return python
+    python = _find_python_service(vault, info)
+    if python is not None and _give_back(vault, info, python):
+        return python
+    return info
 
 
 def _read_main_port():
@@ -539,7 +591,7 @@ def _start_service():
 
     folder = code_home()
     if folder is None:
-        raise _NoService(find_binary()[1] or "the review service binary cannot be copied into the Compass home")
+        raise _NoBuild(find_binary()[1] or "the review service binary cannot be copied into the Compass home")
     binary = os.path.abspath(folder / Path(find_build_file(find_target()[0])).name)
     home = os.path.abspath(find_compass_home())
     first = _read_main_port()

@@ -331,6 +331,10 @@ HELD_READ_LIMIT_SECONDS = 1.0
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
+# How long a `/stop` that is sent waits for its answer.
+STOP_ANSWER_SECONDS = 10
+# What `wait_for_service` finds.
+PROVED, SILENT, ABSENT = "proved", "silent", "absent"
 PROBE_SECONDS = 3
 CHALLENGE_SECONDS = 30
 LIVE_SECONDS = 3
@@ -3316,6 +3320,32 @@ def ask_service_challenge(info):
     """The one-time challenge the service `info` names hands out with its proof
     that it holds the secret: None when it does not prove that, "" when it does
     and hands out no challenge."""
+    return ping_service(info)[1]
+
+
+def wait_for_service(info, seconds, is_ours):
+    """`(state, challenge)` of the service `info` names. `PROVED`, with its
+    challenge, once it proves the secret. `SILENT` when its process runs,
+    `is_ours(info, answered)` holds and no proof came within `seconds`; `answered`
+    says whether the last ping got any answer. `ABSENT` when the process has
+    ended, or runs and is not that service."""
+    deadline = time.monotonic() + seconds
+    while reviewpost.is_alive(info["pid"]):
+        answered, challenge = ping_service(info)
+        if challenge is not None:
+            return PROVED, challenge
+        if not is_ours(info, answered):
+            break
+        if time.monotonic() > deadline:
+            return SILENT, None
+        time.sleep(0.2)
+    return ABSENT, None
+
+
+def ping_service(info):
+    """`(answered, challenge)` of one `/ping` of the service `info` names:
+    whether any answer came, and the challenge as `ask_service_challenge` gives
+    it."""
     import http.client
 
     nonce = secrets.token_hex(32)
@@ -3324,24 +3354,27 @@ def ask_service_challenge(info):
         connection.request("GET", f"/ping?nonce={nonce}")
         response = connection.getresponse()
         body = json.loads(response.read())
-    except (OSError, ValueError, http.client.HTTPException):
-        return None
+    except OSError:
+        return False, None
+    except (ValueError, http.client.HTTPException):
+        return True, None
     finally:
         connection.close()
     proof = ping_proof(info["secret"], nonce)
     if not (response.status == 200 and isinstance(body, dict) and body.get("service") == SERVICE_NAME
             and isinstance(body.get("proof"), str)
             and hmac.compare_digest(body["proof"].encode("utf-8"), proof.encode("utf-8"))):
-        return None
+        return True, None
     challenge = body.get("challenge")
-    return challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
+    return True, challenge if isinstance(challenge, str) and _NONCE.fullmatch(challenge) else ""
 
 
 def post_call(info, name, fields, challenge, timeout):
     """`(status, body)` of the `POST /<name>` of `fields` to the service `info`
     names, proved over `challenge`; None when the service does not answer. The
-    connection of a call with no answer is reset, so a service that has not read
-    the call yet never acts on it."""
+    connection of an `attach` with no answer is reset, so a service that has not
+    read it yet never acts on it; every other call stays for the service to
+    read."""
     import http.client
 
     body = json.dumps(fields).encode("utf-8")
@@ -3354,7 +3387,7 @@ def post_call(info, name, fields, challenge, timeout):
         response = connection.getresponse()
         return response.status, response.read()
     except (OSError, http.client.HTTPException):
-        if connection.sock is not None:
+        if name == "attach" and connection.sock is not None:
             # `struct linger`, on with no time to linger.
             linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
             with contextlib.suppress(OSError):
@@ -3639,18 +3672,36 @@ def request_state(info, review_id):
 
 
 def stop_running(compass_vault):
-    """`compass review --serve --stop`: end the project's service by a proved
-    call to `/stop`, once the service has proved it holds the secret."""
-    info = read_info(compass_vault)
-    challenge = None if info is None else ask_service_challenge(info)
+    """`compass review --serve --stop`: end the project's service, the one
+    `serve.json` names and a Python service recorded beside it, by a proved call
+    to `/stop` once a service has proved it holds the secret. "No review service
+    is running" is printed only when neither runs; one that runs and does not
+    answer is reported as such, and the exit is 1."""
+    found = {}
+    for info in (read_info(compass_vault), reviewmachine.read_python_info(compass_vault)):
+        if info is not None:
+            found.setdefault(info["port"], info)
+    outcomes = [stop_service_of(info) for info in found.values()]
+    if all(outcome is None for outcome in outcomes):
+        print("no review service is running")
+    return 1 if 1 in outcomes else 0
+
+
+def stop_service_of(info):
+    """Stop the service `info` names and print what was done: 0 when it
+    stopped, 1 when it did not, None when no such service runs."""
+    state, challenge = wait_for_service(info, reviewmachine.SILENT_SECONDS, reviewmachine.may_be_service)
     if challenge == "":
         sys.stderr.write(f"compass review: the service on port {info['port']} takes no proof of the secret; "
                          f"end process {info['pid']} to stop it\n")
         return 1
-    answered = None if challenge is None else post_call(info, "stop", {}, challenge, PROBE_SECONDS)
+    answered = post_call(info, "stop", {}, challenge, STOP_ANSWER_SECONDS) if state == PROVED else None
     if answered is None:
-        print("no review service is running")
-        return 0
+        if state == ABSENT or not reviewpost.is_alive(info["pid"]):
+            return None
+        sys.stderr.write(f"compass review: the service on port {info['port']}, process {info['pid']}, did not "
+                         "answer; it may still be running\n")
+        return 1
     if answered[0] != 200:
         sys.stderr.write(f"compass review: the program on port {info['port']} did not accept this project's secret\n")
         return 1

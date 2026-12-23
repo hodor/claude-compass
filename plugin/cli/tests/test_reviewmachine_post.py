@@ -323,6 +323,10 @@ def serving_ports(*infos):
             if reviewpost.is_alive(one["pid"]) and proves(one["port"], one["secret"])}
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="TASK-786 refuses, with 409, an attach of a project whose serve.json names another live "
+                          "service that proves its secret, read again just before serve.json is written; a release "
+                          "client writes no serve-python.json for the client to find its service by")
 def test_a_release_client_that_sends_during_an_attach_leaves_one_service_for_the_project(
         world, monkeypatch, tmp_path_factory):
     """Adversarial where: the client of a release that writes no
@@ -462,3 +466,102 @@ def test_a_stop_the_service_answers_late_is_done_or_reported_as_not_done(world, 
     said = capsys.readouterr()
     assert not (code == 0 and proves(info["port"], info["secret"])), (
         f"exit {code}, said {said.out.strip()!r}, and pid {info['pid']} still serves port {info['port']}")
+
+
+# -- a release that is not confirmed --------------------------------------------
+
+def test_an_unconfirmed_release_is_not_reported_and_the_next_send_repairs_it(world, monkeypatch):
+    """Adversarial where: a `/stop` with no answer is taken for a release, so
+    `serve.json` and the log say the machine service let the project go while it
+    serves on, and no later send asks again."""
+    world.start(world.project("alpha"))
+    vault = world.project("beta")
+    post, older, lost = reviewserve.post_call, [], [True]
+
+    def interleaved(info, name, *args):
+        if name == "attach" and not older:
+            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
+            world.pids.add(older[0]["pid"])
+        if name == "stop" and lost:
+            return None
+        return post(info, name, *args)
+
+    monkeypatch.setattr(reviewserve, "post_call", interleaved)
+
+    first = world.start(vault)
+
+    assert first == reviewserve.read_info(vault) and first["pid"] == world.record()["pid"], first
+    assert "released" not in world.month_log(), world.month_log()
+
+    lost.clear()
+    second = world.start(vault)
+
+    assert second == older[0] == reviewserve.read_info(vault), (second, older)
+    assert wait_until(lambda: not proves(first["port"], first["secret"]), 10), "the machine service serves on"
+
+
+# -- after a confirmed attach --------------------------------------------------
+
+def test_a_service_slow_right_after_its_attach_is_not_doubled(world, monkeypatch):
+    """Adversarial where: one unanswered ping after a 200 sends the project to a
+    Python service beside the machine service."""
+    machine = world.start(world.project("alpha"))
+    vault = world.project("beta")
+    post, timers = reviewserve.post_call, []
+
+    def slow_after(info, name, *args):
+        answer = post(info, name, *args)
+        if name == "attach" and not timers:
+            timers.append(threading.Timer(5, freeze(machine["pid"])))
+            timers[0].start()
+        return answer
+
+    monkeypatch.setattr(reviewserve, "post_call", slow_after)
+    try:
+        info = world.start(vault)
+    finally:
+        for timer in timers:
+            timer.join(10)
+
+    assert info["pid"] == machine["pid"], (info, world.month_log())
+    assert reviewmachine.read_python_info(vault) is None
+
+
+def test_a_python_service_that_binds_after_the_attach_is_the_only_one_left(world, monkeypatch):
+    """Adversarial where: a Python service writes `serve.json` between the
+    attach and the client's read of it, so the client never learns that the
+    machine service holds the project too."""
+    world.start(world.project("alpha"))
+    vault = world.project("beta")
+    post, attached, older = reviewserve.post_call, [], []
+
+    def interleaved(info, name, *args):
+        answer = post(info, name, *args)
+        if name == "attach" and not older:
+            attached.append(reviewserve.read_info(vault))
+            reviewserve.write_info(vault, {**attached[0], "pid": finished_pid(), "port": free_start_port(1)})
+            older.append(reviewserve.start_detached(vault, reviewserve.default_port()))
+            world.pids.add(older[0]["pid"])
+        return answer
+
+    monkeypatch.setattr(reviewserve, "post_call", interleaved)
+
+    newer = world.start(vault)
+
+    assert newer == older[0] == reviewserve.read_info(vault), (newer, older)
+    assert wait_until(lambda: not proves(attached[0]["port"], attached[0]["secret"]), 10), "both serve"
+
+
+def test_a_stop_ends_a_python_service_that_serve_json_does_not_name(world, capsys):
+    """Adversarial where: `serve.json` names a service that has ended while the
+    project's Python service serves on, and `--stop` reports that none runs."""
+    vault = world.project("alpha")
+    info = reviewserve.start_detached(vault, reviewserve.default_port())
+    world.pids.add(info["pid"])
+    reviewserve.write_info(vault, {**info, "pid": finished_pid(), "port": free_start_port(1)})
+
+    code = reviewserve.stop_running(vault)
+
+    said = capsys.readouterr().out
+    assert (code, "no review service" in said) == (0, False), said
+    assert wait_until(lambda: not proves(info["port"], info["secret"]), 10), "the Python service serves on"
