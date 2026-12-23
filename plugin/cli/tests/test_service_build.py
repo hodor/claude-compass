@@ -508,7 +508,8 @@ def find_missing_tools():
         return "the x86_64-pc-windows-msvc target links on Windows only"
     if shutil.which("cargo") is None or shutil.which("rustup") is None:
         return "cargo or rustup is not on PATH"
-    installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True).stdout
+    installed = subprocess.run(["rustup", "target", "list", "--installed"], cwd=str(servicebin.SERVICE),
+                               capture_output=True, text=True).stdout
     absent = [target for target in TARGETS if target not in installed.split()]
     if absent:
         return "Rust targets not installed: " + ", ".join(absent)

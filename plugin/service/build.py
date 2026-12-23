@@ -8,6 +8,11 @@ Each binary's whole path is printed with its size and SHA-256, and the target
 triple is a folder of that path. The commit and commit time of this checkout,
 and for uncommitted sources the time of their newest edit, are compiled in.
 
+A binary names no folder of the machine that built it: the compiler writes the
+checkout, the cargo home, the target folder and the toolchain under short names,
+and a build whose binary still holds one of them, the home folder, the user's
+name or a `Users` path fails.
+
 On Windows the cargo home, the zig caches, a venv with `cargo-zigbuild` and
 `ziglang` for the cross links, and one target folder per checkout are under
 `D:\compass\service-build`, or under `target/` here on a machine with no D:.
@@ -16,6 +21,7 @@ Elsewhere cargo keeps its own home and builds into `target/`.
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -102,6 +108,48 @@ def make_env(home):
     return env
 
 
+def find_toolchain(env):
+    """The folder of the toolchain that `rust-toolchain.toml` pins."""
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        fail("rustc is not on PATH (install the toolchain that rust-toolchain.toml names)")
+    done = subprocess.run([rustc, "--print", "sysroot"], cwd=str(SERVICE), env=env, capture_output=True, text=True,
+                          encoding="utf-8")
+    if done.returncode:
+        fail(f"rustc --print sysroot failed: {done.stderr.strip()}")
+    return Path(done.stdout.strip())
+
+
+def make_remap_args(target, renames):
+    """Cargo arguments that make the compiler write each folder of `renames` as
+    its short name; of two that hold one file, the later wins. The flags join
+    those of `.cargo/config.toml`."""
+    flags = [f"--remap-path-prefix={folder}={name}" for folder, name in renames]
+    return ["--config", f"target.{target}.rustflags={json.dumps(flags, ensure_ascii=False)}"]
+
+
+def list_private_strings(folders):
+    """What no binary may hold: each of `folders` and the home folder, with
+    either separator, the user's name, and the start of a path under `Users`."""
+    user = Path.home()
+    found = {"Users\\"}
+    for folder in [*folders, user]:
+        found.update({str(folder), str(folder).replace("\\", "/")})
+    # A shorter name is found by chance in any binary.
+    if user.parent.name == "Users" and len(user.name) >= 4:
+        found.add(user.name)
+    return sorted(found)
+
+
+def check_private(binary, private):
+    """Fails the build when `binary` holds one of the strings `private`, in any
+    letter case."""
+    data = binary.read_bytes().lower()
+    held = [text for text in private if text.encode("utf-8").lower() in data]
+    if held:
+        fail(f"{binary} holds paths or names of this machine: {', '.join(held)}")
+
+
 def prepare_cross_env(home, env):
     """`(cargo-zigbuild command, environment)` for the targets zig links. On
     Windows the tools are a venv under the build home, made at the pinned
@@ -139,9 +187,10 @@ def run(command, env):
         fail(f"{Path(command[0]).name} exited {done.returncode}")
 
 
-def build(command, target, target_dir, env):
+def build(command, target, target_dir, env, renames):
     """Builds `target` with `command` and returns the binary's path."""
-    run([*command, "--release", "--locked", "--target", target, "--target-dir", str(target_dir)], env)
+    run([*command, "--release", "--locked", "--target", target, "--target-dir", str(target_dir),
+         *make_remap_args(target, renames)], env)
     binary = target_dir / target / "release" / (NAME + (".exe" if target == WINDOWS else ""))
     if not binary.is_file():
         fail(f"the build of {target} left no {binary}")
@@ -164,13 +213,20 @@ def main():
     target_dir = find_target_dir(home)
     env = make_env(home)
     host = find_host_target()
+    cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
+    rustup_home = Path(env.get("RUSTUP_HOME") or Path.home() / ".rustup")
+    toolchain = find_toolchain(env)
+    renames = [(REPO, "compass"), (target_dir, "target"), (cargo_home, "cargo"), (toolchain, "rust")]
+    private = list_private_strings([folder for folder, _ in renames] + [rustup_home] + ([home] if home else []))
     built = []
     for target in TARGETS if args.all else (host,):
         if target == host:
-            built.append((target, build([cargo, "build"], target, target_dir, env)))
+            binary = build([cargo, "build"], target, target_dir, env, renames)
         else:
             zigbuild, cross_env = prepare_cross_env(home, env)
-            built.append((target, build([zigbuild, "zigbuild"], target, target_dir, cross_env)))
+            binary = build([zigbuild, "zigbuild"], target, target_dir, cross_env, renames)
+        check_private(binary, private)
+        built.append((target, binary))
     sys.stderr.flush()
     for target, binary in built:
         data = binary.read_bytes()
