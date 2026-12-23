@@ -24,7 +24,8 @@ every pre-existing shape starts out unrecorded. A block link
 `[[doc#^id]]` whose target resolves to one file with no line ending in `^id`
 is flagged `broken_block_link`. A lesson whose body (the text above its
 `## Record (preserved)` section) runs past the 5-line cap is flagged
-`lesson_body_over_cap`. When the newest row of the `compass drift` run log
+`lesson_body_over_cap`. Each open task line in `archive/done.md` is flagged
+`done_open_task`. When the newest row of the `compass drift` run log
 names a report, one `drift_open` warning names that report.
 """
 
@@ -302,6 +303,18 @@ def _check_drift_open(vault_root, warnings):
             f"drift_open: {'/'.join(drift.DRIFT_DIR)}/{report}: {total} finding(s)")
 
 
+def _check_done_open_tasks(vault_root, warnings):
+    """Append one `done_open_task` warning per open task line in the done log,
+    naming the line."""
+    path = vault_root / sweep.DONE_FILE
+    if not path.is_file():
+        return
+    lines = vaultlib.read_vault_text(path).split("\n")
+    for index, line in sweep.open_task_lines(lines):
+        warnings.append(
+            f"done_open_task: {sweep.DONE_FILE}:{index + 1}: {line.strip()}")
+
+
 def check_vault(vault_root):
     """Return (errors, warnings), each a list of human-readable strings."""
     errors, warnings = [], []
@@ -363,6 +376,7 @@ def check_vault(vault_root):
     _check_loops_shape(vault_root, layout, warnings)
     _taxonomy_checks(vault_root, records, warnings)
     _check_drift_open(vault_root, warnings)
+    _check_done_open_tasks(vault_root, warnings)
 
     _, active_sections = sweep.collect(vault_root)
     lingering = sum(
@@ -430,6 +444,13 @@ def _active_done_sentence(details):
                 f"them); compass sync moves them to the done list.")
     return (f"{details}: finished tasks are still in the active list; compass sync "
             f"moves them to the done list.")
+
+
+def _done_open_task_sentence(details):
+    location, rest = _split_location(details)
+    which = f": {rest}" if rest else ""
+    return (f"{location}: the done list holds a task that is still open{which}; "
+            f"copy it to the active list if the work is still wanted.")
 
 
 def _unrecorded_shape_sentence(details):
@@ -524,6 +545,7 @@ PLAIN_SENTENCES = {
     "frontmatter_missing_field": _missing_property_sentence,
     "cap_exceeded": _size_limit_sentence,
     "active_done": _active_done_sentence,
+    "done_open_task": _done_open_task_sentence,
     "sizing_unrecorded": _unrecorded_shape_sentence,
     "sizing_orphaned_id": _orphaned_shape_sentence,
     "folder_over_ceiling": _over_ceiling_sentence,

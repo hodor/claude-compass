@@ -2672,8 +2672,9 @@ def build_page(cards_path, since=None):
         report = check_page(scratch)
         if not report["problems"]:
             source_scratch.write_bytes(source_text.encode("utf-8"))
-            os.replace(str(source_scratch), str(source_file))
-            os.replace(str(scratch), str(page_file))
+            import reviewserve  # loaded only by a build that has files to move
+            for draft, target in ((source_scratch, source_file), (scratch, page_file)):
+                reviewserve.retry_while_open(lambda: os.replace(draft, target))
     finally:
         for leftover in (scratch, source_scratch):
             if leftover.exists():

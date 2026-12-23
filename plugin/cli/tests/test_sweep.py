@@ -276,6 +276,172 @@ class ValidateDriftWarningTests(SweepFixture):
         self.assertFalse(any(w.startswith("active_done:") for w in warnings))
 
 
+class OpenTaskFixture(SweepFixture):
+    def write_active(self, body):
+        (self.root / "active.md").write_text(FRONT + body, encoding="utf-8")
+
+
+# An open task under each list marker markdown allows, bare and quoted.
+OPEN_MARKERS = ("- [ ] B", "* [ ] B", "+ [ ] B", "1. [ ] B", "12) [ ] B", "- [ ]", "> - [ ] B")
+
+
+class OpenTaskKeepsItsSectionTests(OpenTaskFixture):
+    """Adversarial where: an open task sits somewhere the item grammar does not
+    attach to a top-level task, so its section reads as all done."""
+
+    def assert_section_stays(self, open_line):
+        report = self.sweep()
+        self.assertEqual((report["items"], report["sections"]), (1, 0), self.active())
+        self.assertIn("## Next Up", self.active())
+        self.assertIn(open_line, self.active().split("\n"))
+        self.assertNotIn(open_line, self.done().split("\n"))
+        self.assertNotIn("- [x] A", self.active())
+
+    def test_an_open_task_under_a_plain_bullet_keeps_its_section(self):
+        self.write_active("\n## Next Up\n\n- [x] A\n- Group\n  - [ ] B\n")
+        self.assert_section_stays("  - [ ] B")
+        self.assertIn("- Group", self.active())
+
+    def test_a_tab_indented_open_task_keeps_its_section(self):
+        self.write_active("\n## Next Up\n\n- [x] A\n- Group\n\t- [ ] B\n")
+        self.assert_section_stays("\t- [ ] B")
+
+    def test_an_open_task_of_any_marker_at_any_indent_keeps_its_section(self):
+        for task in OPEN_MARKERS:
+            for indent in ("", "    "):
+                with self.subTest(task=task, indent=indent):
+                    self.write_active(f"\n## Next Up\n\n- [x] A\n- Group\n{indent}{task}\n")
+                    self.assert_section_stays(indent + task)
+
+
+class DoneParentWithOpenDescendantTests(OpenTaskFixture):
+    def assert_parent_stays(self, block):
+        body = "\n## S\n\n- [x] A\n" + block
+        self.write_active(body)
+        report = self.sweep()
+        self.assertEqual((report["items"], report["sections"]), (0, 0), self.active())
+        self.assertEqual(self.active(), FRONT + body)
+        self.assertFalse((self.root / "archive" / "done.md").exists())
+
+    def test_a_done_parent_stays_while_a_child_of_any_marker_is_open(self):
+        for task in OPEN_MARKERS:
+            for indent in ("  ", "\t"):
+                with self.subTest(task=task, indent=indent):
+                    self.assert_parent_stays(f"{indent}{task}\n")
+
+    def test_a_done_parent_stays_while_a_grandchild_under_a_plain_bullet_is_open(self):
+        self.assert_parent_stays("  - Group\n\n    * [ ] B\n")
+
+    def test_a_done_parent_stays_while_a_child_after_an_indented_fence_is_open(self):
+        self.assert_parent_stays("  ```\n  code\n  ```\n  - [ ] B\n")
+
+
+class FencedOpenTaskTests(OpenTaskFixture):
+    def test_an_open_task_in_a_fence_does_not_keep_a_done_section(self):
+        self.write_active("\n## S\n\n- [x] A\n\n```\n- [ ] sample\n  * [ ] sample\n```\n")
+        report = self.sweep()
+        self.assertEqual(report["sections"], 1)
+        self.assertNotIn("## S", self.active())
+        self.assertIn("- [ ] sample", self.done())
+
+    def test_an_indented_fence_moves_with_its_done_parent(self):
+        fence = "  ```\n  - [ ] sample\n\n  1. [ ] sample\n  ```\n"
+        self.write_active("\n## S\n\n- [x] A\n" + fence + "- [ ] keep\n")
+        report = self.sweep()
+        self.assertEqual(report["items"], 1, self.active())
+        self.assertEqual(self.active(), FRONT + "\n## S\n\n- [ ] keep\n")
+        self.assertIn("- [x] A\n" + fence, self.done())
+
+
+class SweepKeepsAFencedBlockWholeTests(OpenTaskFixture):
+    """Adversarial where: a fence inside a done item has a line at column 0, so
+    the move takes one fence delimiter and leaves the other."""
+
+    FENCES = {
+        "content at column 0": "  ```\ncode\n  ```\n",
+        "closer at column 0": "  ```\n  code\n```\n",
+    }
+
+    def test_a_done_item_moves_its_whole_fence_whatever_the_indent_of_its_lines(self):
+        for name, fence in self.FENCES.items():
+            with self.subTest(name):
+                self.write_active("\n## S\n\n- [x] A\n" + fence + "- [ ] keep\n")
+                report = self.sweep()
+                self.assertEqual(report["items"], 1, self.active())
+                self.assertEqual(self.active(), FRONT + "\n## S\n\n- [ ] keep\n")
+                self.assertIn("- [x] A\n" + fence, self.done())
+
+    def test_an_indented_fence_that_never_closes_stays_in_active(self):
+        rest = "  ```\n  code\n- [ ] keep\n"
+        self.write_active("\n## S\n\n- [x] A\n" + rest + "\n## T\n\n- [ ] other\n")
+        self.sweep()
+        self.assertIn(rest, self.active())
+        self.assertNotIn("keep", self.done())
+
+
+class QuotedFenceTests(OpenTaskFixture):
+    def test_an_open_task_in_a_quoted_fence_does_not_keep_a_done_section(self):
+        self.write_active("\n## S\n\n- [x] A\n\n> ```\n> - [ ] sample\n> ```\n")
+        self.assertEqual(self.sweep()["sections"], 1)
+
+    def test_a_quoted_fence_that_never_closes_ends_with_its_quote(self):
+        self.write_active("\n## S\n\n- [x] A\n\n> ```\n\n- Group\n  - [ ] B\n")
+        self.assertEqual(self.sweep()["sections"], 0)
+        self.assertIn("  - [ ] B", self.active())
+
+
+class DoneParentWithAWrappedLineTests(OpenTaskFixture):
+    def test_a_done_parent_stays_while_a_child_after_its_wrapped_line_is_open(self):
+        for gap in ("", "\n"):
+            with self.subTest(gap=gap):
+                body = f"\n## S\n\n- [x] A\nwraps here\n{gap}  - [ ] B\n"
+                self.write_active(body)
+                self.assertEqual(self.sweep()["items"], 0, self.active())
+                self.assertEqual(self.active(), FRONT + body)
+
+    def test_a_done_item_leaves_when_the_open_task_belongs_to_a_later_item(self):
+        for between in ("- Group\n", "\nprose\n"):
+            with self.subTest(between=between):
+                self.write_active(f"\n## S\n\n- [x] A\n{between}  - [ ] B\n")
+                self.assertEqual(self.sweep()["items"], 1, self.active())
+                self.assertNotIn("- [x] A", self.active())
+
+
+class ValidateOpenTaskInDoneLogTests(SweepFixture):
+    DONE = (
+        sweep_cmd.DONE_HEADER
+        + "\n## 2026-08-28\n\n### Next Up\n- [x] A\n- Group\n  - [ ] B\n\t* [ ] C\n"
+        + "1. [ ] D\n```\n- [ ] fenced sample\n```\n"
+        + "\n### Next Up\n- [x] A\n- Group\n  - [ ] B\n"
+    )
+
+    def warnings(self):
+        from commands import validate as validate_cmd
+
+        (self.root / "index.md").write_text("# Index\n", encoding="utf-8")
+        errors, warnings = validate_cmd.check_vault(self.root)
+        self.assertEqual(errors, [])
+        return [w for w in warnings if w.startswith("done_open_task:")]
+
+    def test_validate_names_each_open_task_line_in_the_done_log_and_leaves_it_as_is(self):
+        path = self.root / "archive" / "done.md"
+        path.parent.mkdir()
+        path.write_bytes(self.DONE.encode("utf-8"))
+        expected = [
+            f"done_open_task: archive/done.md:{number}: {line.strip()}"
+            for number, line in enumerate(self.DONE.split("\n"), start=1)
+            if "[ ]" in line and "fenced" not in line
+        ]
+        self.assertEqual(len(expected), 4)
+        self.assertEqual(self.warnings(), expected)
+        self.assertEqual(path.read_bytes(), self.DONE.encode("utf-8"))
+
+    def test_validate_is_silent_about_a_done_log_that_is_absent_or_holds_no_open_task(self):
+        self.assertEqual(self.warnings(), [])
+        self.sweep()
+        self.assertEqual(self.warnings(), [])
+
+
 CLI = Path(__file__).resolve().parents[1]
 
 # One `compass sync` in its own process. It waits for the `go` file so every
