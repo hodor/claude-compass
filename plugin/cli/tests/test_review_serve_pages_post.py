@@ -24,12 +24,14 @@ from tests.test_review_serve import free_start_port, token_for
 from tests.test_review_serve_projects import (  # noqa: F401  (template and world are fixtures)
     IDLE_SECONDS,
     PAGE,
+    REVISABLE,
     SHORT,
     SLACK,
     WATCH_SECONDS,
     WINDOWS_ONLY,
     close_review,
     connect_page,
+    end_by_age,
     held_within,
     move_documents,
     open_events,
@@ -39,6 +41,7 @@ from tests.test_review_serve_projects import (  # noqa: F401  (template and worl
     remove_folder,
     renames_within,
     restore_folder,
+    sleep_until,
     template,
     times,
     try_rename,
@@ -403,3 +406,24 @@ def test_a_time_flag_that_is_no_whole_number_above_zero_starts_nothing(tmp_path)
             continue
         outcomes[flags] = (done.returncode, any(home.iterdir()))
     assert outcomes == dict.fromkeys(BAD_FLAGS, (2, False))
+
+
+def test_a_review_closed_before_its_age_end_does_not_put_off_the_release(world):
+    """Adversarial where: the timer set for a review's end by age is read as
+    that end although the review was closed before it, so the release time
+    starts again and the idle project stays past its time."""
+    age_end, idle, late = 5, 8, 2
+    world.start(world.project(), *times(1, idle))
+    project = world.project()
+    end_by_age(project, project.rid, age_end, REVISABLE)
+    since = time.monotonic()
+    world.attach(project)
+    attached = time.monotonic()
+    port = project.port
+    close_review(project)
+    sleep_until(since + idle - 2)
+    assert port_open(port), "released before its time"
+    # The review ended at the attach, so the release time read from then has
+    # passed well before `age_end + idle`.
+    assert wait_port_closed(port, max(0.0, attached + idle + late - time.monotonic())), \
+        "the release time started again at the closed review's age end"
