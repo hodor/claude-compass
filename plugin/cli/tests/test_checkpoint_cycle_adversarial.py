@@ -395,7 +395,7 @@ class OpenSetChangesBetweenCyclesTests(VaultCase):
         hides its test when that test later breaks."""
         task = "TASK-680"
         self.checkpoint("TASK-710", "A", "t")
-        self.verdict(task, pytest_lines(("A::t", "FAILED"), ("A::keep", "FAILED")))
+        self.verdict(task, pytest_lines(("A::t", "PASSED"), ("A::keep", "FAILED")))
         self.checkpoint("TASK-710", "A", "t", landed=True)
         got, out = self.verdict(task, pytest_lines(("A::t", "FAILED"), ("A::keep", "FAILED")))
         self.assertEqual(got, "harmful", out)
