@@ -156,7 +156,15 @@ class ReviewIndex:
             judged = set(changed)
             for rid in changed:
                 name = rid + REQUEST
-                request = reviewlib.read_json(self.directory / name) if name in self.names.get(rid, ()) else None
+                request = None
+                if name in self.names.get(rid, ()):
+                    try:
+                        request = reviewlib.read_released_json(self.directory / name)
+                    except PermissionError:
+                        # A file that stays held is not taken in, so the next `sync` reads it.
+                        self.names[rid].discard(name)
+                        self.synced = None
+                        continue
                 former = self.requests.get(rid)
                 if request == former:
                     continue

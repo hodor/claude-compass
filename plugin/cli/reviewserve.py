@@ -379,6 +379,8 @@ HOST_SCRIPT = r"""
   var bar = window.parent && window.parent !== window ? window.parent : null;
   var listeners = [];
   var draftRev = 0;
+  // Whether the page has started its change tour.
+  var toured = false;
   var notice = null;
   function showNotice(show, words) {
     if (show && !notice) {
@@ -430,7 +432,7 @@ HOST_SCRIPT = r"""
   }
   function announce() {
     tellBar({ type: "compass-ready", channel: channel, instance: instance, page: served,
-      finished: state.finished === true });
+      finished: state.finished === true, toured: toured });
   }
   var host = {
     post: function (message) {
@@ -444,6 +446,7 @@ HOST_SCRIPT = r"""
         return;
       }
       var body = message;
+      if (message && message.type === "tour") toured = true;
       if (message && message.type === "tour" && served) body = Object.assign({}, message, { page: served });
       if (message && message.type === "draft") {
         draftRev += 1;

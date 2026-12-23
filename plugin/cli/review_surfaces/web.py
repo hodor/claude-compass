@@ -63,9 +63,11 @@ browser's navigation only, so a bar holds no token but its
 own.
 
 A bar address that ends in `#first-question` takes the human to the first open
-question of the review, on its first page that holds one, once that page says it
-listens; with none open the review opens at its top. The links of the "Waiting
-on you" list end in it.
+question of the review, on its first page that holds one, once every page says it
+listens; with none open the review opens at its top. A review with a page that
+says it started its change tour opens at its top too, where the tour runs. The links
+of the "Waiting on you" list end in it, and so does the link of the top line that
+says which review this one waits behind.
 
 A review that is a page to read (`reviewlib.is_read_only`, `compass review
 --read-only`) has a bar of its own, drawn by `bar_html(..., read_only=True)`: the
@@ -1060,23 +1062,18 @@ BAR_SCRIPT = r"""
     if (frame.focus) frame.focus();
     tellPage(frame, { type: "compass-question-go", id: openIds[at][0] });
   }
-  // An address that ends in `__LANDING__` moves to the first open question one time, when the page
-  // that holds it has said it listens. `heard` marks the documents whose page has. A press or a
-  // key in the bar before that leaves the human where they are.
+  // An address that ends in `__LANDING__` moves to the first open question one time, when every
+  // page of the review has said it listens (`pageReady` on its frame). A page that says it started
+  // its change tour keeps the review where the tour takes it. A press or a key in the bar before
+  // that leaves the human where they are.
   var landing = location.hash === "__LANDING__";
-  var heard = {};
   function land() {
     if (!landing) return;
     var first = firstOpen();
-    if (first && !heard[first.document]) return;
+    var pages = Array.prototype.slice.call(document.querySelectorAll(".stage iframe"));
+    if (first && !pages.every(function (page) { return page.pageReady; })) return;
     landing = false;
     if (first) goToQuestion(first.document);
-  }
-  function hear(frame) {
-    var section = frame && frame.closest ? frame.closest("[role=tabpanel]") : null;
-    if (!section) return;
-    heard[section.getAttribute("data-document")] = true;
-    land();
   }
   ["pointerdown", "keydown"].forEach(function (type) {
     if (document.addEventListener) document.addEventListener(type, function () { landing = false; }, true);
@@ -1224,13 +1221,16 @@ BAR_SCRIPT = r"""
         if (!section) return;
         openIds[section.getAttribute("data-document")] = data.ids.filter(function (id) { return typeof id === "string"; });
         syncQuestions();
-        hear(frame);
       });
       return;
     }
-    // A page whose report of its questions came before this script listened says it is ready.
+    // A page says it is ready once it has booted, and again when the bar asks for it.
     if (data && data.type === "compass-ready") {
-      hear(frameOfWindow(event.source));
+      var ready = frameOfWindow(event.source);
+      if (!ready) return;
+      ready.pageReady = true;
+      if (data.toured === true) landing = false;
+      land();
       return;
     }
     if (!data || data.type !== "compass-deck") return;
@@ -2296,10 +2296,12 @@ def _state_line(finished, working, activity, following, answer=None, stalled=Non
     to take it and `acting` once Compass took it (`answer` names the state of
     the review state list's answer part); else `open`. `stalled`, `{"state",
     "words", "url"}` for a review that waits on the human, takes the line over
-    for a review that is open or preparing its next version."""
+    for a review that is open or preparing its next version; its `url`, the bar
+    of the review this one waits behind, is given `LANDING`."""
     words = _activity_words(activity)
     if stalled and not (finished and (following is None or following.get("url"))):
-        return stalled["state"], stalled["words"], stalled.get("url")
+        url = stalled.get("url")
+        return stalled["state"], stalled["words"], url + LANDING if url else url
     if finished:
         if following is None:
             return "closed", STATE_WORDS["closed"], None

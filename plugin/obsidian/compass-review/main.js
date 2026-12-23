@@ -30,7 +30,8 @@
 //     send on disk.
 //   obsidian://compass-review?vault=<vault id>&request=<dir>/<id>.request.json
 //     with `&at=first-question`, the panel shows the first page that holds a
-//     question with no answer and sends it `question-go`.
+//     question with no answer and sends it `question-go`. A review with a page
+//     that starts its change tour when it loads opens at its top instead.
 //   <dir>/<id>.verdict.json   written here when a button is clicked:
 //     {"id", "file", "verdict": "approved"|"changes", "notes",
 //      "comments": [{"file", "note"}], "edited": [path],
@@ -2761,7 +2762,8 @@ class CompassReview extends Plugin {
     let question = null;
     if (opensAt === "first-question") {
       await this.readOpenQuestions(entry).catch((e) => console.warn("[compass-review] the questions of a review could not be read", e));
-      question = this.openQuestionsOf(entry).first;
+      const touring = await this.holdsStartingTour(entry).catch((e) => console.warn("[compass-review] the tour of a review could not be read", e));
+      if (!touring) question = this.openQuestionsOf(entry).first;
     }
     await this.openPanel();
     if (question) await this.showQuestion(entry, question);
@@ -4638,6 +4640,34 @@ class CompassReview extends Plugin {
       entry.openIds.set(file, openQuestionIds(fields, body ? body.answers : null));
     }
     this.refreshCard(entry);
+  }
+
+  // Whether a page of the review starts its change tour when it loads, by the conditions the
+  // page layer starts one on (`startTourIfReady` in notes.js): Compass is done, the round (the
+  // number of the newest send, 1 before the first) is above `tour_seen`, the page holds the
+  // first step of the tour, no note on it is half typed, and a step's note or card is there.
+  async holdsStartingTour(entry) {
+    const round = Math.max(await this.lastSendNumber(entry), 1);
+    for (let i = 0; i < entry.files.length; i++) {
+      const file = entry.files[i].file;
+      if (!isPagePath(file)) continue;
+      const text = await this.readNotesText(notesPathFor(entry.path, i));
+      const body = text === null ? null : parseNotesBody(text);
+      if (!body || !Array.isArray(body.tour) || body.tour.length === 0 || body.tour_seen >= round) continue;
+      // A page whose steps begin on another page waits for the tour to reach it.
+      const plan = tourPlanOf(body);
+      if (plan[0] !== i && plan.filter((d) => d === i).length === body.tour.length) continue;
+      const status = (await this.judgedStatus({ entry })) || body.status;
+      if (!status || status.state !== "done") continue;
+      const page = await this.app.vault.adapter.read(file);
+      const hasCard = (id) => [`"`, `'`].some((q) => page.includes(`data-card-id=${q}${id}${q}`));
+      const hasNote = (id) => body.notes.some((n) => n.id === id && !n.deleted);
+      const drafts = { ...(isPlain(body.drafts) ? body.drafts : {}) };
+      if (body.draft_note && body.draft) drafts[body.draft_note] = body.draft;
+      if (Object.entries(drafts).some(([id, words]) => hasNote(id) && typeof words === "string" && words.trim() !== "")) continue;
+      if (body.tour.some((s) => (s.note && hasNote(s.note)) || (s.card && hasCard(s.card)))) return true;
+    }
+    return false;
   }
 
   // The positions Approve all approves: the rows not yet sent that carry no
