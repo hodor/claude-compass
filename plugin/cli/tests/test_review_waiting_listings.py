@@ -1,14 +1,16 @@
 """Tests for the cost and the result of `reviewlib.list_waiting_reviews`.
 
-What they pin. One call lists the review folder once, whatever the number of
-reviews in it, and returns what the same rules return when each of them reads
-the folder for itself.
+What they pin. One call lists the review folder once and opens each request
+file a bounded number of times, whatever the number of reviews in it, and
+returns what the same rules return when each of them reads the folder for
+itself.
 
 Adversarial themes: a rule that goes back to the folder for every review, a
 rule that reads another review's files, a later request the listing does not
 show, and an answered review whose page still holds a question.
 """
 
+import collections
 import json
 import os
 import sys
@@ -23,14 +25,17 @@ import reviewlib  # noqa: E402
 QUESTION = '<fieldset data-answer-id="c-more" data-about="More?"><input type="radio" value="yes"></fieldset>'
 
 _listed = None
+_opened = None
 
 
-def _record_listing(event, args):
+def _record_reads(event, args):
     if _listed is not None and event in ("os.scandir", "os.listdir") and args[0] is not None:
         _listed.append(os.path.normcase(os.path.normpath(os.fsdecode(args[0]))))
+    if _opened is not None and event == "open" and isinstance(args[0], (str, os.PathLike)):
+        _opened.append(os.path.basename(os.fsdecode(args[0])))
 
 
-sys.addaudithook(_record_listing)
+sys.addaudithook(_record_reads)
 
 
 def list_by_folder_reads(compass_vault, except_id=None):
@@ -156,6 +161,28 @@ class OneListing(Folder):
         self.assertEqual(len(reviewlib.list_waiting_reviews(self.vault)), 2)
 
 
+class RequestReads(Folder):
+    def most_opens_of_a_request(self, rounds):
+        global _opened
+        for number in range(rounds):
+            self.document(f"specs/asked{number}.html", QUESTION)
+            rid = self.request(f"asked{number}", f"specs/asked{number}.html", revisable=True)
+            self.answer(rid, [0], "changes")
+        _opened = []
+        try:
+            waiting = reviewlib.list_waiting_reviews(self.vault)
+            opened = collections.Counter(name for name in _opened if name.endswith(".request.json"))
+        finally:
+            _opened = None
+        self.assertEqual(len(waiting), rounds)
+        return max(opened.values())
+
+    def test_an_answered_review_does_not_read_every_later_request_again(self):
+        """Adversarial where: each answered, revisable review opens all the
+        requests sent after it, to see whether one replaces it."""
+        self.assertLessEqual(self.most_opens_of_a_request(25), 2)
+
+
 class SameResult(Folder):
     def test_a_varied_folder_gives_the_list_the_folder_reads_give(self):
         """Adversarial where: one rule sees other names from the listing than
@@ -199,6 +226,14 @@ class SameResult(Folder):
         replaced = self.request("replaced", "specs/replaced.html", revisable=True)
         self.answer(replaced, [0], "changes")
         waits("replacing", "specs/replaced.html")
+
+        self.document("specs/twice.html", QUESTION)
+        early = self.request("replaced-twice", "specs/twice.html", revisable=True)
+        self.answer(early, [0], "changes")
+        later = self.request("replaced-once", "specs/twice.html", revisable=True)
+        self.answer(later, [0], "changes")
+        self.request("page-only", "specs/twice.html", read_only=True)
+        expected[later] = "replaced-once"
 
         self.document("specs/kept.html", QUESTION)
         self.document("specs/taken.html", QUESTION)

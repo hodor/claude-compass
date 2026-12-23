@@ -1547,26 +1547,66 @@ def _window_start(request_path, request):
     return last_answered_at(request_path, request)
 
 
+_INDEXED = threading.local()
+
+
+@contextlib.contextmanager
+def _requests_indexed():
+    """Inside the block, this thread reads the request files of a review folder
+    once for every search for later requests: for a reading of many reviews,
+    which takes the folder as one state."""
+    held = getattr(_INDEXED, "held", None)
+    _INDEXED.held = {} if held is None else held
+    try:
+        yield
+    finally:
+        _INDEXED.held = held
+
+
+def _document_key(path):
+    """`path` in the form `_same_path` compares."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _index_requests(directory, vault, after=""):
+    """`{document key: [(path, request)]}` over the request files of
+    `directory` whose timestamp is later than `after`."""
+    index = {}
+    for path in _beside(directory, "", ".request.json"):
+        if path.name[:STAMP] <= after:
+            continue
+        request = read_json(path)
+        if request is None:
+            continue
+        for key in {_document_key(document) for document in _placed(request, vault)}:
+            index.setdefault(key, []).append((path, request))
+    return index
+
+
 def _later_requests(request_path, request, only=None):
     """The request files, oldest first, with a later timestamp in the same
     folder that list one of this request's documents; with `only`, a set of
     positions, one of those documents. A page to read is later only for a page
     to read: it never replaces a review that asks for an answer."""
     stamp = Path(request_path).name[:STAMP]
+    directory = Path(request_path).parent
     vault = vault_of_request(request_path)
     mine = _placed(request, vault, only)
     if not mine:
         return []
-    found = []
-    for other in sorted(_beside(Path(request_path).parent, "", ".request.json")):
-        if other.name[:STAMP] <= stamp:
-            continue
-        later = read_json(other)
-        if is_read_only(later) and not is_read_only(request):
-            continue
-        if later is not None and any(_same_path(a, b) for a in _placed(later, vault) for b in mine):
-            found.append((other, later))
-    return found
+    held = getattr(_INDEXED, "held", None)
+    if held is None:
+        index = _index_requests(directory, vault, after=stamp)
+    else:
+        index = held.get(directory)
+        if index is None:
+            index = held[directory] = _index_requests(directory, vault)
+    found = {}
+    for document in mine:
+        for other, later in index.get(_document_key(document), ()):
+            if other.name[:STAMP] > stamp and (is_read_only(request) or not is_read_only(later)):
+                found[other] = later
+    return sorted(found.items())
 
 
 def _later_listing(request_path, request, only=None):
@@ -1823,8 +1863,9 @@ def list_waiting_reviews(compass_vault, except_id=None):
     """`[{"id", "title"}]` for each review of the vault that waits on the
     human (see `waits_on_human`), newest request first. A review with no title
     is named by the file name of its first document, and a title is one line.
-    `except_id` leaves one review out. The review folder is listed once, and
-    every rule that searches it reads that listing."""
+    `except_id` leaves one review out. The review folder is listed once and
+    every rule that searches it reads that listing; the search for later
+    requests reads each request file once."""
     directory = review_dir(compass_vault)
     try:
         with os.scandir(directory) as entries:
@@ -1833,7 +1874,7 @@ def list_waiting_reviews(compass_vault, except_id=None):
         return []
     present = set(names)
     found = []
-    with listed_by(directory, _listing_of(names)):
+    with listed_by(directory, _listing_of(names)), _requests_indexed():
         for name in names:
             if not name.endswith(".request.json"):
                 continue
