@@ -427,6 +427,7 @@ class ValidateOpenTaskInDoneLogTests(SweepFixture):
         path = self.root / "archive" / "done.md"
         path.parent.mkdir()
         path.write_bytes(self.DONE.encode("utf-8"))
+        (self.root / "active.md").write_text(FRONT, encoding="utf-8")
         expected = [
             f"done_open_task: archive/done.md:{number}: {line.strip()}"
             for number, line in enumerate(self.DONE.split("\n"), start=1)
@@ -440,6 +441,41 @@ class ValidateOpenTaskInDoneLogTests(SweepFixture):
         self.assertEqual(self.warnings(), [])
         self.sweep()
         self.assertEqual(self.warnings(), [])
+
+
+class ValidateOpenTaskListedAgainTests(SweepFixture):
+    warnings = ValidateOpenTaskInDoneLogTests.warnings
+
+    def log(self, *open_lines):
+        path = self.root / "archive" / "done.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            sweep_cmd.DONE_HEADER + "\n## 2026-08-28\n\n" + "\n".join(open_lines) + "\n",
+            encoding="utf-8")
+
+    def listed(self, name, text):
+        (self.root / name).write_text(FRONT + "\n## S\n\n" + text + "\n", encoding="utf-8")
+
+    def test_a_task_listed_again_under_its_id_is_no_longer_warned(self):
+        self.log("  - [ ] TASK-012: old words")
+        for name in ("active.md", "backlog.md"):
+            with self.subTest(name):
+                self.listed("active.md", "- [ ] TASK-0120: another task, after TASK-9")
+                self.listed("backlog.md", "TASK-012 in prose")
+                self.assertEqual(len(self.warnings()), 1)
+                self.listed(name, "- [ ] TASK-012: new words")
+                self.assertEqual(self.warnings(), [])
+
+    def test_a_task_without_an_id_listed_again_with_its_text_is_no_longer_warned(self):
+        self.log("\t* [ ] write   the\tguide", "1. [ ] ship it")
+        for name in ("active.md", "backlog.md"):
+            with self.subTest(name):
+                self.listed("active.md", "```\n- [ ] write the guide\n```")
+                self.listed("backlog.md", "- [ ] write the guide book")
+                self.assertEqual(len(self.warnings()), 2)
+                self.listed(name, "- [ ] write the  guide")
+                self.assertEqual(len(self.warnings()), 1)
+                self.assertIn("ship it", self.warnings()[0])
 
 
 CLI = Path(__file__).resolve().parents[1]
