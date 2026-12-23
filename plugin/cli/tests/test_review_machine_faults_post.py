@@ -11,7 +11,9 @@ loop thread.
 import ctypes
 import http.client
 import json
+import os
 import random
+import shutil
 import threading
 import time
 
@@ -320,24 +322,58 @@ def test_reporting_a_stalled_project_opens_no_file_of_it_on_the_loop_thread(worl
 # -- what another project leaves behind ---------------------------------------
 
 @WINDOWS_ONLY
-def test_a_port_record_naming_a_share_that_does_not_answer_holds_up_no_attach(world):
+def test_a_recorded_project_behind_a_link_to_a_dead_share_holds_up_no_attach(world, tmp_path):
     """Adversarial where: the look for gone projects runs on the attach itself,
-    so a recorded project on a dead share makes every new project's attach
-    time out."""
+    so a recorded project whose local path leads to a share that does not answer
+    makes every new project's attach time out."""
     first = world.project()
     world.start(first)
-    record = world.home / PORT_RECORD
-    ports = world.read_ports()
+    link = tmp_path / "linked"
     # An address of TEST-NET-1, new each run since the system remembers a failure.
-    dead = rf"\\192.0.2.{random.randint(1, 254)}\share\project\.compass"
-    ports[dead] = first.port + 30
-    record.write_text(json.dumps(ports), encoding="utf-8")
-    second = world.project()
+    share = rf"\\192.0.2.{random.randint(1, 254)}\share"
+    try:
+        link.symlink_to(share, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    try:
+        recorded = str(link / "project" / ".compass")
+        ports = world.read_ports()
+        ports[recorded] = first.port + 30
+        (world.home / PORT_RECORD).write_text(json.dumps(ports), encoding="utf-8")
+        second = world.project()
 
-    status, body, seconds = timed_attach(world, second.vault)
+        status, body, seconds = timed_attach(world, second.vault)
 
-    assert (status, seconds < 5) == (200, True), f"{status} after {seconds:.1f} s {body!r}"
-    assert dead in world.read_ports(), "a project that could not be looked at was dropped as gone"
+        assert (status, seconds < 5) == (200, True), f"{status} after {seconds:.1f} s {body!r}"
+        assert recorded in world.read_ports(), "a project that could not be looked at was dropped as gone"
+    finally:
+        link.rmdir()
+
+
+@WINDOWS_ONLY
+def test_a_watch_put_back_on_a_folder_that_does_not_answer_holds_up_no_other(world):
+    """Adversarial where: the loop waits for a lost folder to be watched again,
+    so a folder that became a link to a dead share stops every project until
+    the system gives the open up."""
+    slow, other = world.project(), world.project()
+    world.start(slow)
+    world.attach(other)
+    held = world.hold(slow.port, events_path(slow, slow.rid))
+    assert read_held_status(held, 5) == 200
+    review = slow.vault / "tmp" / "review"
+    share = rf"\\192.0.2.{random.randint(1, 254)}\share"
+    shutil.rmtree(review)
+    assert wait_until(lambda: not os.path.lexists(review), 5), "the watched folder cannot be removed"
+    try:
+        review.symlink_to(share, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    try:
+        worst, proved = sample_ping(other, 4.0)
+
+        assert proved and worst < BAR, f"/ping of the other project: worst {worst:.3f} s, proved {proved}"
+    finally:
+        review.rmdir()
 
 
 def test_a_panic_while_attaches_are_queued_leaves_every_attach_answered(world, block, start_faulty):
