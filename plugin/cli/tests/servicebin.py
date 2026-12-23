@@ -7,14 +7,20 @@
 recorded, or the recorded binary is missing or changed since. The binary's path
 is read from the build's output, which prints it as a whole path on one line.
 A build that cannot run fails the test with the reason.
+
+`build_command(binary)` runs a copy of the binary in a scratch folder of the
+run. On Windows the file of a running program cannot be replaced, so a service
+started from the cargo target folder would fail the next link there.
 """
 
+import atexit
 import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -29,6 +35,7 @@ PATH_START = re.compile(r"[A-Za-z]:[\\/]|/")
 BUILD_SECONDS = 900
 
 _built = {}
+_copies = {}
 
 
 def compute_source_hash():
@@ -127,5 +134,10 @@ def build_host_binary():
 
 
 def build_command(binary):
-    """The start of the command line that runs `binary`."""
-    return [str(binary)]
+    """The start of the command line that runs `binary`: its copy in a scratch
+    folder, made at the first call and the same one for the rest of the run."""
+    if binary not in _copies:
+        folder = Path(tempfile.mkdtemp(prefix="compass-test-service-"))
+        atexit.register(shutil.rmtree, folder, True)
+        _copies[binary] = Path(shutil.copy2(binary, folder))
+    return [str(_copies[binary])]
