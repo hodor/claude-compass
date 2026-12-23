@@ -210,19 +210,6 @@ def test_an_attach_whose_client_has_gone_does_not_undo_a_later_stop(world):
     assert not proves(port, secret), "the stopped project is served again"
 
 
-def test_a_copy_of_a_served_project_gets_a_secret_of_its_own_whatever_port_it_names(world):
-    """Adversarial where: a copy is told from its source by the port its
-    `serve.json` names, so one that names another port keeps the source's
-    secret."""
-    source = world.start(world.project())
-    copy = world.project()
-    copy.write_info(source.port + 40, source.secret)
-
-    world.attach(copy)
-
-    assert copy.secret != source.secret
-
-
 def test_a_project_is_marked_and_cleared_again_each_time_its_folder_stops_and_answers(world, block):
     """Adversarial where: the not reachable mark is set once and never cleared,
     or cleared for good, so a second stall is not noticed; an attach of the

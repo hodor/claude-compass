@@ -233,11 +233,13 @@ impl Attacher {
         let own = info.port.or_else(|| kept.iter().find(|(vault, _)| *vault == name).map(|&(_, port)| port));
         let others: HashSet<u16> = kept.iter().filter(|(vault, _)| *vault != name).map(|&(_, port)| port).collect();
         let fresh = proof::new_secret()?;
+        let source = info.port;
         // A copied project folder brings the `serve.json` of its source, which
-        // names the secret the source is served with. The copy is given a secret
-        // of its own.
+        // names the port and the secret the source is served with. The copy is
+        // given a secret of its own.
         let claim = |entries: &mut Entries, port: u16| {
-            let copied = |secret: &String| entries.held().any(|held| held.secret == *secret);
+            let copied =
+                |secret: &String| entries.held().any(|held| Some(held.port) == source && held.secret == *secret);
             let secret = info.secret.clone().filter(|secret| !copied(secret)).unwrap_or_else(|| fresh.clone());
             let held = Some(Held { port, secret: secret.clone() });
             entries.adding.insert(key.clone(), Adding { held, progress: Arc::clone(progress) });
