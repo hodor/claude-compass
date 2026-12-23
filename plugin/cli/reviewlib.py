@@ -1244,6 +1244,19 @@ def read_json(path):
     return value if isinstance(value, dict) else None
 
 
+def read_released_json(path):
+    """`read_json` of a file another process may hold open, which Windows refuses
+    to read: the read is tried again until the file is free, and raises
+    `PermissionError` when it stays held."""
+    try:
+        value = json.loads(_when_released(lambda: Path(path).read_text(encoding="utf-8-sig")))
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 _LISTING = threading.local()
 
 

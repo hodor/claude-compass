@@ -44,6 +44,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -140,6 +141,21 @@ class Waiting(WebProject):
         return [(w["id"], w["title"]) for w in reviewlib.list_waiting_reviews(self.vault, except_id)]
 
 
+def hold_reads(name, times):
+    """For the block, the first `times` reads of the file `name` are refused the
+    way Windows refuses a file another process holds open."""
+    left = [times]
+    read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path.name == name and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied", str(path))
+        return read(path, *args, **kwargs)
+
+    return mock.patch.object(Path, "read_text", read_text)
+
+
 class Library(Waiting):
     def test_waiting_reviews_come_newest_first_and_leave_out_the_one_asked(self):
         """Adversarial where: the order is oldest first or by id text, or the
@@ -189,6 +205,30 @@ class Library(Waiting):
         self.assertNotIn(rid, index.waiting)
         asked = '<fieldset data-answer-id="c-more" data-about="More?"><input type="radio" value="yes"></fieldset>'
         self.page.write_text(self.page.read_text(encoding="utf-8") + asked, encoding="utf-8")
+        index.sync()
+        self.assertIn(rid, index.waiting)
+
+    def test_the_index_holds_a_request_that_was_busy_when_it_was_first_read(self):
+        """Adversarial where: the one refused read leaves the file listed with no
+        request for good, so the review is in no list and follows no other."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        rid = self.send(str(self.plan))["id"]
+        name = f"{rid}.request.json"
+        with hold_reads(name, 2):
+            index.update({name})
+        self.assertIn(rid, index.waiting)
+
+    def test_the_index_reads_a_request_again_after_it_stayed_busy(self):
+        """Adversarial where: a file held for longer than the index waits is
+        recorded as taken in, and no later look reads it."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        rid = self.send(str(self.plan))["id"]
+        name = f"{rid}.request.json"
+        with hold_reads(name, 10**6):
+            index.update({name})
+        self.assertNotIn(rid, index.waiting)
         index.sync()
         self.assertIn(rid, index.waiting)
 
