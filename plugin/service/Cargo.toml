@@ -6,12 +6,11 @@ publish = false
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll"] }
-serde = "1"
-serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

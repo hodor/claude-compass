@@ -10,6 +10,9 @@
 
 mod entities;
 mod http;
+mod pypath;
+mod pytext;
+mod pyvalue;
 mod server;
 mod waiting;
 #[allow(dead_code, unused_imports)]
