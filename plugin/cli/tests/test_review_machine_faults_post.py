@@ -597,3 +597,137 @@ def test_the_release_binaries_hold_no_hook_id(fault_build):
                    servicebin.build_host_binary()]:
         held = [name for name in HOOKS if name.encode("ascii") in binary.read_bytes()]
         assert not held, f"{binary} holds {held}"
+
+
+# -- attaches that run side by side -------------------------------------------
+
+def attach_at_once(world, vaults, limit=40):
+    """The attaches of `vaults`, started together: `(status, seconds)` of each."""
+    results = {}
+    threads = [threading.Thread(target=patient_attach, args=(world, vault, results, number), daemon=True)
+               for number, vault in enumerate(vaults)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(limit)
+    return [results.get(number, (None, None)) for number in range(len(vaults))]
+
+
+def test_many_projects_attached_at_once_each_get_a_port_of_their_own(world):
+    """Adversarial where: two attach threads choose the same port, or one writes
+    the port record over the entry of another."""
+    first = world.project()
+    world.start(first)
+    projects = [world.project() for _ in range(30)]
+    # Every copy of the template names one port in its `serve.json`.
+    results = attach_at_once(world, [project.vault for project in projects])
+
+    assert [status for status, _ in results] == [200] * 30, results
+    everyone = [first, *projects]
+    assert len({project.port for project in everyone}) == 31
+    assert len({project.secret for project in everyone}) == 31
+    assert all(project.answers() for project in everyone)
+    assert [world.read_recorded_port(project.vault) for project in everyone] == [p.port for p in everyone]
+
+
+def test_one_project_attached_at_once_under_many_spellings_is_served_once(world):
+    """Adversarial where: two spellings of one vault run side by side and each
+    adds the project, so it gets two ports, or a waiting spelling is never
+    answered."""
+    first, project = world.project(), world.project()
+    world.start(first)
+    vault = str(project.vault)
+    name = project.folder.name
+    spellings = [vault, vault + os.sep, str(project.folder / ".." / name / ".compass"),
+                 str(project.folder / "." / ".compass")]
+    if os.name == "nt":
+        spellings += [vault.upper(), vault.replace("\\", "/")]
+
+    results = attach_at_once(world, spellings * 3)
+
+    assert [status for status, _ in results] == [200] * len(results), results
+    port, secret = project.port, project.secret
+    assert proves(port, secret)
+    time.sleep(0.5)
+    assert (project.port, project.secret) == (port, secret)
+    assert world.stop(project) == 200
+    assert wait_until(lambda: not proves(port, secret), 5), "a second listener of the project is left"
+
+
+@WINDOWS_ONLY
+def test_a_spelling_waiting_behind_a_given_up_attach_is_refused_and_may_attach_later(world, block):
+    """Adversarial where: a thread that waits for its turn behind a given-up
+    attach is never answered, or the claim on the project outlives both."""
+    first, mute = world.project(), world.project()
+    world.start(first)
+    silent = block(serve_json(mute), b"{}")
+    other = str(mute.folder / ".." / mute.folder.name / ".compass")
+
+    results = attach_at_once(world, [mute.vault, other], limit=10)
+
+    assert [status for status, _ in results] == [503, 503], results
+    assert max(seconds for _, seconds in results) < 4.0, results
+    silent.release()
+    assert wait_until(lambda: timed_attach(world, other)[0] == 200, 10), "the project cannot be attached later"
+    assert mute.answers()
+
+
+# -- what a hung folder leaves behind -----------------------------------------
+
+# The longest a healthy attach may take beside a recorded project that does not answer.
+UNDELAYED = 0.4
+
+
+@pytest.mark.xfail(reason="each look for gone projects waits up to 500 ms for a disk that does not answer, "
+                          "and the attach of a new project looks twice", strict=False)
+@WINDOWS_ONLY
+def test_a_hung_recorded_project_adds_no_wait_to_another_projects_attach(world, tmp_path):
+    """Adversarial where: an attach waits for the folder of a project it has
+    nothing to do with."""
+    first = world.project()
+    world.start(first)
+    second = world.project()
+    link = tmp_path / "linked"
+    share = rf"\\192.0.2.{random.randint(1, 254)}\share"
+    try:
+        link.symlink_to(share, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    try:
+        plain_new = timed_attach(world, second.vault)[2]
+        plain_known = timed_attach(world, second.vault)[2]
+        ports = world.read_ports()
+        ports[str(link / "project" / ".compass")] = first.port + 30
+        (world.home / PORT_RECORD).write_text(json.dumps(ports), encoding="utf-8")
+
+        status, _, new = timed_attach(world, world.project().vault)
+        again, _, known = timed_attach(world, second.vault)
+
+        print(f"attach s, new {plain_new:.3f} -> {new:.3f}, known {plain_known:.3f} -> {known:.3f}")
+        assert (status, again) == (200, 200)
+        assert max(new, known) < UNDELAYED, f"new project {new:.3f} s, known project {known:.3f} s"
+    finally:
+        link.rmdir()
+
+
+@pytest.mark.xfail(reason="each given-up attach starts a thread that writes to the log of the folder, "
+                          "and nothing bounds how many wait there", strict=True)
+@WINDOWS_ONLY
+def test_repeated_attaches_of_a_hung_folder_keep_a_bounded_number_of_threads(world, block):
+    """Adversarial where: the report of a folder that does not answer starts a
+    thread that waits in that folder, one more with every attach."""
+    first, mute = world.project(), world.project()
+    world.start(first)
+    pid = world.read_record()["pid"]
+    block(serve_json(mute), b"{}")
+    log = block(project_log(mute), b"an older line\n")
+    threads, _ = settle(pid)
+
+    counts = []
+    for _ in range(3):
+        assert [timed_attach(world, mute.vault)[0] for _ in range(6)] == [503] * 6
+        counts.append(settle(pid)[0])
+
+    print(f"threads before {threads}, after 6, 12, 18 given-up attaches {counts}")
+    log.release()
+    assert counts[-1] <= threads + 3, f"{threads} threads before, {counts} after 6, 12 and 18 attaches"
