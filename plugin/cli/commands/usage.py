@@ -48,6 +48,8 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -762,10 +764,45 @@ def _add_task(project, trial, options):
     print("added task %d" % number)
 
 
+def _quote_word(word):
+    """`word` as one word of a command line of this platform."""
+    if os.name != "nt":
+        return shlex.quote(word)
+    return word if re.fullmatch(r"[\w.:/-]+", word) else '"%s"' % word
+
+
+def _name_interpreter():
+    """The first words of a command line that runs a Python script: the name of
+    this interpreter when the shell finds it, else the `py` launcher of Windows,
+    else this interpreter's path."""
+    name = re.sub(r"(?i)\.exe$", "",
+                  os.path.basename(sys.executable or "python"))
+    if shutil.which(name):
+        return name
+    if os.name == "nt" and shutil.which("py"):
+        return "py -3"
+    return _quote_word(sys.executable or name)
+
+
+def _name_launcher():
+    """`<interpreter> <launcher>`: the words that run this CLI again, naming the
+    launcher as it was run. A relative launcher is given in full when it goes up
+    a folder or was run from outside the project's folder, so the words also run
+    from that folder."""
+    launcher = sys.argv[0]
+    if not os.path.isabs(launcher) and (
+            ".." in Path(launcher).parts
+            or Path.cwd().resolve() != _find_trial_project().resolve()):
+        launcher = os.path.abspath(launcher)
+    if os.name == "nt" and launcher.startswith("\\\\"):
+        launcher = launcher.replace("\\", "/")
+    return "%s %s" % (_name_interpreter(), _quote_word(launcher))
+
+
 def _build_command(action, trial, options):
     """The command line of `action` that reaches the same trial as `options`."""
     named = " --trial %s" % trial["id"] if "--trial" in options else ""
-    return "compass usage trial %s%s" % (action, named)
+    return "%s usage trial %s%s" % (_name_launcher(), action, named)
 
 
 def _start_next_run(project, trial, options):
@@ -773,8 +810,8 @@ def _start_next_run(project, trial, options):
 
     if trial["open"] is None:
         if not trial["tasks"]:
-            raise trials.TrialError("the trial has no task: add one with "
-                                    "compass usage trial add")
+            raise trials.TrialError("the trial has no task: add one with %s"
+                                    % _build_command("add", trial, options))
         run = trials.next_run(trial)
         if run is None:
             print("all runs done: %s" % _build_command("show", trial, options))
@@ -1000,10 +1037,10 @@ def format_trial(data):
                      % (entry["task"], entry["label"], ", ".join(cells)))
     chance, change = data["chance"], data["change"]
     lines.append("")
+    spread = "not known yet" if chance["percent"] is None \
+        else usagepage.format_chance_range(chance["percent"])
     lines.append("Chance change: %s (with-2 against with-1); tasks whose test "
-                 "result differs between them: %d"
-                 % (_format_change(chance["percent"], "{:.1f}%"),
-                    chance["flips"]))
+                 "result differs between them: %d" % (spread, chance["flips"]))
     lines.append("Compass change: %s (with-1 against without-1); tasks that "
                  "pass only with Compass: %d, only without it: %d"
                  % (_format_change(change["percent"],

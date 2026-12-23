@@ -81,8 +81,8 @@ _TOKEN_KEYS = ("input", "output", "cache_read", "cache_write",
 
 
 class TrialError(Exception):
-    """A trial cannot be used or changed as asked. The message never holds
-    text the person typed."""
+    """A trial cannot be used or changed as asked. The message holds no label,
+    prompt or test command."""
 
 
 def _root(project: Union[str, Path]) -> Path:
@@ -411,8 +411,10 @@ def _tests_verdict(complete: int, with_only: int, without_only: int,
 
 
 def _warnings(trial: Dict[str, Any], measure: str) -> List[str]:
-    found = ["The runs without Compass came last, so what was learned in the "
-             "earlier runs helps them."]
+    found = []
+    if trial["recorded"]:
+        found.append("The runs without Compass came last, so what was learned "
+                     "in the earlier runs helps them.")
     rejected = len(trial["rejected"])
     if rejected:
         found.append("%d %s rejected." % (
