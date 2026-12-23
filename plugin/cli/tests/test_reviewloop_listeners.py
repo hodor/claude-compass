@@ -449,7 +449,7 @@ def test_a_socket_closed_before_the_loop_registers_it_is_dropped(served):
     assert sorted(tag or "" for _, tag in on_loop(running, lambda: list(running.loop.listeners.values()))) == ["", "b"]
     assert loop_is_idle(running)
     running.loop.remove_listener("gone")
-    assert ask(port_b) == "b /x"
+    assert ask(port_b, "/after") == "b /after"
     assert running.logged == []
     assert all(port_is_free(port) for port in ports)
 
@@ -478,7 +478,7 @@ def test_a_listener_closed_by_its_owner_does_not_end_the_loop(served, closed, cl
     assert running.thread.is_alive()
     assert loop_is_idle(running)
     running.loop.remove_listener("a")
-    assert ask(port_b) == "b /x"
+    assert ask(port_b, "/after") == "b /after"
     running.loop.stop()
     running.thread.join(5)
     assert not running.thread.is_alive()
