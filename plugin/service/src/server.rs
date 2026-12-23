@@ -1,17 +1,23 @@
 //! The HTTP server: one loop on `mio` for every socket, which sleeps until a
 //! socket, a thread or a timer has something for it. The main port takes
 //! `/attach`, and each attached project is served on a port of its own, with a
-//! secret of its own. `/stop` on a project's port releases that project. Once a
-//! proved attach has arrived, the process ends as soon as it serves no project
-//! and no attach waits. An attach runs on a thread of its own, so that a long
+//! secret of its own. An attach runs on a thread of its own, so that a long
 //! wait of one project holds up nothing else.
+//!
+//! A page is an event stream or a live request held open. While a project has
+//! one, its review folder is watched, and so is the folder of each page's
+//! document. A project is released by `/stop` on its port, and when its release
+//! time passes with no page and no open review. Once a proved attach has
+//! arrived, the process ends as soon as it serves no project and no attach
+//! waits.
 
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -20,12 +26,15 @@ use std::time::{Duration, Instant};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
-use crate::http::{Parsed, Request, parse_request, write_response};
+use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
 use crate::project::{Attached, Attacher, Outcome, Table, open_listener};
 use crate::proof::{self, Challenges};
+use crate::pypath::plain;
 use crate::pyvalue::{self, Value};
 use crate::records;
-use crate::waiting::Project;
+use crate::timers::{Clock, Open, Times};
+use crate::waiting::{NoPage, Project};
+use crate::watch::Folders;
 
 /// The token of the main port's listener.
 const MAIN: Token = Token(0);
@@ -49,6 +58,7 @@ pub struct Options {
     pub port: u16,
     /// The first port a project can be given.
     pub first_port: u16,
+    pub times: Times,
     pub stamp: crate::Stamp,
 }
 
@@ -61,6 +71,16 @@ struct Listener {
 struct Served {
     key: OsString,
     secret: String,
+    vault: PathBuf,
+    /// The review folder, while it is held watched.
+    review: Option<PathBuf>,
+    clock: Clock,
+}
+
+/// What an open page holds beside its connection.
+struct Page {
+    /// The watched folder of its document.
+    folder: Option<PathBuf>,
 }
 
 struct Connection {
@@ -76,6 +96,9 @@ struct Connection {
     refused: bool,
     /// A thread is making the answer, and no further request is read.
     waiting: bool,
+    /// The page the connection is held open for. It takes no further request,
+    /// and lasts until the client leaves or the project is released.
+    page: Option<Page>,
     /// When the connection is closed for a request that is not yet whole.
     due: Option<Instant>,
     interest: Interest,
@@ -150,6 +173,29 @@ fn is_word_of_a_call(word: &[u8]) -> bool {
     (16..=128).contains(&word.len()) && word.iter().all(u8::is_ascii_alphanumeric)
 }
 
+/// The review id that `name`, a part of an address, spells: 1 to 80 letters,
+/// digits, `_` and `-`. None for anything else.
+fn read_review_id(name: &str) -> Option<String> {
+    let id = String::from_utf8(decode_query(name)).ok()?;
+    let spelled = id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
+    (spelled && (1..=80).contains(&id.len())).then_some(id)
+}
+
+/// Whether `query` names the page by 8 to 40 letters and digits.
+fn has_page_id(query: &str) -> bool {
+    let id = query
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .find(|(name, value)| !value.is_empty() && decode_query(name) == b"page")
+        .map(|(_, value)| decode_query(value));
+    id.is_some_and(|id| (8..=40).contains(&id.len()) && id.iter().all(u8::is_ascii_alphanumeric))
+}
+
+/// The open reviews of the project at `vault`, read from its files.
+fn read_open(vault: &Path) -> Open {
+    Open::of(&Project::open(vault).list_open())
+}
+
 /// Whether `name` is one of the two names of `port`, after `scheme`.
 fn names_port(name: &str, scheme: &str, port: u16) -> bool {
     ["127.0.0.1", "localhost"].iter().any(|host| name.eq_ignore_ascii_case(&format!("{scheme}{host}:{port}")))
@@ -195,6 +241,8 @@ struct Server {
     /// Whether a proved attach arrived, from which on a process with no project
     /// ends.
     used: bool,
+    times: Times,
+    folders: Folders,
     /// Set once the process is ending: the time by which the loop ends.
     end_by: Option<Instant>,
 }
@@ -247,6 +295,7 @@ impl Server {
                         close_after: false,
                         refused: false,
                         waiting: false,
+                        page: None,
                         due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
                     };
@@ -271,6 +320,9 @@ impl Server {
     fn close(&mut self, token: Token) {
         if let Some(mut connection) = self.connections.remove(&token) {
             let _ = self.poll.registry().deregister(&mut connection.stream);
+            if let Some(page) = connection.page {
+                self.page_left(connection.port, page);
+            }
         }
     }
 
@@ -339,12 +391,13 @@ impl Server {
             if connection.waiting {
                 return self.watch_socket(token, Interest::READABLE, false);
             }
-            if connection.close_after {
+            let held = connection.page.is_some();
+            if !held && connection.close_after {
                 if !connection.refused {
                     return self.close(token);
                 }
                 let _ = connection.stream.shutdown(Shutdown::Write);
-            } else {
+            } else if !held {
                 match parse_request(&connection.input) {
                     Parsed::Incomplete => {
                         if !connection.input.is_empty() {
@@ -364,9 +417,10 @@ impl Server {
                 }
             }
             match connection.stream.read(&mut chunk) {
+                // The client left, which is how the end of a page is known.
                 Ok(0) => return self.close(token),
-                // What follows a refused request is dropped.
-                Ok(n) if !connection.refused => connection.input.extend_from_slice(&chunk[..n]),
+                // What follows a refused request or a page's request is dropped.
+                Ok(n) if !held && !connection.refused => connection.input.extend_from_slice(&chunk[..n]),
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -399,7 +453,8 @@ impl Server {
         }
     }
 
-    /// The answer to `request` on `port`, None when a thread makes it.
+    /// The answer to `request` on `port`, None when a thread makes it or the
+    /// connection is held open for a page.
     fn route(&mut self, token: Token, port: u16, request: &Request) -> Option<Answer> {
         if !matches!(request.hosts.as_slice(), [host] if names_port(host, "", port)) {
             return Some(Answer::refusal(403));
@@ -414,11 +469,108 @@ impl Server {
             ("GET", "/ping") => self.ping(port, &secret, &request.query),
             ("POST", "/attach") if main => return self.attach(token, request),
             ("POST", "/stop") if !main => self.stop(port, &secret, request),
+            ("GET", path) if !main && path.starts_with("/r/") => return self.take_page(token, port, &secret, request),
             (_, "/ping") => Answer::refusal(405),
             (_, "/attach") if main => Answer::refusal(405),
             (_, "/stop") if !main => Answer::refusal(405),
             _ => Answer::refusal(404),
         })
+    }
+
+    /// `GET /r/<id>/<i>/<token>/events` and `GET /r/<id>/<token>/live?page=<page
+    /// id>`: a page of the project on `port`, taken with the review's token. A
+    /// stream is for a review that is not over; a live request is taken for any
+    /// review.
+    fn take_page(&mut self, token: Token, port: u16, secret: &str, request: &Request) -> Option<Answer> {
+        let segments: Vec<&str> = request.path.split('/').collect();
+        let (name, given, position) = match segments.as_slice() {
+            ["", "r", name, given, "live"] => (name, given, None),
+            ["", "r", name, position, given, "events"] => (name, given, Some(*position)),
+            _ => return Some(Answer::refusal(404)),
+        };
+        let opens = |id: &String| proof::same(given.as_bytes(), proof::review_token(secret, id).as_bytes());
+        let Some(id) = read_review_id(name).filter(opens) else {
+            return Some(Answer::refusal(403));
+        };
+        let folder = match position {
+            None if has_page_id(&request.query) => None,
+            None => return Some(Answer::refusal(400)),
+            Some(position) => {
+                let Some(project) = self.projects.get(&port) else {
+                    return Some(Answer::refusal(404));
+                };
+                match Project::open(&project.vault).open_page(&id, position) {
+                    Ok(folder) => folder,
+                    Err(NoPage::Over) => return Some(Answer::refusal(410)),
+                    Err(NoPage::NotANumber) => return Some(Answer::refusal(400)),
+                    Err(NoPage::Unknown | NoPage::NotListed) => return Some(Answer::refusal(404)),
+                }
+            }
+        };
+        self.hold_page(token, port, folder, position.is_some());
+        None
+    }
+
+    /// Holds the connection of `token` open for a page of the project on `port`,
+    /// watching the review folder and the `folder` of the page's document.
+    fn hold_page(&mut self, token: Token, port: u16, folder: Option<PathBuf>, is_stream: bool) {
+        let (Some(project), Some(connection)) = (self.projects.get_mut(&port), self.connections.get_mut(&token)) else {
+            return;
+        };
+        if project.review.is_none() {
+            let written = project.vault.join("tmp").join("review");
+            let review = fs::canonicalize(&written).map(plain).unwrap_or(written);
+            self.folders.hold(&review);
+            project.review = Some(review);
+        }
+        if let Some(folder) = &folder {
+            self.folders.hold(folder);
+        }
+        project.clock.join();
+        connection.page = Some(Page { folder });
+        if is_stream {
+            write_stream_opening(&mut connection.output);
+        }
+    }
+
+    /// Gives up what a page of the project on `port` held.
+    fn page_left(&mut self, port: u16, page: Page) {
+        if let Some(folder) = page.folder {
+            self.folders.release(&folder);
+        }
+        if let Some(project) = self.projects.get_mut(&port)
+            && project.clock.leave(Instant::now(), self.times)
+        {
+            self.start_release(port);
+        }
+    }
+
+    /// Starts the release time of the project on `port` anew, if it has no page.
+    fn start_release(&mut self, port: u16) {
+        if let Some(project) = self.projects.get_mut(&port)
+            && project.clock.has_no_page()
+        {
+            let open = read_open(&project.vault);
+            project.clock.start_release(Instant::now(), self.times, open);
+        }
+    }
+
+    /// Does what the timers of the project on `port` are due to do.
+    fn run_timers(&mut self, port: u16, now: Instant) {
+        let Some(project) = self.projects.get_mut(&port) else {
+            return;
+        };
+        if project.clock.take_watch_end(now)
+            && let Some(review) = project.review.take()
+        {
+            self.folders.release(&review);
+        }
+        if project.clock.needs_reading(now) {
+            let open = read_open(&project.vault);
+            if project.clock.expire(now, self.times, open) {
+                self.release(port);
+            }
+        }
     }
 
     /// `/ping`, in the bytes `reviewpost.py` searches: with a nonce, the proof
@@ -489,12 +641,26 @@ impl Server {
         Answer { release: true, ..Answer::json(r#"{"stopping": true}"#.to_string()) }
     }
 
-    /// Ends the project of `port`: its listener and its connections.
+    /// Ends the project of `port`: its listener, its connections, its watches
+    /// and its timers.
     fn release(&mut self, port: u16) {
         let Some(project) = self.projects.remove(&port) else {
             return;
         };
         self.table.lock().remove(&project.key);
+        if let Some(review) = &project.review {
+            self.folders.release(review);
+        }
+        // With the project gone, the end of a page starts no timer.
+        let pages: Vec<Token> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| connection.port == port && connection.page.is_some())
+            .map(|(&token, _)| token)
+            .collect();
+        for token in pages {
+            self.close(token);
+        }
         // The connections the listener still holds are taken, so that their
         // requests are answered.
         let queued: Vec<Token> =
@@ -509,14 +675,15 @@ impl Server {
     /// Serves a project that was just attached, and returns the status of the
     /// attach.
     fn serve(&mut self, attached: Attached) -> u16 {
-        let Attached { key, port, secret, listener } = attached;
+        let Attached { key, vault, port, secret, listener } = attached;
         let token = self.token();
         if let Err(error) = self.listen(token, port, listener) {
             eprintln!("compass-review-service: register: {error}");
             self.table.lock().remove(&key);
             return 500;
         }
-        self.projects.insert(port, Served { key, secret });
+        self.projects.insert(port, Served { key, secret, vault, review: None, clock: Clock::default() });
+        self.start_release(port);
         200
     }
 
@@ -525,10 +692,18 @@ impl Server {
         while let Ok((token, vault, outcome)) = self.outcomes.try_recv() {
             let status = match outcome {
                 Outcome::Attached(attached) => self.serve(attached),
-                Outcome::Known(key) if self.table.lock().contains_key(&key) => 200,
-                // A `/stop` released the project meanwhile, so it is attached anew.
-                Outcome::Known(_) if self.jobs.send((token, vault)).is_ok() => continue,
-                Outcome::Known(_) => 500,
+                Outcome::Known(key) => {
+                    let port = self.table.lock().get(&key).map(|held| held.port);
+                    match port {
+                        Some(port) => {
+                            self.start_release(port);
+                            200
+                        }
+                        // The project was released meanwhile, so it is attached anew.
+                        None if self.jobs.send((token, vault)).is_ok() => continue,
+                        None => 500,
+                    }
+                }
                 Outcome::Refused(status) => status,
             };
             self.attaching -= 1;
@@ -555,6 +730,16 @@ impl Server {
                 self.accept(token);
             }
         }
+        let timed: Vec<u16> = self
+            .projects
+            .iter()
+            .filter(|(_, project)| project.clock.next_due().is_some_and(|due| due <= now))
+            .map(|(&port, _)| port)
+            .collect();
+        for port in timed {
+            self.run_timers(port, now);
+        }
+        self.folders.retry(now);
         if self.end_by.is_none() && self.used && self.projects.is_empty() && self.attaching == 0 {
             self.end_by = Some(now + END_WAIT);
             // The connections the main port still holds are taken, so that their
@@ -573,7 +758,8 @@ impl Server {
             self.close(token);
         }
         let dues = self.connections.values().filter_map(|connection| connection.due);
-        let due = dues.chain(self.retry_at).chain(self.end_by).min();
+        let timers = self.projects.values().filter_map(|project| project.clock.next_due());
+        let due = dues.chain(timers).chain(self.folders.next_retry()).chain(self.retry_at).chain(self.end_by).min();
         due.map(|at| at.saturating_duration_since(now))
     }
 
@@ -587,7 +773,7 @@ type Attaching = (Sender<(Token, String)>, Receiver<(Token, String, Outcome)>);
 
 /// Starts the thread that attaches each vault sent to it: the outcome comes back
 /// with its token and vault, and `waker` wakes the loop.
-fn start_attacher(attacher: Attacher, waker: Waker) -> io::Result<Attaching> {
+fn start_attacher(attacher: Attacher, waker: Arc<Waker>) -> io::Result<Attaching> {
     let (jobs, queue) = channel::<(Token, String)>();
     let (replies, outcomes) = channel();
     thread::Builder::new().name("attach".into()).stack_size(512 * 1024).spawn(move || {
@@ -608,11 +794,11 @@ pub fn run(options: Options) -> io::Result<()> {
     let home = std::path::absolute(&options.home)?;
     env::set_current_dir(&home)?;
     let poll = Poll::new()?;
-    let waker = Waker::new(poll.registry(), WAKE)?;
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     let socket = open_listener(options.port)?;
     let table = Table::default();
     let attacher = Attacher { home: home.clone(), first_port: options.first_port, table: table.clone() };
-    let (jobs, outcomes) = start_attacher(attacher, waker)?;
+    let (jobs, outcomes) = start_attacher(attacher, Arc::clone(&waker))?;
     let mut server = Server {
         poll,
         listeners: HashMap::new(),
@@ -629,6 +815,8 @@ pub fn run(options: Options) -> io::Result<()> {
         outcomes,
         attaching: 0,
         used: false,
+        times: options.times,
+        folders: Folders::new(waker),
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
@@ -648,7 +836,10 @@ pub fn run(options: Options) -> io::Result<()> {
         }
         for event in events.iter() {
             match event.token() {
-                WAKE => server.take_outcomes(),
+                WAKE => {
+                    server.take_outcomes();
+                    server.folders.take_changes();
+                }
                 token if server.listeners.contains_key(&token) => server.accept(token),
                 token => server.drive(token),
             }

@@ -244,6 +244,18 @@ struct Cache {
     pages: HashMap<PathBuf, (Meta, Rc<Vec<String>>)>,
 }
 
+/// Why the page of a review is not to be opened.
+pub enum NoPage {
+    /// No request file names the review.
+    Unknown,
+    /// The review is over.
+    Over,
+    /// The place of the document in the request is not written as a number.
+    NotANumber,
+    /// The review lists no page at that place.
+    NotListed,
+}
+
 /// One project: its vault and what has been parsed from it.
 pub struct Project {
     root: PathBuf,
@@ -316,7 +328,7 @@ impl Project {
     /// file's name without `.request.json`, and `ends` the time age ends the
     /// review, in seconds since the epoch, None when it does not. A request
     /// that cannot be read yet is not over.
-    fn list_open(&mut self) -> Vec<(String, Option<f64>)> {
+    pub fn list_open(&mut self) -> Vec<(String, Option<f64>)> {
         let Some(listing) = Listing::read(&self.review) else {
             return Vec::new();
         };
@@ -327,27 +339,38 @@ impl Project {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            // A request that no path opens is withdrawn.
-            if !listing.has(name) || listing.has(&beside(name, ".closed")) {
-                continue;
+            if let Some(ends) = call.open_until(name, stem) {
+                found.push((stem.to_string(), ends));
             }
-            let ends = match call.request(name) {
-                Some(request) if call.is_answered(name, &request) => {
-                    if !request.revisable {
-                        continue;
-                    }
-                    let (ends, aged) = call.age(name, &request);
-                    if aged || call.is_replaced(name, &request) {
-                        continue;
-                    }
-                    ends.filter(|_| call.is_timed(stem, &request))
-                }
-                _ => None,
-            };
-            found.push((stem.to_string(), ends));
         }
         call.forget_removed();
         found
+    }
+
+    /// The folder of the page at `position` of the review `id`, a review that is
+    /// not over; None when the request names no surface that places its
+    /// documents.
+    pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
+        let listing = Listing::read(&self.review).ok_or(NoPage::Unknown)?;
+        let mut call = Call::new(self, &listing);
+        call.any_case = cfg!(windows);
+        let name = format!("{id}{REQUEST}");
+        let request = call
+            .request(&name)
+            .filter(|request| request.id.as_ref().and_then(Value::as_str) == Some(id))
+            .ok_or(NoPage::Unknown)?;
+        if call.open_until(&name, id).is_none() {
+            return Err(NoPage::Over);
+        }
+        if !(1..=6).contains(&position.len()) || !position.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(NoPage::NotANumber);
+        }
+        let position: usize = position.parse().map_err(|_| NoPage::NotANumber)?;
+        if position >= request.files.len() || !request.is_page(position) {
+            return Err(NoPage::NotListed);
+        }
+        let document = request.surface.and_then(|surface| call.resolve(Some(surface), &request.files[position]));
+        Ok(document.and_then(|path| call.resolver.real(&path).parent().map(Path::to_path_buf)))
     }
 
     /// The reviews that are not over as JSON: `[{"id", "ends"}]`.
@@ -721,6 +744,30 @@ impl<'a> Call<'a> {
         let all: Vec<usize> = (0..request.files.len()).collect();
         self.listed_later(name, request, &all)
             && (request.read_only || self.taken_over(name, request).len() == request.files.len())
+    }
+
+    /// None when the review of the request file `name`, whose name before
+    /// `.request.json` is `stem`, is over; else the time age ends it, as
+    /// `list_open` gives it.
+    fn open_until(&mut self, name: &str, stem: &str) -> Option<Option<f64>> {
+        // A request that no path opens is withdrawn.
+        if !self.listing.has(name) || self.listing.has(&beside(name, ".closed")) {
+            return None;
+        }
+        let Some(request) = self.request(name) else {
+            return Some(None);
+        };
+        if !self.is_answered(name, &request) {
+            return Some(None);
+        }
+        if !request.revisable {
+            return None;
+        }
+        let (ends, aged) = self.age(name, &request);
+        if aged || self.is_replaced(name, &request) {
+            return None;
+        }
+        Some(ends.filter(|_| self.is_timed(stem, &request)))
     }
 
     // The question itself.

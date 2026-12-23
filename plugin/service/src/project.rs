@@ -42,6 +42,8 @@ impl Table {
 /// A project that was just added, listening on its port.
 pub struct Attached {
     pub key: OsString,
+    /// The `.compass` folder, resolved.
+    pub vault: PathBuf,
     pub port: u16,
     pub secret: String,
     pub listener: TcpListener,
@@ -84,7 +86,7 @@ impl Attacher {
         match self.add(&folder) {
             Ok((port, secret, listener)) => {
                 self.table.lock().insert(key.clone(), Held { port, secret: secret.clone() });
-                Outcome::Attached(Attached { key, port, secret, listener })
+                Outcome::Attached(Attached { key, vault: folder, port, secret, listener })
             }
             Err(error) => refuse("attach", &error),
         }

@@ -40,6 +40,12 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> String {
     hex(&outer.finalize())
 }
 
+/// The token in the address of the review `id`, as `token_for` of
+/// `reviewserve.py` makes it.
+pub fn review_token(secret: &str, id: &str) -> String {
+    hmac(secret.as_bytes(), &[id.as_bytes()])
+}
+
 /// What `/ping?nonce=<nonce>` answers with.
 pub fn ping_proof(secret: &str, nonce: &str) -> String {
     hmac(secret.as_bytes(), &[b"ping\0compass-review\0", nonce.as_bytes()])

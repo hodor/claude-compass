@@ -159,8 +159,13 @@ impl Resolver {
     /// The form two paths of one document share:
     /// `os.path.normcase(Path(path).resolve())`.
     pub fn key(&mut self, path: &Path) -> OsString {
+        normcase(self.real(path).as_os_str())
+    }
+
+    /// `Path(path).resolve()`.
+    pub fn real(&mut self, path: &Path) -> PathBuf {
         // Windows takes `..` from the path as written, before any link is followed.
-        normcase(self.resolve(&collapse(path, cfg!(windows))).as_os_str())
+        self.resolve(&collapse(path, cfg!(windows)))
     }
 
     /// `os.path.realpath` of a path with no `.`: the file system's own path for

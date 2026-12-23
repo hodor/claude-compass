@@ -20,8 +20,8 @@ mod pytext;
 mod pyvalue;
 mod records;
 mod server;
+mod timers;
 mod waiting;
-#[allow(dead_code, unused_imports)]
 mod watch;
 
 use std::env;
@@ -29,6 +29,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Rises each time the way clients talk to the service changes.
 pub const PROTOCOL: u32 = 1;
@@ -79,6 +80,11 @@ fn first_port() -> u16 {
 
 fn parse_serve(args: &[OsString]) -> Option<server::Options> {
     let (mut home, mut port) = (None, None);
+    let mut times = timers::Times::default();
+    let seconds = |value: &OsString| {
+        let seconds = value.to_str()?.parse::<u32>().ok().filter(|seconds| *seconds > 0)?;
+        Some(Duration::from_secs(seconds.into()))
+    };
     for pair in args.chunks(2) {
         let [flag, value] = pair else {
             return None;
@@ -86,14 +92,12 @@ fn parse_serve(args: &[OsString]) -> Option<server::Options> {
         match flag.to_str()? {
             "--home" => home = Some(PathBuf::from(value)),
             "--port" => port = Some(value.to_str()?.parse::<u16>().ok().filter(|port| *port > 0)?),
-            // A release time is checked as a number of seconds; no timer reads it.
-            "--watch-release-seconds" | "--idle-release-seconds" => {
-                value.to_str()?.parse::<u32>().ok()?;
-            }
+            "--watch-release-seconds" => times.watch = seconds(value)?,
+            "--idle-release-seconds" => times.release = seconds(value)?,
             _ => return None,
         }
     }
-    Some(server::Options { home: home?, port: port?, first_port: first_port(), stamp: Stamp::built() })
+    Some(server::Options { home: home?, port: port?, first_port: first_port(), times, stamp: Stamp::built() })
 }
 
 fn print(text: &str) -> io::Result<()> {
