@@ -295,6 +295,7 @@ import reviewfiles
 import reviewindex
 import reviewlib
 import reviewloop
+import reviewmachine
 import reviewpost
 from commands import usage
 from review_surfaces import obsidian, vscode, web
@@ -3483,11 +3484,14 @@ def is_under_temporary_folder(path):
 
 
 def build_service_environment(compass_vault, project):
-    """The environment of a service started for the project `compass_vault`:
-    this process's own. `COMPASS_NO_LAUNCH` (the test suite's switch that turns
-    every launch off) is set to this process's launch record for a project
-    under the temporary folder, and removed for any other."""
+    """The environment of a Python service started for the project
+    `compass_vault`: this process's own, without `COMPASS_REVIEW_SERVICE`, so
+    the service's own restart serves in its process. `COMPASS_NO_LAUNCH` (the
+    test suite's switch that turns every launch off) is set to this process's
+    launch record for a project under the temporary folder, and removed for any
+    other."""
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+    env.pop(reviewmachine.SWITCH, None)
     record = launchguard.find_launch_record()
     if not is_under_temporary_folder(compass_vault):
         env.pop("COMPASS_NO_LAUNCH", None)
