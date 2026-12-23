@@ -32,6 +32,7 @@ from tests.test_review_serve import free_start_port, http_request, token_for  # 
 from tests.test_review_serve_projects import proves, read_image, wait_until  # noqa: E402
 from tests.test_reviewmachine import (  # noqa: E402,F401
     HOME_PORT_VARIABLE,
+    attach_again,
     check_served,
     export_release,
     finished_pid,
@@ -565,3 +566,53 @@ def test_a_stop_ends_a_python_service_that_serve_json_does_not_name(world, capsy
     said = capsys.readouterr().out
     assert (code, "no review service" in said) == (0, False), said
     assert wait_until(lambda: not proves(info["port"], info["secret"]), 10), "the Python service serves on"
+
+
+# -- the service a send hands back ----------------------------------------------
+
+def test_a_send_whose_machine_service_hangs_after_the_attach_gets_a_service_that_answers(world, monkeypatch):
+    """Adversarial where: a service that stops answering between its 200 and the
+    client's next ping is handed to the send, which then opens a dead page."""
+    machine = world.start(world.project("alpha"))
+    vault = world.project("beta")
+    post, frozen = reviewserve.post_call, []
+
+    def hang_after(info, name, *args):
+        answer = post(info, name, *args)
+        if name == "attach" and not frozen:
+            frozen.append(freeze(machine["pid"]))
+        return answer
+
+    monkeypatch.setattr(reviewserve, "post_call", hang_after)
+    try:
+        used = world.start(vault)
+        answers = proves(used["port"], used["secret"])
+    finally:
+        for thaw in frozen:
+            thaw()
+
+    assert answers, f"the send was given pid {used['pid']} on port {used['port']}, which does not answer"
+
+
+def test_a_hung_python_service_does_not_take_the_project_from_a_working_one(world):
+    """Adversarial where: the machine service serves a project whose own Python
+    service hangs, and a send releases the working copy in favour of the hung
+    one."""
+    world.start(world.project("alpha"))
+    vault = world.project("beta")
+    older = reviewserve.start_detached(vault, reviewserve.default_port())
+    world.pids.add(older["pid"])
+    attach_again(world, vault)
+    assert wait_until(lambda: reviewserve.read_info(vault)["pid"] == world.record()["pid"], 10)
+    working = reviewserve.read_info(vault)
+
+    thaw = freeze(older["pid"])
+    try:
+        used = world.start(vault)
+        answers = proves(used["port"], used["secret"])
+    finally:
+        thaw()
+
+    assert answers, (f"the send was given pid {used['pid']} on port {used['port']}, which does not answer; "
+                     f"the machine service's copy was on port {working['port']}")
+
