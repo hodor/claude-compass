@@ -3,6 +3,7 @@
 //! `Folders` keeps the folders that pages hold watched.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,7 +43,14 @@ impl Folders {
             folder.holders += 1;
             return;
         }
-        let (index, retry_at) = self.watch(path);
+        let (index, watched) = self.watch(path);
+        // A folder that is not there yet is expected, and tried again.
+        if let Err(error) = &watched
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("compass-review-service: watch {}: {error}", path.display());
+        }
+        let retry_at = watched.is_err().then(|| Instant::now() + REWATCH);
         self.held.insert(path.to_path_buf(), Folder { holders: 1, index, retry_at });
     }
 
@@ -63,19 +71,16 @@ impl Folders {
         }
     }
 
-    /// Watches `path` under a new index, and gives when to try again if it
-    /// cannot be watched.
-    fn watch(&mut self, path: &Path) -> (usize, Option<Instant>) {
+    /// Watches `path` under a new index, and tells whether the watch is in
+    /// place.
+    fn watch(&mut self, path: &Path) -> (usize, io::Result<()>) {
         self.last_index += 1;
         let index = self.last_index;
-        if self.watcher.is_none() {
-            match Watcher::new(Arc::clone(&self.waker)) {
-                Ok(watcher) => self.watcher = Some(watcher),
-                Err(error) => eprintln!("compass-review-service: watch: {error}"),
-            }
-        }
-        let watched = self.watcher.as_mut().is_some_and(|watcher| watcher.add(index, path).is_ok());
-        (index, (!watched).then(|| Instant::now() + REWATCH))
+        let watcher = match self.watcher.take() {
+            Some(watcher) => Ok(watcher),
+            None => Watcher::new(Arc::clone(&self.waker)),
+        };
+        (index, watcher.and_then(|watcher| self.watcher.insert(watcher).add(index, path)))
     }
 
     /// Takes what the watches report: a lost folder is let go and tried again.
@@ -103,9 +108,10 @@ impl Folders {
             .map(|(path, _)| path.clone())
             .collect();
         for path in due {
-            let (index, retry_at) = self.watch(&path);
+            let (index, watched) = self.watch(&path);
             if let Some(folder) = self.held.get_mut(&path) {
-                (folder.index, folder.retry_at) = (index, retry_at);
+                folder.index = index;
+                folder.retry_at = watched.is_err().then(|| now + REWATCH);
             }
         }
     }

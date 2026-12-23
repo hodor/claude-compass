@@ -6,7 +6,8 @@
 //!
 //! A page is an event stream or a live request held open. While a project has
 //! one, its review folder is watched, and so is the folder of each page's
-//! document. A project is released by `/stop` on its port, and when its release
+//! document. The review folder stays watched for the watch time after the last
+//! page left. A project is released by `/stop` on its port, and when its release
 //! time passes with no page and no open review. Once a proved attach has
 //! arrived, the process ends as soon as it serves no project and no attach
 //! waits.
@@ -14,7 +15,6 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
 use crate::project::{Attached, Attacher, Outcome, Table, open_listener};
 use crate::proof::{self, Challenges};
-use crate::pypath::plain;
+use crate::pypath::Resolver;
 use crate::pyvalue::{self, Value};
 use crate::records;
 use crate::timers::{Clock, Open, Times};
@@ -147,7 +147,8 @@ impl Answer {
     }
 }
 
-/// `text`, a name or a value of a query, decoded as Python's `parse_qs` does.
+/// `text`, a part of an address, with each `%XX` taken as its byte and each `+`
+/// as a space, as Python's `parse_qs` decodes a name or a value of a query.
 fn decode_query(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let digit = |at: usize| bytes.get(at).and_then(|&byte| char::from(byte).to_digit(16));
@@ -519,7 +520,7 @@ impl Server {
         };
         if project.review.is_none() {
             let written = project.vault.join("tmp").join("review");
-            let review = fs::canonicalize(&written).map(plain).unwrap_or(written);
+            let review = Resolver::default().real(&written);
             self.folders.hold(&review);
             project.review = Some(review);
         }
