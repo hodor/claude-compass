@@ -109,7 +109,7 @@ class Folder(unittest.TestCase):
         self.directory.mkdir(parents=True)
         self.sent = 0
 
-    def document(self, name, text="# Seeds\n"):
+    def write_document(self, name, text="# Seeds\n"):
         path = self.vault / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -119,13 +119,13 @@ class Folder(unittest.TestCase):
         path.write_text("" if body is None else json.dumps(body), encoding="utf-8")
         return path
 
-    def request(self, label, *files, **extra):
+    def write_request(self, label, *files, **extra):
         """A request named `label`, each one newer than the one before."""
         self.sent += 1
         rid = f"20261101T{self.sent:06d}-{label}"
         for name in files:
             if not (self.vault / name).exists():
-                self.document(name)
+                self.write_document(name)
         path = self.write(f"{rid}.request.json",
                           {"id": rid, "surface": "web", "files": [{"file": name} for name in files],
                            "title": label, **extra})
@@ -133,14 +133,14 @@ class Folder(unittest.TestCase):
         os.utime(path, ns=(stamp, stamp))
         return rid
 
-    def answer(self, rid, indexes, word="approved", name=None):
+    def write_answer(self, rid, indexes, word="approved", name=None):
         """An answer file for the documents at `indexes`; the whole
         `<id>.verdict.json` with no `name`."""
         self.write(f"{rid}.{name or 'verdict.json'}",
                    {"id": rid, "verdict": word,
                     "files": [{"index": i, "file": f"{i}", "read": True, "note": None} for i in indexes]})
 
-    def listed_folders(self, call):
+    def record_listed_folders(self, call):
         """The folders `call` lists, in order, and its value."""
         global _listed
         _listed = []
@@ -156,16 +156,16 @@ class OneListing(Folder):
         """`count` rounds of the reviews whose verdict rests on the files
         beside them."""
         for number in range(count):
-            self.request(f"new{number}", f"specs/new{number}.md")
-            part = self.request(f"part{number}", f"specs/a{number}.md", f"specs/b{number}.md")
-            self.answer(part, [0], name="verdict.0.json")
-            self.document(f"specs/asked{number}.html", QUESTION)
-            asked = self.request(f"asked{number}", f"specs/asked{number}.html", revisable=True)
-            self.answer(asked, [0], "changes")
+            self.write_request(f"new{number}", f"specs/new{number}.md")
+            part = self.write_request(f"part{number}", f"specs/a{number}.md", f"specs/b{number}.md")
+            self.write_answer(part, [0], name="verdict.0.json")
+            self.write_document(f"specs/asked{number}.html", QUESTION)
+            asked = self.write_request(f"asked{number}", f"specs/asked{number}.html", revisable=True)
+            self.write_answer(asked, [0], "changes")
 
     def count_listings(self, rounds):
         self.fill(rounds)
-        listed, waiting = self.listed_folders(lambda: reviewlib.list_waiting_reviews(self.vault))
+        listed, waiting = self.record_listed_folders(lambda: reviewlib.list_waiting_reviews(self.vault))
         self.assertEqual(len(waiting), 3 * rounds)
         folder = os.path.normcase(os.path.normpath(str(self.directory)))
         return listed.count(folder)
@@ -181,19 +181,19 @@ class OneListing(Folder):
     def test_a_later_call_lists_the_folder_again(self):
         """Adversarial where: the names of the first call are kept, so a review
         sent after it never shows."""
-        self.request("first", "specs/first.md")
+        self.write_request("first", "specs/first.md")
         self.assertEqual(len(reviewlib.list_waiting_reviews(self.vault)), 1)
-        self.request("second", "specs/second.md")
+        self.write_request("second", "specs/second.md")
         self.assertEqual(len(reviewlib.list_waiting_reviews(self.vault)), 2)
 
 
 class RequestReads(Folder):
-    def most_opens_of_a_request(self, rounds):
+    def count_most_opens(self, rounds):
         global _opened
         for number in range(rounds):
-            self.document(f"specs/asked{number}.html", QUESTION)
-            rid = self.request(f"asked{number}", f"specs/asked{number}.html", revisable=True)
-            self.answer(rid, [0], "changes")
+            self.write_document(f"specs/asked{number}.html", QUESTION)
+            rid = self.write_request(f"asked{number}", f"specs/asked{number}.html", revisable=True)
+            self.write_answer(rid, [0], "changes")
         _opened = []
         try:
             waiting = reviewlib.list_waiting_reviews(self.vault)
@@ -206,18 +206,18 @@ class RequestReads(Folder):
     def test_an_answered_review_does_not_read_every_later_request_again(self):
         """Adversarial where: each answered, revisable review opens all the
         requests sent after it, to see whether one replaces it."""
-        self.assertLessEqual(self.most_opens_of_a_request(25), 2)
+        self.assertLessEqual(self.count_most_opens(25), 2)
 
     def test_a_request_older_than_every_answered_review_is_not_opened_once_closed(self):
         """Adversarial where: the search for later requests reads the whole
         history of the folder."""
         global _opened
-        closed = [self.request(f"old{n}", f"specs/old{n}.md") for n in range(3)]
+        closed = [self.write_request(f"old{n}", f"specs/old{n}.md") for n in range(3)]
         for rid in closed:
             self.write(f"{rid}.closed")
-        self.document("specs/asked.html", QUESTION)
-        asked = self.request("asked", "specs/asked.html", revisable=True)
-        self.answer(asked, [0], "changes")
+        self.write_document("specs/asked.html", QUESTION)
+        asked = self.write_request("asked", "specs/asked.html", revisable=True)
+        self.write_answer(asked, [0], "changes")
         _opened = []
         try:
             waiting = reviewlib.list_waiting_reviews(self.vault)
@@ -236,66 +236,66 @@ class SameResult(Folder):
         expected = {}
 
         def waits(label, *files, **extra):
-            expected[self.request(label, *files, **extra)] = label
+            expected[self.write_request(label, *files, **extra)] = label
 
         waits("requested", "specs/requested.md")
         waits("opened", "specs/opened.md")
         self.write(f"{list(expected)[-1]}.seen")
         waits("part", "specs/p0.md", "specs/p1.md")
-        self.answer(list(expected)[-1], [0], name="verdict.0.json")
+        self.write_answer(list(expected)[-1], [0], name="verdict.0.json")
         waits("garbled-part", "specs/g0.md", "specs/g1.md")
         (self.directory / f"{list(expected)[-1]}.verdict.0.json").write_text("{", encoding="utf-8")
         (self.directory / f"{list(expected)[-1]}.verdict.json.tmp").write_text("{", encoding="utf-8")
 
-        both = self.request("both-parts", "specs/q0.md", "specs/q1.md")
-        self.answer(both, [0], name="verdict.0.json")
-        self.answer(both, [1], name="verdict.1.json")
-        whole = self.request("whole", "specs/whole.md")
-        self.answer(whole, [0])
-        shut = self.request("shut", "specs/shut.md")
+        both = self.write_request("both-parts", "specs/q0.md", "specs/q1.md")
+        self.write_answer(both, [0], name="verdict.0.json")
+        self.write_answer(both, [1], name="verdict.1.json")
+        whole = self.write_request("whole", "specs/whole.md")
+        self.write_answer(whole, [0])
+        shut = self.write_request("shut", "specs/shut.md")
         self.write(f"{shut}.closed")
-        page_read = self.request("read-only", "specs/read.md", read_only=True)
+        page_read = self.write_request("read-only", "specs/read.md", read_only=True)
 
         for label, held in (("open-question", {}), ("answered-question", {"c-more": {"choice": "yes"}})):
-            self.document(f"specs/{label}.html", QUESTION)
-            rid = self.request(label, f"specs/{label}.html", revisable=True)
-            self.answer(rid, [0], "changes")
+            self.write_document(f"specs/{label}.html", QUESTION)
+            rid = self.write_request(label, f"specs/{label}.html", revisable=True)
+            self.write_answer(rid, [0], "changes")
             self.write(f"{rid}.notes.0.json", {"notes": [], "answers": held})
             self.write(f"{rid}.send.1.json", {"id": rid, "n": 1, "index": 0})
             self.write(f"{rid}.send.1.taken")
-            self.answer(rid, [0], "changes", name="revision.0.1.json")
+            self.write_answer(rid, [0], "changes", name="revision.0.1.json")
             if label == "open-question":
                 expected[rid] = label
 
-        self.document("specs/replaced.html", QUESTION)
-        replaced = self.request("replaced", "specs/replaced.html", revisable=True)
-        self.answer(replaced, [0], "changes")
+        self.write_document("specs/replaced.html", QUESTION)
+        replaced = self.write_request("replaced", "specs/replaced.html", revisable=True)
+        self.write_answer(replaced, [0], "changes")
         waits("replacing", "specs/replaced.html")
 
-        self.document("specs/twice.html", QUESTION)
-        early = self.request("replaced-twice", "specs/twice.html", revisable=True)
-        self.answer(early, [0], "changes")
-        later = self.request("replaced-once", "specs/twice.html", revisable=True)
-        self.answer(later, [0], "changes")
-        self.request("page-only", "specs/twice.html", read_only=True)
+        self.write_document("specs/twice.html", QUESTION)
+        early = self.write_request("replaced-twice", "specs/twice.html", revisable=True)
+        self.write_answer(early, [0], "changes")
+        later = self.write_request("replaced-once", "specs/twice.html", revisable=True)
+        self.write_answer(later, [0], "changes")
+        self.write_request("page-only", "specs/twice.html", read_only=True)
         expected[later] = "replaced-once"
 
-        self.document("specs/kept.html", QUESTION)
-        self.document("specs/taken.html", QUESTION)
-        halved = self.request("halved", "specs/kept.html", "specs/taken.html", revisable=True)
-        self.answer(halved, [0, 1], "changes")
+        self.write_document("specs/kept.html", QUESTION)
+        self.write_document("specs/taken.html", QUESTION)
+        halved = self.write_request("halved", "specs/kept.html", "specs/taken.html", revisable=True)
+        self.write_answer(halved, [0, 1], "changes")
         self.write(f"{halved}.moved.1")
         expected[halved] = "halved"
 
         for name in ("one", "two", "gone"):
-            self.document(f"specs/{name}.html", QUESTION)
-        shared = self.request("part-taken", "specs/one.html", "specs/two.html", revisable=True)
-        self.answer(shared, [0, 1], "changes")
+            self.write_document(f"specs/{name}.html", QUESTION)
+        shared = self.write_request("part-taken", "specs/one.html", "specs/two.html", revisable=True)
+        self.write_answer(shared, [0, 1], "changes")
         waits("takes-one", "specs/two.html")
         expected[shared] = "part-taken"
-        dropped = self.request("replaced-by-closed", "specs/gone.html", revisable=True)
-        self.answer(dropped, [0], "changes")
-        closer = self.request("closer", "specs/gone.html")
+        dropped = self.write_request("replaced-by-closed", "specs/gone.html", revisable=True)
+        self.write_answer(dropped, [0], "changes")
+        closer = self.write_request("closer", "specs/gone.html")
         self.write(f"{closer}.closed")
 
         waits("longer", "specs/longer.md", "specs/longer2.md")

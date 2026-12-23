@@ -1260,7 +1260,7 @@ def listed_by(directory, listing):
         _LISTING.held = held
 
 
-def _listing_of(names):
+def _make_listing(names):
     """A `listing(prefix, suffix)` for `listed_by` that answers from `names`,
     the names of one folder. A search with a prefix that holds a dot reads only
     the names sharing its first part; a search by suffix alone is kept."""
@@ -1551,7 +1551,7 @@ _INDEXED = threading.local()
 
 
 @contextlib.contextmanager
-def _requests_indexed():
+def _share_later_requests():
     """Inside the block, searches for later requests on this thread share what
     they read, so each request file of a review folder is read at most once by
     them: for a reading of many reviews, which takes the folder as one state."""
@@ -1563,7 +1563,7 @@ def _requests_indexed():
         _INDEXED.held = held
 
 
-def _document_key(path):
+def _normalize_path(path):
     """`path` in the form two names of one document share."""
     return os.path.normcase(os.path.normpath(str(path)))
 
@@ -1585,7 +1585,7 @@ def _index_later(directory, vault, stamp):
         request = read_json(path)
         if request is None:
             continue
-        for key in {_document_key(document) for document in _placed(request, vault)}:
+        for key in {_normalize_path(document) for document in _placed(request, vault)}:
             index.setdefault(key, []).append((path, request))
     return index
 
@@ -1603,7 +1603,7 @@ def _later_requests(request_path, request, only=None):
     index = _index_later(Path(request_path).parent, vault, stamp)
     found = {}
     for document in mine:
-        for other, later in index.get(_document_key(document), ()):
+        for other, later in index.get(_normalize_path(document), ()):
             if other.name[:STAMP] > stamp and (is_read_only(request) or not is_read_only(later)):
                 found[other] = later
     return sorted(found.items())
@@ -1874,7 +1874,7 @@ def list_waiting_reviews(compass_vault, except_id=None):
         return []
     present = set(names)
     found = []
-    with listed_by(directory, _listing_of(names)), _requests_indexed():
+    with listed_by(directory, _make_listing(names)), _share_later_requests():
         for name in names:
             if not name.endswith(".request.json"):
                 continue
@@ -1923,7 +1923,7 @@ def cancel(compass_vault, request_id):
 
 
 def _same_path(a, b):
-    return _document_key(a) == _document_key(b)
+    return _normalize_path(a) == _normalize_path(b)
 
 
 def request_files(request):
