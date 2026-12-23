@@ -42,11 +42,13 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1515,3 +1517,564 @@ def test_what_the_service_tells_a_page_comes_from_its_own_project(world, count):
     assert (tabs[first], tabs[second]) == (0, 1)
     arrived = json.loads(post_call(first.port, first.secret, "arrive", {"review": first.rid})[2])
     assert arrived == {"moved": 0, "here": 0}, arrived
+
+
+# -- what a page is, what keeps a project, and what is watched ------------------
+
+# The longest past its due time that a release is waited for.
+SLACK = 3
+READ_PAGE = "a page to read"
+REVISABLE = "an answered revisable review"
+
+
+def times(watch, idle):
+    return "--watch-release-seconds", str(watch), "--idle-release-seconds", str(idle)
+
+
+def sleep_until(moment):
+    time.sleep(max(0.0, moment - time.monotonic()))
+
+
+def read_cpu_seconds(pid):
+    """The processor time process `pid` has used."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        assert handle, ctypes.get_last_error()
+        try:
+            spent = [wintypes.FILETIME() for _ in range(4)]
+            assert kernel.GetProcessTimes(handle, *[ctypes.byref(item) for item in spent])
+            return sum((item.dwHighDateTime << 32) + item.dwLowDateTime for item in spent[2:]) / 1e7
+        finally:
+            kernel.CloseHandle(handle)
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def is_held_open(held):
+    """Whether the service took the request on `held` and has not refused it."""
+    first = held.received.split(b"\r\n")[0]
+    return not held.closed_by_service and (not held.received or b" 200 " in first)
+
+
+def open_live(world, project, rid):
+    """A bar's live request for the review `rid`, which need not exist."""
+    held = world.hold(project.port, f"/r/{rid}/{token_for(project.secret, rid)}/live?page=abcdefgh1234")
+    held.read_until(b"\r\n", 0.3)
+    assert is_held_open(held), held.received
+    time.sleep(0.2)
+    return held
+
+
+def open_events(world, project, rid):
+    held = world.hold(project.port, f"/r/{rid}/{PAGE}/{token_for(project.secret, rid)}/events")
+    assert held.read_until(b"\r\n\r\n") and b" 200 " in held.received.split(b"\r\n")[0], held.received
+    time.sleep(0.5)
+    return held
+
+
+def reset(held):
+    """Drop a page's connection with a TCP reset, as a killed browser does."""
+    linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+    held.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    held.sock.close()
+
+
+def close_review(project, rid=None):
+    reviewlib.closed_path(project.request_file(rid)).write_bytes(b"")
+
+
+def move_documents(project, rid, sub):
+    """Have the review `rid` list its two documents in `specs/<sub>/`, as copies
+    of the template's; a `rid` other than the template's makes a second review."""
+    text = project.request_file().read_text(encoding="utf-8")
+    old = re.search(r"specs/(?:[a-z/]+/)?SPEC-001-x\.", text)
+    assert old and text.count(old.group()) >= 2, text
+    request = json.loads(text.replace(old.group(), f"specs/{sub}/SPEC-001-x."))
+    request["id"] = rid
+    folder = project.vault / "specs" / sub
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("SPEC-001-x.md", "SPEC-001-x.html"):
+        shutil.copyfile(project.vault / "specs" / name, folder / name)
+    project.request_file(rid).write_text(json.dumps(request), encoding="utf-8")
+    located = reviewlib.locate(project.vault, request)
+    assert located is not None, request
+    assert all(is_same_folder(path.parent, folder) for _, path in located[1]), located[1]
+
+
+def end_by_age(project, rid, seconds, kind):
+    """Make the review `rid` end by age `seconds` from now."""
+    path = project.request_file(rid)
+    request = json.loads(path.read_text(encoding="utf-8"))
+    then = time.time() - reviewlib.REVISE_SECONDS + seconds
+    if kind == READ_PAGE:
+        request["read_only"] = True
+        path.write_text(json.dumps(request), encoding="utf-8")
+        os.utime(path, (then, then))
+    else:
+        request["revisable"] = True
+        path.write_text(json.dumps(request), encoding="utf-8")
+        verdict = {"id": request["id"], "verdict": "approved", "files": [],
+                   "at": datetime.fromtimestamp(then, timezone.utc).isoformat()}
+        reviewlib.verdict_path(path).write_text(json.dumps(verdict), encoding="utf-8")
+        reviewlib.taken_path(path, None).write_bytes(b"")
+    assert not reviewlib.has_ended(path), (kind, "ended already")
+    assert reviewlib.has_ended(path, now=time.time() + seconds + 1), (kind, "does not end by age")
+
+
+def remove_folder(folder):
+    shutil.rmtree(folder)
+    assert wait_until(lambda: not folder.exists(), 5), f"{folder} was not removed"
+
+
+def restore_folder(backup, folder):
+    """Make `folder` again. A removed folder that a handle is still on refuses
+    until the handle is closed."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            shutil.copytree(backup, folder, dirs_exist_ok=True)
+            return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+
+def held_within(folder, seconds):
+    """Whether something comes to hold a handle inside `folder` within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while try_rename(folder):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.3)
+    return True
+
+
+def test_only_the_reviews_own_token_makes_a_page(world):
+    """Adversarial where: the shape of the path alone makes a page, so a request
+    with another review's or another project's token is held, watches the folder
+    and keeps the project from being released."""
+    other = world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
+    close_review(project)
+    since = time.monotonic()
+    port, rid = project.port, project.rid
+    wrong = {
+        "another project's secret": token_for(other.secret, rid),
+        "another review's token": token_for(project.secret, reviewlib.new_id()),
+        "a token of zeros": "0" * 64,
+        "the token cut short": project.token[:-1],
+    }
+    answered = {}
+    for name, token in wrong.items():
+        for kind, path in (("events", project.page("/events", token=token)),
+                           ("live", project.bar("/live?page=abcdefgh1234", token=token))):
+            held = world.hold(port, path)
+            held.read_until(b"\r\n", 2)
+            answered[f"{name}, {kind}"] = held.received.split(b"\r\n")[0].split(b" ")[1:2]
+    assert answered == dict.fromkeys(answered, [b"403"]), answered
+    if sys.platform == "win32":
+        assert renames_within(project.folder, 1), "a refused request watches the folder"
+    assert wait_port_closed(port, max(0.0, since + IDLE_SECONDS - time.monotonic()) + SLACK), \
+        "a refused request keeps the project"
+
+
+@pytest.mark.parametrize("case", ["an event stream that is reset", "a live request for a review that is gone"])
+def test_a_page_keeps_its_own_project_until_it_is_gone(world, case):
+    """Adversarial where: only one of the two page requests counts for the
+    release, a page needs a request file, a connection dropped by a reset is
+    never seen as gone, or one page count covers every project."""
+    world.start(world.project(), *SHORT)
+    streamed = case.startswith("an event")
+    project = world.attach(world.project(bare=not streamed))
+    bare = world.attach(world.project(bare=True))
+    port, bare_port = project.port, bare.port
+    if streamed:
+        page = connect_page(world, project)
+        close_review(project)
+    else:
+        page = open_live(world, project, reviewlib.new_id())
+    time.sleep(IDLE_SECONDS + 2)
+    assert port_open(port), "released with a page connected"
+    assert not port_open(bare_port), "one project's page keeps another"
+    since = time.monotonic()
+    reset(page)
+    sleep_until(since + IDLE_SECONDS - 2)
+    assert port_open(port), "released before its time after the page left"
+    assert wait_port_closed(port, 2 + SLACK), "a page dropped by a reset still keeps its project"
+
+
+def test_every_page_that_comes_and_goes_starts_the_release_time_anew(world):
+    """Adversarial where: the release timer of an earlier departure runs on while
+    another page comes and goes, so the project is released less than its time
+    after the last page left, or a page that returns does not stop the timer."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project(bare=True))
+    port, secret = project.port, project.secret
+    rid = reviewlib.new_id()
+    open_live(world, project, rid).leave()
+    first_left = time.monotonic()
+    time.sleep(3)
+    open_live(world, project, rid).leave()
+    last_left = time.monotonic()
+    sleep_until(first_left + IDLE_SECONDS + 1.5)
+    assert port_open(port), "the first page's timer released the project"
+    page = open_live(world, project, rid)
+    sleep_until(last_left + IDLE_SECONDS + 2)
+    assert port_open(port), "released with a page that returned"
+    since = time.monotonic()
+    page.leave()
+    sleep_until(since + IDLE_SECONDS - 2)
+    assert port_open(port), "released before its time after the page left"
+    assert wait_port_closed(port, 2 + SLACK), "not released after its time"
+    world.attach(project)
+    assert (project.port, project.secret) == (port, secret), "a released project lost its address"
+
+
+def test_the_reviews_that_are_open_decide_which_project_is_released(world):
+    """Adversarial where: the release looks for request files alone (a closed or
+    answered review keeps its project), drops a half-written request or a page to
+    read inside its window, never reads the files again after the attach, or
+    reads them once more and never arms the timer again."""
+    busy = world.start(world.project(), *SHORT)
+    half, later_made = "a half-written request", "a review made after the attach"
+    young, closed = "a page to read in its window", "a closed review"
+    answered, past = "an answered review that is not revisable", "a page to read past its window"
+    rows = {name: world.project(bare=name in (half, later_made))
+            for name in (half, later_made, young, closed, answered, past)}
+    rid = busy.rid
+    rows[half].request_file(rid).parent.mkdir(parents=True)
+    rows[half].request_file(rid).write_text('{"id": ', encoding="utf-8")
+    end_by_age(rows[young], rid, 3600, READ_PAGE)
+    close_review(rows[closed])
+    end_by_age(rows[answered], rid, 3600, REVISABLE)
+    request = json.loads(rows[answered].request_file().read_text(encoding="utf-8"))
+    rows[answered].request_file().write_text(json.dumps({**request, "revisable": False}), encoding="utf-8")
+    end_by_age(rows[past], rid, 3600, READ_PAGE)
+    then = time.time() - reviewlib.REVISE_SECONDS - 60
+    os.utime(rows[past].request_file(), (then, then))
+    ended = {name: reviewlib.has_ended(rows[name].request_file(rid)) for name in (young, closed, answered, past)}
+    assert ended == {young: False, closed: True, answered: True, past: True}
+
+    for project in rows.values():
+        world.attach(project)
+    ports = {name: project.port for name, project in rows.items()}
+    rows[later_made].request_file(rid).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(busy.request_file(), rows[later_made].request_file(rid))
+    assert [name for name in (half, later_made) if reviewlib.has_ended(rows[name].request_file(rid))] == []
+
+    # Two and a half release times, so a timer that is armed only once has run out.
+    time.sleep(IDLE_SECONDS * 2.5)
+    served = {name: port_open(port) for name, port in ports.items()}
+    assert served == {name: name in (half, later_made, young) for name in ports}
+
+    since = time.monotonic()
+    for name in (half, later_made):
+        close_review(rows[name], rid)
+    for name in (half, later_made):
+        assert wait_port_closed(ports[name], max(0.0, since + IDLE_SECONDS + SLACK - time.monotonic())), \
+            f"not released after its last review ended: {name}"
+    assert port_open(ports[young])
+
+
+def test_the_release_time_starts_when_the_last_review_ends_by_age(world):
+    """Adversarial where: no timer is set for a review's end by age, so the end
+    is seen only when the release timer next fires; the timer is set for the
+    first review alone; or the time counts from the attach or from the last page
+    rather than from the last end."""
+    world.start(world.project(), *SHORT)
+    project = world.project()
+    second = reviewlib.new_id()
+    move_documents(project, second, "other")
+    # The later end falls after one release time and well before two, so a
+    # service that only reads the files when the release timer fires lets go at
+    # two release times, short of the time counted from the end.
+    first_end, last_end = 3, IDLE_SECONDS + 4
+    end_by_age(project, second, first_end, READ_PAGE)
+    end_by_age(project, project.rid, last_end, REVISABLE)
+    ends_at = time.monotonic() + last_end
+    world.attach(project)
+    port = project.port
+    open_live(world, project, project.rid).leave()
+
+    sleep_until(ends_at + IDLE_SECONDS - 1.5)
+    assert port_open(port), "released less than its time after the last review ended"
+    assert wait_port_closed(port, 1.5 + SLACK), "a review that ended by age still counts as open"
+    if sys.platform == "win32":
+        assert renames_within(project.folder), "the folder of a released project is held"
+
+
+@WINDOWS_ONLY
+def test_no_release_or_age_timer_starts_an_ended_watch_again(world):
+    """Adversarial where: the timer that reads the open reviews again, or the one
+    for a review's end by age, opens the watch of a project whose watch ended."""
+    world.start(world.project(), *times(2, 3))
+    project = world.attach(world.project())
+    second = reviewlib.new_id()
+    move_documents(project, second, "other")
+    end_by_age(project, second, 7, READ_PAGE)
+    ages = time.monotonic() + 7
+    page = connect_page(world, project)
+    assert not try_rename(project.folder), "a connected page does not watch the folder"
+    page.leave()
+    assert renames_within(project.folder, 2 + 4), "the watch did not end"
+    while time.monotonic() < ages + 4:
+        assert renames_within(project.folder, 1), "a timer holds the folder again"
+        time.sleep(1.0)
+    assert project.answers()
+
+
+def test_a_stopped_projects_timers_do_not_act_on_its_next_attach(world):
+    """Adversarial where: the release or watch timer armed before `/stop` is kept
+    under the port, which the next attach takes again, so it releases the new
+    project early or ends the watch of its new page."""
+    watch, idle = 4, 6
+    world.start(world.project(), *times(watch, idle))
+    bare = world.attach(world.project(bare=True))
+    port = bare.port
+    attached = time.monotonic()
+    time.sleep(idle - 2)
+    assert world.stop(bare) == 200
+    assert wait_port_closed(port, 5)
+    world.attach(bare)
+    again = time.monotonic()
+    assert bare.port == port, "the test needs the same port"
+    sleep_until(attached + idle + 1.5)
+    assert port_open(port), "the timer of the stopped project released the new one"
+    assert wait_port_closed(port, max(0.0, again + idle + SLACK - time.monotonic())), \
+        "not released after its time"
+
+    project = world.attach(world.project())
+    connect_page(world, project).leave()
+    left = time.monotonic()
+    assert world.stop(project) == 200
+    assert wait_port_closed(project.port, 5)
+    world.attach(project)
+    if sys.platform == "win32":
+        assert renames_within(project.folder), "the watch outlived the stop"
+    page = connect_page(world, project)
+    sleep_until(left + watch + 1.5)
+    assert not page.ends(0.2), "the new page's stream ended"
+    if sys.platform == "win32":
+        assert not try_rename(project.folder), "the stopped project's timer ended the new watch"
+
+
+def test_a_page_stays_a_page_longer_than_a_request_may_take(world):
+    """Adversarial where: the 30 s a connection has to send its request also run
+    for a stream or a live request the service holds, so an open page is dropped
+    and its watch and its project go with it."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
+    pages = {"events": connect_page(world, project), "live": connect_page(world, project, "live")}
+    close_review(project)
+    time.sleep(33)
+    assert {name: page.ends(0.2) for name, page in pages.items()} == {"events": False, "live": False}
+    assert project.answers()
+    if sys.platform == "win32":
+        assert not try_rename(project.folder), "the watch ended under an open page"
+
+
+def test_the_watch_time_is_sixty_seconds_when_no_flag_sets_it(world):
+    """Adversarial where: the default of the watch time is zero or another number
+    than 60 s, or the default of the release time is short."""
+    project = world.start(world.project())
+    bare = world.attach(world.project(bare=True))
+    connect_page(world, project).leave()
+    left = time.monotonic()
+    sleep_until(left + 55)
+    if sys.platform == "win32":
+        assert not try_rename(project.folder), "the watch ended before 60 s"
+        assert renames_within(project.folder, 11), "the watch did not end after 60 s"
+    assert bare.answers(), "a project was released before its hour"
+
+
+@WINDOWS_ONLY
+def test_only_the_folders_of_open_pages_are_watched(world):
+    """Adversarial where: the folder of every open review is watched, a page's
+    folder is not watched at all, one page leaving ends the watch of a folder
+    another page shares, or a page folder stays watched for the watch time after
+    its last page left."""
+    # A watch time far above the second a page folder is given to come free.
+    world.start(world.project(), *times(20, 60))
+    project = world.attach(world.project())
+    other_rid = reviewlib.new_id()
+    move_documents(project, project.rid, "deep/nest")
+    move_documents(project, other_rid, "other/nest")
+    deep, other = project.vault / "specs" / "deep", project.vault / "specs" / "other"
+    assert try_rename(deep) and try_rename(other), "held with no page"
+
+    first, twin = connect_page(world, project), connect_page(world, project)
+    assert not try_rename(deep), "the folder of an open page is not watched"
+    assert try_rename(other), "the folder of a review with no page is watched"
+
+    second = open_events(world, project, other_rid)
+    assert not try_rename(other), "the folder of a second open page is not watched"
+
+    second.leave()
+    assert renames_within(other, 1), "the folder of a departed page is still watched"
+    first.leave()
+    time.sleep(1)
+    assert not try_rename(deep), "one of two pages leaving ended the watch of their folder"
+    twin.leave()
+    assert renames_within(deep, 1), "the page's folder is held after its last page left"
+    assert not try_rename(project.vault / "tmp"), "the project's watch ended with the page folder's"
+
+
+WATCHED = ["the review folder", "the folder of a page", "a page folder behind a junction"]
+
+
+def watch_a_folder(world, case):
+    """A project with one connected page: `(project, page, watched, guard)`,
+    where `guard` cannot be renamed while a handle is held inside it."""
+    project = world.attach(world.project())
+    if case == "the review folder":
+        guard = project.vault / "tmp"
+        watched = reviewlib.review_dir(project.vault)
+        page = connect_page(world, project, "live")
+    else:
+        move_documents(project, project.rid, "deep/nest")
+        watched = project.vault / "specs" / "deep" / "nest"
+        guard = watched.parent
+        if case.endswith("junction"):
+            import _winapi
+
+            store = project.vault / "elsewhere" / "store"
+            store.mkdir(parents=True)
+            shutil.move(str(watched), str(store / "nest"))
+            _winapi.CreateJunction(str(store / "nest"), str(watched))
+            watched, guard = store / "nest", store
+        page = connect_page(world, project)
+    assert not try_rename(guard), f"{case} is not watched while its page is open"
+    return project, page, watched, guard
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", WATCHED)
+def test_a_removed_folder_is_watched_again_once_it_is_made_again(world, case):
+    """Adversarial where: a lost watch is dropped for good or retried once only,
+    keeps its handle so the folder cannot be made again, or is not retried for
+    the folder of a page reached through a link."""
+    world.start(world.project(), *times(WATCH_SECONDS, 60))
+    project, page, watched, guard = watch_a_folder(world, case)
+    backup = world.base / "backup"
+    shutil.copytree(watched, backup)
+    remove_folder(watched)
+    time.sleep(3.5)
+    restore_folder(backup, watched)
+    assert held_within(guard, 2.5), "the folder made again is not watched"
+    assert project.answers()
+    page.leave()
+    assert renames_within(guard, WATCH_SECONDS + 4), "the watch made again does not end"
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", WATCHED[:2])
+def test_the_retry_of_a_removed_folder_ends_with_the_watch(world, case):
+    """Adversarial where: the 1 s retry of a removed folder outlives the last
+    page, so it watches a folder made after the watch ended."""
+    world.start(world.project(), *times(2, 60))
+    project, page, watched, guard = watch_a_folder(world, case)
+    backup = world.base / "backup"
+    shutil.copytree(watched, backup)
+    remove_folder(watched)
+    time.sleep(1.5)
+    page.leave()
+    time.sleep(2 + 1.5)
+    restore_folder(backup, watched)
+    time.sleep(2.5)
+    assert renames_within(guard, 1), "a retry watched the folder after the watch ended"
+    assert project.answers()
+
+
+@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="processor time is read on Windows and Linux")
+def test_the_timers_and_the_watch_use_no_processor_time(world):
+    """Adversarial where: a timer that has fired stays due, so the loop polls
+    with no timeout, or the retry of a removed folder runs without its 1 s."""
+    world.start(world.project(), *times(2, 60))
+    project = world.attach(world.project())
+    move_documents(project, project.rid, "deep/nest")
+    second = reviewlib.new_id()
+    move_documents(project, second, "other")
+    end_by_age(project, second, 4, READ_PAGE)
+    ages = time.monotonic() + 4
+    pid = world.read_record()["pid"]
+
+    def used(seconds):
+        before = read_cpu_seconds(pid)
+        time.sleep(seconds)
+        return read_cpu_seconds(pid) - before
+
+    spent = {}
+    page = connect_page(world, project)
+    spent["with a page connected"] = used(3)
+    page.leave()
+    sleep_until(ages + 2)
+    spent["after the watch ended and a review ended by age"] = used(5)
+    connect_page(world, project)
+    shutil.rmtree(project.vault / "specs" / "deep")
+    time.sleep(1.5)
+    spent["while a watched folder is gone"] = used(4)
+    assert {name: seconds for name, seconds in spent.items() if seconds > 0.25} == {}, spent
+    assert project.answers()
+
+
+def test_a_second_attach_of_an_idle_project_starts_its_release_time_anew(world):
+    """Adversarial where: an attach of a project already served changes nothing
+    about its release, so the command line that just attached loses it when the
+    time of the first attach runs out."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project(bare=True))
+    port = project.port
+    first = time.monotonic()
+    time.sleep(3)
+    world.attach(project)
+    again = time.monotonic()
+    sleep_until(first + IDLE_SECONDS + 1.5)
+    assert port_open(port), "released at the time of the first attach"
+    assert wait_port_closed(port, max(0.0, again + IDLE_SECONDS + SLACK - time.monotonic())), \
+        "not released after its time"
+
+
+@pytest.mark.parametrize("how", ["closed", "answered and not revisable"])
+def test_the_stream_of_a_review_that_is_over_is_refused(world, how):
+    """Adversarial where: `/events` looks at the token alone, or at the request
+    file alone, so the page of a review that is over is held, watches the folder
+    and keeps the project."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
+    if how == "closed":
+        close_review(project)
+    else:
+        end_by_age(project, project.rid, 3600, REVISABLE)
+        request = json.loads(project.request_file().read_text(encoding="utf-8"))
+        project.request_file().write_text(json.dumps({**request, "revisable": False}), encoding="utf-8")
+    assert reviewlib.has_ended(project.request_file())
+    since = time.monotonic()
+    port = project.port
+    held = world.hold(port, project.page("/events"))
+    held.read_until(b"\r\n", 2)
+    assert held.received.split(b"\r\n")[0].split(b" ")[1:2] == [b"410"], held.received
+    if sys.platform == "win32":
+        assert renames_within(project.folder, 1), "a refused stream watches the folder"
+    assert wait_port_closed(port, max(0.0, since + IDLE_SECONDS - time.monotonic()) + SLACK), \
+        "a refused stream keeps the project"
+
+
+@WINDOWS_ONLY
+def test_a_live_request_watches_the_review_folder_alone(world):
+    """Adversarial where: a live request watches the folders of the documents
+    its review lists, or no folder at all."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
+    move_documents(project, project.rid, "deep/nest")
+    connect_page(world, project, "live")
+    assert not try_rename(project.vault / "tmp"), "the review folder is not watched"
+    assert renames_within(project.vault / "specs" / "deep", 1), "a live request watches a page folder"
