@@ -5,8 +5,9 @@ Adversarial themes: a binary that names the machine that built it in a spelling
 the check does not look for, a build of uncommitted sources that claims to be
 its commit, and a stale binary under test after what it is built from changed.
 
-The crate builds run on a copy of the crate in a scratch git repository, with
-one target folder they all share.
+The stamp and planted-path builds run on a copy of the crate in a scratch git
+repository, with one target folder they all share. The build under a running
+service builds the crate itself, in the target folder of the binary under test.
 """
 
 import importlib.util
@@ -20,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from tests import servicebin
+from tests.test_service_build import run_service
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 STAMPED = 1_900_000_000
@@ -209,6 +211,42 @@ def test_a_built_binary_says_it_is_edited_and_a_planted_path_fails_the_build(tmp
     done = build_copy(service, tmp_path)
     assert done.returncode != 0, "a binary holding the crate's folder passed"
     assert "holds paths or names of this machine" in done.stderr, done.stderr[-3000:]
+
+
+# ----- a build while a service runs
+
+STAMP_WRAPPER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("restamped_build", sys.argv[1])
+build = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build)
+read = build.read_code_stamp
+edited = sys.argv[2]
+build.read_code_stamp = lambda: {**read(), "COMPASS_STAMP_EDITED": edited}
+sys.argv = [sys.argv[1], "--host"]
+build.main()
+"""
+
+
+def test_a_build_with_a_new_stamp_succeeds_while_a_service_of_the_tests_runs(tmp_path):
+    """Adversarial where: a test's service runs from the cargo target folder,
+    so the link that a new stamp asks for cannot replace the file (Windows
+    refuses the removal with access denied)."""
+    binary = servicebin.build_host_binary()
+    with run_service(binary, tmp_path) as (_, process):
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", STAMP_WRAPPER, str(servicebin.BUILD_PY), str(STAMPED)],
+                cwd=str(servicebin.REPO), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=servicebin.BUILD_SECONDS, creationflags=NO_WINDOW)
+            assert done.returncode == 0, done.stderr[-3000:]
+            (linked,) = servicebin.find_printed_binaries(done.stdout)
+            version = subprocess.run([str(linked), "--version"], capture_output=True, text=True, timeout=10,
+                                     creationflags=NO_WINDOW).stdout.splitlines()
+            assert f"edited {STAMPED}" in version, version
+            assert process.poll() is None, "the service ended during the build"
+        finally:
+            servicebin.run_build("--host")
 
 
 # ----- when the helper builds again

@@ -712,15 +712,25 @@ class ReviewSession:
         cards["cards"] = fresh["cards"]
         self.project.build_page(cards, since=self.request["commit"])
 
-    def show_tab(self, order):
-        """Click the bar's tab number `order`, counted from 0 in the bar."""
-        rect = self.browser.eval("(function(){var t=document.querySelectorAll('[role=tab]')[%d];"
-                                 "if(!t)return null;var r=t.getBoundingClientRect();"
-                                 "return [r.left,r.top,r.width,r.height];})()" % order)
-        if rect is None:
-            raise AssertionError(f"the bar has no tab {order}")
-        self.browser.click(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
-        self.wait_tab(order)
+    def show_tab(self, order, seconds=15):
+        """Click the bar's tab number `order`, counted from 0 in the bar, until
+        the bar shows it. The state line shares the tabs' row, so a change of
+        its words can move a tab from under the pointer: each click reads the
+        tab's box again."""
+        deadline = time.monotonic() + seconds
+        while True:
+            rect = self.browser.eval("(function(){var t=document.querySelectorAll('[role=tab]')[%d];"
+                                     "if(!t)return null;var r=t.getBoundingClientRect();"
+                                     "return [r.left,r.top,r.width,r.height];})()" % order)
+            if rect is None:
+                raise AssertionError(f"the bar has no tab {order}")
+            self.browser.click(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+            try:
+                self.wait_tab(order, seconds=1)
+                return
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
 
     def wait_tab(self, order, seconds=15):
         """Wait until the bar shows tab number `order` and its page's layer."""
