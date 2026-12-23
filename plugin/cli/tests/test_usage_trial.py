@@ -1207,10 +1207,18 @@ def test_show_before_any_run_gives_no_warning_on_the_order_of_runs(
     assert json.loads(ok("show", "--json"))["warnings"] == []
 
 
-def test_show_warns_on_the_order_of_runs_once_a_run_is_recorded(world):
-    """Adversarial where: the warning is dropped for good, or waits for the
-    whole trial."""
-    left = [1]
+def test_show_warns_on_the_order_of_runs_once_a_run_without_compass_is_recorded(world):
+    """Adversarial where: the warning is dropped for good, waits for the
+    whole trial, or appears before any run without Compass exists."""
+    left = [2]
+
+    def give_two(run):
+        left[0] -= 1
+        return invented(2.0) if left[0] >= 0 else None
+
+    invent_trial(world, ["task-a"], give_two)
+    assert CAME_LAST not in ok("show")
+    left = [3]
 
     def give_result(run):
         left[0] -= 1

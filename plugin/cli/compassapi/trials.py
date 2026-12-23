@@ -412,7 +412,7 @@ def _tests_verdict(complete: int, with_only: int, without_only: int,
 
 def _warnings(trial: Dict[str, Any], measure: str) -> List[str]:
     found = []
-    if trial["recorded"]:
+    if any(run["arm"] == "without" for run in trial["recorded"]):
         found.append("The runs without Compass came last, so what was learned "
                      "in the earlier runs helps them.")
     rejected = len(trial["rejected"])
