@@ -478,6 +478,31 @@ class ValidateOpenTaskListedAgainTests(SweepFixture):
                 self.assertIn("ship it", self.warnings()[0])
 
 
+class ValidateOpenTaskCheckedInDoneLogTests(SweepFixture):
+    warnings = ValidateOpenTaskInDoneLogTests.warnings
+    log = ValidateOpenTaskListedAgainTests.log
+
+    def test_a_task_the_done_log_also_holds_checked_is_not_warned(self):
+        rows = {
+            "by id": ("  - [ ] TASK-012: old words", "- [x] TASK-012: new words"),
+            "by text": ("\t* [ ] write   the\tguide", "1. [X] write the guide"),
+        }
+        for name, (open_line, checked_line) in rows.items():
+            with self.subTest(name):
+                self.log(open_line, "```", checked_line, "```", "- [x] TASK-9: another")
+                self.assertEqual(len(self.warnings()), 1)
+                self.log(open_line, checked_line)
+                self.assertEqual(self.warnings(), [])
+
+    def test_a_task_listed_again_and_then_swept_stays_silent(self):
+        self.log("  - [ ] TASK-012: ship it")
+        (self.root / "active.md").write_text(
+            FRONT + "\n## S\n\n- [x] TASK-012: ship it\n", encoding="utf-8")
+        self.sweep()
+        self.assertNotIn("TASK-012", self.active())
+        self.assertEqual(self.warnings(), [])
+
+
 CLI = Path(__file__).resolve().parents[1]
 
 # One `compass sync` in its own process. It waits for the `go` file so every
