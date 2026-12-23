@@ -3,14 +3,17 @@
 active.md is hot-path: every agent turn re-pays its tokens, so a done task
 line is a permanent tax once nobody removes it. The sweep is the mechanical
 remover: a top-level `- [x]` item whose block has no unchecked descendant
-leaves active.md, and a section whose every task is done moves wholesale -
-heading, prose and all - so initiative context survives in the record.
+leaves active.md, and a section that holds a done item and no open task on any
+line moves wholesale - heading, prose and all - so initiative context survives
+in the record. An open task is an unchecked box under any list marker, at any
+indent, quoted or not, and a task's descendants include what follows a
+wrapped line of its text.
 Everything reaped is appended verbatim to `archive/done.md` under a per-day
 heading naming its source section; removal is relocation, never destruction.
 
 Membership is never judged: checkbox state, indentation and headings are the
-whole grammar. Fenced code is opaque. Anything the grammar cannot classify
-stays in place.
+whole grammar. A box inside fenced code is text, never a task. Anything the
+grammar cannot classify stays in place.
 
 `compass sync` calls `sweep_active(apply=True)` on every run, which makes the
 PostToolUse hook the guaranteed zero-token trigger. The standalone command
@@ -20,6 +23,7 @@ block once.
 """
 
 import datetime
+import itertools
 import re
 import sys
 
@@ -31,8 +35,11 @@ LOCK_FILE = "tmp/sweep.lock"
 LOCK_SECONDS = 10
 
 TASK_LINE = re.compile(r"^- \[( |x|X)\] ")
-ANY_TASK = re.compile(r"^\s*- \[( |x|X)\] ")
-OPEN_TASK = re.compile(r"^\s*- \[ \] ")
+OPEN_TASK = re.compile(r"^[\s>]*(?:[-*+]|\d+[.)])\s+\[ \](?:\s|$)")
+QUOTE_PREFIX = re.compile(r"^[\s>]*>")
+# A line at column 0 that starts a block of its own, so it never continues the
+# text of the list item above it.
+NEW_BLOCK = re.compile(r"^(?:(?:[-*+]|\d+[.)])(?:\s|$)|#|>|```|~~~)")
 
 DONE_HEADER = """---
 title: Done Log
@@ -66,15 +73,75 @@ def _parse_sections(body):
     return sections
 
 
+def open_task_lines(lines):
+    """`(index, line)` of each line outside fenced code that is an open task.
+    A fence opened in a quote ends where the quote ends."""
+    fenced, _ = vaultlib.fence_mask(lines)
+    for quoted, run in itertools.groupby(
+        range(len(lines)),
+        lambda i: not fenced[i] and lines[i].lstrip().startswith(">"),
+    ):
+        if not quoted:
+            continue
+        run = list(run)
+        inner, _ = vaultlib.fence_mask([QUOTE_PREFIX.sub("", lines[i]) for i in run])
+        for i, in_fence in zip(run, inner):
+            fenced[i] = in_fence
+    return [
+        (i, line)
+        for i, (line, in_fence) in enumerate(zip(lines, fenced))
+        if not in_fence and OPEN_TASK.match(line)
+    ]
+
+
+def _fence_spans(lines):
+    """`{start: (end, closed)}` for each fenced block in `lines`, `end`
+    exclusive. A block that never closes runs to the last line."""
+    fenced, _ = vaultlib.fence_mask(lines)
+    spans = {}
+    start = None
+    for i, in_fence in enumerate(fenced):
+        if not in_fence:
+            continue
+        if start is None:
+            start = i
+        closed = not vaultlib.fence_mask(lines[start : i + 1])[1]
+        spans[start] = (i + 1, closed)
+        if closed:
+            start = None
+    return spans
+
+
+def _has_open_child_after_wrap(block, lines, end, open_at):
+    """True when an open task indented under `block` follows its last line
+    `end - 1` through wrapped text: unindented lines that directly continue the
+    item's text."""
+    after_blank = not block[-1].strip()
+    for i in range(end, len(lines)):
+        line = lines[i]
+        if not line.strip():
+            after_blank = True
+            continue
+        if not line.startswith((" ", "\t")):
+            if after_blank or NEW_BLOCK.match(line):
+                return False
+        elif i in open_at:
+            return True
+        after_blank = False
+    return False
+
+
 def _parse_items(lines):
     """Split a section's lines into blocks: (kind, lines) where kind is
     `text`, `open`, or `done`. An item block is a top-level task line plus
     every following indented or blank line up to the next top-level line;
-    trailing blank lines stay with the block. A `done` block contains no
-    unchecked descendant. Fenced lines are always `text` and end any item."""
+    trailing blank lines stay with the block. A fenced block is never split:
+    one that opens indented under an item and closes belongs to it whole, and
+    any other is `text` that ends the item before it. A `done` block has no
+    open descendant."""
     blocks = []
     current = None  # (kind, lines) being accumulated for an item
-    fenced, _ = vaultlib.fence_mask(lines)
+    spans = _fence_spans(lines)
 
     def flush():
         nonlocal current
@@ -82,11 +149,19 @@ def _parse_items(lines):
             blocks.append(current)
             current = None
 
-    for line, in_fence in zip(lines, fenced):
-        if in_fence:
-            flush()
-            blocks.append(("text", [line]))
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if i in spans:
+            end, closed = spans[i]
+            if current is not None and closed and line.startswith((" ", "\t")):
+                current[1].extend(lines[i:end])
+            else:
+                flush()
+                blocks.extend(("text", [fenced_line]) for fenced_line in lines[i:end])
+            i = end
             continue
+        i += 1
         match = TASK_LINE.match(line)
         if match:
             flush()
@@ -101,9 +176,15 @@ def _parse_items(lines):
     flush()
 
     # A checked parent with an unchecked descendant is not done.
+    open_at = {i for i, _ in open_task_lines(lines)}
     resolved = []
+    end = 0
     for kind, block in blocks:
-        if kind == "done" and any(OPEN_TASK.match(l) for l in block[1:]):
+        start, end = end, end + len(block)
+        if kind == "done" and (
+            not open_at.isdisjoint(range(start, end))
+            or _has_open_child_after_wrap(block, lines, end, open_at)
+        ):
             kind = "open"
         resolved.append((kind, block))
     return resolved
@@ -118,8 +199,8 @@ def _rstrip_blanks(lines):
 
 def collect(vault_root):
     """Parse active.md and return (frontmatter, sections) where each section
-    is a dict: heading (None for preamble), blocks, all_done (had at least
-    one task and every task block is done)."""
+    is a dict: heading (None for preamble), blocks, all_done (holds a done
+    item block, no open task line and no fence left unclosed)."""
     path = vault_root / ACTIVE_FILE
     if not path.is_file():
         return None, []
@@ -128,12 +209,14 @@ def collect(vault_root):
     sections = []
     for heading, sec_lines in _parse_sections(body):
         blocks = _parse_items(sec_lines)
-        kinds = [k for k, _ in blocks if k in ("open", "done")]
         sections.append(
             {
                 "heading": heading,
                 "blocks": blocks,
-                "all_done": bool(kinds) and all(k == "done" for k in kinds)
+                "all_done": any(kind == "done" for kind, _ in blocks)
+                and not open_task_lines(sec_lines)
+                # An unclosed fence hides whether the lines after it are tasks.
+                and not vaultlib.fence_mask(sec_lines)[1]
                 # The preamble is never moved wholesale: it holds the H1.
                 and heading is not None,
             }
