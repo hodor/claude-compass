@@ -172,6 +172,31 @@ def is_taken(port):
     return False
 
 
+def list_listening_ports(pid):
+    """The IPv4 TCP ports process `pid` listens on."""
+    def run(*command):
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=30,
+                              creationflags=NO_WINDOW)
+
+    if sys.platform == "win32":
+        done = run("netstat", "-ano", "-p", "TCP")
+        done.check_returncode()
+        rows = [line.split() for line in done.stdout.splitlines()]
+        # A listening socket is the one with no peer; the name of its state follows the system's language.
+        return {int(row[1].rpartition(":")[2]) for row in rows
+                if len(row) >= 5 and row[0] == "TCP" and row[2] == "0.0.0.0:0" and row[-1] == str(pid)}
+    if shutil.which("ss"):
+        done = run("ss", "-4", "-ltnp")
+        done.check_returncode()
+        return {int(line.split()[3].rpartition(":")[2]) for line in done.stdout.splitlines()
+                if f"pid={pid}," in line}
+    # `lsof` exits 1 when nothing matches.
+    done = run("lsof", "-a", "-p", str(pid), "-i4TCP", "-sTCP:LISTEN", "-P", "-n", "-Fn")
+    if done.returncode != 1:
+        done.check_returncode()
+    return {int(line.rpartition(":")[2]) for line in done.stdout.splitlines() if line.startswith("n")}
+
+
 def list_open_ports(ports):
     """Those of `ports` that take a connection."""
     with ThreadPoolExecutor(32) as pool:
@@ -419,10 +444,11 @@ class World:
         return projects
 
     def find_listeners(self):
-        """The ports held from the first port up, over more than the projects of a test."""
-        ports = set(range(self.first_port, self.first_port + 40))
-        ports.add(self.read_record()["port"])
-        return {port for port in ports if is_taken(port)}
+        """The ports the service listens on: its main one, and those from the first port
+        up over more than the projects of a test."""
+        record = self.read_record()
+        ports = {record["port"], *range(self.first_port, self.first_port + 40)}
+        return ports & list_listening_ports(record["pid"])
 
     def stop(self, project):
         return post_call(project.port, project.secret, "stop", {})[0]
@@ -687,6 +713,29 @@ def test_an_attached_project_keeps_the_address_it_had(world):
         assert world.read_recorded_port(held_out.vault) == held_out.port
     finally:
         other.close()
+
+
+def test_only_the_services_listening_sockets_are_counted(world):
+    """Adversarial where: the system gives an outgoing connection a port the scan
+    covers, or another program listens on one."""
+    project = world.start(world.project())
+    listeners = world.find_listeners()
+    assert listeners == {project.port, world.read_record()["port"]}
+    scanned = iter(range(world.first_port, world.first_port + 40))
+
+    def bind_next(sock):
+        for port in scanned:
+            with contextlib.suppress(OSError):
+                sock.bind(("127.0.0.1", port))
+                return port
+        pytest.fail("no scanned port is free")
+
+    with socket.socket() as client, socket.socket() as server:
+        outgoing, foreign = bind_next(client), bind_next(server)
+        client.connect(("127.0.0.1", project.port))
+        server.listen()
+        assert is_taken(outgoing) and is_taken(foreign)
+        assert world.find_listeners() == listeners
 
 
 def test_a_second_attach_moves_nothing_and_adds_no_listener(world):
