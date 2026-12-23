@@ -14,6 +14,7 @@ What they pin.
                  for the system to refuse a connection.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -49,7 +51,53 @@ def open_note():
     return make_note("n1", "comment", "Intro", "make this clearer", [make_message("human", "please rework", 1)])
 
 
+@contextlib.contextmanager
+def hold_reads_for(name, thread, seconds):
+    """For the block, reads of the file `name` on `thread` are refused the way
+    Windows refuses a file another process holds open, until `seconds` after
+    the first of them."""
+    real = Path.read_text
+    free_at = []
+
+    def read_text(path, *args, **kwargs):
+        if path.name == name and threading.current_thread() is thread:
+            free_at.append(time.monotonic() + seconds)
+            if time.monotonic() < free_at[0]:
+                raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "read_text", read_text):
+        yield
+
+
 class Push(ServeProject):
+    def test_a_reply_whose_notes_file_is_held_a_moment_still_reaches_the_page(self):
+        """Adversarial where: the refused read counts as no notes, and the page
+        hears of the reply only when something else changes."""
+        self.write_notes(self.rid, [open_note()], index=1, file="specs/SPEC-001-x.html")
+        service = self.serve()
+        self.get_page(service)
+        stream = EventStream(service.port, self.path(tail="/events"))
+        self.addCleanup(stream.close)
+        with hold_reads_for(f"{self.rid}.notes.1.json", service.thread, 1.5):
+            reviewlib.reply(self.request_path(self.rid), "n1", "held reply")
+            found = stream.wait_for(lambda m: m.get("type") == "replies" and "held reply" in json.dumps(m), 10)
+        self.assertIsNotNone(found, "the page never heard of the reply")
+
+    def test_a_reply_written_while_a_save_holds_the_page_still_reaches_it(self):
+        """Adversarial where: the notes count as told once read, so a reply
+        read while the page is locked is never sent."""
+        self.write_notes(self.rid, [open_note()], index=1, file="specs/SPEC-001-x.html")
+        service = self.serve()
+        self.get_page(service)
+        stream = EventStream(service.port, self.path(tail="/events"))
+        self.addCleanup(stream.close)
+        heard = lambda m: m.get("type") == "replies" and "locked reply" in json.dumps(m)
+        with service.page(self.rid, 1).lock:
+            reviewlib.reply(self.request_path(self.rid), "n1", "locked reply")
+            self.assertIsNone(stream.wait_for(heard, reviewserve.PAGE_WAIT_SECONDS + 0.5))
+        self.assertIsNotNone(stream.wait_for(heard, 5), "the page never heard of the reply")
+
     def test_a_reply_reaches_the_open_page_within_milliseconds(self):
         """Adversarial where: the service holds a changed file back for a timed
         wait before it reads it, which lasts a whole timer tick or more."""

@@ -22,6 +22,11 @@ import reviewlib
 REQUEST = ".request.json"
 # The changes of the waiting list kept for a page that asks what changed since it was drawn.
 HISTORY = 4096
+# A folder changed twice within one tick of the file system's clock keeps the time of the first
+# change, so a listing stands for that time only once the time is this old.
+SETTLED_NS = 100_000_000
+# The `synced` of a folder that has to be listed again; no folder time and no missing folder equals it.
+UNSETTLED = object()
 
 
 def review_of(name):
@@ -60,8 +65,9 @@ class ReviewIndex:
         self.unjudged = set()
         self.ready = not lazy
         if lazy:
-            self.synced = self._stamp()
+            stamp = self._stamp()
             self.names = self._scan()
+            self.synced = self._settle_stamp(stamp)
             self.unread = sorted(rid for rid, names in self.names.items() if rid + REQUEST in names)
         else:
             self.sync()
@@ -73,6 +79,11 @@ class ReviewIndex:
             return os.stat(path or self.directory).st_mtime_ns
         except OSError:
             return None
+
+    def _settle_stamp(self, stamp):
+        """`stamp` of the folder when a listing made now holds every change
+        that leaves the folder at that time, else `UNSETTLED`."""
+        return UNSETTLED if stamp is not None and time.time_ns() - stamp < SETTLED_NS else stamp
 
     def sync(self):
         """List the folder when it gained, lost or renamed a file the index
@@ -86,7 +97,7 @@ class ReviewIndex:
                 changed |= {rid for rid in found.keys() | self.names.keys()
                             if found.get(rid) != self.names.get(rid)}
                 self.names = found
-                self.synced = stamp
+                self.synced = self._settle_stamp(stamp)
             return self.refresh(changed) if changed else set()
 
     def _scan(self):
@@ -130,9 +141,9 @@ class ReviewIndex:
 
     def update(self, names):
         """Take in the files `names` that changed; the ids of the reviews whose
-        state may differ."""
+        state may differ. The notices naming them may leave out a later file of
+        the folder, so the next `sync` still lists it."""
         with self.lock:
-            stamp = self._stamp()
             changed = set()
             for name in names:
                 rid = review_of(name)
@@ -146,7 +157,6 @@ class ReviewIndex:
                     if not held:
                         del self.names[rid]
                 changed.add(rid)
-            self.synced = stamp
             return self.refresh(changed)
 
     def refresh(self, changed):
@@ -163,7 +173,7 @@ class ReviewIndex:
                     except PermissionError:
                         # A file that stays held is not taken in, so the next `sync` reads it.
                         self.names[rid].discard(name)
-                        self.synced = None
+                        self.synced = UNSETTLED
                         continue
                 former = self.requests.get(rid)
                 if request == former:

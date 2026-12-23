@@ -27,6 +27,7 @@ import reviewlib  # noqa: E402
 import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
 from tests.test_review_lean import Served, wait_for  # noqa: E402
+from tests.test_review_serve import stop_service  # noqa: E402
 
 NODE = shutil.which("node")
 ADDRESS = "/r/next/" + "a" * 64
@@ -299,7 +300,7 @@ class ServiceThreads(Watched):
         service = reviewserve.Service(self.vault)
         with mock.patch.object(reviewserve, "read_code_stamp", read_stamp):
             service.watch_code([code], restart=lambda: restarts.append(True))
-            self.addCleanup(service.stop)
+            self.addCleanup(stop_service, service)
             self.assertTrue(wait_for(lambda: raised and self.read_log()))
             time.sleep(0.3)
             code.write_text("x = 22\n", encoding="utf-8")

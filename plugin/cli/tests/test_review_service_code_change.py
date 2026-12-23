@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
-from tests.test_review_serve import free_start_port, http_request  # noqa: E402
+from tests.test_review_serve import free_start_port, http_request, stop_service  # noqa: E402
 
 
 def wait_for(condition, seconds=10.0):
@@ -72,7 +72,7 @@ class Project(unittest.TestCase):
     def start_service(self, **kw):
         service = reviewserve.Service(self.vault, port=free_start_port(1), idle_seconds=None, **kw)
         service.start()
-        self.addCleanup(service.stop)
+        self.addCleanup(stop_service, service)
         return service
 
 
@@ -142,6 +142,19 @@ class Watching(Project):
         self.assertTrue(wait_for(lambda: restarts))
         time.sleep(0.3)
         self.assertEqual(len(restarts), 1)
+
+    def test_a_file_caught_part_saved_restarts_once_when_it_is_whole(self):
+        """Adversarial where: the watcher reads a file between its truncation
+        and its write, restarts onto the empty file, then restarts again."""
+        service = self.start_service()
+        restarts = []
+        service.watch_code([self.code], interval=0.02, restart=lambda: restarts.append(self.code.read_bytes()))
+        with open(self.code, "wb") as saving:
+            time.sleep(0.05)
+            saving.write(b"two\n")
+        self.assertTrue(wait_for(lambda: restarts))
+        time.sleep(0.5)
+        self.assertEqual(restarts, [b"two\n"])
 
     def test_a_change_made_while_a_request_is_in_flight_waits_for_it(self):
         """Adversarial where: the restart cuts a request off in the middle of

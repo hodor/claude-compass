@@ -323,6 +323,9 @@ REWATCH_SECONDS = 1
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
+# The first and the longest pause before an open stream reads again what was held from it.
+HELD_READ_SECONDS = 0.02
+HELD_READ_LIMIT_SECONDS = 1.0
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
@@ -336,6 +339,9 @@ VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
 # The pause before a restart that waits for requests in flight is tried again.
 CODE_TICK_SECONDS = 1.0
+# A save or an update writes a file in steps, so the code is restarted onto once no watched file
+# changes for this long.
+CODE_SETTLE_SECONDS = 0.25
 CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
@@ -826,7 +832,7 @@ def proposals_of(notes):
 
 def read_text(path):
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return reviewlib.read_released_text(path)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -1003,9 +1009,16 @@ class Stream:
         proposals, in that order, so a done status finds its tour held), and note
         what is sent. `shown`, when given, is the status told in place of the
         body's."""
-        # A save that holds the page past this writes the notes file, which asks again.
-        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+        notes = self.build_note_messages(page, body)
+        if notes is None:
             return []
+        return [*notes, *(self.build_state_messages(page, body, shown) or [])]
+
+    def build_note_messages(self, page, body):
+        """The `replies` and `tour` messages of `next_messages`, which read
+        nothing but the notes; None while a save holds the page."""
+        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+            return None
         try:
             ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
@@ -1020,6 +1033,18 @@ class Stream:
         if isinstance(tour, list) and tour and tour_key(body) != self.tour:
             self.tour = tour_key(body)
             out.append({"type": "tour", "steps": tour, "plan": tour_plan(body)})
+        return out
+
+    def build_state_messages(self, page, body, shown=None):
+        """The `status` and `move-proposal` messages of `next_messages`; None
+        while a save holds the page."""
+        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+            return None
+        try:
+            ids = dict(page.id_map)
+        finally:
+            page.lock.release()
+        out = []
         status = shown or body.get("status")
         if isinstance(status, dict):
             out.extend(self.tell_status(status))
@@ -1929,6 +1954,8 @@ class EventRequest(Held):
         self.answer_sent = None
         self.watched = None
         self.again_timer = None
+        # The pause before the next read of what was held, 0 when nothing was.
+        self.held_pause = 0
 
     def open(self):
         self.connection.write(response_head(200, [("Content-Type", "text/event-stream")]))
@@ -1965,33 +1992,64 @@ class EventRequest(Held):
                 self.send({"type": "finished"})
             return self.finish()
         stream = self.stream
-        text = read_text(reviewlib.notes_path(path, self.index))
-        answer_now = answer_reading(path)
-        if answer_now is not None and answer_now != self.answer_sent:
-            self.answer_sent = answer_now
-            self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
         if stream.page_changed() and not reviewlib.compass_works(path):
+            self._tell_answer()
             self.send({"type": "page-changed"})
             return self.finish()
+        # The loop serves every page, so a file held by another process is read on a later
+        # check in place of being waited for here.
+        text, held = None, False
+        try:
+            text = Path(reviewlib.notes_path(path, self.index)).read_text(encoding="utf-8")
+        except PermissionError:
+            held = True
+        except (OSError, UnicodeDecodeError):
+            pass
+        body = parse_notes_text(text) if text is not None and text != stream.text else None
+        former = stream.text
+        # A reply leaves before the review's state is judged from its other files.
+        if body is not None:
+            messages = stream.build_note_messages(self.page, body)
+            if messages is None:
+                body, held = None, True
+            else:
+                stream.text = text
+                for message in messages:
+                    self.send(message)
+        self._tell_answer()
         shown, again = reviewlib.judge_status(path)
         judged = shown if shown and shown.get("judged") else None
-        body = parse_notes_text(text) if text is not None and text != stream.text else None
         if body is not None:
-            stream.text = text
-            for message in stream.next_messages(self.page, body, judged):
-                self.send(message)
+            messages = stream.build_state_messages(self.page, body, judged)
+            if messages is None:
+                stream.text, held = former, True
+            else:
+                for message in messages:
+                    self.send(message)
         own = parse_notes_text(stream.text) if stream.text is not None else None
         stored = own.get("status") if own and isinstance(own.get("status"), dict) else None
         for message in stream.tell_status(judged or stored):
             self.send(message)
+        self.held_pause = (min(self.held_pause * 2 or HELD_READ_SECONDS, HELD_READ_LIMIT_SECONDS)
+                           if held else 0)
         self._look_again_in(again)
 
+    def _tell_answer(self):
+        """Send the `answer-state` of the review when it differs from the one
+        last told."""
+        answer_now = answer_reading(self.request_path)
+        if answer_now is not None and answer_now != self.answer_sent:
+            self.answer_sent = answer_now
+            self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
+
     def _look_again_in(self, again):
-        """Check the stream again after `again` seconds, the time after which
-        time alone may change what it tells; None for never."""
+        """Check the stream again once a held read is due, else after `again`
+        seconds, the time after which time alone may change what it tells; None
+        for never."""
         if self.again_timer is not None:
             self.again_timer.cancel()
-        self.again_timer = None if again is None else self.connection.loop.after(max(1, again), self.check)
+        wait = self.held_pause or (None if again is None else max(1, again))
+        self.again_timer = None if wait is None else self.connection.loop.after(wait, self.check)
 
 
 class LiveRequest(Held):
@@ -2677,10 +2735,12 @@ class Service:
         contents of `paths` differ from `baseline` (what they are now when not
         given), at a moment when no ordinary request is in flight. The thread
         sleeps until a folder of `paths` changes, and the contents are read only
-        when a size or a time differs from the last read. A Python file that
-        does not compile restarts nothing, and is looked at again after its next
-        change. `interval` is the pause before a restart held back by a request
-        in flight is tried again."""
+        when a size or a time differs from the last read. A change is acted on
+        once no size or time of `paths` moves for `CODE_SETTLE_SECONDS`. A
+        Python file that does not compile restarts nothing, and is looked at
+        again after its next change. `interval` is the pause before a restart
+        held back, by a file still being written or a request in flight, is
+        tried again."""
         restart = restart or self.respawn
         if baseline is None:
             baseline = read_code_signature(paths)
@@ -2732,6 +2792,8 @@ class Service:
             if signature == baseline:
                 read = stamp
                 return False
+            if self.halted.wait(CODE_SETTLE_SECONDS) or read_code_stamp(paths) != stamp:
+                return True
             if not check_syntax(paths):
                 baseline, read = signature, stamp
                 return False
@@ -2941,7 +3003,7 @@ class Service:
             index.update(names)
         if rescan:
             self.watch_reviews(hub)
-            index.synced = None
+            index.synced = reviewindex.UNSETTLED
             index.sync()
             pages |= {(folder, None) for folder, _ in hub.pages}
         for folder in {folder for folder, name in pages if name is None}:

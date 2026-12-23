@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -231,6 +232,60 @@ class Library(Waiting):
         self.assertNotIn(rid, index.waiting)
         index.sync()
         self.assertIn(rid, index.waiting)
+
+    def test_the_index_lists_a_file_that_the_notices_left_out(self):
+        """Adversarial where: taking in one notice records the whole folder as
+        seen, so a request written before the notice was handled is in no list
+        until its own notice arrives."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        first = self.send(str(self.plan))["id"]
+        second = self.send(str(self.spec2))["id"]
+        index.update({f"{first}.request.json"})
+        index.sync()
+        self.assertIn(second, index.waiting)
+
+    def test_the_index_lists_again_a_folder_whose_time_is_younger_than_a_clock_tick(self):
+        """Adversarial where: a file written in the same tick as the last change
+        leaves the folder's time as it was, so the listing made between the two
+        stands for both."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        now = time.time_ns()
+        with mock.patch.object(index, "_stamp", lambda path=None: now):
+            index.sync()
+            rid = self.send(str(self.plan))["id"]
+            index.sync()
+        self.assertIn(rid, index.waiting)
+
+    def test_the_index_notices_a_folder_removed_while_its_time_is_unsettled(self):
+        """Adversarial where: a folder to be listed again is marked as a missing
+        folder is, so the index keeps the reviews of a folder that is gone."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        now = time.time_ns()
+        with mock.patch.object(index, "_stamp", lambda path=None: now):
+            rid = self.send(str(self.plan))["id"]
+            index.sync()
+        self.assertIn(rid, index.waiting)
+        with mock.patch.object(index, "_stamp", lambda path=None: None), \
+                mock.patch.object(index, "_scan", lambda: {}):
+            index.sync()
+        self.assertNotIn(rid, index.waiting)
+
+    def test_the_index_does_not_list_again_a_folder_whose_old_time_stands(self):
+        """Adversarial where: every look lists the folder, so reading one review
+        costs more with each review beside it."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        old = time.time_ns() - 60 * 10**9
+        listings = []
+        real = index._scan
+        with mock.patch.object(index, "_stamp", lambda path=None: old), \
+                mock.patch.object(index, "_scan", lambda: listings.append(1) or real()):
+            index.sync()
+            index.sync()
+        self.assertEqual(len(listings), 1)
 
     def test_a_closed_review_with_an_open_question_does_not_wait(self):
         """Adversarial where: a review that takes no answer stays listed for
