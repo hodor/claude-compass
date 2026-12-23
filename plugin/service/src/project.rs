@@ -73,8 +73,8 @@ impl Attacher {
         let key = Resolver::default().key(&folder);
         let known = self.table.lock().get(&key).map(|held| (held.port, held.secret.clone()));
         if let Some((port, secret)) = known {
-            // A `serve.json` that was removed is written again.
-            if !records::read_info(&folder).whole
+            // A `serve.json` that is gone or names anything else is written again.
+            if !records::read_info(&folder).names(port, &secret)
                 && let Err(error) = records::write_info(&folder, port, &secret)
             {
                 return refuse("serve.json", &error);
@@ -94,7 +94,14 @@ impl Attacher {
     /// and its entry of the port record.
     fn add(&self, folder: &Path) -> io::Result<(u16, String, TcpListener)> {
         let info = records::read_info(folder);
-        let secret = match info.secret {
+        // A copied project folder brings the `serve.json` of its source, which
+        // names the port and the secret the source is served with. The copy is
+        // given a secret of its own.
+        let source = info.port;
+        let copied = |secret: &String| {
+            self.table.lock().values().any(|held| Some(held.port) == source && held.secret == *secret)
+        };
+        let secret = match info.secret.filter(|secret| !copied(secret)) {
             Some(secret) => secret,
             None => proof::new_secret()?,
         };

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::pyvalue::{self, Value};
+use crate::pyvalue::{self, Value, to_os};
 use crate::{Stamp, proof};
 
 const MACHINE_RECORD: &str = "review-service.json";
@@ -97,6 +97,14 @@ pub struct Info {
     pub secret: Option<String>,
     /// Whether the command line takes the file: a port, a pid and a secret.
     pub whole: bool,
+}
+
+impl Info {
+    /// Whether the command line takes the file and finds `port` and `secret` in
+    /// it.
+    pub fn names(&self, port: u16, secret: &str) -> bool {
+        self.whole && self.port == Some(port) && self.secret.as_deref() == Some(secret)
+    }
 }
 
 fn info_path(vault: &Path) -> PathBuf {
@@ -199,11 +207,52 @@ fn read_ports(path: &Path) -> io::Result<Vec<(String, String)>> {
     Ok(held)
 }
 
-/// `(vault folder, port)` of the projects the record keeps a port for. A record
-/// that cannot be read keeps none.
+/// Whether `path` is on a disk fixed in this machine.
+#[cfg(windows)]
+fn is_fixed_disk(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Component;
+
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    /// What `GetDriveTypeW` answers for such a disk.
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(drive)) = path.components().next() else {
+        return false;
+    };
+    let root: Vec<u16> = drive.as_os_str().encode_wide().chain([u16::from(b'\\'), 0]).collect();
+    // SAFETY: `root` ends in NUL.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+#[cfg(not(windows))]
+fn is_fixed_disk(_: &Path) -> bool {
+    true
+}
+
+/// Whether the project of the vault folder `vault`, a held string, is deleted
+/// or moved, by the rules of `is_known_gone` in `reviewserve.py`: the vault is
+/// absent while the folder that held the project is there. A path that leaves
+/// this machine is never tested.
+fn is_known_gone(vault: &str) -> bool {
+    let path = PathBuf::from(to_os(vault));
+    let named = path.as_os_str().as_encoded_bytes();
+    path.is_absolute()
+        && !named.starts_with(br"\\")
+        && !named.starts_with(b"//")
+        && is_fixed_disk(&path)
+        && fs::metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && path.parent().and_then(Path::parent).is_some_and(Path::is_dir)
+}
+
+/// `(vault folder, port)` of the projects the record keeps a port for, a
+/// project known to be gone left out. A record that cannot be read keeps none.
 pub fn kept_ports(home: &Path) -> Vec<(String, u16)> {
     let held = read_ports(&home.join(PORT_RECORD)).unwrap_or_default();
-    held.into_iter().filter_map(|(vault, value)| Some((vault, as_port(&pyvalue::loads(&value)?)?))).collect()
+    held.into_iter()
+        .filter_map(|(vault, value)| Some((vault, as_port(&pyvalue::loads(&value)?)?)))
+        .filter(|(vault, _)| !is_known_gone(vault))
+        .collect()
 }
 
 /// The open lock file of the port record, locked until it is unlocked.
@@ -220,17 +269,26 @@ fn lock_ports(home: &Path) -> io::Result<File> {
     }
 }
 
-/// Records that the project of `vault` keeps `port`. Every other entry stays. A
-/// record that holds no JSON object is kept beside the new one as
-/// `.unreadable`.
+/// Records that the project of `vault` keeps `port`, and drops the projects
+/// known to be gone. Every other entry stays. A record that holds no JSON object
+/// is kept beside the new one as `.unreadable`.
 pub fn reserve_port(home: &Path, vault: &str, port: u16) -> io::Result<()> {
+    let target = home.join(PORT_RECORD);
+    // Gone projects are looked for before the lock is taken, so no other writer
+    // waits on a disk, and are dropped only when the record was not written since.
+    let seen = read_text(&target).ok().flatten();
+    let mut gone: Vec<String> = read_ports(&target).unwrap_or_default().into_iter().map(|(known, _)| known).collect();
+    gone.retain(|known| known != vault && is_known_gone(known));
     let lock = lock_ports(home)?;
-    let done = write_port(&home.join(PORT_RECORD), vault, port);
+    if read_text(&target).ok().flatten() != seen {
+        gone.clear();
+    }
+    let done = write_port(&target, vault, port, &gone);
     let _ = lock.unlock();
     done
 }
 
-fn write_port(target: &Path, vault: &str, port: u16) -> io::Result<()> {
+fn write_port(target: &Path, vault: &str, port: u16, gone: &[String]) -> io::Result<()> {
     let mut held = match read_ports(target) {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
@@ -240,6 +298,7 @@ fn write_port(target: &Path, vault: &str, port: u16) -> io::Result<()> {
         }
         read => read?,
     };
+    held.retain(|(known, _)| !gone.contains(known));
     match held.iter_mut().find(|(known, _)| known == vault) {
         Some(entry) => entry.1 = port.to_string(),
         None => held.push((vault.to_string(), port.to_string())),

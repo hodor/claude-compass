@@ -135,6 +135,7 @@ pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], k
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };

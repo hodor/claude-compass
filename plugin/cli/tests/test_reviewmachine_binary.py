@@ -789,11 +789,11 @@ spec = importlib.util.spec_from_file_location("copied_build", sys.argv[1])
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)
 home = build.find_build_home()
-shared = Path(sys.argv[2]) if home is None else home / "target-copied-crate"
+shared = Path(sys.argv[2]) if home is None else home / "target-copied-crate-@CHECKOUT@"
 build.find_target_dir = lambda _: shared
 sys.argv = [sys.argv[1], *sys.argv[3:]]
 build.main()
-"""
+""".replace("@CHECKOUT@", hashlib.sha256(str(servicebin.REPO).encode("utf-8")).hexdigest()[:12])
 
 
 def test_ship_writes_the_five_binaries_and_the_manifest(tmp_path):

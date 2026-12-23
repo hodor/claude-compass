@@ -1,9 +1,10 @@
 //! The HTTP server: one loop on `mio` for every socket, which sleeps until a
 //! socket, a thread or a timer has something for it. The main port takes
 //! `/attach`, and each attached project is served on a port of its own, with a
-//! secret of its own. `/stop` on a project's port releases that project, and the
-//! process ends once it released its last one. An attach runs on a thread of
-//! its own, so that a long wait of one project holds up nothing else.
+//! secret of its own. `/stop` on a project's port releases that project. Once a
+//! proved attach has arrived, the process ends as soon as it serves no project
+//! and no attach waits. An attach runs on a thread of its own, so that a long
+//! wait of one project holds up nothing else.
 
 use std::collections::HashMap;
 use std::env;
@@ -33,9 +34,10 @@ const WAKE: Token = Token(1);
 /// Reads and requests one connection is served before the others get a turn.
 const TURN: u32 = 32;
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
-/// How long the process waits, once it released its last project, for its
-/// answers to be read.
+/// How long an ending process waits for its answers to be read.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// The longest a connection may take to send a whole request.
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The largest body of a `/stop` and of an `/attach`.
 const STOP_BODY: usize = 4096;
 const ATTACH_BODY: usize = 64 * 1024;
@@ -74,12 +76,33 @@ struct Connection {
     refused: bool,
     /// A thread is making the answer, and no further request is read.
     waiting: bool,
+    /// When the connection is closed for a request that is not yet whole.
+    due: Option<Instant>,
     interest: Interest,
 }
 
 impl Connection {
     fn has_unsent(&self) -> bool {
         self.sent < self.output.len()
+    }
+
+    /// Answers `status` to the request that is not to be read, and closes the
+    /// connection once the client has sent the rest of it.
+    fn refuse(&mut self, status: u16, reason: &str) {
+        let reason = if self.input.starts_with(b"HEAD ") { "" } else { reason };
+        write_response(&mut self.output, status, "text/plain", reason.as_bytes(), false);
+        self.input = Vec::new();
+        self.close_after = true;
+        self.refused = true;
+        self.due = Some(Instant::now() + REQUEST_WAIT);
+    }
+
+    /// Takes into `input` the first bytes the socket holds unread.
+    fn read_arrived(&mut self) {
+        let mut chunk = [0u8; 4096];
+        if let Ok(read) = self.stream.read(&mut chunk) {
+            self.input.extend_from_slice(&chunk[..read]);
+        }
     }
 }
 
@@ -169,9 +192,10 @@ struct Server {
     outcomes: Receiver<(Token, String, Outcome)>,
     /// The attaches not yet answered.
     attaching: usize,
-    /// Whether a project was released.
-    released: bool,
-    /// Set once the last project is released: the time by which the loop ends.
+    /// Whether a proved attach arrived, from which on a process with no project
+    /// ends.
+    used: bool,
+    /// Set once the process is ending: the time by which the loop ends.
     end_by: Option<Instant>,
 }
 
@@ -223,6 +247,7 @@ impl Server {
                         close_after: false,
                         refused: false,
                         waiting: false,
+                        due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
                     };
                     self.connections.insert(token, connection);
@@ -249,22 +274,27 @@ impl Server {
         }
     }
 
-    /// Closes the connections that `ends` picks, each once what it holds is
-    /// sent.
-    fn retire(&mut self, ends: impl Fn(&Connection) -> bool) {
-        let mut idle = Vec::new();
-        for (&token, connection) in &mut self.connections {
-            if !ends(connection) {
+    /// Ends the connections that `ends` picks: one with an answer on its way
+    /// closes once it is sent, one with a request that is not yet whole is told
+    /// `reason`, and an idle one closes at once.
+    fn retire(&mut self, ends: impl Fn(&Connection) -> bool, reason: &str) {
+        let picked: Vec<Token> =
+            self.connections.iter().filter(|(_, connection)| ends(connection)).map(|(&token, _)| token).collect();
+        for token in picked {
+            let Some(connection) = self.connections.get_mut(&token) else {
+                continue;
+            };
+            if connection.has_unsent() || connection.refused {
+                connection.close_after = true;
                 continue;
             }
-            if connection.has_unsent() {
-                connection.close_after = true;
+            connection.read_arrived();
+            if connection.input.is_empty() {
+                self.close(token);
             } else {
-                idle.push(token);
+                connection.refuse(503, reason);
+                self.drive(token);
             }
-        }
-        for token in idle {
-            self.close(token);
         }
     }
 
@@ -316,16 +346,18 @@ impl Server {
                 let _ = connection.stream.shutdown(Shutdown::Write);
             } else {
                 match parse_request(&connection.input) {
-                    Parsed::Incomplete => {}
+                    Parsed::Incomplete => {
+                        if !connection.input.is_empty() {
+                            connection.due.get_or_insert_with(|| Instant::now() + REQUEST_WAIT);
+                        }
+                    }
                     Parsed::Invalid(status) => {
-                        write_response(&mut connection.output, status, "text/plain", b"", false);
-                        connection.input = Vec::new();
-                        connection.close_after = true;
-                        connection.refused = true;
+                        connection.refuse(status, "");
                         continue;
                     }
                     Parsed::Complete(request, used) => {
                         connection.input.drain(..used);
+                        connection.due = None;
                         self.handle(token, &request);
                         continue;
                     }
@@ -431,6 +463,7 @@ impl Server {
         if request.body.len() > ATTACH_BODY || !self.is_proved(self.main_port, &secret, "attach", request) {
             return Some(Answer::refusal(403));
         }
+        self.used = true;
         let body = std::str::from_utf8(&request.body).ok().and_then(pyvalue::loads);
         let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
             return Some(Answer::refusal(400));
@@ -462,9 +495,15 @@ impl Server {
             return;
         };
         self.table.lock().remove(&project.key);
+        // The connections the listener still holds are taken, so that their
+        // requests are answered.
+        let queued: Vec<Token> =
+            self.listeners.iter().filter(|(_, listener)| listener.port == port).map(|(&token, _)| token).collect();
+        for token in queued {
+            self.accept(token);
+        }
         self.unlisten(port);
-        self.retire(|connection| connection.port == port);
-        self.released = true;
+        self.retire(|connection| connection.port == port, "the project was released");
     }
 
     /// Serves a project that was just attached, and returns the status of the
@@ -516,12 +555,25 @@ impl Server {
                 self.accept(token);
             }
         }
-        if self.end_by.is_none() && self.released && self.projects.is_empty() && self.attaching == 0 {
+        if self.end_by.is_none() && self.used && self.projects.is_empty() && self.attaching == 0 {
             self.end_by = Some(now + END_WAIT);
+            // The connections the main port still holds are taken, so that their
+            // requests are answered.
+            self.accept(MAIN);
             self.unlisten(self.main_port);
-            self.retire(|_| true);
+            self.retire(|_| true, "the service is ending");
         }
-        let due = [self.retry_at, self.end_by].into_iter().flatten().min();
+        let late: Vec<Token> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| connection.due.is_some_and(|due| due <= now))
+            .map(|(&token, _)| token)
+            .collect();
+        for token in late {
+            self.close(token);
+        }
+        let dues = self.connections.values().filter_map(|connection| connection.due);
+        let due = dues.chain(self.retry_at).chain(self.end_by).min();
         due.map(|at| at.saturating_duration_since(now))
     }
 
@@ -550,7 +602,8 @@ fn start_attacher(attacher: Attacher, waker: Waker) -> io::Result<Attaching> {
     Ok((jobs, outcomes))
 }
 
-/// Serves until the last project is released, or the process is ended.
+/// Serves until a proved attach has arrived and neither a project nor an attach
+/// is left, or the process is ended.
 pub fn run(options: Options) -> io::Result<()> {
     let home = std::path::absolute(&options.home)?;
     env::set_current_dir(&home)?;
@@ -575,7 +628,7 @@ pub fn run(options: Options) -> io::Result<()> {
         jobs,
         outcomes,
         attaching: 0,
-        released: false,
+        used: false,
         end_by: None,
     };
     server.listen(MAIN, options.port, socket)?;
