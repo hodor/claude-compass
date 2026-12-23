@@ -35,7 +35,12 @@ only listed files it no longer ships, and every other file there, such as a
 project's own tools under `.claude/cli/`, is left in place.
 `--install-tree <src> <dest>` runs that copy for the setup and update skills.
 
-Every path exits 0 and stays silent unless an update landed - SessionStart
+The review service installs as `service/bin/manifest.json` and the binary of
+this system, out of the builds the plugin carries.
+`--install-service <plugin root> <dest>` runs that copy for the setup and
+update skills.
+
+An update run exits 0 and stays silent unless an update landed - SessionStart
 stdout enters model context, so the single "updated X -> Y" line reaches the
 session exactly when its tooling changed. Updates and failures append to
 `.compass/tmp/self-update.log`; no-op checks are not logged.
@@ -47,7 +52,6 @@ project list (`reviewprojects`), whether or not a check is due.
 import datetime
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -252,6 +256,55 @@ def install_tree(args):
     removed = _copy_tree_best_effort(src, dest)
     for rel in removed:
         sys.stdout.write(f"removed retired Compass file: {rel}\n")
+    return 0
+
+
+def _install_service(plugin, dest):
+    """Copy `service/bin/manifest.json` and this system's binary from the
+    plugin at `plugin` into `dest`; every other file there stays. Returns why
+    no binary is shipped for this system, or None when one was copied. A plugin
+    with no manifest leaves `dest` as it is. A file that cannot be written
+    raises OSError."""
+    import reviewmachine
+
+    src = Path(plugin) / "service"
+    manifest = f"bin/{reviewmachine.MANIFEST}"
+    if not (src / manifest).is_file():
+        return "the plugin ships no review service build"
+    names = [manifest]
+    target, reason = reviewmachine.find_target()
+    if target is not None:
+        binary = f"bin/{reviewmachine.find_build_file(target)}"
+        if (src / binary).is_file():
+            names.append(binary)
+        else:
+            reason = f"the plugin ships no review service build for {target}"
+    for name in names:
+        copied = Path(dest) / name
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src / name, copied)
+    return reason
+
+
+def install_service(args):
+    """`compass self-update --install-service <plugin root> <dest>`: the step
+    the setup and update skills run for the review service. A system or a
+    plugin with no build is reported and is not an error."""
+    i = args.index("--install-service")
+    if len(args) < i + 3:
+        sys.stderr.write("compass self-update --install-service: needs <plugin root> <dest>\n")
+        return 1
+    plugin, dest = Path(args[i + 1]), Path(args[i + 2])
+    if not plugin.is_dir():
+        sys.stderr.write(f"compass self-update --install-service: no folder at {plugin}\n")
+        return 1
+    try:
+        reason = _install_service(plugin, dest)
+    except OSError as error:
+        sys.stderr.write(f"compass self-update --install-service: {error}\n")
+        return 1
+    if reason:
+        sys.stdout.write(f"no review service binary installed: {reason}\n")
     return 0
 
 
@@ -611,6 +664,11 @@ def _apply(src, project_root, apply_models):
         if retired_dir.is_dir():
             shutil.rmtree(retired_dir, ignore_errors=True)
     _copy_tree_best_effort(src / "cli", claude / "cli")
+    try:
+        _install_service(src, claude / "service")
+    except Exception as exc:  # without the binary the rest of the update still applies
+        if vault_root.is_dir():
+            _log(vault_root, f"service-install {exc}")
     review_assets = [name for name in ("obsidian", "vscode") if (src / name).is_dir()]
     for name in review_assets:
         _copy_tree_best_effort(src / name, claude / name)
@@ -752,7 +810,7 @@ def _normalize_flat_specs(vault_root):
             if target.exists():
                 continue
             text = vaultlib.read_vault_text(record["path"])
-            lines = [l for l in text.split("\n") if not l.startswith("children_count:")]
+            lines = [line for line in text.split("\n") if not line.startswith("children_count:")]
             vaultlib.write_text_lf(target, "\n".join(lines))
             shutil.rmtree(folder)
             flattened += 1
@@ -904,6 +962,8 @@ def _add_project(vault_root):
 def run(args):
     if "--install-tree" in args:
         return install_tree(args)
+    if "--install-service" in args:
+        return install_service(args)
     if "--keep-edits" in args:
         i = args.index("--keep-edits")
         src = Path(args[i + 1]) if i + 1 < len(args) else None

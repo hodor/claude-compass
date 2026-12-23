@@ -69,6 +69,9 @@ done
 # The compass CLI the PostToolUse/Stop/SubagentStop hooks run
 python "$SRC/cli/compass" self-update --install-tree "$SRC/cli" .claude/cli
 
+# The review service: the build manifest and the binary for this system
+python "$SRC/cli/compass" self-update --install-service "$SRC" .claude/service
+
 # The Compass Review Obsidian plugin, and its copy into the project's
 # Obsidian vault when Obsidian has opened one (never creates .obsidian/); the
 # VS Code and Cursor extensions are installed only for the project's review editor.

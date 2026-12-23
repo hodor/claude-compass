@@ -84,6 +84,9 @@ echo "Skills copied: $(ls -d .claude/skills/*/ | wc -l) directories"
 python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/cli" .claude/cli
 echo "CLI copied: $(ls .claude/cli/commands/*.py | wc -l) command modules"
 
+# The review service: the build manifest and the binary for this system
+python "$PLUGIN_ROOT/cli/compass" self-update --install-service "$PLUGIN_ROOT" .claude/service
+
 # The Compass Review Obsidian plugin (copied into the vault by `compass review --editor obsidian`, step 4b)
 python "$PLUGIN_ROOT/cli/compass" self-update --install-tree "$PLUGIN_ROOT/obsidian" .claude/obsidian
 

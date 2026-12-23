@@ -3,10 +3,17 @@ r"""Builds the review service binary `compass-review-service`.
 
     python plugin/service/build.py --host   the binary for this system
     python plugin/service/build.py --all    the five systems' binaries, on Windows
+    python plugin/service/build.py --all --ship
+                                            and writes them into `bin/`
 
 Each binary's whole path is printed with its size and SHA-256, and the target
 triple is a folder of that path. The commit and commit time of this checkout,
 and for uncommitted sources the time of their newest edit, are compiled in.
+
+`bin/` holds the builds the plugin carries: `<target>/<binary>` for each system
+and `manifest.json`, which gives each target's file, size, SHA-256, protocol
+number and code stamp. The Linux and macOS binaries have the executable mode in
+git's index.
 
 A binary names no folder of the machine that built it: the compiler writes the
 checkout, the cargo home, the target folder and the toolchain under short names,
@@ -30,6 +37,7 @@ import sys
 from pathlib import Path
 
 SERVICE = Path(__file__).resolve().parent
+SHIPPED = "bin"
 REPO = SERVICE.parents[1]
 NAME = "compass-review-service"
 
@@ -80,10 +88,10 @@ def find_target_dir(home):
 def run_git(*args):
     git = shutil.which("git")
     if git is None:
-        fail("git is not on PATH, so the build has no code stamp")
+        fail("git is not on PATH, which the build needs for its code stamp")
     done = subprocess.run([git, "-C", str(SERVICE), *args], capture_output=True, text=True, encoding="utf-8")
     if done.returncode:
-        fail(f"git {args[0]} failed, so the build has no code stamp: {done.stderr.strip()}")
+        fail(f"git {args[0]} failed: {done.stderr.strip()}")
     return done.stdout.strip()
 
 
@@ -197,12 +205,53 @@ def build(command, target, target_dir, env, renames):
     return binary
 
 
+def read_version(binary):
+    """The protocol number and code stamp that `--version` of `binary` prints."""
+    done = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode:
+        fail(f"{binary} --version exited {done.returncode}: {done.stderr.strip()}")
+    fields = dict(line.split(" ", 1) for line in done.stdout.strip().split("\n")[1:])
+    commit, time = fields["commit"].split()
+    edited = fields.get("edited")
+    return int(fields["protocol"]), {"commit": commit, "time": int(time), "edited": int(edited) if edited else ""}
+
+
+def ship(built, host):
+    """Writes each of the `(target, binary)` pairs `built` and `manifest.json`
+    into `bin/`. A Linux or macOS binary whose entry in git's index lacks the
+    executable mode is staged with it. The builds share their sources and stamp,
+    so the `host` binary, which runs here, gives the protocol and stamp of all of
+    them."""
+    protocol, stamp = read_version(dict(built)[host])
+    folder = SERVICE / SHIPPED
+    manifest, executable = {}, []
+    for target, binary in built:
+        name = f"{target}/{binary.name}"
+        data = binary.read_bytes()
+        (folder / target).mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+        manifest[target] = {"file": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                            "protocol": protocol, "stamp": stamp}
+        if target != WINDOWS:
+            executable.append(f"{SHIPPED}/{name}")
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    listing = run_git("ls-files", "-s", "--", SHIPPED).split("\n")
+    held = {line.split("\t", 1)[1] for line in listing if line.startswith("100755 ")}
+    unset = [name for name in executable if name not in held]
+    if unset:
+        run_git("update-index", "--add", "--chmod=+x", "--", *unset)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build the review service binary.")
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--host", action="store_true", help="the binary for this system")
     which.add_argument("--all", action="store_true", help="the binaries for the five systems")
+    parser.add_argument("--ship", action="store_true", help="with --all, write the binaries the plugin carries")
     args = parser.parse_args()
+    if args.ship and not args.all:
+        parser.error("--ship works only with --all: the plugin carries one build of the same sources per system")
     if args.all and sys.platform != "win32":
         fail(f"--all runs on Windows, where {WINDOWS} links")
     cargo = shutil.which("cargo")
@@ -227,6 +276,8 @@ def main():
             binary = build([zigbuild, "zigbuild"], target, target_dir, cross_env, renames)
         check_private(binary, private)
         built.append((target, binary))
+    if args.ship:
+        ship(built, host)
     sys.stderr.flush()
     for target, binary in built:
         data = binary.read_bytes()
