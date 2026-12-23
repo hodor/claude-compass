@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::pypath::{self, Resolver, plain};
-use crate::pytext::{parse_iso, read_number, unescape};
+use crate::pytext::{is_word, parse_iso, read_number, unescape};
 use crate::pyvalue::{self, Value, codes, from_os, to_os};
 
 const REVISE_SECONDS: f64 = 24.0 * 3600.0;
@@ -63,7 +63,9 @@ fn fold(name: &str) -> Cow<'_, str> {
 struct Entry {
     fold: String,
     name: String,
-    meta: Meta,
+    /// None for a link that names nothing: a listing holds it, and no path
+    /// opens it.
+    meta: Option<Meta>,
 }
 
 /// The review folder as one listing: each name with its size and time, in the
@@ -77,7 +79,10 @@ impl Listing {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = from_os(&entry.file_name());
-                Some(Entry { fold: fold(&name).into_owned(), meta: Meta::of(&entry.metadata().ok()?), name })
+                // A link has the size and time of the file it names, as `stat` gives them.
+                let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+                let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
+                Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
             })
             .collect();
         entries.sort_unstable_by(|a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
@@ -92,13 +97,24 @@ impl Listing {
     /// The size and time of the file that the path of `name` opens.
     fn get(&self, name: &str) -> Option<Meta> {
         let fold = fold(name);
-        let mut found = self.tail_from(&fold).iter().take_while(|e| e.fold == fold);
-        let first = found.next()?;
-        Some(if first.name == name { first.meta } else { found.find(|e| e.name == name).unwrap_or(first).meta })
+        let mut found = None;
+        for entry in self.tail_from(&fold).iter().take_while(|e| e.fold == fold) {
+            if entry.name == name {
+                return entry.meta;
+            }
+            found = found.or(entry.meta);
+        }
+        found
     }
 
     fn has(&self, name: &str) -> bool {
         self.get(name).is_some()
+    }
+
+    /// Whether the listing holds `name` itself or a path of that name opens.
+    fn lists_or_has(&self, name: &str) -> bool {
+        let fold = fold(name);
+        self.tail_from(&fold).iter().take_while(|e| e.fold == fold).any(|e| e.name == name || e.meta.is_some())
     }
 
     /// The names that start with `prefix`, its case included.
@@ -147,7 +163,8 @@ struct Request {
 }
 
 impl Request {
-    fn parse(body: &Value) -> Self {
+    fn parse(mut body: Value) -> Self {
+        let id = body.take("id");
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
         let mut files: Vec<String> = body
             .get("files")
@@ -168,7 +185,7 @@ impl Request {
         let flag = |key: &str| matches!(body.get(key), Some(Value::Bool(true)));
         let read_only = flag("read_only");
         Self {
-            id: body.get("id").cloned(),
+            id,
             title: text(body.get("title")),
             files,
             surface,
@@ -253,9 +270,13 @@ impl Project {
         let mut call = Call::new(self, &listing);
         let mut found = Vec::new();
         for Entry { name, meta, .. } in &listing.0 {
-            if !name.ends_with(REQUEST) || listing.has(&beside(name, ".closed")) {
+            // `list_waiting_reviews` passes over a review whose `.closed` it lists.
+            if !name.ends_with(REQUEST) || listing.lists_or_has(&beside(name, ".closed")) {
                 continue;
             }
+            let Some(meta) = meta else {
+                continue;
+            };
             let Some(request) = call.request(name) else {
                 continue;
             };
@@ -263,7 +284,9 @@ impl Project {
                 continue;
             };
             // With every document answered at once, only a page can still hold a question.
-            if listing.has(&beside(name, ".verdict.json")) && !(0..request.files.len()).any(|i| request.is_page(i)) {
+            if listing.lists_or_has(&beside(name, ".verdict.json"))
+                && !(0..request.files.len()).any(|i| request.is_page(i))
+            {
                 continue;
             }
             if !call.waits_on_human(name, &request) {
@@ -304,7 +327,8 @@ impl Project {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            if listing.has(&beside(name, ".closed")) {
+            // A request that no path opens is withdrawn.
+            if !listing.has(name) || listing.has(&beside(name, ".closed")) {
                 continue;
             }
             let ends = match call.request(name) {
@@ -400,7 +424,7 @@ impl<'a> Call<'a> {
         {
             return Some(Rc::clone(request));
         }
-        let request = Rc::new(Request::parse(&read_object(&self.review.join(to_os(name)))?));
+        let request = Rc::new(Request::parse(read_object(&self.review.join(to_os(name)))?));
         self.cache.requests.insert(name.to_string(), (meta, Rc::clone(&request)));
         Some(request)
     }
@@ -798,10 +822,6 @@ fn is_given(answer: Option<&Value>) -> bool {
         Some("" | "-") | None => written,
         Some(_) => true,
     }
-}
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// The length of the `<fieldset` that starts `text`, matched as Python's

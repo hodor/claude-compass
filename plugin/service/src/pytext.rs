@@ -1,6 +1,7 @@
-//! Text read as Python reads it: `html.unescape`, `datetime.fromisoformat`
-//! and the `int` of a run of `\d` digits.
+//! Text read as Python reads it: `html.unescape`, `datetime.fromisoformat`,
+//! the `int` of a run of `\d` digits and the `\w` of a pattern.
 
+use crate::alnum::ALNUM;
 use crate::entities::NAMED;
 use crate::pyvalue::codes;
 
@@ -22,6 +23,14 @@ const DIGIT_ZEROS: [u32; 68] = [
     0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950,
     0x1fbf0,
 ];
+
+/// Whether `c` is a word character of Python's `re`: `_`, or one that
+/// `str.isalnum` takes.
+pub fn is_word(c: char) -> bool {
+    let code = u32::from(c);
+    let runs = ALNUM.partition_point(|&(first, _)| first <= code);
+    c == '_' || ALNUM[..runs].last().is_some_and(|&(_, last)| code <= last)
+}
 
 /// The number a run of decimal digits of any script writes, as its length and
 /// its digits with no leading zero, so that two compare as their numbers do.

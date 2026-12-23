@@ -109,69 +109,92 @@ fn normcase(path: &OsStr) -> OsString {
     path.to_os_string()
 }
 
-/// The nesting past which a path is taken as written: deeper than a folder of
-/// documents, and each level takes a frame of the stack.
-const DEPTH: usize = 128;
+/// The names in a folder, each with whether it is a link.
+type Names = HashMap<OsString, bool>;
 
-/// A folder of listed documents: where it is, and its names, each with whether
-/// it is a link.
-struct Folder {
-    real: PathBuf,
-    names: HashMap<OsString, bool>,
+fn list_names(folder: &Path) -> Names {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| (entry.file_name(), entry.file_type().is_ok_and(|kind| kind.is_symlink())))
+        .collect()
+}
+
+/// The most links followed from one that names nothing, which ends a ring.
+const HOPS: usize = 40;
+
+/// `path` with no `.`, and with `up` with each `..` taking the part before it.
+fn collapse(path: &Path, up: bool) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if up => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The end of the links from `path`, a path the file system cannot open; `path`
+/// itself when it is no link.
+fn read_links(mut path: PathBuf) -> PathBuf {
+    for _ in 0..HOPS {
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
+        path = plain(collapse(&path.parent().map_or_else(|| target.clone(), |parent| parent.join(&target)), true));
+    }
+    path
 }
 
 /// Resolves the paths of one reading, listing each folder once.
 #[derive(Default)]
-pub struct Resolver(HashMap<PathBuf, Folder>);
+pub struct Resolver(HashMap<PathBuf, Names>);
 
 impl Resolver {
     /// The form two paths of one document share:
     /// `os.path.normcase(Path(path).resolve())`.
     pub fn key(&mut self, path: &Path) -> OsString {
         // Windows takes `..` from the path as written, before any link is followed.
-        let mut clean = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::CurDir => {}
-                Component::ParentDir if cfg!(windows) => {
-                    clean.pop();
-                }
-                other => clean.push(other.as_os_str()),
-            }
-        }
-        let real = if clean.ancestors().nth(DEPTH).is_some() { clean } else { self.resolve(&clean) };
-        normcase(real.as_os_str())
+        normcase(self.resolve(&collapse(path, cfg!(windows))).as_os_str())
     }
 
     /// `os.path.realpath` of a path with no `.`: the file system's own path for
-    /// as much of it as exists, and the rest as written. A `..` leaves the
-    /// folder that the path before it resolves to.
+    /// the longest part of it that opens, and the rest as written. A `..`
+    /// leaves the folder that the path before it resolves to.
     fn resolve(&mut self, path: &Path) -> PathBuf {
-        if let (Some(Component::ParentDir), Some(before)) = (path.components().next_back(), path.parent()) {
-            let mut real = self.resolve(before);
-            real.pop();
-            return real;
+        let mut real = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::Prefix(_) | Component::CurDir => real.push(part.as_os_str()),
+                Component::RootDir => {
+                    real.push(part.as_os_str());
+                    real = fs::canonicalize(&real).map(plain).unwrap_or(real);
+                }
+                Component::ParentDir => {
+                    real.pop();
+                }
+                Component::Normal(name) => {
+                    if !self.0.contains_key(&real) {
+                        self.0.insert(real.clone(), list_names(&real));
+                    }
+                    let plain_entry = self.0[&real].get(name) == Some(&false);
+                    real.push(name);
+                    // A link, another spelling of a listed name, or a name that
+                    // is not there is put to the file system.
+                    if !plain_entry {
+                        real = match fs::canonicalize(&real) {
+                            Ok(found) => plain(found),
+                            Err(_) => read_links(real),
+                        };
+                    }
+                }
+            }
         }
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return fs::canonicalize(path).map(plain).unwrap_or_else(|_| path.to_path_buf());
-        };
-        if !self.0.contains_key(parent) {
-            let real = self.resolve(parent);
-            let names = fs::read_dir(&real)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|entry| (entry.file_name(), entry.file_type().is_ok_and(|kind| kind.is_symlink())))
-                .collect();
-            self.0.insert(parent.to_path_buf(), Folder { real, names });
-        }
-        let folder = &self.0[parent];
-        let joined = folder.real.join(name);
-        // A name the folder does not list is another spelling of one it does,
-        // or names nothing.
-        match folder.names.get(name) {
-            Some(false) => joined,
-            _ => fs::canonicalize(&joined).map(plain).unwrap_or(joined),
-        }
+        real
     }
 }

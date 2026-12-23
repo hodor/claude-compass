@@ -13,9 +13,6 @@ use std::fmt::Write;
 const MARK: u32 = 0x4E00;
 /// The most digits Python's `int` reads.
 const MAX_DIGITS: usize = 4300;
-/// The nesting at which a container that has members is read as null: deeper
-/// than any value a review file is asked for.
-const DEPTH: usize = 32;
 
 /// Appends the code point `code`.
 fn push_code(out: &mut String, code: u32) {
@@ -118,8 +115,8 @@ pub fn write_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
-/// A value as `json.loads` reads it.
-#[derive(Clone)]
+/// A value as `json.loads` reads it, nested to any depth: no operation on one
+/// recurses.
 pub enum Value {
     Null,
     Bool(bool),
@@ -137,6 +134,23 @@ impl Value {
         match self {
             Value::Dict(members) => members.get(key),
             _ => None,
+        }
+    }
+
+    /// Removes the member `key` of an object and returns it.
+    pub fn take(&mut self, key: &str) -> Option<Value> {
+        match self {
+            Value::Dict(members) => members.remove(key),
+            _ => None,
+        }
+    }
+
+    /// Moves the values a container holds into `held`.
+    fn empty_into(&mut self, held: &mut Vec<Value>) {
+        match self {
+            Value::List(items) => held.append(items),
+            Value::Dict(members) => held.extend(members.drain().map(|(_, value)| value)),
+            _ => {}
         }
     }
 
@@ -179,15 +193,35 @@ impl Value {
 
     /// Python's `==`.
     pub fn equals(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Null, Value::Null) => true,
-            (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::List(a), Value::List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.equals(b)),
-            (Value::Dict(a), Value::Dict(b)) => {
-                a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| a.equals(b)))
+        let mut pairs = vec![(self, other)];
+        while let Some(pair) = pairs.pop() {
+            let same = match pair {
+                (Value::Null, Value::Null) => true,
+                (Value::Str(a), Value::Str(b)) => a == b,
+                (Value::List(a), Value::List(b)) => {
+                    pairs.extend(a.iter().zip(b));
+                    a.len() == b.len()
+                }
+                (Value::Dict(a), Value::Dict(b)) => {
+                    a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).map(|b| pairs.push((a, b))).is_some())
+                }
+                (Value::Float(a), Value::Float(b)) => a == b,
+                (a, b) => a.whole().is_some_and(|a| b.whole() == Some(a)),
+            };
+            if !same {
+                return false;
             }
-            (Value::Float(a), Value::Float(b)) => a == b,
-            _ => self.whole().is_some_and(|a| other.whole() == Some(a)),
+        }
+        true
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut held = Vec::new();
+        self.empty_into(&mut held);
+        while let Some(mut value) = held.pop() {
+            value.empty_into(&mut held);
         }
     }
 }
@@ -399,9 +433,6 @@ pub fn loads(text: &str) -> Option<Value> {
                 Open::List(items) => Value::List(items),
                 Open::Dict(members, _) => Value::Dict(members),
             };
-            if open.len() >= DEPTH {
-                value = Value::Null;
-            }
         }
     }
 }

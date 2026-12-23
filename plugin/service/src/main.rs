@@ -8,6 +8,7 @@
 //! `[{"id", "ends"}]`. `--version` prints the protocol number and the code
 //! stamp of the build.
 
+mod alnum;
 mod entities;
 mod http;
 mod pypath;
