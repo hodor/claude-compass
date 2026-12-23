@@ -5,13 +5,16 @@
 //! Each file is replaced whole, and the port record only under the lock that
 //! `hold_file_lock` takes on `review-ports.lock`.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::fault::{self, Context};
 use crate::pyvalue::{self, Value, to_os};
 use crate::{Stamp, proof};
 
@@ -23,6 +26,8 @@ const PORT_LOCK: &str = "review-ports.lock";
 const BUSY: Duration = Duration::from_secs(1);
 /// The longest a write of the port record waits for the writes before it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// The longest the look for gone projects takes.
+const GONE_WAIT: Duration = Duration::from_millis(500);
 /// The fewest characters of a secret.
 const SECRET_MIN: usize = 32;
 
@@ -36,6 +41,7 @@ fn is_held(error: &io::Error) -> bool {
 fn retry_while_open<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + BUSY;
     loop {
+        fault::tick();
         match action() {
             Err(error) if is_held(&error) && Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             done => return done,
@@ -58,6 +64,7 @@ fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = private;
+    fault::tick();
     let done = options
         .open(&draft)
         .and_then(|mut file| file.write_all(text.as_bytes()))
@@ -138,6 +145,7 @@ pub fn read_info(vault: &Path) -> Info {
 pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
     let path = info_path(vault);
     if let Some(folder) = path.parent() {
+        fault::tick();
         fs::create_dir_all(folder)?;
     }
     let mut text = format!("{{\n  \"port\": {port},\n  \"pid\": {},\n  \"secret\": ", std::process::id());
@@ -245,14 +253,47 @@ fn is_known_gone(vault: &str) -> bool {
         && path.parent().and_then(Path::parent).is_some_and(Path::is_dir)
 }
 
+/// Those of `vaults` that are known to be gone. Their folders are looked at on
+/// a thread of its own, so that a disk of another project that does not answer
+/// costs at most `GONE_WAIT`; a project not told by then is not gone.
+fn find_gone(vaults: Vec<String>) -> HashSet<String> {
+    let (found, told) = channel();
+    let looking = thread::Builder::new().name("gone".into()).stack_size(128 * 1024).spawn(move || {
+        fault::guard(Context::Service, || {
+            for vault in vaults {
+                if is_known_gone(&vault) && found.send(vault).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    let mut gone = HashSet::new();
+    if looking.is_err() {
+        return gone;
+    }
+    let deadline = Instant::now() + GONE_WAIT;
+    loop {
+        fault::tick();
+        let left = deadline.saturating_duration_since(Instant::now());
+        match told.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(vault) => {
+                gone.insert(vault);
+            }
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(_) => return gone,
+        }
+    }
+}
+
 /// `(vault folder, port)` of the projects the record keeps a port for, a
 /// project known to be gone left out. A record that cannot be read keeps none.
 pub fn kept_ports(home: &Path) -> Vec<(String, u16)> {
     let held = read_ports(&home.join(PORT_RECORD)).unwrap_or_default();
-    held.into_iter()
-        .filter_map(|(vault, value)| Some((vault, as_port(&pyvalue::loads(&value)?)?)))
-        .filter(|(vault, _)| !is_known_gone(vault))
-        .collect()
+    let mut kept: Vec<(String, u16)> =
+        held.into_iter().filter_map(|(vault, value)| Some((vault, as_port(&pyvalue::loads(&value)?)?))).collect();
+    let gone = find_gone(kept.iter().map(|(vault, _)| vault.clone()).collect());
+    kept.retain(|(vault, _)| !gone.contains(vault));
+    kept
 }
 
 /// The open lock file of the port record, locked until it is unlocked.
@@ -260,6 +301,8 @@ fn lock_ports(home: &Path) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.join(PORT_LOCK))?;
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
+        // Each try ticks, so a wait for another process's lock is not counted as a slow read.
+        fault::tick();
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::Error(error)) => return Err(error),
@@ -277,8 +320,8 @@ pub fn reserve_port(home: &Path, vault: &str, port: u16) -> io::Result<()> {
     // Gone projects are looked for before the lock is taken, so no other writer
     // waits on a disk, and are dropped only when the record was not written since.
     let seen = read_text(&target).ok().flatten();
-    let mut gone: Vec<String> = read_ports(&target).unwrap_or_default().into_iter().map(|(known, _)| known).collect();
-    gone.retain(|known| known != vault && is_known_gone(known));
+    let others = read_ports(&target).unwrap_or_default().into_iter().map(|(known, _)| known);
+    let mut gone = find_gone(others.filter(|known| known != vault).collect());
     let lock = lock_ports(home)?;
     if read_text(&target).ok().flatten() != seen {
         gone.clear();
@@ -288,7 +331,7 @@ pub fn reserve_port(home: &Path, vault: &str, port: u16) -> io::Result<()> {
     done
 }
 
-fn write_port(target: &Path, vault: &str, port: u16, gone: &[String]) -> io::Result<()> {
+fn write_port(target: &Path, vault: &str, port: u16, gone: &HashSet<String>) -> io::Result<()> {
     let mut held = match read_ports(target) {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());

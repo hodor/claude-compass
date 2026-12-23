@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::fault;
 use crate::pyvalue::{from_os, to_os};
 
 fn is_separator(c: char) -> bool {
@@ -113,6 +114,7 @@ fn normcase(path: &OsStr) -> OsString {
 type Names = HashMap<OsString, bool>;
 
 fn list_names(folder: &Path) -> Names {
+    fault::tick();
     fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -143,6 +145,7 @@ fn collapse(path: &Path, up: bool) -> PathBuf {
 /// itself when it is no link.
 fn read_links(mut path: PathBuf) -> PathBuf {
     for _ in 0..HOPS {
+        fault::tick();
         let Ok(target) = fs::read_link(&path) else {
             break;
         };
@@ -178,6 +181,7 @@ impl Resolver {
                 Component::Prefix(_) | Component::CurDir => real.push(part.as_os_str()),
                 Component::RootDir => {
                     real.push(part.as_os_str());
+                    fault::tick();
                     real = fs::canonicalize(&real).map(plain).unwrap_or(real);
                 }
                 Component::ParentDir => {
@@ -192,6 +196,7 @@ impl Resolver {
                     // A link, another spelling of a listed name, or a name that
                     // is not there is put to the file system.
                     if !plain_entry {
+                        fault::tick();
                         real = match fs::canonicalize(&real) {
                             Ok(found) => plain(found),
                             Err(_) => read_links(real),

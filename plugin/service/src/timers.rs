@@ -4,7 +4,8 @@
 //! again. The next end of a review by age has a timer of its own, so the
 //! release time of a project whose last open review ends by age counts from
 //! that end. A review that ended before its age end, as a closed one does,
-//! leaves the release time as it is.
+//! leaves the release time as it is. A reading takes its time: while one is
+//! awaited, the release and age timers wait for it.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +64,8 @@ pub struct Clock {
     watch_ends: Option<Instant>,
     release_at: Option<Instant>,
     age_at: Option<Instant>,
+    /// Whether a reading of the reviews is awaited.
+    reading: bool,
 }
 
 impl Clock {
@@ -86,13 +89,44 @@ impl Clock {
         true
     }
 
-    /// Starts the release time of a project with no page.
-    pub fn start_release(&mut self, now: Instant, times: Times, open: Open) {
+    /// Starts the release time of a project with no page, whose reviews are
+    /// then read.
+    pub fn start_release(&mut self, now: Instant, times: Times) {
         self.release_at = Some(now + times.release);
-        self.age_at = match open {
-            Open::Reviews(next) => next.map(|next| now + next),
-            Open::Nothing(_) => None,
-        };
+        self.age_at = None;
+        self.reading = true;
+    }
+
+    /// The reviews are being read again for a timer that is due.
+    pub fn await_reading(&mut self) {
+        self.reading = true;
+    }
+
+    /// Takes what a reading found, None when it failed, and returns whether the
+    /// project is to be released. A project with a page takes nothing from it.
+    pub fn read(&mut self, now: Instant, times: Times, open: Option<Open>) -> bool {
+        self.reading = false;
+        if self.pages > 0 || self.release_at.is_none() {
+            return false;
+        }
+        match open {
+            None => {
+                // Nothing is known of the reviews, so the project stays.
+                if self.release_at.is_some_and(|at| at <= now) {
+                    self.release_at = Some(now + times.release);
+                }
+                self.age_at = None;
+                false
+            }
+            Some(open) if self.needs_reading(now) => self.expire(now, times, open),
+            Some(open) => {
+                self.age_at = match open {
+                    Open::Reviews(next) => next.map(|next| now + next),
+                    Open::Nothing(_) => None,
+                };
+                false
+            }
+        }
     }
 
     /// Whether the watch is due to end; it is told once.
@@ -106,12 +140,12 @@ impl Clock {
 
     /// Whether the reviews are to be read again.
     pub fn needs_reading(&self, now: Instant) -> bool {
-        self.release_at.is_some_and(|at| at <= now) || self.age_at.is_some_and(|at| at <= now)
+        !self.reading && (self.release_at.is_some_and(|at| at <= now) || self.age_at.is_some_and(|at| at <= now))
     }
 
     /// Acts on the timers that are due, given what a reading just found, and
     /// returns whether the project is to be released.
-    pub fn expire(&mut self, now: Instant, times: Times, open: Open) -> bool {
+    fn expire(&mut self, now: Instant, times: Times, open: Open) -> bool {
         let due = self.release_at.is_some_and(|at| at <= now);
         match open {
             Open::Nothing(since_aged) => {
@@ -135,6 +169,7 @@ impl Clock {
 
     /// When the next timer is due.
     pub fn next_due(&self) -> Option<Instant> {
-        [self.watch_ends, self.release_at, self.age_at].into_iter().flatten().min()
+        let (release_at, age_at) = if self.reading { (None, None) } else { (self.release_at, self.age_at) };
+        [self.watch_ends, release_at, age_at].into_iter().flatten().min()
     }
 }

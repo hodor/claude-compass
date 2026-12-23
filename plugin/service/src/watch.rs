@@ -10,9 +10,14 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
+use crate::fault::{self, Context};
+
 /// How long after a watched folder is lost it is watched again, as
 /// `REWATCH_SECONDS` of `reviewserve.py`.
 const REWATCH: Duration = Duration::from_secs(1);
+/// The longest the caller waits to hear that a watch is in place, so that a
+/// folder that does not answer holds it up no longer.
+const ADD_WAIT: Duration = Duration::from_millis(100);
 
 struct Folder {
     holders: usize,
@@ -44,12 +49,12 @@ impl Folders {
             folder.holders += 1;
             return;
         }
-        let (index, watched) = self.watch(path);
+        let (index, watched) = self.watch(path, Instant::now() + ADD_WAIT);
         // A folder that is not there yet is expected, and tried again.
         if let Err(error) = &watched
             && error.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("compass-review-service: watch {}: {error}", path.display());
+            fault::report(&format!("watch {}: {error}", path.display()));
         }
         let retry_at = watched.is_err().then(|| Instant::now() + REWATCH);
         self.held.insert(path.to_path_buf(), Folder { holders: 1, index, retry_at });
@@ -72,9 +77,9 @@ impl Folders {
         }
     }
 
-    /// Watches `path` under a new index, and tells whether the watch is in
-    /// place.
-    fn watch(&mut self, path: &Path) -> (usize, io::Result<()>) {
+    /// Watches `path` under a new index, waiting until `by` at most, and returns
+    /// the error of a watch that failed by then.
+    fn watch(&mut self, path: &Path, by: Instant) -> (usize, io::Result<()>) {
         self.last_index += 1;
         let index = self.last_index;
         let watcher = match self.watcher.take() {
@@ -91,7 +96,7 @@ impl Folders {
                 Watcher::new(Arc::clone(&self.waker))
             }
         };
-        (index, watcher.and_then(|watcher| self.watcher.insert(watcher).add(index, path)))
+        (index, watcher.and_then(|watcher| self.watcher.insert(watcher).add_by(index, path, by)))
     }
 
     /// Takes what the watches report: a lost folder is let go and tried again.
@@ -118,8 +123,10 @@ impl Folders {
             .filter(|(_, folder)| folder.retry_at.is_some_and(|at| at <= now))
             .map(|(path, _)| path.clone())
             .collect();
+        // The folders tried together share one wait.
+        let by = Instant::now() + ADD_WAIT;
         for path in due {
-            let (index, watched) = self.watch(&path);
+            let (index, watched) = self.watch(&path, by);
             if let Some(folder) = self.held.get_mut(&path) {
                 folder.index = index;
                 folder.retry_at = watched.is_err().then(|| now + REWATCH);
@@ -154,15 +161,19 @@ mod windows {
     use std::collections::{HashMap, HashSet};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
     use mio::Waker;
 
-    use super::Change;
+    #[cfg(test)]
+    use super::ADD_WAIT;
+    use super::{Change, Context, fault};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -178,9 +189,61 @@ mod windows {
     const BUFFER_WORDS: usize = 16 * 1024;
 
     enum Command {
-        Add { index: usize, folder: PathBuf, reply: Sender<io::Result<()>> },
-        Remove { index: usize },
+        /// A folder that was opened, or why it was not; `cancelled` once its
+        /// watch was removed.
+        Add {
+            index: usize,
+            folder: io::Result<Folder>,
+            cancelled: Arc<AtomicBool>,
+            reply: SyncSender<io::Result<()>>,
+        },
+        Remove {
+            index: usize,
+        },
         Stop,
+    }
+
+    /// An open folder, closed when it is dropped.
+    struct Folder(HANDLE);
+
+    // SAFETY: a file handle may be used and closed from any thread.
+    unsafe impl Send for Folder {}
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Folder {
+        fn open(folder: &Path) -> io::Result<Self> {
+            let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(Self(handle)) }
+        }
+
+        /// The handle, which the caller now closes.
+        fn into_raw(self) -> HANDLE {
+            let handle = self.0;
+            std::mem::forget(self);
+            handle
+        }
+    }
+
+    /// Wakes the watch thread for a command of its queue.
+    fn post(port: usize) -> io::Result<()> {
+        let posted = unsafe { PostQueuedCompletionStatus(port as HANDLE, 0, COMMAND, null()) };
+        if posted == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
     struct Watch {
@@ -197,6 +260,8 @@ mod windows {
         commands: Sender<Command>,
         changes: Receiver<(usize, Change)>,
         thread: Option<JoinHandle<()>>,
+        /// The cancel mark of each watch asked for.
+        asked: HashMap<usize, Arc<AtomicBool>>,
     }
 
     impl Drop for Watcher {
@@ -226,24 +291,48 @@ mod windows {
                 .name("watch".into())
                 .stack_size(128 * 1024)
                 .spawn(move || serve(port as HANDLE, command_queue, change_queue, waker))?;
-            Ok(Self { port, commands, changes, thread: Some(thread) })
+            Ok(Self { port, commands, changes, thread: Some(thread), asked: HashMap::new() })
         }
 
         fn send(&self, command: Command) -> io::Result<()> {
             self.commands.send(command).map_err(|_| io::Error::other("the watch thread is gone"))?;
-            let posted = unsafe { PostQueuedCompletionStatus(self.port as HANDLE, 0, COMMAND, null()) };
-            if posted == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            post(self.port)
         }
 
-        /// Watches `folder`; the watch is in place when this returns.
+        /// Watches `folder`, and waits until `by` at most for the watch to be in
+        /// place: its error then is returned. A watch that is not in place by
+        /// then is put there when the folder answers, and reported lost if it
+        /// fails.
+        pub fn add_by(&mut self, index: usize, folder: &Path, by: Instant) -> io::Result<()> {
+            // The thread's send succeeds only while this call waits for it.
+            let (reply, answer) = sync_channel(0);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.asked.insert(index, Arc::clone(&cancelled));
+            let (commands, port, folder) = (self.commands.clone(), self.port, folder.to_path_buf());
+            // An open that does not return holds a thread of its own.
+            thread::Builder::new().name("open".into()).stack_size(128 * 1024).spawn(move || {
+                let folder = Folder::open(&folder);
+                if commands.send(Command::Add { index, folder, cancelled, reply }).is_ok() {
+                    let _ = post(port);
+                }
+            })?;
+            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+                Ok(done) => done,
+                Err(RecvTimeoutError::Timeout) => Ok(()),
+                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the watch thread is gone")),
+            }
+        }
+
+        #[cfg(test)]
         pub fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
-            let (reply, answer) = channel();
-            self.send(Command::Add { index, folder: folder.to_path_buf(), reply })?;
-            answer.recv().map_err(|_| io::Error::other("the watch thread is gone"))?
+            self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
         /// Stops the watch of `index` and closes its folder handle.
         pub fn remove(&mut self, index: usize) {
+            if let Some(cancelled) = self.asked.remove(&index) {
+                cancelled.store(true, Ordering::Release);
+            }
             let _ = self.send(Command::Remove { index });
         }
 
@@ -286,22 +375,9 @@ mod windows {
         if started == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    fn open(port: HANDLE, key: usize, index: usize, folder: &Path) -> io::Result<Box<Watch>> {
-        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
+    /// Starts the watch of the open `folder`.
+    fn start(port: HANDLE, key: usize, index: usize, folder: Folder) -> io::Result<Box<Watch>> {
+        let handle = folder.into_raw();
         let mut watch = Box::new(Watch {
             index,
             handle,
@@ -344,8 +420,34 @@ mod windows {
         names
     }
 
+    /// The watch thread. When its loop fails or panics, each watched folder is
+    /// reported lost and closed, so that nothing stays open.
     fn serve(port: HANDLE, commands: Receiver<Command>, changes: Sender<(usize, Change)>, waker: Arc<Waker>) {
         let mut watches: HashMap<usize, Box<Watch>> = HashMap::new();
+        let stopped = fault::guard(Context::Service, || run(port, &commands, &changes, &waker, &mut watches));
+        if stopped == Some(true) {
+            return;
+        }
+        for watch in watches.values().filter(|w| !w.closing) {
+            let _ = changes.send((watch.index, Change::Lost));
+        }
+        for watch in watches.values().filter(|w| !w.closing) {
+            unsafe { CloseHandle(watch.handle) };
+        }
+        // A pending read may still write into its buffer.
+        std::mem::forget(watches);
+        let _ = waker.wake();
+    }
+
+    /// Serves `commands` and the changes of `watches` until told to stop, and
+    /// then returns true; false when the completion port fails.
+    fn run(
+        port: HANDLE,
+        commands: &Receiver<Command>,
+        changes: &Sender<(usize, Change)>,
+        waker: &Waker,
+        watches: &mut HashMap<usize, Box<Watch>>,
+    ) -> bool {
         let mut next_key = COMMAND + 1;
         let mut stopping = false;
         // A watch stays until its pending read has completed, so a stop waits
@@ -354,27 +456,26 @@ mod windows {
             let (mut length, mut key, mut overlapped) = (0u32, 0usize, null_mut());
             let ok = unsafe { GetQueuedCompletionStatus(port, &mut length, &mut key, &mut overlapped, u32::MAX) };
             if ok == 0 && overlapped.is_null() {
-                eprintln!("compass-review-service: watch: {}", io::Error::last_os_error());
-                for watch in watches.values().filter(|w| !w.closing) {
-                    let _ = changes.send((watch.index, Change::Lost));
-                }
-                for watch in watches.values().filter(|w| !w.closing) {
-                    unsafe { CloseHandle(watch.handle) };
-                }
-                // A pending read may still write into its buffer.
-                std::mem::forget(watches);
-                let _ = waker.wake();
-                return;
+                fault::report(&format!("watch: {}", io::Error::last_os_error()));
+                return false;
             }
             if key == COMMAND {
                 while let Ok(command) = commands.try_recv() {
                     match command {
-                        Command::Add { index, folder, reply } => {
-                            let result = open(port, next_key, index, &folder).map(|watch| {
-                                watches.insert(next_key, watch);
-                                next_key += 1;
+                        Command::Add { index, folder, cancelled, reply } => {
+                            let wanted = !stopping && !cancelled.load(Ordering::Acquire);
+                            let result = folder.and_then(|folder| {
+                                if wanted {
+                                    watches.insert(next_key, start(port, next_key, index, folder)?);
+                                    next_key += 1;
+                                }
+                                Ok(())
                             });
-                            let _ = reply.send(result);
+                            let failed = wanted && result.is_err();
+                            if reply.send(result).is_err() && failed {
+                                let _ = changes.send((index, Change::Lost));
+                                let _ = waker.wake();
+                            }
                         }
                         Command::Remove { index } => {
                             for watch in watches.values_mut().filter(|w| w.index == index && !w.closing) {
@@ -410,6 +511,7 @@ mod windows {
                     names.push(String::new());
                 }
                 for name in names {
+                    fault::inject::at_change(&name);
                     let _ = changes.send((index, Change::File(name)));
                 }
             }
@@ -420,6 +522,7 @@ mod windows {
             }
             let _ = waker.wake();
         }
+        true
     }
 }
 
@@ -429,72 +532,111 @@ mod portable {
     use std::collections::HashMap;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc::{Receiver, channel};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+    use std::time::Instant;
 
     use mio::Waker;
 
-    use super::Change;
+    #[cfg(test)]
+    use super::ADD_WAIT;
+    use super::{Change, Context, fault};
     use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
+    type Known = Arc<Mutex<HashMap<PathBuf, usize>>>;
+
+    enum Command {
+        Add { index: usize, folder: PathBuf, reply: SyncSender<io::Result<()>> },
+        Remove { folder: PathBuf },
+    }
+
+    /// The system's watcher, held by a thread of its own, which alone waits on
+    /// a folder that does not answer.
     pub struct Watcher {
-        inner: RecommendedWatcher,
-        folders: Arc<Mutex<HashMap<PathBuf, usize>>>,
+        commands: Sender<Command>,
+        folders: Known,
         changes: Receiver<(usize, Change)>,
     }
 
     impl Watcher {
         pub fn new(waker: Arc<Waker>) -> io::Result<Self> {
-            let folders: Arc<Mutex<HashMap<PathBuf, usize>>> = Arc::default();
+            let folders = Known::default();
             let (queue, changes) = channel();
-            let known = Arc::clone(&folders);
+            let (commands, command_queue) = channel();
+            let (known, told, woken) = (Arc::clone(&folders), queue.clone(), Arc::clone(&waker));
             let inner = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 let Ok(event) = result else { return };
                 if matches!(event.kind, EventKind::Access(_)) {
                     return;
                 }
-                let Ok(known) = known.lock() else { return };
-                if event.need_rescan() {
-                    // The system dropped records: any watched folder may have changed.
-                    for &index in known.values() {
-                        let _ = queue.send((index, Change::File(String::new())));
+                let done = fault::guard(Context::Service, || {
+                    let known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                    if event.need_rescan() {
+                        // The system dropped records: any watched folder may have changed.
+                        for &index in known.values() {
+                            let _ = told.send((index, Change::File(String::new())));
+                        }
+                    }
+                    for path in &event.paths {
+                        if let (true, Some(&index)) = (event.kind.is_remove(), known.get(path)) {
+                            let _ = told.send((index, Change::Lost));
+                            continue;
+                        }
+                        let index = path.parent().and_then(|folder| known.get(folder));
+                        if let (Some(&index), Some(name)) = (index, path.file_name()) {
+                            let name = name.to_string_lossy().into_owned();
+                            fault::inject::at_change(&name);
+                            let _ = told.send((index, Change::File(name)));
+                        }
+                    }
+                });
+                if done.is_none() {
+                    // The event is half told: any watched folder may have changed.
+                    for &index in known.lock().unwrap_or_else(PoisonError::into_inner).values() {
+                        let _ = told.send((index, Change::File(String::new())));
                     }
                 }
-                for path in &event.paths {
-                    if let (true, Some(&index)) = (event.kind.is_remove(), known.get(path)) {
-                        let _ = queue.send((index, Change::Lost));
-                        continue;
-                    }
-                    let index = path.parent().and_then(|folder| known.get(folder));
-                    if let (Some(&index), Some(name)) = (index, path.file_name()) {
-                        let _ = queue.send((index, Change::File(name.to_string_lossy().into_owned())));
-                    }
-                }
-                let _ = waker.wake();
+                let _ = woken.wake();
             })
             .map_err(io::Error::other)?;
-            Ok(Self { inner, folders, changes })
+            let known = Arc::clone(&folders);
+            thread::Builder::new()
+                .name("watch".into())
+                .spawn(move || serve(inner, command_queue, known, queue, waker))?;
+            Ok(Self { commands, folders, changes })
         }
 
-        /// Watches `folder`; the watch is in place when this returns.
-        pub fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
+        /// Watches `folder`, and waits until `by` at most for the watch to be in
+        /// place: its error then is returned. A watch that is not in place by
+        /// then is put there when the folder answers, and reported lost if it
+        /// fails.
+        pub fn add_by(&mut self, index: usize, folder: &Path, by: Instant) -> io::Result<()> {
             let gone = || io::Error::other("the watch thread is gone");
             // The folder is known before the watch starts, so no event is dropped.
-            self.folders.lock().map_err(|_| gone())?.insert(folder.to_path_buf(), index);
-            let watched = self.inner.watch(folder, RecursiveMode::NonRecursive);
-            if watched.is_err() {
-                self.folders.lock().map_err(|_| gone())?.remove(folder);
+            self.folders.lock().unwrap_or_else(PoisonError::into_inner).insert(folder.to_path_buf(), index);
+            // The thread's send succeeds only while this call waits for it.
+            let (reply, answer) = sync_channel(0);
+            self.commands.send(Command::Add { index, folder: folder.to_path_buf(), reply }).map_err(|_| gone())?;
+            match answer.recv_timeout(by.saturating_duration_since(Instant::now())) {
+                Ok(done) => done,
+                Err(RecvTimeoutError::Timeout) => Ok(()),
+                Err(RecvTimeoutError::Disconnected) => Err(gone()),
             }
-            watched.map_err(io::Error::other)
+        }
+
+        #[cfg(test)]
+        pub fn add(&mut self, index: usize, folder: &Path) -> io::Result<()> {
+            self.add_by(index, folder, Instant::now() + ADD_WAIT)
         }
 
         pub fn remove(&mut self, index: usize) {
-            let Ok(mut known) = self.folders.lock() else { return };
+            let mut known = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
             let folder = known.iter().find(|(_, held)| **held == index).map(|(folder, _)| folder.clone());
             if let Some(folder) = folder {
                 known.remove(&folder);
                 drop(known);
-                let _ = self.inner.unwatch(&folder);
+                let _ = self.commands.send(Command::Remove { folder });
             }
         }
 
@@ -505,6 +647,37 @@ mod portable {
         /// The system's watcher gives no sign that its thread has ended.
         pub fn is_gone(&self) -> bool {
             false
+        }
+    }
+
+    /// Does `commands` in their order until the watcher is dropped.
+    fn serve(
+        mut inner: RecommendedWatcher,
+        commands: Receiver<Command>,
+        known: Known,
+        changes: Sender<(usize, Change)>,
+        waker: Arc<Waker>,
+    ) {
+        for command in commands {
+            match command {
+                Command::Add { index, folder, reply } => {
+                    let watched = inner.watch(&folder, RecursiveMode::NonRecursive).map_err(io::Error::other);
+                    let failed = watched.is_err();
+                    if failed {
+                        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                        if known.get(&folder) == Some(&index) {
+                            known.remove(&folder);
+                        }
+                    }
+                    if reply.send(watched).is_err() && failed {
+                        let _ = changes.send((index, Change::Lost));
+                        let _ = waker.wake();
+                    }
+                }
+                Command::Remove { folder } => {
+                    let _ = inner.unwatch(&folder);
+                }
+            }
         }
     }
 }

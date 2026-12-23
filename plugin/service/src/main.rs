@@ -12,6 +12,7 @@
 
 mod alnum;
 mod entities;
+mod fault;
 mod http;
 mod project;
 mod proof;

@@ -1,0 +1,344 @@
+//! What keeps a fault or a slow folder of one project from the others.
+//!
+//! A thread that reads a project's files ticks before each read, so the loop
+//! can tell a read that takes long from a job that reads many files. Every
+//! such thread runs under `guard`, which catches its panic. The panic hook
+//! writes a panic to the log of the project the thread works for,
+//! `<vault>/tmp/review-service.log`, and any other to the log of the month,
+//! `review-service-<YYYY-MM>.log` in the Compass home. A panic on a thread that
+//! no `guard` covers ends the process with exit code 1.
+
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe, Location, PanicHookInfo};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The longest one read of a project's files may take.
+const READ_LIMIT: Duration = Duration::from_secs(1);
+/// The size past which a project's log is moved aside, as `LOG_BYTES` of
+/// `reviewserve.py`.
+const LOG_BYTES: u64 = 256 * 1024;
+/// How often a fault that repeats is written to the month's log.
+const REPEAT: Duration = Duration::from_secs(60);
+/// The most faults whose repeats are counted before the idle ones are dropped.
+const SEEN_MAX: usize = 64;
+
+/// The Compass home, where the month's log is.
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+/// One lock for the log of each project, so that two writers do not both move
+/// it aside.
+static WRITING: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+/// The faults lately written to the month's log.
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static CONTEXT: RefCell<Context> = const { RefCell::new(Context::Outside) };
+    static PROGRESS: RefCell<Option<Arc<Progress>>> = const { RefCell::new(None) };
+}
+
+/// Whom a thread works for, which says where its panic is written.
+#[derive(Clone)]
+pub enum Context {
+    /// No `guard` covers the thread: its panic ends the process.
+    Outside,
+    /// A thread that serves every project.
+    Service,
+    /// A thread of the project whose `.compass` folder this is.
+    Project(PathBuf),
+    /// The loop thread while it works for the project of that folder. It opens
+    /// no file of a project, so another thread writes the log.
+    Loop(PathBuf),
+}
+
+/// Runs `work` for `context`; None when it panicked.
+pub fn guard<T>(context: Context, work: impl FnOnce() -> T) -> Option<T> {
+    let held = CONTEXT.with(|current| current.replace(context));
+    let done = panic::catch_unwind(AssertUnwindSafe(work));
+    CONTEXT.with(|current| current.replace(held));
+    done.ok()
+}
+
+/// The time since the first call of this function, in milliseconds, from 1.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// How far the thread of one job has come, read by the loop.
+#[derive(Default)]
+pub struct Progress {
+    /// When the thread began its latest read; 0 before its first.
+    read_at: AtomicU64,
+    /// Whether the folder an attach names has answered.
+    pub checked: AtomicBool,
+    /// Whether the loop no longer waits for the job.
+    pub abandoned: AtomicBool,
+    /// Whether an attach has added its project.
+    pub committed: AtomicBool,
+}
+
+impl Progress {
+    /// How long until the latest read is over its limit, zero once it is.
+    pub fn time_left(&self) -> Duration {
+        match self.read_at.load(Ordering::Acquire) {
+            0 => READ_LIMIT,
+            at => READ_LIMIT.saturating_sub(Duration::from_millis(now_ms().saturating_sub(at))),
+        }
+    }
+}
+
+/// Reports the reads of this thread to `progress`.
+pub fn follow(progress: Arc<Progress>) {
+    PROGRESS.with(|current| *current.borrow_mut() = Some(progress));
+}
+
+/// Says that a read of a project's files starts, or that a wait goes on.
+pub fn tick() {
+    PROGRESS.with(|current| {
+        if let Some(progress) = current.borrow().as_ref() {
+            progress.read_at.store(now_ms(), Ordering::Release);
+        }
+    });
+}
+
+// -- the logs -----------------------------------------------------------------
+
+/// The local date and time: year, month, day, hour, minute, second.
+#[cfg(windows)]
+fn local_time() -> [u32; 6] {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    // SAFETY: the call fills the structure it is given.
+    let at = unsafe {
+        let mut at = std::mem::zeroed();
+        GetLocalTime(&mut at);
+        at
+    };
+    [at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond].map(u32::from)
+}
+
+#[cfg(not(windows))]
+fn local_time() -> [u32; 6] {
+    // SAFETY: both calls take pointers to locals.
+    let at = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut at: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut at);
+        at
+    };
+    [at.tm_year + 1900, at.tm_mon + 1, at.tm_mday, at.tm_hour, at.tm_min, at.tm_sec].map(|part| part as u32)
+}
+
+/// `message` as one line that starts with the time.
+fn format_line(at: [u32; 6], message: &str) -> String {
+    let [year, month, day, hour, minute, second] = at;
+    let message = message.replace(['\r', '\n'], " ");
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {message}\n")
+}
+
+fn append(path: &Path, line: &str) -> io::Result<()> {
+    OpenOptions::new().append(true).create(true).open(path)?.write_all(line.as_bytes())
+}
+
+/// The lock of the log of the project at `vault`.
+fn lock_of(vault: &Path) -> Arc<Mutex<()>> {
+    let mut locks = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, lock)) = locks.iter().find(|(held, _)| held == vault) {
+        return Arc::clone(lock);
+    }
+    let lock = Arc::default();
+    locks.push((vault.to_path_buf(), Arc::clone(&lock)));
+    lock
+}
+
+/// Writes `message` to the log of the project at `vault`, which moves to
+/// `<name>.1` first when the line would take it past `LOG_BYTES`, as
+/// `rotate_log` of `reviewserve.py` does. A log that cannot be written is left.
+fn write_project(vault: &Path, message: &str) {
+    let lock = lock_of(vault);
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = vault.join("tmp");
+    // A vault that is gone is not made again.
+    let _ = fs::create_dir(&folder);
+    let path = folder.join("review-service.log");
+    let line = format_line(local_time(), message);
+    if let Ok(held) = fs::metadata(&path)
+        && held.len() > 0
+        && held.len() + line.len() as u64 > LOG_BYTES
+    {
+        let _ = fs::rename(&path, folder.join("review-service.log.1"));
+    }
+    let _ = append(&path, &line);
+}
+
+/// `write_project` on a thread of its own, for a caller that opens no file of a
+/// project.
+pub fn write_project_apart(vault: PathBuf, message: String) {
+    let _ = thread::Builder::new().name("log".into()).spawn(move || write_project(&vault, &message));
+}
+
+/// One fault of the month's log: a message and the source line that reported it.
+struct Seen {
+    message: String,
+    place: String,
+    written: Instant,
+    /// The repeats since it was last written.
+    repeats: u64,
+}
+
+fn write_month(message: &str) {
+    let Some(home) = HOME.get() else {
+        return;
+    };
+    let at = local_time();
+    let name = format!("review-service-{:04}-{:02}.log", at[0], at[1]);
+    let _ = append(&home.join(name), &format_line(at, message));
+}
+
+fn write_fault(message: &str, place: &str, times: u64) {
+    let count = if times > 1 { format!(" ({times} times)") } else { String::new() };
+    write_month(&format!("{message} [{place}]{count}"));
+}
+
+/// Writes a fault to the month's log, and a fault that repeats once in `REPEAT`
+/// with its count.
+fn note(seen: &mut Vec<Seen>, message: &str, place: &str) {
+    let now = Instant::now();
+    match seen.iter_mut().find(|held| held.message == message && held.place == place) {
+        Some(held) if now.duration_since(held.written) < REPEAT => held.repeats += 1,
+        Some(held) => {
+            write_fault(message, place, held.repeats + 1);
+            held.written = now;
+            held.repeats = 0;
+        }
+        None => {
+            if seen.len() >= SEEN_MAX {
+                seen.retain(|held| held.repeats > 0 || now.duration_since(held.written) < REPEAT);
+            }
+            write_fault(message, place, 1);
+            seen.push(Seen { message: message.to_string(), place: place.to_string(), written: now, repeats: 0 });
+        }
+    }
+}
+
+/// Writes an error of the process to the month's log.
+#[track_caller]
+pub fn report(message: &str) {
+    let at = Location::caller();
+    note(&mut SEEN.lock().unwrap_or_else(PoisonError::into_inner), message, &format!("{}:{}", at.file(), at.line()));
+}
+
+/// Writes the counts of the repeats whose time has come, or with `all` every
+/// count, and returns when the next one comes.
+pub fn flush_repeats(now: Instant, all: bool) -> Option<Instant> {
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    for held in seen.iter_mut().filter(|held| held.repeats > 0) {
+        if all || now.duration_since(held.written) >= REPEAT {
+            write_fault(&held.message, &held.place, held.repeats);
+            held.written = now;
+            held.repeats = 0;
+        }
+    }
+    seen.iter().filter(|held| held.repeats > 0).map(|held| held.written + REPEAT).min()
+}
+
+// -- panics -------------------------------------------------------------------
+
+fn on_panic(info: &PanicHookInfo<'_>) {
+    let payload = info.payload();
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    let place = info.location().map_or_else(String::new, |at| format!("{}:{}", at.file(), at.line()));
+    let message = format!("panic in thread {}: {text}", thread::current().name().unwrap_or("unnamed"));
+    let line = format!("{message} [{place}]");
+    let context = CONTEXT.try_with(|current| current.borrow().clone()).unwrap_or(Context::Outside);
+    match context {
+        Context::Project(vault) => write_project(&vault, &line),
+        Context::Loop(vault) => write_project_apart(vault, line),
+        Context::Service | Context::Outside => {
+            // A panic while the counts are held would wait for itself.
+            match SEEN.try_lock() {
+                Ok(mut seen) => note(&mut seen, &message, &place),
+                Err(TryLockError::Poisoned(held)) => note(&mut held.into_inner(), &message, &place),
+                Err(TryLockError::WouldBlock) => write_fault(&message, &place, 1),
+            }
+            if matches!(context, Context::Outside) {
+                process::exit(1);
+            }
+        }
+    }
+}
+
+/// Writes every panic of the process from here on, with the month's log in the
+/// Compass home `home`.
+pub fn install(home: &Path) {
+    let _ = HOME.set(home.to_path_buf());
+    panic::set_hook(Box::new(on_panic));
+}
+
+/// The faults a test asks for by a review id.
+#[cfg(feature = "fault-injection")]
+pub mod inject {
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::project::Table;
+
+    /// A request file is being read.
+    pub fn at_read(path: &Path) {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("fault-panic-list.request.json") => panic!("fault-injection: fault-panic-list"),
+            Some("fault-sleep-list.request.json") => thread::sleep(Duration::from_secs(30)),
+            _ => {}
+        }
+    }
+
+    /// A page of the review `id` is being handled.
+    pub fn at_page(id: &str, table: &Table) {
+        match id {
+            "fault-panic-handler" => panic!("fault-injection: fault-panic-handler"),
+            "fault-panic-locked" => {
+                let _held = table.lock();
+                panic!("fault-injection: fault-panic-locked");
+            }
+            _ => {}
+        }
+    }
+
+    /// The watch saw the file `name` change.
+    pub fn at_change(name: &str) {
+        if name.starts_with("fault-panic-watch") {
+            panic!("fault-injection: fault-panic-watch");
+        }
+    }
+
+    /// The main port was asked for `path`.
+    pub fn at_main_request(path: &str) {
+        if path.starts_with("/r/fault-panic-process/") {
+            panic!("fault-injection: fault-panic-process");
+        }
+    }
+}
+
+/// No review id asks for a fault.
+#[cfg(not(feature = "fault-injection"))]
+pub mod inject {
+    use std::path::Path;
+
+    use crate::project::Table;
+
+    pub fn at_read(_: &Path) {}
+    pub fn at_page(_: &str, _: &Table) {}
+    pub fn at_change(_: &str) {}
+    pub fn at_main_request(_: &str) {}
+}
