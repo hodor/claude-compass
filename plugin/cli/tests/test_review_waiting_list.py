@@ -232,6 +232,18 @@ class Library(Waiting):
         index.sync()
         self.assertIn(rid, index.waiting)
 
+    def test_the_index_lists_a_file_that_the_notices_left_out(self):
+        """Adversarial where: taking in one notice records the whole folder as
+        seen, so a request written before the notice was handled is in no list
+        until its own notice arrives."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        first = self.send(str(self.plan))["id"]
+        second = self.send(str(self.spec2))["id"]
+        index.update({f"{first}.request.json"})
+        index.sync()
+        self.assertIn(second, index.waiting)
+
     def test_a_closed_review_with_an_open_question_does_not_wait(self):
         """Adversarial where: a review that takes no answer stays listed for
         the question it can no longer receive."""

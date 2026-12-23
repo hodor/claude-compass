@@ -437,7 +437,8 @@ class AckWait(ReviewProject):
 
     def when_requested(self, delay, action):
         """Run `action(request_path, request)` `delay` seconds after the first
-        request appears."""
+        request appears, on a thread the test waits for before it removes its
+        stand-ins: a review run by `action` delivers through them."""
         directory = reviewlib.review_dir(self.vault)
 
         def run():
@@ -452,7 +453,12 @@ class AckWait(ReviewProject):
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        self.addCleanup(self.join_action, thread)
         return thread
+
+    def join_action(self, thread):
+        thread.join(ANSWER_WAIT_SECONDS)
+        self.assertFalse(thread.is_alive(), "the action of `when_requested` is still running")
 
     def run_review(self, *args):
         """Run `compass review <args>` in this thread with no stream swap of its
@@ -651,12 +657,14 @@ class AckWait(ReviewProject):
     def test_a_newer_request_for_the_same_document_ends_the_older_wait_as_withdrawn(self):
         """Adversarial where: the hint keeps the older waiter alive after a
         newer request for the document replaced its request."""
-        self.when_requested(ACK + 0.4, lambda path, request: self.run_review(str(self.doc), "--no-wait"))
+        newer = self.when_requested(ACK + 0.4, lambda path, request: self.run_review(str(self.doc), "--no-wait"))
         with self.per_thread_output() as printed:
             code = self.run_review(str(self.doc), "--timeout", str(ANSWER_WAIT_SECONDS))
             out = printed()
+            self.join_action(newer)
         self.assertEqual(code, 1)
         self.assertRegex(out.splitlines()[-1], r"^withdrawn ")
+        self.assertEqual(len(self.opened), 2, "each request is delivered once, the newer one included")
 
     def test_a_withdrawal_inside_the_window_ends_with_withdrawn_and_no_hint(self):
         """Adversarial where: the unclaimed-request check runs before the

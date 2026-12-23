@@ -130,9 +130,9 @@ class ReviewIndex:
 
     def update(self, names):
         """Take in the files `names` that changed; the ids of the reviews whose
-        state may differ."""
+        state may differ. The notices naming them may leave out a later file of
+        the folder, so the next `sync` still lists it."""
         with self.lock:
-            stamp = self._stamp()
             changed = set()
             for name in names:
                 rid = review_of(name)
@@ -146,7 +146,6 @@ class ReviewIndex:
                     if not held:
                         del self.names[rid]
                 changed.add(rid)
-            self.synced = stamp
             return self.refresh(changed)
 
     def refresh(self, changed):

@@ -72,8 +72,17 @@ class Project(unittest.TestCase):
     def start_service(self, **kw):
         service = reviewserve.Service(self.vault, port=free_start_port(1), idle_seconds=None, **kw)
         service.start()
+        self.addCleanup(self.join_code_watch, service)
         self.addCleanup(service.stop)
         return service
+
+    def join_code_watch(self, service):
+        """Wait for the watcher of a stopped service to end. It reads the
+        watched files until then, and Windows removes no folder that holds an
+        open file."""
+        if service.code_watch is not None:
+            service.code_watch.join(reviewserve.CODE_WATCH_JOIN_SECONDS)
+            self.assertFalse(service.code_watch.is_alive(), "the code watch outlived its service")
 
 
 class Signature(Project):
