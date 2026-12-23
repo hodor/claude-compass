@@ -328,3 +328,148 @@ def test_request_files_older_than_1970_keep_their_order(binary, tmp_path):
     except (OSError, OverflowError):
         pytest.skip("this file system holds no time before 1970")
     check(binary, reviews, rid, "waits open")
+
+
+# ----- characters Python's `\w` leaves out
+
+@pytest.mark.parametrize("tag, state", [
+    ('<fieldset\u093e data-answer-id="q1">', "waits timed"),
+    ('<fieldset\u05b0 data-answer-id="q1">', "waits timed"),
+    ('<fieldset\u24b6 data-answer-id="q1">', "waits timed"),
+    ('<fieldset x\u093edata-answer-id="q1">', "waits timed"),
+    ('<fieldset x\u05b0data-answer-id="q1">', "waits timed"),
+    ('<fieldset x\u24b6data-answer-id="q1">', "waits timed"),
+    ('<fieldset\u00e9 data-answer-id="q1">', "quiet timed"),
+    ('<fieldset x\u00e9data-answer-id="q1">', "quiet timed"),
+], ids=["vowel-sign-after-tag", "point-after-tag", "circled-letter-after-tag",
+        "vowel-sign-before-attribute", "point-before-attribute", "circled-letter-before-attribute",
+        "letter-after-tag", "letter-before-attribute"])
+def test_a_mark_or_symbol_beside_a_name_leaves_it_a_whole_word(binary, tmp_path, tag, state):
+    """Adversarial where: a combining mark or a circled letter is no word
+    character to Python, so it does not join `fieldset` or `data-answer-id`,
+    and a reader that counts it as a letter loses the question."""
+    reviews = start(tmp_path)
+    rid = reviews.request(2, [reviews.page("probe.html", text=tag)], revisable=True)
+    reviews.answer(rid)
+    check(binary, reviews, rid, state)
+
+
+# ----- links
+
+def make_link(link, target, folder=False):
+    try:
+        os.symlink(target, link, target_is_directory=folder)
+    except (OSError, NotImplementedError):
+        pytest.skip("this account makes no symbolic link")
+
+
+def link_to_old_file(reviews, name, seconds_old):
+    """The review file `name`, moved out of the folder, dated `seconds_old`
+    ago and linked back."""
+    target = reviews.vault / "held"
+    target.mkdir(exist_ok=True)
+    (reviews.review / name).replace(target / name)
+    os.utime(target / name, (time.time() - seconds_old,) * 2)
+    make_link(reviews.review / name, target / name)
+
+
+def linked_waiting(reviews):
+    rid = reviews.request(2, [reviews.page("probe.html")])
+    os.utime(reviews.review / f"{reviews.name(1)}.request.json", (time.time() - 100,) * 2)
+    link_to_old_file(reviews, f"{rid}.request.json", 1000)
+    return rid
+
+
+def linked_page_to_read(reviews):
+    rid = reviews.request(2, [reviews.page("read.html")], read_only=True)
+    link_to_old_file(reviews, f"{rid}.request.json", 3 * 86400)
+    return rid
+
+
+def linked_answer(reviews):
+    rid = reviews.request(2, [reviews.page("probe.md", text="probe")], revisable=True)
+    reviews.answer(rid)
+    link_to_old_file(reviews, f"{rid}.verdict.json", 3 * 86400)
+    return rid
+
+
+@pytest.mark.parametrize("build, state", [
+    (linked_waiting, "waits open"),
+    (linked_page_to_read, "quiet ended"),
+    (linked_answer, "quiet ended"),
+], ids=["request-order", "page-to-read-age", "answer-age"])
+def test_a_linked_review_file_has_the_time_of_its_target(binary, tmp_path, build, state):
+    """Adversarial where: Python's `stat` follows a link and a directory
+    listing gives the link's own time, so the order and the age differ."""
+    reviews = start(tmp_path)
+    rid = build(reviews)
+    check(binary, reviews, rid, state)
+
+
+def replaced_through(reviews, first, second):
+    """An answered review of `first`, then a newer request for `second`."""
+    rid = reviews.request(2, [first], revisable=True)
+    reviews.answer(rid)
+    reviews.request(3, [second], revisable=True)
+    return rid
+
+
+@pytest.mark.parametrize("parts", [128, 129, 160])
+def test_a_link_in_a_document_path_of_any_length_is_followed(binary, tmp_path, parts):
+    """Adversarial where: a path of many parts is compared as written, so two
+    spellings through a link are two documents."""
+    reviews = start(tmp_path)
+    make_link(reviews.vault / "alias", reviews.vault / "specs", folder=True)
+    deep = "x/" * (parts - len(reviews.vault.resolve().parts) - 2) + "b.md"
+    assert len((reviews.vault / "specs" / deep).resolve().parts) == parts
+    rid = replaced_through(reviews, f"specs/{deep}", f"alias/{deep}")
+    check(binary, reviews, rid, "quiet ended")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows takes `..` from the path as written")
+def test_dot_dot_after_a_link_leaves_the_folder_the_link_names(binary, tmp_path):
+    """Adversarial where: `..` is applied to the written path, so it leaves the
+    link's own folder and names another document."""
+    reviews = start(tmp_path)
+    (reviews.vault / "specs" / "sub").mkdir()
+    (reviews.vault / "specs" / "a.md").write_text("text", encoding="utf-8")
+    make_link(reviews.vault / "link", reviews.vault / "specs" / "sub", folder=True)
+    rid = replaced_through(reviews, "specs/a.md", "link/../a.md")
+    check(binary, reviews, rid, "quiet ended")
+
+
+# ----- nesting
+
+def nested(levels, core):
+    return "[" * levels + core + "]" * levels
+
+
+@pytest.mark.parametrize("levels", [31, 32, 40])
+def test_an_answer_id_that_differs_deep_down_is_another_id(binary, tmp_path, levels):
+    """Adversarial where: a value past a nesting depth is read as null, so two
+    ids that differ below it compare as equal and the answer counts."""
+    reviews = start(tmp_path)
+    reviews.request(2, [reviews.page("probe.md", text="probe")], revisable=True,
+                    raw=f'"id": {nested(levels, "1")}')
+    rid = reviews.name(2)
+    reviews.put(f"{rid}.verdict.json", f'{{"id": {nested(levels, "2")}, "verdict": "approved", "at": "{OLD}"}}')
+    reviews.put(f"{rid}.verdict.taken")
+    check(binary, reviews, rid, "quiet open")
+
+
+# ----- a request with no id
+
+@pytest.mark.parametrize("member", [{"id": "probe"}, {}], ids=["answer-with-an-id", "answer-without-an-id"])
+def test_a_request_with_no_id_takes_no_verdict_as_an_answer(binary, tmp_path, member):
+    """Adversarial where: the rule that compares an answer's id with the
+    request's raises on a request that has none, and every reading of the
+    review's state fails with it."""
+    reviews = start(tmp_path)
+    rid = reviews.name(2)
+    request = {"surface": "web", "file": reviews.page("probe.md", text="probe"), "revisable": True}
+    verdict = {"verdict": "approved", "at": OLD, **member}
+    reviews.put(f"{rid}.request.json", request)
+    reviews.put(f"{rid}.verdict.json", verdict)
+    reviews.put(f"{rid}.verdict.taken")
+    assert reviewlib.valid_verdict(verdict, request) is False
+    check(binary, reviews, rid, "quiet open")
