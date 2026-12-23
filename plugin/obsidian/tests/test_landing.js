@@ -18,7 +18,7 @@ const harness = (() => {
   const end = source.indexOf("\nfunction pgAssertWhole(");
   assert.ok(end > 0, "test_main.js no longer holds the page helpers this file loads");
   const quiet = "const __off = Object.assign(() => {}, { beforeEach() {}, afterEach() {}, before() {}, after() {}, describe() {} });\n";
-  const names = "loaded, pgFresh, pgFiles, pgSeed, pgBody, pgAt, pgFromFrame, pgLoad, pgQuiet, pgUntil, pgFrameIn, pgDoc, panelEl, reviewFiles, PG_DECK, PG_DIR, PG_REC, PG_PAGE, PG_LAYER, PLUGIN_DIR";
+  const names = "loaded, pgFresh, pgFiles, pgSeed, pgBody, pgAt, pgFromFrame, pgLoad, pgQuiet, pgUntil, pgFrameIn, pgDoc, panelEl, reviewFiles, PG_DECK, PG_DIR, PG_REC, PG_PAGE, PG_LAYER, PLUGIN_DIR, pgNote";
   const compiled = new Module(file, module);
   compiled.filename = file;
   compiled.paths = Module._nodeModulePaths(__dirname);
@@ -28,7 +28,7 @@ const harness = (() => {
 
 const {
   loaded, pgFresh, pgFiles, pgSeed, pgBody, pgAt, pgFromFrame, pgLoad, pgQuiet, pgUntil, pgFrameIn, pgDoc,
-  panelEl, reviewFiles, PG_DECK, PG_DIR, PG_REC, PG_PAGE, PG_LAYER, PLUGIN_DIR,
+  panelEl, reviewFiles, PG_DECK, PG_DIR, PG_REC, PG_PAGE, PG_LAYER, PLUGIN_DIR, pgNote,
 } = harness;
 
 const asking = (...ids) => PG_DECK.replace("</body>", ids.map((id) =>
@@ -163,13 +163,15 @@ test("landing: a tour that has been shown does not hold the review at its top", 
 });
 
 // Adversarial where: a stored tour that the page layer would not start keeps the review at its
-// top: Compass not done, the steps of a later page, or a step whose card and note are gone.
+// top: Compass not done, the steps of a later page, a step whose card and note are gone, or a
+// half-typed note on the page.
 test("landing: a stored tour that no page is about to run does not hold the review", async (t) => {
   const working = { status: { state: "working", text: "Reading" } };
   const rows = [
     ["Compass is not done", pgFiles(toured(1, PG_PAGE, working), { page: asking("q1", "q2") })],
     ["the steps of a page the tour reaches later", pgFiles(toured(1, PG_PAGE, { tour_plan: [3, 1] }), { page: asking("q1", "q2") })],
     ["a step on a card that left the page", pgFiles(toured(1, PG_PAGE, { tour: [step("c-gone")] }), { page: asking("q1", "q2") })],
+    ["a half-typed note", pgFiles(toured(1, PG_PAGE, { notes: [pgNote("n1")], drafts: { n1: "half typed" } }), { page: asking("q1", "q2") })],
   ];
   for (const [name, files] of rows) {
     await t.test(name, async () => {

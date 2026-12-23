@@ -4645,7 +4645,7 @@ class CompassReview extends Plugin {
   // Whether a page of the review starts its change tour when it loads, by the conditions the
   // page layer starts one on (`startTourIfReady` in notes.js): Compass is done, the round (the
   // number of the newest send, 1 before the first) is above `tour_seen`, the page holds the
-  // first step of the tour, and a step's note or card is there.
+  // first step of the tour, no note on it is half typed, and a step's note or card is there.
   async holdsStartingTour(entry) {
     const round = Math.max(await this.lastSendNumber(entry), 1);
     for (let i = 0; i < entry.files.length; i++) {
@@ -4662,6 +4662,9 @@ class CompassReview extends Plugin {
       const page = await this.app.vault.adapter.read(file);
       const hasCard = (id) => [`"`, `'`].some((q) => page.includes(`data-card-id=${q}${id}${q}`));
       const hasNote = (id) => body.notes.some((n) => n.id === id && !n.deleted);
+      const drafts = { ...(isPlain(body.drafts) ? body.drafts : {}) };
+      if (body.draft_note && body.draft) drafts[body.draft_note] = body.draft;
+      if (Object.entries(drafts).some(([id, words]) => hasNote(id) && typeof words === "string" && words.trim() !== "")) continue;
       if (body.tour.some((s) => (s.note && hasNote(s.note)) || (s.card && hasCard(s.card)))) return true;
     }
     return false;
