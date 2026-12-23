@@ -278,6 +278,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -347,6 +348,9 @@ CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 INFO_NAME = "serve.json"
+# `{vault, port, pid, secret}` of the last Python service of a project, beside the review folder.
+# The machine's service writes over `serve.json` and never over this file.
+PYTHON_INFO_NAME = "serve-python.json"
 # Beside the review folder, so a line written to it wakes no watch of the reviews.
 LOG_NAME = "review-service.log"
 # The size a log may reach before it is moved to `<LOG_NAME>.1`, over the one moved before it.
@@ -529,6 +533,10 @@ def make_channel_key(secret, review_id, index):
 
 def info_path(compass_vault):
     return reviewlib.review_dir(compass_vault) / INFO_NAME
+
+
+def build_python_info_path(compass_vault):
+    return reviewlib.review_dir(compass_vault).parent / PYTHON_INFO_NAME
 
 
 def read_info(compass_vault):
@@ -2872,11 +2880,15 @@ class Service:
             if listener is None:
                 raise OSError(f"no free port from {first} upward ({last})")
             self.port = listener.getsockname()[1]
+            info = {"port": self.port, "pid": os.getpid(), "secret": self.secret}
             try:
-                write_info(self.vault, {"port": self.port, "pid": os.getpid(), "secret": self.secret})
+                write_info(self.vault, info)
             except OSError:
                 listener.close()
                 raise
+            # Without the file, only `serve.json` names this service.
+            with contextlib.suppress(OSError):
+                write_ports(build_python_info_path(self.vault), {"vault": str(self.vault.resolve()), **info})
             reserve_port(self.vault, self.port)
             self.httpd = reviewloop.Loop(listener, self.on_request, self.on_refuse, REQUEST_SECONDS, MAX_BODY,
                                          log=self.log)
@@ -3327,7 +3339,9 @@ def ask_service_challenge(info):
 
 def post_call(info, name, fields, challenge, timeout):
     """`(status, body)` of the `POST /<name>` of `fields` to the service `info`
-    names, proved over `challenge`; None when the service does not answer."""
+    names, proved over `challenge`; None when the service does not answer. The
+    connection of a call with no answer is reset, so a service that has not read
+    the call yet never acts on it."""
     import http.client
 
     body = json.dumps(fields).encode("utf-8")
@@ -3340,6 +3354,11 @@ def post_call(info, name, fields, challenge, timeout):
         response = connection.getresponse()
         return response.status, response.read()
     except (OSError, http.client.HTTPException):
+        if connection.sock is not None:
+            # `struct linger`, on with no time to linger.
+            linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+            with contextlib.suppress(OSError):
+                connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
         return None
     finally:
         connection.close()
