@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reviewserve  # noqa: E402
 from review_surfaces import web  # noqa: E402
-from tests.test_review_serve import free_start_port, http_request  # noqa: E402
+from tests.test_review_serve import free_start_port, http_request, stop_service  # noqa: E402
 
 
 def wait_for(condition, seconds=10.0):
@@ -72,17 +72,8 @@ class Project(unittest.TestCase):
     def start_service(self, **kw):
         service = reviewserve.Service(self.vault, port=free_start_port(1), idle_seconds=None, **kw)
         service.start()
-        self.addCleanup(self.join_code_watch, service)
-        self.addCleanup(service.stop)
+        self.addCleanup(stop_service, service)
         return service
-
-    def join_code_watch(self, service):
-        """Wait for the watcher of a stopped service to end. It reads the
-        watched files until then, and Windows removes no folder that holds an
-        open file."""
-        if service.code_watch is not None:
-            service.code_watch.join(reviewserve.CODE_WATCH_JOIN_SECONDS)
-            self.assertFalse(service.code_watch.is_alive(), "the code watch outlived its service")
 
 
 class Signature(Project):

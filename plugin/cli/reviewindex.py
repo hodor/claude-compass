@@ -22,6 +22,9 @@ import reviewlib
 REQUEST = ".request.json"
 # The changes of the waiting list kept for a page that asks what changed since it was drawn.
 HISTORY = 4096
+# A folder changed twice within one tick of the file system's clock keeps the time of the first
+# change, so a listing stands for that time only once the time is this old.
+SETTLED_NS = 100_000_000
 
 
 def review_of(name):
@@ -60,8 +63,9 @@ class ReviewIndex:
         self.unjudged = set()
         self.ready = not lazy
         if lazy:
-            self.synced = self._stamp()
+            stamp = self._stamp()
             self.names = self._scan()
+            self.synced = self._settled(stamp)
             self.unread = sorted(rid for rid, names in self.names.items() if rid + REQUEST in names)
         else:
             self.sync()
@@ -73,6 +77,11 @@ class ReviewIndex:
             return os.stat(path or self.directory).st_mtime_ns
         except OSError:
             return None
+
+    def _settled(self, stamp):
+        """`stamp` of the folder when a listing made now holds every change
+        that leaves the folder at that time, else None."""
+        return None if stamp is None or time.time_ns() - stamp < SETTLED_NS else stamp
 
     def sync(self):
         """List the folder when it gained, lost or renamed a file the index
@@ -86,7 +95,7 @@ class ReviewIndex:
                 changed |= {rid for rid in found.keys() | self.names.keys()
                             if found.get(rid) != self.names.get(rid)}
                 self.names = found
-                self.synced = stamp
+                self.synced = self._settled(stamp)
             return self.refresh(changed) if changed else set()
 
     def _scan(self):

@@ -203,6 +203,19 @@ def wait_port_closed(port, seconds):
     return not port_open(port)
 
 
+def stop_service(service):
+    """Stop `service` and wait for its code watch to end. The watcher reads the
+    watched files until then, and Windows removes no folder that holds an open
+    file."""
+    import reviewserve
+
+    service.stop()
+    if service.code_watch is not None:
+        service.code_watch.join(reviewserve.CODE_WATCH_JOIN_SECONDS)
+        if service.code_watch.is_alive():
+            raise AssertionError("the code watch outlived its service")
+
+
 def pid_alive(pid):
     if sys.platform == "win32":
         import ctypes

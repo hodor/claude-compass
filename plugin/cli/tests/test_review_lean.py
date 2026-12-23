@@ -46,7 +46,7 @@ import shotlib  # noqa: E402
 from commands import review  # noqa: E402
 from compassapi import shot  # noqa: E402
 from review_surfaces import web  # noqa: E402
-from tests.test_review_serve import free_start_port, http_request  # noqa: E402
+from tests.test_review_serve import free_start_port, http_request, stop_service  # noqa: E402
 
 NODE = shutil.which("node")
 
@@ -180,7 +180,7 @@ class Served(Folder):
         self.addCleanup(patch.stop)
         service = reviewserve.Service(self.vault, port=first, idle_seconds=idle_seconds)
         service.start()
-        self.addCleanup(service.stop)
+        self.addCleanup(stop_service, service)
         time.sleep(0.3)
         return service
 
@@ -316,7 +316,7 @@ class CodeWatch(Folder):
         code.write_text("one\n", encoding="utf-8")
         service = reviewserve.Service(self.vault, port=free_start_port(1), idle_seconds=None)
         service.start()
-        self.addCleanup(service.stop)
+        self.addCleanup(stop_service, service)
         baseline = reviewserve.read_code_signature([code])
         reads = self.count_calls(reviewserve, "read_code_signature")
         restarts = []
