@@ -41,11 +41,22 @@ transcripts (`test_name (module.Class) ... ok`) and pytest `-v`
 transcripts (`path.py::Class::test_name PASSED`, one line per
 parametrized case) are both understood; anything else - skipped, failed,
 errored, or simply absent - is a finding. A `verify --against-run` call that finds
-nothing wrong marks the checkpoint `landed`, which is what `open-ids`
-excludes: it prints the checkpointed ids of every task whose checkpoint is
-recorded, not `not_required`, and not yet landed - the mechanical
-definition of "no failures outside the open checkpoint set" that this
-plan's suite-green rule depends on everywhere else.
+nothing wrong marks the checkpoint `landed` when the repository's own
+checkout holds the verified state. `open-ids` leaves out landed checkpoints:
+it prints the checkpointed ids of every task whose checkpoint is recorded,
+not `not_required`, and not yet landed - the mechanical definition of "no
+failures outside the open checkpoint set" that the suite-green rule depends
+on.
+
+The verified tree is the one `--tree` names. Without `--tree` it is the
+linked worktree of the repository that the command runs in, if any, else the
+repository's own checkout (the files are read from that checkout either
+way). The checkpoint lands when the verified tree is the repository's own
+checkout, whatever its state, or is the top of another checkout whose HEAD
+is an ancestor of the own checkout's HEAD and which has no uncommitted or
+untracked files. A clean verify of any other tree, such as an unmerged
+worktree, exits 0 and leaves the record as it was; unless the checkpoint has
+already landed, it prints that the checkpoint stays open until the merge.
 
 A test skipped by design on the machine that produced the evidence (a
 POSIX-only test run on Windows) would otherwise keep its checkpoint unlanded.
@@ -83,7 +94,7 @@ the commit left unchanged, and `verify` classifies every recorded file.
 
 Vault root resolution goes through `vaultlib.find_vault_root`,
 which finds the vault by its `.compass/` directory. Never exits 2; a missing git
-binary, a detached or non-repository working tree, and a corrupt index all
+binary, a non-repository working tree, and a corrupt index all
 report a message on stderr and exit 1 rather than raising.
 """
 
@@ -323,6 +334,43 @@ def _sha256_text(text):
 
 def _iso_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _is_same_directory(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _find_cwd_worktree(repo_root):
+    """The linked worktree of `repo_root`'s repository that the command runs
+    in, or None when it runs in `repo_root` or outside that repository."""
+    here = _repo_containing(Path.cwd())
+    if here is None or _is_same_directory(here, repo_root):
+        return None
+    code, out, _ = _run_git(repo_root, ["worktree", "list", "--porcelain"])
+    listed = [line.removeprefix("worktree ").rstrip("\r") for line in out.split("\n") if line.startswith("worktree ")]
+    return here if code == 0 and any(_is_same_directory(here, tree) for tree in listed) else None
+
+
+def _is_held_by_checkout(repo_root, tree):
+    """True when `repo_root`'s checkout holds the state of `tree`: `tree` is
+    that checkout, or is the top of a checkout whose HEAD is an ancestor of
+    its HEAD and which has no uncommitted or untracked files."""
+    if _is_same_directory(tree, repo_root):
+        return True
+    top = _repo_containing(tree)
+    if top is None or not _is_same_directory(top, tree):
+        return False
+    code, head, _ = _run_git(tree, ["rev-parse", "--verify", "HEAD"])
+    if code != 0:
+        return False
+    code, _, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", head.strip(), "HEAD"])
+    if code != 0:
+        return False
+    code, changes, _ = _run_git(tree, ["status", "--porcelain", "--untracked-files=normal"])
+    return code == 0 and not changes.strip()
 
 
 # --------------------------------------------------------------------------
@@ -1265,11 +1313,18 @@ def _run_verify(args):
     _print_report(task, record, findings, list(accepted.values()))
 
     if ok and options["against_run"]:
-        if accepted:
-            record["accepted_skips"] = list(accepted.values())
-        record["landed"] = True
-        record["landed_at"] = _iso_now()
-        _write_record(path, record)
+        verified = tree_root if options["tree"] else _find_cwd_worktree(repo_root) or repo_root
+        if _is_held_by_checkout(repo_root, verified):
+            if accepted:
+                record["accepted_skips"] = list(accepted.values())
+            record["landed"] = True
+            record["landed_at"] = _iso_now()
+            _write_record(path, record)
+        elif not record.get("landed"):
+            sys.stdout.write(
+                f"  the checkpoint stays open until the merge: the HEAD of {_one_line(repo_root)} "
+                f"does not hold the state of {_one_line(verified)}\n"
+            )
 
     return 0 if ok else 1
 

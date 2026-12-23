@@ -48,7 +48,7 @@ Spawn builder agents to execute tasks. The main conversation orchestrates; it do
    ```bash
    git merge --no-ff <task-branch> -m "Merge TASK-NNN: <description>"
    ```
-   After each merge, spawn the `tester` agent on the merged state to catch cross-task integration issues, then run the mandatory post-merge `compass test-checkpoint verify TASK-NNN` against the merged branch for that task - the only check that sees what actually landed rather than what a worktree contained mid-build. Do not run tests yourself; the tester handles all test execution. If a merge conflicts, halt and present the list of remaining branches to the human - planner enforces file exclusivity so conflicts mean either a planner bug or a builder that wrote outside its `files:`.
+   After each merge, spawn the `tester` agent on the merged state to catch cross-task integration issues, then run the mandatory post-merge `compass test-checkpoint verify TASK-NNN --against-run <that tester's run file>` against the merged branch for that task - the only check that sees what actually landed rather than what a worktree contained mid-build. With `--against-run` it lands the checkpoint and takes the task's tests out of `open-ids`. Name each accepted skip again with `--accept-skip` and `--reason`. Do not run tests yourself; the tester handles all test execution. If a merge conflicts, halt and present the list of remaining branches to the human - planner enforces file exclusivity so conflicts mean either a planner bug or a builder that wrote outside its `files:`.
 
 7. **Phase pause.** When all tasks in a phase are done and the post-merge tester and post-merge verify both report passing, run 7a, then 7b, then 7d, then 7c in that order:
 

@@ -70,7 +70,7 @@ An import or collection error counts as red, but label it as such in the report 
 **Output:** [actual output]
 ```
 
-**3. Verify the checkpoint.** Run `compass test-checkpoint verify TASK-NNN --against-run <path to the run output from step 2>`. This confirms every pre-build test still exists unmodified and now passes. A `modified` or `not-passed` finding is reported, not fixed.
+**3. Verify the checkpoint.** Run `compass test-checkpoint verify TASK-NNN --against-run <path to the run output from step 2>`. This confirms every pre-build test still exists unmodified and now passes. When your invocation names a builder's worktree, add `--tree <that path>`: the command then checks that worktree's test files, and the checkpoint stays open until the branch is merged. A `modified` or `not-passed` finding is reported, not fixed.
 
 **4. Write tests for what only the implementation can reveal.** This mode owns a disjoint set of defect classes from pre-build - re-deriving pre-build's equivalence classes is the failure this station is written against. It owns exactly:
 
@@ -114,7 +114,7 @@ Pre-build | Post-build
 **Output:** [verbatim failing output; label an import/collection-only failure as such]
 
 ### Checkpoint Verification (post-build only)
-**Command:** `compass test-checkpoint verify TASK-NNN --against-run <evidence>`
+**Command:** `compass test-checkpoint verify TASK-NNN --against-run <evidence> [--tree <builder worktree>]`
 **Output:** [verbatim]
 
 ### Plan Defect (pre-build only, omit unless found)

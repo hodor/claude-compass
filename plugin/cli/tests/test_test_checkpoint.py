@@ -57,15 +57,16 @@ def git_init(repo_root):
     subprocess.run(["git", "init", "-q"], cwd=str(repo_root), check=True)
 
 
-def git_commit_all(repo_root, message):
-    subprocess.run(["git", "add", "-A"], cwd=str(repo_root), check=True)
+def run_git(repo_root, *args):
     subprocess.run(
-        [
-            "git", "-c", "user.email=test@example.com", "-c", "user.name=test",
-            "commit", "-q", "-m", message,
-        ],
+        ["git", "-c", "user.email=test@example.com", "-c", "user.name=test", *args],
         cwd=str(repo_root), check=True,
     )
+
+
+def git_commit_all(repo_root, message):
+    run_git(repo_root, "add", "-A")
+    run_git(repo_root, "commit", "-q", "-m", message)
     result = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo_root),
         capture_output=True, text=True, check=True,
@@ -210,30 +211,34 @@ class RecordTests(unittest.TestCase):
         )
 
 
+def make_nested(test_case, task="TASK-120"):
+    """A workspace repo that ignores `addons/`, with a repository at
+    `addons/toolkit` whose last commit adds `BASELINE_SRC` tests. Returns
+    `(workspace, nested, sha)`."""
+    workspace = make_repo_vault(test_case)
+    write_file(workspace, ".gitignore", ".compass/tmp/\naddons/\n")
+    git_commit_all(workspace, "ignore nested repos")
+    nested = workspace / "addons" / "toolkit"
+    nested.mkdir(parents=True)
+    git_init(nested)
+    write_file(nested, "README.md", "toolkit\n")
+    git_commit_all(nested, "initial")
+    write_file(nested, "tests/__init__.py", INIT_SRC)
+    write_file(nested, "tests/test_foo.py", BASELINE_SRC)
+    sha = git_commit_all(nested, f"test({task}): failing tests")
+    with_vault_env(test_case, workspace)
+    return workspace, nested, sha
+
+
 class NestedRepoTests(unittest.TestCase):
     """A workspace whose code lives in a nested repository the workspace's
     own repo ignores (`addons/toolkit/`): the checkpoint commit exists only
     in the nested repo."""
 
-    def make_nested(self, task="TASK-120"):
-        workspace = make_repo_vault(self)
-        write_file(workspace, ".gitignore", ".compass/tmp/\naddons/\n")
-        git_commit_all(workspace, "ignore nested repos")
-        nested = workspace / "addons" / "toolkit"
-        nested.mkdir(parents=True)
-        git_init(nested)
-        write_file(nested, "README.md", "toolkit\n")
-        git_commit_all(nested, "initial")
-        write_file(nested, "tests/__init__.py", INIT_SRC)
-        write_file(nested, "tests/test_foo.py", BASELINE_SRC)
-        sha = git_commit_all(nested, f"test({task}): failing tests")
-        with_vault_env(self, workspace)
-        return workspace, nested, sha
-
     def test_record_and_verify_against_a_commit_in_a_nested_repo(self):
         """Adversarial where the checkpoint commit lives only in the nested
         repo and the workspace repo is asked for it - 'commit not found'."""
-        workspace, nested, sha = self.make_nested()
+        workspace, nested, sha = make_nested(self)
         code, out, err = run_cli(["record", "TASK-120", "addons/toolkit/tests/test_foo.py", "--commit", sha])
         self.assertEqual(code, 0, out + err)
         record = json.loads(checkpoint_path(workspace, "TASK-120").read_text(encoding="utf-8"))
@@ -247,7 +252,7 @@ class NestedRepoTests(unittest.TestCase):
     def test_verify_catches_a_modification_in_the_nested_repo(self):
         """Adversarial where verify reads the workspace tree instead of the
         nested one and reports the edited file as missing or unchanged."""
-        workspace, nested, sha = self.make_nested("TASK-121")
+        workspace, nested, sha = make_nested(self, "TASK-121")
         run_cli(["record", "TASK-121", "addons/toolkit/tests/test_foo.py", "--commit", sha])
         write_file(nested, "tests/test_foo.py", BASELINE_SRC.replace("assertEqual(CONST, 1)", "assertEqual(CONST, CONST)"))
         code, out, err = run_cli(["verify", "TASK-121"])
@@ -256,14 +261,14 @@ class NestedRepoTests(unittest.TestCase):
         self.assertIn("tests/test_foo.py", out)
 
     def test_absolute_file_path_in_a_nested_repo_is_accepted(self):
-        workspace, nested, sha = self.make_nested("TASK-122")
+        workspace, nested, sha = make_nested(self, "TASK-122")
         code, out, err = run_cli(["record", "TASK-122", str(nested / "tests" / "test_foo.py"), "--commit", sha])
         self.assertEqual(code, 0, out + err)
 
     def test_file_path_relative_to_the_cwd_inside_the_nested_repo(self):
         """Adversarial where a builder working inside the nested repo passes
         a cwd-relative path and it is resolved against the workspace."""
-        workspace, nested, sha = self.make_nested("TASK-125")
+        workspace, nested, sha = make_nested(self, "TASK-125")
         cwd = os.getcwd()
         os.chdir(nested)
         self.addCleanup(os.chdir, cwd)
@@ -275,7 +280,7 @@ class NestedRepoTests(unittest.TestCase):
     def test_files_spanning_two_repos_are_refused(self):
         """Adversarial where one checkpoint mixes repos, so one of its files
         can never be re-read at the recorded commit."""
-        workspace, nested, sha = self.make_nested("TASK-123")
+        workspace, nested, sha = make_nested(self, "TASK-123")
         write_file(workspace, "tests/test_top.py", BASELINE_SRC)
         git_commit_all(workspace, "top-level test")
         code, out, err = run_cli(["record", "TASK-123", "addons/toolkit/tests/test_foo.py",
@@ -806,6 +811,136 @@ class ClassificationTests(unittest.TestCase):
         self.assertTrue(err.strip())
 
 
+PASSING_RUN = (
+    "test_a (tests.test_foo.FooTests) ... ok\n"
+    "test_b (tests.test_foo.FooTests) ... ok\n"
+)
+
+
+def add_builder_worktree(repo_root, *extra):
+    """A linked worktree of `repo_root` where a builder works, on branch
+    `builder` unless `extra` says otherwise."""
+    tree = repo_root / ".claude" / "worktrees" / "agent-1"
+    run_git(repo_root, "worktree", "add", "-q", *(extra or ("-b", "builder")), str(tree))
+    return tree
+
+
+def chdir_for_test(test_case, directory):
+    test_case.addCleanup(os.chdir, os.getcwd())
+    os.chdir(directory)
+
+
+class LandingTreeTests(unittest.TestCase):
+    """A clean `verify --against-run` lands a checkpoint only when the
+    repository's own checkout holds the state that was verified."""
+
+    TASK = "TASK-400"
+
+    def setUp(self):
+        self.repo_root, _ = build_checkpoint(self, self.TASK)
+        self.evidence = write_file(self.repo_root, "evidence.txt", PASSING_RUN)
+
+    def verify(self, tree=None):
+        extra = ["--tree", str(tree)] if tree else []
+        code, out, err = run_cli(
+            ["verify", self.TASK, "--against-run", str(self.evidence), *extra]
+        )
+        self.assertEqual(code, 0, out + err)
+        return out
+
+    def read_landed(self):
+        path = checkpoint_path(self.repo_root, self.TASK)
+        return json.loads(path.read_text(encoding="utf-8"))["landed"]
+
+    def assert_stays_open(self, out):
+        self.assertFalse(self.read_landed(), out)
+        notes = [line for line in out.splitlines() if "stays open until the merge" in line]
+        self.assertEqual(len(notes), 1, out)
+        self.assertIn("test_a", run_cli(["open-ids"])[1])
+
+    def commit_in_worktree(self):
+        tree = add_builder_worktree(self.repo_root)
+        write_file(tree, "impl.py", "VALUE = 1\n")
+        git_commit_all(tree, "implement")
+        return tree
+
+    def test_verify_on_an_unmerged_worktree_leaves_the_checkpoint_open(self):
+        self.assert_stays_open(self.verify(tree=self.commit_in_worktree()))
+
+    def test_verify_on_a_worktree_lands_once_its_branch_is_merged(self):
+        tree = self.commit_in_worktree()
+        self.verify(tree=tree)
+        self.assertFalse(self.read_landed())
+        run_git(self.repo_root, "merge", "-q", "--no-ff", "builder", "-m", "merge")
+        out = self.verify(tree=tree)
+        self.assertTrue(self.read_landed(), out)
+        self.assertNotIn("stays open", out)
+
+    def test_tree_naming_the_main_checkout_lands(self):
+        out = self.verify(tree=self.repo_root)
+        self.assertTrue(self.read_landed(), out)
+
+    def test_uncommitted_work_in_a_worktree_leaves_the_checkpoint_open(self):
+        tree = add_builder_worktree(self.repo_root)
+        write_file(tree, "impl.py", "VALUE = 1\n")
+        self.assert_stays_open(self.verify(tree=tree))
+
+    def test_a_clean_detached_worktree_at_a_contained_commit_lands(self):
+        tree = add_builder_worktree(self.repo_root, "--detach")
+        out = self.verify(tree=tree)
+        self.assertTrue(self.read_landed(), out)
+
+    def test_a_detached_worktree_with_its_own_commit_leaves_the_checkpoint_open(self):
+        tree = add_builder_worktree(self.repo_root, "--detach")
+        write_file(tree, "impl.py", "VALUE = 1\n")
+        git_commit_all(tree, "implement")
+        self.assert_stays_open(self.verify(tree=tree))
+
+    def test_a_copy_of_the_files_outside_any_checkout_leaves_the_checkpoint_open(self):
+        copy = self.repo_root / "copy"
+        write_file(copy, "tests/__init__.py", INIT_SRC)
+        write_file(copy, "tests/test_foo.py", BASELINE_SRC)
+        self.assert_stays_open(self.verify(tree=copy))
+
+    def test_a_run_from_inside_an_unmerged_worktree_leaves_the_checkpoint_open(self):
+        chdir_for_test(self, self.commit_in_worktree())
+        self.assert_stays_open(self.verify())
+
+    def test_an_unmerged_verify_leaves_a_landed_checkpoint_landed(self):
+        self.verify()
+        out = self.verify(tree=self.commit_in_worktree())
+        self.assertTrue(self.read_landed(), out)
+        self.assertNotIn("stays open", out)
+
+
+class NestedLandingTreeTests(unittest.TestCase):
+    """Landing is judged against the nested repository that holds the
+    checkpointed files."""
+
+    def setUp(self):
+        self.workspace, self.nested, sha = make_nested(self, "TASK-401")
+        code, out, err = run_cli(
+            ["record", "TASK-401", "addons/toolkit/tests/test_foo.py", "--commit", sha]
+        )
+        self.assertEqual(code, 0, out + err)
+        self.evidence = write_file(self.workspace, "evidence.txt", PASSING_RUN)
+
+    def verify_and_read_landed(self, tree):
+        code, out, err = run_cli(
+            ["verify", "TASK-401", "--against-run", str(self.evidence), "--tree", str(tree)]
+        )
+        self.assertEqual(code, 0, out + err)
+        path = checkpoint_path(self.workspace, "TASK-401")
+        return json.loads(path.read_text(encoding="utf-8"))["landed"]
+
+    def test_only_the_nested_checkout_itself_lands_before_the_merge(self):
+        tree = add_builder_worktree(self.nested)
+        write_file(tree, "impl.py", "VALUE = 1\n")
+        git_commit_all(tree, "implement")
+        self.assertFalse(self.verify_and_read_landed(tree))
+        self.assertTrue(self.verify_and_read_landed(self.nested))
+
+
 class OpenIdsTests(unittest.TestCase):
     def test_open_ids_prints_only_unlanded_tasks(self):
         """Adversarial where `open-ids` keeps listing a task's tests after
@@ -886,11 +1021,15 @@ def pytest_evidence(*rows):
     return "\n".join(lines) + "\n"
 
 
+def build_cycle_log_path(repo_root, task):
+    return repo_root / ".compass" / "tmp" / "test-checkpoints" / f"{task}.cycles.jsonl"
+
+
 def cycle_log(repo_root, task):
-    path = repo_root / ".compass" / "tmp" / "test-checkpoints" / f"{task}.cycles.jsonl"
+    path = build_cycle_log_path(repo_root, task)
     if not path.is_file():
         return []
-    return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [line for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 class CycleTests(unittest.TestCase):
