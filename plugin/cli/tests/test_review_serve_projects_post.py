@@ -539,3 +539,80 @@ def test_a_write_of_the_port_record_keeps_every_other_entry_as_python_reads_it(w
         assert after.pop(str(project.vault.resolve()), None) == project.port
         assert json.dumps(after, sort_keys=True) == json.dumps(entries, sort_keys=True)
     assert list(world.home.glob("*.unreadable")) == []
+
+
+# -- connections the service ends ---------------------------------------------
+
+def make_ping(port, method="GET"):
+    return make_request(port, method, "/ping", [("Host", f"127.0.0.1:{port}")])
+
+
+def is_closed(sock, seconds=0.5):
+    """Whether the service closed `sock`, on which no answer is unread."""
+    sock.settimeout(seconds)
+    try:
+        return sock.recv(65536) == b""
+    except TimeoutError:
+        return False
+    except ConnectionError:
+        return True
+
+
+def test_a_release_that_leaves_projects_answers_503_to_a_request_not_yet_whole(world):
+    """Adversarial where: a release that is not the last drops a half-read
+    request with no answer, sends a body to a `HEAD`, answers an idle
+    connection, or ends a request of a project that stays."""
+    kept, released = world.serve(2)
+    ports = {"half": released.port, "head": released.port, "idle": released.port, "other": kept.port}
+    socks = {name: socket.create_connection(("127.0.0.1", port), timeout=10) for name, port in ports.items()}
+    try:
+        socks["half"].sendall(make_ping(released.port)[:-4])
+        socks["head"].sendall(make_ping(released.port, "HEAD")[:-4])
+        socks["other"].sendall(make_ping(kept.port)[:-4])
+        time.sleep(0.3)
+        assert world.stop(released) == 200
+        half = read_until_closed(socks["half"], seconds=5)
+        head = read_until_closed(socks["head"], seconds=5)
+        assert is_closed(socks["idle"], 5), "an idle connection of the released project stayed open"
+        socks["other"].sendall(make_ping(kept.port)[-4:])
+        other = read_until_closed(socks["other"], b'"compass-review"', seconds=5)
+    finally:
+        for sock in socks.values():
+            sock.close()
+    assert half.startswith(b"HTTP/1.1 503 ") and half.endswith(b"\r\n\r\nthe project was released"), half
+    assert head.startswith(b"HTTP/1.1 503 ") and head.endswith(b"\r\n\r\n"), head
+    assert other.startswith(b"HTTP/1.1 200 "), other
+    assert kept.answers()
+
+
+def test_a_connection_is_closed_30_s_into_a_request_that_is_not_whole(world):
+    """Adversarial where: a connection that sends nothing, part of a request, or
+    part of a second one is held for ever, is closed early, or an answered
+    connection that sends nothing more is closed with them."""
+    project = world.start(world.project())
+    port, main = project.port, world.read_record()["port"]
+    rows = {"silent": port, "silent on the main port": main, "part of a request": port,
+            "part of a second request": port, "idle after an answer": port}
+    socks = {}
+    try:
+        began = time.monotonic()
+        for name, to in rows.items():
+            socks[name] = socket.create_connection(("127.0.0.1", to), timeout=10)
+        socks["part of a request"].sendall(make_ping(port)[:-4])
+        for name in ("part of a second request", "idle after an answer"):
+            socks[name].sendall(make_ping(port))
+            assert b"compass-review" in read_until_closed(socks[name], b'"compass-review"'), name
+        socks["part of a second request"].sendall(make_ping(port)[:-4])
+
+        time.sleep(max(0, began + 26 - time.monotonic()))
+        early = [name for name, sock in socks.items() if is_closed(sock, 0.1)]
+        assert early == [], "closed before the time"
+        time.sleep(max(0, began + 34 - time.monotonic()))
+        closed = [name for name, sock in socks.items() if is_closed(sock, 0.1)]
+        assert closed == [name for name in rows if name != "idle after an answer"]
+        socks["idle after an answer"].sendall(make_ping(port))
+        again = read_until_closed(socks["idle after an answer"], b'"compass-review"', seconds=5)
+        assert again.startswith(b"HTTP/1.1 200 "), again
+    finally:
+        for sock in socks.values():
+            sock.close()
