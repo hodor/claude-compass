@@ -1,15 +1,19 @@
 //! The HTTP server: one loop on `mio` for every socket, which sleeps until a
-//! socket or a timer has something for it. `start_lister` gives a project's
-//! waiting list a thread of its own, so that a long reading of one project
-//! holds up nothing else.
+//! socket, a thread or a timer has something for it. The main port takes
+//! `/attach`, and each attached project is served on a port of its own, with a
+//! secret of its own. `/stop` on a project's port releases that project. Once a
+//! proved attach has arrived, the process ends as soon as it serves no project
+//! and no attach waits. An attach runs on a thread of its own, so that a long
+//! wait of one project holds up nothing else.
 
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr};
+use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,20 +21,52 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::http::{Parsed, Request, parse_request, write_response};
+use crate::project::{Attached, Attacher, Outcome, Table, open_listener};
+use crate::proof::{self, Challenges};
+use crate::pyvalue::{self, Value};
+use crate::records;
 use crate::waiting::Project;
 
-const LISTENER: Token = Token(0);
+/// The token of the main port's listener.
+const MAIN: Token = Token(0);
+/// The token by which a thread wakes the loop.
+const WAKE: Token = Token(1);
 /// Reads and requests one connection is served before the others get a turn.
 const TURN: u32 = 32;
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+/// How long an ending process waits for its answers to be read.
+const END_WAIT: Duration = Duration::from_secs(1);
+/// The longest a connection may take to send a whole request.
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+/// The largest body of a `/stop` and of an `/attach`.
+const STOP_BODY: usize = 4096;
+const ATTACH_BODY: usize = 64 * 1024;
 
 pub struct Options {
+    /// The Compass home.
     pub home: PathBuf,
+    /// The main port.
     pub port: u16,
+    /// The first port a project can be given.
+    pub first_port: u16,
+    pub stamp: crate::Stamp,
+}
+
+struct Listener {
+    port: u16,
+    socket: TcpListener,
+}
+
+/// An attached project, as the loop knows it.
+struct Served {
+    key: OsString,
+    secret: String,
 }
 
 struct Connection {
     stream: TcpStream,
+    /// The port that accepted it.
+    port: u16,
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
@@ -38,7 +74,85 @@ struct Connection {
     /// The request was refused unread: the rest of it is read and dropped, so
     /// that closing does not reset the connection before the answer arrives.
     refused: bool,
+    /// A thread is making the answer, and no further request is read.
+    waiting: bool,
+    /// When the connection is closed for a request that is not yet whole.
+    due: Option<Instant>,
     interest: Interest,
+}
+
+impl Connection {
+    fn has_unsent(&self) -> bool {
+        self.sent < self.output.len()
+    }
+
+    /// Answers `status` to the request that is not to be read, and closes the
+    /// connection once the client has sent the rest of it.
+    fn refuse(&mut self, status: u16, reason: &str) {
+        let reason = if self.input.starts_with(b"HEAD ") { "" } else { reason };
+        write_response(&mut self.output, status, "text/plain", reason.as_bytes(), false);
+        self.input = Vec::new();
+        self.close_after = true;
+        self.refused = true;
+        self.due = Some(Instant::now() + REQUEST_WAIT);
+    }
+
+    /// Takes into `input` the first bytes the socket holds unread.
+    fn read_arrived(&mut self) {
+        let mut chunk = [0u8; 4096];
+        if let Ok(read) = self.stream.read(&mut chunk) {
+            self.input.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+struct Answer {
+    status: u16,
+    kind: &'static str,
+    body: String,
+    /// The project of the port is released once the answer is made.
+    release: bool,
+}
+
+impl Answer {
+    fn refusal(status: u16) -> Self {
+        Self { status, kind: "text/plain", body: String::new(), release: false }
+    }
+
+    fn json(body: String) -> Self {
+        Self { status: 200, kind: "application/json", body, release: false }
+    }
+}
+
+/// `text`, a name or a value of a query, decoded as Python's `parse_qs` does.
+fn decode_query(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let digit = |at: usize| bytes.get(at).and_then(|&byte| char::from(byte).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], digit(at + 1), digit(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 2;
+            }
+            (b'+', ..) => out.push(b' '),
+            (byte, ..) => out.push(byte),
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Whether `word` is 16 to 128 ASCII letters and digits, the form of a nonce
+/// and of a challenge.
+fn is_word_of_a_call(word: &[u8]) -> bool {
+    (16..=128).contains(&word.len()) && word.iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// Whether `name` is one of the two names of `port`, after `scheme`.
+fn names_port(name: &str, scheme: &str, port: u16) -> bool {
+    ["127.0.0.1", "localhost"].iter().any(|host| name.eq_ignore_ascii_case(&format!("{scheme}{host}:{port}")))
 }
 
 /// Starts the thread that builds the waiting list of the project at `vault`:
@@ -61,22 +175,64 @@ fn start_lister(vault: PathBuf, replies: Sender<(Token, String)>, waker: Arc<Wak
 
 struct Server {
     poll: Poll,
-    listener: TcpListener,
-    /// The values of `Host` that name this port.
-    hosts: [String; 2],
+    listeners: HashMap<Token, Listener>,
+    /// The attached projects by their ports.
+    projects: HashMap<u16, Served>,
     connections: HashMap<Token, Connection>,
     next_token: usize,
-    /// When to accept again after the system refused a connection.
-    accept_at: Option<Instant>,
+    /// The listeners the system refused a connection, and when to accept again.
+    retry: Vec<Token>,
+    retry_at: Option<Instant>,
+    main_port: u16,
+    /// The machine secret, which opens `/attach`.
+    secret: String,
+    challenges: Challenges,
+    table: Table,
+    jobs: Sender<(Token, String)>,
+    outcomes: Receiver<(Token, String, Outcome)>,
+    /// The attaches not yet answered.
+    attaching: usize,
+    /// Whether a proved attach arrived, from which on a process with no project
+    /// ends.
+    used: bool,
+    /// Set once the process is ending: the time by which the loop ends.
+    end_by: Option<Instant>,
 }
 
 impl Server {
-    fn accept(&mut self) {
+    fn token(&mut self) -> Token {
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        token
+    }
+
+    fn listen(&mut self, token: Token, port: u16, socket: std::net::TcpListener) -> io::Result<()> {
+        let mut socket = TcpListener::from_std(socket);
+        self.poll.registry().register(&mut socket, token, Interest::READABLE)?;
+        self.listeners.insert(token, Listener { port, socket });
+        Ok(())
+    }
+
+    fn unlisten(&mut self, port: u16) {
+        let registry = self.poll.registry();
+        self.listeners.retain(|_, listener| {
+            let keep = listener.port != port;
+            if !keep {
+                let _ = registry.deregister(&mut listener.socket);
+            }
+            keep
+        });
+    }
+
+    fn accept(&mut self, from: Token) {
         loop {
-            match self.listener.accept() {
+            let Some(listener) = self.listeners.get(&from) else {
+                return;
+            };
+            let port = listener.port;
+            match listener.socket.accept() {
                 Ok((mut stream, _)) => {
-                    let token = Token(self.next_token);
-                    self.next_token += 1;
+                    let token = self.token();
                     let _ = stream.set_nodelay(true);
                     if let Err(error) = self.poll.registry().register(&mut stream, token, Interest::READABLE) {
                         eprintln!("compass-review-service: register: {error}");
@@ -84,11 +240,14 @@ impl Server {
                     }
                     let connection = Connection {
                         stream,
+                        port,
                         input: Vec::new(),
                         output: Vec::new(),
                         sent: 0,
                         close_after: false,
                         refused: false,
+                        waiting: false,
+                        due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
                     };
                     self.connections.insert(token, connection);
@@ -101,7 +260,8 @@ impl Server {
                     ) => {}
                 Err(error) => {
                     eprintln!("compass-review-service: accept: {error}");
-                    self.accept_at = Some(Instant::now() + ACCEPT_RETRY);
+                    self.retry.push(from);
+                    self.retry_at = Some(Instant::now() + ACCEPT_RETRY);
                     return;
                 }
             }
@@ -111,6 +271,30 @@ impl Server {
     fn close(&mut self, token: Token) {
         if let Some(mut connection) = self.connections.remove(&token) {
             let _ = self.poll.registry().deregister(&mut connection.stream);
+        }
+    }
+
+    /// Ends the connections that `ends` picks: one with an answer on its way
+    /// closes once it is sent, one with a request that is not yet whole is told
+    /// `reason`, and an idle one closes at once.
+    fn retire(&mut self, ends: impl Fn(&Connection) -> bool, reason: &str) {
+        let picked: Vec<Token> =
+            self.connections.iter().filter(|(_, connection)| ends(connection)).map(|(&token, _)| token).collect();
+        for token in picked {
+            let Some(connection) = self.connections.get_mut(&token) else {
+                continue;
+            };
+            if connection.has_unsent() || connection.refused {
+                connection.close_after = true;
+                continue;
+            }
+            connection.read_arrived();
+            if connection.input.is_empty() {
+                self.close(token);
+            } else {
+                connection.refuse(503, reason);
+                self.drive(token);
+            }
         }
     }
 
@@ -138,7 +322,7 @@ impl Server {
             let Some(connection) = self.connections.get_mut(&token) else {
                 return;
             };
-            while connection.sent < connection.output.len() {
+            while connection.has_unsent() {
                 match connection.stream.write(&connection.output[connection.sent..]) {
                     Ok(0) => return self.close(token),
                     Ok(n) => connection.sent += n,
@@ -147,11 +331,14 @@ impl Server {
                     Err(_) => return self.close(token),
                 }
             }
-            if connection.sent < connection.output.len() {
+            if connection.has_unsent() {
                 return self.watch_socket(token, Interest::WRITABLE, false);
             }
             connection.output = Vec::new();
             connection.sent = 0;
+            if connection.waiting {
+                return self.watch_socket(token, Interest::READABLE, false);
+            }
             if connection.close_after {
                 if !connection.refused {
                     return self.close(token);
@@ -159,17 +346,19 @@ impl Server {
                 let _ = connection.stream.shutdown(Shutdown::Write);
             } else {
                 match parse_request(&connection.input) {
-                    Parsed::Incomplete => {}
+                    Parsed::Incomplete => {
+                        if !connection.input.is_empty() {
+                            connection.due.get_or_insert_with(|| Instant::now() + REQUEST_WAIT);
+                        }
+                    }
                     Parsed::Invalid(status) => {
-                        write_response(&mut connection.output, status, "text/plain", b"", false);
-                        connection.input = Vec::new();
-                        connection.close_after = true;
-                        connection.refused = true;
+                        connection.refuse(status, "");
                         continue;
                     }
                     Parsed::Complete(request, used) => {
                         connection.input.drain(..used);
-                        self.handle(token, request);
+                        connection.due = None;
+                        self.handle(token, &request);
                         continue;
                     }
                 }
@@ -191,54 +380,266 @@ impl Server {
         self.watch_socket(token, Interest::READABLE | Interest::WRITABLE, true);
     }
 
-    fn handle(&mut self, token: Token, request: Request) {
+    fn handle(&mut self, token: Token, request: &Request) {
         let Some(connection) = self.connections.get_mut(&token) else {
             return;
         };
-        let keep = request.keep_alive;
-        connection.close_after = !keep;
-        let out = &mut connection.output;
-        if !matches!(request.hosts.as_slice(), [host] if self.hosts.contains(host)) {
-            return write_response(out, 403, "text/plain", b"", keep);
+        let port = connection.port;
+        connection.close_after = !request.keep_alive;
+        let Some(answer) = self.route(token, port, request) else {
+            return;
+        };
+        if let Some(connection) = self.connections.get_mut(&token) {
+            let keep = request.keep_alive && !answer.release;
+            connection.close_after = !keep;
+            write_response(&mut connection.output, answer.status, answer.kind, answer.body.as_bytes(), keep);
         }
-        match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/ping") => {
-                write_response(out, 200, "application/json", br#"{"service": "compass-review"}"#, keep);
+        if answer.release {
+            self.release(port);
+        }
+    }
+
+    /// The answer to `request` on `port`, None when a thread makes it.
+    fn route(&mut self, token: Token, port: u16, request: &Request) -> Option<Answer> {
+        if !matches!(request.hosts.as_slice(), [host] if names_port(host, "", port)) {
+            return Some(Answer::refusal(403));
+        }
+        let main = port == self.main_port;
+        let secret = match self.projects.get(&port) {
+            _ if main => self.secret.clone(),
+            Some(project) => project.secret.clone(),
+            None => return Some(Answer::refusal(404)),
+        };
+        Some(match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/ping") => self.ping(port, &secret, &request.query),
+            ("POST", "/attach") if main => return self.attach(token, request),
+            ("POST", "/stop") if !main => self.stop(port, &secret, request),
+            (_, "/ping") => Answer::refusal(405),
+            (_, "/attach") if main => Answer::refusal(405),
+            (_, "/stop") if !main => Answer::refusal(405),
+            _ => Answer::refusal(404),
+        })
+    }
+
+    /// `/ping`, in the bytes `reviewpost.py` searches: with a nonce, the proof
+    /// of the port's secret and a one-time challenge.
+    fn ping(&self, port: u16, secret: &str, query: &str) -> Answer {
+        let nonces: Vec<Vec<u8>> = query
+            .split('&')
+            .filter(|field| !field.is_empty())
+            .map(|field| field.split_once('=').unwrap_or((field, "")))
+            .filter(|(name, _)| decode_query(name) == b"nonce")
+            .map(|(_, value)| decode_query(value))
+            .collect();
+        let service = r#"{"service": "compass-review""#;
+        let nonce = match nonces.as_slice() {
+            [] => return Answer::json(format!("{service}}}")),
+            [nonce] if is_word_of_a_call(nonce) => String::from_utf8_lossy(nonce),
+            _ => return Answer::refusal(400),
+        };
+        let Ok(challenge) = self.challenges.issue(port) else {
+            return Answer::refusal(500);
+        };
+        let proof = proof::ping_proof(secret, &nonce);
+        Answer::json(format!(r#"{service}, "proof": "{proof}", "challenge": "{challenge}"}}"#))
+    }
+
+    /// Whether the headers of `request` prove that a holder of `secret` sent
+    /// this `POST /<name>` to `port` from the port's own origin; its challenge is
+    /// spent.
+    fn is_proved(&mut self, port: u16, secret: &str, name: &str, request: &Request) -> bool {
+        let own = matches!(request.origins.as_slice(), [origin] if names_port(origin, "http://", port));
+        let (Some(challenge), Some(given)) = (&request.challenge, &request.proof) else {
+            return false;
+        };
+        own && is_word_of_a_call(challenge.as_bytes())
+            && proof::same(given.as_bytes(), proof::call_proof(secret, name, port, challenge, &request.body).as_bytes())
+            && self.challenges.spend(port, challenge)
+    }
+
+    /// Hands `{"vault"}` to the attaching thread.
+    fn attach(&mut self, token: Token, request: &Request) -> Option<Answer> {
+        let secret = self.secret.clone();
+        if request.body.len() > ATTACH_BODY || !self.is_proved(self.main_port, &secret, "attach", request) {
+            return Some(Answer::refusal(403));
+        }
+        self.used = true;
+        let body = std::str::from_utf8(&request.body).ok().and_then(pyvalue::loads);
+        let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
+            return Some(Answer::refusal(400));
+        };
+        if self.jobs.send((token, vault.to_string())).is_err() {
+            return Some(Answer::refusal(500));
+        }
+        self.attaching += 1;
+        if let Some(connection) = self.connections.get_mut(&token) {
+            connection.waiting = true;
+        }
+        None
+    }
+
+    fn stop(&mut self, port: u16, secret: &str, request: &Request) -> Answer {
+        if request.body.len() > STOP_BODY || !self.is_proved(port, secret, "stop", request) {
+            return Answer::refusal(403);
+        }
+        let body = std::str::from_utf8(&request.body).ok().and_then(pyvalue::loads);
+        if !matches!(body, Some(Value::Dict(_))) {
+            return Answer::refusal(400);
+        }
+        Answer { release: true, ..Answer::json(r#"{"stopping": true}"#.to_string()) }
+    }
+
+    /// Ends the project of `port`: its listener and its connections.
+    fn release(&mut self, port: u16) {
+        let Some(project) = self.projects.remove(&port) else {
+            return;
+        };
+        self.table.lock().remove(&project.key);
+        // The connections the listener still holds are taken, so that their
+        // requests are answered.
+        let queued: Vec<Token> =
+            self.listeners.iter().filter(|(_, listener)| listener.port == port).map(|(&token, _)| token).collect();
+        for token in queued {
+            self.accept(token);
+        }
+        self.unlisten(port);
+        self.retire(|connection| connection.port == port, "the project was released");
+    }
+
+    /// Serves a project that was just attached, and returns the status of the
+    /// attach.
+    fn serve(&mut self, attached: Attached) -> u16 {
+        let Attached { key, port, secret, listener } = attached;
+        let token = self.token();
+        if let Err(error) = self.listen(token, port, listener) {
+            eprintln!("compass-review-service: register: {error}");
+            self.table.lock().remove(&key);
+            return 500;
+        }
+        self.projects.insert(port, Served { key, secret });
+        200
+    }
+
+    /// Answers the attaches that the thread has done.
+    fn take_outcomes(&mut self) {
+        while let Ok((token, vault, outcome)) = self.outcomes.try_recv() {
+            let status = match outcome {
+                Outcome::Attached(attached) => self.serve(attached),
+                Outcome::Known(key) if self.table.lock().contains_key(&key) => 200,
+                // A `/stop` released the project meanwhile, so it is attached anew.
+                Outcome::Known(_) if self.jobs.send((token, vault)).is_ok() => continue,
+                Outcome::Known(_) => 500,
+                Outcome::Refused(status) => status,
+            };
+            self.attaching -= 1;
+            if let Some(connection) = self.connections.get_mut(&token) {
+                connection.waiting = false;
+                let keep = !connection.close_after;
+                let (kind, body): (_, &[u8]) = match status {
+                    200 => ("application/json", br#"{"attached": true}"#),
+                    _ => ("text/plain", b""),
+                };
+                write_response(&mut connection.output, status, kind, body, keep);
+                self.drive(token);
             }
-            (_, "/ping") => write_response(out, 405, "text/plain", b"", keep),
-            _ => write_response(out, 404, "text/plain", b"", keep),
         }
     }
 
     /// Does what is due, and returns how long the loop may sleep: forever when
     /// nothing is pending.
     fn run_due(&mut self) -> Option<Duration> {
-        if self.accept_at.is_some_and(|at| at <= Instant::now()) {
-            self.accept_at = None;
-            self.accept();
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|at| at <= now) {
+            self.retry_at = None;
+            for token in std::mem::take(&mut self.retry) {
+                self.accept(token);
+            }
         }
-        self.accept_at.map(|at| at.saturating_duration_since(Instant::now()))
+        if self.end_by.is_none() && self.used && self.projects.is_empty() && self.attaching == 0 {
+            self.end_by = Some(now + END_WAIT);
+            // The connections the main port still holds are taken, so that their
+            // requests are answered.
+            self.accept(MAIN);
+            self.unlisten(self.main_port);
+            self.retire(|_| true, "the service is ending");
+        }
+        let late: Vec<Token> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| connection.due.is_some_and(|due| due <= now))
+            .map(|(&token, _)| token)
+            .collect();
+        for token in late {
+            self.close(token);
+        }
+        let dues = self.connections.values().filter_map(|connection| connection.due);
+        let due = dues.chain(self.retry_at).chain(self.end_by).min();
+        due.map(|at| at.saturating_duration_since(now))
+    }
+
+    fn has_ended(&self) -> bool {
+        self.end_by.is_some_and(|by| self.connections.is_empty() || by <= Instant::now())
     }
 }
 
-/// Serves until the process is ended; returns only on a failure.
+/// The channel of the vaults to attach, and the channel of their outcomes.
+type Attaching = (Sender<(Token, String)>, Receiver<(Token, String, Outcome)>);
+
+/// Starts the thread that attaches each vault sent to it: the outcome comes back
+/// with its token and vault, and `waker` wakes the loop.
+fn start_attacher(attacher: Attacher, waker: Waker) -> io::Result<Attaching> {
+    let (jobs, queue) = channel::<(Token, String)>();
+    let (replies, outcomes) = channel();
+    thread::Builder::new().name("attach".into()).stack_size(512 * 1024).spawn(move || {
+        for (token, vault) in queue {
+            let outcome = attacher.attach(&vault);
+            if replies.send((token, vault, outcome)).is_err() {
+                return;
+            }
+            let _ = waker.wake();
+        }
+    })?;
+    Ok((jobs, outcomes))
+}
+
+/// Serves until a proved attach has arrived and neither a project nor an attach
+/// is left, or the process is ended.
 pub fn run(options: Options) -> io::Result<()> {
-    env::set_current_dir(&options.home)?;
+    let home = std::path::absolute(&options.home)?;
+    env::set_current_dir(&home)?;
     let poll = Poll::new()?;
-    let mut listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, options.port)))?;
-    poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
+    let waker = Waker::new(poll.registry(), WAKE)?;
+    let socket = open_listener(options.port)?;
+    let table = Table::default();
+    let attacher = Attacher { home: home.clone(), first_port: options.first_port, table: table.clone() };
+    let (jobs, outcomes) = start_attacher(attacher, waker)?;
     let mut server = Server {
         poll,
-        listener,
-        hosts: [format!("127.0.0.1:{}", options.port), format!("localhost:{}", options.port)],
+        listeners: HashMap::new(),
+        projects: HashMap::new(),
         connections: HashMap::new(),
-        next_token: LISTENER.0 + 1,
-        accept_at: None,
+        next_token: WAKE.0 + 1,
+        retry: Vec::new(),
+        retry_at: None,
+        main_port: options.port,
+        secret: proof::new_secret()?,
+        challenges: Challenges::new()?,
+        table,
+        jobs,
+        outcomes,
+        attaching: 0,
+        used: false,
+        end_by: None,
     };
+    server.listen(MAIN, options.port, socket)?;
+    records::write_machine_record(&home, options.port, &server.secret, &options.stamp)?;
 
     let mut events = Events::with_capacity(128);
     loop {
         let timeout = server.run_due();
+        if server.has_ended() {
+            return Ok(());
+        }
         if let Err(error) = server.poll.poll(&mut events, timeout) {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -247,7 +648,8 @@ pub fn run(options: Options) -> io::Result<()> {
         }
         for event in events.iter() {
             match event.token() {
-                LISTENER => server.accept(),
+                WAKE => server.take_outcomes(),
+                token if server.listeners.contains_key(&token) => server.accept(token),
                 token => server.drive(token),
             }
         }

@@ -1,7 +1,9 @@
 //! `compass-review-service`, the review service of Compass.
 //!
 //! `serve --home <folder> --port <n>` answers HTTP on the loopback port `n`,
-//! with `<folder>`, the Compass home, as its working folder.
+//! the main port, with `<folder>`, the Compass home, as its working folder, and
+//! serves each project attached to it on a port of that project's own, given
+//! from `COMPASS_REVIEW_PORT` on.
 //! `parity waiting <vault>` prints the reviews of one `.compass` folder that
 //! wait on the human, as `[{"id", "title"}]`. `parity open <vault>` prints the
 //! reviews of it that are not over, with the time age ends each, as
@@ -11,38 +13,68 @@
 mod alnum;
 mod entities;
 mod http;
+mod project;
+mod proof;
 mod pypath;
 mod pytext;
 mod pyvalue;
+mod records;
 mod server;
 mod waiting;
 #[allow(dead_code, unused_imports)]
 mod watch;
 
+use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Rises each time the way clients talk to the service changes.
-const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 1;
+/// The first port a project can be given, unless `COMPASS_REVIEW_PORT` names one.
+const FIRST_PORT: u16 = 8770;
 
 const USAGE: &str = "usage: compass-review-service serve --home <folder> --port <n>
+                              [--watch-release-seconds <s>] [--idle-release-seconds <s>]
        compass-review-service parity waiting <vault>
        compass-review-service parity open <vault>
        compass-review-service --version";
 
-/// The protocol number and the code stamp that `build.py` compiles in: the
-/// commit, its time in seconds since the epoch, and for a build of uncommitted
-/// sources the time of their newest edit.
+/// The code stamp that `build.py` compiles in: the commit, its time in seconds
+/// since the epoch, and for a build of uncommitted sources the time of their
+/// newest edit.
+pub struct Stamp {
+    pub commit: &'static str,
+    pub time: u64,
+    pub edited: Option<u64>,
+}
+
+impl Stamp {
+    fn built() -> Self {
+        let number = |text: Option<&str>| text.and_then(|text| text.parse().ok());
+        Self {
+            commit: option_env!("COMPASS_STAMP_COMMIT").unwrap_or("unknown"),
+            time: number(option_env!("COMPASS_STAMP_TIME")).unwrap_or(0),
+            edited: number(option_env!("COMPASS_STAMP_EDITED")),
+        }
+    }
+}
+
+/// The protocol number and the code stamp.
 fn version_text() -> String {
-    let commit = option_env!("COMPASS_STAMP_COMMIT").unwrap_or("unknown");
-    let time = option_env!("COMPASS_STAMP_TIME").unwrap_or("unknown");
+    let Stamp { commit, time, edited } = Stamp::built();
     let mut text = format!("compass-review-service\nprotocol {PROTOCOL}\ncommit {commit} {time}\n");
-    if let Some(edited) = option_env!("COMPASS_STAMP_EDITED").filter(|edited| !edited.is_empty()) {
+    if let Some(edited) = edited {
         text.push_str(&format!("edited {edited}\n"));
     }
     text
+}
+
+/// The port `COMPASS_REVIEW_PORT` holds, else `FIRST_PORT`.
+fn first_port() -> u16 {
+    let named = env::var("COMPASS_REVIEW_PORT").ok();
+    named.and_then(|text| text.trim().parse().ok()).filter(|port| *port > 0).unwrap_or(FIRST_PORT)
 }
 
 fn parse_serve(args: &[OsString]) -> Option<server::Options> {
@@ -54,10 +86,14 @@ fn parse_serve(args: &[OsString]) -> Option<server::Options> {
         match flag.to_str()? {
             "--home" => home = Some(PathBuf::from(value)),
             "--port" => port = Some(value.to_str()?.parse::<u16>().ok().filter(|port| *port > 0)?),
+            // A release time is checked as a number of seconds; no timer reads it.
+            "--watch-release-seconds" | "--idle-release-seconds" => {
+                value.to_str()?.parse::<u32>().ok()?;
+            }
             _ => return None,
         }
     }
-    Some(server::Options { home: home?, port: port? })
+    Some(server::Options { home: home?, port: port?, first_port: first_port(), stamp: Stamp::built() })
 }
 
 fn print(text: &str) -> io::Result<()> {
@@ -82,7 +118,7 @@ fn run(args: &[OsString]) -> Option<io::Result<()>> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     match run(&args) {
         Some(Ok(())) => ExitCode::SUCCESS,
         Some(Err(error)) => {
