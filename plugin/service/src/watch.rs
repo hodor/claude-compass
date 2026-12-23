@@ -1,11 +1,142 @@
 //! Folder watches that report changed file names to the server loop, waking it
 //! through a `mio::Waker`. No thread here wakes unless the system has news.
+//! `Folders` keeps the folders that pages hold watched.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mio::Waker;
+
+/// How long after a watched folder is lost it is watched again, as
+/// `REWATCH_SECONDS` of `reviewserve.py`.
+const REWATCH: Duration = Duration::from_secs(1);
+
+struct Folder {
+    holders: usize,
+    /// The index of its watch.
+    index: usize,
+    /// When to try again, while it is not watched.
+    retry_at: Option<Instant>,
+}
+
+/// The folders that are held, each watched once however many hold it. A folder
+/// that is removed, or that cannot be watched, is tried every second until the
+/// watch is in place or nothing holds it. The watch thread starts with the
+/// first folder held, and one that ended on an error is replaced when a watch
+/// is next needed.
+pub struct Folders {
+    waker: Arc<Waker>,
+    watcher: Option<Watcher>,
+    held: HashMap<PathBuf, Folder>,
+    last_index: usize,
+}
+
+impl Folders {
+    pub fn new(waker: Arc<Waker>) -> Self {
+        Self { waker, watcher: None, held: HashMap::new(), last_index: 0 }
+    }
+
+    pub fn hold(&mut self, path: &Path) {
+        if let Some(folder) = self.held.get_mut(path) {
+            folder.holders += 1;
+            return;
+        }
+        let (index, watched) = self.watch(path);
+        // A folder that is not there yet is expected, and tried again.
+        if let Err(error) = &watched
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("compass-review-service: watch {}: {error}", path.display());
+        }
+        let retry_at = watched.is_err().then(|| Instant::now() + REWATCH);
+        self.held.insert(path.to_path_buf(), Folder { holders: 1, index, retry_at });
+    }
+
+    /// Gives up one hold of `path`; the last one ends its watch and closes the
+    /// folder.
+    pub fn release(&mut self, path: &Path) {
+        let Some(folder) = self.held.get_mut(path) else {
+            return;
+        };
+        folder.holders -= 1;
+        if folder.holders > 0 {
+            return;
+        }
+        let index = folder.index;
+        self.held.remove(path);
+        if let Some(watcher) = &mut self.watcher {
+            watcher.remove(index);
+        }
+    }
+
+    /// Watches `path` under a new index, and tells whether the watch is in
+    /// place.
+    fn watch(&mut self, path: &Path) -> (usize, io::Result<()>) {
+        self.last_index += 1;
+        let index = self.last_index;
+        let watcher = match self.watcher.take() {
+            Some(watcher) if !watcher.is_gone() => Ok(watcher),
+            gone => {
+                // Its watches ended with it, whether or not it told of them.
+                if gone.is_some() {
+                    let now = Instant::now();
+                    for folder in self.held.values_mut() {
+                        folder.retry_at.get_or_insert(now);
+                    }
+                }
+                drop(gone);
+                Watcher::new(Arc::clone(&self.waker))
+            }
+        };
+        (index, watcher.and_then(|watcher| self.watcher.insert(watcher).add(index, path)))
+    }
+
+    /// Takes what the watches report: a lost folder is let go and tried again.
+    pub fn take_changes(&mut self) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        while let Some((index, change)) = watcher.next_change() {
+            if matches!(change, Change::File(_)) {
+                continue;
+            }
+            if let Some(folder) = self.held.values_mut().find(|folder| folder.index == index) {
+                watcher.remove(index);
+                folder.retry_at = Some(Instant::now() + REWATCH);
+            }
+        }
+    }
+
+    /// Tries the folders whose time to be watched again has come.
+    pub fn retry(&mut self, now: Instant) {
+        let due: Vec<PathBuf> = self
+            .held
+            .iter()
+            .filter(|(_, folder)| folder.retry_at.is_some_and(|at| at <= now))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in due {
+            let (index, watched) = self.watch(&path);
+            if let Some(folder) = self.held.get_mut(&path) {
+                folder.index = index;
+                folder.retry_at = watched.is_err().then(|| now + REWATCH);
+            }
+        }
+    }
+
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.held.values().filter_map(|folder| folder.retry_at).min()
+    }
+}
 
 /// What a watch reports about its folder.
 pub enum Change {
     /// A file changed; an empty name says the system dropped records and any
     /// file may have changed.
-    File(String),
+    File(#[cfg_attr(not(test), allow(dead_code))] String),
     /// The watch is over: the folder was removed or cannot be read.
     Lost,
 }
@@ -119,6 +250,19 @@ mod windows {
         pub fn next_change(&mut self) -> Option<(usize, Change)> {
             self.changes.try_recv().ok()
         }
+
+        /// Whether the watch thread has ended, so nothing is watched any more.
+        pub fn is_gone(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
+        /// Closes the completion port under the watch thread, whose wait on it
+        /// then fails.
+        #[cfg(test)]
+        pub fn break_port(&mut self) {
+            unsafe { CloseHandle(self.port as HANDLE) };
+            self.port = 0;
+        }
     }
 
     fn read_changes(watch: &mut Watch) -> io::Result<()> {
@@ -214,9 +358,12 @@ mod windows {
                 for watch in watches.values().filter(|w| !w.closing) {
                     let _ = changes.send((watch.index, Change::Lost));
                 }
-                let _ = waker.wake();
+                for watch in watches.values().filter(|w| !w.closing) {
+                    unsafe { CloseHandle(watch.handle) };
+                }
                 // A pending read may still write into its buffer.
                 std::mem::forget(watches);
+                let _ = waker.wake();
                 return;
             }
             if key == COMMAND {
@@ -354,6 +501,11 @@ mod portable {
         pub fn next_change(&mut self) -> Option<(usize, Change)> {
             self.changes.try_recv().ok()
         }
+
+        /// The system's watcher gives no sign that its thread has ended.
+        pub fn is_gone(&self) -> bool {
+            false
+        }
     }
 }
 
@@ -366,6 +518,8 @@ mod tests {
 
     use mio::{Events, Poll, Token, Waker};
 
+    #[cfg(windows)]
+    use super::Folders;
     use super::{Change, Watcher};
 
     struct Rig {
@@ -472,6 +626,51 @@ mod tests {
         let found = rig.collect(SHORT);
         assert!(named(&found, 1, "a.json") && named(&found, 2, "verão.json"), "{found:?}");
         assert!(!named(&found, 2, "a.json") && !named(&found, 1, "verão.json"), "{found:?}");
+        rig.end();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_watch_thread_that_fails_is_replaced_and_leaves_no_folder_open() {
+        let rig = Rig::new("dead");
+        let (outer, moved) = (rig.folder("outer"), rig.root.join("moved"));
+        let (first, second) = (rig.folder("outer/first"), rig.folder("second"));
+        let poll = Poll::new().unwrap();
+        let mut folders = Folders::new(Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()));
+        folders.hold(&first);
+        // The thread is left to reach its wait.
+        std::thread::sleep(Duration::from_millis(100));
+        folders.watcher.as_mut().unwrap().break_port();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !folders.watcher.as_ref().unwrap().is_gone() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(folders.watcher.as_ref().unwrap().is_gone(), "the watch thread still runs");
+
+        // The next need replaces the watcher, before any loss was taken from it.
+        folders.hold(&second);
+        folders.retry(Instant::now());
+        assert!(!folders.watcher.as_ref().unwrap().is_gone(), "the dead watcher is kept");
+        assert_eq!(folders.next_retry(), None, "a folder is left unwatched");
+        write(&first, "again.json");
+        std::thread::sleep(SHORT);
+        let watcher = folders.watcher.as_mut().unwrap();
+        let changed: Vec<String> = std::iter::from_fn(|| watcher.next_change())
+            .filter_map(|(_, change)| match change {
+                Change::File(name) => Some(name),
+                Change::Lost => None,
+            })
+            .collect();
+        assert!(changed.contains(&"again.json".to_string()), "{changed:?}");
+
+        folders.release(&first);
+        folders.release(&second);
+        // A folder that holds an open handle cannot be renamed.
+        let end = Instant::now() + Duration::from_secs(5);
+        while fs::rename(&outer, &moved).is_err() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(moved.exists(), "a handle of the failed thread is still open");
         rig.end();
     }
 

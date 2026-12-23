@@ -1133,7 +1133,6 @@ def test_no_other_program_can_take_a_port_of_the_service(world):
 
 # -- streams and release -------------------------------------------------------
 
-@mark_served_by("TASK-797", "the event stream")
 def test_stop_ends_the_streams_of_its_project_alone(world):
     """Adversarial where: `/stop` keeps the stopped project's stream open or its
     folder watched, or ends the streams of other projects too."""
@@ -1158,7 +1157,6 @@ def test_a_stop_leaves_another_projects_stream_telling_its_page(world):
     assert stays.read_until(b"after-the-stop-end"), "another project's stream went quiet"
 
 
-@mark_served_by("TASK-797", "the idle release")
 @pytest.mark.parametrize("count", COUNTS)
 def test_a_project_with_no_page_and_no_review_is_released_after_its_time(world, count):
     """Adversarial where: the release comes early, never comes for an attached
@@ -1180,7 +1178,6 @@ def test_a_project_with_no_page_and_no_review_is_released_after_its_time(world, 
     assert idle[0].answers()
 
 
-@mark_served_by("TASK-797", "the idle release")
 def test_the_first_project_idle_for_its_time_does_not_end_a_busy_one(world):
     """Adversarial where: the idle timer that ends the whole process still looks
     at the first project alone."""
@@ -1192,7 +1189,6 @@ def test_the_first_project_idle_for_its_time_does_not_end_a_busy_one(world):
     assert not port_open(port), "the idle first project was not released"
 
 
-@mark_served_by("TASK-797", "the idle release")
 def test_releasing_the_last_project_ends_the_process(world):
     """Adversarial where: the last release closes its listener and leaves the
     process running on the main port."""
@@ -1203,7 +1199,7 @@ def test_releasing_the_last_project_ends_the_process(world):
 
 
 @pytest.mark.parametrize("ends_with", [
-    pytest.param("a page leaving", marks=mark_served_by("TASK-797", "the page requests and the idle release")),
+    "a page leaving",
     pytest.param("a Finish", marks=mark_served_by("TASK-802", "/done")),
 ])
 def test_the_time_starts_when_the_last_reason_to_stay_ends(world, ends_with):
@@ -1240,7 +1236,6 @@ def one_or_attached(world, shape):
     return world.serve(1 if shape == "the only project" else 2, *SHORT)[-1]
 
 
-@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("kind", ["events", "live"])
 @pytest.mark.parametrize("shape", SHAPES)
@@ -1262,7 +1257,6 @@ def test_the_watch_ends_its_time_after_the_last_page_leaves(world, shape, kind):
     assert project.answers(), "the listener went with the watch"
 
 
-@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("shape", SHAPES)
 def test_a_page_that_returns_keeps_the_watch_and_one_that_comes_later_restarts_it(world, shape):
@@ -1303,7 +1297,6 @@ def end_a_watch(world, shape):
     return project
 
 
-@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("shape", SHAPES)
 def test_no_ping_or_timer_starts_an_ended_watch_again(world, shape):
@@ -1365,7 +1358,6 @@ def test_a_stream_the_service_ends_counts_as_a_page_leaving(world):
     assert renames_within(project.folder, WATCH_SECONDS + 4)
 
 
-@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("count", COUNTS)
 def test_one_projects_watch_ends_while_another_keeps_its_page(world, count):

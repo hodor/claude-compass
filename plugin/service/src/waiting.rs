@@ -244,6 +244,32 @@ struct Cache {
     pages: HashMap<PathBuf, (Meta, Rc<Vec<String>>)>,
 }
 
+/// The reviews that are not over, as `(id, ends)`, and the latest end of a
+/// review that age ended, None when age ended none.
+pub type OpenReviews = (Vec<(String, Option<f64>)>, Option<f64>);
+
+/// Where the files of one review say it stands.
+enum Standing {
+    /// Not over; the time age ends it, None when it does not.
+    Open(Option<f64>),
+    /// Ended by age, at this time.
+    Aged(f64),
+    /// Ended otherwise.
+    Over,
+}
+
+/// Why the page of a review is not to be opened.
+pub enum NoPage {
+    /// No request file names the review.
+    Unknown,
+    /// The review is over.
+    Over,
+    /// The place of the document in the request is not written as a number.
+    NotANumber,
+    /// The review lists no page at that place.
+    NotListed,
+}
+
 /// One project: its vault and what has been parsed from it.
 pub struct Project {
     root: PathBuf,
@@ -314,45 +340,60 @@ impl Project {
 
     /// `(id, ends)` of each request file whose review is not over: `id` is the
     /// file's name without `.request.json`, and `ends` the time age ends the
-    /// review, in seconds since the epoch, None when it does not. A request
-    /// that cannot be read yet is not over.
-    fn list_open(&mut self) -> Vec<(String, Option<f64>)> {
+    /// review, None when it does not. A request that cannot be read yet is not
+    /// over. With them, the latest end of a review that age ended. Times are in
+    /// seconds since the epoch.
+    pub fn list_open(&mut self) -> OpenReviews {
         let Some(listing) = Listing::read(&self.review) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let mut call = Call::new(self, &listing);
         call.any_case = cfg!(windows);
         let mut found = Vec::new();
+        let mut last_aged: Option<f64> = None;
         for Entry { name, .. } in &listing.0 {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            // A request that no path opens is withdrawn.
-            if !listing.has(name) || listing.has(&beside(name, ".closed")) {
-                continue;
+            match call.standing(name, stem) {
+                Standing::Open(ends) => found.push((stem.to_string(), ends)),
+                Standing::Aged(at) => last_aged = Some(last_aged.map_or(at, |last| last.max(at))),
+                Standing::Over => {}
             }
-            let ends = match call.request(name) {
-                Some(request) if call.is_answered(name, &request) => {
-                    if !request.revisable {
-                        continue;
-                    }
-                    let (ends, aged) = call.age(name, &request);
-                    if aged || call.is_replaced(name, &request) {
-                        continue;
-                    }
-                    ends.filter(|_| call.is_timed(stem, &request))
-                }
-                _ => None,
-            };
-            found.push((stem.to_string(), ends));
         }
         call.forget_removed();
-        found
+        (found, last_aged)
+    }
+
+    /// The folder of the page at `position` of the review `id`, a review that is
+    /// not over; None when the request names no surface that places its
+    /// documents.
+    pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
+        let listing = Listing::read(&self.review).ok_or(NoPage::Unknown)?;
+        let mut call = Call::new(self, &listing);
+        call.any_case = cfg!(windows);
+        let name = format!("{id}{REQUEST}");
+        let request = call
+            .request(&name)
+            .filter(|request| request.id.as_ref().and_then(Value::as_str) == Some(id))
+            .ok_or(NoPage::Unknown)?;
+        if !matches!(call.standing(&name, id), Standing::Open(_)) {
+            return Err(NoPage::Over);
+        }
+        if !(1..=6).contains(&position.len()) || !position.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(NoPage::NotANumber);
+        }
+        let position: usize = position.parse().map_err(|_| NoPage::NotANumber)?;
+        if position >= request.files.len() || !request.is_page(position) {
+            return Err(NoPage::NotListed);
+        }
+        let document = request.surface.and_then(|surface| call.resolve(Some(surface), &request.files[position]));
+        Ok(document.and_then(|path| call.resolver.real(&path).parent().map(Path::to_path_buf)))
     }
 
     /// The reviews that are not over as JSON: `[{"id", "ends"}]`.
     pub fn format_open(&mut self) -> String {
-        format_list(&self.list_open(), |out, (id, ends)| {
+        format_list(&self.list_open().0, |out, (id, ends)| {
             out.push_str("{\"id\":");
             pyvalue::write_string(out, id);
             out.push_str(",\"ends\":");
@@ -721,6 +762,32 @@ impl<'a> Call<'a> {
         let all: Vec<usize> = (0..request.files.len()).collect();
         self.listed_later(name, request, &all)
             && (request.read_only || self.taken_over(name, request).len() == request.files.len())
+    }
+
+    /// Where the review of the request file `name`, whose name before
+    /// `.request.json` is `stem`, stands.
+    fn standing(&mut self, name: &str, stem: &str) -> Standing {
+        // A request that no path opens is withdrawn.
+        if !self.listing.has(name) || self.listing.has(&beside(name, ".closed")) {
+            return Standing::Over;
+        }
+        let Some(request) = self.request(name) else {
+            return Standing::Open(None);
+        };
+        if !self.is_answered(name, &request) {
+            return Standing::Open(None);
+        }
+        if !request.revisable {
+            return Standing::Over;
+        }
+        let (ends, aged) = self.age(name, &request);
+        if self.is_replaced(name, &request) {
+            return Standing::Over;
+        }
+        match ends {
+            Some(at) if aged => Standing::Aged(at),
+            _ => Standing::Open(ends.filter(|_| self.is_timed(stem, &request))),
+        }
     }
 
     // The question itself.

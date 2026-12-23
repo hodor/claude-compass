@@ -132,6 +132,7 @@ pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], k
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        410 => "Gone",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -146,6 +147,16 @@ pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], k
         body.len()
     );
     out.extend_from_slice(body);
+}
+
+/// Appends to `out` the head of an event stream, an answer that ends when the
+/// connection closes, and the event that opens it.
+pub fn write_stream_opening(out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n\
+          event: hello\ndata: {}\n\n",
+    );
 }
 
 #[cfg(test)]

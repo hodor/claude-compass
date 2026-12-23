@@ -23,8 +23,8 @@ windows-sys = { version = "0.61", features = [
 notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
 
 [profile.release]
-opt-level = 3
-lto = "fat"
+opt-level = "z"
+lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
