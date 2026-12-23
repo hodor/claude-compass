@@ -1009,12 +1009,12 @@ class Stream:
         proposals, in that order, so a done status finds its tour held), and note
         what is sent. `shown`, when given, is the status told in place of the
         body's."""
-        notes = self.note_messages(page, body)
+        notes = self.build_note_messages(page, body)
         if notes is None:
             return []
-        return [*notes, *(self.state_messages(page, body, shown) or [])]
+        return [*notes, *(self.build_state_messages(page, body, shown) or [])]
 
-    def note_messages(self, page, body):
+    def build_note_messages(self, page, body):
         """The `replies` and `tour` messages of `next_messages`, which read
         nothing but the notes; None while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
@@ -1035,7 +1035,7 @@ class Stream:
             out.append({"type": "tour", "steps": tour, "plan": tour_plan(body)})
         return out
 
-    def state_messages(self, page, body, shown=None):
+    def build_state_messages(self, page, body, shown=None):
         """The `status` and `move-proposal` messages of `next_messages`; None
         while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
@@ -2009,7 +2009,7 @@ class EventRequest(Held):
         former = stream.text
         # A reply leaves before the review's state is judged from its other files.
         if body is not None:
-            messages = stream.note_messages(self.page, body)
+            messages = stream.build_note_messages(self.page, body)
             if messages is None:
                 body, held = None, True
             else:
@@ -2020,7 +2020,7 @@ class EventRequest(Held):
         shown, again = reviewlib.judge_status(path)
         judged = shown if shown and shown.get("judged") else None
         if body is not None:
-            messages = stream.state_messages(self.page, body, judged)
+            messages = stream.build_state_messages(self.page, body, judged)
             if messages is None:
                 stream.text, held = former, True
             else:

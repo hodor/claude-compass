@@ -52,7 +52,7 @@ def open_note():
 
 
 @contextlib.contextmanager
-def held_for(name, thread, seconds):
+def hold_reads_for(name, thread, seconds):
     """For the block, reads of the file `name` on `thread` are refused the way
     Windows refuses a file another process holds open, until `seconds` after
     the first of them."""
@@ -79,7 +79,7 @@ class Push(ServeProject):
         self.get_page(service)
         stream = EventStream(service.port, self.path(tail="/events"))
         self.addCleanup(stream.close)
-        with held_for(f"{self.rid}.notes.1.json", service.thread, 1.5):
+        with hold_reads_for(f"{self.rid}.notes.1.json", service.thread, 1.5):
             reviewlib.reply(self.request_path(self.rid), "n1", "held reply")
             found = stream.wait_for(lambda m: m.get("type") == "replies" and "held reply" in json.dumps(m), 10)
         self.assertIsNotNone(found, "the page never heard of the reply")

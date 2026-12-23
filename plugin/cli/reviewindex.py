@@ -67,7 +67,7 @@ class ReviewIndex:
         if lazy:
             stamp = self._stamp()
             self.names = self._scan()
-            self.synced = self._settled(stamp)
+            self.synced = self._settle_stamp(stamp)
             self.unread = sorted(rid for rid, names in self.names.items() if rid + REQUEST in names)
         else:
             self.sync()
@@ -80,7 +80,7 @@ class ReviewIndex:
         except OSError:
             return None
 
-    def _settled(self, stamp):
+    def _settle_stamp(self, stamp):
         """`stamp` of the folder when a listing made now holds every change
         that leaves the folder at that time, else `UNSETTLED`."""
         return UNSETTLED if stamp is not None and time.time_ns() - stamp < SETTLED_NS else stamp
@@ -97,7 +97,7 @@ class ReviewIndex:
                 changed |= {rid for rid in found.keys() | self.names.keys()
                             if found.get(rid) != self.names.get(rid)}
                 self.names = found
-                self.synced = self._settled(stamp)
+                self.synced = self._settle_stamp(stamp)
             return self.refresh(changed) if changed else set()
 
     def _scan(self):
