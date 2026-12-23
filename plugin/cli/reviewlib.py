@@ -1273,6 +1273,27 @@ def listed_by(directory, listing):
         _LISTING.held = held
 
 
+def _make_listing(names):
+    """A `listing(prefix, suffix)` for `listed_by` that answers from `names`,
+    the names of one folder. A search with a prefix that holds a dot reads only
+    the names sharing its first part; a search by suffix alone is kept."""
+    by_stem = {}
+    for name in names:
+        by_stem.setdefault(name.partition(".")[0], []).append(name)
+    by_suffix = {}
+
+    def listing(prefix, suffix):
+        if not prefix:
+            if suffix not in by_suffix:
+                by_suffix[suffix] = [name for name in names if name.endswith(suffix)]
+            return by_suffix[suffix]
+        stem, dot, _ = prefix.partition(".")
+        return [name for name in (by_stem.get(stem, ()) if dot else names)
+                if name.startswith(prefix) and name.endswith(suffix) and len(name) >= len(prefix) + len(suffix)]
+
+    return listing
+
+
 def _beside(directory, prefix, suffix):
     """The files of `directory` whose names start with `prefix` and end with
     `suffix`."""
@@ -1539,6 +1560,49 @@ def _window_start(request_path, request):
     return last_answered_at(request_path, request)
 
 
+_INDEXED = threading.local()
+
+
+@contextlib.contextmanager
+def _share_later_requests():
+    """Inside the block, searches for later requests on this thread share what
+    they read, so each request file of a review folder is read at most once by
+    them: for a reading of many reviews, which takes the folder as one state."""
+    held = getattr(_INDEXED, "held", None)
+    _INDEXED.held = {} if held is None else held
+    try:
+        yield
+    finally:
+        _INDEXED.held = held
+
+
+def _normalize_path(path):
+    """`path` in the form two names of one document share."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _index_later(directory, vault, stamp):
+    """`{document key: [(path, request)]}` over the request files of
+    `directory`, holding at least each one with a timestamp later than
+    `stamp`. A request file is read the first time a search reaches it."""
+    held = getattr(_INDEXED, "held", None)
+    state = None if held is None else held.get(directory)
+    if state is None:
+        unread = sorted(_beside(directory, "", ".request.json"), key=lambda path: path.name[:STAMP])
+        state = ({}, unread)
+        if held is not None:
+            held[directory] = state
+    index, unread = state
+    while unread and unread[-1].name[:STAMP] > stamp:
+        path = unread.pop()
+        request = read_json(path)
+        if request is None:
+            continue
+        for key in {_normalize_path(document) for document in _placed(request, vault)}:
+            index.setdefault(key, []).append((path, request))
+    return index
+
+
 def _later_requests(request_path, request, only=None):
     """The request files, oldest first, with a later timestamp in the same
     folder that list one of this request's documents; with `only`, a set of
@@ -1549,16 +1613,13 @@ def _later_requests(request_path, request, only=None):
     mine = _placed(request, vault, only)
     if not mine:
         return []
-    found = []
-    for other in sorted(_beside(Path(request_path).parent, "", ".request.json")):
-        if other.name[:STAMP] <= stamp:
-            continue
-        later = read_json(other)
-        if is_read_only(later) and not is_read_only(request):
-            continue
-        if later is not None and any(_same_path(a, b) for a in _placed(later, vault) for b in mine):
-            found.append((other, later))
-    return found
+    index = _index_later(Path(request_path).parent, vault, stamp)
+    found = {}
+    for document in mine:
+        for other, later in index.get(_normalize_path(document), ()):
+            if other.name[:STAMP] > stamp and (is_read_only(request) or not is_read_only(later)):
+                found[other] = later
+    return sorted(found.items())
 
 
 def _later_listing(request_path, request, only=None):
@@ -1815,37 +1876,41 @@ def list_waiting_reviews(compass_vault, except_id=None):
     """`[{"id", "title"}]` for each review of the vault that waits on the
     human (see `waits_on_human`), newest request first. A review with no title
     is named by the file name of its first document, and a title is one line.
-    `except_id` leaves one review out."""
+    `except_id` leaves one review out. The review folder is listed once and
+    every rule that searches it reads that listing; the searches for later
+    requests share what they read."""
     directory = review_dir(compass_vault)
     try:
         with os.scandir(directory) as entries:
-            names = {entry.name for entry in entries}
+            names = [entry.name for entry in entries]
     except OSError:
         return []
+    present = set(names)
     found = []
-    for name in names:
-        if not name.endswith(".request.json"):
-            continue
-        # A closed review never waits, so it is not read.
-        stem = name[: -len(".request.json")]
-        if f"{stem}.closed" in names:
-            continue
-        path = directory / name
-        request = read_json(path)
-        review_id = request.get("id") if isinstance(request, dict) else None
-        if not isinstance(review_id, str) or review_id == except_id:
-            continue
-        # With every document answered at once, only a page can still hold a question.
-        if f"{stem}.verdict.json" in names and not any(
-                file.lower().endswith(".html") for file in request_files(request)):
-            continue
-        if not waits_on_human(path, request):
-            continue
-        try:
-            sent = path.stat().st_mtime_ns
-        except OSError:
-            continue
-        found.append((sent, review_id, read_review_title(request, review_id)))
+    with listed_by(directory, _make_listing(names)), _share_later_requests():
+        for name in names:
+            if not name.endswith(".request.json"):
+                continue
+            # A closed review never waits, so it is not read.
+            stem = name[: -len(".request.json")]
+            if f"{stem}.closed" in present:
+                continue
+            path = directory / name
+            request = read_json(path)
+            review_id = request.get("id") if isinstance(request, dict) else None
+            if not isinstance(review_id, str) or review_id == except_id:
+                continue
+            # With every document answered at once, only a page can still hold a question.
+            if f"{stem}.verdict.json" in present and not any(
+                    file.lower().endswith(".html") for file in request_files(request)):
+                continue
+            if not waits_on_human(path, request):
+                continue
+            try:
+                sent = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            found.append((sent, review_id, read_review_title(request, review_id)))
     found.sort(reverse=True)
     return [{"id": review_id, "title": title} for _, review_id, title in found]
 
@@ -1871,7 +1936,7 @@ def cancel(compass_vault, request_id):
 
 
 def _same_path(a, b):
-    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+    return _normalize_path(a) == _normalize_path(b)
 
 
 def request_files(request):
