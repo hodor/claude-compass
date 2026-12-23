@@ -336,6 +336,9 @@ VIEWER_KEEP_SECONDS = 120
 SECRET_MIN = 32
 # The pause before a restart that waits for requests in flight is tried again.
 CODE_TICK_SECONDS = 1.0
+# A save or an update writes a file in steps, so the code is restarted onto once no watched file
+# changes for this long.
+CODE_SETTLE_SECONDS = 0.25
 CODE_WATCH_JOIN_SECONDS = 10
 IMPORT_CHECK_SECONDS = 30
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
@@ -826,7 +829,7 @@ def proposals_of(notes):
 
 def read_text(path):
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return reviewlib.read_released_text(path)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -1003,6 +1006,11 @@ class Stream:
         proposals, in that order, so a done status finds its tour held), and note
         what is sent. `shown`, when given, is the status told in place of the
         body's."""
+        return [*self.note_messages(page, body), *self.state_messages(page, body, shown)]
+
+    def note_messages(self, page, body):
+        """The `replies` and `tour` messages of `next_messages`, which read
+        nothing but the notes."""
         # A save that holds the page past this writes the notes file, which asks again.
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
             return []
@@ -1020,6 +1028,17 @@ class Stream:
         if isinstance(tour, list) and tour and tour_key(body) != self.tour:
             self.tour = tour_key(body)
             out.append({"type": "tour", "steps": tour, "plan": tour_plan(body)})
+        return out
+
+    def state_messages(self, page, body, shown=None):
+        """The `status` and `move-proposal` messages of `next_messages`."""
+        if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
+            return []
+        try:
+            ids = dict(page.id_map)
+        finally:
+            page.lock.release()
+        out = []
         status = shown or body.get("status")
         if isinstance(status, dict):
             out.extend(self.tell_status(status))
@@ -1965,20 +1984,24 @@ class EventRequest(Held):
                 self.send({"type": "finished"})
             return self.finish()
         stream = self.stream
+        if stream.page_changed() and not reviewlib.compass_works(path):
+            self.send({"type": "page-changed"})
+            return self.finish()
         text = read_text(reviewlib.notes_path(path, self.index))
+        body = parse_notes_text(text) if text is not None and text != stream.text else None
+        # A reply leaves before the review's state is judged from its other files.
+        if body is not None:
+            stream.text = text
+            for message in stream.note_messages(self.page, body):
+                self.send(message)
         answer_now = answer_reading(path)
         if answer_now is not None and answer_now != self.answer_sent:
             self.answer_sent = answer_now
             self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
-        if stream.page_changed() and not reviewlib.compass_works(path):
-            self.send({"type": "page-changed"})
-            return self.finish()
         shown, again = reviewlib.judge_status(path)
         judged = shown if shown and shown.get("judged") else None
-        body = parse_notes_text(text) if text is not None and text != stream.text else None
         if body is not None:
-            stream.text = text
-            for message in stream.next_messages(self.page, body, judged):
+            for message in stream.state_messages(self.page, body, judged):
                 self.send(message)
         own = parse_notes_text(stream.text) if stream.text is not None else None
         stored = own.get("status") if own and isinstance(own.get("status"), dict) else None
@@ -2677,10 +2700,12 @@ class Service:
         contents of `paths` differ from `baseline` (what they are now when not
         given), at a moment when no ordinary request is in flight. The thread
         sleeps until a folder of `paths` changes, and the contents are read only
-        when a size or a time differs from the last read. A Python file that
-        does not compile restarts nothing, and is looked at again after its next
-        change. `interval` is the pause before a restart held back by a request
-        in flight is tried again."""
+        when a size or a time differs from the last read. A change is acted on
+        once no size or time of `paths` moves for `CODE_SETTLE_SECONDS`. A
+        Python file that does not compile restarts nothing, and is looked at
+        again after its next change. `interval` is the pause before a restart
+        held back, by a file still being written or a request in flight, is
+        tried again."""
         restart = restart or self.respawn
         if baseline is None:
             baseline = read_code_signature(paths)
@@ -2732,6 +2757,8 @@ class Service:
             if signature == baseline:
                 read = stamp
                 return False
+            if self.halted.wait(CODE_SETTLE_SECONDS) or read_code_stamp(paths) != stamp:
+                return True
             if not check_syntax(paths):
                 baseline, read = signature, stamp
                 return False

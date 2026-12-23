@@ -337,13 +337,14 @@ class Reading(Folder):
         service = reviewserve.Service(self.vault, idle_seconds=None)
         self.assertFalse(service.is_busy())
         reads = self.count_calls(reviewlib, "read_json")
+        waited = self.count_calls(reviewlib, "read_released_json")
         for _ in range(10):
             self.assertFalse(service.is_busy())
-        self.assertEqual(reads, [])
+        self.assertEqual((reads, waited), ([], []))
         time.sleep(0.05)
         self.request("20260101T000009-bbbbbb")
         self.assertTrue(service.is_busy())
-        self.assertEqual(len(reads), 1)
+        self.assertEqual((len(reads), len(waited)), (0, 1))
 
     def test_the_waiting_list_reads_no_closed_or_answered_review(self):
         self.request("20260101T000000-aaaaaa")
@@ -513,6 +514,8 @@ class Paging(Served):
         for rid in rids[1:]:
             self.request(rid, file="specs/b.md")
         service = self.serve()
+        # A bar drawn while the index is still being read lists what is read so far.
+        self.assertTrue(wait_for(lambda: service.index().ready))
         _, _, page = http_request(service.port, "GET", service.bar_address(rids[0]))
         self.assertEqual(page.count(b'<li><a href="/r/'), web.WAITING_SHOWN)
         self.assertIn(b'data-count="24"', page)

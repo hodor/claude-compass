@@ -143,6 +143,19 @@ class Watching(Project):
         time.sleep(0.3)
         self.assertEqual(len(restarts), 1)
 
+    def test_a_file_caught_part_saved_restarts_once_when_it_is_whole(self):
+        """Adversarial where: the watcher reads a file between its truncation
+        and its write, restarts onto the empty file, then restarts again."""
+        service = self.start_service()
+        restarts = []
+        service.watch_code([self.code], interval=0.02, restart=lambda: restarts.append(self.code.read_bytes()))
+        with open(self.code, "wb") as saving:
+            time.sleep(0.05)
+            saving.write(b"two\n")
+        self.assertTrue(wait_for(lambda: restarts))
+        time.sleep(0.5)
+        self.assertEqual(restarts, [b"two\n"])
+
     def test_a_change_made_while_a_request_is_in_flight_waits_for_it(self):
         """Adversarial where: the restart cuts a request off in the middle of
         its answer."""
