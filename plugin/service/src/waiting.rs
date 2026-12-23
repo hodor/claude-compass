@@ -883,3 +883,68 @@ fn parse_iso(text: &str) -> Option<f64> {
     let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
     Some((days * 86_400) as f64 + time - offset)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "<fieldset data-answer-id=\"q1\"></fieldset>";
+    const ID: &str = "20261110T090000-abc001";
+
+    fn make_vault(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("crs-waiting-{name}-{}", std::process::id()));
+        let vault = folder.join(".compass");
+        fs::create_dir_all(vault.join("tmp").join("review")).unwrap();
+        fs::create_dir_all(vault.join("specs")).unwrap();
+        vault
+    }
+
+    fn write(vault: &Path, name: &str, text: &str) {
+        fs::write(vault.join(name), text).unwrap();
+    }
+
+    fn request(title: &str) -> String {
+        format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html", "title": "{title}", "revisable": true}}"#)
+    }
+
+    /// A `Project` holds what it parsed; each step changes one file and the
+    /// next reading has to follow it.
+    #[test]
+    fn a_second_reading_follows_every_change() {
+        let vault = make_vault("cache");
+        let request_name = format!("tmp/review/{ID}.request.json");
+        let notes_name = format!("tmp/review/{ID}.notes.0.json");
+        let mut project = Project::open(&vault);
+        let titles = |project: &mut Project| project.list_waiting().into_iter().map(|w| w.1).collect::<Vec<_>>();
+        assert!(titles(&mut project).is_empty());
+
+        write(&vault, "specs/a.html", PAGE);
+        write(&vault, &request_name, &request("Seeds"));
+        assert_eq!(titles(&mut project), ["Seeds"], "a request added");
+
+        write(&vault, &request_name, &request("Seeds, all of them"));
+        assert_eq!(titles(&mut project), ["Seeds, all of them"], "a request rewritten");
+
+        write(&vault, &format!("tmp/review/{ID}.verdict.json"), &format!(r#"{{"id": "{ID}", "verdict": "approved"}}"#));
+        assert_eq!(titles(&mut project).len(), 1, "answered with a question open");
+
+        write(&vault, &notes_name, r#"{"answers": {"q1": {"choice": "beans"}}}"#);
+        assert!(titles(&mut project).is_empty(), "notes added");
+
+        write(&vault, &notes_name, r#"{"answers": {"q1": {"choice": ""}}}"#);
+        assert_eq!(titles(&mut project).len(), 1, "notes rewritten");
+
+        write(&vault, "specs/a.html", "<p>no question left</p>");
+        assert!(titles(&mut project).is_empty(), "the page rewritten");
+
+        write(&vault, "specs/a.html", PAGE);
+        fs::remove_file(vault.join(&notes_name)).unwrap();
+        assert_eq!(titles(&mut project).len(), 1, "notes removed");
+
+        fs::remove_file(vault.join(&request_name)).unwrap();
+        assert!(titles(&mut project).is_empty(), "the request removed");
+        assert!(project.cache.requests.is_empty(), "a removed request stays held");
+
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+}

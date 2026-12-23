@@ -329,3 +329,134 @@ mod portable {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use mio::{Events, Poll, Token, Waker};
+
+    use super::{Change, Watcher};
+
+    struct Rig {
+        poll: Poll,
+        watcher: Watcher,
+        root: PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let poll = Poll::new().unwrap();
+            let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+            let root = std::env::temp_dir().join(format!("crs-watch-{name}-{}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self { poll, watcher: Watcher::new(waker).unwrap(), root }
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let folder = self.root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        }
+
+        /// The changes that arrive within `time`, the loop woken for each;
+        /// a lost watch reads as `None`.
+        fn collect(&mut self, time: Duration) -> Vec<(usize, Option<String>)> {
+            let end = Instant::now() + time;
+            let mut events = Events::with_capacity(8);
+            let mut found = Vec::new();
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                self.poll.poll(&mut events, Some(left)).unwrap();
+                while let Some((index, change)) = self.watcher.next_change() {
+                    found.push((
+                        index,
+                        match change {
+                            Change::File(name) => Some(name),
+                            Change::Lost => None,
+                        },
+                    ));
+                }
+            }
+            found
+        }
+
+        fn end(self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(700);
+
+    fn write(folder: &Path, name: &str) {
+        fs::write(folder.join(name), "x").unwrap();
+    }
+
+    fn named(found: &[(usize, Option<String>)], index: usize, name: &str) -> bool {
+        found.iter().any(|(held, change)| *held == index && change.as_deref() == Some(name))
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_watched_is_an_error_and_the_next_watch_works() {
+        let mut rig = Rig::new("refused");
+        let good = rig.folder("good");
+        assert!(rig.watcher.add(1, &rig.root.join("missing")).is_err(), "a missing folder");
+        if cfg!(windows) {
+            write(&rig.root, "plain.txt");
+            assert!(rig.watcher.add(1, &rig.root.join("plain.txt")).is_err(), "a file");
+        }
+        rig.watcher.add(2, &good).unwrap();
+        write(&good, "after.json");
+        let found = rig.collect(SHORT);
+        assert!(named(&found, 2, "after.json"), "{found:?}");
+        assert!(found.iter().all(|(index, change)| *index == 2 && change.is_some()), "{found:?}");
+        rig.end();
+    }
+
+    #[test]
+    fn each_change_is_reported_by_file_name_under_its_folder() {
+        let mut rig = Rig::new("names");
+        let (first, second) = (rig.folder("first"), rig.folder("jardim de verão"));
+        rig.watcher.add(1, &first).unwrap();
+        rig.watcher.add(2, &second).unwrap();
+        write(&first, "a.json");
+        write(&second, "verão.json");
+        let found = rig.collect(SHORT);
+        assert!(named(&found, 1, "a.json") && named(&found, 2, "verão.json"), "{found:?}");
+        assert!(!named(&found, 2, "a.json") && !named(&found, 1, "verão.json"), "{found:?}");
+        rig.end();
+    }
+
+    #[test]
+    fn a_removed_folder_is_reported_lost_once() {
+        let mut rig = Rig::new("lost");
+        let folder = rig.folder("goes");
+        rig.watcher.add(3, &folder).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        let found = rig.collect(Duration::from_secs(2));
+        assert_eq!(found.iter().filter(|(index, change)| *index == 3 && change.is_none()).count(), 1, "{found:?}");
+        rig.end();
+    }
+
+    #[test]
+    fn a_removed_watch_reports_nothing_and_its_index_can_be_watched_again() {
+        let mut rig = Rig::new("again");
+        let (old, new) = (rig.folder("old"), rig.folder("new"));
+        rig.watcher.add(4, &old).unwrap();
+        rig.watcher.remove(4);
+        rig.watcher.add(4, &new).unwrap();
+        write(&old, "stale.json");
+        write(&new, "fresh.json");
+        let found = rig.collect(SHORT);
+        assert!(named(&found, 4, "fresh.json"), "{found:?}");
+        assert!(!named(&found, 4, "stale.json"), "{found:?}");
+        assert!(found.iter().all(|(_, change)| change.is_some()), "{found:?}");
+        // The removed watch holds no handle on its folder.
+        fs::remove_file(old.join("stale.json")).unwrap();
+        fs::remove_dir(&old).unwrap();
+        assert!(!old.exists());
+        rig.end();
+    }
+}
