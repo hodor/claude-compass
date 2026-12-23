@@ -6,9 +6,10 @@ on scratch ports, with invented vaults. A service is made to answer late by
 suspending the process this file started.
 
 Adversarial themes: two services that claim one project; a second machine
-service beside one that is only slow; sends that queue behind a silent binary; a
-path the client and the service spell differently; a start that fails and leaves
-its process running.
+service beside one that is only slow; sends that queue behind a silent binary or
+a failed start; a path the client and the service spell differently; a start
+that fails and leaves its process running; a stop that is reported and never
+done.
 """
 
 import os
@@ -27,11 +28,13 @@ import reviewmachine  # noqa: E402
 import reviewpost  # noqa: E402
 import reviewprojects  # noqa: E402
 import reviewserve  # noqa: E402
-from tests.test_review_serve import free_start_port  # noqa: E402
+from tests.test_review_serve import free_start_port, http_request, token_for  # noqa: E402
 from tests.test_review_serve_projects import proves, read_image, wait_until  # noqa: E402
 from tests.test_reviewmachine import (  # noqa: E402,F401
     HOME_PORT_VARIABLE,
     check_served,
+    export_release,
+    finished_pid,
     is_inside,
     is_python,
     list_services,
@@ -309,3 +312,153 @@ def test_a_port_taken_without_listening_counts_as_taken(world):
 
     check_served(world, vault, info)
     assert world.record()["port"] == world.main_port - 1
+
+
+# -- one project, an older or slow service -------------------------------------
+
+def serving_ports(*infos):
+    """`{port: pid}` of those of `infos` whose process runs and proves its
+    secret on its port."""
+    return {one["port"]: one["pid"] for one in infos
+            if reviewpost.is_alive(one["pid"]) and proves(one["port"], one["secret"])}
+
+
+def test_a_release_client_that_sends_during_an_attach_leaves_one_service_for_the_project(
+        world, monkeypatch, tmp_path_factory):
+    """Adversarial where: the client of a release that writes no
+    `serve-python.json` binds during an attach, and the machine service then
+    writes `serve.json` over it."""
+    old_compass = export_release(tmp_path_factory.mktemp("release"))
+    world.start(world.project("alpha"))
+    vault = world.reviewed("beta")
+    post, sent = reviewserve.post_call, []
+
+    def interleaved(info, name, *args):
+        if name == "attach" and not sent:
+            sent.append((world.send(vault, script=old_compass), reviewserve.read_info(vault)))
+        return post(info, name, *args)
+
+    monkeypatch.setattr(reviewserve, "post_call", interleaved)
+
+    newer = world.start(vault)
+
+    assert sent and is_python(sent[0][1]["pid"]), sent
+    review_id, older = sent[0]
+    bar = f"/r/{review_id}/{token_for(older['secret'], review_id)}"
+    older_serves = reviewpost.is_alive(older["pid"]) and http_request(older["port"], "GET", bar)[0] == 200
+    # The older release proves no nonce, and the machine service draws no bar: each is asked its own way.
+    machine_serves = (newer["pid"] != older["pid"] and reviewpost.is_alive(newer["pid"])
+                      and proves(newer["port"], newer["secret"]))
+    assert not (older_serves and machine_serves), (
+        f"the older client's service on port {older['port']} and the machine service on port {newer['port']} "
+        "both serve the project")
+
+
+def test_a_python_service_that_answers_late_keeps_its_project_alone(world):
+    """Adversarial where: a project's live Python service that misses the ping
+    time should not get the machine service beside it."""
+    world.start(world.project("alpha"))
+    vault = world.project("beta")
+    older = reviewserve.start_detached(vault, reviewserve.default_port())
+    world.pids.add(older["pid"])
+
+    thaw = freeze(older["pid"])
+    try:
+        newer = world.start(vault)
+    finally:
+        thaw()
+
+    wait_until(lambda: proves(older["port"], older["secret"]), 10)
+    serving = serving_ports(older, newer)
+    assert len(serving) == 1, f"the project is served on {serving} (port: pid)"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="TASK-786 serves the release of a project whose serve.json another process took; "
+                          "an attach the service has read still writes serve.json after the client gave up")
+def test_an_attach_read_before_the_client_gave_up_leaves_serve_json_with_the_python_service(world, monkeypatch):
+    """Adversarial where: the service holds the attach, waiting for the
+    project's own port, when the client gives up; the client's reset cannot
+    call it back."""
+    machine = world.start(world.project("alpha"))
+    vault = world.project("beta")
+    port = free_start_port(1)
+    holder = reviewserve.open_listener(port)
+    reviewserve.write_info(vault, {"port": port, "pid": finished_pid(), "secret": "s" * 43})
+    monkeypatch.setattr(reviewmachine, "ATTACH_SECONDS", 2)
+    post, frozen, timers = reviewserve.post_call, [], []
+
+    def stalled(info, name, *args):
+        if name == "attach" and not timers:
+            timers.append(threading.Timer(0.7, lambda: frozen.append(freeze(machine["pid"]))))
+            timers[0].start()
+        return post(info, name, *args)
+
+    monkeypatch.setattr(reviewserve, "post_call", stalled)
+    try:
+        used = world.start(vault)
+    finally:
+        for timer in timers:
+            timer.join(10)
+        for thaw in frozen:
+            thaw()
+        holder.close()
+    if not (frozen and is_python(used["pid"])):
+        pytest.fail(f"the send did not give up on a suspended service: {used}")
+
+    wait_until(lambda: reviewserve.read_info(vault) != used, 8)
+    assert reviewserve.read_info(vault) == used, (used["pid"], reviewserve.read_info(vault)["pid"])
+
+
+# -- a failed start and the sends behind it ------------------------------------
+
+def test_a_queued_send_with_a_build_is_not_failed_by_a_send_that_has_none(world, monkeypatch):
+    """Adversarial where: each project has its own install of Compass, so the
+    failure of one with no build says nothing about the send that waits for
+    it."""
+    without, with_build = world.project("alpha"), world.project("beta")
+    real, served = reviewmachine.code_home, []
+    queued = threading.Thread(target=lambda: served.append(reviewmachine.start(with_build)), daemon=True)
+
+    def code_home():
+        if threading.current_thread() is queued:
+            return real()
+        queued.start()
+        time.sleep(1.0)
+        return None
+
+    monkeypatch.setattr(reviewmachine, "code_home", code_home)
+
+    first = world.start(without)
+    queued.join(90)
+    world.note(with_build)
+
+    assert is_python(first["pid"]) and served, (first, served)
+    assert not is_python(served[0]["pid"]), world.month_log()
+
+
+# -- a stop that is not answered -----------------------------------------------
+
+def test_a_stop_the_service_answers_late_is_done_or_reported_as_not_done(world, monkeypatch, capsys):
+    """Adversarial where: `--serve --stop` resets a call the service has not
+    read, then reports that no service runs, while the service serves on."""
+    vault = world.project("alpha")
+    info = reviewserve.start_detached(vault, reviewserve.default_port())
+    world.pids.add(info["pid"])
+    post, frozen = reviewserve.post_call, []
+
+    def stalled(target, name, *args):
+        frozen.append(freeze(info["pid"]))
+        return post(target, name, *args)
+
+    monkeypatch.setattr(reviewserve, "post_call", stalled)
+    try:
+        code = reviewserve.stop_running(vault)
+    finally:
+        for thaw in frozen:
+            thaw()
+
+    wait_until(lambda: not proves(info["port"], info["secret"]), 10)
+    said = capsys.readouterr()
+    assert not (code == 0 and proves(info["port"], info["secret"])), (
+        f"exit {code}, said {said.out.strip()!r}, and pid {info['pid']} still serves port {info['port']}")
