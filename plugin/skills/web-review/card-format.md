@@ -22,7 +22,7 @@ Card limits:
 Card options:
 
 - A card may list `options` for a pick between pictures, texts or videos: `"options": [{"id": "flat", "kind": "picture", "src": "flat.png", "label": "Flat"}, {"id": "keep", "kind": "text", "text": "Keep it"}]`. `id` is one word used once, `kind` is `picture`, `text` or `video`, `label` is optional. A card lists `choices` or `options`, not both; `recommended` may name an option id. The page draws the choice widget, with Other last; the pick and a text field save like an answer. The card file holds one `option: {json}` line each.
-- A `src` is a file beside the record or a `data:` address: see "Pictures and videos". The saved pick of a `data:` video holds only the head of that address.
+- A `src` is a file beside the record or a `data:` address, as the list of pictures and videos below says. The saved pick of a `data:` video holds only the head of that address.
 - `"sync": true` on a card with at least two video options plays them in step: the videos sit side by side, carry no controls of their own, and share one play, pause and seek control. Each video keeps its own pick. The longest video sets the time, and only the first video is heard. The card file holds a `sync: yes` line. Use it when the reader compares the videos moment by moment.
 
 Pictures and videos:

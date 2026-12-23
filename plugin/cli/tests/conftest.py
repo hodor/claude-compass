@@ -8,7 +8,9 @@ raises `webbrowser.Error`, so `web.find_browser` finds none until a test
 installs its own lookup. A test that reaches the real `webbrowser.open` (or
 `open_new`, `open_new_tab`) fails at teardown, so no review opens a browser
 window. `COMPASS_NO_LAUNCH` turns every launch off in this process and in
-every process a test starts, so no test opens Obsidian, an editor or a page.
+every process a test starts, and `launchguard.hold_launches` keeps them off in
+this process while a test has the environment emptied, so no test opens
+Obsidian, an editor or a page.
 
 One review service answers every test that only needs a running service:
 `shared_review_service` starts a `reviewserve.Service` on one port the first
@@ -45,6 +47,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import capturelib  # noqa: E402
+import launchguard  # noqa: E402
 import stationlib  # noqa: E402
 from commands import capture_signal  # noqa: E402
 
@@ -104,6 +107,7 @@ def no_real_browser(monkeypatch):
 
 LAUNCH_RECORD = Path(tempfile.gettempdir()) / f"compass-test-launches-{os.getpid()}.txt"
 os.environ["COMPASS_NO_LAUNCH"] = str(LAUNCH_RECORD)
+launchguard.hold_launches(LAUNCH_RECORD)
 
 
 def _scratch_port_base():

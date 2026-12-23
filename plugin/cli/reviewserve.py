@@ -134,7 +134,7 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        is answered `{"type": "opened", "editor":
                                        <name of the editor>}`. When launches are
                                        turned off in the service
-                                       (`COMPASS_NO_LAUNCH`) nothing starts and it
+                                       (`launchguard`) nothing starts and it
                                        is answered 503 `{"type": "blocked",
                                        "error"}`; a launch that fails is answered
                                        502 with its reason. A document is named by
@@ -2840,8 +2840,12 @@ class Service:
             self.respawned = True
         self.stop()
         project = self.vault.resolve().parent
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+        record = launchguard.find_launch_record()
+        if record:
+            env["COMPASS_NO_LAUNCH"] = record
         spawn_service([sys.executable, str(COMPASS_SCRIPT), "review", "--serve", "--port", str(port)],
-                      cwd=project, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
+                      cwd=project, env=env)
 
     def bind(self):
         """Take the project's port (see the module's words on ports) and write
@@ -3480,12 +3484,15 @@ def is_under_temporary_folder(path):
 
 def build_service_environment(compass_vault, project):
     """The environment of a service started for the project `compass_vault`:
-    this process's own, with `COMPASS_NO_LAUNCH` (the test suite's switch that
-    turns every launch off) removed unless the project is under the temporary
-    folder."""
+    this process's own. `COMPASS_NO_LAUNCH` (the test suite's switch that turns
+    every launch off) is set to this process's launch record for a project
+    under the temporary folder, and removed for any other."""
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+    record = launchguard.find_launch_record()
     if not is_under_temporary_folder(compass_vault):
         env.pop("COMPASS_NO_LAUNCH", None)
+    elif record:
+        env["COMPASS_NO_LAUNCH"] = record
     return env
 
 
@@ -3558,7 +3565,7 @@ def editor_launch(compass_vault, record):
 
 class LaunchBlocked(OSError):
     """Nothing was started: launches are turned off in this process
-    (`COMPASS_NO_LAUNCH`)."""
+    (`launchguard`)."""
 
 
 EDITOR_LABELS = {"code": "VS Code", "cursor": "Cursor"}
