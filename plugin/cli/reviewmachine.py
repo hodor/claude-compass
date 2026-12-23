@@ -6,7 +6,9 @@ A Compass install holds `service/bin/` beside the folder of this module:
 the binary of this system's target. A service runs from
 `<COMPASS_HOME>/service/<sha256>/`, so an update of the install never writes a
 file that a running service holds. A copy is in use while a process named by a
-file `<copy>/pids/<pid>` is alive.
+file `<copy>/pids/<pid>` is alive. A copy is built in a `.new-*` folder beside
+the copies, and one left by a client that stopped part way is removed once it is
+`STAGING_SECONDS` old.
 """
 
 import hashlib
@@ -15,8 +17,10 @@ import os
 import platform
 import re
 import shutil
+import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import proctree
@@ -24,6 +28,11 @@ import proctree
 BINARY = "compass-review-service"
 SERVICE_BIN = Path(__file__).resolve().parent.parent / "service" / "bin"
 MANIFEST = "manifest.json"
+STAGING_PREFIX = ".new-"
+# Far longer than a client takes to write one binary.
+STAGING_SECONDS = 3600
+# How long a file operation that Windows refuses is tried again.
+REFUSED_SECONDS = 2.0
 
 _WINDOWS = "x86_64-pc-windows-msvc"
 # The target of each pair of `sys.platform` and `platform.machine()` in lower
@@ -94,13 +103,26 @@ def _holds(binary, digest):
         return False
 
 
+def retry_while_refused(action):
+    """The result of `action`, run again for `REFUSED_SECONDS` while it meets a
+    PermissionError: Windows refuses to move a file over one that is open."""
+    deadline = time.monotonic() + REFUSED_SECONDS
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _write_copy(folder, name, data, digest):
     """Puts an executable `name` holding `data`, whose SHA-256 is `digest`, into
     `folder`. The folder is built under a temporary name and renamed into place.
     Where that rename is refused, the file is moved into the folder, unless the
-    folder already holds it."""
+    folder already holds it, as after another client's write."""
     folder.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".new-", dir=folder.parent))
+    staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=folder.parent))
     try:
         binary = staging / name
         binary.write_bytes(data)
@@ -108,15 +130,13 @@ def _write_copy(folder, name, data, digest):
         try:
             os.rename(staging, folder)
         except OSError:
-            if not _holds(folder / name, digest):
-                folder.mkdir(exist_ok=True)
-                try:
+            folder.mkdir(exist_ok=True)
+
+            def put():
+                if not _holds(folder / name, digest):
                     os.replace(binary, folder / name)
-                except OSError:
-                    # Windows refuses to replace a file that another client,
-                    # which has just put it there, is reading.
-                    if not _holds(folder / name, digest):
-                        raise
+
+            retry_while_refused(put)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -135,22 +155,38 @@ def _is_in_use(folder):
     return any(_is_live(record) for record in records)
 
 
+def _is_own_folder(path):
+    """Whether `path` is a folder itself, and no link, junction or other reparse
+    point, through which a removal would reach files elsewhere."""
+    info = path.lstat()
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISDIR(info.st_mode) and not reparse
+
+
 def _remove_unused_copies(root, kept):
-    """Removes each copy under `root`, other than `kept`, that no live process
-    uses. A copy is a folder named by a SHA-256. Its binary goes first, so where
-    the removal of a running binary is refused the copy stays whole."""
+    """Removes under `root` each copy, other than `kept`, that no live process
+    uses, and each staging folder older than `STAGING_SECONDS`. A copy is a
+    folder named by a SHA-256. Its binary goes first, so where the removal of a
+    running binary is refused the copy stays whole."""
     try:
         folders = list(root.iterdir())
     except OSError:
         return
     for folder in folders:
-        if folder.name == kept or not _DIGEST.fullmatch(folder.name):
+        staging = folder.name.startswith(STAGING_PREFIX)
+        if folder.name == kept or not (staging or _DIGEST.fullmatch(folder.name)):
             continue
         try:
-            if folder.is_symlink() or not folder.is_dir() or _is_in_use(folder):
+            if not _is_own_folder(folder):
                 continue
-            for name in (BINARY, BINARY + ".exe"):
-                (folder / name).unlink(missing_ok=True)
+            if staging:
+                if time.time() - folder.lstat().st_mtime < STAGING_SECONDS:
+                    continue
+            elif _is_in_use(folder):
+                continue
+            else:
+                for name in (BINARY, BINARY + ".exe"):
+                    (folder / name).unlink(missing_ok=True)
         except OSError:
             continue
         shutil.rmtree(folder, ignore_errors=True)
