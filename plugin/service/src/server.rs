@@ -1,12 +1,11 @@
 //! The HTTP server: one loop on `mio` for every socket, which sleeps until a
 //! socket, a thread or a timer has something for it. The main port takes
 //! `/attach`, and each attached project is served on a port of its own, with a
-//! secret of its own. The loop opens no file of a project: attaches run on
-//! threads, one at a time in the order they arrive, and each project's files
-//! are read by its worker, so that a slow or faulty project holds up no other.
-//! A project whose read is over its limit is not reachable until the read ends,
-//! and its requests that need its files are answered 503. An attach over its
-//! limit is given up, and the next one starts.
+//! secret of its own. The loop opens no file of a project: each attach runs on
+//! a thread of its own, and each project's files are read by its worker, so
+//! that a slow or faulty project holds up no other. A project whose read is
+//! over its limit is not reachable until the read ends, and its requests that
+//! need its files are answered 503. An attach over its limit is given up.
 //!
 //! A page is an event stream or a live request held open. While a project has
 //! one, its review folder is watched, and so is the folder of each page's
@@ -16,14 +15,13 @@
 //! arrived, the process ends as soon as it serves no project and no attach
 //! waits.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,8 +32,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use crate::fault::{self, Context, Progress};
 use crate::http::{Parsed, Request, parse_request, write_response, write_stream_opening};
 use crate::project::{
-    Attached, Attacher, Attempt, Done, Job, Outcome, OutcomeSender, Reply, STACK, Start, Table, Worker, open_listener,
-    start_attach,
+    Attached, Attacher, Attaches, Done, Job, Outcome, Reply, STACK, Start, Table, Worker, open_listener,
 };
 use crate::proof::{self, Challenges};
 use crate::pyvalue::{self, Value, to_os};
@@ -58,6 +55,8 @@ const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The largest body of a `/stop` and of an `/attach`.
 const STOP_BODY: usize = 4096;
 const ATTACH_BODY: usize = 64 * 1024;
+/// The most bytes kept of what a connection sends while its answer is made.
+const AHEAD: usize = 128 * 1024;
 
 pub struct Options {
     /// The Compass home.
@@ -105,6 +104,8 @@ struct Connection {
     refused: bool,
     /// A thread is making the answer, and no further request is read.
     waiting: bool,
+    /// The client stopped sending while its answer was made.
+    ended: bool,
     /// The page the connection is held open for. It takes no further request,
     /// and lasts until the client leaves or the project is released.
     page: Option<Page>,
@@ -265,12 +266,8 @@ struct Server {
     secret: String,
     challenges: Challenges,
     table: Table,
-    attacher: Arc<Attacher>,
-    outcome_sender: OutcomeSender,
-    outcomes: Receiver<(Token, Arc<Progress>, Outcome)>,
-    /// The attach the loop waits for, and those that arrived after it.
-    attaching: Option<(Token, Attempt)>,
-    attach_queue: VecDeque<(Token, String)>,
+    attaches: Attaches,
+    outcomes: Receiver<(Arc<Progress>, Outcome)>,
     reply_sender: Sender<Reply>,
     replies: Receiver<Reply>,
     waker: Arc<Waker>,
@@ -331,6 +328,7 @@ impl Server {
                         close_after: false,
                         refused: false,
                         waiting: false,
+                        ended: false,
                         page: None,
                         due: Some(Instant::now() + REQUEST_WAIT),
                         interest: Interest::READABLE,
@@ -356,6 +354,7 @@ impl Server {
     fn close(&mut self, token: Token) {
         if let Some(mut connection) = self.connections.remove(&token) {
             let _ = self.poll.registry().deregister(&mut connection.stream);
+            self.attaches.forget(token);
             if let Some(page) = connection.page {
                 let port = connection.port;
                 self.guarded(port, |server| server.page_left(port, page));
@@ -426,7 +425,32 @@ impl Server {
             connection.output = Vec::new();
             connection.sent = 0;
             if connection.waiting {
-                return self.watch_socket(token, Interest::READABLE, false);
+                // On the main port, where an attach is waited for, what
+                // arrives is kept for after the answer, so that the end of the
+                // client's sending is seen at once.
+                if connection.port != self.main_port || connection.input.len() >= AHEAD {
+                    return self.watch_socket(token, Interest::READABLE, false);
+                }
+                match connection.stream.read(&mut chunk) {
+                    Ok(0) => {
+                        // An attach that runs is answered: the client may only
+                        // have shut its sending side. One that waits for its
+                        // turn is not started.
+                        connection.ended = true;
+                        if !self.attaches.forget(token) {
+                            return self.watch_socket(token, Interest::READABLE, false);
+                        }
+                        connection.close_after = true;
+                        return self.reply(token, &Answer::refusal(503));
+                    }
+                    Ok(n) => connection.input.extend_from_slice(&chunk[..n]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        return self.watch_socket(token, Interest::READABLE, false);
+                    }
+                    Err(_) => return self.close(token),
+                }
+                continue;
             }
             let held = connection.page.is_some();
             if !held && connection.close_after {
@@ -557,6 +581,7 @@ impl Server {
         let Some(id) = read_review_id(name).filter(opens) else {
             return Some(Answer::refusal(403));
         };
+        fault::inject::at_loop(&id);
         if position.is_none() && !has_page_id(&request.query) {
             return Some(Answer::refusal(400));
         }
@@ -662,23 +687,6 @@ impl Server {
         }
     }
 
-    /// Gives up the running attach, whose folder does not answer, and starts
-    /// the next one.
-    fn give_up_attach(&mut self) {
-        let Some((token, attempt)) = &self.attaching else {
-            return;
-        };
-        let token = *token;
-        // One that has added its project answers by itself.
-        if !self.table.abandon(&attempt.progress) {
-            return;
-        }
-        report_unreachable(PathBuf::from(to_os(&attempt.vault)));
-        self.attaching = None;
-        self.reply(token, &Answer::unreachable());
-        self.start_queued();
-    }
-
     /// Holds the connection of `token` open for a page of the project on `port`,
     /// watching the `review` folder and the `folder` of the page's document.
     fn hold_page(&mut self, token: Token, port: u16, review: PathBuf, folder: Option<PathBuf>, is_stream: bool) {
@@ -732,6 +740,7 @@ impl Server {
         let Some(project) = self.projects.get_mut(&port) else {
             return;
         };
+        fault::inject::at_timer(&project.vault);
         if project.clock.take_watch_end(now)
             && let Some(review) = project.review.take()
         {
@@ -791,32 +800,19 @@ impl Server {
         let Some(vault) = body.as_ref().and_then(|body| body.get("vault")).and_then(Value::as_str) else {
             return Some(Answer::refusal(400));
         };
-        self.attach_queue.push_back((token, vault.to_string()));
         if let Some(connection) = self.connections.get_mut(&token) {
             connection.waiting = true;
         }
-        self.start_queued();
+        self.attaches.push(token, vault.to_string());
+        self.start_attaches();
         None
     }
 
-    /// Starts the attach of `vault` for the connection of `token`, the one the
-    /// loop then waits for.
-    fn start_attach(&mut self, token: Token, vault: String) -> io::Result<()> {
-        let attempt = start_attach(&self.attacher, token, vault, &self.outcome_sender, &self.waker)?;
-        self.attaching = Some((token, attempt));
-        Ok(())
-    }
-
-    /// Starts the next attach of the queue, if the loop waits for none.
-    fn start_queued(&mut self) {
-        while self.attaching.is_none() {
-            let Some((token, vault)) = self.attach_queue.pop_front() else {
-                return;
-            };
-            if let Err(error) = self.start_attach(token, vault) {
-                fault::report(&format!("attach: {error}"));
-                self.reply(token, &Answer::refusal(500));
-            }
+    /// Starts the queued attaches whose turn has come.
+    fn start_attaches(&mut self) {
+        for (token, status) in self.attaches.start() {
+            let answer = if status == 503 { Answer::unreachable() } else { Answer::refusal(status) };
+            self.reply(token, &answer);
         }
     }
 
@@ -878,23 +874,36 @@ impl Server {
         }
         let project = Served { key, secret, vault, review: None, clock: Clock::default(), worker: Worker::default() };
         self.projects.insert(port, project);
+        fault::inject::at_serve(&self.projects[&port].vault);
         self.start_release(port);
         Answer::attached()
     }
 
+    /// `serve`, so that its panic stays the project's: a project that was half
+    /// added is released.
+    fn add_project(&mut self, attached: Attached) -> Answer {
+        let (key, vault, port) = (attached.key.clone(), attached.vault.clone(), attached.port);
+        fault::guard(Context::Loop(vault), || self.serve(attached)).unwrap_or_else(|| {
+            self.release(port);
+            self.unlisten(port);
+            self.table.lock().served.remove(&key);
+            Answer::refusal(500)
+        })
+    }
+
     /// Answers the attaches that their threads have done.
     fn take_outcomes(&mut self) {
-        while let Ok((token, progress, outcome)) = self.outcomes.try_recv() {
+        while let Ok((progress, outcome)) = self.outcomes.try_recv() {
+            let Some((token, vault)) = self.attaches.finish(&progress) else {
+                continue;
+            };
             // An attach that was given up has been answered.
-            let Some((_, attempt)) = self.attaching.take_if(|(_, attempt)| Arc::ptr_eq(&attempt.progress, &progress))
-            else {
+            let Some(token) = token else {
+                self.start_attaches();
                 continue;
             };
             let answer = match outcome {
-                Outcome::Attached(attached) => {
-                    let vault = attached.vault.clone();
-                    fault::guard(Context::Loop(vault), || self.serve(attached)).unwrap_or_else(|| Answer::refusal(500))
-                }
+                Outcome::Attached(attached) => self.add_project(attached),
                 Outcome::Known(key) => {
                     let port = self.table.lock().served.get(&key).map(|held| held.port);
                     match port {
@@ -905,21 +914,23 @@ impl Server {
                             self.guarded(port, |server| server.start_release(port));
                             Answer::attached()
                         }
-                        // The project was released meanwhile, so it is attached anew.
-                        None => match self.start_attach(token, attempt.vault) {
-                            Ok(()) => continue,
-                            Err(error) => {
-                                fault::report(&format!("attach: {error}"));
-                                Answer::refusal(500)
-                            }
-                        },
+                        // The project was released meanwhile, so it is attached
+                        // anew for a client that still sends.
+                        None if self.connections.get(&token).is_none_or(|connection| connection.ended) => {
+                            Answer::refusal(503)
+                        }
+                        None => {
+                            self.attaches.push_first(token, vault);
+                            self.start_attaches();
+                            continue;
+                        }
                     }
                 }
                 Outcome::Refused(503) => Answer::unreachable(),
                 Outcome::Refused(status) => Answer::refusal(status),
             };
             self.reply(token, &answer);
-            self.start_queued();
+            self.start_attaches();
         }
     }
 
@@ -943,12 +954,15 @@ impl Server {
             .map(|(&port, _)| port)
             .collect();
         for port in timed {
-            let Some(vault) = self.projects.get(&port).map(|project| project.vault.clone()) else {
-                continue;
-            };
-            if fault::guard(Context::Loop(vault), || self.run_timers(port, now)).is_none()
+            if self.guarded(port, |server| server.run_timers(port, now)).is_none()
                 && let Some(project) = self.projects.get_mut(&port)
             {
+                // No timer stays due, so a fault that repeats waits its time.
+                if project.clock.take_watch_end(now)
+                    && let Some(review) = project.review.take()
+                {
+                    self.folders.release(&review);
+                }
                 project.clock.read(now, self.times, None);
             }
         }
@@ -962,10 +976,15 @@ impl Server {
         for port in stalled {
             self.mark_unreachable(port);
         }
-        if self.attaching.as_ref().is_some_and(|(_, attempt)| attempt.time_left(now).is_zero()) {
-            self.give_up_attach();
+        let silent = self.attaches.give_up(now);
+        if !silent.is_empty() {
+            for (token, vault) in silent {
+                report_unreachable(PathBuf::from(to_os(&vault)));
+                self.reply(token, &Answer::unreachable());
+            }
+            self.start_attaches();
         }
-        if self.end_by.is_none() && self.used && self.projects.is_empty() && self.attaching.is_none() {
+        if self.end_by.is_none() && self.used && self.projects.is_empty() && !self.attaches.is_waiting() {
             self.end_by = Some(now + END_WAIT);
             // The connections the main port still holds are taken, so that their
             // requests are answered.
@@ -986,11 +1005,7 @@ impl Server {
         let timers = self.projects.values().filter_map(|project| project.clock.next_due());
         let reads = self.projects.values().filter_map(|project| project.worker.time_left()).map(|left| now + left);
         // An attach that has added its project answers by itself.
-        let attach = self
-            .attaching
-            .iter()
-            .filter(|(_, attempt)| !attempt.progress.committed.load(Ordering::Acquire))
-            .map(|(_, attempt)| now + attempt.time_left(now));
+        let attach = self.attaches.time_left(now).map(|left| now + left);
         let due = dues
             .chain(timers)
             .chain(reads)
@@ -1042,11 +1057,8 @@ fn serve_until_end(home: &Path, options: Options) -> io::Result<()> {
         secret: proof::new_secret()?,
         challenges: Challenges::new()?,
         table,
-        attacher: Arc::new(attacher),
-        outcome_sender,
+        attaches: Attaches::new(attacher, outcome_sender, Arc::clone(&waker)),
         outcomes,
-        attaching: None,
-        attach_queue: VecDeque::new(),
         reply_sender,
         replies,
         waker: Arc::clone(&waker),

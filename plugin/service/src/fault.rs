@@ -73,6 +73,9 @@ fn now_ms() -> u64 {
 /// How far the thread of one job has come, read by the loop.
 #[derive(Default)]
 pub struct Progress {
+    /// The client of the attach has stopped sending: an attach that still waits
+    /// for its turn is not started.
+    pub left: AtomicBool,
     /// When the thread began its latest read; 0 before its first.
     read_at: AtomicU64,
     /// Whether the folder an attach names has answered.
@@ -285,7 +288,8 @@ pub fn install(home: &Path) {
     panic::set_hook(Box::new(on_panic));
 }
 
-/// The faults a test asks for by a review id.
+/// The faults a test asks for, by a review id or by the name of a project's
+/// folder.
 #[cfg(feature = "fault-injection")]
 pub mod inject {
     use std::path::Path;
@@ -328,9 +332,54 @@ pub mod inject {
             panic!("fault-injection: fault-panic-process");
         }
     }
+
+    /// The loop takes a request for a page of the review `id`.
+    pub fn at_loop(id: &str) {
+        if id == "fault-panic-loop" {
+            panic!("fault-injection: fault-panic-loop");
+        }
+    }
+
+    /// Whether the project of the `.compass` folder `vault` is in a folder
+    /// named `name`.
+    fn is_in(vault: &Path, name: &str) -> bool {
+        vault.parent().and_then(Path::file_name).is_some_and(|held| held == name)
+    }
+
+    /// An attach is about to check the folder of `vault`: several reads, each
+    /// just within its limit.
+    pub fn at_attach_check(vault: &Path) {
+        if is_in(vault, "fault-slow-attach") {
+            for _ in 0..4 {
+                super::tick();
+                thread::sleep(Duration::from_millis(850));
+            }
+        }
+    }
+
+    /// An attach has taken its turn on the project of `vault`.
+    pub fn at_attach(vault: &Path) {
+        if is_in(vault, "fault-panic-attach") {
+            panic!("fault-injection: fault-panic-attach");
+        }
+    }
+
+    /// The loop has added the project of `vault`.
+    pub fn at_serve(vault: &Path) {
+        if is_in(vault, "fault-panic-serve") {
+            panic!("fault-injection: fault-panic-serve");
+        }
+    }
+
+    /// The loop runs the timers of the project of `vault`.
+    pub fn at_timer(vault: &Path) {
+        if is_in(vault, "fault-panic-timer") {
+            panic!("fault-injection: fault-panic-timer");
+        }
+    }
 }
 
-/// No review id asks for a fault.
+/// No fault is asked for.
 #[cfg(not(feature = "fault-injection"))]
 pub mod inject {
     use std::path::Path;
@@ -341,4 +390,9 @@ pub mod inject {
     pub fn at_page(_: &str, _: &Table) {}
     pub fn at_change(_: &str) {}
     pub fn at_main_request(_: &str) {}
+    pub fn at_loop(_: &str) {}
+    pub fn at_attach_check(_: &Path) {}
+    pub fn at_attach(_: &Path) {}
+    pub fn at_serve(_: &Path) {}
+    pub fn at_timer(_: &Path) {}
 }

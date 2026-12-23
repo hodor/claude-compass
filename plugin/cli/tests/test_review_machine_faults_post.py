@@ -14,18 +14,23 @@ import json
 import os
 import random
 import shutil
+import socket
 import threading
 import time
 
 import pytest
 
 import reviewpost
+import reviewserve
+from tests import servicebin
 from tests.test_review_machine_faults import (
     BAR,
     FAULTS,
     block,  # noqa: F401  (fixture)
     events_path,
     fault_build,  # noqa: F401  (fixture)
+    holds_panic,
+    is_named_unreachable,
     live_path,
     month_log,
     open_events,
@@ -37,17 +42,22 @@ from tests.test_review_machine_faults import (
     timed_attach,
 )
 from tests.test_review_serve_projects import (  # noqa: F401
+    PORT_LOCK,
     PORT_RECORD,
     WINDOWS_ONLY,
     ask_challenge,
     build_call,
+    connect_page,
+    proves,
     template,  # noqa: F401  (fixture)
+    try_rename,
     wait_until,
     world,  # noqa: F401  (fixture)
 )
+from tests.test_review_serve_projects_post import make_attach_request, read_until_closed
 
-# The longest a command waits for the service it starts, `DETACH_SECONDS`.
-CLIENT_LIMIT = 20
+# The longest a healthy attach takes beside folders that do not answer.
+HEALTHY_LIMIT = 2.0
 
 
 def serve_json(project):
@@ -83,10 +93,12 @@ def wait_for_events(world, project, seconds=15):
     return wait_until(lambda: open_events(world, project, seconds=2.0) == 200, seconds)
 
 
-@pytest.mark.parametrize("stuck", [5, 15])
-def test_attaches_of_unanswering_folders_keep_no_healthy_attach_past_the_client_limit(world, block, stuck):
-    """Adversarial where: attaches run one at a time in the order they arrive,
-    so a healthy project waits the summed limits of the folders before it."""
+@pytest.mark.parametrize("stuck", [5, 15, 20, 40, 70])
+def test_attaches_of_unanswering_folders_delay_no_healthy_attach(world, block, stuck):
+    """Adversarial where: an attach waits for the folder of another project, so a
+    healthy project waits the summed limits of the folders before it, or folders
+    that hang keep every attach thread. 70 is more than the attaches the loop
+    waits for at once."""
     first = world.project()
     world.start(first)
     bad = [world.project() for _ in range(stuck)]
@@ -98,13 +110,117 @@ def test_attaches_of_unanswering_folders_keep_no_healthy_attach_past_the_client_
                for number, project in enumerate(bad)]
     for thread in threads:
         thread.start()
-    time.sleep(1.0)
+    time.sleep(0.5)
 
     patient_attach(world, healthy.vault, results, "healthy")
 
     status, seconds = results["healthy"]
-    assert (status, seconds < CLIENT_LIMIT) == (200, True), (
+    print(f"healthy attach behind {stuck} unanswering folders: {status} in {seconds:.3f} s")
+    assert (status, seconds < HEALTHY_LIMIT) == (200, True), (
         f"behind {stuck} unanswering folders the healthy attach was answered {status} after {seconds:.1f} s")
+    for thread in threads:
+        thread.join(30)
+    assert [results.get(number, (None,))[0] for number in range(stuck)] == [503] * stuck
+
+
+@WINDOWS_ONLY
+def test_a_given_up_attach_keeps_no_thread(world, block):
+    """Adversarial where: the thread of a given-up attach stays in the open of a
+    folder that never answers, so each such folder takes a place for good."""
+    first = world.project()
+    world.start(first)
+    pid = world.read_record()["pid"]
+    threads, _ = settle(pid)
+    bad = [world.project() for _ in range(5)]
+    for project in bad:
+        block(serve_json(project), b"{}")
+
+    assert [timed_attach(world, project.vault)[0] for project in bad] == [503] * len(bad)
+
+    after = settle(pid)
+    assert after[0] <= threads + 1, f"5 given-up attaches left threads: {threads} -> {after[0]}"
+
+
+@pytest.mark.parametrize("spelled", ["alike", "another way"])
+@pytest.mark.parametrize("leaves", ["closes", "shuts its sending side"])
+def test_a_queued_attach_whose_client_has_gone_is_not_started(world, block, leaves, spelled):
+    """Adversarial where: an attach that waits for its turn behind one of the
+    same project, however its vault is spelled, starts after its client left, or
+    a client that only shut its sending side is left with no answer."""
+    first = world.project()
+    world.start(first)
+    main, pid = world.read_record()["port"], world.read_record()["pid"]
+    project = world.project()
+
+    def written():
+        try:
+            return project.info["pid"] == pid
+        except (OSError, ValueError, KeyError):
+            return False
+
+    results, answer = {}, None
+    sock = socket.create_connection(("127.0.0.1", main), timeout=10)
+    try:
+        other = project.folder / ".." / project.folder.name / ".compass"
+        request = make_attach_request(world, project.vault if spelled == "alike" else other)
+        # The lock of the port record holds the first attach after it wrote
+        # `serve.json`, whose next reader waits.
+        with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+            thread = threading.Thread(target=patient_attach, args=(world, project.vault, results, "first"),
+                                      daemon=True)
+            thread.start()
+            assert wait_until(written, 3), "the first attach wrote no serve.json"
+            block(project.serve_json, project.serve_json.read_bytes())
+            sock.sendall(request)
+            time.sleep(0.3)
+            if leaves == "closes":
+                sock.close()
+            else:
+                sock.shutdown(socket.SHUT_WR)
+                answer = read_until_closed(sock, seconds=2.0)
+            time.sleep(0.3)
+        thread.join(20)
+    finally:
+        sock.close()
+    assert results["first"][0] == 200
+    time.sleep(2.0)
+    assert not is_named_unreachable(world, project), "the attach of a client that left ran"
+    assert answer is None or answer.startswith(b"HTTP/1.1 503 "), answer
+
+
+def test_an_attach_whose_client_has_gone_does_not_undo_a_later_stop(world):
+    """Adversarial where: an attach that a stop overtook is started again for a
+    client that left, and serves the project that was stopped."""
+    first = world.start(world.project())
+    main = world.read_record()["port"]
+    world.attach(world.project())
+    port, secret = first.port, first.secret
+    sock = socket.create_connection(("127.0.0.1", main), timeout=10)
+    try:
+        request = make_attach_request(world, first.vault)
+        with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+            sock.sendall(request)
+            time.sleep(0.3)
+            sock.close()
+            time.sleep(0.3)
+            assert world.stop(first) == 200
+    finally:
+        sock.close()
+    time.sleep(2.0)
+    assert not proves(port, secret), "the stopped project is served again"
+
+
+def test_a_copy_of_a_served_project_gets_a_secret_of_its_own_whatever_port_it_names(world):
+    """Adversarial where: a copy is told from its source by the port its
+    `serve.json` names, so one that names another port keeps the source's
+    secret."""
+    source = world.start(world.project())
+    copy = world.project()
+    copy.write_info(source.port + 40, source.secret)
+
+    world.attach(copy)
+
+    assert copy.secret != source.secret
 
 
 def test_a_project_is_marked_and_cleared_again_each_time_its_folder_stops_and_answers(world, block):
@@ -399,3 +515,98 @@ def test_a_panic_while_attaches_are_queued_leaves_every_attach_answered(world, b
 
     assert [results.get(number, (None,))[0] for number in range(4)] == [503, 503, 503, 200], results
     assert process.poll() is None
+
+
+# -- the guards ---------------------------------------------------------------
+
+HOOKS = ("fault-panic-loop", "fault-panic-serve", "fault-panic-timer", "fault-panic-attach", "fault-slow-attach")
+
+
+def named_project(world, name):
+    """A copy of the template in a folder called `name`, which names a fault to
+    the test build."""
+    project = world.project()
+    folder = project.folder.with_name(name)
+    project.folder.rename(folder)
+    project.folder, project.vault = folder, folder / ".compass"
+    return project
+
+
+def assert_lives(world, process, other):
+    """The service still runs, and `other` answers `/ping` and reads its files."""
+    worst, proved = sample_ping(other, 1.0)
+    assert process.poll() is None, f"the panic ended the service (exit {process.poll()})"
+    assert proved and worst < BAR, f"/ping of the other project: worst {worst:.3f} s, proved {proved}"
+    assert open_events(world, other) == 200
+
+
+def test_a_panic_of_the_loop_at_a_request_stays_its_projects(world, start_faulty):
+    """Adversarial where: the work the loop does for a request of a project runs
+    unguarded, so its panic ends the process."""
+    project, other = world.project(), world.project()
+    process = start_faulty(project)
+    world.attach(other)
+
+    assert open_events(world, project, "fault-panic-loop", seconds=5.0) == 500
+
+    assert_lives(world, process, other)
+    assert open_events(world, project) == 200
+    assert holds_panic(read_log(project_log(project)), "fault-panic-loop")
+
+
+@pytest.mark.parametrize("name", ["fault-panic-serve", "fault-panic-attach"])
+def test_a_panic_of_an_attach_refuses_that_attach_alone(world, start_faulty, name):
+    """Adversarial where: the attach thread, or the loop as it adds the project,
+    runs unguarded, so a panic ends the process; or the half-added project keeps
+    its claim or its port, and the next attach is answered another way."""
+    other = world.project()
+    bad = named_project(world, name)
+    process = start_faulty(other)
+
+    assert [timed_attach(world, bad.vault)[0] for _ in range(2)] == [500, 500]
+
+    assert_lives(world, process, other)
+    assert holds_panic(read_log(project_log(bad)), name)
+
+
+def test_a_panic_of_a_timer_stays_its_projects(world, start_faulty):
+    """Adversarial where: the timers of a project run unguarded, so a panic in one
+    ends the process."""
+    other = world.project()
+    timed = named_project(world, "fault-panic-timer")
+    process = start_faulty(other, "--watch-release-seconds", "1", "--idle-release-seconds", "1")
+    world.attach(timed)
+
+    assert wait_until(lambda: "fault-panic-timer" in read_log(project_log(timed)), 10), "no timer ran"
+
+    assert_lives(world, process, other)
+    assert holds_panic(read_log(project_log(timed)), "fault-panic-timer")
+
+    connect_page(world, timed).leave()
+
+    assert wait_until(lambda: try_rename(timed.folder), 10), "the folder stays watched after the panic"
+
+
+def test_an_attach_of_reads_each_within_their_limit_is_given_up(world, start_faulty):
+    """Adversarial where: only each read of an attach is limited, so a folder that
+    answers every read just in time holds the attach past any limit."""
+    other = world.project()
+    slow = named_project(world, "fault-slow-attach")
+    process = start_faulty(other)
+
+    status, body, seconds = timed_attach(world, slow.vault)
+
+    assert (status, b"reachable" in body, seconds < 3.0) == (503, True, True), (status, body, seconds)
+    assert_lives(world, process, other)
+
+
+def test_the_release_binaries_hold_no_hook_id(fault_build):
+    """Adversarial where: a hook is compiled outside the feature, so a folder name
+    or a review id can crash a user's service."""
+    test_build = fault_build.read_bytes()
+    assert all(name.encode("ascii") in test_build for name in HOOKS), "an id is missing from the test build"
+    manifest = json.loads((servicebin.SERVICE / "bin" / "manifest.json").read_text(encoding="utf-8"))
+    for binary in [*(servicebin.SERVICE / "bin" / entry["file"] for entry in manifest.values()),
+                   servicebin.build_host_binary()]:
+        held = [name for name in HOOKS if name.encode("ascii") in binary.read_bytes()]
+        assert not held, f"{binary} holds {held}"

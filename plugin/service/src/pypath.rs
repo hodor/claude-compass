@@ -76,7 +76,7 @@ pub fn join(base: &Path, file: &str) -> PathBuf {
 /// `os.path.normcase`: on Windows, one separator and the lower case of the
 /// invariant locale.
 #[cfg(windows)]
-fn normcase(path: &OsStr) -> OsString {
+pub fn normcase(path: &OsStr) -> OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr::null;
 
@@ -106,7 +106,7 @@ fn normcase(path: &OsStr) -> OsString {
 }
 
 #[cfg(not(windows))]
-fn normcase(path: &OsStr) -> OsString {
+pub fn normcase(path: &OsStr) -> OsString {
     path.to_os_string()
 }
 
