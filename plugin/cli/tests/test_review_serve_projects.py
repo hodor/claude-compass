@@ -1,46 +1,52 @@
 """One review service process serves many projects, each on its own port.
 
-The interface these tests hold the service to.
+The service is the Rust binary. The tests start it with `servicectl.py` and
+speak to it over HTTP and through its files only.
 
-    service = reviewserve.Service(<first vault>, port=P)
-    service.start()
-    service.attach(<another vault>)
-        Adds a project inside the running process, on a listener of its own.
-        `<vault>/tmp/review/serve.json` (`{"port", "pid", "secret"}`) then names
-        the project's port and secret. The port is the one `serve.json` already
-        names when it is free, else a free one; the secret is kept.
+    python servicectl.py attach <vault> [--watch-release-seconds S] [--idle-release-seconds S]
+        Starts a service when the machine record names none that proves the
+        machine secret, then attaches <vault>. Exits 0 once the vault is
+        attached, non-zero when it is not. The two flags go to a service this
+        call starts. The service keeps none of the call's input or output.
 
-Every route of a project is served on that project's port, with its own Host,
-Origin, token and `/ping` proof. `POST /stop` on a port releases that project
-alone. A project's folders are watched from the time a page of it connects (its
-event stream or its bar's live request) until 60 s after the last page leaves.
-A project with no page and no open review for 3,600 s is released.
+    <COMPASS_HOME>/review-service.json
+        {"pid", "port", "secret", "protocol",
+         "stamp": {"commit", "time", ...}, "started"}
+    POST /attach on the main port, {"vault": <absolute .compass folder>}, proved
+        with `reviewpost.prove_call(<machine secret>, "attach", <main port>,
+        challenge, body)`: 200 attaches, 403 refuses the call.
+    GET /ping?nonce= on every port, answered as the Python service answers it.
+    <vault>/tmp/review/serve.json   {"port", "pid", "secret"}
+    POST /stop on a project's port, proved with the project's secret.
 
-Time: the service's waits of 60 s and 3,600 s are timers of its loop, measured
-with `time.monotonic` or `time.time` looked up on the `time` module, so a test
-moves the clock forward and sends one request to wake the loop.
+A test marked as expected to fail needs a route, a watch or a timer that the
+task its mark names serves.
 
-Adversarial themes: a handler that still reads the first project's vault,
-secret or port; a map keyed by review id alone, shared by projects whose ids
-collide; a watch or an idle timer that belongs to the process instead of the
-project; a watch that a later request starts again; a background process whose
-working folder or interpreter lies inside a project.
+Adversarial themes: a handler that still reads the first project's secret or
+port; a second listener for one project; a port record written outside its
+lock or keyed differently from the Python writers; an answer the Python command
+line cannot read; a released project that still answers; a watch or an idle
+timer that belongs to the process instead of the project; a service that holds
+a project's folder.
 
 Every project is a copy of one template, so all of them hold the same review id.
 """
 
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -52,7 +58,8 @@ import reviewlib  # noqa: E402
 import reviewpost  # noqa: E402
 import reviewserve  # noqa: E402
 from commands import review as review_command  # noqa: E402
-from tests.test_review_notes import COMPASS, make_message, make_note, make_notes_body  # noqa: E402
+from tests import servicebin  # noqa: E402
+from tests.test_review_notes import make_message, make_note, make_notes_body  # noqa: E402
 from tests.test_review_serve import (  # noqa: E402
     DECK_PAGE,
     ask_challenge,
@@ -67,45 +74,124 @@ from tests.test_review_serve import (  # noqa: E402
     wait_port_closed,
 )
 
+SERVICECTL = Path(__file__).with_name("servicectl.py")
+CTL_SECONDS = 60
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OWNER_RANGE = range(8760, 8970)
+# The ports from the first one a test gives the service, as `reviewserve.PORT_TRIES` counts them.
+PORT_TRIES = 200
+MACHINE_RECORD = "review-service.json"
+PORT_RECORD = "review-ports.json"
+PORT_LOCK = "review-ports.lock"
 PAGE = 1
 RECORD_REL = "specs/SPEC-001-x.md"
 PAGE_REL = "specs/SPEC-001-x.html"
 COUNTS = [2, 20]
+# The two times of the service, set short.
+WATCH_SECONDS = 3
+IDLE_SECONDS = 5
+SHORT = ("--watch-release-seconds", str(WATCH_SECONDS), "--idle-release-seconds", str(IDLE_SECONDS))
 WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32",
                                   reason="only Windows refuses to rename a folder that is watched or is in use")
 
 
-# -- the clock ---------------------------------------------------------------
-
-class Clock:
-    """`time.monotonic` and `time.time` run at their own pace, shifted forward
-    by what the test has added."""
-
-    def __init__(self, monkeypatch):
-        self.offset = 0.0
-        real_monotonic, real_time = time.monotonic, time.time
-        monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + self.offset)
-        monkeypatch.setattr(time, "time", lambda: real_time() + self.offset)
-
-    def now(self):
-        return time.monotonic()
-
-    def reach(self, since, seconds):
-        """Move forward until `seconds` have passed since `since`."""
-        self.offset += max(0.0, seconds - (time.monotonic() - since))
+def mark_served_by(task, needs):
+    """The mark of a contract `task` serves: expected to fail until it does."""
+    return pytest.mark.xfail(strict=True, reason=f"{task} serves {needs}")
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    return Clock(monkeypatch)
+# -- the service's process ----------------------------------------------------
+
+def read_image(pid):
+    """The path of the program process `pid` runs, or "" when it cannot be told."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                      ctypes.POINTER(wintypes.DWORD)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            text = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(text))
+            return text.value if kernel.QueryFullProcessImageNameW(handle, 0, text, ctypes.byref(size)) else ""
+        finally:
+            kernel.CloseHandle(handle)
+    if os.path.isdir("/proc"):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return ""
+    done = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    return done.stdout.strip()
 
 
-def wake(port):
-    """Requests that wake the loop, so its due timers run."""
-    for _ in range(2):
-        http_request(port, "GET", "/ping")
-        time.sleep(0.2)
+def is_service(pid):
+    return (isinstance(pid, int) and pid > 0 and pid != os.getpid() and reviewpost.is_alive(pid)
+            and Path(read_image(pid)).name.startswith("compass-review-service"))
+
+
+def wait_until(check, seconds):
+    """Whether `check()` turns true within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def stop_process(pid):
+    """End the service `pid`; a process of any other program is left alone."""
+    if is_service(pid):
+        kill_pid(pid)
+        wait_until(lambda: not reviewpost.is_alive(pid), 10)
+
+
+# -- ports and proofs ---------------------------------------------------------
+
+def is_taken(port):
+    """Whether some socket holds `port` of 127.0.0.1, told without connecting."""
+    with socket.socket() as sock:
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def list_open_ports(ports):
+    """Those of `ports` that take a connection."""
+    with ThreadPoolExecutor(32) as pool:
+        return [port for port, is_open in zip(ports, pool.map(port_open, ports)) if is_open]
+
+
+def proves(port, secret):
+    """Whether the service on `port` answers `/ping` with the proof of `secret`."""
+    nonce = secrets.token_hex(16)
+    try:
+        code, _, body = http_request(port, "GET", f"/ping?nonce={nonce}")
+    except (OSError, http.client.HTTPException):
+        return False
+    return code == 200 and json.loads(body).get("proof") == reviewserve.ping_proof(secret, nonce)
+
+
+def read_status(port, method, path, **options):
+    return http_request(port, method, path, **options)[0]
+
+
+def is_same_folder(one, other):
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
 
 
 # -- projects ----------------------------------------------------------------
@@ -158,8 +244,15 @@ class Project:
         self.rid = rid
 
     @property
+    def serve_json(self):
+        return reviewlib.review_dir(self.vault) / "serve.json"
+
+    @property
     def info(self):
-        return json.loads((reviewlib.review_dir(self.vault) / "serve.json").read_text(encoding="utf-8"))
+        return json.loads(self.serve_json.read_text(encoding="utf-8"))
+
+    def write_info(self, port, secret):
+        reviewserve.write_info(self.vault, {"port": port, "pid": 0, "secret": secret})
 
     @property
     def port(self):
@@ -172,6 +265,9 @@ class Project:
     @property
     def token(self):
         return token_for(self.secret, self.rid)
+
+    def answers(self):
+        return proves(self.port, self.secret)
 
     def bar(self, tail="", token=None):
         return f"/r/{self.rid}/{token or self.token}{tail}"
@@ -197,69 +293,6 @@ class Project:
         body = json.loads(self.notes.read_text(encoding="utf-8"))
         body["notes"][0]["messages"].append(make_message("compass", text, 2))
         self.notes.write_text(json.dumps(body), encoding="utf-8")
-
-
-class World:
-    """Scratch projects and the one service that serves them."""
-
-    def __init__(self, base, template):
-        self.base = base
-        self.template = template
-        self.made = 0
-        self.services = []
-        self.holds = []
-
-    def project(self, bare=False):
-        """A copy of the template, or with `bare` a project with no review."""
-        folder = self.base / f"p{self.made:02d}"
-        self.made += 1
-        source, rid = self.template
-        if bare:
-            (folder / ".compass").mkdir(parents=True)
-        else:
-            shutil.copytree(source, folder)
-        return Project(folder, rid)
-
-    def start(self, first, **options):
-        service = reviewserve.Service(first.vault, port=free_start_port(1), **options)
-        service.start()
-        self.services.append(service)
-        return service
-
-    def serve(self, count, **options):
-        """`(service, projects)`: one process serving `count` projects."""
-        projects = [self.project() for _ in range(count)]
-        service = self.start(projects[0], **options)
-        for project in projects[1:]:
-            service.attach(project.vault)
-        return service, projects
-
-    def hold(self, port, path):
-        held = HeldRequest(port, path)
-        self.holds.append(held)
-        return held
-
-    def close(self):
-        for held in self.holds:
-            held.leave()
-        for service in self.services:
-            service.stop()
-
-
-@pytest.fixture
-def world(tmp_path_factory, template, monkeypatch):
-    open_listener = getattr(reviewserve, "open_listener", None)
-
-    def never_the_owner_range(port):
-        if port in OWNER_RANGE:
-            raise OSError("a test never listens on the review ports of the machine")
-        return open_listener(port)
-
-    if open_listener is not None:
-        monkeypatch.setattr(reviewserve, "open_listener", never_the_owner_range)
-    world = World(tmp_path_factory.mktemp("w"), template)
-    yield world
-    world.close()
 
 
 class HeldRequest:
@@ -302,21 +335,135 @@ class HeldRequest:
         self.sock.close()
 
 
+class World:
+    """Scratch projects, a scratch Compass home and the one service of that home."""
+
+    def __init__(self, base, template):
+        self.base = base
+        self.template = template
+        self.home = base / "home"
+        self.home.mkdir()
+        # Below the ports the system gives a client, so a test's own connections hold none above it.
+        self.first_port = free_start_port(1)
+        while self.first_port > 49000:
+            self.first_port = free_start_port(1)
+        self.made = 0
+        self.projects = []
+        self.pids = set()
+        self.holds = []
+
+    def project(self, bare=False):
+        """A copy of the template, or with `bare` a project with no review."""
+        folder = self.base / f"p{self.made:02d}"
+        self.made += 1
+        source, rid = self.template
+        if bare:
+            (folder / ".compass").mkdir(parents=True)
+        else:
+            shutil.copytree(source, folder)
+        project = Project(folder, rid)
+        self.projects.append(project)
+        return project
+
+    def read_record(self):
+        record = json.loads((self.home / MACHINE_RECORD).read_text(encoding="utf-8"))
+        self.pids.add(record.get("pid"))
+        return record
+
+    def read_ports(self):
+        return json.loads((self.home / PORT_RECORD).read_text(encoding="utf-8-sig"))
+
+    def read_recorded_port(self, vault):
+        """The port the port record keeps under the key the Python writers use."""
+        return self.read_ports().get(str(Path(vault).resolve()))
+
+    def ctl(self, *args, cwd=None):
+        if not SERVICECTL.is_file():
+            pytest.fail(f"{SERVICECTL} is missing: nothing starts the service", pytrace=False)
+        servicebin.build_host_binary()
+        try:
+            return subprocess.run([sys.executable, str(SERVICECTL), *args], capture_output=True, text=True,
+                                  timeout=CTL_SECONDS, cwd=str(cwd or self.base), creationflags=NO_WINDOW)
+        finally:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                self.read_record()
+
+    def start(self, project, *flags, cwd=None):
+        done = self.ctl("attach", str(project.vault), *flags, cwd=cwd)
+        assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+        self.read_record()
+        return project
+
+    def attach_body(self, body, **options):
+        """A proved `POST /attach` of the bytes `body` on the main port."""
+        record = self.read_record()
+        port = record["port"]
+        data, headers = build_call(port, record["secret"], "attach", body, ask_challenge(port))
+        return http_request(port, "POST", "/attach", body=data, headers=headers, **options)
+
+    def attach_call(self, vault):
+        return self.attach_body(json.dumps({"vault": str(vault)}).encode("utf-8"))[0]
+
+    def attach(self, project):
+        assert self.attach_call(project.vault) == 200, project.folder.name
+        return project
+
+    def serve(self, count, *flags):
+        """`count` projects in one process."""
+        projects = [self.project() for _ in range(count)]
+        self.start(projects[0], *flags)
+        for project in projects[1:]:
+            self.attach(project)
+        return projects
+
+    def find_listeners(self):
+        """The ports held from the first port up, over more than the projects of a test."""
+        ports = set(range(self.first_port, self.first_port + 40))
+        ports.add(self.read_record()["port"])
+        return {port for port in ports if is_taken(port)}
+
+    def stop(self, project):
+        return post_call(project.port, project.secret, "stop", {})[0]
+
+    def hold(self, port, path):
+        held = HeldRequest(port, path)
+        self.holds.append(held)
+        return held
+
+    def close(self):
+        for held in self.holds:
+            held.leave()
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            self.read_record()
+        for project in self.projects:
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                self.pids.add(project.info["pid"])
+        for pid in self.pids:
+            stop_process(pid)
+
+
+@pytest.fixture
+def world(tmp_path_factory, template, monkeypatch):
+    world = World(tmp_path_factory.mktemp("w"), template)
+    monkeypatch.setenv("COMPASS_HOME", str(world.home))
+    monkeypatch.setenv("COMPASS_REVIEW_PORT", str(world.first_port))
+    yield world
+    world.close()
+
+
 def connect_page(world, project, kind="events"):
     """A connected page of `project`: its event stream or its bar's live
     request, held by the service."""
     if kind == "events":
         held = world.hold(project.port, project.page("/events"))
         assert held.read_until(b"\r\n\r\n"), "the event stream did not open"
-        assert held.received.startswith(b"HTTP/1.1 200") or b" 200 " in held.received.split(b"\r\n")[0], held.received
+        assert b" 200 " in held.received.split(b"\r\n")[0], held.received
     else:
         held = world.hold(project.port, project.live())
+        held.read_until(b"\r\n", 0.3)
+        assert not held.received or b" 200 " in held.received.split(b"\r\n")[0], held.received
     time.sleep(0.5)
     return held
-
-
-def status(port, method, path, **options):
-    return http_request(port, method, path, **options)[0]
 
 
 # -- renaming ----------------------------------------------------------------
@@ -349,434 +496,834 @@ def renames_within(folder, seconds=3.0):
         time.sleep(0.1)
 
 
-# -- every route belongs to its project ---------------------------------------
+# -- ports, secrets and records -----------------------------------------------
 
 @pytest.mark.parametrize("count", COUNTS)
 def test_each_project_gets_a_port_and_a_secret_of_its_own(world, count):
     """Adversarial where: an attached project is given the first project's port
-    or secret, its `serve.json` is not written or names another process, or one
-    `/ping` proof answers for every project."""
-    _, projects = world.serve(count)
+    or secret or the machine secret, its `serve.json` is not written or names
+    another process, one `/ping` proof answers for every project, or the port
+    record misses a project or keys it unlike the Python writers."""
+    projects = world.serve(count)
+    record = world.read_record()
     infos = [project.info for project in projects]
-    assert len({info["port"] for info in infos}) == count
-    assert len({info["secret"] for info in infos}) == count
-    assert not [info["port"] for info in infos if info["port"] in OWNER_RANGE]
-    assert {info["pid"] for info in infos} == {os.getpid()}
-    nonce = "n0" * 16
+    ports = [info["port"] for info in infos]
+    assert len(set(ports)) == count and record["port"] not in ports, (record["port"], ports)
+    scratch = range(world.first_port, world.first_port + PORT_TRIES)
+    assert [port for port in ports if port not in scratch or port in OWNER_RANGE] == []
+    assert len({info["secret"] for info in infos} | {record["secret"]}) == count + 1
+    assert {info["pid"] for info in infos} == {record["pid"]}
+    assert is_service(record["pid"]), record["pid"]
     for project in projects:
-        answer = json.loads(http_request(project.port, "GET", f"/ping?nonce={nonce}")[2])
-        assert answer["proof"] == reviewserve.ping_proof(project.secret, nonce), project.folder.name
+        assert project.answers(), project.folder.name
+        assert world.read_recorded_port(project.vault) == project.port, (project.folder.name, world.read_ports())
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_every_route_of_a_port_reads_and_writes_that_projects_files(world, count):
-    """Adversarial where: a handler, or a helper under it, still reads the first
-    project's vault after the port picked the project, so a page, record, file,
-    note, record save or Finish of one project reaches another's folder."""
-    _, projects = world.serve(count)
+def test_the_command_line_proves_each_projects_service(world, monkeypatch, count):
+    """Adversarial where: `serve.json` or the `/ping` answer is JSON the command
+    line's own reader does not take (it reads `"proof": "` and `"challenge": "`
+    with their spaces), so every `--reply` silently finds no service."""
+    projects = world.serve(count)
     for number, project in enumerate(projects):
-        marker = f"marker-of-project-{number:02d}-end"
-        page = project.vault / PAGE_REL
-        page.write_bytes(page.read_bytes().replace(b"</body>", f"<p>{marker}</p></body>".encode("ascii")))
-        (project.vault / RECORD_REL).write_bytes(f"# {marker}\n".encode("ascii"))
-        (page.parent / "extra.css").write_text(f"/* {marker} */", encoding="utf-8")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project.folder))
+        assert reviewpost.read_service() == (project.port, project.secret), project.folder.name
+        assert reviewpost.ask_challenge(project.port, project.secret), project.folder.name
+        other = projects[(number + 1) % count]
+        assert reviewpost.ask_challenge(project.port, other.secret) is None, project.folder.name
+        assert reviewserve.find_running(project.vault) == project.info, project.folder.name
 
-    for number, project in enumerate(projects):
-        marker = f"marker-of-project-{number:02d}-end".encode("ascii")
-        port = project.port
-        for name, path in (("page", project.page()), ("record", project.bar("/record?document=0")),
-                           ("file beside the page", project.page("/files/extra.css"))):
-            code, _, body = http_request(port, "GET", path)
-            assert (code, marker in body) == (200, True), (number, name, code)
-        code, _, body = http_request(port, "GET", project.bar())
-        assert code == 200, (number, "bar", code)
-        assets = re.findall(rb"/static/[0-9a-zA-Z]+\.(?:js|css)", body)
-        assert assets, (number, "the bar names no script or style")
-        for asset in assets:
-            assert status(port, "GET", asset.decode("ascii")) == 200, (number, asset)
 
-    others = {project: (project.vault / RECORD_REL).read_bytes() for project in projects}
-    notes = {project: project.notes.read_bytes() for project in projects}
-    target = projects[-1]
-    note = make_note("n9")
-    assert status(target.port, "POST", target.page("/message"),
-                  body={"type": "notes", "rev": 1, "notes": [note]}) == 200
-    base = hashlib.sha256(others[target]).hexdigest()
-    assert status(target.port, "POST", target.bar("/record"),
-                  body={"document": 0, "text": "# saved on the last project\n", "base": base}) == 200
-    assert (target.vault / RECORD_REL).read_bytes() == b"# saved on the last project\n"
-    assert "n9" in target.note_ids()
-    assert status(target.port, "POST", target.bar("/done"), body={}) == 200
-    assert reviewlib.has_ended(target.request_file())
-    for project in projects[:-1]:
-        assert (project.vault / RECORD_REL).read_bytes() == others[project], project.folder.name
-        assert project.notes.read_bytes() == notes[project], project.folder.name
-        assert not reviewlib.has_ended(project.request_file()), project.folder.name
+def test_the_machine_record_names_the_running_service(world):
+    """Adversarial where: the record lacks a field a client reads, names another
+    process or port, carries a protocol number or commit other than the
+    binary's, or leaves its temporary file behind."""
+    before = time.time()
+    world.start(world.project())
+    after = time.time()
+    record = world.read_record()
+    said = subprocess.run(servicebin.build_command(servicebin.build_host_binary()) + ["--version"],
+                          capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout
+    protocol = int(re.search(r"^protocol (\d+)$", said, re.MULTILINE).group(1))
+    commit = re.search(r"^commit (\S+)", said, re.MULTILINE).group(1)
+    assert is_service(record["pid"]), record
+    assert proves(record["port"], record["secret"]), record["port"]
+    assert record["port"] not in OWNER_RANGE
+    assert len(record["secret"]) >= reviewserve.SECRET_MIN
+    assert record["protocol"] == protocol
+    assert record["stamp"]["commit"] == commit and "time" in record["stamp"], record["stamp"]
+    assert before - 2 <= record["started"] <= after + 2, (before, record["started"], after)
+    assert [path.name for path in world.home.glob("*.tmp")] == []
+
+
+def test_attach_opens_only_to_a_holder_of_the_machine_secret(world):
+    """Adversarial where: `/attach` skips one part of the proof (the secret, the
+    call's name, the port, the body, the one-time challenge) or one of the Host
+    and Origin checks, or a project's port takes it, so an agent's page makes the
+    service serve a folder of its choice."""
+    first = world.start(world.project())
+    target = world.project()
+    record = world.read_record()
+    main, secret = record["port"], record["secret"]
+    body = json.dumps({"vault": str(target.vault)}).encode("utf-8")
+    other_body = json.dumps({"vault": str(first.vault)}).encode("utf-8")
+
+    def call(key=secret, name="attach", signed=body, port=main, challenge=None, **options):
+        _, headers = build_call(port, key, name, signed, challenge or ask_challenge(main))
+        return http_request(main, "POST", "/attach", body=body, headers=headers, **options)[0]
+
+    refused = {
+        "no proof": read_status(main, "POST", "/attach", body=body),
+        "a project's secret": call(key=first.secret),
+        "the proof of another call": call(name="stop"),
+        "the proof of another body": call(signed=other_body),
+        "the proof for another port": call(port=first.port),
+        "a challenge never issued": call(challenge="a" * 32),
+        "the Origin of a project's page": call(origin=f"http://127.0.0.1:{first.port}"),
+        "the Origin of a sandboxed page": call(origin="null"),
+        "no Origin": call(origin=None),
+        "the Host of a project's port": call(host=f"127.0.0.1:{first.port}"),
+        "a foreign Host": call(host=f"evil.example:{main}"),
+    }
+    assert refused == dict.fromkeys(refused, 403), refused
+    data, headers = build_call(first.port, secret, "attach", body, ask_challenge(first.port))
+    assert read_status(first.port, "POST", "/attach", body=data, headers=headers) != 200, "a project's port attaches"
+    assert read_status(main, "GET", "/attach") != 200
+    assert not target.serve_json.exists(), "a refused call attached the project"
+    assert world.read_recorded_port(target.vault) is None
+
+    data, headers = build_call(main, secret, "attach", body, ask_challenge(main))
+    named = {"host": f"localhost:{main}", "origin": f"http://localhost:{main}"}
+    assert http_request(main, "POST", "/attach", body=data, headers=headers, **named)[0] == 200
+    assert target.answers()
+    assert http_request(main, "POST", "/attach", body=data, headers=headers, **named)[0] == 403, "replayed"
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_a_page_or_token_of_one_project_is_refused_by_another(world, count):
-    """Adversarial where: the token is checked against a shared secret, or the
-    Host and Origin checks use the first project's port or accept any port the
-    process listens on, so a page of A reads or writes B."""
-    _, projects = world.serve(count)
+def test_a_projects_port_answers_only_its_own_host_origin_and_secret(world, count):
+    """Adversarial where: the Host or Origin check uses another port or takes any
+    port of the process, or `/stop` takes a proof made with another project's
+    secret, the machine secret or for another port."""
+    projects = world.serve(count)
+    record = world.read_record()
     for number, mine in enumerate(projects):
         other = projects[(number + 1) % count]
-        port = other.port
-        note = {"type": "notes", "rev": 1, "notes": [make_note("n7")]}
-        before = other.notes.read_bytes()
+        port, secret = other.port, other.secret
+        foreign = build_call(mine.port, secret, "stop", {}, ask_challenge(port))
         refused = {
-            "bar with A's token": status(port, "GET", other.bar(token=mine.token)),
-            "page with A's token": status(port, "GET", other.page(token=mine.token)),
-            "stream with A's token": status(port, "GET", other.page("/events", token=mine.token)),
-            "live with A's token": status(port, "GET", other.bar("/live?page=abcdefgh1234", token=mine.token)),
-            "post with A's token": status(port, "POST", other.page("/message", token=mine.token), body=note),
-            "post from a page of A": status(port, "POST", other.page("/message"), body=note,
-                                            origin=f"http://127.0.0.1:{mine.port}"),
-            "post from localhost of A": status(port, "POST", other.page("/message"), body=note,
-                                               origin=f"http://localhost:{mine.port}"),
-            "post from a sandboxed page": status(port, "POST", other.page("/message"), body=note, origin="null"),
-            "Host of A": status(port, "GET", other.bar(), host=f"127.0.0.1:{mine.port}"),
-            "/command proved with A's secret": post_call(
-                port, mine.secret, "command", {"args": ["--reply", other.rid, "n1", "intruder"]})[0],
-            "/stop proved with A's secret": post_call(port, mine.secret, "stop", {})[0],
+            "ping with the Host of A": read_status(port, "GET", "/ping", host=f"127.0.0.1:{mine.port}"),
+            "ping with the main port's Host": read_status(port, "GET", "/ping", host=f"127.0.0.1:{record['port']}"),
+            "ping with no Host": read_status(port, "GET", "/ping", host=None),
+            "stop proved with A's secret": post_call(port, mine.secret, "stop", {})[0],
+            "stop proved with the machine secret": post_call(port, record["secret"], "stop", {})[0],
+            "stop proved for A's port": read_status(port, "POST", "/stop", body=foreign[0], headers=foreign[1]),
+            "stop from a page of A": post_call(port, secret, "stop", {}, origin=f"http://127.0.0.1:{mine.port}")[0],
+            "stop from localhost of A": post_call(port, secret, "stop", {},
+                                                  origin=f"http://localhost:{mine.port}")[0],
+            "stop from a sandboxed page": post_call(port, secret, "stop", {}, origin="null")[0],
+            "stop with no Origin": post_call(port, secret, "stop", {}, origin=None)[0],
+            "stop with the Host of A": post_call(port, secret, "stop", {}, host=f"127.0.0.1:{mine.port}")[0],
         }
         assert refused == dict.fromkeys(refused, 403), (number, refused)
-        assert other.notes.read_bytes() == before, number
-        assert status(port, "GET", other.bar(), host=f"localhost:{port}") == 200, number
-        assert status(port, "GET", other.page()) == 200, number
+        assert read_status(port, "GET", "/ping", host=f"localhost:{port}") == 200, number
+        assert proves(port, secret) and not proves(port, mine.secret), number
 
 
-@pytest.mark.parametrize("count", COUNTS)
-def test_the_reply_command_writes_the_notes_of_the_project_it_runs_in_only(world, monkeypatch, count):
-    """Adversarial where: `/command` acts on the first project whatever port
-    took it, or signs its answer with the first project's secret, so the real
-    client takes the answer for no answer."""
-    _, projects = world.serve(count)
-    for number in (count - 1, 0):
-        mine = projects[number]
-        before = {project: project.notes.read_bytes() for project in projects}
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(mine.folder))
-        code = reviewpost.send(["--reply", mine.rid, "n1", f"answer for project {number}"])
-        assert code == 0, (number, code)
-        assert f"answer for project {number}" in mine.notes.read_text(encoding="utf-8")
-        for project in projects:
-            if project is not mine:
-                assert project.notes.read_bytes() == before[project], (number, project.folder.name)
+def test_every_answer_of_a_projects_port_carries_the_guard_headers(world):
+    """Adversarial where: the headers are added to the answers of one path only,
+    so a refusal, an unknown route or a request that cannot be read goes out
+    without them."""
+    project = world.start(world.project())
+    port, secret = project.port, project.secret
+    wanted = {"referrer-policy": "no-referrer", "x-content-type-options": "nosniff", "cache-control": "no-store"}
 
+    def guards(headers):
+        return {name: headers.get(name) for name in wanted}
 
-@pytest.mark.parametrize("count", COUNTS)
-def test_what_the_service_tells_a_page_comes_from_its_own_project(world, count):
-    """Adversarial where: the open streams, page sessions, saved revision
-    numbers or bar viewers are kept under the review id alone, so projects whose
-    ids match share a reply, a revision count or a tab."""
-    _, projects = world.serve(count)
-    streams = [connect_page(world, project) for project in projects]
-    for number in sorted({0, 1, count - 1}):
-        projects[number].reply(f"reply-only-for-{number:02d}-end")
-        marker = f"reply-only-for-{number:02d}-end".encode("ascii")
-        assert streams[number].read_until(marker), ("the page of this project heard nothing", number)
-        for other, stream in enumerate(streams):
-            if other != number:
-                assert not stream.read_until(marker, 0.05), ("heard another project's reply", number, other)
+    answers = {
+        "ping": http_request(port, "GET", "/ping?nonce=" + "a" * 32),
+        "a foreign Host": http_request(port, "GET", "/ping", host="evil.example"),
+        "an unknown path": http_request(port, "GET", "/nothing"),
+        "a refused stop": http_request(port, "POST", "/stop", body={}),
+    }
+    for name, answer in answers.items():
+        assert guards(answer[1]) == wanted, name
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(b"GET /ping HTTP/1.1\r\nno colon here\r\n\r\n")
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+    lines = raw.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+    assert " 400 " in lines[0], lines
+    assert guards({k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}) == wanted
+    assert guards(post_call(port, secret, "stop", {})[1]) == wanted
 
-    first, second = projects[0], projects[1]
-    for project, rev in ((first, 10), (second, 1)):
-        assert status(project.port, "GET", project.page()) == 200
-        note = make_note(f"rev{rev}")
-        assert status(project.port, "POST", project.page("/message"),
-                      body={"type": "notes", "rev": rev, "notes": [note]}) == 200
-    assert "rev1" in second.note_ids(), "a low revision of one project was dropped for a higher one of another"
-
-    world.hold(second.port, second.live())
-    time.sleep(0.5)
-    tabs = {}
-    for project in (first, second):
-        tabs[project] = json.loads(post_call(project.port, project.secret, "state", {"review": project.rid})[2])["tabs"]
-    assert (tabs[first], tabs[second]) == (0, 1)
-    arrived = json.loads(post_call(first.port, first.secret, "arrive", {"review": first.rid})[2])
-    assert arrived == {"moved": 0, "here": 0}, arrived
-
-
-# -- attaching ----------------------------------------------------------------
 
 def test_an_attached_project_keeps_the_address_it_had(world):
     """Adversarial where: `attach` makes a new secret or takes a new port for a
-    project whose `serve.json` names both, shares a port another program holds,
-    or binds a second listener when the project is attached again."""
-    service, _ = world.serve(1)
+    project whose `serve.json` names both, leaves the old process id there, or
+    shares a port another program holds and so never answers on it."""
+    world.start(world.project())
     keeps, held_out = world.project(), world.project()
-    port, taken = free_start_port(1), free_start_port(1)
+    port, held_port = free_start_port(1), free_start_port(1)
     secret = "s" * 43
-    for project, number in ((keeps, port), (held_out, taken)):
-        reviewserve.write_info(project.vault, {"port": number, "pid": 0, "secret": secret})
-    service.attach(keeps.vault)
-    assert (keeps.port, keeps.secret, keeps.info["pid"]) == (port, secret, os.getpid())
-    assert status(port, "GET", keeps.bar()) == 200
+    keeps.write_info(port, secret)
+    held_out.write_info(held_port, secret)
+    world.attach(keeps)
+    assert (keeps.port, keeps.secret, keeps.info["pid"]) == (port, secret, world.read_record()["pid"])
+    assert keeps.answers()
 
-    service.attach(keeps.vault)
-    assert (keeps.port, keeps.secret) == (port, secret), "a second attach moved the project"
-    assert status(port, "GET", keeps.page()) == 200
-
-    other = hold(taken, reuse=True)
+    other = hold(held_port, reuse=True)
     try:
-        service.attach(held_out.vault)
-        assert held_out.port != taken and held_out.port not in OWNER_RANGE
+        world.attach(held_out)
+        assert held_out.port != held_port and held_out.port not in OWNER_RANGE
         assert held_out.secret == secret
-        assert status(held_out.port, "GET", held_out.bar()) == 200
+        assert held_out.answers()
+        assert world.read_recorded_port(held_out.vault) == held_out.port
     finally:
         other.close()
 
+
+def test_a_second_attach_moves_nothing_and_adds_no_listener(world):
+    """Adversarial where: a project is known by the spelling of its path, or two
+    attaches of it that arrive together each bind a port."""
+    project = world.start(world.project())
+    port, secret = project.port, project.secret
+    listeners = world.find_listeners()
+    served = project.serve_json.read_bytes()
+    recorded = world.read_ports()
+    vault = str(project.vault)
+    spellings = {
+        "as before": vault,
+        "a trailing separator": vault + os.sep,
+        "through a parent": str(project.vault / ".." / ".compass"),
+        "forward slashes": project.vault.as_posix(),
+    }
+    if sys.platform == "win32":
+        spellings["another letter case"] = vault.upper()
+    for name, spelled in spellings.items():
+        assert world.attach_call(spelled) == 200, name
+        assert world.find_listeners() == listeners, name
+        assert project.serve_json.read_bytes() == served, name
+        assert world.read_ports() == recorded, name
+
+    again = world.project()
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(world.attach_call, [again.vault] * 8))
+    assert codes == [200] * 8
+    assert world.find_listeners() == listeners | {again.port}
+    assert again.answers()
+
     assert post_call(port, secret, "stop", {})[0] == 200
-    assert wait_port_closed(port, 5), "the second attach left a listener behind"
+    assert wait_port_closed(port, 5), "a second attach left a listener behind"
+
+
+def test_the_port_record_decides_a_port_serve_json_does_not(world):
+    """Adversarial where: the port record is not read, outranks `serve.json`, is
+    not read with a byte order mark, loses the entry of another project, or a
+    port it keeps for another project or one out of range is taken."""
+    world.start(world.project())
+    others = [world.project(bare=True) for _ in range(6)]
+    keys = [str(other.vault.resolve()) for other in others]
+    kept = {key: world.first_port + number for number, key in enumerate(keys)}
+
+    def attach_with(project, entries, mark=""):
+        (world.home / PORT_RECORD).write_text(mark + json.dumps(entries), encoding="utf-8")
+        world.attach(project)
+        held = world.read_ports()
+        mine = str(project.vault.resolve())
+        assert held.get(mine) == project.port, (held, project.port)
+        for key, value in entries.items():
+            if key != mine:
+                assert held.get(key) == value, ("an entry of another project was lost", key, held)
+        assert project.answers()
+        return project.port
+
+    def key_of(project):
+        return str(project.vault.resolve())
+
+    project, port = world.project(), free_start_port(1)
+    assert attach_with(project, {key_of(project): port}) == port, "no serve.json: the recorded port"
+
+    project, port, other_port = world.project(), free_start_port(1), free_start_port(1)
+    project.write_info(port, "s" * 43)
+    assert attach_with(project, {key_of(project): other_port}) == port, "serve.json comes first"
+
+    project = world.project()
+    given = attach_with(project, kept)
+    assert given not in kept.values() and given >= world.first_port, "a port kept for another project"
+
+    project, port = world.project(), free_start_port(1)
+    assert attach_with(project, {key_of(project): port, keys[0]: 9}, mark="\ufeff") == port, "a byte order mark"
+
+    project, port = world.project(), free_start_port(1)
+    assert attach_with(project, {key_of(project): port, keys[1]: "not a port"}) == port, "one bad entry"
+
+    scratch = range(world.first_port, world.first_port + PORT_TRIES)
+    for bad in ("x", 70000, 0, -1):
+        project = world.project()
+        assert attach_with(project, {key_of(project): bad}) in scratch, bad
+
+
+def test_a_record_or_serve_json_it_cannot_read_gives_a_port_the_command_line_reads(world):
+    """Adversarial where: a half-written or wrongly typed file ends the attach or
+    the process, a port over 65535 wraps into another one, a short secret is
+    kept although the command line refuses it, or a port record that holds no
+    object is written over and lost."""
+    first = world.start(world.project())
+    good = "s" * 43
+    scratch = range(world.first_port, world.first_port + PORT_TRIES)
+    for name, text in {
+        "a half-written serve.json": '{"port": 4',
+        "an empty serve.json": "",
+        "a serve.json that is a list": "[1, 2]",
+        "a short secret": json.dumps({"port": 0, "pid": 0, "secret": "short"}),
+        "port 0": json.dumps({"port": 0, "pid": 0, "secret": good}),
+        "a port over 65535": json.dumps({"port": 65536 + 4464, "pid": 0, "secret": good}),
+        "a port that is text": json.dumps({"port": "x", "pid": 0, "secret": good}),
+    }.items():
+        project = world.project()
+        project.serve_json.write_text(text, encoding="utf-8")
+        assert world.attach_call(project.vault) == 200, name
+        info = reviewserve.read_info(project.vault)
+        assert info is not None and info["port"] in scratch, (name, project.serve_json.read_text(encoding="utf-8"))
+        assert project.answers(), name
+
+    damaged = b'["kept", "by hand"]'
+    (world.home / PORT_RECORD).write_bytes(damaged)
+    project = world.attach(world.project())
+    assert world.read_recorded_port(project.vault) == project.port
+    saved = [path for path in world.home.iterdir() if path.is_file() and path.read_bytes() == damaged]
+    assert saved, "the record that held no object is gone"
+    assert first.answers()
 
 
 def test_a_project_that_cannot_be_attached_leaves_the_others_serving(world):
-    """Adversarial where: a fault while a project is added stops the loop, or
-    leaves a half-made project that breaks the next one."""
-    service, (first,) = world.serve(1)
-    broken = world.project(bare=True)
-    (broken.vault / "tmp").mkdir()
-    (broken.vault / "tmp" / "review").write_text("a file where the review folder goes", encoding="utf-8")
-    assert callable(service.attach)
-    try:
-        service.attach(broken.vault)
-    except Exception:  # noqa: BLE001 - the fault may be raised or logged
-        pass
-    assert status(first.port, "GET", first.bar()) == 200
-    good = world.project()
-    service.attach(good.vault)
-    assert status(good.port, "GET", good.bar()) == 200
-    assert good.port != first.port
+    """Adversarial where: a fault while a project is added ends the process,
+    reports success, leaves a half-made listener, or makes the folder of a
+    project that is not there."""
+    first = world.start(world.project())
+    pid = world.read_record()["pid"]
+    file_for_folder = world.project(bare=True)
+    (file_for_folder.vault / "tmp").mkdir()
+    (file_for_folder.vault / "tmp" / "review").write_text("a file where the review folder goes", encoding="utf-8")
+    folder_for_file = world.project(bare=True)
+    folder_for_file.serve_json.mkdir(parents=True)
+    missing = world.base / "gone" / ".compass"
+
+    def body_of(vault):
+        return json.dumps({"vault": str(vault)}).encode("utf-8")
+
+    listeners = world.find_listeners()
+    for name, body in {
+        "a file where the review folder goes": body_of(file_for_folder.vault),
+        "a folder where serve.json goes": body_of(folder_for_file.vault),
+        "a vault that is not there": body_of(missing),
+        "a vault that is a number": b'{"vault": 5}',
+        "no vault": b"{}",
+        "no JSON": b'{"vault": ',
+    }.items():
+        assert world.attach_body(body)[0] != 200, name
+        assert first.answers(), name
+        assert world.find_listeners() == listeners, name
+    assert not missing.parent.exists(), "the attach made the folder of a project that is not there"
+    done = world.ctl("attach", str(file_for_folder.vault))
+    assert done.returncode != 0, ("servicectl reports an attach that failed as done", done.stdout)
+
+    good = world.attach(world.project())
+    assert good.answers() and good.port != first.port
+    assert world.read_record()["pid"] == pid
 
 
-# -- /stop ----------------------------------------------------------------------
+# -- /stop --------------------------------------------------------------------
 
 @pytest.mark.parametrize("count", COUNTS)
 @pytest.mark.parametrize("which", ["the first project", "an attached project"])
 def test_stop_releases_one_project_and_the_process_goes_on(world, count, which):
-    """Adversarial where: `/stop` ends the loop, releases the first project
-    whatever port was asked, keeps the stopped project's stream and watch open,
-    or leaves its port unusable for a later attach."""
-    service, projects = world.serve(count)
+    """Adversarial where: `/stop` ends the process, releases the first project
+    whatever port was asked, leaves the port unusable for a later attach, or a
+    recorded stop request releases the project again."""
+    projects = world.serve(count)
+    pid = world.read_record()["pid"]
     stopped = projects[0] if which == "the first project" else projects[-1]
     rest = [project for project in projects if project is not stopped]
     port, secret = stopped.port, stopped.secret
-    gone = connect_page(world, stopped)
-    stays = connect_page(world, rest[0])
-    assert post_call(port, secret, "stop", {})[0] == 200
+    data, headers = build_call(port, secret, "stop", {}, ask_challenge(port))
+    assert read_status(port, "POST", "/stop", body=data, headers=headers) == 200
     assert wait_port_closed(port, 5), "the stopped project's port is still open"
-    assert gone.ends(), "the stopped project's page stream is still open"
-    time.sleep(0.5)
-    assert not service.stopped and service.thread.is_alive()
+    assert is_service(pid), "the process ended with projects left"
     for project in rest:
-        assert status(project.port, "GET", project.bar()) == 200, project.folder.name
-    rest[0].reply("after-the-stop-end")
-    assert stays.read_until(b"after-the-stop-end"), "another project's stream went quiet"
+        assert project.answers(), project.folder.name
     if sys.platform == "win32":
         assert renames_within(stopped.folder), "the stopped project's folder is still held"
-    service.attach(stopped.vault)
+    world.attach(stopped)
     assert (stopped.port, stopped.secret) == (port, secret)
-    assert status(port, "GET", stopped.bar()) == 200
+    assert stopped.answers()
+    assert read_status(port, "POST", "/stop", body=data, headers=headers) == 403, "a replayed stop"
+    assert proves(port, secret), "the replayed stop released the project"
 
 
-# -- release after an hour with nothing to do -----------------------------------
+def read_answer(sock):
+    """One answer from a kept connection, or what came before it closed."""
+    received = b""
+    sock.settimeout(5)
+    while True:
+        head, found, body = received.partition(b"\r\n\r\n")
+        if found:
+            length = re.search(rb"(?i)content-length: *(\d+)", head)
+            if length and len(body) >= int(length.group(1)):
+                return received
+        try:
+            chunk = sock.recv(65536)
+        except (ConnectionError, TimeoutError):
+            return received
+        if not chunk:
+            return received
+        received += chunk
+
+
+def test_a_stopped_project_answers_on_no_connection_left_open(world):
+    """Adversarial where: `/stop` closes the listener and leaves the accepted
+    connections, so a client that kept one still gets the released project's
+    proof and a challenge."""
+    stopped, rest = world.serve(2)
+    port, secret = stopped.port, stopped.secret
+
+    def request(nonce):
+        return f"GET /ping?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as kept:
+        kept.sendall(request("a" * 32))
+        assert reviewserve.ping_proof(secret, "a" * 32).encode("ascii") in read_answer(kept)
+        assert world.stop(stopped) == 200
+        assert wait_port_closed(port, 5)
+        try:
+            kept.sendall(request("b" * 32))
+            after = read_answer(kept)
+        except ConnectionError:
+            after = b""
+    assert reviewserve.ping_proof(secret, "b" * 32).encode("ascii") not in after, after
+    assert rest.answers()
+
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_a_project_with_no_page_and_no_review_is_released_after_an_hour(world, clock, count):
-    """Adversarial where: the release comes early, never comes for an attached
-    project, takes a project that has an open review, or ends the process."""
-    busy = world.project()
-    idle = [world.project(bare=True) for _ in range(count - 1)]
-    service = world.start(busy)
-    since = clock.now()
-    for project in idle:
-        service.attach(project.vault)
-    ports = [project.port for project in idle]
-    time.sleep(1.0)
-    settled = clock.now()
-
-    clock.reach(since, 3590)
-    wake(busy.port)
-    time.sleep(0.5)
-    assert [port for port in ports if not port_open(port)] == [], "released before the hour"
-
-    clock.reach(settled, 3610)
-    wake(busy.port)
-    assert [port for port in ports if not wait_port_closed(port, 5)] == [], "not released after the hour"
-    assert status(busy.port, "GET", busy.bar()) == 200
-    assert not service.stopped and service.thread.is_alive()
-    service.attach(idle[0].vault)
-    assert status(idle[0].port, "GET", "/ping") == 200
-
-
-def test_the_first_project_idle_for_an_hour_does_not_end_a_busy_one(world, clock):
-    """Adversarial where: the idle timer that stops the whole service still
-    looks at the first project alone."""
-    idle, busy = world.project(bare=True), world.project()
-    service = world.start(idle)
-    service.attach(busy.vault)
-    port = idle.port
-    time.sleep(1.0)
-    since = clock.now()
-    clock.reach(since, 3610)
-    wake(busy.port)
-    time.sleep(1.0)
-    assert not service.stopped and service.thread.is_alive(), "the whole service stopped"
-    assert status(busy.port, "GET", busy.bar()) == 200
-    assert wait_port_closed(port, 5), "the idle first project was not released"
-
-
-@pytest.mark.parametrize("ends_with", ["a Finish", "a page leaving"])
-def test_the_hour_starts_when_the_last_reason_to_stay_ends(world, clock, ends_with):
-    """Adversarial where: the hour is counted from the attach, so a project is
-    released the moment its review is finished or its last page leaves, or a
-    connected page does not keep its project."""
-    keeper, project = world.project(), world.project()
-    service = world.start(keeper)
-    service.attach(project.vault)
-    port = project.port
-    if ends_with == "a page leaving":
-        page = connect_page(world, project, "live")
-        assert status(port, "POST", project.bar("/done"), body={}) == 200
-        page.leave()
-        page = connect_page(world, project, "live")
-        clock.reach(clock.now(), 7200)
-        wake(keeper.port)
+def test_the_process_ends_when_its_last_project_is_stopped(world, count):
+    """Adversarial where: the process stays after its last project, kept by the
+    main port or by a connection a client left open, or ends before the last."""
+    projects = world.serve(count)
+    record = world.read_record()
+    ports = [project.port for project in projects]
+    idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for port in (record["port"], ports[0])]
+    try:
+        for project in projects[:-1]:
+            assert world.stop(project) == 200
         time.sleep(0.5)
-        assert port_open(port), "released with a page connected"
-        since = clock.now()
-        page.leave()
-    else:
-        clock.reach(clock.now(), 3000)
-        wake(keeper.port)
-        assert port_open(port), "released with an open review"
-        since = clock.now()
-        assert status(port, "POST", project.bar("/done"), body={}) == 200
-    time.sleep(1.0)
-    settled = clock.now()
-
-    clock.reach(since, 3590)
-    wake(keeper.port)
-    time.sleep(0.5)
-    assert port_open(port), "released before an hour with nothing to do"
-    clock.reach(settled, 3610)
-    wake(keeper.port)
-    assert wait_port_closed(port, 5), "not released after an hour with nothing to do"
+        assert is_service(record["pid"]) and projects[-1].answers(), "the process ended with a project left"
+        assert world.stop(projects[-1]) == 200
+        assert wait_until(lambda: not reviewpost.is_alive(record["pid"]), 10), "the process is still running"
+    finally:
+        for sock in idle:
+            sock.close()
+    assert not port_open(record["port"])
 
 
-# -- folders -------------------------------------------------------------------
+# -- servicectl and the process -----------------------------------------------
 
-def one_or_attached(world, shape, **options):
-    """`(service, project)`: the only project of a service, or one attached to a
-    service that has another."""
-    options.setdefault("idle_seconds", None)
-    if shape == "the only project":
-        service, (project,) = world.serve(1, **options)
-    else:
-        service, projects = world.serve(2, **options)
-        project = projects[-1]
-    return service, project
+def test_servicectl_starts_one_service_and_reuses_it(world):
+    """Adversarial where: each `attach` starts a service of its own or replaces
+    the machine record, or none is started once the service has ended or was
+    killed, or the project then loses its address."""
+    first, second = world.project(), world.project()
+    world.start(first)
+    record = (world.home / MACHINE_RECORD).read_bytes()
+    pid = world.read_record()["pid"]
+    port, secret = first.port, first.secret
+    world.start(second)
+    assert (world.home / MACHINE_RECORD).read_bytes() == record
+    assert second.info["pid"] == pid and first.answers() and second.answers()
+
+    stop_process(pid)
+    assert not reviewpost.is_alive(pid)
+    world.start(first)
+    assert world.read_record()["pid"] != pid
+    assert (first.port, first.secret, first.info["pid"]) == (port, secret, world.read_record()["pid"])
+    assert first.answers()
 
 
-SHAPES = ["the only project", "an attached project"]
+def test_a_record_that_names_no_service_is_started_over(world):
+    """Adversarial where: a live process id in the machine record is taken for a
+    running service, though that process is another program and nothing on the
+    recorded port proves the machine secret."""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], creationflags=NO_WINDOW)
+    try:
+        stale = {"pid": other.pid, "port": free_start_port(1), "secret": "s" * 43, "protocol": 1,
+                 "stamp": {"commit": "none", "time": "0"}, "started": 0}
+        (world.home / MACHINE_RECORD).write_text(json.dumps(stale), encoding="utf-8")
+        project = world.start(world.project())
+        assert world.read_record()["pid"] != other.pid
+        assert project.answers()
+        assert other.poll() is None, "the recorded process was stopped"
+    finally:
+        other.kill()
+        other.wait(10)
+
+
+def test_the_service_process_holds_no_folder_of_its_project(world):
+    """Adversarial where: the service keeps the working folder of the command
+    that started it, runs a program inside the project, or works somewhere other
+    than the Compass home, so the project cannot be renamed while it runs."""
+    project = world.project()
+    world.start(project, cwd=project.folder)
+    pid = world.read_record()["pid"]
+    assert not Path(read_image(pid)).resolve().is_relative_to(project.folder.resolve())
+    assert project.answers()
+    if sys.platform == "win32":
+        assert renames_within(project.folder, 5), "the running service holds the project folder"
+        assert not try_rename(world.home), "the service's working folder is not in the Compass home"
+    elif os.path.isdir("/proc"):
+        assert is_same_folder(os.readlink(f"/proc/{pid}/cwd"), world.home)
 
 
 @WINDOWS_ONLY
 @pytest.mark.parametrize("count", [1, 2, 20])
-def test_a_project_no_page_ever_opened_can_be_renamed(world, monkeypatch, count):
-    """Adversarial where: a start or an attach watches the review folder at
-    once, or a reply command starts the watch."""
-    _, projects = world.serve(count, idle_seconds=None)
+def test_a_project_no_page_ever_opened_can_be_renamed(world, count):
+    """Adversarial where: an attach watches the review folder at once or keeps a
+    handle on it between two reads."""
+    projects = world.serve(count)
     for project in projects:
+        assert project.answers()
         assert renames_within(project.folder), ("held with no page", project.folder.name)
-    for project in {projects[0], projects[-1]}:
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project.folder))
-        assert reviewpost.send(["--reply", project.rid, "n1", "answer"]) == 0
-        assert renames_within(project.folder), ("held after /command", project.folder.name)
+
+
+# -- the port record's lock and the Windows file rules -------------------------
+
+def test_an_attach_waits_while_python_holds_the_port_record_lock(world):
+    """Adversarial where: the service writes the port record without the lock the
+    Python writers take, or waits for it on its loop, so every other project
+    stops answering meanwhile."""
+    first = world.start(world.project())
+    project = world.project()
+    with ThreadPoolExecutor(1) as pool:
+        with reviewserve.hold_file_lock(world.home / PORT_LOCK, 5):
+            attached = pool.submit(world.attach_call, project.vault)
+            time.sleep(1.5)
+            assert not attached.done(), "the attach did not wait for the lock"
+            assert world.read_recorded_port(project.vault) is None, "written while Python held the lock"
+            began = time.monotonic()
+            assert first.answers()
+            assert time.monotonic() - began < 1, "one attach held up another project"
+        assert attached.result(20) == 200
+    assert world.read_recorded_port(project.vault) == project.port
+
+
+WRITER = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import reviewserve
+vault, port, stop = sys.argv[2], int(sys.argv[3]), Path(sys.argv[4])
+print("ready", flush=True)
+while not stop.exists():
+    reviewserve.reserve_port(vault, port)
+"""
+
+
+def test_python_writers_and_the_service_lose_no_entry_of_the_port_record(world):
+    """Adversarial where: the service's lock is not the one Python takes (another
+    byte range, or a lock the two do not share), so writes of both at once drop
+    entries."""
+    world.start(world.project())
+    projects = [world.project(bare=True) for _ in range(20)]
+    writers = [world.project(bare=True) for _ in range(4)]
+    stop = world.base / "stop-writers"
+    cli = str(Path(__file__).resolve().parents[1])
+    running = []
+    try:
+        for number, writer in enumerate(writers):
+            running.append(subprocess.Popen(
+                [sys.executable, "-c", WRITER, cli, str(writer.vault), str(number + 1), str(stop)],
+                stdout=subprocess.PIPE, creationflags=NO_WINDOW))
+        for process in running:
+            assert process.stdout.readline().strip() == b"ready"
+        for project in projects:
+            world.attach(project)
+    finally:
+        stop.write_text("", encoding="utf-8")
+        for process in running:
+            try:
+                process.wait(20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(10)
+            process.stdout.close()
+    assert [process.returncode for process in running] == [0] * len(writers)
+    lost = [project.folder.name for project in projects if world.read_recorded_port(project.vault) != project.port]
+    assert lost == [], lost
+    assert [world.read_recorded_port(writer.vault) for writer in writers] == [1, 2, 3, 4]
+
+
+def is_locked(path):
+    try:
+        with reviewserve.hold_file_lock(path, 0):
+            return False
+    except OSError:
+        return True
 
 
 @WINDOWS_ONLY
-@pytest.mark.parametrize("kind, after", [("events", 61), ("live", 70)])
-@pytest.mark.parametrize("shape", SHAPES)
-def test_the_watch_ends_sixty_seconds_after_the_last_page_leaves(world, clock, shape, kind, after):
-    """Adversarial where: the watch ends when any page leaves, ends at once or
-    well before 60 s, or never ends. A live request counts as a page for
-    `LIVE_SECONDS` after it ends, hence its later upper bound."""
-    _, project = one_or_attached(world, shape)
+def test_the_service_holds_the_lock_while_it_retries_a_held_port_record(world):
+    """Adversarial where: the service writes the port record outside the lock, so
+    a Python writer does not wait for it, or gives up on the first refusal to
+    replace a record a reader holds open."""
+    world.start(world.project())
+    project = world.project()
+    lock = world.home / PORT_LOCK
+    with ThreadPoolExecutor(1) as pool:
+        with open(world.home / PORT_RECORD, "rb") as reader:
+            before = reader.read()
+            attached = pool.submit(world.attach_call, project.vault)
+            seen = wait_until(lambda: is_locked(lock), 0.8)
+            reader.seek(0)
+            assert reader.read() == before, "the record was rewritten in place"
+        assert attached.result(20) == 200
+    assert seen, "Python could take the lock all the while the service was writing"
+    assert world.read_recorded_port(project.vault) == project.port
+    assert not is_locked(lock), "the service kept the lock"
+
+
+@WINDOWS_ONLY
+def test_a_replace_of_serve_json_succeeds_while_a_reader_holds_it_open(world):
+    """Adversarial where: the first refusal to replace a `serve.json` another
+    process reads ends the attach, or the file is rewritten in place under its
+    reader."""
+    world.start(world.project())
+    project = world.project()
+    project.write_info(free_start_port(1), "s" * 43)
+    with ThreadPoolExecutor(1) as pool:
+        with open(project.serve_json, "rb") as reader:
+            before = reader.read()
+            attached = pool.submit(world.attach_call, project.vault)
+            time.sleep(0.4)
+            reader.seek(0)
+            assert reader.read() == before, "serve.json was rewritten in place"
+        assert attached.result(20) == 200
+    assert project.info["pid"] == world.read_record()["pid"]
+    assert project.answers()
+    assert list(project.serve_json.parent.glob("serve.json*.tmp")) == []
+
+
+@WINDOWS_ONLY
+def test_no_other_program_can_take_a_port_of_the_service(world):
+    """Adversarial where: a listener binds without `SO_EXCLUSIVEADDRUSE`, so a
+    socket that allows address reuse binds the same port and takes the
+    connections meant for the review."""
+    project = world.start(world.project())
+    for name, port in (("the main port", world.read_record()["port"]), ("a project's port", project.port)):
+        with socket.socket() as thief:
+            thief.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError):
+                thief.bind(("127.0.0.1", port))
+                pytest.fail(f"another socket bound {name}")
+
+
+# -- streams and release -------------------------------------------------------
+
+@mark_served_by("TASK-797", "the event stream")
+def test_stop_ends_the_streams_of_its_project_alone(world):
+    """Adversarial where: `/stop` keeps the stopped project's stream open or its
+    folder watched, or ends the streams of other projects too."""
+    stopped, rest = world.serve(2)
+    gone, stays = connect_page(world, stopped), connect_page(world, rest)
+    assert world.stop(stopped) == 200
+    assert gone.ends(), "the stopped project's page stream is still open"
+    assert not stays.ends(1.0), "another project's stream ended"
+    if sys.platform == "win32":
+        assert renames_within(stopped.folder), "the stopped project's folder is still held"
+
+
+@mark_served_by("TASK-803", "what the event stream carries")
+def test_a_stop_leaves_another_projects_stream_telling_its_page(world):
+    """Adversarial where: `/stop` drops the watch or the stream table of the whole
+    process, so another project's page stays open and hears nothing."""
+    stopped, rest = world.serve(2)
+    connect_page(world, stopped)
+    stays = connect_page(world, rest)
+    assert world.stop(stopped) == 200
+    rest.reply("after-the-stop-end")
+    assert stays.read_until(b"after-the-stop-end"), "another project's stream went quiet"
+
+
+@mark_served_by("TASK-797", "the idle release")
+@pytest.mark.parametrize("count", COUNTS)
+def test_a_project_with_no_page_and_no_review_is_released_after_its_time(world, count):
+    """Adversarial where: the release comes early, never comes for an attached
+    project, takes a project that has an open review, or ends the process."""
+    busy = world.start(world.project(), *SHORT)
+    idle = [world.project(bare=True) for _ in range(count - 1)]
+    since = time.monotonic()
+    for project in idle:
+        world.attach(project)
+    ports = [project.port for project in idle]
+    settled = time.monotonic()
+    time.sleep(max(0.0, since + IDLE_SECONDS - 2 - time.monotonic()))
+    assert list_open_ports(ports) == ports, "released before its time"
+
+    time.sleep(max(0.0, settled + IDLE_SECONDS + 2 - time.monotonic()))
+    assert list_open_ports(ports) == [], "not released after its time"
+    assert busy.answers()
+    world.attach(idle[0])
+    assert idle[0].answers()
+
+
+@mark_served_by("TASK-797", "the idle release")
+def test_the_first_project_idle_for_its_time_does_not_end_a_busy_one(world):
+    """Adversarial where: the idle timer that ends the whole process still looks
+    at the first project alone."""
+    idle = world.start(world.project(bare=True), *SHORT)
+    busy = world.attach(world.project())
+    port = idle.port
+    time.sleep(IDLE_SECONDS + 2)
+    assert busy.answers(), "the whole service stopped"
+    assert not port_open(port), "the idle first project was not released"
+
+
+@mark_served_by("TASK-797", "the idle release")
+def test_releasing_the_last_project_ends_the_process(world):
+    """Adversarial where: the last release closes its listener and leaves the
+    process running on the main port."""
+    world.start(world.project(bare=True), *SHORT)
+    pid = world.read_record()["pid"]
+    assert is_service(pid)
+    assert wait_until(lambda: not reviewpost.is_alive(pid), IDLE_SECONDS + 5), "the process is still running"
+
+
+@pytest.mark.parametrize("ends_with", [
+    pytest.param("a page leaving", marks=mark_served_by("TASK-797", "the page requests and the idle release")),
+    pytest.param("a Finish", marks=mark_served_by("TASK-802", "/done")),
+])
+def test_the_time_starts_when_the_last_reason_to_stay_ends(world, ends_with):
+    """Adversarial where: the time is counted from the attach, so a project is
+    released the moment its review is finished or its last page leaves, or a
+    connected page does not keep its project."""
+    world.start(world.project(), *SHORT)
+    project = world.attach(world.project())
     port = project.port
-    if kind == "events":
-        first, second = connect_page(world, project), connect_page(world, project)
+    if ends_with == "a page leaving":
+        page = connect_page(world, project, "live")
+        reviewlib.closed_path(project.request_file()).write_bytes(b"")
+        time.sleep(IDLE_SECONDS + 2)
+        assert port_open(port), "released with a page connected"
+        since = time.monotonic()
+        page.leave()
     else:
-        first, second = connect_page(world, project, "events"), connect_page(world, project, "live")
+        time.sleep(IDLE_SECONDS + 2)
+        assert port_open(port), "released with an open review"
+        since = time.monotonic()
+        assert read_status(port, "POST", project.bar("/done"), body={}) == 200
+    time.sleep(max(0.0, since + IDLE_SECONDS - 2 - time.monotonic()))
+    assert port_open(port), "released before its time with nothing to do"
+    assert wait_port_closed(port, 6), "not released after its time with nothing to do"
+
+
+# -- the folder watch ----------------------------------------------------------
+
+SHAPES = ["the only project", "an attached project"]
+
+
+def one_or_attached(world, shape):
+    """The only project of a service, or one attached to a service that has another."""
+    return world.serve(1 if shape == "the only project" else 2, *SHORT)[-1]
+
+
+@mark_served_by("TASK-797", "the folder watch")
+@WINDOWS_ONLY
+@pytest.mark.parametrize("kind", ["events", "live"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_watch_ends_its_time_after_the_last_page_leaves(world, shape, kind):
+    """Adversarial where: the watch ends when any page leaves, ends at once or
+    before its time, or never ends."""
+    project = one_or_attached(world, shape)
+    first, second = connect_page(world, project), connect_page(world, project, kind)
     assert not try_rename(project.folder), "a connected page does not watch the folder"
 
     first.leave()
-    time.sleep(0.5)
-    clock.reach(clock.now(), 120)
-    wake(port)
+    time.sleep(WATCH_SECONDS + 1.5)
     assert not try_rename(project.folder), "the watch ended with a page still connected"
 
-    since = clock.now()
     second.leave()
-    time.sleep(0.5)
-    noticed = clock.now()
-    clock.reach(since, 55)
-    wake(port)
-    assert not try_rename(project.folder), "the watch ended before 60 s"
-    clock.reach(noticed, after)
-    wake(port)
-    assert renames_within(project.folder), "the folder is still held 60 s after the last page"
-    assert port_open(port), "the listener went with the watch"
-    assert status(port, "GET", project.page()) == 200
+    time.sleep(WATCH_SECONDS - 1.5)
+    assert not try_rename(project.folder), "the watch ended before its time"
+    assert renames_within(project.folder, 5), "the folder is still held after the last page's time"
+    assert project.answers(), "the listener went with the watch"
 
 
+@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_page_that_returns_keeps_the_watch_and_one_that_comes_later_restarts_it(world, clock, shape):
+def test_a_page_that_returns_keeps_the_watch_and_one_that_comes_later_restarts_it(world, shape):
     """Adversarial where: the timer of a departed page is not cancelled when a
-    page returns, or a watch that ended is never started again, so the next
-    page hears nothing."""
-    _, project = one_or_attached(world, shape)
-    port = project.port
+    page returns, or a watch that ended is never started again."""
+    project = one_or_attached(world, shape)
     connect_page(world, project).leave()
-    time.sleep(0.5)
-    clock.reach(clock.now(), 40)
-    wake(port)
+    time.sleep(1.0)
     page = connect_page(world, project)
-    clock.reach(clock.now(), 40)
-    wake(port)
+    time.sleep(WATCH_SECONDS + 1.0)
     assert not try_rename(project.folder), "the first page's timer ended the second page's watch"
 
     page.leave()
-    time.sleep(0.5)
-    clock.reach(clock.now(), 61)
-    wake(port)
-    assert renames_within(project.folder)
-
-    again = connect_page(world, project)
+    assert renames_within(project.folder, WATCH_SECONDS + 4)
+    connect_page(world, project)
     assert not try_rename(project.folder), "the watch did not start again"
+
+
+@mark_served_by("TASK-803", "what the event stream carries")
+@WINDOWS_ONLY
+def test_a_watch_started_again_tells_its_page_what_changed(world):
+    """Adversarial where: the watch is started again and its changes are not
+    taken, so the page hears nothing."""
+    project = one_or_attached(world, "the only project")
+    connect_page(world, project).leave()
+    assert renames_within(project.folder, WATCH_SECONDS + 4)
+    again = connect_page(world, project)
     project.reply("heard-after-restart-end")
     assert again.read_until(b"heard-after-restart-end"), "the restarted watch tells the page nothing"
 
 
+def end_a_watch(world, shape):
+    project = one_or_attached(world, shape)
+    page = connect_page(world, project)
+    assert not try_rename(project.folder), "a connected page does not watch the folder"
+    page.leave()
+    assert renames_within(project.folder, WATCH_SECONDS + 4), "the watch did not end"
+    return project
+
+
+@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("shape", SHAPES)
-def test_no_call_or_timer_starts_an_ended_watch_again(world, clock, monkeypatch, shape):
-    """Adversarial where: a path that brings the index up to date (`/command`,
-    `/waiting`, `/state`, `/arrive`, a due timer) adds the folder back to the
-    watch, or, with the watch gone, answers from an index that no longer sees
-    new files."""
-    _, project = one_or_attached(world, shape)
-    port = project.port
-    page = connect_page(world, project)
-    assert not try_rename(project.folder)
-    page.leave()
-    time.sleep(0.5)
-    clock.reach(clock.now(), 61)
-    wake(port)
-    assert renames_within(project.folder), "the watch did not end"
+def test_no_ping_or_timer_starts_an_ended_watch_again(world, shape):
+    """Adversarial where: a request on the port or a later timer adds the folder
+    back to the watch."""
+    project = end_a_watch(world, shape)
+    reviewlib.closed_path(project.request_file()).write_bytes(b"")
+    assert project.answers()
+    assert renames_within(project.folder), "the folder is held again after /ping"
+    time.sleep(WATCH_SECONDS + 1)
+    assert renames_within(project.folder), "the folder is held again after a timer"
 
+
+@mark_served_by("TASK-804", "/command, /state and /arrive, after TASK-801's /waiting")
+@WINDOWS_ONLY
+@pytest.mark.parametrize("shape", SHAPES)
+def test_no_call_starts_an_ended_watch_again(world, monkeypatch, shape):
+    """Adversarial where: a path that brings the index up to date (`/command`,
+    `/waiting`, `/state`, `/arrive`) adds the folder back to the watch, or, with
+    the watch gone, answers from an index that no longer sees new files."""
+    project = end_a_watch(world, shape)
+    port = project.port
     later = reviewlib.new_id()
     request = json.loads(project.request_file().read_text(encoding="utf-8"))
     request["id"] = later
@@ -798,94 +1345,173 @@ def test_no_call_or_timer_starts_an_ended_watch_again(world, clock, monkeypatch,
     def arrive():
         assert post_call(port, project.secret, "arrive", {"review": later})[0] == 200
 
-    def timers():
-        clock.reach(clock.now(), 7200)
-        wake(port)
-
-    for name, act in (("/waiting", waiting), ("/command", command), ("/state", state), ("/arrive", arrive),
-                      ("two hours of timers", timers)):
+    for name, act in (("/waiting", waiting), ("/command", command), ("/state", state), ("/arrive", arrive)):
         act()
         assert renames_within(project.folder), f"the folder is held again after {name}"
 
 
+@mark_served_by("TASK-802", "/done")
 @WINDOWS_ONLY
-def test_a_stream_the_service_ends_counts_as_a_page_leaving(world, clock):
+def test_a_stream_the_service_ends_counts_as_a_page_leaving(world):
     """Adversarial where: only a client that closes its socket counts as gone,
     so a Finish, which ends the stream from the service's side, keeps the watch
     for good."""
-    _, project = one_or_attached(world, "the only project")
-    port = project.port
+    project = one_or_attached(world, "the only project")
     page = connect_page(world, project)
-    assert status(port, "POST", project.bar("/done"), body={}) == 200
+    assert read_status(project.port, "POST", project.bar("/done"), body={}) == 200
     assert page.ends(), "Finish did not end the stream"
-    time.sleep(0.5)
-    clock.reach(clock.now(), 61)
-    wake(port)
-    assert renames_within(project.folder)
+    assert renames_within(project.folder, WATCH_SECONDS + 4)
 
 
+@mark_served_by("TASK-797", "the folder watch")
 @WINDOWS_ONLY
 @pytest.mark.parametrize("count", COUNTS)
-def test_one_projects_watch_ends_while_another_keeps_its_page(world, clock, count):
+def test_one_projects_watch_ends_while_another_keeps_its_page(world, count):
     """Adversarial where: one timer or one page count covers the process, so no
     watch ends while any project has a page, or all end together."""
-    _, projects = world.serve(count, idle_seconds=None)
+    projects = world.serve(count, *SHORT)
     pages = [connect_page(world, project) for project in projects]
     leaving, staying = projects[1::2], projects[0::2]
     for page in pages[1::2]:
         page.leave()
-    time.sleep(0.5)
-    clock.reach(clock.now(), 61)
-    wake(staying[0].port)
+    time.sleep(WATCH_SECONDS + 2)
     for project in leaving:
         assert renames_within(project.folder), ("still held", project.folder.name)
     for project in staying:
         assert not try_rename(project.folder), ("its page is connected", project.folder.name)
 
 
-# -- the process the command line starts ----------------------------------------
+# -- every route belongs to its project ----------------------------------------
 
-@WINDOWS_ONLY
-@pytest.mark.parametrize("start", ["detached from a virtual environment inside the project", "in the foreground"])
-def test_the_service_process_holds_no_folder_of_its_project(world, monkeypatch, tmp_path_factory, start):
-    """Adversarial where: the service keeps the project as its working folder,
-    or the background process runs the project's virtual environment, so the
-    project cannot be renamed while the service runs; or its working folder is
-    somewhere other than the Compass home."""
-    project = world.project()
-    home = tmp_path_factory.mktemp("h") / "home"
-    home.mkdir()
-    monkeypatch.setenv("COMPASS_HOME", str(home))
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project.folder))
-    python = getattr(sys, "_base_executable", sys.executable)
-    command = [str(COMPASS), "review", "--serve", "--port", str(free_start_port(1))]
-    process = None
-    try:
-        if start.startswith("detached"):
-            venv = project.folder / ".venv"
-            subprocess.run([python, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=120)
-            done = subprocess.run([str(venv / "Scripts" / "python.exe"), *command, "--detach"],
-                                  cwd=project.folder, capture_output=True, text=True, timeout=60)
-            assert done.returncode == 0, (done.stdout, done.stderr)
-        else:
-            process = subprocess.Popen([python, *command], cwd=project.folder,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        serve = reviewlib.review_dir(project.vault) / "serve.json"
-        deadline = time.monotonic() + 20
-        while not (serve.exists() and port_open(project.port)):
-            assert time.monotonic() < deadline, "the service did not start"
-            time.sleep(0.1)
-        time.sleep(1.0)
-        assert renames_within(project.folder, 5), "the running service holds the project folder"
-        assert not try_rename(home), "the service's working folder is not in the Compass home"
-        assert status(project.port, "GET", project.bar()) == 200
-    finally:
-        serve = reviewlib.review_dir(project.vault) / "serve.json"
-        if serve.exists():
-            pid = json.loads(serve.read_text(encoding="utf-8")).get("pid")
-            if isinstance(pid, int) and pid != os.getpid():
-                kill_pid(pid)
-        if process is not None:
-            process.kill()
-            process.wait(10)
-        time.sleep(0.5)
+@mark_served_by("TASK-802", "the last of the page, file, bar, record, message and Finish routes")
+@pytest.mark.parametrize("count", COUNTS)
+def test_every_route_of_a_port_reads_and_writes_that_projects_files(world, count):
+    """Adversarial where: a handler, or a helper under it, still reads the first
+    project's vault after the port picked the project, so a page, record, file,
+    note, record save or Finish of one project reaches another's folder."""
+    projects = world.serve(count)
+    for number, project in enumerate(projects):
+        marker = f"marker-of-project-{number:02d}-end"
+        page = project.vault / PAGE_REL
+        page.write_bytes(page.read_bytes().replace(b"</body>", f"<p>{marker}</p></body>".encode("ascii")))
+        (project.vault / RECORD_REL).write_bytes(f"# {marker}\n".encode("ascii"))
+        (page.parent / "extra.css").write_text(f"/* {marker} */", encoding="utf-8")
+
+    for number, project in enumerate(projects):
+        marker = f"marker-of-project-{number:02d}-end".encode("ascii")
+        port = project.port
+        for name, path in (("page", project.page()), ("record", project.bar("/record?document=0")),
+                           ("file beside the page", project.page("/files/extra.css"))):
+            code, _, body = http_request(port, "GET", path)
+            assert (code, marker in body) == (200, True), (number, name, code)
+        code, _, body = http_request(port, "GET", project.bar())
+        assert code == 200, (number, "bar", code)
+        assets = re.findall(rb"/static/[0-9a-zA-Z]+\.(?:js|css)", body)
+        assert assets, (number, "the bar names no script or style")
+        for asset in assets:
+            assert read_status(port, "GET", asset.decode("ascii")) == 200, (number, asset)
+
+    others = {project: (project.vault / RECORD_REL).read_bytes() for project in projects}
+    notes = {project: project.notes.read_bytes() for project in projects}
+    target = projects[-1]
+    note = make_note("n9")
+    assert read_status(target.port, "POST", target.page("/message"),
+                  body={"type": "notes", "rev": 1, "notes": [note]}) == 200
+    base = hashlib.sha256(others[target]).hexdigest()
+    assert read_status(target.port, "POST", target.bar("/record"),
+                  body={"document": 0, "text": "# saved on the last project\n", "base": base}) == 200
+    assert (target.vault / RECORD_REL).read_bytes() == b"# saved on the last project\n"
+    assert "n9" in target.note_ids()
+    assert read_status(target.port, "POST", target.bar("/done"), body={}) == 200
+    assert reviewlib.has_ended(target.request_file())
+    for project in projects[:-1]:
+        assert (project.vault / RECORD_REL).read_bytes() == others[project], project.folder.name
+        assert project.notes.read_bytes() == notes[project], project.folder.name
+        assert not reviewlib.has_ended(project.request_file()), project.folder.name
+
+
+@mark_served_by("TASK-804", "/command, after the bar, page, message and stream routes of TASK-800 to TASK-803")
+@pytest.mark.parametrize("count", COUNTS)
+def test_a_page_or_token_of_one_project_is_refused_by_another(world, count):
+    """Adversarial where: the token is checked against a shared secret, or the
+    Host and Origin checks of a route use another project's port."""
+    projects = world.serve(count)
+    for number, mine in enumerate(projects):
+        other = projects[(number + 1) % count]
+        port = other.port
+        note = {"type": "notes", "rev": 1, "notes": [make_note("n7")]}
+        before = other.notes.read_bytes()
+        refused = {
+            "bar with A's token": read_status(port, "GET", other.bar(token=mine.token)),
+            "page with A's token": read_status(port, "GET", other.page(token=mine.token)),
+            "stream with A's token": read_status(port, "GET", other.page("/events", token=mine.token)),
+            "live with A's token": read_status(port, "GET", other.bar("/live?page=abcdefgh1234", token=mine.token)),
+            "post with A's token": read_status(port, "POST", other.page("/message", token=mine.token), body=note),
+            "post from a page of A": read_status(port, "POST", other.page("/message"), body=note,
+                                            origin=f"http://127.0.0.1:{mine.port}"),
+            "post from localhost of A": read_status(port, "POST", other.page("/message"), body=note,
+                                               origin=f"http://localhost:{mine.port}"),
+            "post from a sandboxed page": read_status(port, "POST", other.page("/message"), body=note, origin="null"),
+            "Host of A": read_status(port, "GET", other.bar(), host=f"127.0.0.1:{mine.port}"),
+            "/command proved with A's secret": post_call(
+                port, mine.secret, "command", {"args": ["--reply", other.rid, "n1", "intruder"]})[0],
+        }
+        assert refused == dict.fromkeys(refused, 403), (number, refused)
+        assert other.notes.read_bytes() == before, number
+        assert read_status(port, "GET", other.bar(), host=f"localhost:{port}") == 200, number
+        assert read_status(port, "GET", other.page()) == 200, number
+
+
+@mark_served_by("TASK-804", "/command")
+@pytest.mark.parametrize("count", COUNTS)
+def test_the_reply_command_writes_the_notes_of_the_project_it_runs_in_only(world, monkeypatch, count):
+    """Adversarial where: `/command` acts on the first project whatever port
+    took it, signs its answer with the first project's secret, so the real
+    client takes the answer for no answer, or starts a folder watch."""
+    projects = world.serve(count)
+    for number in (count - 1, 0):
+        mine = projects[number]
+        before = {project: project.notes.read_bytes() for project in projects}
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(mine.folder))
+        code = reviewpost.send(["--reply", mine.rid, "n1", f"answer for project {number}"])
+        assert code == 0, (number, code)
+        assert f"answer for project {number}" in mine.notes.read_text(encoding="utf-8")
+        for project in projects:
+            if project is not mine:
+                assert project.notes.read_bytes() == before[project], (number, project.folder.name)
+        if sys.platform == "win32":
+            assert renames_within(mine.folder), ("held after /command", number)
+
+
+@mark_served_by("TASK-804", "/state and /arrive, after TASK-802's messages and TASK-803's stream")
+@pytest.mark.parametrize("count", COUNTS)
+def test_what_the_service_tells_a_page_comes_from_its_own_project(world, count):
+    """Adversarial where: the open streams, page sessions, saved revision
+    numbers or bar viewers are kept under the review id alone, so projects whose
+    ids match share a reply, a revision count or a tab."""
+    projects = world.serve(count)
+    streams = [connect_page(world, project) for project in projects]
+    for number in sorted({0, 1, count - 1}):
+        projects[number].reply(f"reply-only-for-{number:02d}-end")
+        marker = f"reply-only-for-{number:02d}-end".encode("ascii")
+        assert streams[number].read_until(marker), ("the page of this project heard nothing", number)
+        for other, stream in enumerate(streams):
+            if other != number:
+                assert not stream.read_until(marker, 0.05), ("heard another project's reply", number, other)
+
+    first, second = projects[0], projects[1]
+    for project, rev in ((first, 10), (second, 1)):
+        assert read_status(project.port, "GET", project.page()) == 200
+        note = make_note(f"rev{rev}")
+        assert read_status(project.port, "POST", project.page("/message"),
+                      body={"type": "notes", "rev": rev, "notes": [note]}) == 200
+    assert "rev1" in second.note_ids(), "a low revision of one project was dropped for a higher one of another"
+
+    world.hold(second.port, second.live())
+    time.sleep(0.5)
+    tabs = {}
+    for project in (first, second):
+        tabs[project] = json.loads(post_call(project.port, project.secret, "state", {"review": project.rid})[2])["tabs"]
+    assert (tabs[first], tabs[second]) == (0, 1)
+    arrived = json.loads(post_call(first.port, first.secret, "arrive", {"review": first.rid})[2])
+    assert arrived == {"moved": 0, "here": 0}, arrived
