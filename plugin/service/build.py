@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+r"""Builds the review service binary `compass-review-service`.
+
+    python plugin/service/build.py --host   the binary for this system
+    python plugin/service/build.py --all    the five systems' binaries, on Windows
+
+Each binary's whole path is printed with its size and SHA-256, and the target
+triple is a folder of that path. The commit and commit time of this checkout,
+and for uncommitted sources the time of their newest edit, are compiled in.
+
+A binary names no folder of the machine that built it: the compiler writes the
+checkout, the cargo home, the target folder and the toolchain under short names,
+and a build whose binary still holds one of them, the home folder, the user's
+name or a `Users` path fails.
+
+On Windows the cargo home, the zig caches, a venv with `cargo-zigbuild` and
+`ziglang` for the cross links, and one target folder per checkout are under
+`D:\compass\service-build`, or under `target/` here on a machine with no D:.
+Elsewhere cargo keeps its own home and builds into `target/`.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SERVICE = Path(__file__).resolve().parent
+REPO = SERVICE.parents[1]
+NAME = "compass-review-service"
+
+WINDOWS = "x86_64-pc-windows-msvc"
+LINUX_X64 = "x86_64-unknown-linux-musl"
+LINUX_ARM = "aarch64-unknown-linux-musl"
+MACOS_X64 = "x86_64-apple-darwin"
+MACOS_ARM = "aarch64-apple-darwin"
+TARGETS = (WINDOWS, LINUX_X64, LINUX_ARM, MACOS_X64, MACOS_ARM)
+
+CROSS_TOOLS = {"cargo-zigbuild": "0.25.0", "ziglang": "0.17.1"}
+SOURCES = ("src", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo")
+
+
+def fail(reason):
+    sys.exit(f"build.py: {reason}")
+
+
+def find_host_target():
+    """The target of the binary this system runs. Windows on Arm runs the x64
+    build."""
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    if sys.platform == "win32":
+        return WINDOWS
+    if sys.platform == "darwin":
+        return MACOS_ARM if arm else MACOS_X64
+    if sys.platform == "linux":
+        return LINUX_ARM if arm else LINUX_X64
+    fail(f"no build for {sys.platform}")
+
+
+def find_build_home():
+    """The folder for the build's tools and output on Windows, else None."""
+    if sys.platform != "win32":
+        return None
+    if Path("D:/").is_dir():
+        return Path(r"D:\compass\service-build")
+    return SERVICE / "target" / "build-home"
+
+
+def find_target_dir(home):
+    if home is None:
+        return SERVICE / "target"
+    checkout = hashlib.sha256(os.path.normcase(str(REPO)).encode("utf-8")).hexdigest()[:12]
+    return home / f"target-{checkout}"
+
+
+def run_git(*args):
+    git = shutil.which("git")
+    if git is None:
+        fail("git is not on PATH, so the build has no code stamp")
+    done = subprocess.run([git, "-C", str(SERVICE), *args], capture_output=True, text=True, encoding="utf-8")
+    if done.returncode:
+        fail(f"git {args[0]} failed, so the build has no code stamp: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def read_code_stamp():
+    """The environment values that stamp the binary."""
+    commit, time = run_git("log", "-1", "--format=%H %ct").split()
+    edited = ""
+    if run_git("status", "--porcelain", "--untracked-files=all", "--", *SOURCES):
+        files = [path for name in SOURCES for path in [SERVICE / name, *(SERVICE / name).rglob("*")]]
+        edited = str(int(max(path.stat().st_mtime for path in files if path.exists())))
+    return {"COMPASS_STAMP_COMMIT": commit, "COMPASS_STAMP_TIME": time, "COMPASS_STAMP_EDITED": edited}
+
+
+def make_env(home):
+    env = dict(os.environ)
+    # Either variable would replace the flags of `.cargo/config.toml`.
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    env.update(read_code_stamp())
+    if home is not None:
+        env["CARGO_HOME"] = str(home / "cargo")
+    return env
+
+
+def find_toolchain(env):
+    """The folder of the toolchain that `rust-toolchain.toml` pins."""
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        fail("rustc is not on PATH (install the toolchain that rust-toolchain.toml names)")
+    done = subprocess.run([rustc, "--print", "sysroot"], cwd=str(SERVICE), env=env, capture_output=True, text=True,
+                          encoding="utf-8")
+    if done.returncode:
+        fail(f"rustc --print sysroot failed: {done.stderr.strip()}")
+    return Path(done.stdout.strip())
+
+
+def make_remap_args(target, renames):
+    """Cargo arguments that make the compiler write each folder of `renames` as
+    its short name; of two that hold one file, the later wins. The flags join
+    those of `.cargo/config.toml`."""
+    flags = [f"--remap-path-prefix={folder}={name}" for folder, name in renames]
+    return ["--config", f"target.{target}.rustflags={json.dumps(flags, ensure_ascii=False)}"]
+
+
+def list_private_strings(folders):
+    """What no binary may hold: each of `folders` and the home folder, with
+    either separator, the user's name, and the start of a path under `Users`."""
+    user = Path.home()
+    found = {"Users\\", "Users/"}
+    for folder in [*folders, user]:
+        found.update({str(folder), str(folder).replace("\\", "/")})
+    # A shorter name is found by chance in any binary.
+    if user.parent.name == "Users" and len(user.name) >= 4:
+        found.add(user.name)
+    return sorted(found)
+
+
+def check_private(binary, private):
+    """Fails the build when `binary` holds one of the strings `private`, in any
+    letter case."""
+    data = binary.read_bytes().lower()
+    held = [text for text in private if text.encode("utf-8").lower() in data]
+    if held:
+        fail(f"{binary} holds paths or names of this machine: {', '.join(held)}")
+
+
+def prepare_cross_env(home, env):
+    """`(cargo-zigbuild command, environment)` for the targets zig links. On
+    Windows the tools are a venv under the build home, made at the pinned
+    versions when absent; elsewhere they are the ones on PATH."""
+    if home is None:
+        tool = shutil.which("cargo-zigbuild")
+        if tool is None:
+            fail("cargo-zigbuild is not on PATH (pip install "
+                 + " ".join(f"{name}=={version}" for name, version in CROSS_TOOLS.items()) + " in a venv)")
+        return tool, env
+    venv = home / "venv"
+    scripts = venv / "Scripts"
+    packages = venv / "Lib" / "site-packages"
+    wanted = [f"{name}=={version}" for name, version in CROSS_TOOLS.items()]
+    installed = all((packages / f"{name.replace('-', '_')}-{version}.dist-info").is_dir()
+                    for name, version in CROSS_TOOLS.items())
+    if not installed:
+        if not (scripts / "python.exe").is_file():
+            run([sys.executable, "-m", "venv", str(venv)], env)
+        run([str(scripts / "python.exe"), "-m", "pip", "install", "--quiet", *wanted], env)
+    env = dict(env)
+    env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", "")
+    env["CARGO_ZIGBUILD_ZIG_PATH"] = str(packages / "ziglang" / "zig.exe")
+    env["CARGO_ZIGBUILD_CACHE_DIR"] = str(home / "zig-cache" / "zigbuild")
+    env["ZIG_GLOBAL_CACHE_DIR"] = str(home / "zig-cache" / "global")
+    env["ZIG_LOCAL_CACHE_DIR"] = str(home / "zig-cache" / "local")
+    return str(scripts / "cargo-zigbuild.exe"), env
+
+
+def run(command, env):
+    """Runs `command` in the crate's folder, where cargo reads
+    `rust-toolchain.toml` and `.cargo/config.toml`; its output goes to stderr."""
+    done = subprocess.run(command, cwd=str(SERVICE), env=env, stdout=sys.stderr)
+    if done.returncode:
+        fail(f"{Path(command[0]).name} exited {done.returncode}")
+
+
+def build(command, target, target_dir, env, renames):
+    """Builds `target` with `command` and returns the binary's path."""
+    run([*command, "--release", "--locked", "--target", target, "--target-dir", str(target_dir),
+         *make_remap_args(target, renames)], env)
+    binary = target_dir / target / "release" / (NAME + (".exe" if target == WINDOWS else ""))
+    if not binary.is_file():
+        fail(f"the build of {target} left no {binary}")
+    return binary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build the review service binary.")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--host", action="store_true", help="the binary for this system")
+    which.add_argument("--all", action="store_true", help="the binaries for the five systems")
+    args = parser.parse_args()
+    if args.all and sys.platform != "win32":
+        fail(f"--all runs on Windows, where {WINDOWS} links")
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        fail("cargo is not on PATH (install the toolchain that rust-toolchain.toml names)")
+
+    home = find_build_home()
+    target_dir = find_target_dir(home)
+    env = make_env(home)
+    host = find_host_target()
+    cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
+    rustup_home = Path(env.get("RUSTUP_HOME") or Path.home() / ".rustup")
+    toolchain = find_toolchain(env)
+    renames = [(REPO, "compass"), (target_dir, "target"), (cargo_home, "cargo"), (toolchain, "rust")]
+    private = list_private_strings([folder for folder, _ in renames] + [rustup_home] + ([home] if home else []))
+    built = []
+    for target in TARGETS if args.all else (host,):
+        if target == host:
+            binary = build([cargo, "build"], target, target_dir, env, renames)
+        else:
+            zigbuild, cross_env = prepare_cross_env(home, env)
+            binary = build([zigbuild, "zigbuild"], target, target_dir, cross_env, renames)
+        check_private(binary, private)
+        built.append((target, binary))
+    sys.stderr.flush()
+    for target, binary in built:
+        data = binary.read_bytes()
+        print(f"{target}: {binary}  {len(data)} bytes  sha256 {hashlib.sha256(data).hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()

@@ -27,3 +27,6 @@ venv/
 AGENTS.md
 .compass/loops/*/ledger.jsonl.lock
 .compass/meta/clone-log.jsonl
+
+# Cargo output of the review service
+plugin/service/target/

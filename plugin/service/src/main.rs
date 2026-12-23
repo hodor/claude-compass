@@ -1,0 +1,86 @@
+//! `compass-review-service`, the review service of Compass.
+//!
+//! `serve --home <folder> --port <n>` answers HTTP on the loopback port `n`,
+//! with `<folder>`, the Compass home, as its working folder.
+//! `parity waiting <vault>` prints the reviews of one `.compass` folder that
+//! wait on the human, as `[{"id", "title"}]`. `--version` prints the protocol
+//! number and the code stamp of the build.
+
+mod http;
+mod server;
+mod waiting;
+#[allow(dead_code, unused_imports)]
+mod watch;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Rises each time the way clients talk to the service changes.
+const PROTOCOL: u32 = 1;
+
+const USAGE: &str = "usage: compass-review-service serve --home <folder> --port <n>
+       compass-review-service parity waiting <vault>
+       compass-review-service --version";
+
+/// The protocol number and the code stamp that `build.py` compiles in: the
+/// commit, its time in seconds since the epoch, and for a build of uncommitted
+/// sources the time of their newest edit.
+fn version_text() -> String {
+    let commit = option_env!("COMPASS_STAMP_COMMIT").unwrap_or("unknown");
+    let time = option_env!("COMPASS_STAMP_TIME").unwrap_or("unknown");
+    let mut text = format!("compass-review-service\nprotocol {PROTOCOL}\ncommit {commit} {time}\n");
+    if let Some(edited) = option_env!("COMPASS_STAMP_EDITED").filter(|edited| !edited.is_empty()) {
+        text.push_str(&format!("edited {edited}\n"));
+    }
+    text
+}
+
+fn parse_serve(args: &[OsString]) -> Option<server::Options> {
+    let (mut home, mut port) = (None, None);
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return None;
+        };
+        match flag.to_str()? {
+            "--home" => home = Some(PathBuf::from(value)),
+            "--port" => port = Some(value.to_str()?.parse::<u16>().ok().filter(|port| *port > 0)?),
+            _ => return None,
+        }
+    }
+    Some(server::Options { home: home?, port: port? })
+}
+
+fn print(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+fn run(args: &[OsString]) -> Option<io::Result<()>> {
+    let (first, rest) = args.split_first()?;
+    match (first.to_str()?, rest) {
+        ("serve", _) => Some(server::run(parse_serve(rest)?)),
+        ("parity", [what, vault]) if what == "waiting" => {
+            Some(print(&waiting::Project::open(Path::new(vault)).format_waiting()))
+        }
+        ("--version", []) => Some(print(&version_text())),
+        _ => None,
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match run(&args) {
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(error)) => {
+            eprintln!("compass-review-service: {error}");
+            ExitCode::FAILURE
+        }
+        None => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
