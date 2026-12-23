@@ -25,6 +25,8 @@ HISTORY = 4096
 # A folder changed twice within one tick of the file system's clock keeps the time of the first
 # change, so a listing stands for that time only once the time is this old.
 SETTLED_NS = 100_000_000
+# The `synced` of a folder that has to be listed again; no folder time and no missing folder equals it.
+UNSETTLED = object()
 
 
 def review_of(name):
@@ -80,8 +82,8 @@ class ReviewIndex:
 
     def _settled(self, stamp):
         """`stamp` of the folder when a listing made now holds every change
-        that leaves the folder at that time, else None."""
-        return None if stamp is None or time.time_ns() - stamp < SETTLED_NS else stamp
+        that leaves the folder at that time, else `UNSETTLED`."""
+        return UNSETTLED if stamp is not None and time.time_ns() - stamp < SETTLED_NS else stamp
 
     def sync(self):
         """List the folder when it gained, lost or renamed a file the index
@@ -171,7 +173,7 @@ class ReviewIndex:
                     except PermissionError:
                         # A file that stays held is not taken in, so the next `sync` reads it.
                         self.names[rid].discard(name)
-                        self.synced = None
+                        self.synced = UNSETTLED
                         continue
                 former = self.requests.get(rid)
                 if request == former:

@@ -323,6 +323,9 @@ REWATCH_SECONDS = 1
 SETTLE_SECONDS = 0.02
 SETTLE_LIMIT_SECONDS = 0.5
 PAGE_WAIT_SECONDS = 0.5
+# The first and the longest pause before an open stream reads again what was held from it.
+HELD_READ_SECONDS = 0.02
+HELD_READ_LIMIT_SECONDS = 1.0
 LOCK_SECONDS = 30
 DETACH_SECONDS = 20
 STOP_SECONDS = 8
@@ -1006,14 +1009,16 @@ class Stream:
         proposals, in that order, so a done status finds its tour held), and note
         what is sent. `shown`, when given, is the status told in place of the
         body's."""
-        return [*self.note_messages(page, body), *self.state_messages(page, body, shown)]
+        notes = self.note_messages(page, body)
+        if notes is None:
+            return []
+        return [*notes, *(self.state_messages(page, body, shown) or [])]
 
     def note_messages(self, page, body):
         """The `replies` and `tour` messages of `next_messages`, which read
-        nothing but the notes."""
-        # A save that holds the page past this writes the notes file, which asks again.
+        nothing but the notes; None while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
-            return []
+            return None
         try:
             ids = dict(page.id_map)
             known = {key: set(value) for key, value in page.known.items()}
@@ -1031,9 +1036,10 @@ class Stream:
         return out
 
     def state_messages(self, page, body, shown=None):
-        """The `status` and `move-proposal` messages of `next_messages`."""
+        """The `status` and `move-proposal` messages of `next_messages`; None
+        while a save holds the page."""
         if not page.lock.acquire(timeout=PAGE_WAIT_SECONDS):
-            return []
+            return None
         try:
             ids = dict(page.id_map)
         finally:
@@ -1948,6 +1954,8 @@ class EventRequest(Held):
         self.answer_sent = None
         self.watched = None
         self.again_timer = None
+        # The pause before the next read of what was held, 0 when nothing was.
+        self.held_pause = 0
 
     def open(self):
         self.connection.write(response_head(200, [("Content-Type", "text/event-stream")]))
@@ -1985,36 +1993,63 @@ class EventRequest(Held):
             return self.finish()
         stream = self.stream
         if stream.page_changed() and not reviewlib.compass_works(path):
+            self._tell_answer()
             self.send({"type": "page-changed"})
             return self.finish()
-        text = read_text(reviewlib.notes_path(path, self.index))
+        # The loop serves every page, so a file held by another process is read on a later
+        # check in place of being waited for here.
+        text, held = None, False
+        try:
+            text = Path(reviewlib.notes_path(path, self.index)).read_text(encoding="utf-8")
+        except PermissionError:
+            held = True
+        except (OSError, UnicodeDecodeError):
+            pass
         body = parse_notes_text(text) if text is not None and text != stream.text else None
+        former = stream.text
         # A reply leaves before the review's state is judged from its other files.
         if body is not None:
-            stream.text = text
-            for message in stream.note_messages(self.page, body):
-                self.send(message)
-        answer_now = answer_reading(path)
-        if answer_now is not None and answer_now != self.answer_sent:
-            self.answer_sent = answer_now
-            self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
+            messages = stream.note_messages(self.page, body)
+            if messages is None:
+                body, held = None, True
+            else:
+                stream.text = text
+                for message in messages:
+                    self.send(message)
+        self._tell_answer()
         shown, again = reviewlib.judge_status(path)
         judged = shown if shown and shown.get("judged") else None
         if body is not None:
-            for message in stream.state_messages(self.page, body, judged):
-                self.send(message)
+            messages = stream.state_messages(self.page, body, judged)
+            if messages is None:
+                stream.text, held = former, True
+            else:
+                for message in messages:
+                    self.send(message)
         own = parse_notes_text(stream.text) if stream.text is not None else None
         stored = own.get("status") if own and isinstance(own.get("status"), dict) else None
         for message in stream.tell_status(judged or stored):
             self.send(message)
+        self.held_pause = (min(self.held_pause * 2 or HELD_READ_SECONDS, HELD_READ_LIMIT_SECONDS)
+                           if held else 0)
         self._look_again_in(again)
 
+    def _tell_answer(self):
+        """Send the `answer-state` of the review when it differs from the one
+        last told."""
+        answer_now = answer_reading(self.request_path)
+        if answer_now is not None and answer_now != self.answer_sent:
+            self.answer_sent = answer_now
+            self.send({"type": "answer-state", "state": answer_now[0], "answers": answer_now[1]})
+
     def _look_again_in(self, again):
-        """Check the stream again after `again` seconds, the time after which
-        time alone may change what it tells; None for never."""
+        """Check the stream again once a held read is due, else after `again`
+        seconds, the time after which time alone may change what it tells; None
+        for never."""
         if self.again_timer is not None:
             self.again_timer.cancel()
-        self.again_timer = None if again is None else self.connection.loop.after(max(1, again), self.check)
+        wait = self.held_pause or (None if again is None else max(1, again))
+        self.again_timer = None if wait is None else self.connection.loop.after(wait, self.check)
 
 
 class LiveRequest(Held):
@@ -2968,7 +3003,7 @@ class Service:
             index.update(names)
         if rescan:
             self.watch_reviews(hub)
-            index.synced = None
+            index.synced = reviewindex.UNSETTLED
             index.sync()
             pages |= {(folder, None) for folder, _ in hub.pages}
         for folder in {folder for folder, name in pages if name is None}:

@@ -258,6 +258,21 @@ class Library(Waiting):
             index.sync()
         self.assertIn(rid, index.waiting)
 
+    def test_the_index_notices_a_folder_removed_while_its_time_is_unsettled(self):
+        """Adversarial where: a folder to be listed again is marked as a missing
+        folder is, so the index keeps the reviews of a folder that is gone."""
+        self.serve()
+        index = reviewindex.ReviewIndex(self.vault)
+        now = time.time_ns()
+        with mock.patch.object(index, "_stamp", lambda path=None: now):
+            rid = self.send(str(self.plan))["id"]
+            index.sync()
+        self.assertIn(rid, index.waiting)
+        with mock.patch.object(index, "_stamp", lambda path=None: None), \
+                mock.patch.object(index, "_scan", lambda: {}):
+            index.sync()
+        self.assertNotIn(rid, index.waiting)
+
     def test_the_index_does_not_list_again_a_folder_whose_old_time_stands(self):
         """Adversarial where: every look lists the folder, so reading one review
         costs more with each review beside it."""

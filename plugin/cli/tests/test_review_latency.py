@@ -79,10 +79,24 @@ class Push(ServeProject):
         self.get_page(service)
         stream = EventStream(service.port, self.path(tail="/events"))
         self.addCleanup(stream.close)
-        with held_for(f"{self.rid}.notes.1.json", service.thread, 0.1):
+        with held_for(f"{self.rid}.notes.1.json", service.thread, 1.5):
             reviewlib.reply(self.request_path(self.rid), "n1", "held reply")
-            found = stream.wait_for(lambda m: m.get("type") == "replies" and "held reply" in json.dumps(m), 5)
+            found = stream.wait_for(lambda m: m.get("type") == "replies" and "held reply" in json.dumps(m), 10)
         self.assertIsNotNone(found, "the page never heard of the reply")
+
+    def test_a_reply_written_while_a_save_holds_the_page_still_reaches_it(self):
+        """Adversarial where: the notes count as told once read, so a reply
+        read while the page is locked is never sent."""
+        self.write_notes(self.rid, [open_note()], index=1, file="specs/SPEC-001-x.html")
+        service = self.serve()
+        self.get_page(service)
+        stream = EventStream(service.port, self.path(tail="/events"))
+        self.addCleanup(stream.close)
+        heard = lambda m: m.get("type") == "replies" and "locked reply" in json.dumps(m)
+        with service.page(self.rid, 1).lock:
+            reviewlib.reply(self.request_path(self.rid), "n1", "locked reply")
+            self.assertIsNone(stream.wait_for(heard, reviewserve.PAGE_WAIT_SECONDS + 0.5))
+        self.assertIsNotNone(stream.wait_for(heard, 5), "the page never heard of the reply")
 
     def test_a_reply_reaches_the_open_page_within_milliseconds(self):
         """Adversarial where: the service holds a changed file back for a timed
