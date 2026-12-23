@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -38,8 +39,33 @@ def _record_reads(event, args):
 sys.addaudithook(_record_reads)
 
 
+def find_later_by_reading_each(request_path, request, only=None):
+    """`reviewlib._later_requests` as one reading of each later request file for
+    every search."""
+    stamp = Path(request_path).name[:reviewlib.STAMP]
+    vault = reviewlib.vault_of_request(request_path)
+    mine = reviewlib._placed(request, vault, only)
+    found = []
+    for other in sorted(Path(request_path).parent.glob("*.request.json")) if mine else []:
+        if other.name[:reviewlib.STAMP] <= stamp:
+            continue
+        later = reviewlib.read_json(other)
+        if reviewlib.is_read_only(later) and not reviewlib.is_read_only(request):
+            continue
+        if later is not None and any(reviewlib._same_path(a, b)
+                                     for a in reviewlib._placed(later, vault) for b in mine):
+            found.append((other, later))
+    return found
+
+
 def list_by_folder_reads(compass_vault, except_id=None):
-    """The waiting list with every rule reading the folder for itself."""
+    """The waiting list with every rule reading the folder, and every later
+    request, for itself."""
+    with mock.patch.object(reviewlib, "_later_requests", find_later_by_reading_each):
+        return list_each_review(compass_vault, except_id)
+
+
+def list_each_review(compass_vault, except_id):
     directory = reviewlib.review_dir(compass_vault)
     try:
         with os.scandir(directory) as entries:
@@ -182,6 +208,25 @@ class RequestReads(Folder):
         requests sent after it, to see whether one replaces it."""
         self.assertLessEqual(self.most_opens_of_a_request(25), 2)
 
+    def test_a_request_older_than_every_answered_review_is_not_opened_once_closed(self):
+        """Adversarial where: the search for later requests reads the whole
+        history of the folder."""
+        global _opened
+        closed = [self.request(f"old{n}", f"specs/old{n}.md") for n in range(3)]
+        for rid in closed:
+            self.write(f"{rid}.closed")
+        self.document("specs/asked.html", QUESTION)
+        asked = self.request("asked", "specs/asked.html", revisable=True)
+        self.answer(asked, [0], "changes")
+        _opened = []
+        try:
+            waiting = reviewlib.list_waiting_reviews(self.vault)
+            opened = set(_opened)
+        finally:
+            _opened = None
+        self.assertEqual([entry["id"] for entry in waiting], [asked])
+        self.assertEqual(opened & {f"{rid}.request.json" for rid in closed}, set())
+
 
 class SameResult(Folder):
     def test_a_varied_folder_gives_the_list_the_folder_reads_give(self):
@@ -241,6 +286,17 @@ class SameResult(Folder):
         self.answer(halved, [0, 1], "changes")
         self.write(f"{halved}.moved.1")
         expected[halved] = "halved"
+
+        for name in ("one", "two", "gone"):
+            self.document(f"specs/{name}.html", QUESTION)
+        shared = self.request("part-taken", "specs/one.html", "specs/two.html", revisable=True)
+        self.answer(shared, [0, 1], "changes")
+        waits("takes-one", "specs/two.html")
+        expected[shared] = "part-taken"
+        dropped = self.request("replaced-by-closed", "specs/gone.html", revisable=True)
+        self.answer(dropped, [0], "changes")
+        closer = self.request("closer", "specs/gone.html")
+        self.write(f"{closer}.closed")
 
         waits("longer", "specs/longer.md", "specs/longer2.md")
         longer = list(expected)[-1]
