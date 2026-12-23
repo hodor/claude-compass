@@ -3,10 +3,17 @@
 //! `serve --home <folder> --port <n>` answers HTTP on the loopback port `n`,
 //! with `<folder>`, the Compass home, as its working folder.
 //! `parity waiting <vault>` prints the reviews of one `.compass` folder that
-//! wait on the human, as `[{"id", "title"}]`. `--version` prints the protocol
-//! number and the code stamp of the build.
+//! wait on the human, as `[{"id", "title"}]`. `parity open <vault>` prints the
+//! reviews of it that are not over, with the time age ends each, as
+//! `[{"id", "ends"}]`. `--version` prints the protocol number and the code
+//! stamp of the build.
 
+mod alnum;
+mod entities;
 mod http;
+mod pypath;
+mod pytext;
+mod pyvalue;
 mod server;
 mod waiting;
 #[allow(dead_code, unused_imports)]
@@ -22,6 +29,7 @@ const PROTOCOL: u32 = 1;
 
 const USAGE: &str = "usage: compass-review-service serve --home <folder> --port <n>
        compass-review-service parity waiting <vault>
+       compass-review-service parity open <vault>
        compass-review-service --version";
 
 /// The protocol number and the code stamp that `build.py` compiles in: the
@@ -64,6 +72,9 @@ fn run(args: &[OsString]) -> Option<io::Result<()>> {
         ("serve", _) => Some(server::run(parse_serve(rest)?)),
         ("parity", [what, vault]) if what == "waiting" => {
             Some(print(&waiting::Project::open(Path::new(vault)).format_waiting()))
+        }
+        ("parity", [what, vault]) if what == "open" => {
+            Some(print(&waiting::Project::open(Path::new(vault)).format_open()))
         }
         ("--version", []) => Some(print(&version_text())),
         _ => None,

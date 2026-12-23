@@ -1336,6 +1336,7 @@ def _valid_mark(entry):
 def valid_verdict(verdict, request):
     return (
         isinstance(verdict, dict)
+        and "id" in request
         and verdict.get("id") == request["id"]
         and verdict.get("verdict") in VERDICTS
         and all(isinstance(verdict.get(key, []), list) for key in CARRIED_LISTS)
