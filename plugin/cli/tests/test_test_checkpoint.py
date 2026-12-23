@@ -1124,6 +1124,49 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(len(cycle_log(self.repo_root, task)), expected_number + 1)
         self.assertEqual(verdicts[1:], ["helpful", "harmful"])
 
+    def write_checkpoint(self, task, landed):
+        path = checkpoint_path(self.repo_root, task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "files": [{"path": "tests/test_widget.py", "ids": [["B", "theirs"]]}],
+            "landed": landed, "not_required": False,
+        }), encoding="utf-8")
+
+    def test_a_failure_left_out_while_its_task_was_open_is_not_new_once_it_lands(self):
+        """Adversarial where: another task's checkpoint leaves the open set
+        between two cycles and its unchanged failures count as new breaks."""
+        run = pytest_evidence(("A", "mine", False), ("B", "theirs", False))
+        self.write_checkpoint("TASK-411", landed=False)
+        self.cycle("TASK-410", run)
+        self.write_checkpoint("TASK-411", landed=True)
+        _, _, verdict, escalate, out = self.cycle("TASK-410", run)
+        self.assertEqual((verdict, escalate), ("neutral", "no"), out)
+        self.assertIn("new 0, still failing 2", out)
+        fixed = pytest_evidence(("A", "mine", False), ("B", "theirs", True))
+        out = self.cycle("TASK-410", fixed)[4]
+        self.assertIn("fixed 1,", out)
+
+    def test_a_left_out_failure_that_passes_after_landing_is_not_counted_as_a_fix(self):
+        """Adversarial where: another task's merge is credited to this task's
+        fix loop."""
+        self.write_checkpoint("TASK-413", landed=False)
+        self.cycle("TASK-412", pytest_evidence(("B", "theirs", False)))
+        self.write_checkpoint("TASK-413", landed=True)
+        _, _, verdict, _, out = self.cycle("TASK-412", pytest_evidence(("B", "theirs", True)))
+        self.assertEqual(verdict, "neutral", out)
+        self.assertIn("fixed 0, new 0", out)
+
+    def test_a_cycle_row_without_left_out_failures_is_still_compared(self):
+        """Adversarial where: a log whose rows hold only `failing` crashes the
+        next cycle."""
+        self.cycle("TASK-414", pytest_evidence(("A", "mine", False)))
+        log = build_cycle_log_path(self.repo_root, "TASK-414")
+        row = json.loads(log.read_text(encoding="utf-8"))
+        row.pop("open_failing", None)
+        log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        verdict = self.cycle("TASK-414", pytest_evidence(("A", "mine", False)))[2]
+        self.assertEqual(verdict, "neutral")
+
     def test_cycle_three_escalates_and_cycle_two_does_not(self):
         """Adversarial where: the escalation threshold is off by one, firing
         at cycle 2 or never firing at cycle 3, or fires only when the third

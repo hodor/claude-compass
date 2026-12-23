@@ -82,7 +82,10 @@ recorded in `.compass/tmp/test-checkpoints/TASK-NNN.cycles.jsonl`. The first
 call for a task is cycle 0, the state at fix-loop entry. Later cycles are
 `helpful` (something fixed, nothing new, nothing gone), `harmful` (a new
 failure, or a previously failing test that is no longer present and passing,
-since a vanished or skipped test proves nothing fixed), or `neutral`. The
+since a vanished or skipped test proves nothing fixed), or `neutral`. Each
+cycle also logs the failures it left out as open (`open_failing`), so a
+failure whose checkpoint lands between two cycles counts as still failing,
+never as new. The
 command prints the verdict line and `escalate: yes|no`, yes at cycle 3 or on
 a harmful cycle. An unreadable or testless evidence file exits 1 and appends
 nothing.
@@ -1423,18 +1426,23 @@ def _load_cycle_log(path):
         return [], None
     rows = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 rows.append(json.loads(line))
     except (OSError, ValueError) as exc:
         return None, f"unreadable cycle log {path.name}: {exc}"
-    if not all(isinstance(row, dict) and _is_test_pair_list(row.get("failing")) for row in rows):
+    if not all(
+        isinstance(row, dict) and _is_test_pair_list(row.get("failing"))
+        and _is_test_pair_list(row.get("open_failing", []))
+        for row in rows
+    ):
         return None, f"unreadable cycle log {path.name}: a row is not a cycle record"
     return rows, None
 
 
 def _is_test_pair_list(value):
-    """A cycle row's `failing` entry: a list of `[class_or_null, name]` pairs."""
+    """A cycle row's `failing` or `open_failing` entry: a list of
+    `[class_or_null, name]` pairs."""
     return isinstance(value, list) and all(
         isinstance(item, list) and len(item) == 2
         and (item[0] is None or isinstance(item[0], str)) and isinstance(item[1], str)
@@ -1478,8 +1486,12 @@ def _cycle_log_lock(log_path):
         os.close(fd)
 
 
+def _sort_tests(tests):
+    return sorted(tests, key=lambda test: (test[0] or "", test[1]))
+
+
 def _format_tests(tests):
-    ordered = sorted(tests, key=lambda test: (test[0] or "", test[1]))
+    ordered = _sort_tests(tests)
     return ", ".join(f"{class_name}.{name}" if class_name else name for class_name, name in ordered)
 
 
@@ -1539,17 +1551,16 @@ def _append_cycle(task, statuses, vault_root, log_path, counts=None):
         return None, load_error
 
     open_pairs = {(class_name, test) for _, class_name, test in _open_test_ids(vault_root, "cycle", exclude_task=task)}
-    failing = {
-        key for key, status in statuses.items()
-        if status in _FAILING_STATUSES and key not in open_pairs
-    }
+    failing_in_run = {key for key, status in statuses.items() if status in _FAILING_STATUSES}
+    failing = failing_in_run - open_pairs
 
     number = len(rows)
     previous = {tuple(item) for item in rows[-1]["failing"]} - open_pairs if rows else set()
+    was_open = {tuple(item) for item in rows[-1].get("open_failing", [])} - open_pairs if rows else set()
     fixed = {key for key in previous if statuses.get(key) == "ok"}
     gone = {key for key in previous if statuses.get(key) not in ("ok", *_FAILING_STATUSES)}
-    new = failing - previous if rows else set()
-    still = failing & previous if rows else failing
+    new = failing - previous - was_open if rows else set()
+    still = failing & (previous | was_open) if rows else failing
 
     if new or gone:
         verdict = "harmful"
@@ -1561,7 +1572,8 @@ def _append_cycle(task, statuses, vault_root, log_path, counts=None):
 
     rows.append({
         "cycle": number, "recorded_at": _iso_now(), "verdict": verdict,
-        "failing": [list(key) for key in sorted(failing, key=lambda test: (test[0] or "", test[1]))],
+        "failing": [list(key) for key in _sort_tests(failing)],
+        "open_failing": [list(key) for key in _sort_tests(failing_in_run & open_pairs)],
     })
     if counts:
         rows[-1]["counts"] = counts
