@@ -183,7 +183,7 @@ class Launcher(RealLauncher):
         """Adversarial where: `open_uri` answers the same for a blocked launch
         and a started one."""
         self.assertIs(obsidian.open_uri("obsidian://open?path=x"), False)
-        with mock.patch.dict(os.environ, {"COMPASS_NO_LAUNCH": ""}), \
+        with mock.patch("launchguard.blocked", return_value=False), \
                 mock.patch("os.startfile", create=True), mock.patch("subprocess.run"):
             self.assertIs(obsidian.open_uri("obsidian://open?path=x"), True)
 

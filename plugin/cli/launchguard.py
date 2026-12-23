@@ -1,14 +1,36 @@
 """One gate in front of every window Compass opens.
 
-When the environment variable `COMPASS_NO_LAUNCH` names a file, nothing is
-opened: no browser, no Obsidian, no editor and no system handler. Each launch
-that would have happened is appended to that file as one line instead. The
-test suite sets the variable for itself and for every process it starts.
+When the environment variable `COMPASS_NO_LAUNCH` names a file, or the process
+holds one through `hold_launches`, nothing is opened: no browser, no Obsidian,
+no editor and no system handler. Each launch that would have happened is
+appended to that file as one line instead. The test suite does both: the
+variable reaches every process it starts, and the hold covers its own process
+while another thread has the environment emptied, as `mock.patch.dict` does
+when it restores it.
 """
 
 import os
 import tempfile
 from pathlib import Path
+
+
+_held_record = None
+
+
+def hold_launches(record):
+    """Turn launches off for the rest of this process, whatever its environment
+    holds, recording each in the file `record`. Raises ValueError when `record`
+    names no file."""
+    global _held_record
+    if not record:
+        raise ValueError("hold_launches needs the file that records refused launches")
+    _held_record = str(record)
+
+
+def find_launch_record():
+    """The file that records refused launches: the one `COMPASS_NO_LAUNCH`
+    names, else the one the process holds; None when launches are on."""
+    return os.environ.get("COMPASS_NO_LAUNCH") or _held_record
 
 
 def _test_stand_in(program):
@@ -25,7 +47,7 @@ def blocked_program(argv, what):
     program); a test's stand-in in the temporary folder, or a Python script
     there run by this interpreter, is never blocked."""
     argv = [argv] if isinstance(argv, (str, os.PathLike)) else list(argv)
-    if os.environ.get("COMPASS_NO_LAUNCH") and argv:
+    if find_launch_record() and argv:
         if _test_stand_in(argv[0]):
             return False
         if len(argv) > 1 and Path(str(argv[0])).name.lower().startswith("python") and _test_stand_in(argv[1]):
@@ -47,8 +69,8 @@ def blocked_browser(url):
 
 def blocked(what):
     """True when launches are turned off; the launch `what` is then recorded
-    in the file `COMPASS_NO_LAUNCH` names."""
-    record = os.environ.get("COMPASS_NO_LAUNCH")
+    in the file `find_launch_record` names."""
+    record = find_launch_record()
     if not record:
         return False
     try:

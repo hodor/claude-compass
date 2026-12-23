@@ -10,7 +10,7 @@ start. A file lock held for the whole call serialises two callers.
 
 `<home>` is `$COMPASS_HOME` or `~/.compass`. The browser never has a window:
 it starts with `--headless=new` only, and `launchguard` turns the start into
-a recorded line when `COMPASS_NO_LAUNCH` is set.
+a recorded line when launches are turned off.
 """
 
 import base64
@@ -73,7 +73,7 @@ class ShotError(RuntimeError):
 
 
 class LaunchBlocked(ShotError):
-    """Launches are turned off by `COMPASS_NO_LAUNCH`; nothing was started."""
+    """Launches are turned off (`launchguard`); nothing was started."""
 
 
 # ----- locations
@@ -362,7 +362,7 @@ def read_port_file(profile):
 
 def refuse_blocked_launch(what="shot headless browser"):
     """Record the launch and raise `LaunchBlocked` when launches are turned
-    off by `COMPASS_NO_LAUNCH`."""
+    off."""
     if launchguard.blocked(what):
         raise LaunchBlocked("launches are turned off (COMPASS_NO_LAUNCH); "
                             "no browser started")

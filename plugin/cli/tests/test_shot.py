@@ -1011,9 +1011,15 @@ def test_no_browser_anywhere_is_an_error_naming_the_variable(monkeypatch):
     assert "COMPASS_SHOT_BROWSER" in str(caught.value)
 
 
+def allow_launches(monkeypatch):
+    """Turn the launch guard off for a test that stands its own `Popen` under
+    the launch."""
+    monkeypatch.setattr(launchguard, "blocked", lambda what: False)
+
+
 def test_the_browser_starts_headless_with_its_own_profile(
         tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    allow_launches(monkeypatch)
     started = []
 
     class FakeProcess:
@@ -1038,7 +1044,7 @@ def test_the_browser_starts_headless_with_its_own_profile(
 
 def test_starting_the_browser_clears_the_port_file_of_a_former_one(
         tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    allow_launches(monkeypatch)
     profile = tmp_path / "profile"
     profile.mkdir()
     (profile / shotlib.PORT_FILE).write_text("1\n", encoding="utf-8")
@@ -1054,7 +1060,7 @@ def test_starting_the_browser_clears_the_port_file_of_a_former_one(
 
 def test_a_browser_that_cannot_be_started_is_a_shot_error(
         tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    allow_launches(monkeypatch)
 
     def refuse_popen(*args, **kwargs):
         raise PermissionError(13, "Access is denied")
@@ -1070,7 +1076,7 @@ def test_a_browser_that_cannot_be_started_exits_the_script_with_one_line(
         tmp_path, monkeypatch, capsys):
     from commands import code
 
-    monkeypatch.delenv("COMPASS_NO_LAUNCH", raising=False)
+    allow_launches(monkeypatch)
     monkeypatch.setenv("COMPASS_HOME", str(tmp_path / "home"))
     fake = tmp_path / "chrome.exe"
     fake.write_bytes(b"")
