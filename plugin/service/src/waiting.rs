@@ -244,6 +244,20 @@ struct Cache {
     pages: HashMap<PathBuf, (Meta, Rc<Vec<String>>)>,
 }
 
+/// The reviews that are not over, as `(id, ends)`, and the latest end of a
+/// review that age ended, None when age ended none.
+pub type OpenReviews = (Vec<(String, Option<f64>)>, Option<f64>);
+
+/// Where the files of one review say it stands.
+enum Standing {
+    /// Not over; the time age ends it, None when it does not.
+    Open(Option<f64>),
+    /// Ended by age, at this time.
+    Aged(f64),
+    /// Ended otherwise.
+    Over,
+}
+
 /// Why the page of a review is not to be opened.
 pub enum NoPage {
     /// No request file names the review.
@@ -326,25 +340,29 @@ impl Project {
 
     /// `(id, ends)` of each request file whose review is not over: `id` is the
     /// file's name without `.request.json`, and `ends` the time age ends the
-    /// review, in seconds since the epoch, None when it does not. A request
-    /// that cannot be read yet is not over.
-    pub fn list_open(&mut self) -> Vec<(String, Option<f64>)> {
+    /// review, None when it does not. A request that cannot be read yet is not
+    /// over. With them, the latest end of a review that age ended. Times are in
+    /// seconds since the epoch.
+    pub fn list_open(&mut self) -> OpenReviews {
         let Some(listing) = Listing::read(&self.review) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let mut call = Call::new(self, &listing);
         call.any_case = cfg!(windows);
         let mut found = Vec::new();
+        let mut last_aged: Option<f64> = None;
         for Entry { name, .. } in &listing.0 {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            if let Some(ends) = call.open_until(name, stem) {
-                found.push((stem.to_string(), ends));
+            match call.standing(name, stem) {
+                Standing::Open(ends) => found.push((stem.to_string(), ends)),
+                Standing::Aged(at) => last_aged = Some(last_aged.map_or(at, |last| last.max(at))),
+                Standing::Over => {}
             }
         }
         call.forget_removed();
-        found
+        (found, last_aged)
     }
 
     /// The folder of the page at `position` of the review `id`, a review that is
@@ -359,7 +377,7 @@ impl Project {
             .request(&name)
             .filter(|request| request.id.as_ref().and_then(Value::as_str) == Some(id))
             .ok_or(NoPage::Unknown)?;
-        if call.open_until(&name, id).is_none() {
+        if !matches!(call.standing(&name, id), Standing::Open(_)) {
             return Err(NoPage::Over);
         }
         if !(1..=6).contains(&position.len()) || !position.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -375,7 +393,7 @@ impl Project {
 
     /// The reviews that are not over as JSON: `[{"id", "ends"}]`.
     pub fn format_open(&mut self) -> String {
-        format_list(&self.list_open(), |out, (id, ends)| {
+        format_list(&self.list_open().0, |out, (id, ends)| {
             out.push_str("{\"id\":");
             pyvalue::write_string(out, id);
             out.push_str(",\"ends\":");
@@ -746,28 +764,30 @@ impl<'a> Call<'a> {
             && (request.read_only || self.taken_over(name, request).len() == request.files.len())
     }
 
-    /// None when the review of the request file `name`, whose name before
-    /// `.request.json` is `stem`, is over; else the time age ends it, as
-    /// `list_open` gives it.
-    fn open_until(&mut self, name: &str, stem: &str) -> Option<Option<f64>> {
+    /// Where the review of the request file `name`, whose name before
+    /// `.request.json` is `stem`, stands.
+    fn standing(&mut self, name: &str, stem: &str) -> Standing {
         // A request that no path opens is withdrawn.
         if !self.listing.has(name) || self.listing.has(&beside(name, ".closed")) {
-            return None;
+            return Standing::Over;
         }
         let Some(request) = self.request(name) else {
-            return Some(None);
+            return Standing::Open(None);
         };
         if !self.is_answered(name, &request) {
-            return Some(None);
+            return Standing::Open(None);
         }
         if !request.revisable {
-            return None;
+            return Standing::Over;
         }
         let (ends, aged) = self.age(name, &request);
-        if aged || self.is_replaced(name, &request) {
-            return None;
+        if self.is_replaced(name, &request) {
+            return Standing::Over;
         }
-        Some(ends.filter(|_| self.is_timed(stem, &request)))
+        match ends {
+            Some(at) if aged => Standing::Aged(at),
+            _ => Standing::Open(ends.filter(|_| self.is_timed(stem, &request))),
+        }
     }
 
     // The question itself.

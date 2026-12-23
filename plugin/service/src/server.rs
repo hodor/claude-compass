@@ -194,7 +194,8 @@ fn has_page_id(query: &str) -> bool {
 
 /// The open reviews of the project at `vault`, read from its files.
 fn read_open(vault: &Path) -> Open {
-    Open::of(&Project::open(vault).list_open())
+    let (reviews, last_aged) = Project::open(vault).list_open();
+    Open::of(&reviews, last_aged)
 }
 
 /// Whether `name` is one of the two names of `port`, after `scheme`.

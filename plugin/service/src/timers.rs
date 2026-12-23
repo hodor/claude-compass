@@ -1,19 +1,21 @@
 //! When a project's timers are due. A project with a page connected has none.
 //! Once its last page has left, the watch of its review folder has a time to
-//! end, and the project a time to be released, at which its open reviews are
-//! read again. The next end of a review by age has a timer of its own, so the
+//! end, and the project a time to be released, at which its reviews are read
+//! again. The next end of a review by age has a timer of its own, so the
 //! release time of a project whose last open review ends by age counts from
-//! that end.
+//! that end. A review that ended before its age end, as a closed one does,
+//! leaves the release time as it is.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// An end by age this close ahead has come.
-const AGE_SLACK: Duration = Duration::from_millis(50);
 /// Added to the time until a review ends by age, so that it has ended when the
 /// timer fires.
 const AGE_MARGIN: f64 = 0.01;
 /// The longest the timer of an end by age sleeps.
 const AGE_LIMIT: f64 = 24.0 * 3600.0;
+/// The longest time since an end by age that is told apart: longer than any
+/// release time.
+const SINCE_LIMIT: f64 = u32::MAX as f64;
 
 /// The two times of the service.
 #[derive(Clone, Copy)]
@@ -32,20 +34,23 @@ impl Default for Times {
 
 /// What a reading of a project's files finds of its open reviews.
 pub enum Open {
-    Nothing,
+    /// No review is open; the time since age ended the last one it ended, None
+    /// when age ended none.
+    Nothing(Option<Duration>),
     /// Some review is open; the time until age ends the next one, None when
     /// age ends none.
     Reviews(Option<Duration>),
 }
 
 impl Open {
-    /// From the reviews that are not over, each with the time age ends it in
-    /// seconds since the epoch.
-    pub fn of(reviews: &[(String, Option<f64>)]) -> Self {
-        if reviews.is_empty() {
-            return Self::Nothing;
-        }
+    /// From the reviews that are not over, each with the time age ends it, and
+    /// the latest end of a review that age ended, both in seconds since the
+    /// epoch.
+    pub fn of(reviews: &[(String, Option<f64>)], last_aged: Option<f64>) -> Self {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        if reviews.is_empty() {
+            return Self::Nothing(last_aged.map(|at| Duration::from_secs_f64((now - at).clamp(0.0, SINCE_LIMIT))));
+        }
         let next = reviews.iter().filter_map(|(_, ends)| *ends).reduce(f64::min);
         Self::Reviews(next.map(|ends| Duration::from_secs_f64((ends - now).clamp(0.0, AGE_LIMIT) + AGE_MARGIN)))
     }
@@ -86,7 +91,7 @@ impl Clock {
         self.release_at = Some(now + times.release);
         self.age_at = match open {
             Open::Reviews(next) => next.map(|next| now + next),
-            Open::Nothing => None,
+            Open::Nothing(_) => None,
         };
     }
 
@@ -99,7 +104,7 @@ impl Clock {
         due
     }
 
-    /// Whether the open reviews are to be read again.
+    /// Whether the reviews are to be read again.
     pub fn needs_reading(&self, now: Instant) -> bool {
         self.release_at.is_some_and(|at| at <= now) || self.age_at.is_some_and(|at| at <= now)
     }
@@ -107,14 +112,17 @@ impl Clock {
     /// Acts on the timers that are due, given what a reading just found, and
     /// returns whether the project is to be released.
     pub fn expire(&mut self, now: Instant, times: Times, open: Open) -> bool {
-        let aged = self.age_at.is_some_and(|at| at <= now + AGE_SLACK);
         let due = self.release_at.is_some_and(|at| at <= now);
         match open {
-            Open::Nothing if aged => {
-                self.start_release(now, times, Open::Nothing);
-                false
+            Open::Nothing(since_aged) => {
+                self.age_at = None;
+                // The release time counts from the end by age when that is the
+                // later start.
+                if let Some(since) = since_aged {
+                    self.release_at = self.release_at.max(Some(now + times.release.saturating_sub(since)));
+                }
+                self.release_at.is_some_and(|at| at <= now)
             }
-            Open::Nothing => due,
             Open::Reviews(next) => {
                 self.age_at = next.map(|next| now + next);
                 if due {
