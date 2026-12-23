@@ -1,0 +1,256 @@
+//! The files by which the service and Compass's Python command line find each
+//! other, in the forms `reviewserve.py` and `reviewpost.py` read and write:
+//! the machine record `review-service.json` and the port record
+//! `review-ports.json` in the Compass home, and each project's `serve.json`.
+//! Each file is replaced whole, and the port record only under the lock that
+//! `hold_file_lock` takes on `review-ports.lock`.
+
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::pyvalue::{self, Value};
+use crate::{Stamp, proof};
+
+const MACHINE_RECORD: &str = "review-service.json";
+const PORT_RECORD: &str = "review-ports.json";
+const PORT_LOCK: &str = "review-ports.lock";
+/// The longest a read or a replace waits while Windows refuses it because
+/// another process has the file open.
+const BUSY: Duration = Duration::from_secs(1);
+/// The longest a write of the port record waits for the writes before it.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// The fewest characters of a secret.
+const SECRET_MIN: usize = 32;
+
+fn is_held(error: &io::Error) -> bool {
+    // 32 is the sharing violation of Windows.
+    error.kind() == io::ErrorKind::PermissionDenied || (cfg!(windows) && error.raw_os_error() == Some(32))
+}
+
+/// The result of `action`, run again for `BUSY` while another process holds its
+/// file.
+fn retry_while_open<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + BUSY;
+    loop {
+        match action() {
+            Err(error) if is_held(&error) && Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            done => return done,
+        }
+    }
+}
+
+/// Writes `text` beside `path` and renames it over `path`, so a reader meets
+/// the old file or the new one. A `private` file is for this user alone where
+/// the system has file modes.
+fn replace_whole(path: &Path, text: &str, private: bool) -> io::Result<()> {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let tail = proof::hex(&proof::random::<4>()?);
+    let draft = path.with_file_name(format!("{name}.{}.{tail}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let done = options
+        .open(&draft)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| retry_while_open(|| fs::rename(&draft, path)));
+    if done.is_err() {
+        let _ = fs::remove_file(&draft);
+    }
+    done
+}
+
+/// Writes the machine record of this process, which listens on `port`.
+pub fn write_machine_record(home: &Path, port: u16, secret: &str, stamp: &Stamp) -> io::Result<()> {
+    let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
+    let mut text = format!("{{\n  \"pid\": {},\n  \"port\": {port},\n  \"secret\": ", std::process::id());
+    pyvalue::write_string(&mut text, secret);
+    let _ = write!(text, ",\n  \"protocol\": {},\n  \"stamp\": {{\"commit\": ", crate::PROTOCOL);
+    pyvalue::write_string(&mut text, stamp.commit);
+    let edited = stamp.edited.map_or_else(|| "\"\"".to_string(), |at| at.to_string());
+    let _ = write!(text, ", \"time\": {}, \"edited\": {edited}}},\n  \"started\": {started}\n}}", stamp.time);
+    replace_whole(&home.join(MACHINE_RECORD), &text, true)
+}
+
+/// The text of `path` without its byte order mark, None when there is no file.
+/// An error of kind `InvalidData` says it is not UTF-8.
+fn read_text(path: &Path) -> io::Result<Option<String>> {
+    match retry_while_open(|| fs::read_to_string(path)) {
+        Ok(text) => Ok(Some(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// What the `serve.json` of a project names.
+#[derive(Default)]
+pub struct Info {
+    pub port: Option<u16>,
+    pub secret: Option<String>,
+    /// Whether the command line takes the file: a port, a pid and a secret.
+    pub whole: bool,
+}
+
+fn info_path(vault: &Path) -> PathBuf {
+    vault.join("tmp").join("review").join("serve.json")
+}
+
+fn as_port(value: &Value) -> Option<u16> {
+    match value {
+        Value::Int(digits) => digits.parse().ok().filter(|port| *port > 0),
+        _ => None,
+    }
+}
+
+pub fn read_info(vault: &Path) -> Info {
+    let Some(body) = read_text(&info_path(vault)).ok().flatten().and_then(|text| pyvalue::loads(&text)) else {
+        return Info::default();
+    };
+    let port = body.get("port").and_then(as_port);
+    // A string holding `NUL` or a surrogate is held with `NUL`, and is no secret.
+    let secret = body
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|secret| !secret.contains('\0') && secret.chars().count() >= SECRET_MIN)
+        .map(str::to_string);
+    let whole = port.is_some() && secret.is_some() && body.get("pid").is_some_and(Value::is_int);
+    Info { port, secret, whole }
+}
+
+/// Writes the `serve.json` of the project at `vault`, which exists, naming this
+/// process.
+pub fn write_info(vault: &Path, port: u16, secret: &str) -> io::Result<()> {
+    let path = info_path(vault);
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut text = format!("{{\n  \"port\": {port},\n  \"pid\": {},\n  \"secret\": ", std::process::id());
+    pyvalue::write_string(&mut text, secret);
+    text.push_str("\n}");
+    replace_whole(&path, &text, false)
+}
+
+/// The members of `text`, a whole JSON object, each with its key and the text
+/// of its value.
+fn split_members(text: &str) -> Vec<(String, &str)> {
+    let bytes = text.as_bytes();
+    let mut members = Vec::new();
+    let (mut depth, mut quoted, mut at) = (0_usize, false, 0);
+    // The start of the current key or value, and the key once its colon is met.
+    let (mut from, mut key) = (0, None);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if quoted => at += 1,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' => {
+                depth += 1;
+                if depth == 1 {
+                    from = at + 1;
+                }
+            }
+            b':' if depth == 1 => {
+                key = pyvalue::loads(&text[from..at]).and_then(|name| name.as_str().map(str::to_string));
+                from = at + 1;
+            }
+            byte @ (b',' | b'}' | b']') => {
+                if depth == 1
+                    && let Some(key) = key.take()
+                {
+                    members.push((key, text[from..at].trim()));
+                    from = at + 1;
+                }
+                if byte != b',' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    members
+}
+
+/// The port record as `(vault folder, text of its value)`, each key once, empty
+/// when there is none. An error of kind `InvalidData` says it holds no JSON
+/// object.
+fn read_ports(path: &Path) -> io::Result<Vec<(String, String)>> {
+    let Some(text) = read_text(path)? else {
+        return Ok(Vec::new());
+    };
+    if !matches!(pyvalue::loads(&text), Some(Value::Dict(_))) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut held: Vec<(String, String)> = Vec::new();
+    for (key, value) in split_members(&text) {
+        match held.iter_mut().find(|(known, _)| *known == key) {
+            Some(entry) => entry.1 = value.to_string(),
+            None => held.push((key, value.to_string())),
+        }
+    }
+    Ok(held)
+}
+
+/// `(vault folder, port)` of the projects the record keeps a port for. A record
+/// that cannot be read keeps none.
+pub fn kept_ports(home: &Path) -> Vec<(String, u16)> {
+    let held = read_ports(&home.join(PORT_RECORD)).unwrap_or_default();
+    held.into_iter().filter_map(|(vault, value)| Some((vault, as_port(&pyvalue::loads(&value)?)?))).collect()
+}
+
+/// The open lock file of the port record, locked until it is unlocked.
+fn lock_ports(home: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.join(PORT_LOCK))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
+/// Records that the project of `vault` keeps `port`. Every other entry stays. A
+/// record that holds no JSON object is kept beside the new one as
+/// `.unreadable`.
+pub fn reserve_port(home: &Path, vault: &str, port: u16) -> io::Result<()> {
+    let lock = lock_ports(home)?;
+    let done = write_port(&home.join(PORT_RECORD), vault, port);
+    let _ = lock.unlock();
+    done
+}
+
+fn write_port(target: &Path, vault: &str, port: u16) -> io::Result<()> {
+    let mut held = match read_ports(target) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+            let aside = target.with_file_name(format!("{PORT_RECORD}.{now}.unreadable"));
+            retry_while_open(|| fs::rename(target, &aside))?;
+            Vec::new()
+        }
+        read => read?,
+    };
+    match held.iter_mut().find(|(known, _)| known == vault) {
+        Some(entry) => entry.1 = port.to_string(),
+        None => held.push((vault.to_string(), port.to_string())),
+    }
+    let mut text = String::from("{");
+    for (at, (key, value)) in held.iter().enumerate() {
+        text.push_str(if at > 0 { ",\n  " } else { "\n  " });
+        pyvalue::write_string(&mut text, key);
+        text.push_str(": ");
+        text.push_str(value);
+    }
+    text.push_str("\n}");
+    replace_whole(target, &text, false)
+}

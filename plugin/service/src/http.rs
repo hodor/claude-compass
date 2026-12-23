@@ -14,9 +14,18 @@ pub struct Request {
     pub method: String,
     /// The target without its query and fragment.
     pub path: String,
+    /// The query of the target, without its `?`.
+    pub query: String,
     /// The value of each `Host` line.
     pub hosts: Vec<String>,
+    /// The value of each `Origin` line.
+    pub origins: Vec<String>,
+    /// The value of the first `X-Compass-Challenge` line.
+    pub challenge: Option<String>,
+    /// The value of the first `X-Compass-Proof` line.
+    pub proof: Option<String>,
     pub keep_alive: bool,
+    pub body: Vec<u8>,
 }
 
 pub enum Parsed {
@@ -53,7 +62,8 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Parsed::Invalid(400);
     }
-    let mut hosts = Vec::new();
+    let (mut hosts, mut origins) = (Vec::new(), Vec::new());
+    let (mut challenge, mut proof) = (None, None);
     let mut length = None;
     let (mut close, mut keep) = (false, false);
     for line in lines {
@@ -66,6 +76,12 @@ pub fn parse_request(input: &[u8]) -> Parsed {
         let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("host") {
             hosts.push(value.to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            origins.push(value.to_string());
+        } else if name.eq_ignore_ascii_case("x-compass-challenge") {
+            challenge.get_or_insert_with(|| value.to_string());
+        } else if name.eq_ignore_ascii_case("x-compass-proof") {
+            proof.get_or_insert_with(|| value.to_string());
         } else if name.eq_ignore_ascii_case("content-length") {
             let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
             match value.parse::<u64>() {
@@ -91,11 +107,24 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     }
     // `close` ends the connection wherever it stands (RFC 9112, section 9.3).
     let keep_alive = !close && (keep || version == "HTTP/1.1");
-    let path = target.split(['?', '#']).next().unwrap_or("").to_string();
-    Parsed::Complete(Request { method: method.to_string(), path, hosts, keep_alive }, total)
+    let target = target.split('#').next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let request = Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        hosts,
+        origins,
+        challenge,
+        proof,
+        keep_alive,
+        body: input[head_end + HEAD_END.len()..total].to_vec(),
+    };
+    Parsed::Complete(request, total)
 }
 
-/// Appends one answer to `out`.
+/// Appends one answer to `out`. Every answer forbids sending its address on,
+/// reading it as another type than it names, and storing it.
 pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], keep_alive: bool) {
     let reason = match status {
         200 => "OK",
@@ -112,7 +141,7 @@ pub fn write_response(out: &mut Vec<u8>, status: u16, kind: &str, body: &[u8], k
     // Writing to a `Vec` cannot fail.
     let _ = write!(
         out,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {connection}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: {connection}\r\n\r\n",
         body.len()
     );
     out.extend_from_slice(body);

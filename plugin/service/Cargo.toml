@@ -5,12 +5,15 @@ edition = "2024"
 publish = false
 
 [dependencies]
+getrandom = "0.3"
 mio = { version = "1", features = ["net", "os-poll"] }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
