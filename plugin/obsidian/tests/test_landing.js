@@ -127,3 +127,53 @@ test("landing: without an open question or at=first-question the review opens at
     });
   }
 });
+
+const step = (card) => ({ card, text: "Look here." });
+const toured = (index, file, over = {}) => pgSeed(
+  pgBody([], { index, file, tour: [step("c-finding")], status: { state: "done", text: "Ready" }, ...over }),
+  `${PG_DIR}/1.notes.${index}.json`);
+const sendFile = (n) => ({ [`${PG_DIR}/1.send.${n}.json`]: JSON.stringify({ id: "1", n, index: 1, file: PG_PAGE, at: pgAt(2) }) });
+
+// Adversarial where: the link moves the person to the question while the page runs its change
+// tour, only the page with the question is asked for a tour, or a tour shown in an earlier
+// round counts for the round after a send.
+test("landing: a review whose page holds an unseen tour opens at its top", async (t) => {
+  const rows = [
+    ["a tour not shown", pgFiles(toured(1, PG_PAGE), { page: asking("q1", "q2") })],
+    ["a tour not shown on the second page", twoPages(asking("q1"), asking("q3"), toured(2, SECOND))],
+    ["a tour shown before the newest send", pgFiles({ ...toured(1, PG_PAGE, { tour_seen: 1 }), ...sendFile(2) }, { page: asking("q1", "q2") })],
+  ];
+  for (const [name, files] of rows) {
+    await t.test(name, async () => {
+      const r = await follow(files, { at: "first-question" });
+      assert.equal(r.app.active && r.app.active.path, PG_REC, "the review opens on its first document");
+      assert.deepEqual(r.gone(), []);
+    });
+  }
+});
+
+// Adversarial where: a stored tour keeps every later link at the top once it has been shown.
+test("landing: a tour that has been shown does not hold the review at its top", async (t) => {
+  await t.test("shown before any send", async () => {
+    await lands(pgFiles(toured(1, PG_PAGE, { tour_seen: 1 }), { page: asking("q1", "q2") }), "q1", "q1");
+  });
+  await t.test("shown in the round of the newest send", async () => {
+    await lands(pgFiles({ ...toured(1, PG_PAGE, { tour_seen: 2 }), ...sendFile(2) }, { page: asking("q1", "q2") }), "q1", "q1");
+  });
+});
+
+// Adversarial where: a stored tour that the page layer would not start keeps the review at its
+// top: Compass not done, the steps of a later page, or a step whose card and note are gone.
+test("landing: a stored tour that no page is about to run does not hold the review", async (t) => {
+  const working = { status: { state: "working", text: "Reading" } };
+  const rows = [
+    ["Compass is not done", pgFiles(toured(1, PG_PAGE, working), { page: asking("q1", "q2") })],
+    ["the steps of a page the tour reaches later", pgFiles(toured(1, PG_PAGE, { tour_plan: [3, 1] }), { page: asking("q1", "q2") })],
+    ["a step on a card that left the page", pgFiles(toured(1, PG_PAGE, { tour: [step("c-gone")] }), { page: asking("q1", "q2") })],
+  ];
+  for (const [name, files] of rows) {
+    await t.test(name, async () => {
+      await lands(files, "q1", "q1");
+    });
+  }
+});

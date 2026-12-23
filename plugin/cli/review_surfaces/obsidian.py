@@ -5,7 +5,8 @@ A request is delivered by opening
 request path relative to the Obsidian vault root. The plugin raises the
 window, shows the document with Approve and Needs changes buttons, and writes
 the verdict beside the request. With `&at=first-question` the plugin shows
-the first page that holds an open question, at that question.
+the first page that holds an open question, at that question; a review with a
+page that starts its change tour when it loads opens at its top.
 
 Obsidian is configured for a document when the document sits in an Obsidian
 vault (the nearest ancestor holding `.obsidian/`) that Obsidian's own vault
@@ -216,7 +217,8 @@ def unconfirmed_fix():
 
 def deliver(context, request_path, at=None):
     """Open the request in Obsidian through the plugin's link. `at` is where the
-    review opens (`first-question`); with none it opens at its top."""
+    review opens (`first-question`); with none it opens at its top, and so does
+    a review with a page that starts its change tour."""
     rel = Path(request_path).resolve().relative_to(Path(context["root"]).resolve()).as_posix()
     query = {"vault": context["vault_id"], "request": rel}
     if at:
