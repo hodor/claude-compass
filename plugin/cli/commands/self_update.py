@@ -61,6 +61,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import proctree
 import tmplib
 import vaultlib
 from commands import overlay as overlay_mod
@@ -286,11 +287,28 @@ def _install_service(plugin, dest):
     return reason
 
 
+_DRAFT = re.compile(r"\.([1-9][0-9]{0,8})\.new$")
+
+
+def _remove_dead_drafts(folder):
+    """Removes from `folder`, and from the folders in it, each
+    `<name>.<pid>.new` draft whose process has ended, as a killed install
+    leaves it."""
+    for draft in [*folder.glob("*.new"), *folder.glob("*/*.new")]:
+        match = _DRAFT.search(draft.name)
+        if match is None or proctree.is_running(int(match.group(1))):
+            continue
+        try:
+            draft.unlink()
+        except OSError:  # a later install tries again
+            pass
+
+
 def _replace_pair(src, dest, binary, manifest):
     """Put the files `binary` (or None) and `manifest` of `src` into `dest`.
     Both are copied beside their places first, then renamed over them, the
     manifest last; when its rename is refused, the binary it replaced is put
-    back."""
+    back. Drafts of ended installs are removed first."""
     import reviewmachine
 
     def draft_of(name):
@@ -299,6 +317,7 @@ def _replace_pair(src, dest, binary, manifest):
     def put(name):
         reviewmachine.retry_while_refused(lambda: os.replace(draft_of(name), dest / name))
 
+    _remove_dead_drafts(dest / "bin")
     names = [name for name in (binary, manifest) if name is not None]
     try:
         for name in names:
