@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ import maincli  # noqa: E402
 import reviewlib  # noqa: E402
 import sessionslib  # noqa: E402
 from commands import usage as usage_cmd  # noqa: E402
-from compassapi import parts, privacy, trials  # noqa: E402
+from compassapi import parts, privacy, trials, usagepage  # noqa: E402
 from review_surfaces import web  # noqa: E402
 
 CLI = Path(__file__).resolve().parents[1] / "compass"
@@ -49,7 +50,12 @@ CHANCE_NOTE = ("An identical run twice shows how much a result changes by "
                "chance; a difference inside that is no result.")
 COST_NOTE = ("Cost is list price times exact tokens; on a subscription plan "
              "it is not a charge.")
-ALL_DONE = "all runs done: compass usage trial show"
+# The launcher of a copied install, and the command line that runs it.
+LAUNCHER = ".claude/cli/compass"
+INTERPRETER = re.sub(r"(?i)\.exe$", "", os.path.basename(sys.executable))
+COMMAND = "%s %s usage trial" % (INTERPRETER, LAUNCHER)
+ALL_DONE = "all runs done: %s show" % COMMAND
+CAME_LAST = "came last"
 
 
 # ----- the machine and the project
@@ -125,6 +131,7 @@ def world(tmp_path_factory, monkeypatch):
     put(project, ".compass/meta/plugin.yaml",
         "plugin:\n  version: 1.0.0\n  commit: aaa111\n")
     monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "argv", [LAUNCHER])
     return {"base": base, "project": project, "first": first,
             "second": second, "real_key": real_key}
 
@@ -338,6 +345,13 @@ def percent(number):
     return r"(?<![\d.])%s(\.\d+)?\s?%%" % number
 
 
+def quote_path(path):
+    """`path` as one word of a command line of this platform."""
+    if os.name != "nt":
+        return shlex.quote(path)
+    return path if re.fullmatch(r"[\w.:/-]+", path) else '"%s"' % path
+
+
 # ----- the whole trial
 
 def test_five_tasks_run_in_slot_order_each_with_its_own_prompt_start_and_test(
@@ -378,8 +392,7 @@ def test_five_tasks_run_in_slot_order_each_with_its_own_prompt_start_and_test(
             top = lines.index("Invented prompt %d." % number)
             assert any(line.strip() for line in lines[:top])
             assert any(line.strip() for line in lines[top + 3:])
-            for step in ("Claude Code", "recommended",
-                         "compass usage trial done"):
+            for step in ("Claude Code", "recommended", COMMAND + " done"):
                 assert step.lower() in shown.lower(), step
             assert (folder / "src" / "app.py").read_text(
                 encoding="utf-8").strip() == (
@@ -419,6 +432,7 @@ def test_next_with_a_run_open_prints_it_again_and_prepares_nothing(
         world, monkeypatch):
     """Adversarial where: a second `next` makes a second folder or a new
     attempt, or finds no trial because it is run from a subfolder."""
+    monkeypatch.setattr(sys, "argv", [str(world["project"] / LAUNCHER)])
     with_tasks(world)
     first, run = open_next(world)
     monkeypatch.chdir(world["project"] / "src")
@@ -464,7 +478,8 @@ def test_next_prints_a_prompt_a_narrow_console_cannot_encode(
         [sys.executable, str(CLI), "usage", "trial", "next"], cwd=str(project),
         env=env, capture_output=True, timeout=60, creationflags=NO_WINDOW)
     assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
-    assert b"compass usage trial done" in done.stdout
+    hint = "%s %s usage trial done" % (INTERPRETER, quote_path(str(CLI)))
+    assert hint.encode("utf-8") in done.stdout
 
 
 # ----- done
@@ -1064,3 +1079,161 @@ def test_an_incomplete_run_folder_can_be_dropped_and_is_left_as_it_is(world):
     assert (folder / "task1.txt").is_file()
     _, retry = open_next(world)
     assert (retry["slot"], retry["attempt"]) == ("with-1", 2)
+
+
+# ----- the hints name the command the person ran
+
+@pytest.mark.parametrize("launcher", [
+    LAUNCHER, "{base}/copied/cli/compass", "{base}/my tools/cli/compass"])
+def test_every_hint_names_the_launcher_the_person_ran(
+        world, monkeypatch, launcher):
+    """Adversarial where: a hint says a bare `compass`, which a copied install
+    does not have, one hint of the five is left out, or a path with a space
+    splits into two words."""
+    launcher = launcher.format(base=world["base"].as_posix())
+    monkeypatch.setattr(sys, "argv", [launcher])
+    command = "%s %s usage trial" % (INTERPRETER, quote_path(launcher))
+    ok("new")
+    code, out, err = invoke("next")
+    refused(code, out, err)
+    assert command + " add" in err
+
+    add(world, 1)
+    trial_id = the_trial(world)["id"]
+    shown, run = open_next(world)
+    assert "`%s done`" % command in shown
+    (Path(run["folder"]) / ".git").unlink()
+    code, out, err = invoke("done")
+    refused(code, out, err)
+    assert command + " done --drop" in err
+    again = ok("next", "--trial", trial_id)
+    named = " --trial " + trial_id
+    for hint in ("done" + named + " --drop", "next" + named, "done" + named):
+        assert "`%s %s`" % (command, hint) in again, hint
+    assert again.count(command) == 3
+    ok("done", "--drop")
+    for _ in range(3):
+        run_round(world)
+    assert ok("next").strip() == "all runs done: %s show" % command
+    # "compass usage trial:" starts a refusal and is no command to run.
+    assert not re.search(r"(?<![\w/\\])compass usage trial(?!:)",
+                         shown + again + err)
+
+
+def test_a_relative_launcher_run_from_a_subfolder_is_named_in_full(
+        world, monkeypatch):
+    """Adversarial where: the hint keeps `../.claude/cli/compass`, which does
+    not run from the project's own folder, where `done` is asked for."""
+    with_tasks(world)
+    monkeypatch.chdir(world["project"] / "src")
+    monkeypatch.setattr(sys, "argv", ["../.claude/cli/compass"])
+    shown, _ = open_next(world)
+    full = str(world["project"] / ".claude" / "cli" / "compass")
+    assert "`%s %s usage trial done`" % (INTERPRETER, quote_path(full)) in shown
+
+
+def test_the_hint_of_a_real_launcher_runs_as_printed(world):
+    """Adversarial where: the printed words are not a command line that a shell
+    takes to the same CLI."""
+    ok("new")
+    add(world, 1)
+
+    def run(command, **more):
+        return subprocess.run(
+            command, cwd=str(world["project"]), capture_output=True,
+            timeout=120, creationflags=NO_WINDOW, **more)
+
+    done = run([sys.executable, str(CLI), "usage", "trial", "next"])
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    hint = re.search(r"run `([^`]+ done)`", done.stdout.decode("utf-8"))
+    dropped = run(hint.group(1) + " --drop", shell=True)
+    assert dropped.returncode == 0, dropped.stderr.decode("utf-8", "replace")
+    assert the_trial(world)["open"] is None
+
+
+def test_a_relative_launcher_that_goes_up_is_named_in_full_with_no_vault(
+        world, monkeypatch):
+    """Adversarial where: with no vault the current folder stands for the
+    project, so `../` stays in a hint that is run from another folder."""
+    shutil.rmtree(world["project"] / ".compass")
+    monkeypatch.chdir(world["project"] / "src")
+    monkeypatch.setattr(sys, "argv", ["../.claude/cli/compass"])
+    ok("new")
+    code, out, err = invoke("next")
+    refused(code, out, err)
+    full = str(world["project"] / ".claude" / "cli" / "compass")
+    assert "%s %s usage trial add" % (INTERPRETER, quote_path(full)) in err
+
+
+@pytest.mark.parametrize("on_path, expected", [
+    ((INTERPRETER, "py"), INTERPRETER),
+    (("py",), "py -3" if os.name == "nt" else None),
+    ((), None),
+])
+def test_a_hint_names_an_interpreter_that_the_shell_finds(
+        world, monkeypatch, on_path, expected):
+    """Adversarial where: the hint says `python` on a machine that has only the
+    `py` launcher, or runs a virtual environment that is not activated."""
+    with_tasks(world)
+    open_next(world)
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *args, **kwargs: name if name in on_path else None)
+    expected = expected or quote_path(sys.executable)
+    assert "`%s %s usage trial done`" % (expected, LAUNCHER) in ok("next")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a share path is a Windows form")
+def test_a_launcher_on_a_share_is_named_with_forward_slashes(
+        world, monkeypatch):
+    """Adversarial where: Git Bash reads the two leading backslashes of a share
+    path as one."""
+    monkeypatch.setattr(sys, "argv", ["\\\\server\\share\\cli\\compass"])
+    with_tasks(world)
+    shown, _ = open_next(world)
+    assert "`%s //server/share/cli/compass usage trial done`" % INTERPRETER \
+        in shown
+
+
+# ----- the warning on run order, and the chance change
+
+@pytest.mark.parametrize("tasks", [0, 2])
+def test_show_before_any_run_gives_no_warning_on_the_order_of_runs(
+        world, tasks):
+    """Adversarial where: the warning on what earlier runs taught is printed
+    for a trial that has no earlier run."""
+    invent_trial(world, ["task-a", "task-b"][:tasks], lambda run: None)
+    assert CAME_LAST not in ok("show")
+    assert json.loads(ok("show", "--json"))["warnings"] == []
+
+
+def test_show_warns_on_the_order_of_runs_once_a_run_is_recorded(world):
+    """Adversarial where: the warning is dropped for good, or waits for the
+    whole trial."""
+    left = [1]
+
+    def give_result(run):
+        left[0] -= 1
+        return invented(2.0) if left[0] >= 0 else None
+
+    invent_trial(world, ["task-a"], give_result)
+    assert ok("show").count(CAME_LAST) == 1
+
+
+@pytest.mark.parametrize("with_1, with_2, expected", [
+    (15.206, 10.0, "-34.2% to +52.1%"),
+    (12.0, 15.0, "-20.0% to +25.0%"),
+])
+def test_show_prints_the_chance_change_as_the_page_does(
+        world, with_1, with_2, expected):
+    """Adversarial where: the text gives one unsigned figure, so a cheaper
+    second run reads as a dearer one, or the text and the page differ."""
+    trial_id = invent_trial(world, ["task-a"], by_slot(
+        {"cost": with_1}, {"cost": with_2}, {"cost": 4.0}))
+    data = trials.compare(the_trial(world, trial_id))
+    shown = ok("show")
+    assert line_with(shown, "Chance change").startswith(
+        "Chance change: %s (with-2 against with-1)" % expected)
+    _, page = usagepage.write(data, world["project"] / ".compass", text=shown)
+    assert "band: chance change " + expected in page.read_text(
+        encoding="utf-8")

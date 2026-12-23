@@ -536,6 +536,13 @@ def _measure_log(percent: float) -> float:
     return math.log1p(max(percent / 100.0, -0.999999))
 
 
+def format_chance_range(percent: float) -> str:
+    """The chance change to both sides: the fall and the rise of the same size
+    as `percent`, each with its sign."""
+    return "%+.1f%% to %+.1f%%" % (
+        math.expm1(-_measure_log(percent)) * 100, percent)
+
+
 def _draw_trial_change(data: Dict[str, Any]) -> str:
     """Compass's change as a bar from the middle, over the band that reaches as
     far as the chance change to each side."""
@@ -553,9 +560,8 @@ def _draw_trial_change(data: Dict[str, Any]) -> str:
     if spread is not None:
         rects.append(_draw_rect("band", 50.0 - spread * scale,
                                 2 * spread * scale, _BAND_COLOUR))
-        legend.append(_draw_cell("band: chance change %+.1f%% to %+.1f%%"
-                                 % (math.expm1(-spread) * 100, chance),
-                                 _BAND_COLOUR))
+        legend.append(_draw_cell("band: chance change "
+                                 + format_chance_range(chance), _BAND_COLOUR))
     rects.append(_draw_rect("change", 50.0 + min(moved, 0.0) * scale,
                             abs(moved) * scale, _MARK_COLOUR, y=3, height=4))
     rects.append(_draw_rect("middle", 49.85, 0.3, _LEVEL_COLOUR))
