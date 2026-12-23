@@ -1,6 +1,12 @@
-//! Which reviews of a vault wait on the human: the rules of
-//! `list_waiting_reviews` and `waits_on_human` in Compass's `reviewlib.py`,
-//! read from the files of `.compass/tmp/review/`.
+//! The state of the reviews of a vault, read from the files of
+//! `.compass/tmp/review/`: which wait on the human, by the rules of
+//! `list_waiting_reviews` and `waits_on_human` in Compass's `reviewlib.py`, and
+//! which are not over and when age ends them, by `has_ended` there and
+//! `ReviewIndex.ends` in `reviewindex.py`.
+//!
+//! Files are read as Python reads them: JSON as `json.loads` takes it, times as
+//! `datetime.fromisoformat` does, page text with universal newlines and
+//! `html.unescape`.
 //!
 //! Every call lists the folder afresh. Parsed files are held between calls and
 //! read again when their size or modification time differs.
@@ -13,11 +19,31 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
+
+use crate::entities::NAMED;
 
 const REVISE_SECONDS: f64 = 24.0 * 3600.0;
 const STAMP: usize = 15;
 const REQUEST: &str = ".request.json";
+/// The character that stands for the surrogate `U+D800` while a text is held;
+/// the surrogate `U+D800 + n` is held as `LONE + n`.
+const LONE: u32 = 0x10_F800;
+/// The nesting at which a container is read as `0`: deeper than any value a
+/// review file is asked for, and within what `serde_json` reads.
+const DEPTH: usize = 32;
+/// A number that is not whole, set off by spaces so that it joins no token
+/// beside it.
+const NOT_WHOLE: &str = " 0.5 ";
+/// What the numeric references `&#128;` to `&#159;` stand for: the characters
+/// windows-1252 has at those bytes, and the control character where it has none.
+const WINDOWS_1252: [char; 32] = [
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{2c6}', '\u{2030}',
+    '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}',
+    '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}',
+    '\u{17e}', '\u{178}',
+];
 
 #[derive(Clone, Copy, PartialEq)]
 struct Meta {
@@ -90,19 +116,22 @@ enum Surface {
 }
 
 struct Request {
-    id: Option<String>,
+    /// The `id` member, null when there is none.
+    id: Value,
     title: Option<String>,
     files: Vec<String>,
     surface: Option<Surface>,
     read_only: bool,
     revisable: bool,
+    /// Whether the file holds a surrogate escape with no partner.
+    lone: bool,
     /// The comparison key of each listed document, held for a surface whose
     /// keys depend on the request and the vault alone.
     keys: OnceCell<Vec<Option<String>>>,
 }
 
 impl Request {
-    fn parse(body: &Value) -> Self {
+    fn parse(body: &Value, lone: bool) -> Self {
         let mut files: Vec<String> = body["files"]
             .as_array()
             .into_iter()
@@ -120,12 +149,13 @@ impl Request {
         };
         let read_only = body["read_only"] == Value::Bool(true);
         Self {
-            id: body["id"].as_str().map(str::to_string),
+            id: body["id"].clone(),
             title: body["title"].as_str().map(str::to_string),
             files,
             surface,
             read_only,
             revisable: body["revisable"] == Value::Bool(true) || read_only,
+            lone,
             keys: OnceCell::new(),
         }
     }
@@ -164,50 +194,126 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-/// The parsed object at `path`, or None when absent or not a whole JSON object.
-fn read_object(path: &Path) -> Option<Value> {
+/// The parsed object at `path`, or None when absent or not a whole JSON object,
+/// and whether it holds a surrogate escape with no partner.
+fn read_object(path: &Path) -> Option<(Value, bool)> {
     let bytes = fs::read(path).ok()?;
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let value = serde_json::from_slice::<Value>(text)
-        .ok()
-        .or_else(|| serde_json::from_str(&strictly_json(std::str::from_utf8(text).ok()?)).ok());
-    value.filter(Value::is_object)
+    // `serde_json` reads `-0` as a float, where Python reads the integer 0.
+    let direct = if text.windows(2).any(|w| w == b"-0") { None } else { serde_json::from_slice::<Value>(text).ok() };
+    let (value, lone) = match direct {
+        Some(value) => (value, false),
+        None => {
+            let (plain, lone) = put_in_serde_terms(std::str::from_utf8(text).ok()?);
+            (serde_json::from_str(&flatten(plain)).ok()?, lone)
+        }
+    };
+    value.is_object().then_some((value, lone))
 }
 
-/// `text` with what Python's reader takes beyond JSON put in JSON's terms: a
-/// surrogate escape with no partner reads as the replacement character, and
-/// `NaN` and `Infinity` as a number that is not whole.
-fn strictly_json(text: &str) -> String {
+/// `text` with what Python's reader takes written as `serde_json` reads it the
+/// same: `-0` as `0`; `NaN`, `Infinity` and a number past a double's range as a
+/// number that is not whole; a surrogate escape with no partner as its stand-in
+/// character. True with it when there was such an escape.
+fn put_in_serde_terms(text: &str) -> (String, bool) {
     let unit = |at: usize| {
         let hex = text.get(at..at + 6)?.strip_prefix("\\u")?;
         u32::from_str_radix(hex, 16).ok()
     };
     let mut out = String::with_capacity(text.len());
+    let mut lone = false;
     let mut in_string = false;
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         if in_string && c == '\\' {
-            let (piece, used) = match unit(at) {
-                Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => (&rest[..12], 12),
-                Some(0xD800..=0xDFFF) => ("\\ufffd", 6),
-                _ => {
-                    let used = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
-                    (&rest[..used], used)
+            let used = match unit(at) {
+                Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+                Some(surrogate @ 0xD800..=0xDFFF) => {
+                    lone = true;
+                    out.extend(char::from_u32(LONE + surrogate - 0xD800));
+                    at += 6;
+                    continue;
                 }
+                _ => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
             };
-            out.push_str(piece);
+            out.push_str(&rest[..used]);
             at += used;
             continue;
         }
-        if !in_string && let Some(word) = ["NaN", "-Infinity", "Infinity"].into_iter().find(|w| rest.starts_with(w)) {
-            out.push_str("0.5");
-            at += word.len();
-            continue;
+        if !in_string {
+            let word = ["NaN", "-Infinity", "Infinity"].into_iter().find(|w| rest.starts_with(w));
+            if let Some(word) = word {
+                out.push_str(NOT_WHOLE);
+                at += word.len();
+                continue;
+            }
+            if c == '-' || c.is_ascii_digit() {
+                let length = rest.bytes().take_while(|b| b"+-.eE0123456789".contains(b)).count();
+                let number = &rest[..length];
+                out.push_str(match number {
+                    "-0" => "0",
+                    _ if number.parse::<f64>().is_ok_and(f64::is_infinite)
+                        && serde_json::from_str::<IgnoredAny>(number).is_ok() =>
+                    {
+                        NOT_WHOLE
+                    }
+                    _ => number,
+                });
+                at += length;
+                continue;
+            }
         }
         in_string ^= c == '"';
         out.push(c);
         at += c.len_utf8();
+    }
+    (out, lone)
+}
+
+/// `text` with each whole JSON array or object that opens `DEPTH` levels down
+/// written as `0`. `serde_json` checks such a container without recursion.
+fn flatten(text: String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut depth, mut from, mut deep) = (0_usize, 0, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for (at, byte) in text.bytes().enumerate() {
+        if in_string {
+            in_string = escaped || byte != b'"';
+            escaped = !escaped && byte == b'\\';
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                if depth == DEPTH {
+                    deep = at;
+                }
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == DEPTH && serde_json::from_str::<IgnoredAny>(&text[deep..=at]).is_ok() {
+                    out.push_str(&text[from..deep]);
+                    out.push_str(" 0 ");
+                    from = at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// `json` with each stand-in character written as the escape of its surrogate.
+fn restore_surrogates(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match u32::from(c).checked_sub(LONE) {
+            Some(n) => out.push_str(&format!("\\u{:04x}", 0xD800 + n)),
+            None => out.push(c),
+        }
     }
     out
 }
@@ -243,8 +349,9 @@ impl Project {
         Self { root, vault, review, cache: Cache::default() }
     }
 
-    /// `(id, title)` of each review that waits on the human, newest request first.
-    pub fn list_waiting(&mut self) -> Vec<(String, String)> {
+    /// `(id, title, lone)` of each review that waits on the human, newest
+    /// request first; `lone` when its request holds a lone surrogate.
+    fn list_waiting(&mut self) -> Vec<(String, String, bool)> {
         let Some(listing) = Listing::read(&self.review) else {
             return Vec::new();
         };
@@ -260,7 +367,7 @@ impl Project {
             let Some(request) = call.request(name) else {
                 continue;
             };
-            let Some(id) = request.id.clone() else {
+            let Some(id) = request.id.as_str().map(str::to_string) else {
                 continue;
             };
             // With every document answered at once, only a page can still hold a question.
@@ -271,16 +378,61 @@ impl Project {
                 continue;
             }
             let title = read_title(&request, &id);
-            found.push((meta.mtime_ns, id, title));
+            found.push((meta.mtime_ns, id, title, request.lone));
         }
         found.sort_unstable_by(|a, b| b.cmp(a));
         call.forget_removed();
-        found.into_iter().map(|(_, id, title)| (id, title)).collect()
+        found.into_iter().map(|(_, id, title, lone)| (id, title, lone)).collect()
     }
 
     /// The waiting list as JSON: `[{"id", "title"}]`.
     pub fn format_waiting(&mut self) -> String {
-        let list = self.list_waiting().into_iter().map(|(id, title)| json!({ "id": id, "title": title }));
+        let list = self.list_waiting().into_iter().map(|(id, title, lone)| {
+            let entry = json!({ "id": id, "title": title }).to_string();
+            if lone { restore_surrogates(&entry) } else { entry }
+        });
+        format!("[{}]", list.collect::<Vec<_>>().join(","))
+    }
+
+    /// `(id, ends)` of each request file whose review is not over: `id` is the
+    /// file's name without `.request.json`, and `ends` the time age ends the
+    /// review, in seconds since the epoch, None when it does not. A request
+    /// that cannot be read yet is not over.
+    fn list_open(&mut self) -> Vec<(String, Option<f64>)> {
+        let Some(listing) = Listing::read(&self.review) else {
+            return Vec::new();
+        };
+        let mut call = Call::new(self, &listing);
+        let mut found = Vec::new();
+        for (name, _) in &listing.0 {
+            let Some(stem) = name.strip_suffix(REQUEST) else {
+                continue;
+            };
+            if listing.has(&format!("{stem}.closed")) {
+                continue;
+            }
+            let ends = match call.request(name) {
+                Some(request) if call.is_answered(stem, &request) => {
+                    if !request.revisable {
+                        continue;
+                    }
+                    let (ends, aged) = call.age(stem, &request);
+                    if aged || call.is_replaced(stem, &request) {
+                        continue;
+                    }
+                    ends
+                }
+                _ => None,
+            };
+            found.push((stem.to_string(), ends));
+        }
+        call.forget_removed();
+        found
+    }
+
+    /// The reviews that are not over as JSON: `[{"id", "ends"}]`.
+    pub fn format_open(&mut self) -> String {
+        let list = self.list_open().into_iter().map(|(id, ends)| json!({ "id": id, "ends": ends }));
         Value::Array(list.collect()).to_string()
     }
 }
@@ -315,9 +467,16 @@ struct Call<'a> {
     now: f64,
     obsidian: OnceCell<Option<PathBuf>>,
     folders: HashMap<PathBuf, Folder>,
-    /// For each document key, the newest stamp of a request that asks for an
-    /// answer and lists it.
-    later: Option<HashMap<String, String>>,
+    later: Option<HashMap<String, Later>>,
+}
+
+/// The newest stamps of the requests that list one document.
+#[derive(Default)]
+struct Later {
+    /// Of a request that asks for an answer.
+    asking: Option<String>,
+    /// Of any request, a page to read included.
+    any: String,
 }
 
 impl<'a> Call<'a> {
@@ -342,7 +501,8 @@ impl<'a> Call<'a> {
         {
             return Some(Rc::clone(request));
         }
-        let request = Rc::new(Request::parse(&read_object(&self.review.join(name))?));
+        let (body, lone) = read_object(&self.review.join(name))?;
+        let request = Rc::new(Request::parse(&body, lone));
         self.cache.requests.insert(name.to_string(), (meta, Rc::clone(&request)));
         Some(request)
     }
@@ -354,7 +514,7 @@ impl<'a> Call<'a> {
         {
             return Some(Rc::clone(value));
         }
-        let value = Rc::new(read_object(&self.review.join(name))?);
+        let value = Rc::new(read_object(&self.review.join(name))?.0);
         self.cache.objects.insert(name.to_string(), (meta, Rc::clone(&value)));
         Some(value)
     }
@@ -432,7 +592,7 @@ impl<'a> Call<'a> {
     // Answers.
 
     /// Whether `verdict` is a well-formed answer to the request `id`.
-    fn valid_verdict(verdict: &Value, id: &str) -> bool {
+    fn valid_verdict(verdict: &Value, id: &Value) -> bool {
         let word = |v: &Value| matches!(v.as_str(), Some("approved" | "changes"));
         let list = |key: &str| verdict.get(key).is_none_or(Value::is_array);
         let mark = |entry: &Value| {
@@ -441,7 +601,7 @@ impl<'a> Call<'a> {
                 && entry.get("note").is_none_or(|n| n.is_null() || n.is_string())
                 && entry.get("verdict").is_none_or(word)
         };
-        verdict["id"].as_str() == Some(id)
+        verdict.get("id") == Some(id)
             && word(&verdict["verdict"])
             && list("comments")
             && list("edited")
@@ -452,7 +612,7 @@ impl<'a> Call<'a> {
     /// The positions a well-formed partial answer covers, else None.
     fn covered(verdict: &Value, request: &Request) -> Option<Vec<usize>> {
         let entries = verdict.get("files")?.as_array()?;
-        if entries.is_empty() || !Self::valid_verdict(verdict, request.id.as_deref()?) {
+        if entries.is_empty() || !Self::valid_verdict(verdict, &request.id) {
             return None;
         }
         let mut seen = Vec::with_capacity(entries.len());
@@ -479,10 +639,7 @@ impl<'a> Call<'a> {
     }
 
     fn whole_is_valid(&mut self, stem: &str, request: &Request) -> bool {
-        let Some(id) = request.id.as_deref() else {
-            return false;
-        };
-        self.object(&format!("{stem}.verdict.json")).is_some_and(|v| Self::valid_verdict(&v, id))
+        self.object(&format!("{stem}.verdict.json")).is_some_and(|v| Self::valid_verdict(&v, &request.id))
     }
 
     /// The names of the valid `<id>.revision.<i>.<k>.json` files.
@@ -550,27 +707,61 @@ impl<'a> Call<'a> {
         self.sends(stem).last().is_some_and(|send| !self.taken(send)) || answers.iter().any(|a| !self.taken(a))
     }
 
+    /// Whether the review is answered: it has a whole answer file, it is a page
+    /// to read, or its part answers and moves cover its two or more documents.
+    fn is_answered(&mut self, stem: &str, request: &Request) -> bool {
+        let count = request.files.len();
+        if request.read_only || self.listing.has(&format!("{stem}.verdict.json")) {
+            return true;
+        }
+        if count <= 1 {
+            return false;
+        }
+        let moved = self.moved(stem, request);
+        let answered: HashSet<usize> = self.partials(stem, request).into_iter().flat_map(|p| p.1).collect();
+        (0..count).all(|i| answered.contains(&i) || moved.contains(&i))
+    }
+
+    /// `(ends, aged)` of an answered, revisable review. Its window starts at its
+    /// newest answer or revision, and for a page to read when its request was
+    /// written. `aged` once the window has passed with every answer and send
+    /// taken; `ends` is when it passes, None while one is untaken or when the
+    /// window has no start.
+    fn age(&mut self, stem: &str, request: &Request) -> (Option<f64>, bool) {
+        let answers = self.answer_files(stem, request);
+        let start = if request.read_only {
+            self.listing.get(&format!("{stem}{REQUEST}")).map(Meta::seconds)
+        } else {
+            answers.iter().filter_map(|name| self.written_at(name)).reduce(f64::max)
+        };
+        if self.holds_untaken(stem, &answers) {
+            return (None, false);
+        }
+        (start.map(|at| at + REVISE_SECONDS), start.is_some_and(|at| self.now - at >= REVISE_SECONDS))
+    }
+
     fn moved(&self, stem: &str, request: &Request) -> BTreeSet<usize> {
         (0..request.files.len()).filter(|i| self.listing.has(&format!("{stem}.moved.{i}"))).collect()
     }
 
     // Newer reviews of the same documents.
 
-    fn later_index(&mut self) -> &HashMap<String, String> {
+    fn later_index(&mut self) -> &HashMap<String, Later> {
         if self.later.is_none() {
-            let mut index: HashMap<String, String> = HashMap::new();
+            let mut index: HashMap<String, Later> = HashMap::new();
             let listing = self.listing;
             // Names are in stamp order, so the last insert is the newest.
             for (name, _) in listing.0.iter().filter(|e| e.0.ends_with(REQUEST)) {
                 let Some(request) = self.request(name) else {
                     continue;
                 };
-                if request.read_only {
-                    continue;
-                }
                 let stamp = stamp_of(name);
                 for key in self.keys(&request).iter().flatten() {
-                    index.insert(key.clone(), stamp.to_string());
+                    let later = index.entry(key.clone()).or_default();
+                    later.any = stamp.to_string();
+                    if !request.read_only {
+                        later.asking = Some(stamp.to_string());
+                    }
                 }
             }
             self.later = Some(index);
@@ -579,16 +770,16 @@ impl<'a> Call<'a> {
     }
 
     /// Whether a request with a later stamp lists one of the documents at
-    /// `positions`.
+    /// `positions`. A page to read is later only for a page to read.
     fn listed_later(&mut self, stem: &str, request: &Request, positions: &[usize]) -> bool {
         let keys = self.keys(request);
         let name = format!("{stem}{REQUEST}");
         let stamp = stamp_of(&name);
         let later = self.later_index();
-        positions
-            .iter()
-            .filter_map(|&i| keys[i].as_ref())
-            .any(|key| later.get(key).is_some_and(|newest| newest.as_str() > stamp))
+        positions.iter().filter_map(|&i| keys[i].as_ref()).filter_map(|key| later.get(key)).any(|held| {
+            let newest = if request.read_only { Some(&held.any) } else { held.asking.as_ref() };
+            newest.is_some_and(|newest| newest.as_str() > stamp)
+        })
     }
 
     fn taken_over(&mut self, stem: &str, request: &Request) -> BTreeSet<usize> {
@@ -604,6 +795,15 @@ impl<'a> Call<'a> {
         taken
     }
 
+    /// Whether later requests list the review's documents and newer reviews
+    /// hold every one of them; a later listing of any of its documents replaces
+    /// a page to read.
+    fn is_replaced(&mut self, stem: &str, request: &Request) -> bool {
+        let all: Vec<usize> = (0..request.files.len()).collect();
+        self.listed_later(stem, request, &all)
+            && (request.read_only || self.taken_over(stem, request).len() == request.files.len())
+    }
+
     // The question itself.
 
     /// Whether a review that asks for an answer and has no closed marker waits
@@ -612,33 +812,16 @@ impl<'a> Call<'a> {
         if request.read_only {
             return false;
         }
-        let count = request.files.len();
-        if !self.listing.has(&format!("{stem}.verdict.json")) {
-            if count <= 1 {
-                return true;
-            }
-            let moved = self.moved(stem, request);
-            let answered: HashSet<usize> = self.partials(stem, request).into_iter().flat_map(|p| p.1).collect();
-            if (0..count).any(|i| !answered.contains(&i) && !moved.contains(&i)) {
-                return true;
-            }
+        if !self.is_answered(stem, request) {
+            return true;
         }
         // Every document is answered.
-        if !request.revisable {
+        if !request.revisable || self.age(stem, request).1 || self.is_replaced(stem, request) {
             return false;
         }
-        let all: Vec<usize> = (0..count).collect();
-        let answers = self.answer_files(stem, request);
-        let newest = answers.iter().filter_map(|name| self.written_at(name)).reduce(f64::max);
-        let aged = newest.is_some_and(|at| self.now - at >= REVISE_SECONDS) && !self.holds_untaken(stem, &answers);
         let taken_over = self.taken_over(stem, request);
-        if self.listed_later(stem, request, &all) && taken_over.len() == count {
-            return false;
-        }
-        if aged {
-            return false;
-        }
-        let positions: Vec<usize> = all.into_iter().filter(|i| !taken_over.contains(i)).collect();
+        let all = 0..request.files.len();
+        let positions: Vec<usize> = all.filter(|i| !taken_over.contains(i)).collect();
         self.has_open_question(stem, request, &positions)
     }
 
@@ -649,7 +832,7 @@ impl<'a> Call<'a> {
         {
             return Some(Rc::clone(ids));
         }
-        let text = String::from_utf8_lossy(&fs::read(&path).ok()?).replace("\r\n", "\n");
+        let text = String::from_utf8_lossy(&fs::read(&path).ok()?).replace("\r\n", "\n").replace('\r', "\n");
         let ids = Rc::new(answer_ids(&text));
         self.cache.pages.insert(path, (meta, Rc::clone(&ids)));
         Some(ids)
@@ -762,126 +945,257 @@ fn answer_ids(page: &str) -> Vec<String> {
     ids
 }
 
-/// HTML character references: numeric ones and the five XML names, which cover
-/// every reference `html.escape` writes.
+/// `text` with its character references decoded as Python's `html.unescape`
+/// does.
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = rest.find(';').and_then(|end| {
-            let c = match &rest[1..end] {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                name => {
-                    let digits = name.strip_prefix('#')?;
-                    let code = match digits.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => digits.parse().ok()?,
-                    };
-                    char::from_u32(code)?
-                }
-            };
-            Some((c, end + 1))
-        });
-        match decoded {
-            Some((c, used)) => {
-                out.push(c);
-                rest = &rest[used..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        rest = &rest[at + 1..];
+        match decode_reference(rest, &mut out) {
+            Some(used) => rest = &rest[used..],
+            None => out.push('&'),
         }
     }
     out.push_str(rest);
     out
 }
 
-/// Seconds since the epoch of an ISO 8601 time that names its zone, else None.
-fn parse_iso(text: &str) -> Option<f64> {
-    fn digits(rest: &mut &str, n: usize) -> Option<i64> {
-        let part = rest.get(..n).filter(|p| p.bytes().all(|b| b.is_ascii_digit()))?;
-        *rest = &rest[n..];
-        part.parse().ok()
-    }
-    fn skip(rest: &mut &str, c: char) -> bool {
-        rest.strip_prefix(c).map(|r| *rest = r).is_some()
-    }
-    /// `HH[[:]MM[[:]SS[.f]]]` as seconds.
-    fn clock(rest: &mut &str) -> Option<f64> {
-        let hour = digits(rest, 2).filter(|h| *h < 24)?;
-        let mut seconds = (hour * 3600) as f64;
-        let colons = rest.starts_with(':');
-        for unit in [60.0, 1.0] {
-            let colon = skip(rest, ':');
-            if !rest.starts_with(|c: char| c.is_ascii_digit()) {
-                return (!colon).then_some(seconds);
-            }
-            if colon != colons {
-                return None;
-            }
-            seconds += digits(rest, 2).filter(|v| *v < 60)? as f64 * unit;
+/// Writes into `out` what the reference at the start of `text`, the part after
+/// its `&`, stands for, and returns how much of `text` it takes; None when
+/// `text` starts no reference.
+fn decode_reference(text: &str, out: &mut String) -> Option<usize> {
+    let semicolon = |used: usize| used + usize::from(text[used..].starts_with(';'));
+    if let Some(number) = text.strip_prefix('#') {
+        let (radix, digits) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (16, hex),
+            None => (10, number),
+        };
+        let length = digits.chars().take_while(|c| c.is_digit(radix)).count();
+        if length == 0 {
+            return None;
         }
-        if skip(rest, '.') || skip(rest, ',') {
-            let length = rest.bytes().take_while(u8::is_ascii_digit).count();
-            if length == 0 {
-                return None;
-            }
-            seconds += format!("0.{}", &rest[..length]).parse::<f64>().ok()?;
-            *rest = &rest[length..];
-        }
-        Some(seconds)
+        let code = digits[..length]
+            .chars()
+            .try_fold(0_u32, |code, c| code.checked_mul(radix)?.checked_add(c.to_digit(radix)?));
+        push_numbered(code.unwrap_or(u32::MAX), out);
+        return Some(semicolon(text.len() - digits.len() + length));
     }
-
-    let mut rest = text;
-    let year = digits(&mut rest, 4)?;
-    let dashed = skip(&mut rest, '-');
-    let month = digits(&mut rest, 2)?;
-    if dashed && !skip(&mut rest, '-') {
+    let length: usize = text
+        .chars()
+        .take(32)
+        .take_while(|c| !matches!(c, '\t' | '\n' | '\u{c}' | ' ' | '<' | '&' | '#' | ';'))
+        .map(char::len_utf8)
+        .sum();
+    if length == 0 {
         return None;
     }
-    let day = digits(&mut rest, 2)?;
+    // The longest name of the table that the reference starts with.
+    let written = &text[..semicolon(length)];
+    let mut fields = NAMED.split_terminator('\0');
+    let mut found: Option<(&str, &str)> = None;
+    while let (Some(name), Some(value)) = (fields.next(), fields.next()) {
+        if written.starts_with(name) && found.is_none_or(|(held, _)| name.len() > held.len()) {
+            found = Some((name, value));
+        }
+    }
+    let (name, value) = found?;
+    out.push_str(value);
+    Some(name.len())
+}
+
+/// Writes what the numeric reference to `code` stands for: the replacement
+/// character for zero, a surrogate and a number past Unicode; the windows-1252
+/// character for `0x80` to `0x9F`; nothing for a noncharacter or one of the
+/// other control characters HTML rules out; else the character itself.
+fn push_numbered(code: u32, out: &mut String) {
+    let c = match code {
+        0 => Some('\u{fffd}'),
+        0xD => Some('\r'),
+        0x80..=0x9F => Some(WINDOWS_1252[(code - 0x80) as usize]),
+        0x1..=0x8 | 0xB | 0xE..=0x1F | 0x7F | 0xFDD0..=0xFDEF => None,
+        _ if code <= 0x10_FFFF && code & 0xFFFE == 0xFFFE => None,
+        _ => Some(char::from_u32(code).unwrap_or('\u{fffd}')),
+    };
+    out.extend(c);
+}
+
+/// Seconds since the epoch of a time that Python's `datetime.fromisoformat`
+/// reads with a zone, else None.
+fn parse_iso(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    let split = find_separator(bytes)?;
+    let days = parse_date(bytes, split)?;
+    // The separator is any one character.
+    let start = split
+        + match *bytes.get(split)? {
+            0..0x80 => 1,
+            0xE0..0xF0 => 3,
+            0xF0.. => 4,
+            _ => 2,
+        };
+    let zone = start + bytes.get(start..)?.iter().position(|b| matches!(b, b'Z' | b'+' | b'-'))?;
+    let ([hour, minute, second], micro, _) = parse_clock(bytes, start, zone)?;
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let offset = if bytes[zone] == b'Z' {
+        if byte_at(bytes, zone + 1) != 0 {
+            return None;
+        }
+        0.0
+    } else {
+        let ([hours, minutes, seconds], fraction, left) = parse_clock(bytes, zone + 1, bytes.len())?;
+        if left {
+            return None;
+        }
+        let whole = hours * 3600 + minutes * 60 + seconds;
+        // An offset of zero whole seconds is UTC, whatever its fraction.
+        let offset = if whole == 0 { 0.0 } else { f64::from(whole) + f64::from(fraction) / 1e6 };
+        if offset >= 86_400.0 {
+            return None;
+        }
+        if bytes[zone] == b'-' { -offset } else { offset }
+    };
+    let time = f64::from(hour * 3600 + minute * 60 + second) + f64::from(micro) / 1e6;
+    Some((days * 86_400) as f64 + time - offset)
+}
+
+/// The byte at `at`, 0 past the end.
+fn byte_at(text: &[u8], at: usize) -> u8 {
+    text.get(at).copied().unwrap_or(0)
+}
+
+/// The number that the `count` digits at `at` write.
+fn parse_digits(text: &[u8], at: usize, count: usize) -> Option<u32> {
+    (at..at + count).try_fold(0, |number, i| {
+        let byte = byte_at(text, i);
+        byte.is_ascii_digit().then(|| number * 10 + u32::from(byte - b'0'))
+    })
+}
+
+/// Where the date of an ISO time ends, by the forms a date has: `YYYY-MM-DD`,
+/// `YYYYMMDD`, `YYYY-Www[-D]` and `YYYYWww[D]`.
+fn find_separator(text: &[u8]) -> Option<usize> {
+    let digit = |at: usize| byte_at(text, at).is_ascii_digit();
+    let length = text.len();
+    let end = match (byte_at(text, 4), byte_at(text, 5)) {
+        _ if length == 7 => 7,
+        (b'-', b'W') if length < 8 => return None,
+        (b'-', b'W') if length > 8 && byte_at(text, 8) == b'-' => match length {
+            9 => return None,
+            // `YYYY-Www-##` is a week, a separator and the hour.
+            _ if length > 10 && digit(10) => 8,
+            _ => 10,
+        },
+        (b'-', b'W') => 8,
+        (b'-', _) => 10,
+        (b'W', _) => {
+            let end = (7..length).find(|&at| !digit(at)).unwrap_or(length.max(7));
+            match end {
+                ..9 => end,
+                _ if end % 2 == 0 => 7,
+                _ => 8,
+            }
+        }
+        _ => 8,
+    };
+    Some(end)
+}
+
+/// Days from 1970-01-01 of the date that ends at `split`.
+fn parse_date(text: &[u8], split: usize) -> Option<i64> {
+    let year = i64::from(parse_digits(text, 0, 4)?);
+    let dashed = byte_at(text, 4) == b'-';
+    let dash = usize::from(dashed);
+    let mut at = 4 + dash;
+    if year < 1 {
+        return None;
+    }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if byte_at(text, at) == b'W' {
+        let week = i64::from(parse_digits(text, at + 1, 2)?);
+        at += 3;
+        let day = if at < split {
+            if dashed && byte_at(text, at) != b'-' {
+                return None;
+            }
+            i64::from(parse_digits(text, at + dash, 1)?)
+        } else {
+            1
+        };
+        let first = count_days(year, 1, 1);
+        // 0 is Monday; 1970-01-01 is a Thursday.
+        let weekday = (first + 3).rem_euclid(7);
+        let long = week == 53 && (weekday == 3 || (weekday == 2 && leap));
+        if !((1..=52).contains(&week) || long) || !(1..=7).contains(&day) {
+            return None;
+        }
+        let monday = first - weekday + if weekday > 3 { 7 } else { 0 };
+        let days = monday + (week - 1) * 7 + day - 1;
+        return (days <= count_days(9999, 12, 31)).then_some(days);
+    }
+    let month = i64::from(parse_digits(text, at, 2)?);
+    at += 2;
+    if dashed && byte_at(text, at) != b'-' {
+        return None;
+    }
+    let day = i64::from(parse_digits(text, at + dash, 2)?);
     let length = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => 28 + i64::from(leap),
         _ => return None,
     };
-    if year < 1 || day < 1 || day > length {
-        return None;
-    }
-    let separator = rest.chars().next()?;
-    rest = &rest[separator.len_utf8()..];
-    let time = clock(&mut rest)?;
-    let offset = if skip(&mut rest, 'Z') {
-        0.0
-    } else {
-        let sign = if skip(&mut rest, '+') {
-            1.0
-        } else if skip(&mut rest, '-') {
-            -1.0
-        } else {
-            return None;
-        };
-        sign * clock(&mut rest)?
-    };
-    if !rest.is_empty() {
-        return None;
-    }
-    // Days from 1970-01-01 in the proleptic Gregorian calendar.
+    (1..=length).contains(&day).then(|| count_days(year, month, day))
+}
+
+/// Days from 1970-01-01 in the proleptic Gregorian calendar.
+fn count_days(year: i64, month: i64, day: i64) -> i64 {
     let shifted = if month <= 2 { year - 1 } else { year };
     let era = shifted.div_euclid(400);
     let of_era = shifted - era * 400;
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    Some((days * 86_400) as f64 + time - offset)
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// `HH[[:]MM[[:]SS]][.f]` from `at` up to `end`, as CPython's
+/// `parse_hh_mm_ss_ff` reads it: hour, minute and second, the microseconds, and
+/// whether the text goes on after what was read. One character of any kind may
+/// follow a whole field at `end`.
+fn parse_clock(text: &[u8], mut at: usize, end: usize) -> Option<([u32; 3], u32, bool)> {
+    let mut fields = [0; 3];
+    let mut colons = false;
+    for i in 0..3 {
+        fields[i] = parse_digits(text, at, 2)?;
+        at += 2;
+        let next = byte_at(text, at);
+        at += 1;
+        if i == 0 {
+            colons = next == b':';
+        }
+        if at >= end {
+            return Some((fields, 0, next != 0));
+        }
+        if colons && next == b':' {
+            continue;
+        }
+        if next == b'.' || next == b',' {
+            break;
+        }
+        if colons {
+            return None;
+        }
+        at -= 1;
+    }
+    let length = (end - at).min(6);
+    let micro = parse_digits(text, at, length)? * 10_u32.pow(6 - length as u32);
+    at += length;
+    while byte_at(text, at).is_ascii_digit() {
+        at += 1;
+    }
+    Some((fields, micro, byte_at(text, at) != 0))
 }
 
 #[cfg(test)]

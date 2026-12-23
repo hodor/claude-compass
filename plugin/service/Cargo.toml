@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll"] }
+serde = "1"
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
