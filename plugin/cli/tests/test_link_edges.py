@@ -92,6 +92,15 @@ class ValidateLinks(VaultCase):
         body = "![[pic.png]]\n![[assets/pic.png]]\n![[map.canvas]]\n![[tasks.base]]\n"
         self.assertEqual(self.warnings_for(body), [])
 
+    def test_embed_by_the_end_of_its_path_resolves(self):
+        """Adversarial where: a picture folder beside its document is linked
+        by folder and file name, as Obsidian writes it, and reads as broken."""
+        pictures = self.root / "research" / "guide-pictures"
+        pictures.mkdir(parents=True)
+        (pictures / "plot.png").write_bytes(b"x")
+        self.assertEqual(self.warnings_for("![[guide-pictures/plot.png]]\n[[guide-pictures/plot.png]]\n"), [])
+        self.assertEqual(len(self.warnings_for("![[pictures/plot.png]]\n![[other/plot.png]]\n")), 2)
+
     def test_embed_of_a_missing_file_is_broken(self):
         self.assertEqual(self.warnings_for("![[gone.png]]\n"),
                          ["broken_wikilink: specs/SPEC-001-a.md:1: [[gone.png]]"])
