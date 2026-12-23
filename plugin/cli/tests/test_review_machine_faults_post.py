@@ -731,3 +731,36 @@ def test_repeated_attaches_of_a_hung_folder_keep_a_bounded_number_of_threads(wor
     print(f"threads before {threads}, after 6, 12, 18 given-up attaches {counts}")
     log.release()
     assert counts[-1] <= threads + 3, f"{threads} threads before, {counts} after 6, 12 and 18 attaches"
+
+
+@pytest.mark.xfail(reason="each look for gone projects that times out leaves its thread in the folder "
+                          "that does not answer", strict=False)
+@WINDOWS_ONLY
+def test_attaches_beside_a_hung_recorded_project_leave_a_bounded_number_of_threads(world, tmp_path):
+    """Adversarial where: the thread that looks at a recorded project outlives
+    its wait, one more with every attach of any project."""
+    first, second = world.project(), world.project()
+    world.start(first)
+    world.attach(second)
+    pid = world.read_record()["pid"]
+    threads, _ = settle(pid)
+    link = tmp_path / "linked"
+    share = rf"\\192.0.2.{random.randint(1, 254)}\share"
+    try:
+        link.symlink_to(share, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this account cannot make a directory symlink: {error}")
+    try:
+        ports = world.read_ports()
+        ports[str(link / "project" / ".compass")] = first.port + 30
+        (world.home / PORT_RECORD).write_text(json.dumps(ports), encoding="utf-8")
+
+        assert [timed_attach(world, second.vault)[0] for _ in range(20)] == [200] * 20
+        during = count_threads_and_handles(pid)[0]
+        time.sleep(25.0)
+        later = count_threads_and_handles(pid)[0]
+
+        print(f"threads before {threads}, after 20 attaches {during}, 25 s later {later}")
+        assert during <= threads + 3, f"{threads} threads before, {during} after 20 attaches, {later} 25 s later"
+    finally:
+        link.rmdir()
