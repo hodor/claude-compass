@@ -55,7 +55,7 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     }
     let mut hosts = Vec::new();
     let mut length = None;
-    let mut keep_alive = version == "HTTP/1.1";
+    let (mut close, mut keep) = (false, false);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Parsed::Invalid(400);
@@ -76,11 +76,8 @@ pub fn parse_request(input: &[u8]) -> Parsed {
             return Parsed::Invalid(501);
         } else if name.eq_ignore_ascii_case("connection") {
             for option in value.split(',').map(|option| option.trim_matches([' ', '\t'])) {
-                if option.eq_ignore_ascii_case("close") {
-                    keep_alive = false;
-                } else if option.eq_ignore_ascii_case("keep-alive") {
-                    keep_alive = true;
-                }
+                close |= option.eq_ignore_ascii_case("close");
+                keep |= option.eq_ignore_ascii_case("keep-alive");
             }
         }
     }
@@ -92,6 +89,8 @@ pub fn parse_request(input: &[u8]) -> Parsed {
     if input.len() < total {
         return Parsed::Incomplete;
     }
+    // `close` ends the connection wherever it stands (RFC 9112, section 9.3).
+    let keep_alive = !close && (keep || version == "HTTP/1.1");
     let path = target.split(['?', '#']).next().unwrap_or("").to_string();
     Parsed::Complete(Request { method: method.to_string(), path, hosts, keep_alive }, total)
 }

@@ -27,7 +27,7 @@ mod windows {
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::thread;
+    use std::thread::{self, JoinHandle};
 
     use mio::Waker;
 
@@ -49,6 +49,7 @@ mod windows {
     enum Command {
         Add { index: usize, folder: PathBuf, reply: Sender<io::Result<()>> },
         Remove { index: usize },
+        Stop,
     }
 
     struct Watch {
@@ -56,13 +57,29 @@ mod windows {
         handle: HANDLE,
         closing: bool,
         overlapped: OVERLAPPED,
-        buffer: [u32; BUFFER_WORDS],
+        /// On the heap: it is larger than the watch thread's stack can spare.
+        buffer: Box<[u32]>,
     }
 
     pub struct Watcher {
         port: usize,
         commands: Sender<Command>,
         changes: Receiver<(usize, Change)>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Watcher {
+        /// Ends the watch thread, which closes every watched folder, then
+        /// closes the completion port.
+        fn drop(&mut self) {
+            // A thread that was not told to stop is not waited for.
+            if self.send(Command::Stop).is_ok()
+                && let Some(thread) = self.thread.take()
+            {
+                let _ = thread.join();
+            }
+            unsafe { CloseHandle(self.port as HANDLE) };
+        }
     }
 
     impl Watcher {
@@ -74,11 +91,11 @@ mod windows {
             let port = port as usize;
             let (commands, command_queue) = channel();
             let (change_queue, changes) = channel();
-            thread::Builder::new()
+            let thread = thread::Builder::new()
                 .name("watch".into())
                 .stack_size(128 * 1024)
                 .spawn(move || serve(port as HANDLE, command_queue, change_queue, waker))?;
-            Ok(Self { port, commands, changes })
+            Ok(Self { port, commands, changes, thread: Some(thread) })
         }
 
         fn send(&self, command: Command) -> io::Result<()> {
@@ -114,7 +131,7 @@ mod windows {
             ReadDirectoryChangesW(
                 watch.handle,
                 watch.buffer.as_mut_ptr().cast(),
-                size_of_val(&watch.buffer) as u32,
+                size_of_val(&*watch.buffer) as u32,
                 0,
                 filter,
                 null_mut(),
@@ -146,7 +163,7 @@ mod windows {
             handle,
             closing: false,
             overlapped: OVERLAPPED::default(),
-            buffer: [0; BUFFER_WORDS],
+            buffer: vec![0; BUFFER_WORDS].into_boxed_slice(),
         });
         let associated = unsafe { CreateIoCompletionPort(handle, port, key, 0) };
         let result = if associated.is_null() { Err(io::Error::last_os_error()) } else { read_changes(&mut watch) };
@@ -186,7 +203,10 @@ mod windows {
     fn serve(port: HANDLE, commands: Receiver<Command>, changes: Sender<(usize, Change)>, waker: Arc<Waker>) {
         let mut watches: HashMap<usize, Box<Watch>> = HashMap::new();
         let mut next_key = COMMAND + 1;
-        loop {
+        let mut stopping = false;
+        // A watch stays until its pending read has completed, so a stop waits
+        // for each one before its buffer is freed.
+        while !(stopping && watches.is_empty()) {
             let (mut length, mut key, mut overlapped) = (0u32, 0usize, null_mut());
             let ok = unsafe { GetQueuedCompletionStatus(port, &mut length, &mut key, &mut overlapped, u32::MAX) };
             if ok == 0 && overlapped.is_null() {
@@ -213,6 +233,13 @@ mod windows {
                             for watch in watches.values_mut().filter(|w| w.index == index && !w.closing) {
                                 // Closing the handle completes its pending read,
                                 // which frees the buffer below.
+                                watch.closing = true;
+                                unsafe { CloseHandle(watch.handle) };
+                            }
+                        }
+                        Command::Stop => {
+                            stopping = true;
+                            for watch in watches.values_mut().filter(|w| !w.closing) {
                                 watch.closing = true;
                                 unsafe { CloseHandle(watch.handle) };
                             }

@@ -132,7 +132,7 @@ def list_private_strings(folders):
     """What no binary may hold: each of `folders` and the home folder, with
     either separator, the user's name, and the start of a path under `Users`."""
     user = Path.home()
-    found = {"Users\\"}
+    found = {"Users\\", "Users/"}
     for folder in [*folders, user]:
         found.update({str(folder), str(folder).replace("\\", "/")})
     # A shorter name is found by chance in any binary.

@@ -2,7 +2,8 @@
 
 `build_host_binary()` returns the binary for this system. It runs
 `plugin/service/build.py --host` once per test run, and only when the hash of
-`src/`, `Cargo.toml` and `Cargo.lock` differs from the one the last build
+`src/`, `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`,
+`rust-toolchain.toml` and `build.py` differs from the one the last build
 recorded, or the recorded binary is missing or changed since. The binary's path
 is read from the build's output, which prints it as a whole path on one line.
 A build that cannot run fails the test with the reason.
@@ -21,6 +22,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 SERVICE = REPO / "plugin" / "service"
 BUILD_PY = SERVICE / "build.py"
+BUILD_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "build.py")
 RECORD = SERVICE / "target" / "test-build.json"
 BINARY_NAME = re.compile(r"compass-review-service(?:\.exe)?(?![\w.-])")
 PATH_START = re.compile(r"[A-Za-z]:[\\/]|/")
@@ -30,9 +32,10 @@ _built = {}
 
 
 def compute_source_hash():
-    """The hash of every file under `src/`, `Cargo.toml` and `Cargo.lock`."""
+    """The hash of every file under `src/` and of each other file a build
+    reads."""
     files = sorted(p for p in (SERVICE / "src").rglob("*") if p.is_file())
-    files += [SERVICE / "Cargo.toml", SERVICE / "Cargo.lock"]
+    files += [SERVICE / name for name in BUILD_INPUTS]
     digest = hashlib.sha256()
     for path in files:
         data = path.read_bytes() if path.is_file() else b""
