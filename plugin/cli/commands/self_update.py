@@ -35,7 +35,12 @@ only listed files it no longer ships, and every other file there, such as a
 project's own tools under `.claude/cli/`, is left in place.
 `--install-tree <src> <dest>` runs that copy for the setup and update skills.
 
-Every path exits 0 and stays silent unless an update landed - SessionStart
+The review service installs as `service/bin/manifest.json` and the binary of
+this system, out of the builds the plugin carries.
+`--install-service <plugin root> <dest>` runs that copy for the setup and
+update skills.
+
+An update run exits 0 and stays silent unless an update landed - SessionStart
 stdout enters model context, so the single "updated X -> Y" line reaches the
 session exactly when its tooling changed. Updates and failures append to
 `.compass/tmp/self-update.log`; no-op checks are not logged.
@@ -56,6 +61,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import proctree
 import tmplib
 import vaultlib
 from commands import overlay as overlay_mod
@@ -252,6 +258,112 @@ def install_tree(args):
     removed = _copy_tree_best_effort(src, dest)
     for rel in removed:
         sys.stdout.write(f"removed retired Compass file: {rel}\n")
+    return 0
+
+
+def _install_service(plugin, dest):
+    """Copy `service/bin/manifest.json` and this system's binary from the
+    plugin at `plugin` into `dest`; every other file there stays. Returns why
+    no binary is shipped for this system, or None when one was copied. A plugin
+    with no manifest, or with no build for the binary `dest` holds, leaves
+    `dest` as it is. When a write or rename is refused, OSError is raised and
+    the manifest and binary `dest` had are left or put back."""
+    import reviewmachine
+
+    src = Path(plugin) / "service"
+    manifest = f"bin/{reviewmachine.MANIFEST}"
+    if not (src / manifest).is_file():
+        return "the plugin ships no review service build"
+    target, reason = reviewmachine.find_target()
+    binary = None
+    if target is not None:
+        binary = f"bin/{reviewmachine.find_build_file(target)}"
+        if not (src / binary).is_file():
+            reason = f"the plugin ships no review service build for {target}"
+            if (Path(dest) / binary).is_file():
+                return reason
+            binary = None
+    _replace_pair(src, Path(dest), binary, manifest)
+    return reason
+
+
+_DRAFT = re.compile(r"\.([1-9][0-9]{0,8})\.new$")
+
+
+def _remove_dead_drafts(folder):
+    """Removes from `folder`, and from the folders in it, each
+    `<name>.<pid>.new` draft whose process has ended, as a killed install
+    leaves it."""
+    for draft in [*folder.glob("*.new"), *folder.glob("*/*.new")]:
+        match = _DRAFT.search(draft.name)
+        if match is None or proctree.is_running(int(match.group(1))):
+            continue
+        try:
+            draft.unlink()
+        except OSError:  # a later install tries again
+            pass
+
+
+def _replace_pair(src, dest, binary, manifest):
+    """Put the files `binary` (or None) and `manifest` of `src` into `dest`.
+    Both are copied beside their places first, then renamed over them, the
+    manifest last; when its rename is refused, the binary it replaced is put
+    back. Drafts of ended installs are removed first."""
+    import reviewmachine
+
+    def draft_of(name):
+        return (dest / name).with_name(f"{Path(name).name}.{os.getpid()}.new")
+
+    def put(name):
+        reviewmachine.retry_while_refused(lambda: os.replace(draft_of(name), dest / name))
+
+    _remove_dead_drafts(dest / "bin")
+    names = [name for name in (binary, manifest) if name is not None]
+    try:
+        for name in names:
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src / name, draft_of(name))
+        previous = None
+        if binary is not None:
+            draft_of(binary).chmod(0o755)
+            if (dest / binary).is_file():
+                previous = (dest / binary).read_bytes()
+            put(binary)
+        try:
+            put(manifest)
+        except BaseException:
+            if previous is not None:
+                draft_of(binary).write_bytes(previous)
+                draft_of(binary).chmod(0o755)
+                put(binary)
+            raise
+    finally:
+        for name in names:
+            try:
+                draft_of(name).unlink(missing_ok=True)
+            except OSError:  # the error that stopped the install is the one to raise
+                pass
+
+
+def install_service(args):
+    """`compass self-update --install-service <plugin root> <dest>`: the step
+    the setup and update skills run for the review service. A system or a
+    plugin with no build is reported and is not an error."""
+    i = args.index("--install-service")
+    if len(args) < i + 3:
+        sys.stderr.write("compass self-update --install-service: needs <plugin root> <dest>\n")
+        return 1
+    plugin, dest = Path(args[i + 1]), Path(args[i + 2])
+    if not plugin.is_dir():
+        sys.stderr.write(f"compass self-update --install-service: no folder at {plugin}\n")
+        return 1
+    try:
+        reason = _install_service(plugin, dest)
+    except OSError as error:
+        sys.stderr.write(f"compass self-update --install-service: {error}\n")
+        return 1
+    if reason:
+        sys.stdout.write(f"no review service binary installed: {reason}\n")
     return 0
 
 
@@ -573,8 +685,9 @@ def _apply(src, project_root, apply_models):
     `meta/local/kept/` first, and the hash of each shipped file is recorded
     in `meta/installed.json`. Returns the overlay report of
     the project's local additions (see overlay.apply_overlays) with a `kept`
-    list of the saved names and `review_install` lines for surface install
-    results; a raise while applying additions is reported as a `failed` entry."""
+    list of the saved names, `review_install` lines for surface install
+    results and `service_failure` for a review service binary not written; a
+    raise while applying additions is reported as a `failed` entry."""
     src = Path(src)
     claude = Path(project_root) / ".claude"
     vault_root = Path(project_root) / ".compass"
@@ -611,6 +724,13 @@ def _apply(src, project_root, apply_models):
         if retired_dir.is_dir():
             shutil.rmtree(retired_dir, ignore_errors=True)
     _copy_tree_best_effort(src / "cli", claude / "cli")
+    service_failure = None
+    try:
+        _install_service(src, claude / "service")
+    except Exception as exc:  # without the binary the rest of the update still applies
+        service_failure = _describe_failure(exc, project_root)
+        if vault_root.is_dir():
+            _log(vault_root, f"service-install {exc}")
     review_assets = [name for name in ("obsidian", "vscode") if (src / name).is_dir()]
     for name in review_assets:
         _copy_tree_best_effort(src / name, claude / name)
@@ -667,6 +787,8 @@ def _apply(src, project_root, apply_models):
     additions = dict(additions, kept=kept)
     if review_install:
         additions["review_install"] = review_install
+    if service_failure:
+        additions["service_failure"] = service_failure
     if apply_models:
         python = sys.executable or "python"
         try:
@@ -695,6 +817,15 @@ def _without_absolute_paths(line, project_root):
     return _ABSOLUTE_PATH.sub(lambda match: re.split(r"[\\/]", match.group().rstrip("\\/"))[-1], line)
 
 
+def _describe_failure(error, project_root):
+    """`error` as notice text with no location on the machine: an OSError that
+    names a file gives its reason and the file's name."""
+    if isinstance(error, OSError) and error.strerror:
+        named = error.filename2 or error.filename
+        return f"{error.strerror}: {Path(named).name}" if named else error.strerror
+    return _without_absolute_paths(str(error), project_root) or type(error).__name__
+
+
 def _one_line(name):
     """`name` with each control character (C0 and DEL) written as a visible
     backslash-x escape, so it cannot split a notice or log row."""
@@ -707,8 +838,9 @@ def _one_line(name):
 def _additions_clause(report):
     """The `; `-prefixed notice text for an overlay report: the additions
     re-applied, those with no shipped file, a pointer to `compass doctor`
-    when any failed, the hand-edited files saved before replacement and
-    surface install results. Empty when there is nothing to say."""
+    when any failed, the hand-edited files saved before replacement, surface
+    install results and a failed review service install. Empty when there is
+    nothing to say."""
     report = report or {}
     clause = ""
     if report.get("applied"):
@@ -724,6 +856,11 @@ def _additions_clause(report):
         clause += "; hand edits saved to meta/local/kept: " + names
     if report.get("review_install"):
         clause += "; " + "; ".join(map(_one_line, report["review_install"]))
+    if report.get("service_failure"):
+        clause += (
+            f"; review service binary not installed: {_one_line(report['service_failure'])}; "
+            "run compass self-update --force"
+        )
     return clause
 
 
@@ -752,7 +889,7 @@ def _normalize_flat_specs(vault_root):
             if target.exists():
                 continue
             text = vaultlib.read_vault_text(record["path"])
-            lines = [l for l in text.split("\n") if not l.startswith("children_count:")]
+            lines = [line for line in text.split("\n") if not line.startswith("children_count:")]
             vaultlib.write_text_lf(target, "\n".join(lines))
             shutil.rmtree(folder)
             flattened += 1
@@ -811,7 +948,9 @@ def _perform(vault_root, project_root, force, apply_models):
             _normalize_flat_specs(vault_root)
             raw = _read_plugin_yaml(vault_root)[1] or raw
             notice = None
-            if new_version == installed and (additions.get("kept") or additions.get("review_install")):
+            if new_version == installed and any(
+                additions.get(key) for key in ("kept", "review_install", "service_failure")
+            ):
                 clause = _additions_clause(additions)
                 notice = f"Compass refreshed from local source{clause}"
                 _log(vault_root, f"refreshed-local{clause}")
@@ -904,6 +1043,8 @@ def _add_project(vault_root):
 def run(args):
     if "--install-tree" in args:
         return install_tree(args)
+    if "--install-service" in args:
+        return install_service(args)
     if "--keep-edits" in args:
         i = args.index("--keep-edits")
         src = Path(args[i + 1]) if i + 1 < len(args) else None
