@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import hostlib
+import reviewmachine
 from commands import self_update
 from tests.test_reviewmachine_binary import (
     LINUX_X64, MACHINE_PY, NO_WINDOW, TARGETS, WINDOWS, binary_name, host_target,
@@ -212,3 +213,60 @@ def test_an_install_step_that_cannot_run_says_so_and_keeps_the_earlier_install(t
         said = capsys.readouterr()
         assert (said.err if code else said.out).strip(), f"{name}: nothing was said"
         assert snapshot() == installed, name
+
+
+def refuse_renames_onto(monkeypatch, path):
+    """Makes each rename onto `path` raise the error of a file held open, and
+    ends the wait for such a file early."""
+    real = os.replace
+
+    def replace(source, target, *args, **kwargs):
+        if Path(target) == path:
+            raise PermissionError(13, "Access is denied", str(source), None, str(target))
+        return real(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(reviewmachine, "REFUSED_SECONDS", 0.05)
+
+
+def test_an_update_that_cannot_write_the_binary_says_so_and_names_no_folder(tmp_path, monkeypatch):
+    """Adversarial where: the version is unchanged, so the update says nothing,
+    or the notice carries the machine's folders into the session's context."""
+    project, source_bin = make_project(tmp_path, monkeypatch)
+    host = host_target()
+
+    def update(mark):
+        write_build(source_bin, invent_builds(mark), present=TARGETS)
+        return self_update.perform(project / ".compass", force=True, apply_models=False)
+
+    assert "review service" not in (update("first")["notice"] or "")
+    held = project / ".claude" / "service" / "bin" / host / binary_name(host)
+    refuse_renames_onto(monkeypatch, held)
+    notice = update("second")["notice"]
+    assert notice, "the update said nothing"
+    assert f"review service binary not installed: Access is denied: {held.name}" in notice, notice
+    assert "compass self-update --force" in notice, notice
+    for spelling in (str(tmp_path), tmp_path.as_posix(), str(os.getpid()) + ".new"):
+        assert spelling not in notice, notice
+
+
+def test_a_refused_manifest_rename_puts_the_earlier_binary_back(tmp_path, monkeypatch, capsys):
+    """Adversarial where: the new binary is in place when the manifest rename is
+    refused, so the earlier manifest no longer matches it, or a draft file stays
+    in the project."""
+    plugin = tmp_path / "plugin"
+    dest = tmp_path / "project" / ".claude" / "service"
+    args = ["--install-service", str(plugin), str(dest)]
+    write_build(plugin / "service" / "bin", invent_builds("first"), present=TARGETS)
+    assert self_update.run(args) == 0
+
+    def snapshot():
+        return {path.relative_to(dest).as_posix(): path.read_bytes() for path in dest.rglob("*") if path.is_file()}
+
+    installed = snapshot()
+    write_build(plugin / "service" / "bin", invent_builds("second"), present=TARGETS)
+    refuse_renames_onto(monkeypatch, dest / "bin" / "manifest.json")
+    capsys.readouterr()
+    assert self_update.run(args) == 1
+    assert "Access is denied" in capsys.readouterr().err
+    assert snapshot() == installed
