@@ -122,6 +122,16 @@ def connect(port):
     return socket.create_connection(("127.0.0.1", port), timeout=4)
 
 
+def knock(port):
+    """A client that has tried to connect to a listener that may close before
+    `connect` returns, which resets the connection."""
+    client = socket.socket()
+    client.settimeout(4)
+    with contextlib.suppress(ConnectionError):
+        client.connect(("127.0.0.1", port))
+    return client
+
+
 def send(client, path):
     client.sendall(f"GET {path} HTTP/1.1\r\nHost: probe\r\n\r\n".encode("ascii"))
 
@@ -276,7 +286,7 @@ def test_a_failed_accept_closes_that_listener_only(served, failing):
     sock_b, port_b = running.add("b")
     assert ask(port_b) == "b /x"
 
-    with connect(broken.port):
+    with knock(broken.port):
         assert until(lambda: broken.accepts >= 1), "the loop never accepted on the listener"
         assert until(lambda: broken.closed), "the listener whose accept failed was not closed"
         time.sleep(0.3)
@@ -569,7 +579,7 @@ def test_the_service_learns_which_listener_an_error_closed(served):
     broken = FailingListener()
     running.socks.append(broken)
     running.loop.add_listener(broken, "project-7")
-    with connect(broken.port):
+    with knock(broken.port):
         assert until(lambda: broken.closed)
     assert any("project-7" in line for line in running.logged), f"nothing names the listener: {running.logged}"
 
