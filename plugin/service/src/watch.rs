@@ -426,6 +426,25 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_watcher_ends_its_thread() {
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+        let root = std::env::temp_dir().join(format!("crs-watch-drop-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut watcher = Watcher::new(Arc::clone(&waker)).unwrap();
+        watcher.add(1, &root).unwrap();
+        write(&root, "last.json");
+        drop(watcher);
+        // The watch thread holds a share of the waker until it returns.
+        let end = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&waker) > 1 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&waker), 1, "the watch thread still runs");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_folder_that_cannot_be_watched_is_an_error_and_the_next_watch_works() {
         let mut rig = Rig::new("refused");
         let good = rig.folder("good");

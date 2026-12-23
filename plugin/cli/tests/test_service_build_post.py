@@ -248,7 +248,8 @@ def ask_for_binary(monkeypatch):
 def change_crate(service, binary, name):
     rewrites = {"a source, same size": "src/main.rs", "Cargo.toml": "Cargo.toml", "Cargo.lock": "Cargo.lock",
                 "the link flags in .cargo/config.toml": ".cargo/config.toml",
-                "the pinned toolchain": "rust-toolchain.toml", "the format settings": "rustfmt.toml"}
+                "the pinned toolchain": "rust-toolchain.toml",
+                "the build script": "build.py", "the format settings": "rustfmt.toml"}
     if name in rewrites:
         path = service / rewrites[name]
         path.write_text(f"{rewrites[name]} two\n", encoding="utf-8")
@@ -278,6 +279,7 @@ def change_crate(service, binary, name):
     ("the record cut short", True),
     ("the link flags in .cargo/config.toml", True),
     ("the pinned toolchain", True),
+    ("the build script", True),
 ])
 def test_the_binary_under_test_is_built_again_only_when_its_inputs_change(helper, monkeypatch, name, builds_again):
     """Adversarial where: the suite runs a binary built from other inputs than
