@@ -375,6 +375,7 @@ class ScriptedListener(FailingListener):
 
 ABORTS = ["ECONNABORTED", "ECONNRESET", "WSAECONNABORTED", "WSAECONNRESET"]
 PASSING = ["EMFILE", "ENFILE", "ENOBUFS", "ENOMEM", "EPROTO", "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH",
+           "EHOSTDOWN", "ENONET", "ENOPROTOOPT", "EOPNOTSUPP", "EPERM",
            "WSAEMFILE", "WSAENOBUFS", "WSAENETDOWN"]
 
 
@@ -484,9 +485,6 @@ def test_a_listener_closed_by_its_owner_does_not_end_the_loop(served, closed, cl
     assert not running.thread.is_alive()
 
 
-@pytest.mark.xfail(sys.platform == "win32", strict=True, raises=AssertionError,
-                   reason="WSAPoll fails when its first socket is closed as it starts, and `run` raises")
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_the_first_listener_closed_as_the_poll_starts_does_not_end_the_loop(served):
     """Adversarial where: the owner of the listener given to the loop closes it
     while the loop goes into its poll, and the failed poll ends `run`, which
@@ -535,6 +533,76 @@ def test_a_client_that_takes_a_closed_listeners_number_is_served(served):
     pytest.skip("the system never gave a client the closed listener's number")
 
 
+def hold_a_connection(running, client):
+    """The `Connection` the loop holds for `client`."""
+    send(client, "/hold")
+    assert client.recv(4096).endswith(b"held\n"), "the client was not served"
+    return on_loop(running, lambda: running.held[-1])
+
+
+def test_a_client_that_takes_the_number_of_a_connection_closed_elsewhere_is_served(served):
+    """Adversarial where: the connection whose socket someone else closed is
+    still held under the number the new client gets, so the poll set refuses
+    the number and ends the loop, or the old connection takes the new one with
+    it when it closes."""
+    running = served()
+    _, port = running.add("a")
+    for _ in range(20):
+        with connect(port) as old, socket.socket() as client:  # the client takes its own number first
+            client.settimeout(4)
+            stale = hold_a_connection(running, old)
+
+            def replace():
+                number = stale.sock.fileno()
+                stale.sock.close()
+                client.connect(("127.0.0.1", port))  # accepted by the next poll
+                return number
+
+            number = on_loop(running, replace)
+            connection = hold_a_connection(running, client)
+            if connection.fd != number:
+                continue
+            assert stale.closed
+            running.loop.call(connection.write, b"more\n")
+            assert client.recv(4096) == b"more\n"
+            assert loop_is_idle(running)
+        assert ask(port) == "a /x"
+        assert running.logged == []
+        return
+    pytest.skip("the system never gave a client the closed connection's number")
+
+
+def test_a_listener_that_takes_the_number_of_a_connection_closed_elsewhere_serves(served):
+    """Adversarial where: the dead connection's poll entry survives under the new
+    listener, which is then never polled, or removing it leaves an entry that
+    keeps the loop awake."""
+    running = served()
+    _, port = running.add("a")
+    for attempt in range(20):
+        with connect(port) as old:
+            stale = hold_a_connection(running, old)
+
+            def replace():
+                number = stale.sock.fileno()
+                stale.sock.close()
+                new = listening_socket()
+                running.add(f"new{attempt}", new)
+                return new, new.fileno() == number
+
+            new, took_the_number = on_loop(running, replace)
+            if not took_the_number:
+                running.loop.remove_listener(f"new{attempt}")
+                continue
+            assert ask(port_of(new)) == f"new{attempt} /x"
+            assert stale.closed
+        running.loop.remove_listener(f"new{attempt}")
+        assert loop_is_idle(running)
+        assert ask(port) == "a /x"
+        assert running.logged == []
+        return
+    pytest.skip("the system never gave a new listener the closed connection's number")
+
+
 def test_a_bind_queued_after_a_removal_gets_the_port(served):
     """Adversarial where: calls run out of the order they were made in, so the
     one way to take a removed listener's port again fails."""
@@ -552,8 +620,6 @@ def test_a_bind_queued_after_a_removal_gets_the_port(served):
     assert running.logged == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="remove_listener returns before the socket is closed, also on the loop's own thread")
 def test_a_removed_listener_port_binds_again_at_once(served):
     """Adversarial where: a process that releases a project and attaches it
     again in one callback finds the port in use and moves the project to
@@ -569,23 +635,42 @@ def test_a_removed_listener_port_binds_again_at_once(served):
     assert on_loop(running, remove_and_bind), "the port is still in use after remove_listener returned"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="a listener closed by an error is reported to nobody by its tag")
+def test_a_listener_added_and_removed_in_one_callback_is_closed_at_once(served):
+    """Adversarial where: the removal on the loop's thread runs ahead of the add
+    still in the queue, so the listener the caller removed starts serving."""
+    running = served()
+    late = listening_socket()
+    running.socks.append(late)
+    port = port_of(late)
+
+    def add_and_remove():
+        running.loop.add_listener(late, "a")
+        running.loop.remove_listener("a")
+        return port_is_free(port)
+
+    assert on_loop(running, add_and_remove), "the port is still in use after remove_listener returned"
+    assert [tag for _, tag in on_loop(running, lambda: list(running.loop.listeners.values()))] == [None]
+    assert running.logged == []
+
+
 def test_the_service_learns_which_listener_an_error_closed(served):
     """Adversarial where: a process holding many ports loses one and keeps
-    serving that project's record as if its port answered. The one thing the
-    loop hands the service on this path is a log line."""
+    serving that project's record as if its port answered."""
     running = served()
     broken = FailingListener()
     running.socks.append(broken)
-    running.loop.add_listener(broken, "project-7")
+    told = []
+
+    def record_closed(tag):
+        told.append((tag, threading.current_thread(), broken.sock.fileno()))
+
+    running.loop.add_listener(broken, "project-7", record_closed)
     with knock(broken.port):
-        assert until(lambda: broken.closed)
+        assert until(lambda: told), "nothing told the service that the listener closed"
+    assert told == [("project-7", running.thread, -1)]
     assert any("project-7" in line for line in running.logged), f"nothing names the listener: {running.logged}"
 
 
-@pytest.mark.xfail(strict=True, raises=(AssertionError, TimeoutError),
-                   reason="a listener added under the number of one its owner closed is polled twice")
 def test_a_listener_that_takes_a_closed_listeners_number_leaves_nothing_behind(served):
     """Adversarial where: the dead listener's poll entry survives under the new
     one. Removing the new listener leaves a dead entry that starves every socket
