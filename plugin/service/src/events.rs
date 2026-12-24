@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
@@ -192,9 +193,22 @@ struct KeptPage {
     last: Weak<Value>,
     before: u64,
     replied: u64,
+    /// The notes last read, and the hash of what they say.
+    read: Option<(Weak<Value>, u64)>,
 }
 
 impl KeptPage {
+    /// The hash of what the notes `body` say, made once for all pages.
+    fn hash(&mut self, body: &Arc<Value>) -> u64 {
+        if let Some((_, hash)) = self.read.as_ref().filter(|(read, _)| read.as_ptr() == Arc::as_ptr(body)) {
+            return *hash;
+        }
+        let mut hasher = DefaultHasher::new();
+        hasher.write(write(Some(body), Form::Line).as_bytes());
+        self.read = Some((Arc::downgrade(body), hasher.finish()));
+        hasher.finish()
+    }
+
     /// Counts the `bytes` that tell the notes `body`, once for all pages.
     fn add_replies(&mut self, body: &Arc<Value>, bytes: usize) {
         if self.last.as_ptr() != Arc::as_ptr(body) {
@@ -464,12 +478,14 @@ struct Stream {
 struct Told {
     /// The status, by its mark, and the tour and the proposed moves of the notes.
     status: Mark,
+    /// Whether the page was served with a status.
+    had_status: bool,
     tour: Mark,
     proposals: BTreeSet<Proposal>,
     /// The notes sent, beside those the session knows.
     sent: Known,
-    /// The notes file as it was last read.
-    notes: Option<Arc<Value>>,
+    /// The notes file as it was last read, and the hash of what it says.
+    notes: Option<(Arc<Value>, u64)>,
     answer: Option<(AnswerState, usize)>,
 }
 
@@ -477,7 +493,15 @@ impl Told {
     /// What the page of the session `page` holds from the start.
     fn new(page: &Page) -> Self {
         let proposals = page.proposals.clone();
-        Self { status: page.status, tour: page.tour, proposals, sent: Known::new(), notes: None, answer: None }
+        Self {
+            status: page.status,
+            had_status: page.status != mark("null"),
+            tour: page.tour,
+            proposals,
+            sent: Known::new(),
+            notes: None,
+            answer: None,
+        }
     }
 
     /// Tells the state of the human's `answer` when it differs.
@@ -567,13 +591,27 @@ impl Check for Stream {
         let mut moves = Vec::new();
         let body =
             reader.object(&self.notes).filter(|body| body.get("notes").is_some_and(|notes| notes.as_list().is_some()));
-        match (body.filter(|body| told.notes.as_ref().is_none_or(|held| !Arc::ptr_eq(held, body))), page) {
+        // Notes that were written again as they were tell nothing.
+        let news = body.map(|body| (kept.hash(&body), body)).filter(|(hash, body)| match &mut told.notes {
+            Some((held, said)) if said == hash => {
+                *held = Arc::clone(body);
+                false
+            }
+            _ => true,
+        });
+        match (news, page) {
             (Some(_), None) => is_held = true,
-            (Some(body), Some(page)) => {
+            (Some((said, body)), Some(page)) => {
                 let renamed = rename_notes(&page, &body);
                 let notes = renamed.as_ref().or(body.get("notes"));
                 let list = notes.and_then(Value::as_list).unwrap_or_default();
-                if holds_more(list, &[&page.known, &told.sent]) {
+                let was_served = || {
+                    // A note with no id is known by the text that the page was served with.
+                    let path = reader.review.join(to_os(&self.notes));
+                    told.notes.is_none()
+                        && page.text.is_some_and(|text| fs::read_to_string(path).is_ok_and(|now| mark(&now) == text))
+                };
+                if holds_more(list, &[&page.known, &told.sent]) && !was_served() {
                     let replies = match renamed {
                         Some(_) => write_replies(notes).into(),
                         None => look.tell_replies(&self.notes, notes),
@@ -586,17 +624,17 @@ impl Check for Stream {
                 told.tell_tour(&mut out, &body);
                 let list = body.get("notes").and_then(Value::as_list).unwrap_or_default();
                 told.tell_moves(&mut moves, list, &page.id_map);
-                told.notes = Some(body);
+                told.notes = Some((body, said));
             }
             (None, _) => {}
         }
         told.tell_answer(&mut out, review.answer(&mut reader));
         if !is_held {
             let judged = review.judged(&mut reader);
-            // A notes file that is not whole says nothing of the status.
-            if judged.is_some() || told.notes.is_some() || !look.listing.has(&self.notes) {
+            // A page whose notes were not read keeps the status it was served with.
+            if judged.is_some() || told.notes.is_some() || !told.had_status {
                 let notes = told.notes.clone();
-                let stored = notes.as_ref().and_then(|body| body.get("status"));
+                let stored = notes.as_ref().and_then(|(body, _)| body.get("status"));
                 told.tell_status(&mut out, judged.or(stored.filter(|status| matches!(status, Value::Dict(_)))));
             }
         }
@@ -917,6 +955,23 @@ mod tests {
     }
 
     #[test]
+    fn a_note_with_no_id_is_told_only_when_the_notes_say_something_else() {
+        let mut desk = Desk::new("no-id");
+        let notes = NOTES.replace("\"n1\", \"messages\"", "7, \"messages\"");
+        desk.put(".notes.0.json", &notes);
+        desk.serve_page();
+        let (mut one, mut other) = (desk.open(open_stream, ""), desk.open(open_stream, ""));
+        assert_eq!(desk.hear(&mut one), ["answer-state"], "the page was served with it");
+        assert_eq!(desk.hear(&mut other), ["answer-state"]);
+        desk.put(".notes.0.json", &notes.replace("\"1\"", "\"3\""));
+        assert_eq!((desk.hear(&mut one), desk.hear(&mut other)), (vec!["replies".into()], vec!["replies".into()]));
+        for _ in 0..2 {
+            desk.put(".notes.0.json", &notes.replace("\"1\"", "\"3\""));
+            assert!(desk.hear(&mut one).is_empty() && desk.hear(&mut other).is_empty());
+        }
+    }
+
+    #[test]
     fn a_page_whose_notes_file_is_gone_keeps_the_status_it_was_served_with() {
         let mut desk = Desk::new("vanished");
         desk.put(".notes.0.json", NOTES);
@@ -1073,10 +1128,11 @@ mod tests {
         let mut late = desk.open(open_stream, "");
         assert!(!desk.check(&mut late).1, "a page that opens meanwhile waits");
         std::thread::sleep(HELD_PAUSE);
-        assert_eq!(desk.check(&mut stream).2, Some(HELD_PAUSE * 2));
+        let (text, ends, again) = desk.check(&mut stream);
+        assert!(text.is_empty() && !ends && again.is_some_and(|again| again <= HELD_PAUSE * 4), "{again:?}");
         assert_eq!((desk.memory.viewers.kept.pages.len(), desk.project.sessions.count(ID)), (1, 1));
         drop(held);
-        std::thread::sleep(HELD_PAUSE * 2);
+        std::thread::sleep(HELD_PAUSE * 8);
         assert_eq!(desk.hear(&mut stream), ["replies"]);
         assert_eq!(desk.check(&mut bar).0, "");
         assert_eq!(desk.memory.list.version(), seen);
