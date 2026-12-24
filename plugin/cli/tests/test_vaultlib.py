@@ -458,6 +458,29 @@ class ResolvableNamesMapTests(unittest.TestCase):
         self.assertNotIn("notes", mapping)
         self.assertNotIn("scratch", mapping)
 
+    def test_a_copy_of_the_vault_in_a_dot_directory_is_never_entered(self):
+        """Adversarial where: an agent's worktree under `.claude/` holds every
+        document a second time, so each link has two targets and each walk
+        reads both copies; a filter on the results still pays for the walk."""
+        for folder in (".claude/worktrees/one/", "compass-cli/.claude/", "tmp/copy/", ""):
+            self._write(folder + "specs/SPEC-002-tile.md")
+            self._write(folder + "specs/tile.png", "picture")
+        self._write("specs/tmp/SPEC-003-kept.md")
+        entered, walk = [], os.walk
+
+        def record(*args, **kwargs):
+            for step in walk(*args, **kwargs):
+                entered.append(Path(step[0]).relative_to(self.tmp).as_posix())
+                yield step
+
+        with mock.patch.object(vaultlib.os, "walk", record):
+            files = vaultlib.all_markdown_files(self.tmp)
+            names = vaultlib.attachment_names(self.tmp)
+        self.assertEqual([path.relative_to(self.tmp).as_posix() for path in files],
+                         ["specs/SPEC-002-tile.md", "specs/tmp/SPEC-003-kept.md"])
+        self.assertEqual(names, {"specs/tile.png", "tile.png"})
+        self.assertEqual([folder for folder in entered if folder.startswith("tmp") or ".claude" in folder], [])
+
 
 class WriteTextLfTests(unittest.TestCase):
     def test_no_carriage_return_in_output(self):
