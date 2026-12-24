@@ -111,10 +111,14 @@ pub fn refuse_reading(request: &Request) -> Result<(), Fault> {
     if request.read_only { refuse(409, "This page is for reading; there is nothing to answer.") } else { Ok(()) }
 }
 
+/// How often a decision looks at the folder when each look had to wait for a file.
+const LOOKS: u32 = 5;
+
 /// Runs `act`, which gives the body of the answer, on a reading of the review
 /// folder made under the answer lock of the review of the request file `name`,
 /// once it is seen that the review is not over. With `is_deciding` that is seen,
-/// and all of `act` decided, from files that could be read.
+/// and all of `act` decided, from files that could be read; `act` runs again when
+/// it was refused after a wait for one.
 pub fn answer_review(
     files: &mut Project,
     name: &str,
@@ -122,18 +126,30 @@ pub fn answer_review(
     act: &mut dyn FnMut(&mut Reader<'_>) -> Result<String, Fault>,
 ) -> Result<String, Fault> {
     let _turn = take_turn(&files.review_folder().join(beside(name, ".answer")))?;
-    let listing = files.list_folder();
-    let mut reader = files.read(&listing);
-    reader.is_deciding = is_deciding;
-    let done = refuse_ended(&mut reader, name).and_then(|()| act(&mut reader));
-    // A refusal that a file which could not be read may have led to says that.
-    if done.is_err() { refuse_unread(&reader).and(done) } else { done }
+    let mut left = LOOKS;
+    loop {
+        let listing = files.list_folder();
+        let mut reader = files.read(&listing);
+        if is_deciding {
+            reader.decide();
+        }
+        let done = refuse_ended(&mut reader, name).and_then(|()| act(&mut reader));
+        left -= 1;
+        if done.is_ok() || reader.waited.is_none() {
+            return done;
+        }
+        // The refusal may come of a file that could not be read, or of a listing
+        // made before the wait for it.
+        if reader.unread.is_some() || left == 0 {
+            return refuse_unread(&reader).and(done);
+        }
+    }
 }
 
-/// Refuses a decision for which a file of the review could not be read; it goes
-/// before each write.
+/// Refuses a decision for which a file of the review could not be read, or was
+/// waited for since the folder was listed; it goes before each write.
 pub fn refuse_unread(reader: &Reader<'_>) -> Result<(), Fault> {
-    match &reader.unread {
+    match reader.unread.as_ref().or(reader.waited.as_ref()) {
         Some(why) => refuse(409, &format!("A file of this review cannot be read now. Try again. ({why})")),
         None => Ok(()),
     }
@@ -504,10 +520,13 @@ impl<'a> Names<'a> {
     fn claim(&mut self, notes: &[Value], sent: &[Value]) {
         let (held, given) = (index(notes), index(sent));
         let mut used: HashSet<&str> = self.kept.values().map(String::as_str).collect();
-        // The id of the first note of the file that is `note` by `is_one`.
+        // The id of the first note of the file that is `note` by `is_one`. Of notes
+        // with one id only the last counts, the one that a merge changes.
         let find = |note: &Value, used: &HashSet<&str>, is_one: fn(&Value, &Value) -> bool| {
-            let mut free = notes.iter().filter(|have| id_of(have).is_some_and(|id| !used.contains(id)));
-            free.find(|have| is_one(have, note)).and_then(id_of)
+            let named = notes.iter().enumerate().filter_map(|(at, have)| Some((id_of(have)?, at, have)));
+            let mut free =
+                named.filter(|(id, at, _)| !id.is_empty() && held.get(*id) == Some(at) && !used.contains(id));
+            free.find(|(_, _, have)| is_one(have, note)).map(|(id, ..)| id)
         };
         let keeps = |id: &str, note: &Value| {
             !used.contains(id)
@@ -530,10 +549,19 @@ impl<'a> Names<'a> {
             }
             let found = find(note, &used, share_words).or_else(|| find(note, &used, is_same_empty_mark));
             let file_id = found.map(str::to_string).unwrap_or_else(|| {
-                let taken = self.kept.values().chain(self.added.iter().map(|(_, file_id)| file_id));
-                let ids = held.keys().chain(given.keys()).chain(taken);
-                let numbers = ids.filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
-                format!("n{}", numbers.max().unwrap_or(0).saturating_add(1))
+                let named = self.added.iter().map(|(_, file_id)| file_id);
+                let taken: HashSet<&String> =
+                    held.keys().chain(given.keys()).chain(self.kept.values()).chain(named).collect();
+                let numbers = taken.iter().filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
+                let mut number = numbers.max().unwrap_or(0);
+                loop {
+                    // Past the last number the free ones come.
+                    number = number.wrapping_add(1);
+                    let id = format!("n{number}");
+                    if !taken.contains(&id) {
+                        break id;
+                    }
+                }
             });
             used.extend(found);
             self.added.push((id.to_string(), file_id));
@@ -768,9 +796,9 @@ fn quote(text: &str) -> String {
 /// `<prefix><n>.json`, with its number as the member `key`.
 fn write_next(reader: &Reader<'_>, prefix: &str, body: &mut Members, key: &str) -> Result<(), Fault> {
     let last = reader.listing.numbered(prefix).pop();
-    let mut number = last.and_then(|((_, digits), _)| digits.parse().ok()).unwrap_or(0_u64);
+    let mut number = last.map_or(0, |((_, digits), _)| digits.parse().unwrap_or(u64::MAX));
     loop {
-        number += 1;
+        number = number.checked_add(1).ok_or_else(|| Fault::refused(format!("no number follows the last {prefix}")))?;
         set(body, key, as_number(number));
         let text = write_members(body)?;
         match write_new(&reader.review.join(format!("{prefix}{number}.json")), &text) {
@@ -1239,6 +1267,19 @@ mod tests {
         // Nor does one keep an id that another is stored under.
         Names::keep(&mut page, vec![pair("n9", "n3")]);
         assert_eq!(list_added(&page, &held, &[make_note("n3", 3)]), [pair("n3", "n4")]);
+    }
+
+    #[test]
+    fn a_note_never_goes_to_one_that_the_file_holds_under_an_id_in_use() {
+        let page = Page::new(None, None);
+        // A merge changes the last note of an id, so the first is not found.
+        let held = [make_note("n1", 1), make_note("n2", 5), make_note("n2", 6)];
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 5)]), [pair("n1", "n3")]);
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 6)]), [pair("n1", "n2")]);
+        let held = [make_note("n1", 1), make_note("n18446744073709551615", 2)];
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 5)]), [pair("n1", "n0")]);
+        let held = [make_note("n1", 1), make_note("n0", 3), make_note("n18446744073709551615", 2)];
+        assert_eq!(list_added(&page, &held, &[make_note("n1", 5)]), [pair("n1", "n2")]);
     }
 
     #[test]

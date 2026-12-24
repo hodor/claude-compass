@@ -517,6 +517,7 @@ impl Project {
             is_whole: true,
             is_deciding: false,
             unread: None,
+            waited: None,
         }
     }
 
@@ -797,9 +798,12 @@ pub struct Reader<'a> {
     is_whole: bool,
     /// Whether what is read is for a decision: a file that is held, or a notes
     /// file that is not whole, is then read again for a second.
-    pub is_deciding: bool,
+    is_deciding: bool,
     /// Why a file could not be read for the decision, None while each could.
     pub unread: Option<String>,
+    /// Why a file was read again for the decision. The folder may hold other files
+    /// by then than the listing says.
+    pub waited: Option<String>,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -835,6 +839,9 @@ impl<'a> Reader<'a> {
                 Err(error) if is_held(error) => "is held open by another process",
                 _ => return found,
             };
+            if self.is_deciding {
+                self.waited.get_or_insert_with(|| format!("{name} {why}"));
+            }
             left -= 1;
             if left == 0 {
                 if self.is_deciding {
@@ -844,6 +851,13 @@ impl<'a> Reader<'a> {
             }
             fault::rest(REST);
         }
+    }
+
+    /// Reads for a decision from here on. The newer requests are looked for again:
+    /// one that was held is not in the index.
+    pub fn decide(&mut self) {
+        self.is_deciding = true;
+        self.later = None;
     }
 
     /// The request in the file `name`, None for one that is not there or is not a

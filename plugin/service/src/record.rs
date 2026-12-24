@@ -120,7 +120,7 @@ pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
     answer_review(files, &name, false, &mut |reader| {
         let record = find_record(reader, &request, position)?;
         let _saving = Saving::take(&record)?;
-        reader.is_deciding = true;
+        reader.decide();
         if reader.compass_works(&name) {
             return refuse(409, "Compass is working on your send");
         }
