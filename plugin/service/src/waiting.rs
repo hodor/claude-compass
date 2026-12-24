@@ -16,6 +16,7 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,14 +46,14 @@ fn now_seconds() -> f64 {
 }
 
 /// The time and size of a file or folder.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 pub struct Meta {
     mtime_ns: i128,
     size: u64,
 }
 
 impl Meta {
-    fn of(metadata: &fs::Metadata) -> Self {
+    pub fn of(metadata: &fs::Metadata) -> Self {
         let mtime_ns = metadata.modified().map_or(0, |at| match at.duration_since(UNIX_EPOCH) {
             Ok(after) => after.as_nanos() as i128,
             Err(before) => -(before.duration().as_nanos() as i128),
@@ -98,6 +99,33 @@ fn fold(name: &str) -> Cow<'_, str> {
     Cow::Owned(name.chars().map(upper).collect())
 }
 
+/// What stands for `item`.
+fn hash_of(item: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    item.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether the file `name` is a lock, or is still being written.
+fn is_draft(name: &str) -> bool {
+    name.ends_with(".tmp") || name.ends_with(".lock")
+}
+
+/// The key of the review that the file `name` is of, None for a file of none.
+pub fn find_key(name: &str) -> Option<u64> {
+    name.split_once('.').filter(|(id, _)| !is_draft(name) && is_filed(id)).map(|(id, _)| hash_of(&*fold(id)))
+}
+
+/// The files of one review in a listing.
+pub struct Filed<'a> {
+    /// The key of the review.
+    pub key: u64,
+    /// Stands for the names, times and sizes of its files.
+    pub print: u64,
+    /// The name of its request file.
+    pub request: Option<&'a str>,
+}
+
 pub struct Entry {
     fold: String,
     pub name: String,
@@ -135,6 +163,31 @@ impl Listing {
     /// The names of the request files.
     pub fn requests(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.0.iter().map(|entry| entry.name.as_str()).filter(|name| name.ends_with(REQUEST))
+    }
+
+    /// The files of each review, in the order of the listing.
+    pub fn reviews(&self) -> Vec<Filed<'_>> {
+        let mut found: Vec<Filed> = Vec::new();
+        let mut last = "";
+        for Entry { fold, name, meta } in &self.0 {
+            let Some((id, _)) = fold.split_once('.') else {
+                continue;
+            };
+            if is_draft(name) {
+                continue;
+            }
+            if found.is_empty() || id != last {
+                found.push(Filed { key: hash_of(id), print: 0, request: None });
+                last = id;
+            }
+            if let Some(filed) = found.last_mut() {
+                filed.print = hash_of((filed.print, name, meta));
+                if meta.is_some() && name.strip_suffix(REQUEST).is_some_and(is_filed) {
+                    filed.request = Some(name);
+                }
+            }
+        }
+        found
     }
 
     /// The entries from the first whose folded name is `fold` or after it.
@@ -347,16 +400,15 @@ pub struct Waiting {
     pub sent: i128,
 }
 
-/// The reviews that wait on the human, and what changes them.
-pub struct WaitingReviews {
-    /// Newest request first.
-    pub reviews: Vec<Waiting>,
+/// Whether one review waits on the human, and what changes that beside the
+/// files of the review folder.
+pub struct Judged {
+    /// The review, None when it does not wait.
+    pub waiting: Option<Waiting>,
     /// The pages whose questions were looked for.
     pub pages: Files,
-    /// When time alone takes a review off the list, in seconds since the epoch.
-    pub until: f64,
-    /// Whether every request file could be read.
-    pub is_whole: bool,
+    /// When time alone takes the review off the list, in seconds since the epoch.
+    pub ends: Option<f64>,
 }
 
 /// One review as the main page lists it.
@@ -517,42 +569,14 @@ impl Project {
         }
     }
 
-    /// The reviews that wait on the human. With `by_name`, only those whose id
-    /// is the name of their request file, the way `ReviewIndex` files them.
-    pub fn read_waiting(&mut self, by_name: bool) -> WaitingReviews {
+    /// The reviews that wait on the human, newest request first.
+    pub fn read_waiting(&mut self) -> Vec<Waiting> {
         let listing = self.list_folder();
         let mut reader = self.read(&listing);
-        let (mut reviews, mut pages, mut until) = (Vec::new(), Files::new(), f64::INFINITY);
-        for Entry { name, meta, .. } in &listing.0 {
-            // `list_waiting_reviews` passes over a review whose `.closed` it lists.
-            let (Some(stem), Some(meta)) = (name.strip_suffix(REQUEST), meta) else {
-                continue;
-            };
-            if listing.lists_or_has(&beside(name, ".closed")) {
-                continue;
-            }
-            let Some(request) = reader.request(name) else {
-                continue;
-            };
-            let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
-                continue;
-            };
-            if by_name && (id != stem || !is_filed(stem)) {
-                continue;
-            }
-            reader.opened = Some(Files::new());
-            let waits = reader.is_waiting(name, &request);
-            pages.extend(reader.take_opened().into_iter().filter(|(path, _)| path.parent() != Some(reader.review)));
-            reader.opened = None;
-            if waits {
-                until = reader.find_end(name, &request).map_or(until, |end| end.min(until));
-                reviews.push(Waiting { sent: meta.mtime_ns, id: id.into(), title: read_title(&request, id) });
-            }
-        }
-        sort_waiting(&mut reviews);
-        let is_whole = reader.is_whole;
+        let mut found: Vec<Waiting> = listing.requests().filter_map(|name| reader.judge(name).waiting).collect();
+        sort_waiting(&mut found);
         reader.forget_removed();
-        WaitingReviews { reviews, pages, until, is_whole }
+        found
     }
 
     /// The review folder.
@@ -661,7 +685,7 @@ impl Project {
 
     /// The waiting list as JSON: `[{"id", "title"}]`.
     pub fn format_waiting(&mut self) -> String {
-        format_list(&self.read_waiting(false).reviews, |out, Waiting { id, title, .. }| {
+        format_list(&self.read_waiting(), |out, Waiting { id, title, .. }| {
             out.push_str("{\"id\":");
             pyvalue::write_string(out, id);
             out.push_str(",\"title\":");
@@ -780,7 +804,7 @@ pub struct Reader<'a> {
     /// The sessions that own the reviews, with their last turns.
     pub turns: Turns,
     /// Whether every request file asked for could be read.
-    is_whole: bool,
+    pub is_whole: bool,
 }
 
 /// The newest stamps of the requests that list one document.
@@ -836,7 +860,8 @@ impl<'a> Reader<'a> {
         Some(value)
     }
 
-    fn forget_removed(&mut self) {
+    /// Drops what was read from the files that are gone.
+    pub fn forget_removed(&mut self) {
         let listing = self.listing;
         self.cache.requests.retain(|name, _| listing.has(name));
         self.cache.objects.retain(|name, _| listing.has(name));
@@ -1202,6 +1227,32 @@ impl<'a> Reader<'a> {
 
     // The question itself.
 
+    /// Whether the review of the request file `name` waits on the human, as
+    /// `list_waiting_reviews` judges it: it passes over a review whose `.closed`
+    /// is listed.
+    pub fn judge(&mut self, name: &str) -> Judged {
+        let mut judged = Judged { waiting: None, pages: Files::new(), ends: None };
+        let Some(meta) = self.listing.get(name).filter(|_| !self.listing.lists_or_has(&beside(name, ".closed"))) else {
+            return judged;
+        };
+        let Some(request) = self.request(name) else {
+            return judged;
+        };
+        let Some(id) = request.id.as_ref().and_then(Value::as_str) else {
+            return judged;
+        };
+        self.opened = Some(Files::new());
+        let waits = self.is_waiting(name, &request);
+        let opened = self.opened.take().unwrap_or_default();
+        judged.pages.extend(opened.into_iter().filter(|(path, _)| path.parent() != Some(self.review)));
+        if waits {
+            judged.ends = self.find_end(name, &request);
+            let title = read_title(&request, id);
+            judged.waiting = Some(Waiting { sent: meta.mtime_ns, id: id.into(), title });
+        }
+        judged
+    }
+
     /// Whether `list_waiting_reviews` lists the review, which has no closed
     /// marker.
     fn is_waiting(&mut self, name: &str, request: &Request) -> bool {
@@ -1315,9 +1366,7 @@ pub mod tests {
         let request_name = format!("tmp/review/{ID}.request.json");
         let notes_name = format!("tmp/review/{ID}.notes.0.json");
         let mut project = Project::open(&vault);
-        let titles = |project: &mut Project| {
-            project.read_waiting(false).reviews.into_iter().map(|w| w.title).collect::<Vec<_>>()
-        };
+        let titles = |project: &mut Project| project.read_waiting().into_iter().map(|w| w.title).collect::<Vec<_>>();
         assert!(titles(&mut project).is_empty());
 
         write(&vault, "specs/a.html", PAGE);
@@ -1361,14 +1410,17 @@ pub mod tests {
         let name = format!("tmp/review/{ID}.request.json");
         write(&vault, &name, &request("Seeds"));
         let mut project = Project::open(&vault);
-        assert!(project.read_waiting(true).is_whole);
+        let mut read = || {
+            let listing = project.list_folder();
+            let mut reader = project.read(&listing);
+            (reader.judge(&format!("{ID}.request.json")).waiting.unwrap().title, reader.is_whole)
+        };
+        assert!(read().1);
         write(&vault, &name, &request("Seeds, all of them"));
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(vault.join(&name)).unwrap();
-        let found = project.read_waiting(true);
-        assert_eq!((found.reviews[0].title.as_str(), found.is_whole), ("Seeds", false));
+        assert_eq!(read(), ("Seeds".to_string(), false));
         drop(held);
-        let found = project.read_waiting(true);
-        assert_eq!((found.reviews[0].title.as_str(), found.is_whole), ("Seeds, all of them", true));
+        assert_eq!(read(), ("Seeds, all of them".to_string(), true));
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 }
