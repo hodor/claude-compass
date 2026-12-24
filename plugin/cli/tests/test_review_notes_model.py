@@ -137,6 +137,8 @@ class ModelPage:
         self.saved_at, self.heard, self.posted = {}, {}, []
         self.anchors = {n["id"]: n["anchor"]["card_id"] for n in self.notes}
         self.dismissed = set()
+        # The copies of each note that may be the one stored, the last known one first, each with its rev.
+        self.copies = {n["id"]: [(None, copy.deepcopy(n))] for n in self.notes}
 
     def find(self, note_id):
         return next((n for n in self.notes if n["id"] == note_id), None)
@@ -150,9 +152,26 @@ class ModelPage:
             return message
         message = {**message, "view": self.view}
         if message["type"] == "notes":
-            return {**message, "loaded": self.loaded}
+            return {**message, "loaded": self.loaded, "changed": self.name_changes(message)}
         names = message["notes"] if message["type"] == "send" else [message["note"]]
         return {**message, "loaded": self.loaded, "of": [n for n in self.posted if n["id"] in names]}
+
+    def name_changes(self, message):
+        changed = {}
+        for note in message["notes"]:
+            held = self.copies.setdefault(note["id"], [None])
+            if held[0]:
+                changed[note["id"]] = [k for k in note if k not in ("id", "messages", "removed", "proposal")
+                                       and any(one.get(k) != note[k] for _, one in held)]
+            held.append((message["rev"], copy.deepcopy(note)))
+        return changed
+
+    def confirm(self, rev):
+        self.saved_rev = max(self.saved_rev, rev)
+        for note_id, held in self.copies.items():
+            at = [one and one[0] for one in held]
+            if rev in at:
+                self.copies[note_id] = held[at.index(rev):]
 
     def commit(self, fate="reaches"):
         """Post every note. The save `reaches` the service, is `lost`, comes `twice`,
@@ -167,7 +186,7 @@ class ModelPage:
         for _ in range({"lost": 0, "late": 0, "twice": 2}.get(fate, 1)):
             status = self.walk.deliver(self, message)
             if status == 200 and fate != "unheard":
-                self.saved_rev = max(self.saved_rev, message["rev"])
+                self.confirm(message["rev"])
 
     def is_saved(self):
         return self.saved_rev >= self.rev
@@ -177,13 +196,7 @@ class ModelPage:
             return False
         words = humans(entry["messages"]) + humans(entry.get("removed", []))
         own = humans(note["messages"]) + humans(note.get("removed", []))
-        if not words:
-            return False
-        if own:
-            return not set(own) & set(words)
-        saved_at = self.saved_at.get(note["id"])
-        return (saved_at is None or saved_at > self.saved_rev
-                or any(entry["anchor"].get(k) != note["anchor"].get(k) for k in ("card_id", "quote")))
+        return not set(own) & set(words) and bool(own or not self.copies.get(note["id"], [None])[0])
 
     def receive(self, message):
         if message["type"] == "replies":
@@ -404,7 +417,7 @@ class Walk:
         if self.late:
             page, message = self.late.pop(self.rng.randrange(len(self.late)))
             if self.deliver(page, message) == 200:
-                page.saved_rev = max(page.saved_rev, message["rev"])
+                page.confirm(message["rev"])
 
     def reload(self, page):
         """The page saves and is loaded again; its saves still on the way may come later."""

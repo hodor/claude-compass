@@ -2364,6 +2364,13 @@ function sameJson(a, b) {
   return Object.is(a, b);
 }
 
+// Whether two values of the field `key` of a note are one to the person: an anchor is, whatever
+// slide and spot the page worked out for it.
+function sameValue(key, one, other) {
+  const place = (value) => (key === "anchor" && isPlain(value) ? { ...value, slide_id: null, spot: null } : value);
+  return sameJson(place(one), place(other));
+}
+
 function mergeNotes(fileNotes, pageNotes, bases) {
   const out = Array.isArray(fileNotes) ? fileNotes.slice() : [];
   const at = new Map();
@@ -2380,8 +2387,9 @@ function mergeNotes(fileNotes, pageNotes, bases) {
     const base = bases && bases.get(note.id);
     const changed = {};
     for (const key of Object.keys(note)) {
-      if (!base || !sameJson(note[key], base[key])) changed[key] = note[key];
+      if (!base || !sameValue(key, note[key], base[key])) changed[key] = note[key];
     }
+    if (isPlain(note.anchor) && isPlain(have.anchor) && sameValue("anchor", have.anchor, note.anchor)) changed.anchor = note.anchor;
     const removed = removedOf(have, note);
     const one = {
       ...have,

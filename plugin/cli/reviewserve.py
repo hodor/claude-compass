@@ -64,7 +64,9 @@ Routes (`<i>` is the 0-based position of a listed `.html` document):
                                        written and read back. `view` names the
                                        page load, whose own note ids the file
                                        holds in `page_ids`; `loaded` lists the ids
-                                       it was loaded with, and a draft, a send and
+                                       it was loaded with. `changed` of a save of
+                                       notes maps the id of a note to the fields the
+                                       person changed on the page. A draft, a send and
                                        a move carry in `of` the notes they name as
                                        the page last posted them, for a note no
                                        save of the page stored.
@@ -427,6 +429,7 @@ HOST_SCRIPT = r"""
     }
   }
   function deliver(message) {
+    if (message.type === "saved" && typeof message.rev === "number") confirmCopies(message.rev);
     for (var i = 0; i < listeners.length; i++) listeners[i](message);
   }
   var state = {};
@@ -437,16 +440,55 @@ HOST_SCRIPT = r"""
   }
   var served = typeof state.page === "string" && /^[0-9a-f]{64}$/.test(state.page) ? state.page : "";
   // The name of this load of the page, which each message carries. A message about notes says which
-  // ids the page was loaded with, and one that names notes takes along their copies as last posted,
-  // so the service knows a note the page made though no save of it arrived.
+  // ids the page was loaded with. A save of notes says what the person changed (`nameChanges`), and a
+  // message that names notes takes along their copies as last posted, so the service knows a note the
+  // page made though no save of it arrived.
   var view = typeof state.view === "string" ? state.view : "";
   var loaded = ((state.saved && state.saved.notes) || []).map(function (note) { return note && note.id; });
   var posted = [];
+  // The copies of each note that may be the one stored: first the last one known to be, null while
+  // none is, then those posted since. `NOT_HIS` holds the fields that say nothing of what the person
+  // changed: the messages are merged one by one, and Compass alone proposes a move.
+  var NOT_HIS = ["id", "messages", "removed", "proposal"];
+  var copies = {};
+  ((state.saved && state.saved.notes) || []).forEach(function (note) {
+    if (note && note.id) copies[note.id] = [{ rev: null, note: note }];
+  });
+  // The value of a field as the person sees it. The page works out `slide_id` and `spot` at each save.
+  function valueOf(note, field) {
+    var value = note[field];
+    if (field === "anchor" && value) value = Object.assign({}, value, { slide_id: undefined, spot: undefined });
+    return JSON.stringify(value || null);
+  }
+  // For each posted note that is known to be stored, the names of the fields the person changed since:
+  // those that differ from any copy that may be the one stored.
+  function nameChanges(notes, rev) {
+    var changed = {};
+    notes.forEach(function (note) {
+      var held = copies[note.id] = copies[note.id] || [null];
+      if (held[0]) {
+        changed[note.id] = Object.keys(note).filter(function (field) {
+          return NOT_HIS.indexOf(field) < 0 && held.some(function (copy) {
+            return valueOf(copy.note, field) !== valueOf(note, field);
+          });
+        });
+      }
+      held.push({ rev: rev, note: JSON.parse(JSON.stringify(note)) });
+    });
+    return changed;
+  }
+  function confirmCopies(rev) {
+    Object.keys(copies).forEach(function (id) {
+      var at = copies[id].map(function (copy) { return copy && copy.rev; }).lastIndexOf(rev);
+      if (at > 0) copies[id] = copies[id].slice(at);
+    });
+  }
   function nameNotes(message) {
     if (message.type === "notes") posted = message.notes || [];
     var ids = message.type === "send" ? message.notes || []
       : message.type === "draft" || message.type === "move-accepted" ? [message.note] : null;
-    if (!ids) return message.type === "notes" ? { view: view, loaded: loaded } : { view: view };
+    if (message.type === "notes") return { view: view, loaded: loaded, changed: nameChanges(posted, message.rev) };
+    if (!ids) return { view: view };
     return { view: view, loaded: loaded, of: posted.filter(function (note) { return ids.indexOf(note.id) >= 0; }) };
   }
   var channel = typeof state.channel === "string" ? state.channel : "";
@@ -1968,7 +2010,9 @@ class Handler:
             with page.lock:
                 if page.notes_rev is not None and rev is not None and rev < page.notes_rev:
                     raise Refusal(409, "a newer save of the notes is already written")
-                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view, loaded)
+                changed = message.get("changed") if view and isinstance(message.get("changed"), dict) else {}
+                changed = {k: v for k, v in changed.items() if isinstance(v, list)}
+                reviewlib.save_page_notes(request_path, index, message["notes"], page.base, {}, view, loaded, changed)
                 sent = [n for n in message["notes"] if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]]
                 for note in sent:
                     page.base[note["id"]] = copy.deepcopy(note)
