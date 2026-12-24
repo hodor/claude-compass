@@ -1,16 +1,16 @@
 //! The projects the service serves, each with a port and a secret of its own.
 //! Every read of a project's files runs away from the server loop: each attach
 //! on a thread of its own, and the reading of an attached project by its
-//! worker, one job at a time. Attaches of one project take turns, those that
+//! worker, one job at a time, or by the thread of a post. Attaches of one project take turns, those that
 //! spell its vault alike in the order they arrive, and no attach takes a turn
 //! behind another project. Each thread reports its reads, so the loop tells a folder that does not answer
 //! and goes on without it. No handle on a project's folder is kept.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::mem::ManuallyDrop;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::mem::{self, ManuallyDrop};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -25,11 +25,18 @@ use std::time::{Duration, Instant};
 
 use mio::{Token, Waker};
 
+use crate::assets::Assets;
 use crate::fault::{self, Context, Progress};
+use crate::http::Request;
 use crate::pypath::{Resolver, normcase, plain};
 use crate::pyvalue::{from_os, to_os};
+use crate::routes::{Address, Call, Check, Ground, Hold, News, Route, Served};
+use crate::server::Answer;
+use crate::session::Sessions;
 use crate::timers::Open;
-use crate::waiting::{NoPage, Project};
+use crate::viewers::Viewers;
+use crate::waiting::Project;
+use crate::waitlist::WaitingList;
 use crate::{proof, records};
 
 /// The ports searched from the first one, as `PORT_TRIES` of `reviewserve.py`.
@@ -37,6 +44,11 @@ const PORT_TRIES: u16 = 200;
 /// How long an attach waits for its project's own port, which the closing
 /// connections of a service before it can hold for a moment.
 const HELD_PORT: Duration = Duration::from_secs(2);
+/// The same for a project handed on, whose attach no client waits for. A client
+/// that attaches the project meanwhile waits behind it and then for its own
+/// attach, so the waits of both together stay below the `ATTACH_SECONDS` of
+/// `reviewmachine.py`.
+const HANDED_ON_PORT: Duration = Duration::from_secs(10);
 /// The longest an attach may take to learn that its folder answers.
 const CHECK_LIMIT: Duration = Duration::from_secs(2);
 /// The stack of a thread that reads a project's files.
@@ -46,8 +58,12 @@ const MAX_ATTACHES: usize = 64;
 /// The most given-up attaches whose threads still run that take no place of
 /// `MAX_ATTACHES`.
 const MAX_GIVEN_UP: usize = 64;
-/// The longest a program on a port is given to prove a project's secret.
+/// The longest a program on a port is given to prove a project's secret when the
+/// process recorded for the port has ended, or when a timer asks.
 const PROOF_WAIT: Duration = Duration::from_secs(2);
+/// The same in one attach for the programs whose recorded processes run: a
+/// service can be slow to answer.
+const LIVE_PROOF_WAIT: Duration = Duration::from_secs(6);
 /// The longest one step of that proof blocks, below the limit of a read.
 const PROOF_STEP: Duration = Duration::from_millis(500);
 /// The most bytes read of the answer that carries the proof.
@@ -116,24 +132,32 @@ pub fn is_running(pid: u32) -> bool {
 }
 
 /// Whether the program on `port` of 127.0.0.1 proves that it holds `secret`, as
-/// the answer to `/ping` of a service does. The proof without a nonce, which
-/// never changes, is taken only with `takes_fixed`.
-fn proves_secret(port: u16, secret: &str, takes_fixed: bool) -> bool {
+/// the answer to `/ping` of a service does, within `wait`. With `is_live` the
+/// process recorded for the port runs: the proof without a nonce, which never
+/// changes, is taken, and a connection that is not made is tried again while a
+/// program holds the port.
+fn proves_secret(port: u16, secret: &str, is_live: bool, wait: Duration) -> bool {
     let Ok(nonce) = proof::new_secret().map(|word| word.replace(['-', '_'], "0")) else {
         return false;
     };
-    fault::tick();
+    let deadline = Instant::now() + wait;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, PROOF_STEP) else {
-        return false;
+    let mut stream = loop {
+        fault::tick();
+        match TcpStream::connect_timeout(&address, PROOF_STEP) {
+            Ok(stream) => break stream,
+            Err(_) if is_live && Instant::now() < deadline && open_listener(port).is_err() => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
     };
     let request = format!("GET /ping?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.set_read_timeout(Some(PROOF_STEP)).is_err() || stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
     let mut wanted = vec![proof::ping_proof(secret, &nonce)];
-    wanted.extend(takes_fixed.then(|| proof::fixed_ping_proof(secret)));
-    let deadline = Instant::now() + PROOF_WAIT;
+    wanted.extend(is_live.then(|| proof::fixed_ping_proof(secret)));
     let (mut answer, mut chunk) = (Vec::new(), [0u8; 1024]);
     while answer.len() < PROOF_ANSWER && Instant::now() < deadline {
         fault::tick();
@@ -153,14 +177,31 @@ fn proves_secret(port: u16, secret: &str, takes_fixed: bool) -> bool {
 
 /// Whether the `serve.json` of the project at `vault` names a port that this
 /// service serves nothing on, where a program proves the file's secret: another
-/// live service of the project.
-fn is_taken_by_another(vault: &Path, table: &Table) -> bool {
-    let info = records::read_info(vault);
-    let (Some(port), Some(secret)) = (info.port, info.secret) else {
-        return false;
-    };
-    let ours = table.lock().held().any(|held| held.port == port);
-    !ours && proves_secret(port, &secret, info.pid.is_some_and(is_running))
+/// live service of the project. Those whose recorded processes run are given
+/// `live_wait` together to prove it. The file is read again after each program
+/// that did not, since another service can write it meanwhile. The error is of
+/// a file that could not be read.
+fn is_taken_by_another(vault: &Path, table: &Table, live_wait: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + live_wait;
+    let mut asked = None;
+    loop {
+        let info = records::read_info(vault)?;
+        let (Some(port), Some(secret)) = (info.port, info.secret) else {
+            return Ok(false);
+        };
+        let named = Some((port, secret.clone(), info.pid));
+        let ours = table.lock().held().any(|held| held.port == port);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if ours || named == asked || left.is_zero() {
+            return Ok(false);
+        }
+        // The file of a project this process released names this process.
+        let is_live = info.pid.is_some_and(|pid| pid != std::process::id() && is_running(pid));
+        if proves_secret(port, &secret, is_live, if is_live { left } else { left.min(PROOF_WAIT) }) {
+            return Ok(true);
+        }
+        asked = named;
+    }
 }
 
 /// What the attached project keeps: its port and its secret.
@@ -320,6 +361,8 @@ impl Attacher {
             }
             Ok(Added::Dropped) => Outcome::Refused(503),
             Ok(Added::Taken) => Outcome::Refused(409),
+            // A read or a write of a given-up attach that was cancelled is no fault.
+            Err(_) if progress.abandoned.load(Ordering::Acquire) => Outcome::Refused(503),
             Err(error) => refuse("attach", &folder, &error),
         }
     }
@@ -337,14 +380,21 @@ impl Attacher {
         progress: &Progress,
         caller: Option<&Caller>,
     ) -> Outcome {
-        let info = records::read_info(folder);
+        let read = records::read_info(folder);
         progress.checked.store(true, Ordering::Release);
         if progress.abandoned.load(Ordering::Acquire) {
             return Outcome::Refused(503);
         }
-        if info.port != Some(port) && is_taken_by_another(folder, &self.table) {
-            return Outcome::Taken(key);
-        }
+        let looked = read.and_then(|info| {
+            let taken = info.port != Some(port) && is_taken_by_another(folder, &self.table, LIVE_PROOF_WAIT)?;
+            Ok((info, taken))
+        });
+        let info = match looked {
+            Ok((info, false)) => info,
+            Ok((_, true)) => return Outcome::Taken(key),
+            Err(_) if progress.abandoned.load(Ordering::Acquire) => return Outcome::Refused(503),
+            Err(error) => return refuse("attach", folder, &error),
+        };
         if caller.is_some_and(Caller::is_gone) {
             return Outcome::Refused(503);
         }
@@ -377,11 +427,12 @@ impl Attacher {
         progress: &Arc<Progress>,
         caller: Option<&Caller>,
     ) -> io::Result<Added> {
-        let info = records::read_info(folder);
+        let read = records::read_info(folder);
         progress.checked.store(true, Ordering::Release);
         if progress.abandoned.load(Ordering::Acquire) {
             return Ok(Added::Dropped);
         }
+        let info = read?;
         let name = from_os(folder.as_os_str());
         let kept = records::kept_ports(&self.home);
         let own = info.port.or_else(|| kept.iter().find(|(vault, _)| *vault == name).map(|&(_, port)| port));
@@ -399,17 +450,15 @@ impl Attacher {
             entries.adding.insert(key.clone(), Adding { held, progress: Arc::clone(progress) });
             secret
         };
-        let (port, listener, secret) = self.take_port(own, &others, claim)?;
-        if is_taken_by_another(folder, &self.table) {
+        let wait = if caller.is_none() { HANDED_ON_PORT } else { HELD_PORT };
+        let (port, listener, secret) = self.take_port(own, wait, &others, progress, claim)?;
+        if is_taken_by_another(folder, &self.table, LIVE_PROOF_WAIT)? {
             return Ok(Added::Taken);
         }
         if progress.abandoned.load(Ordering::Acquire) || caller.is_some_and(Caller::is_gone) {
             return Ok(Added::Dropped);
         }
-        if let Err(error) = records::write_info(folder, port, &secret) {
-            // The write of an attach that was given up is cancelled.
-            return if progress.abandoned.load(Ordering::Acquire) { Ok(Added::Dropped) } else { Err(error) };
-        }
+        records::write_info(folder, port, &secret)?;
         // A record that cannot be written costs only the reservation.
         if !progress.abandoned.load(Ordering::Acquire)
             && let Err(error) = records::reserve_port(&self.home, &name, port)
@@ -419,13 +468,16 @@ impl Attacher {
         Ok(Added::Listening(port, secret, listener))
     }
 
-    /// Binds `own`, else the first free port from the first one, those kept for
-    /// `others` tried last. `claim` enters the port in the table in the same
-    /// hold of its lock as the port is bound.
+    /// Binds `own`, which is waited for up to `wait`, else the first free port
+    /// from the first one, those kept for `others` tried last. `claim` enters
+    /// the port in the table in the same hold of its lock as the port is bound.
+    /// An error once the attach of `progress` is given up.
     fn take_port(
         &self,
         own: Option<u16>,
+        wait: Duration,
         others: &HashSet<u16>,
+        progress: &Progress,
         claim: impl Fn(&mut Entries, u16) -> String,
     ) -> io::Result<(u16, TcpListener, String)> {
         let take = |port: u16| {
@@ -439,10 +491,11 @@ impl Attacher {
         };
         let served = |port: u16| self.table.lock().held().any(|held| held.port == port);
         if let Some(port) = own.filter(|&port| !served(port)) {
-            let deadline = Instant::now() + HELD_PORT;
+            let deadline = Instant::now() + wait;
             loop {
                 match take(port) {
                     Ok(taken) => return Ok(taken),
+                    Err(error) if progress.abandoned.load(Ordering::Acquire) => return Err(error),
                     // Another attach may have taken it meanwhile.
                     Err(_) if Instant::now() < deadline && !served(port) => {
                         fault::tick();
@@ -465,10 +518,12 @@ impl Attacher {
     }
 }
 
+/// The refusal of an attach that met `error`. One whose `serve.json` could not
+/// be read, or was written by another process meanwhile, is to be sent again.
 #[track_caller]
 fn refuse(what: &str, folder: &Path, error: &io::Error) -> Outcome {
     fault::report(&format!("{what} of {}: {error}", folder.display()));
-    Outcome::Refused(500)
+    Outcome::Refused(if error.kind() == io::ErrorKind::ResourceBusy { 503 } else { 500 })
 }
 
 /// The folder at `path` as `str(Path(path).resolve())` of Python names it, None
@@ -678,14 +733,155 @@ impl Attaches {
     }
 }
 
+/// What the routes of one project share, on both lanes.
+pub struct Shared {
+    /// The `.compass` folder, resolved.
+    pub vault: PathBuf,
+    pub port: u16,
+    pub secret: String,
+    /// The Compass home.
+    #[allow(dead_code)]
+    pub home: PathBuf,
+    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+    pub assets: Arc<Assets>,
+    pub sessions: Sessions,
+    pub table: Table,
+}
+
+/// What the read lane of a project keeps between its jobs, while its review
+/// folder is watched. A panic loses it, and the next job begins a new one.
+pub struct Memory {
+    /// The review files as they were parsed, each read again once it changed.
+    pub files: Project,
+    #[allow(dead_code)]
+    pub list: WaitingList,
+    #[allow(dead_code)]
+    pub viewers: Viewers,
+    /// The names of the files of the review folder that changed since a job took
+    /// them from here; an empty name says that any file may have.
+    pub changed: Vec<String>,
+}
+
+/// The most names kept of changed files, past which any may have changed.
+const MAX_CHANGED: usize = 64;
+
+/// Adds `name` to the names of changed files, each held once.
+pub fn note_change(changed: &mut Vec<String>, name: String) {
+    if changed.first().is_some_and(String::is_empty) || changed.contains(&name) {
+        return;
+    }
+    if name.is_empty() || changed.len() >= MAX_CHANGED {
+        *changed = vec![String::new()];
+    } else {
+        changed.push(name);
+    }
+}
+
+impl Memory {
+    pub fn new(vault: &Path) -> Self {
+        Self {
+            files: Project::open(vault),
+            list: WaitingList::default(),
+            viewers: Viewers::default(),
+            changed: vec![String::new()],
+        }
+    }
+}
+
+/// The most bytes of a file read at once, and held for one connection.
+const PART: u64 = 256 * 1024;
+
+/// The part of an open file that a connection is being sent.
+pub struct FilePart {
+    path: PathBuf,
+    /// Open until its last byte is read.
+    file: Option<File>,
+    /// The bytes that are still to be read.
+    left: u64,
+    /// The bytes read and not sent.
+    ready: Vec<u8>,
+}
+
+impl FilePart {
+    /// The `count` bytes from byte `first` of `file`, opened from `path`. The
+    /// first of them are read now, and an end of the file before the last one is
+    /// an error.
+    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+    pub fn new(path: PathBuf, mut file: File, first: u64, count: u64) -> io::Result<Self> {
+        fault::tick();
+        file.seek(SeekFrom::Start(first))?;
+        let mut part = Self { path, file: Some(file), left: count, ready: Vec::new() };
+        part.read_next()?;
+        Ok(part)
+    }
+
+    /// How many bytes are still to be sent.
+    pub fn len(&self) -> u64 {
+        self.left + self.ready.len() as u64
+    }
+
+    pub fn is_read(&self) -> bool {
+        self.left == 0
+    }
+
+    pub fn take_ready(&mut self) -> Vec<u8> {
+        mem::take(&mut self.ready)
+    }
+
+    fn read_next(&mut self) -> io::Result<()> {
+        fault::tick();
+        fault::inject::at_part(&self.path);
+        let count = self.left.min(PART);
+        self.ready = Vec::with_capacity(count as usize);
+        let file = self.file.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        if file.take(count).read_to_end(&mut self.ready)? as u64 != count {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= count;
+        if self.left == 0 {
+            self.file = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FilePart {
+    /// Closes the file: on this thread when it does a project's work, else on one
+    /// of its own, since closing a file in a folder that does not answer can wait.
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take()
+            && !fault::is_followed()
+        {
+            let _ = thread::Builder::new().name("close".into()).stack_size(STACK).spawn(move || drop(file));
+        }
+    }
+}
+
+/// A request that a route is to answer for the connection of `token`.
+pub struct Asked {
+    pub token: Token,
+    pub route: &'static Route,
+    pub address: Address,
+    pub request: Request,
+}
+
 /// What the worker of a project is asked to do.
 pub enum Job {
     /// Reads which reviews are open. With `timer`, a timer of the project is
     /// due, and `serve.json` is looked at first for another live service.
-    Reading { timer: bool },
-    /// Takes the page request of `token` for the review `id`: its event stream
-    /// with the place of its document, else its live request.
-    Page { token: Token, id: String, position: Option<String> },
+    Reading {
+        timer: bool,
+    },
+    Route(Box<Asked>),
+    /// Reads the next bytes of the file that the connection of `token` is sent.
+    Part {
+        token: Token,
+        part: FilePart,
+    },
+    /// Runs the check of each held connection.
+    Check(Vec<(Token, Box<dyn Check>)>),
+    /// The client of a held connection has left.
+    Leave(Box<dyn Check>),
 }
 
 /// What a job found.
@@ -693,34 +889,60 @@ pub enum Done {
     Reading(Open),
     /// Another live service has the project.
     Taken,
-    /// The review folder to watch and the folder of the page's document, or
-    /// the status to refuse with.
-    Page {
-        found: Result<(PathBuf, Option<PathBuf>), u16>,
-        is_stream: bool,
+    Answer(Answer),
+    File(Answer, FilePart),
+    /// The connection is to be held, with the review folder to watch.
+    Hold {
+        hold: Hold,
+        review: PathBuf,
     },
+    /// The part with its next bytes, None when they could not be read.
+    Part(Option<FilePart>),
+    /// The check of each connection with what it found, None for one that
+    /// panicked.
+    Checked(Vec<(Token, Option<Checked>)>),
+    Left,
 }
 
-/// A job's answer: the port of its project, its number, and what it found,
-/// None when it panicked.
-pub type Reply = (u16, u64, Option<Done>);
+pub type Checked = (Box<dyn Check>, News);
 
-/// The job that runs.
-struct Running {
+/// The end of a job of the read lane or of a post.
+pub struct Reply {
+    pub port: u16,
+    /// Its number.
+    pub serial: u64,
+    /// What it found, None when it panicked.
+    pub done: Option<Done>,
+    /// What the read lane keeps. A post brings none.
+    pub memory: Option<Box<Memory>>,
+    /// Whether the held connections of the project are to be checked.
+    pub wakes: bool,
+}
+
+pub fn next_serial() -> u64 {
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The job that runs, or one that could not be started or has panicked.
+pub struct Running {
     serial: u64,
     progress: Arc<Progress>,
     /// The connection that waits for the job, if one still does.
-    token: Option<Token>,
-    is_page: bool,
+    pub token: Option<Token>,
+    /// The held connections whose checks the job runs.
+    pub checked: Vec<Token>,
+    pub is_reading: bool,
 }
 
 /// What the worker of a project needs to run a job.
 pub struct Start<'a> {
-    pub vault: &'a Path,
+    pub project: &'a Arc<Shared>,
     /// The review folder, when it is held watched.
     pub review: Option<&'a PathBuf>,
-    pub port: u16,
-    pub table: &'a Table,
+    pub memory: &'a mut Option<Box<Memory>>,
+    /// The files that changed since the last job.
+    pub changed: &'a mut Vec<String>,
     pub replies: &'a Sender<Reply>,
     pub waker: &'a Arc<Waker>,
 }
@@ -741,7 +963,7 @@ impl Worker {
         if let Job::Reading { timer } = job
             && let Some(held) = self.queue.iter_mut().find_map(|held| match held {
                 Job::Reading { timer } => Some(timer),
-                Job::Page { .. } => None,
+                _ => None,
             })
         {
             *held |= timer;
@@ -750,51 +972,82 @@ impl Worker {
         self.queue.push_back(job);
     }
 
-    /// Starts the next job when none runs. The error is the connection that
-    /// waited for a job that could not be started.
-    pub fn start_next(&mut self, start: &Start<'_>) -> Result<(), Option<Token>> {
-        static SERIAL: AtomicU64 = AtomicU64::new(1);
+    /// Takes the checks that wait in the queue.
+    pub fn take_checks(&mut self) -> Vec<(Token, Box<dyn Check>)> {
+        let mut taken = Vec::new();
+        self.queue.retain_mut(|job| match job {
+            Job::Check(checks) => {
+                taken.append(checks);
+                false
+            }
+            _ => true,
+        });
+        taken
+    }
+
+    /// Whether checks wait in the queue.
+    pub fn has_checks(&self) -> bool {
+        self.queue.iter().any(|job| matches!(job, Job::Check(_)))
+    }
+
+    /// Starts the next job when none runs. The error is a job that could not be
+    /// started.
+    pub fn start_next(&mut self, start: Start<'_>) -> Result<(), Running> {
         if self.running.is_some() {
             return Ok(());
         }
         let Some(job) = self.queue.pop_front() else {
             return Ok(());
         };
-        let (token, is_page) = match &job {
-            Job::Reading { .. } => (None, false),
-            Job::Page { token, .. } => (Some(*token), true),
+        let token = match &job {
+            Job::Route(asked) => Some(asked.token),
+            Job::Part { token, .. } => Some(*token),
+            _ => None,
         };
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let progress = Arc::new(Progress::default());
-        let (vault, review, port) = (start.vault.to_path_buf(), start.review.cloned(), start.port);
-        let (table, replies, waker) = (start.table.clone(), start.replies.clone(), Arc::clone(start.waker));
-        let held = Arc::clone(&progress);
+        let checked = match &job {
+            Job::Check(checks) => checks.iter().map(|(token, _)| *token).collect(),
+            _ => Vec::new(),
+        };
+        let is_reading = matches!(job, Job::Reading { .. });
+        let (serial, progress) = (next_serial(), Arc::new(Progress::default()));
+        let running = Running { serial, progress: Arc::clone(&progress), token, checked, is_reading };
+        let desk = Desk {
+            project: Arc::clone(start.project),
+            review: start.review.cloned(),
+            memory: start.memory.take(),
+            changed: mem::take(start.changed),
+        };
+        let (replies, waker) = (start.replies.clone(), Arc::clone(start.waker));
         let spawned = thread::Builder::new().name("project".into()).stack_size(STACK).spawn(move || {
-            fault::follow(held);
-            let done = fault::guard(Context::Project(vault.clone()), || do_job(job, &vault, review, &table));
-            let _ = replies.send((port, serial, done));
+            fault::follow(progress);
+            let port = desk.project.port;
+            let context = Context::Project(desk.project.vault.clone());
+            let (done, memory, wakes) = match fault::guard(context, || desk.work(job)) {
+                Some((done, memory, wakes)) => (Some(done), memory, wakes),
+                None => (None, None, false),
+            };
+            let _ = replies.send(Reply { port, serial, done, memory, wakes });
             let _ = waker.wake();
         });
         match spawned {
             Ok(_) => {
-                self.running = Some(Running { serial, progress, token, is_page });
+                self.running = Some(running);
                 Ok(())
             }
             Err(error) => {
                 fault::report(&format!("worker: {error}"));
-                Err(token)
+                Err(running)
             }
         }
     }
 
-    /// Takes the end of job `serial`: the connection that still waits for it,
-    /// and whether it was a page's. None for a job that does not run here.
-    pub fn finish(&mut self, serial: u64) -> Option<(Option<Token>, bool)> {
+    /// Takes the end of job `serial`; None for a job that does not run here.
+    pub fn finish(&mut self, serial: u64) -> Option<Running> {
         if self.running.as_ref()?.serial != serial {
             return None;
         }
         self.unreachable = false;
-        self.running.take().map(|running| (running.token, running.is_page))
+        self.running.take()
     }
 
     /// How long until the running job's read is over its limit, zero once it
@@ -804,47 +1057,116 @@ impl Worker {
         Some(running.progress.time_left())
     }
 
-    /// Takes the connections that wait for a page, whose requests are dropped.
+    /// Takes the connections that wait for an answer, whose requests are
+    /// dropped.
     pub fn take_waiting(&mut self) -> Vec<Token> {
         let mut tokens: Vec<Token> = self.running.iter_mut().filter_map(|running| running.token.take()).collect();
         self.queue.retain(|job| match job {
-            Job::Page { token, .. } => {
+            Job::Route(asked) => {
+                tokens.push(asked.token);
+                false
+            }
+            Job::Part { token, .. } => {
                 tokens.push(*token);
                 false
             }
-            Job::Reading { .. } => true,
+            _ => true,
         });
         tokens
     }
 }
 
-/// Does `job` for the project at `vault`, whose review folder is `review` when
-/// it is held watched.
-fn do_job(job: Job, vault: &Path, review: Option<PathBuf>, table: &Table) -> Done {
-    match job {
-        Job::Reading { timer: true } if is_taken_by_another(vault, table) => Done::Taken,
-        Job::Reading { .. } => {
-            let (reviews, last_aged) = Project::open(vault).list_open();
-            Done::Reading(Open::of(&reviews, last_aged))
+/// What a job of the read lane is done with.
+struct Desk {
+    project: Arc<Shared>,
+    review: Option<PathBuf>,
+    memory: Option<Box<Memory>>,
+    changed: Vec<String>,
+}
+
+impl Desk {
+    fn work(mut self, job: Job) -> (Done, Option<Box<Memory>>, bool) {
+        let vault = self.project.vault.clone();
+        if !self.changed.is_empty() {
+            self.project.sessions.take_changes(&vault.join("tmp").join("review"), &self.changed);
         }
-        Job::Page { id, position, .. } => {
-            fault::inject::at_page(&id, table);
-            let is_stream = position.is_some();
-            let folder = match position {
-                None => Ok(None),
-                Some(position) => Project::open(vault).open_page(&id, &position).map_err(|refused| match refused {
-                    NoPage::Over => 410,
-                    NoPage::NotANumber => 400,
-                    NoPage::Unknown | NoPage::NotListed => 404,
-                }),
-            };
-            let found = folder.map(|folder| {
-                let review = review.unwrap_or_else(|| Resolver::default().real(&vault.join("tmp").join("review")));
-                (review, folder)
-            });
-            Done::Page { found, is_stream }
+        if let Some(memory) = &mut self.memory {
+            for name in mem::take(&mut self.changed) {
+                note_change(&mut memory.changed, name);
+            }
+            if self.review.is_none() {
+                // With no watch, no change was seen.
+                note_change(&mut memory.changed, String::new());
+            }
+        }
+        match job {
+            Job::Reading { timer } => (self.read_open(timer), self.memory, false),
+            Job::Part { mut part, .. } => (Done::Part(part.read_next().is_ok().then_some(part)), self.memory, false),
+            Job::Route(asked) => {
+                let mut memory = self.memory.unwrap_or_else(|| Box::new(Memory::new(&vault)));
+                let (done, wakes) = run_route(*asked, &self.project, &mut memory, self.review);
+                (done, Some(memory), wakes)
+            }
+            Job::Check(checks) => {
+                let mut memory = self.memory.unwrap_or_else(|| Box::new(Memory::new(&vault)));
+                let mut wakes = false;
+                let checked = checks.into_iter().map(|(token, mut check)| {
+                    let context = Context::Project(vault.clone());
+                    let found = fault::guard(context, || {
+                        let mut ground = Ground { project: &self.project, memory: &mut memory, wakes: false };
+                        let news = check.check(&mut ground);
+                        wakes |= ground.wakes;
+                        (check, news)
+                    });
+                    if found.is_none() {
+                        // What a panic left half read is not kept.
+                        *memory = Memory::new(&vault);
+                    }
+                    (token, found)
+                });
+                let checked = checked.collect();
+                (Done::Checked(checked), Some(memory), wakes)
+            }
+            Job::Leave(mut check) => {
+                let mut memory = self.memory.unwrap_or_else(|| Box::new(Memory::new(&vault)));
+                let mut ground = Ground { project: &self.project, memory: &mut memory, wakes: false };
+                check.leave(&mut ground);
+                let wakes = ground.wakes;
+                (Done::Left, Some(memory), wakes)
+            }
         }
     }
+
+    fn read_open(&self, timer: bool) -> Done {
+        // A service that is slow to answer, or a file that cannot be read, is
+        // looked at again at the next timer.
+        if timer && matches!(is_taken_by_another(&self.project.vault, &self.project.table, PROOF_WAIT), Ok(true)) {
+            return Done::Taken;
+        }
+        let (reviews, last_aged) = Project::open(&self.project.vault).list_open();
+        // A review whose request cannot be read is among them.
+        self.project.sessions.retain(|id| reviews.iter().any(|(open, _)| open == id));
+        Done::Reading(Open::of(&reviews, last_aged))
+    }
+}
+
+/// Runs the route of `asked`; what it gives, and whether the held connections
+/// are to be checked. `review` is the review folder, when it is held watched.
+pub fn run_route(asked: Asked, project: &Arc<Shared>, memory: &mut Memory, review: Option<PathBuf>) -> (Done, bool) {
+    let Asked { route, address, request, .. } = asked;
+    fault::inject::at_page(&address.id, &project.table);
+    let mut call = Call { ground: Ground { project, memory, wakes: false }, request, address };
+    let given = (route.run)(&mut call);
+    let wakes = call.ground.wakes;
+    let done = match given {
+        Err(answer) | Ok(Served::Answer(answer)) => Done::Answer(answer),
+        Ok(Served::File(answer, part)) => Done::File(answer, part),
+        Ok(Served::Hold(hold)) => {
+            let folder = || Resolver::default().real(&project.vault.join("tmp").join("review"));
+            Done::Hold { hold, review: review.unwrap_or_else(folder) }
+        }
+    };
+    (done, wakes)
 }
 
 /// A socket listening on `port` of 127.0.0.1 that shares it with no other
@@ -915,4 +1237,104 @@ pub fn open_listener(port: u16) -> io::Result<TcpListener> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{Access, Body, Lane, Shape};
+
+    #[test]
+    fn the_names_of_changed_files_are_held_once_and_give_way_to_any() {
+        let mut changed = Vec::new();
+        for name in ["a", "b", "a"] {
+            note_change(&mut changed, name.to_string());
+        }
+        assert_eq!(changed, ["a", "b"]);
+        for number in 0..MAX_CHANGED {
+            note_change(&mut changed, number.to_string());
+        }
+        assert_eq!(changed, [""]);
+        note_change(&mut changed, "c".to_string());
+        assert_eq!(changed, [""]);
+    }
+
+    #[test]
+    fn the_memory_goes_from_job_to_job_until_one_panics() {
+        fn remember(call: &mut Call<'_>) -> Result<Served, Answer> {
+            let seen = call.ground.memory.changed.join(",");
+            call.ground.memory.changed = vec![call.address.rest.clone()];
+            if call.address.rest == "panic" {
+                panic!("asked for");
+            }
+            Ok(Served::Answer(Answer::json(seen)))
+        }
+        const ROW: Route = Route {
+            method: "GET",
+            shape: Shape::Static,
+            access: Access::Anyone,
+            lane: Lane::Read,
+            body: Body::None,
+            run: remember,
+        };
+        let folder = std::env::temp_dir();
+        let project = Arc::new(Shared {
+            vault: folder.clone(),
+            port: 1,
+            secret: String::new(),
+            home: folder.clone(),
+            assets: Arc::new(Assets::new(&folder)),
+            sessions: Sessions::default(),
+            table: Table::default(),
+        });
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+        let (sender, replies) = std::sync::mpsc::channel();
+        let (mut worker, mut memory, mut changed) = (Worker::default(), None, Vec::new());
+        let mut ask = |rest: &str, name: &str| {
+            let address = Address { rest: rest.to_string(), ..Address::default() };
+            worker.push(Job::Route(Box::new(Asked {
+                token: Token(9),
+                route: &ROW,
+                address,
+                request: Request::default(),
+            })));
+            changed.push(name.to_string());
+            let start = Start {
+                project: &project,
+                review: Some(&folder),
+                memory: &mut memory,
+                changed: &mut changed,
+                replies: &sender,
+                waker: &waker,
+            };
+            assert!(worker.start_next(start).is_ok());
+            let reply = replies.recv().unwrap();
+            assert_eq!(worker.finish(reply.serial).and_then(|ended| ended.token), Some(Token(9)));
+            memory = reply.memory;
+            match reply.done {
+                Some(Done::Answer(answer)) => String::from_utf8(answer.body).unwrap(),
+                _ => "lost".to_string(),
+            }
+        };
+        assert_eq!(ask("one", "a.json"), "");
+        assert_eq!(ask("two", "b.json"), "one,b.json");
+        assert_eq!(ask("panic", "c.json"), "lost");
+        // A new memory has seen no file.
+        assert_eq!(ask("three", "d.json"), "");
+    }
+
+    #[test]
+    fn a_file_that_ends_before_its_last_byte_is_an_error() {
+        let path = std::env::temp_dir().join(format!("compass-part-{}", std::process::id()));
+        fs::write(&path, vec![7; PART as usize + 5]).unwrap();
+        let open = |first, count| FilePart::new(path.clone(), File::open(&path).unwrap(), first, count);
+        let mut part = open(1, PART + 4).unwrap();
+        assert_eq!((part.len(), part.is_read(), part.take_ready().len() as u64), (PART + 4, false, PART));
+        part.read_next().unwrap();
+        assert_eq!((part.len(), part.is_read(), part.take_ready()), (4, true, vec![7; 4]));
+        let mut short = open(1, PART + 5).unwrap();
+        assert!(short.read_next().is_err() && open(PART, 6).is_err());
+        fs::remove_file(&path).unwrap();
+    }
 }

@@ -984,16 +984,21 @@ def test_the_process_ends_when_its_last_project_is_stopped(world, count):
 # -- servicectl and the process -----------------------------------------------
 
 def test_servicectl_starts_one_service_and_reuses_it(world):
-    """Adversarial where: each `attach` starts a service of its own or replaces
-    the machine record, or none is started once the service has ended or was
-    killed, or the project then loses its address."""
+    """Adversarial where: each `attach` starts a service of its own or changes
+    more of the machine record than its list of attached projects, or none is
+    started once the service has ended or was killed, or the project then loses
+    its address."""
     first, second = world.project(), world.project()
     world.start(first)
-    record = (world.home / MACHINE_RECORD).read_bytes()
+    record = world.read_record()
+    record.pop("handover")
     pid = world.read_record()["pid"]
     port, secret = first.port, first.secret
     world.start(second)
-    assert (world.home / MACHINE_RECORD).read_bytes() == record
+    after = world.read_record()
+    listed = {(os.path.normcase(vault), port) for vault, port in after.pop("handover")}
+    assert after == record
+    assert listed == {(os.path.normcase(str(one.vault.resolve())), one.port) for one in (first, second)}
     assert second.info["pid"] == pid and first.answers() and second.answers()
 
     stop_process(pid)

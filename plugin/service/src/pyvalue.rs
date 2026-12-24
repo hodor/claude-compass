@@ -1,4 +1,4 @@
-//! Python's `str` and the values its `json` module reads.
+//! Python's `str` and the values its `json` module reads and writes.
 //!
 //! A Python string can hold a surrogate with no partner, which Rust's cannot.
 //! A string is held as a `String` in which `NUL` starts a pair: `NUL NUL` is
@@ -575,6 +575,7 @@ impl Reader<'_> {
             ("-Infinity", Value::Float(f64::NEG_INFINITY)),
         ];
         let rest = &self.text[self.at..];
+        // The first three are those of JSON itself.
         let known = if self.is_strict { 3 } else { words.len() };
         match words.into_iter().take(known).find(|(word, _)| rest.starts_with(word)) {
             Some((word, value)) => {

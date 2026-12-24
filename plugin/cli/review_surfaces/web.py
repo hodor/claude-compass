@@ -2376,6 +2376,7 @@ def _bar_script(layer_script):
 
 
 def _read_only_bar_script():
+    """The script of the bar of a page to read."""
     return f"{READ_ONLY_BAR_SCRIPT}\n{FOLLOW_SCRIPT}"
 
 
@@ -2630,7 +2631,7 @@ def write_assets(folder, stamp=None):
 
     ValueError or OSError, with `folder` as it was, when the state list is not
     sound, Node does not give the widget names, or `folder` holds files and is no
-    asset folder."""
+    asset folder. An OSError of a write leaves it partly written."""
     import reviewmachine
 
     folder = Path(folder)

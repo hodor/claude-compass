@@ -39,7 +39,10 @@ the binary of this system's target. A service runs from
 file that a running service holds. A copy is in use while a process named by a
 file `<copy>/pids/<pid>` is alive. A copy is built in a `.new-*` folder beside
 the copies, and one left by a client that stopped part way is removed once it is
-`STAGING_SECONDS` old.
+`STAGING_SECONDS` old. `service/assets/` of the install holds the scripts, styles
+and words that the service shows. A client places them in
+`<COMPASS_HOME>/service/assets/<digest>/` and names that folder in
+`<COMPASS_HOME>/service/assets.json`, which a running service reads for each page.
 """
 
 import contextlib
@@ -264,8 +267,8 @@ def _is_own_folder(path):
 def _remove_unused_copies(root, kept):
     """Removes under `root` each copy, of a binary or of the assets, that is not
     in `kept` and no live process uses, and each staging folder older than
-    `STAGING_SECONDS`. A copy is a folder named by a SHA-256. A binary goes first, so where the removal of a
-    running binary is refused the copy stays whole."""
+    `STAGING_SECONDS`. A copy is a folder named by a SHA-256. A binary goes first,
+    so where the removal of a running binary is refused the copy stays whole."""
     try:
         folders = list(root.iterdir())
     except OSError:
@@ -353,26 +356,32 @@ def start(vault, on_silent=None):
         try:
             info = _attach(vault, on_silent)
         except (_NoService, OSError, RuntimeError) as why:
-            log(f"{vault}: {why}; starting the project's Python service")
-            info = reviewserve.start_detached(vault, reviewserve.default_port())
+            # An older release's service is seen here by its fixed proof, and then keeps the project.
+            info = _find_own_service(vault, on_silent, takes_fixed=True)
             if info is None:
-                log(f"{vault}: the project's Python service did not start")
+                log(f"{vault}: {why}; starting the project's Python service")
+                info = reviewserve.start_detached(vault, reviewserve.default_port())
+                if info is None:
+                    log(f"{vault}: the project's Python service did not start")
+            else:
+                log(f"{vault}: {why}; the send stays with the project's own service on port {info['port']}")
     if info is not None:
         _list_project(vault)
     return info
 
 
-def _find_own_service(vault, on_silent):
+def _find_own_service(vault, on_silent, takes_fixed=False):
     """The `serve.json` of the project when it names a live service of its own,
     other than the machine's: one that proves the project's secret, or one that
-    runs and does not answer; else None."""
+    runs and does not answer; else None. `takes_fixed` is as `ping_service`
+    takes it."""
     import reviewserve
 
-    info = reviewserve.read_info(vault)
+    info = reviewserve.read_info(vault, waits=True)
     record = _read_record()
     if info is None or (record is not None and record["pid"] == info["pid"]):
         return None
-    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service)[0]
+    state = reviewserve.wait_for_service(info, SILENT_SECONDS, may_be_service, takes_fixed=takes_fixed)[0]
     if state == reviewserve.SILENT:
         log(f"{vault}: the project's service, process {info['pid']}, does not answer on port {info['port']}; "
             "the send stays with it")
@@ -483,9 +492,10 @@ def _read_assets_record(path):
 def _place_assets():
     """Puts this install's assets into `<COMPASS_HOME>/service/assets/<digest>/`
     and names that folder in `<COMPASS_HOME>/service/assets.json`, when none is
-    named there or this install's are later. The caller holds the start lock. The
-    folder named before stays, for the pages that show it; older ones go. Assets
-    that cannot be placed leave the ones that are, and the log says why."""
+    named there, the one named is gone or this install's are later. The caller
+    holds the start lock. The folder named before stays, for the pages that show
+    it; older ones go. Assets that cannot be placed leave the ones that are, and
+    the log says why."""
     mine = _read_assets_record(SERVICE_ASSETS / ASSETS_RECORD)
     if mine is None:
         return
@@ -504,8 +514,11 @@ def _place_assets():
             return
         _write_copy(root / digest, files, 0o644)
         draft = pointer.with_name(f"{pointer.name}.{os.getpid()}.new")
-        draft.write_bytes(record)
-        retry_while_refused(lambda: os.replace(draft, pointer))
+        try:
+            draft.write_bytes(record)
+            retry_while_refused(lambda: os.replace(draft, pointer))
+        finally:
+            draft.unlink(missing_ok=True)
     except (OSError, RuntimeError) as error:
         log(f"the scripts and words of the review service cannot be placed: {error}")
         return
@@ -788,8 +801,9 @@ def _name_build(digest):
 def _reach_service():
     """`(record, challenge)` of the machine's service, started when none runs,
     and replaced first when this install is later than it, under the start
-    lock. A start that failed while this call waited for the
-    lock is its failure too, when this call would start the same binary."""
+    lock. This install's assets are placed first, under the same lock. A start
+    that failed while this call waited for the lock is its failure too, when this
+    call would start the same binary."""
     import reviewserve
 
     seen = _read_failure()
@@ -968,8 +982,8 @@ def _attach_once(vault, on_silent):
         answer = reviewserve.post_call(service, "attach", {"vault": os.path.abspath(vault)}, challenge,
                                        ATTACH_SECONDS)
         if answer is not None and answer[0] == 409:
-            # Another service has the project: the send stays with that one.
-            own = _find_own_service(vault, on_silent)
+            # Another service has the project, perhaps an older release's: the send stays with that one.
+            own = _find_own_service(vault, on_silent, takes_fixed=True)
             if own is not None:
                 return own
         if answer is None or answer[0] != 200:

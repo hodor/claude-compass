@@ -265,7 +265,8 @@ def install_tree(args):
 def _install_service(plugin, dest):
     """Copy `service/bin/manifest.json`, this system's binary and the folder
     `service/assets/` from the plugin at `plugin` into `dest`; every file there
-    that is none of an earlier install stays. Returns why
+    that is none of an earlier install stays. An asset whose write is refused is
+    left as it was, and a client places no folder that is not whole. Returns why
     no binary is shipped for this system, or None when one was copied. A plugin
     with no manifest, or with no build for the binary `dest` holds, leaves
     `dest` as it is. When a write or rename is refused, OSError is raised and
