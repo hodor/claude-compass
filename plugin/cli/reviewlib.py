@@ -2051,14 +2051,10 @@ def _write_whole(path, body):
     tmp = _temporary(path)
     try:
         tmp.write_text(text, encoding="utf-8")
-        for attempt in range(RENAME_TRIES):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError as error:
-                if attempt == RENAME_TRIES - 1:
-                    raise NotesError(f"{path.name} is held open by another process") from error
-                time.sleep(0.02)
+        try:
+            _when_released(lambda: os.replace(tmp, path))
+        except PermissionError as error:
+            raise NotesError(f"{path.name} is held open by another process") from error
     finally:
         tmp.unlink(missing_ok=True)
 

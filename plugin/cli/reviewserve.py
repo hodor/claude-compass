@@ -884,6 +884,21 @@ def get_record_lock(path):
         return _RECORD_LOCKS.setdefault(key, threading.Lock())
 
 
+def read_record_bytes(path):
+    """The bytes of a record, waited for while another process holds it open."""
+    return reviewlib._when_released(path.read_bytes)
+
+
+def hash_saved(path, data):
+    """The hex SHA-256 of what the disk holds at `path`, just written with
+    `data`; that of `data` when another process keeps the file from being read."""
+    try:
+        held = read_record_bytes(path)
+    except PermissionError:
+        held = data
+    return hashlib.sha256(held).hexdigest()
+
+
 def write_whole(path, data, base):
     """Replace the content of the file `path` by `data`. A file with one name
     is replaced through a uniquely named sibling moved over it, so a failure
@@ -895,10 +910,11 @@ def write_whole(path, data, base):
     with nothing written to `path`; a failure while writing in place leaves
     the backup and says its name in the OSError. Either way the bytes of `path`
     are hashed again just before the change; a hash other than `base` is a
-    Refusal 409 that leaves `path` as it is. Returns the hex SHA-256 of the
-    bytes read back from `path`."""
+    Refusal 409 that leaves `path` as it is. While another process holds `path`
+    open, each step is tried as often as a write of the notes, and a file that
+    stays held is an OSError. Returns the hash of the saved file (`hash_saved`)."""
     if path.stat().st_nlink > 1:
-        old = path.read_bytes()
+        old = read_record_bytes(path)
         if hashlib.sha256(old).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         backup = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-backup")
@@ -912,7 +928,12 @@ def write_whole(path, data, base):
                 backup.unlink()
             raise
         try:
-            with open(path, "r+b") as handle:
+            with reviewlib._when_released(lambda: open(path, "r+b")) as handle:
+                if hashlib.sha256(handle.read()).hexdigest() != base:
+                    with contextlib.suppress(OSError):
+                        backup.unlink()
+                    raise Refusal(409, "the record changed since this page loaded it")
+                handle.seek(0)
                 handle.write(data)
                 handle.truncate()
                 handle.flush()
@@ -921,17 +942,21 @@ def write_whole(path, data, base):
             raise OSError(f"the record may be half written; its old text is kept in {backup.name} ({error})") from error
         with contextlib.suppress(OSError):
             backup.unlink()
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        return hash_saved(path, data)
     staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.compass-save")
-    try:
-        staged.write_bytes(data)
+
+    def move():
         if hashlib.sha256(path.read_bytes()).hexdigest() != base:
             raise Refusal(409, "the record changed since this page loaded it")
         os.replace(staged, path)
+
+    try:
+        staged.write_bytes(data)
+        reviewlib._when_released(move)
     finally:
         with contextlib.suppress(OSError):
             staged.unlink()
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hash_saved(path, data)
 
 
 class Refusal(Exception):
@@ -1774,7 +1799,7 @@ class Handler:
                 if reviewlib.compass_works(request_path):
                     raise Refusal(409, "Compass is working on your send")
                 try:
-                    held = hashlib.sha256(record.read_bytes()).hexdigest()
+                    held = hashlib.sha256(read_record_bytes(record)).hexdigest()
                 except OSError as error:
                     raise Refusal(503, f"the record could not be read ({error})")
                 if not hmac.compare_digest(held.encode("ascii"), base.encode("ascii")):
