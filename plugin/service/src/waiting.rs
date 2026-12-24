@@ -381,6 +381,7 @@ pub fn read_object(path: &Path) -> io::Result<Option<Value>> {
 
 #[derive(Default)]
 struct Cache {
+    /// By the folded names of their files, as `objects`.
     requests: HashMap<String, (Meta, Arc<Request>)>,
     objects: HashMap<String, (Meta, Arc<Value>)>,
     pages: HashMap<PathBuf, (Meta, Arc<Vec<String>>)>,
@@ -593,6 +594,7 @@ impl Project {
     /// time and size stay the same.
     pub fn forget<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
         for name in names {
+            let name = &*fold(name);
             if let Some((meta, _)) = self.cache.objects.get_mut(name) {
                 meta.size = u64::MAX;
             }
@@ -879,7 +881,8 @@ impl<'a> Reader<'a> {
     /// it is the request as it was read before.
     pub fn request(&mut self, name: &str) -> Option<Arc<Request>> {
         let meta = self.listing.get(name)?;
-        let held = self.cache.requests.get(name);
+        let fold = fold(name);
+        let held = self.cache.requests.get(&*fold);
         if let Some((_, request)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(request));
         }
@@ -888,7 +891,7 @@ impl<'a> Reader<'a> {
             return held.map(|(_, request)| Arc::clone(request));
         };
         let request = Arc::new(Request::parse(body?));
-        let former = self.cache.requests.insert(name.to_string(), (meta, Arc::clone(&request)));
+        let former = self.cache.requests.insert(fold.into_owned(), (meta, Arc::clone(&request)));
         self.cache.is_replaced |= former.is_some();
         Some(request)
     }
@@ -903,7 +906,8 @@ impl<'a> Reader<'a> {
                 opened.push((path, Some(meta)));
             }
         }
-        let held = self.cache.objects.get(name);
+        let fold = fold(name);
+        let held = self.cache.objects.get(&*fold);
         if let Some((_, value)) = held.filter(|(held, _)| *held == meta) {
             return Some(Arc::clone(value));
         }
@@ -912,7 +916,7 @@ impl<'a> Reader<'a> {
             return held.map(|(_, value)| Arc::clone(value));
         };
         let value = Arc::new(value?);
-        self.cache.objects.insert(name.to_string(), (meta, Arc::clone(&value)));
+        self.cache.objects.insert(fold.into_owned(), (meta, Arc::clone(&value)));
         Some(value)
     }
 
