@@ -52,6 +52,9 @@ const RAW_ELEMENTS: [&str; 4] = ["<script", "<style", "<textarea", "<title"];
 /// The files that a page's script or style reads across origins, as the origin
 /// of a page is its own.
 const CROSS_ORIGIN_READS: [&str; 2] = [".json", ".woff2"];
+/// The record beside the review folder that holds the secret of the Python
+/// service.
+const SECRET_NAME: &str = "serve-python.json";
 
 fn not_placed() -> Answer {
     Answer::refusal_with(404, "the review's documents cannot be placed")
@@ -530,9 +533,21 @@ fn read_range(line: &str, size: u64) -> Span {
     }
 }
 
+/// Whether `target` is in the review folder `review` or is the record
+/// `SECRET_NAME` beside it. Letter case is ignored, as some disks do.
+fn holds_a_secret(target: &Path, review: &Path) -> bool {
+    let read_parts = |path: &Path| -> Vec<String> {
+        path.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect()
+    };
+    let (target, review) = (read_parts(target), read_parts(review));
+    let beside = target.split_last().zip(review.split_last());
+    target.starts_with(&review)
+        || beside.is_some_and(|((name, folder), (_, held))| name == SECRET_NAME && folder == held)
+}
+
 /// The file that `path`, the end of an address, names inside `folder`. None for
-/// one that its links place outside it or inside `private`.
-fn find_file(folder: &Path, private: &Path, path: &str) -> Option<PathBuf> {
+/// one that its links place outside it, and for one that `holds_a_secret`.
+fn find_file(folder: &Path, review: &Path, path: &str) -> Option<PathBuf> {
     let mut target = folder.to_path_buf();
     for part in path.split('/') {
         // Only in a query does `+` stand for a space.
@@ -547,10 +562,9 @@ fn find_file(folder: &Path, private: &Path, path: &str) -> Option<PathBuf> {
         fault::tick();
         fs::canonicalize(path).ok()
     };
-    let (folder, target) = (resolve(folder)?, resolve(&target)?);
-    let is_inside = target.starts_with(folder) && !resolve(private).is_some_and(|private| target.starts_with(private));
+    let (folder, target, review) = (resolve(folder)?, resolve(&target)?, resolve(review)?);
     fault::tick();
-    (is_inside && target.is_file()).then_some(target)
+    (target.starts_with(folder) && !holds_a_secret(&target, &review) && target.is_file()).then_some(target)
 }
 
 /// `GET /r/<id>/<i>/<token>/files/<path>`: a file beside the page, or the part of

@@ -174,6 +174,7 @@ def test_a_page_of_any_markup_is_changed_alike(open_side, reviews):  # noqa: F81
     seed = int(os.environ.get("COMPASS_PAGE_SEED") or random.SystemRandom().randrange(10 ** 6))
     rng = random.Random(seed)
     pages = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 40))) for _ in range(SOUPS)]
+    pages.append('<head><base href="x"></head>')
     rid = write_review(reviews, read_only=True)
 
     def case(side):
@@ -632,10 +633,11 @@ def test_a_page_above_the_review_folder_reads_nothing_of_it(open_side, reviews):
     (reviews.vault / "root.html").write_text(PLAIN, encoding="utf-8")
     rid = reviews.request(1, ["root.html"], revisable=True)
     refused = ["tmp/review/serve.json", f"tmp/review/{rid}.request.json", "tmp/Review/serve.json",
-               "tmp/%72eview/serve.json", "linked/serve.json"]
+               "tmp/%72eview/serve.json", "linked/serve.json", "tmp/REVIEW/serve.json", "tmp/serve-python.json"]
 
     def case(side):
         side.put(".compass/tmp/draft.json", "{}")
+        side.put(".compass/tmp/serve-python.json", json.dumps({"secret": side.secret}))
         link_folder(reviewlib.review_dir(side.vault), side.vault / "linked")
         try:
             return {name: side.ask("GET", side.page(rid, 0, "/files/" + name)) for name in [*refused, "tmp/draft.json"]}
