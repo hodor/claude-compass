@@ -400,12 +400,12 @@ class Check:
         return [Verdict("unknown", f"gh: {ended.fault or 'it does not say which accounts it holds'}")]
 
     def _gh_account(self, account, host):
+        """The verdict on one account that gh lists. No token for it is a
+        failure: gh says that it finds none when its keyring fails too."""
         ended = run([*self.programs["gh"], "auth", "token", *host, "--user", account], self.limit)
         token = ended.out.strip()
         if ended.code == 0 and token:
             return self._with_token(token, "a gh login")
-        if "no oauth token found" in ended.err:
-            return Verdict("closed", NO_LOGIN)
         return Verdict("unknown", f"gh: {ended.fault or 'it does not give the token of an account'}")
 
     def env_token(self):
