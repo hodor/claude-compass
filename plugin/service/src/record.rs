@@ -18,7 +18,7 @@ use crate::server::decode_query;
 use crate::waiting::{Reader, Request, strip};
 use crate::writes::{
     POSITION, answer_review, find_open, find_review, read_digits, read_named, read_object, read_position, refuse,
-    refuse_reading,
+    refuse_reading, refuse_unread,
 };
 
 /// The files that a save of this process has the turn for, each by its volume
@@ -117,12 +117,14 @@ pub fn save(call: &mut Call<'_>) -> Result<String, Fault> {
     let Some(text) = codes(text).map(char::from_u32).collect::<Option<String>>() else {
         return refuse(400, "the text is not valid Unicode");
     };
-    answer_review(files, &name, &mut |reader| {
+    answer_review(files, &name, false, &mut |reader| {
         let record = find_record(reader, &request, position)?;
         let _saving = Saving::take(&record)?;
+        reader.is_deciding = true;
         if reader.compass_works(&name) {
             return refuse(409, "Compass is working on your send");
         }
+        refuse_unread(reader)?;
         let hash = replace(&record, text.as_bytes(), base)?;
         Ok(format!("{{\"type\": \"saved\", \"document\": {position}, \"hash\": \"{hash}\"}}"))
     })
@@ -206,29 +208,36 @@ fn replace(path: &Path, data: &[u8], base: &str) -> Result<String, Fault> {
     if digest(&old) != base {
         return Err(is_changed());
     }
-    let mut is_stale = false;
     if names > 1 {
         let backup = beside(".compass-backup").and_then(|backup| Draft::write(backup, &old, true));
+        let backup = backup.map_err(cannot_write)?;
+        let mut file = open_unchanged(path, base)?;
         // It stays when this process ends or fails before the disk has the new text.
-        let backup = backup.map_err(cannot_write)?.keep();
-        if let Err(error) = write_in_place(path, data, base, &mut is_stale) {
+        let backup = backup.keep();
+        if let Err(error) = write_over(path, &mut file, data) {
             let kept = name_of(&backup);
             return Err(cannot_write(format!(
                 "the record may be half written; its old text is kept in {kept} ({error})"
             )));
         }
+        drop(file);
         let _ = persist(&mut || fs::remove_file(&backup));
     } else {
         let staged = beside(".compass-save").and_then(|staged| Draft::write(staged, data, true));
         let staged = staged.map_err(cannot_write)?;
+        let mut is_stale = false;
         let moved = persist(&mut || {
             // Another program that held the file may have written to it.
             is_stale = digest(&fs::read(path)?) != base;
             if is_stale { Ok(()) } else { fs::rename(&staged.0, path) }
         });
         moved.map_err(cannot_write)?;
+        if is_stale {
+            return Err(is_changed());
+        }
     }
-    if is_stale { Err(is_changed()) } else { read_whole(path).map(|held| digest(&held)).map_err(cannot_write) }
+    // The text is saved, whether or not another program lets it be read back.
+    Ok(read_whole(path).map_or_else(|_| digest(data), |held| digest(&held)))
 }
 
 fn read_whole(path: &Path) -> io::Result<Vec<u8>> {
@@ -240,25 +249,25 @@ fn read_whole(path: &Path) -> io::Result<Vec<u8>> {
     Ok(held)
 }
 
-/// Writes `data` over the bytes of the file `path`, or sets `is_stale` and leaves
-/// them when they no longer have the hash `base`.
-fn write_in_place(path: &Path, data: &[u8], base: &str, is_stale: &mut bool) -> io::Result<()> {
-    let mut opened: Option<File> = None;
-    persist(&mut || {
-        opened = Some(OpenOptions::new().read(true).write(true).open(path)?);
-        Ok(())
-    })?;
-    let mut file = opened.ok_or(io::ErrorKind::NotFound)?;
-    let mut held = Vec::new();
-    fault::tick();
-    file.read_to_end(&mut held)?;
-    *is_stale = digest(&held) != base;
-    if *is_stale {
-        return Ok(());
-    }
+/// The file `path`, opened to be written in place, whose bytes still have the
+/// hash `base`.
+fn open_unchanged(path: &Path, base: &str) -> Result<File, Fault> {
+    let (mut opened, mut held) = (None, Vec::new());
+    let read = persist(&mut || {
+        held.clear();
+        let file = opened.insert(OpenOptions::new().read(true).write(true).open(path)?);
+        file.read_to_end(&mut held).map(drop)
+    });
+    read.map_err(cannot_write)?;
+    opened.filter(|_| digest(&held) == base).ok_or_else(is_changed)
+}
+
+/// Puts `data` in place of the bytes of `file`, opened from `path`, and has the
+/// disk take it.
+fn write_over(path: &Path, file: &mut File, data: &[u8]) -> io::Result<()> {
     file.rewind()?;
     fault::tick();
-    write_bytes(path, &mut file, data)?;
+    write_bytes(path, file, data)?;
     file.set_len(data.len() as u64)?;
     fault::tick();
     file.sync_all()
@@ -293,12 +302,30 @@ mod tests {
         fs::write(&one, "new words").unwrap();
         fs::hard_link(&one, &two).unwrap();
         let base = digest(b"old words");
-        let mut is_stale = false;
-        assert!(write_in_place(&one, b"mine", &base, &mut is_stale).is_ok() && is_stale);
+        assert_eq!(open_unchanged(&one, &base).err().map(|fault| fault.status), Some(409));
         assert_eq!(replace(&one, b"mine", &base).err().map(|answer| answer.status), Some(409));
         assert_eq!(fs::read(&two).unwrap(), b"new words");
         assert_eq!(replace(&one, b"mine", &digest(b"new words")).ok(), Some(digest(b"mine")));
         assert_eq!(fs::read(&two).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "a file is left beside the record");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_record_of_several_names_is_left_with_no_copy_beside_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let folder = std::env::temp_dir().join(format!("crs-record-held-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (one, two) = (folder.join("a.md"), folder.join("b.md"));
+        fs::write(&one, "old").unwrap();
+        fs::hard_link(&one, &two).unwrap();
+        // Shared for reading alone, as an editor holds a file.
+        let held = OpenOptions::new().read(true).share_mode(1).open(&two).unwrap();
+        assert_eq!(replace(&one, b"mine", &digest(b"old")).err().map(|fault| fault.status), Some(503));
+        drop(held);
+        assert_eq!(fs::read(&one).unwrap(), b"old");
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "a file is left beside the record");
         fs::remove_dir_all(&folder).unwrap();
     }

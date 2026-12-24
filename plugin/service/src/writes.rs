@@ -20,7 +20,9 @@ use crate::routes::{Access, Body, Call, Lane, Route, Run, Served, Shape};
 use crate::server::Answer;
 use crate::session::{Mark, Page, hold_within, is_true, message_key};
 use crate::status::read_moment;
-use crate::waiting::{Project, Reader, Request, Verdict, beside, join_words, read_object as read_file, strip};
+use crate::waiting::{
+    Project, Reader, Request, Verdict, beside, holds_notes, join_words, read_object as read_file, strip,
+};
 use crate::{fault, order, record};
 
 /// The most bytes of a body that holds notes or a record, and of the others.
@@ -111,17 +113,30 @@ pub fn refuse_reading(request: &Request) -> Result<(), Fault> {
 
 /// Runs `act`, which gives the body of the answer, on a reading of the review
 /// folder made under the answer lock of the review of the request file `name`,
-/// once it is seen that the review is not over.
+/// once it is seen that the review is not over. With `is_deciding` that is seen,
+/// and all of `act` decided, from files that could be read.
 pub fn answer_review(
     files: &mut Project,
     name: &str,
+    is_deciding: bool,
     act: &mut dyn FnMut(&mut Reader<'_>) -> Result<String, Fault>,
 ) -> Result<String, Fault> {
     let _turn = take_turn(&files.review_folder().join(beside(name, ".answer")))?;
     let listing = files.list_folder();
     let mut reader = files.read(&listing);
-    refuse_ended(&mut reader, name)?;
-    act(&mut reader)
+    reader.is_deciding = is_deciding;
+    let done = refuse_ended(&mut reader, name).and_then(|()| act(&mut reader));
+    // A refusal that a file which could not be read may have led to says that.
+    if done.is_err() { refuse_unread(&reader).and(done) } else { done }
+}
+
+/// Refuses a decision for which a file of the review could not be read; it goes
+/// before each write.
+pub fn refuse_unread(reader: &Reader<'_>) -> Result<(), Fault> {
+    match &reader.unread {
+        Some(why) => refuse(409, &format!("A file of this review cannot be read now. Try again. ({why})")),
+        None => Ok(()),
+    }
 }
 
 /// What a request that names no position is told.
@@ -218,7 +233,7 @@ fn read_notes(path: &Path) -> Result<Option<Value>, Fault> {
     }
     for left in (0..TRIES).rev() {
         if let Ok(Some(body)) = read_file(path)
-            && matches!(body.get("notes"), Some(Value::List(_)))
+            && holds_notes(&body)
         {
             return Ok(Some(body));
         }
@@ -385,23 +400,68 @@ fn is_removed(message: &Value, removed: &HashSet<Mark>) -> bool {
     has("author") && has("at") && removed.contains(&message_key(message))
 }
 
-/// Whether a note of the file and one of a page are one note: they have the same
-/// first message that neither removed or, when one has none, the same card and
-/// quote.
-fn is_same_note(have: &Value, note: &Value) -> bool {
+/// The key of the first message of a note of the file and of one of a page that
+/// neither removed, None for a note with none.
+fn find_firsts(have: &Value, note: &Value) -> [Option<Mark>; 2] {
     let (_, removed) = read_removed([have, note]);
-    let find_first = |note: &Value| {
+    [have, note].map(|note| {
         let messages = note.get("messages").and_then(Value::as_list).unwrap_or_default().iter();
         let left = messages.filter(|message| matches!(message, Value::Dict(_)) && !is_removed(message, &removed));
         left.min_by_key(|message| read_time(message)).map(message_key)
+    })
+}
+
+/// Whether two notes have the same first message.
+fn share_words(have: &Value, note: &Value) -> bool {
+    let [one, other] = find_firsts(have, note);
+    one.is_some() && one == other
+}
+
+/// Whether the members of two anchors that `is_compared` takes are equal; a note
+/// with no anchor has none.
+fn share_anchor(have: &Value, note: &Value, is_compared: &dyn Fn(&str) -> bool) -> bool {
+    let empty = Members::default();
+    let read = |note| match Value::get(note, "anchor") {
+        Some(Value::Dict(anchor)) => anchor,
+        _ => &empty,
     };
-    if let (Some(one), Some(other)) = (find_first(have), find_first(note)) {
+    let holds = |one: &Members, other: &Members| {
+        let mut compared = one.iter().filter(|(key, _)| is_compared(key));
+        compared.all(|(key, value)| other.get(key).is_some_and(|held| held.equals(value)))
+    };
+    let (have, note) = (read(have), read(note));
+    holds(have, note) && holds(note, have)
+}
+
+/// Whether a note of the file and one of a page under one id are one note: they
+/// have the same first message or, when one has none, the same card and quote.
+fn is_same_note(have: &Value, note: &Value) -> bool {
+    let [one, other] = find_firsts(have, note);
+    if one.is_some() && other.is_some() {
         return one == other;
     }
     ["card_id", "quote"].iter().all(|key| {
-        let read = |note: &Value| note.get("anchor").and_then(|anchor| dumps(anchor.get(key)?, Form::Sorted));
-        read(have).unwrap_or_else(|| "null".into()) == read(note).unwrap_or_else(|| "null".into())
+        let read = |note| {
+            Value::get(note, "anchor").and_then(|anchor| anchor.get(key)).filter(|part| !matches!(part, Value::Null))
+        };
+        match (read(have), read(note)) {
+            (Some(one), Some(other)) => one.equals(other),
+            (one, other) => one.is_none() && other.is_none(),
+        }
     })
+}
+
+/// Whether a note of the file has no message and marks what a note of a page
+/// does. A deleted one is no mark of a note that is not deleted. The page works
+/// the `spot` out at each save.
+fn is_same_empty_mark(have: &Value, note: &Value) -> bool {
+    find_firsts(have, note)[0].is_none()
+        && share_anchor(have, note, &|key| key != "spot")
+        && (is_deleted(note) || !is_deleted(have))
+}
+
+fn is_deleted(note: &Value) -> bool {
+    matches!(note.get("deleted"), Some(Value::Bool(true)))
 }
 
 /// The place of each note by its id.
@@ -410,57 +470,72 @@ fn index(notes: &[Value]) -> HashMap<String, usize> {
     notes.iter().enumerate().filter_map(|(at, note)| Some((id_of(note)?.to_string(), at))).collect()
 }
 
-/// The ids that the notes of a page have in the file where another note holds
-/// their own: those of `page.id_map`, and those that `added` gives.
+/// The ids in the file of the notes of a page that are not there under their
+/// own. Only this type reads and writes the map that a page's session keeps.
 struct Names<'a> {
-    page: &'a Page,
+    kept: &'a HashMap<String, String>,
+    /// The ids given since, which `keep` puts in the session.
     added: Vec<(String, String)>,
 }
 
-impl Names<'_> {
+impl<'a> Names<'a> {
+    fn of(page: &'a Page) -> Self {
+        Self { kept: &page.id_map, added: Vec::new() }
+    }
+
+    /// Keeps the ids that `added` gave to notes of `page`.
+    fn keep(page: &mut Page, added: Vec<(String, String)>) {
+        page.id_map.extend(added);
+    }
+
     fn get(&self, id: &str) -> Option<&str> {
         let added = || self.added.iter().find(|(held, _)| held == id).map(|(_, file_id)| file_id);
-        self.page.id_map.get(id).or_else(added).map(String::as_str)
+        self.kept.get(id).or_else(added).map(String::as_str)
     }
 
-    fn taken(&self) -> impl Iterator<Item = &String> {
-        self.page.id_map.values().chain(self.added.iter().map(|(_, file_id)| file_id))
+    /// The id in the file of the page's note `id`.
+    fn file_id(&self, id: &str) -> String {
+        self.get(id).unwrap_or(id).to_string()
     }
 
-    /// Names each note of `sent` whose id the file holds for another note. Its id
-    /// is that of a note of the file that is the same and that no other note of
-    /// the page is, as after a new service took the page over; else a new one.
+    /// Gives an id to each note of `sent` that has none and does not keep its
+    /// own: that of the note of the file which it is, as after a new service took
+    /// the page over, else a new one.
     fn claim(&mut self, notes: &[Value], sent: &[Value]) {
         let (held, given) = (index(notes), index(sent));
-        for note in sent {
-            let Some(id) = id_of(note) else {
-                continue;
-            };
-            if self.get(id).is_some() || held.get(id).is_none_or(|&at| is_same_note(&notes[at], note)) {
+        let mut used: HashSet<&str> = self.kept.values().map(String::as_str).collect();
+        // The id of the first note of the file that is `note` by `is_one`.
+        let find = |note: &Value, used: &HashSet<&str>, is_one: fn(&Value, &Value) -> bool| {
+            let mut free = notes.iter().filter(|have| id_of(have).is_some_and(|id| !used.contains(id)));
+            free.find(|have| is_one(have, note)).and_then(id_of)
+        };
+        let keeps = |id: &str, note: &Value| {
+            !used.contains(id)
+                && held.get(id).is_none_or(|&at| {
+                    // A note that is this one by its place alone gives way to one with its words.
+                    share_words(&notes[at], note)
+                        || (is_same_note(&notes[at], note) && find(note, &used, share_words).is_none())
+                })
+        };
+        let unnamed: Vec<(&str, &Value)> = sent
+            .iter()
+            .filter_map(|note| Some((id_of(note)?, note)))
+            .filter(|(id, _)| self.get(id).is_none())
+            .collect();
+        let own: HashSet<&str> = unnamed.iter().filter(|(id, note)| keeps(id, note)).map(|(id, _)| *id).collect();
+        used.extend(&own);
+        for (id, note) in unnamed {
+            if own.contains(id) || self.get(id).is_some() {
                 continue;
             }
-            // Whether the note `have` of the file is one that the page has under the same id.
-            let is_anothers = |other: &str, have: &Value| {
-                if self.get(other).is_some() {
-                    return false;
-                }
-                match (given.get(other), self.page.base.get(other)) {
-                    (Some(&at), _) => is_same_note(have, &sent[at]),
-                    (None, Some(base)) => pyvalue::loads(base).is_some_and(|base| is_same_note(have, &base)),
-                    (None, None) => false,
-                }
-            };
-            let same = notes.iter().filter_map(|have| Some((id_of(have)?, have))).find(|&(other, have)| {
-                other != id
-                    && is_same_note(have, note)
-                    && !self.taken().any(|taken| taken == other)
-                    && !is_anothers(other, have)
-            });
-            let file_id = same.map(|(other, _)| other.to_string()).unwrap_or_else(|| {
-                let ids = held.keys().chain(given.keys()).chain(self.taken());
+            let found = find(note, &used, share_words).or_else(|| find(note, &used, is_same_empty_mark));
+            let file_id = found.map(str::to_string).unwrap_or_else(|| {
+                let taken = self.kept.values().chain(self.added.iter().map(|(_, file_id)| file_id));
+                let ids = held.keys().chain(given.keys()).chain(taken);
                 let numbers = ids.filter_map(|id| read_number(id.strip_prefix('n')?)?.1.parse::<u64>().ok());
                 format!("n{}", numbers.max().unwrap_or(0).saturating_add(1))
             });
+            used.extend(found);
             self.added.push((id.to_string(), file_id));
         }
     }
@@ -472,7 +547,6 @@ impl Names<'_> {
 /// deleted note stays deleted.
 fn merge_note(have: &mut Value, note: &Value, base: Option<&Value>) {
     let (removed, keys) = read_removed([have, note]);
-    let is_deleted = |note: &Value| matches!(note.get("deleted"), Some(Value::Bool(true)));
     let deleted = is_deleted(have) || is_deleted(note);
     let (Value::Dict(have), Value::Dict(members)) = (have, note) else {
         return;
@@ -495,14 +569,14 @@ fn merge_note(have: &mut Value, note: &Value, base: Option<&Value>) {
 }
 
 /// Merges the notes that a page sends into those of the file.
-fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], names: &Names<'_>) {
+fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], page: &Page, names: &Names<'_>) {
     let mut places = index(notes);
     for note in sent {
         let id = id_of(note).unwrap_or_default();
         let file_id = names.get(id).unwrap_or(id);
         let at = places.get(file_id).copied().unwrap_or(notes.len());
         if at < notes.len() {
-            let base = names.page.base.get(id).and_then(|base| pyvalue::loads(base));
+            let base = page.base.get(id).and_then(|base| pyvalue::loads(base));
             merge_note(&mut notes[at], note, base.as_ref());
         } else {
             places.insert(file_id.to_string(), at);
@@ -518,16 +592,16 @@ fn merge_notes(notes: &mut Vec<Value>, sent: &[Value], names: &Names<'_>) {
 #[inline(never)]
 fn save_notes(document: &Document<'_>, page: &mut Page, mut sent: Vec<Value>) -> Result<(), Fault> {
     sent.retain(|note| id_of(note).is_some_and(|id| !id.is_empty()));
-    let mut names = Names { page, added: Vec::new() };
+    let mut names = Names::of(page);
     change_notes(document, &mut |body| {
         let mut notes = take_list(body, "notes");
         names.claim(&notes, &sent);
-        merge_notes(&mut notes, &sent, &names);
+        merge_notes(&mut notes, &sent, page, &names);
         set(body, "notes", Value::List(notes));
         Ok(())
     })?;
     let added = names.added;
-    page.id_map.extend(added);
+    Names::keep(page, added);
     page.keep(&sent);
     Ok(())
 }
@@ -778,7 +852,7 @@ fn take_message(call: &mut Call<'_>) -> Result<String, Fault> {
     let mut message = read_body(mem::take(&mut call.request.body))?;
     let kind = read_named(&message, "type").unwrap_or_default().to_string();
     call.ground.wakes = true;
-    answer_review(files, &name, &mut |reader| {
+    answer_review(files, &name, false, &mut |reader| {
         let session = call.ground.project.sessions.get(id, position);
         let Some(mut page) = hold_within(&session, LOCK_TIME) else {
             return refuse(503, "another message of the page is being saved");
@@ -816,7 +890,7 @@ fn save_message(
         Some(_) => return refuse(400, "a rev is a whole number"),
     };
     let rev = digits.as_ref().map(|digits| digits.parse().unwrap_or(u64::MAX));
-    let file_id = |page: &Page, id: &str| page.id_map.get(id).map_or(id, String::as_str).to_string();
+    let file_id = |page: &Page, id: &str| Names::of(page).file_id(id);
     match kind {
         "notes" => {
             let sent = match message {
@@ -895,9 +969,7 @@ fn save_message(
 // -- the answers of the bar ---------------------------------------------------
 
 /// Refuses when a page among `positions` holds a question with no answer; none
-/// does in a review whose documents have no place. A notes file that cannot be
-/// read whole does not say which are answered: it is waited for, and the refusal
-/// then says that.
+/// does in a review whose documents have no place.
 fn refuse_open_questions(
     reader: &mut Reader<'_>,
     name: &str,
@@ -908,22 +980,7 @@ fn refuse_open_questions(
     if !reader.is_located(request) {
         return Ok(());
     }
-    let mut count = 0;
-    for &position in positions {
-        let mut open = reader.find_open_answers(name, request, position).len();
-        let notes = beside(name, &format!(".notes.{position}.json"));
-        if open > 0 && reader.listing.has(&notes) && reader.object(&notes).is_none() {
-            let is_whole = (1..TRIES).any(|_| {
-                fault::rest(REST);
-                reader.object(&notes).is_some()
-            });
-            if !is_whole {
-                return Err(is_not_whole(Path::new(&notes)));
-            }
-            open = reader.find_open_answers(name, request, position).len();
-        }
-        count += open;
-    }
+    let count: usize = positions.iter().map(|&at| reader.find_open_answers(name, request, at).len()).sum();
     if count == 0 {
         return Ok(());
     }
@@ -992,6 +1049,7 @@ impl Reply<'_> {
     /// that holds the other word; the positions written, as a JSON list. A fault
     /// that `is_taken` when the answer file is there already.
     fn write(mut self, reader: &Reader<'_>, name: &str, request: &Request) -> Result<String, Fault> {
+        refuse_unread(reader)?;
         if let Some(first) = self.fresh.first() {
             let is_whole = self.is_first && self.fresh.len() == request.files.len();
             let end = if is_whole { ".verdict.json".to_string() } else { format!(".verdict.{first}.json") };
@@ -1041,7 +1099,7 @@ fn take_verdict(call: &mut Call<'_>) -> Result<String, Fault> {
         return refuse(400, "a request for changes carries a note");
     }
     call.ground.wakes = true;
-    answer_review(files, &name, &mut |reader| {
+    answer_review(files, &name, true, &mut |reader| {
         let wanted = request.unit_positions(position);
         if word == Verdict::Approved {
             refuse_open_questions(reader, &name, &request, &call.ground.project.assets, &wanted)?;
@@ -1078,7 +1136,7 @@ fn take_done(call: &mut Call<'_>) -> Result<String, Fault> {
     refuse_reading(&request)?;
     read_object(mem::take(&mut call.request.body), &[], false)?;
     call.ground.wakes = true;
-    answer_review(files, &name, &mut |reader| {
+    answer_review(files, &name, true, &mut |reader| {
         let held = reader.read_answers(&name, &request).verdicts;
         let mut open: Vec<usize> = (0..held.len()).filter(|&at| held[at] != Some(Verdict::Approved)).collect();
         let taken_over = reader.taken_over(&name, &request);
@@ -1137,7 +1195,7 @@ mod tests {
     }
 
     fn list_added(page: &Page, held: &[Value], sent: &[Value]) -> Vec<(String, String)> {
-        let mut names = Names { page, added: Vec::new() };
+        let mut names = Names::of(page);
         names.claim(held, sent);
         names.added
     }
@@ -1170,7 +1228,7 @@ mod tests {
 
     #[test]
     fn a_note_that_the_file_holds_under_another_id_is_not_stored_twice() {
-        let page = Page::new(None, None);
+        let mut page = Page::new(None, None);
         let held = [make_note("n1", 1), make_note("n2", 2), make_note("n3", 3)];
         assert_eq!(list_added(&page, &held, &[make_note("n1", 3)]), [pair("n1", "n3")]);
         // Two notes of the page are never one of the file.
@@ -1178,6 +1236,40 @@ mod tests {
         assert_eq!(list_added(&page, &held, &sent), [pair("n1", "n3"), pair("n2", "n4")]);
         let sent = [make_note("n1", 3), make_note("n3", 3)];
         assert_eq!(list_added(&page, &held, &sent), [pair("n1", "n4")]);
+        // Nor does one keep an id that another is stored under.
+        Names::keep(&mut page, vec![pair("n9", "n3")]);
+        assert_eq!(list_added(&page, &held, &[make_note("n3", 3)]), [pair("n3", "n4")]);
+    }
+
+    #[test]
+    fn a_note_with_no_message_is_found_by_its_whole_anchor() {
+        let page = Page::new(None, None);
+        let mark = |id: &str, quote: &str, more: &str| {
+            read(&format!(
+                r#"{{"id": "{id}", "anchor": {{"card_id": "c", "quote": "{quote}"{more}}}, "messages": []}}"#
+            ))
+        };
+        let deleted = |mut note: Value| {
+            if let Value::Dict(members) = &mut note {
+                set(members, "deleted", Value::Bool(true));
+            }
+            note
+        };
+        let held = [make_note("n1", 1), mark("n2", "a", r#", "spot": 1"#)];
+        assert_eq!(list_added(&page, &held, &[mark("n1", "a", r#", "spot": 2"#)]), [pair("n1", "n2")]);
+        assert_eq!(list_added(&page, &held, &[mark("n1", "a", r#", "part": 2"#)]), [pair("n1", "n3")]);
+        let held = [make_note("n1", 1), deleted(mark("n2", "a", ""))];
+        assert_eq!(list_added(&page, &held, &[mark("n1", "a", "")]), [pair("n1", "n3")]);
+        assert_eq!(list_added(&page, &held, &[deleted(mark("n1", "a", ""))]), [pair("n1", "n2")]);
+    }
+
+    #[test]
+    fn a_note_alike_by_its_place_gives_way_to_one_with_the_same_words() {
+        let page = Page::new(None, None);
+        let empty = read(r#"{"id": "n1", "anchor": {"card_id": "c"}, "messages": []}"#);
+        assert_eq!(list_added(&page, &[empty, make_note("n2", 5)], &[make_note("n1", 5)]), [pair("n1", "n2")]);
+        let empty = read(r#"{"id": "n1", "anchor": {"card_id": "c"}, "messages": []}"#);
+        assert_eq!(list_added(&page, &[empty, make_note("n2", 6)], &[make_note("n1", 5)]), []);
     }
 
     #[test]
