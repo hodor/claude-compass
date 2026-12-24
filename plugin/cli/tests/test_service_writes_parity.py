@@ -1278,7 +1278,8 @@ def test_a_file_that_cannot_be_replaced_keeps_what_it_holds(open_side, project):
             "held for a moment": 200, "held for long": 409, "read-only notes": 409, "a read-only record": 503,
             "a read-only record of two names": 503}
         assert [documents[name].encode("latin-1") for name in ("d2.md", "d3.md", "twin.md")] == [OLD] * 3
-        assert documents[".d3.md.compass-backup"].encode("latin-1") == OLD
+        assert [name for name in documents if name.endswith((".compass-save", ".compass-backup"))] == []
+        assert "half written" not in words(seen["a read-only record of two names"])
     for rid, answer in ((ids[0], seen["held for a moment"]), (ids[1], seen["held for long"]), (ids[4], seen["read-only notes"])):
         held = [note["id"] for note in json.loads(files[f"{rid}.notes.{PAGE}.json"])["notes"]]
         assert held == (["n1", "n3"] if answer.status == 200 else ["n1"])
