@@ -10,7 +10,7 @@ use std::mem;
 use std::path::Path;
 
 use crate::fault;
-use crate::pages::channel_key;
+use crate::pages::{channel_key, refuse_unlisted};
 use crate::project::Memory;
 use crate::proof::review_token;
 use crate::pytext::unescape;
@@ -53,12 +53,12 @@ fn list_waiting(call: &mut Call<'_>) -> Result<Served, Answer> {
         return Err(Answer::refusal_with(400, "after is how many reviews the list holds"));
     }
     let after = after.iter().fold(0, |number, digit| number * 10 + usize::from(digit - b'0'));
+    // The names stay for the open pages, which take in more of the changes.
     let Memory { files, list, changed, .. } = &mut *call.ground.memory;
-    let changed = mem::take(changed);
     call.ground.wakes |= if changed.is_empty() {
         list.catch_up(files, true)
     } else {
-        list.list_again(files, changed.iter().map(String::as_str)).1
+        list.list_again(files, changed.iter().map(String::as_str)).map_err(refuse_unlisted)?.1
     };
     let own = Some(&*call.address.id);
     let text = |text: &str| Value::Str(text.to_string());
@@ -81,9 +81,11 @@ fn open_bar(call: &mut Call<'_>) -> Result<Served, Answer> {
         let id = &call.address.id;
         let memory = &mut *call.ground.memory;
         memory.files.forget(memory.changed.iter().map(String::as_str));
-        let target = read_review_id(target).filter(|target| leads_to(&mut memory.files, id, target));
-        let target = target.as_ref().unwrap_or(id);
-        let headers = format!("Location: /r/{target}/{}\r\n", review_token(&call.ground.project.secret, target));
+        let target = match read_review_id(target) {
+            Some(target) if leads_to(&mut memory.files, id, &target)? => target,
+            _ => id.clone(),
+        };
+        let headers = format!("Location: /r/{target}/{}\r\n", review_token(&call.ground.project.secret, &target));
         return Ok(Served::Answer(Answer { headers, ..Answer::refusal(303) }));
     }
     let body = make_bar(call)?.into_bytes();
@@ -93,18 +95,20 @@ fn open_bar(call: &mut Call<'_>) -> Result<Served, Answer> {
 
 /// Whether the bar of the review `id` leads to that of `target`: an open review,
 /// or the next version of `id`.
-fn leads_to(files: &mut Project, id: &str, target: &str) -> bool {
-    let listing = files.list_folder();
+fn leads_to(files: &mut Project, id: &str, target: &str) -> Result<bool, Answer> {
+    let listing = files.list_folder().map_err(refuse_unlisted)?;
     let mut reader = files.read(&listing).in_any_case().for_one();
     let name = format!("{target}{REQUEST}");
     if reader.request(&name).is_none() {
-        return false;
+        return Ok(false);
     }
     let own = format!("{id}{REQUEST}");
-    !reader.has_ended(&name)
-        || reader
-            .request(&own)
+    let is_next = |reader: &mut Reader<'_>| {
+        let request = reader.request(&own);
+        request
             .is_some_and(|request| matches!(reader.next_version(&own, &request), Next::Ready(next) if next == target))
+    };
+    Ok(!reader.has_ended(&name) || is_next(&mut reader))
 }
 
 /// One tab of a bar: a document, or a record together with the page of the same
@@ -198,10 +202,10 @@ impl Sheet<'_> {
 fn make_bar(call: &mut Call<'_>) -> Result<String, Answer> {
     let (project, id) = (call.ground.project, &*call.address.id);
     // The list and the mark come from the listing that the bar is drawn from, so
-    // a later change is news to its page.
+    // a later change is news to its page. The names stay for the open pages, which
+    // take in more of the changes.
     let Memory { files, list, changed, .. } = &mut *call.ground.memory;
-    let changed = mem::take(changed);
-    let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str));
+    let (listing, is_news) = list.list_again(files, changed.iter().map(String::as_str)).map_err(refuse_unlisted)?;
     call.ground.wakes |= is_news;
     let mut reader = files.read(&listing).in_any_case().for_one();
     let (name, request) = reader.find(id).ok_or_else(|| Answer::refusal_with(404, "no such review"))?;

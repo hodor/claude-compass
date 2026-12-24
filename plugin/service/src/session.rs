@@ -244,7 +244,8 @@ impl Sessions {
             let is_named = |name: &String| name.is_empty() || *name == closed || *name == request;
             names.iter().any(is_named) && {
                 fault::tick();
-                review.join(closed).exists() || !review.join(request).exists()
+                let is_there = |name: String| review.join(name).try_exists();
+                matches!(is_there(closed), Ok(true)) || matches!(is_there(request), Ok(false))
             }
         };
         let ids: HashSet<String> = self.lock().keys().map(|(id, _)| id.clone()).collect();

@@ -65,11 +65,26 @@ pub struct WaitingList {
     folder: Option<Option<Meta>>,
     /// Every review of the folder, in the order of its listing.
     held: Vec<Held>,
+    /// Whether the review folder could not be listed at the last look.
+    is_unlisted: bool,
+    /// Whether a file could not be read at the last look.
+    is_unread: bool,
 }
 
 impl WaitingList {
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whether the last look failed, so that a change of the folder may be missing.
+    pub fn is_unlisted(&self) -> bool {
+        self.is_unlisted
+    }
+
+    /// Whether a file was kept from being read at the last look, so that a review
+    /// may stand in the list as it was before.
+    pub fn is_unread(&self) -> bool {
+        self.is_unread
     }
 
     /// Takes in what changed, and says whether the list did. With `is_watched`,
@@ -79,7 +94,7 @@ impl WaitingList {
         let is_current = is_watched
             && self.folder.is_some_and(|folder| folder == Meta::look(project.review_folder()))
             && !self.mark_stale(project.now());
-        !is_current && self.list_again(project, [].into_iter()).1
+        !is_current && self.list_again(project, [].into_iter()).is_ok_and(|(_, is_news)| is_news)
     }
 
     /// Takes in the files `names` of the review folder, which its watch names,
@@ -87,12 +102,18 @@ impl WaitingList {
     /// time or size differs.
     pub fn take_changes<'n>(&mut self, project: &mut Project, names: impl Iterator<Item = &'n str>) -> bool {
         let mut names = names.filter(|name| name.is_empty() || find_key(name).is_some()).peekable();
-        (names.peek().is_some() || self.version == 0) && self.list_again(project, names).1
+        (names.peek().is_some() || self.version == 0 || self.is_unlisted)
+            && self.list_again(project, names).is_ok_and(|(_, is_news)| is_news)
     }
 
     /// Lists the review folder and takes in what differs, with the files `names`
-    /// whether they do or not. Gives the listing, and whether the list changed.
-    pub fn list_again<'n>(&mut self, project: &mut Project, names: impl Iterator<Item = &'n str>) -> (Listing, bool) {
+    /// whether they do or not. Gives the listing, and whether the list changed. A
+    /// folder that cannot be listed now leaves the list as it is until a later look.
+    pub fn list_again<'n>(
+        &mut self,
+        project: &mut Project,
+        names: impl Iterator<Item = &'n str>,
+    ) -> io::Result<(Listing, bool)> {
         self.mark_stale(project.now());
         for name in names {
             let key = find_key(name);
@@ -102,12 +123,14 @@ impl WaitingList {
         // Looked at first, so that a change during the reading shows.
         let folder = Meta::look(project.review_folder());
         let listing = project.list_folder();
+        self.is_unlisted = listing.is_err();
+        let listing = listing.inspect_err(|_| self.folder = None)?;
         let is_settled = folder.is_none_or(Meta::is_settled);
         let before = self.version;
         let is_whole = self.judge_again(project, &listing);
-        // A folder that could not be listed looks like an empty one.
-        self.folder = (is_whole && is_settled && !self.held.is_empty()).then_some(folder);
-        (listing, self.version != before)
+        self.is_unread = !is_whole;
+        self.folder = (is_whole && is_settled).then_some(folder);
+        Ok((listing, self.version != before))
     }
 
     /// Marks the reviews whose time has passed at `now`, or with a page that

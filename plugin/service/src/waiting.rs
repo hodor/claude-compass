@@ -140,24 +140,30 @@ pub struct Entry {
 pub struct Listing(Vec<Entry>);
 
 impl Listing {
-    /// The listing of `folder`, empty when it cannot be listed.
-    fn read(folder: &Path) -> Self {
+    /// The listing of `folder`, empty for one that is not there. The error is of
+    /// a folder that is there and cannot be listed now, whose files are unknown.
+    fn read(folder: &Path) -> io::Result<Self> {
         fault::tick();
-        let mut entries: Vec<Entry> = fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                fault::tick();
-                let name = from_os(&entry.file_name());
-                // A link has the size and time of the file it names, as `stat` gives them.
-                let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-                let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
-                Some(Entry { fold: fold(&name).into_owned(), meta: metadata.ok().map(|m| Meta::of(&m)), name })
-            })
-            .collect();
+        let found = match fs::read_dir(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            found => found?,
+        };
+        let mut entries = Vec::new();
+        for entry in found {
+            let entry = entry?;
+            fault::tick();
+            let name = from_os(&entry.file_name());
+            // A link has the size and time of the file it names, as `stat` gives them.
+            let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            let metadata = if linked { fs::metadata(entry.path()) } else { entry.metadata() };
+            let meta = match metadata {
+                Err(error) if !linked && error.kind() != io::ErrorKind::NotFound => return Err(error),
+                metadata => metadata.ok().map(|metadata| Meta::of(&metadata)),
+            };
+            entries.push(Entry { fold: fold(&name).into_owned(), meta, name });
+        }
         order::sort_by(&mut entries, |a, b| (&a.fold, &a.name).cmp(&(&b.fold, &b.name)));
-        Self(entries)
+        Ok(Self(entries))
     }
 
     /// The listing that holds the file `name` of `folder` alone.
@@ -551,7 +557,7 @@ impl Project {
     }
 
     /// The review folder as it is now, for `read`.
-    pub fn list_folder(&self) -> Listing {
+    pub fn list_folder(&self) -> io::Result<Listing> {
         Listing::read(&self.review)
     }
 
@@ -587,21 +593,24 @@ impl Project {
     /// time and size stay the same.
     pub fn forget<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
         for name in names {
-            self.cache.objects.remove(name);
+            if let Some((meta, _)) = self.cache.objects.get_mut(name) {
+                meta.size = u64::MAX;
+            }
             if let Some((meta, _)) = self.cache.requests.get_mut(name) {
                 meta.size = u64::MAX;
             }
         }
     }
 
-    /// The reviews that wait on the human, newest request first.
-    pub fn read_waiting(&mut self) -> Vec<Waiting> {
-        let listing = self.list_folder();
+    /// The reviews that wait on the human, newest request first. The error is of a
+    /// review folder that cannot be listed now.
+    pub fn read_waiting(&mut self) -> io::Result<Vec<Waiting>> {
+        let listing = self.list_folder()?;
         let mut reader = self.read(&listing);
         let mut found: Vec<Waiting> = listing.requests().filter_map(|name| reader.judge(name).waiting).collect();
         sort_waiting(&mut found);
         reader.forget_removed();
-        found
+        Ok(found)
     }
 
     /// The review folder.
@@ -613,10 +622,11 @@ impl Project {
     /// most `window` seconds old, and of these the `most` newest. A page to read
     /// is not among them. An answer is not written before the time it names, so
     /// the times of the answer files, which the listing gives, say which of the
-    /// reviews that are over have to be opened.
-    pub fn read_rows(&mut self, window: f64, most: usize) -> Rows {
+    /// reviews that are over have to be opened. The error is of a review folder
+    /// that cannot be listed now.
+    pub fn read_rows(&mut self, window: f64, most: usize) -> io::Result<Rows> {
         let mut rows = Rows::default();
-        let listing = self.list_folder();
+        let listing = self.list_folder()?;
         let mut reader = self.read(&listing);
         reader.opened = Some(Files::new());
         let now = reader.now;
@@ -695,7 +705,7 @@ impl Project {
             rows.files.push((reader.review.to_path_buf(), None));
         }
         reader.forget_removed();
-        rows
+        Ok(rows)
     }
 
     /// The request file of the review `id`, a name of letters, digits, `_` and
@@ -709,23 +719,24 @@ impl Project {
     }
 
     /// The waiting list as JSON: `[{"id", "title"}]`.
-    pub fn format_waiting(&mut self) -> String {
-        format_list(&self.read_waiting(), |out, Waiting { id, title, .. }| {
+    pub fn format_waiting(&mut self) -> io::Result<String> {
+        Ok(format_list(&self.read_waiting()?, |out, Waiting { id, title, .. }| {
             out.push_str("{\"id\":");
             pyvalue::write_string(out, id);
             out.push_str(",\"title\":");
             pyvalue::write_string(out, title);
             out.push('}');
-        })
+        }))
     }
 
     /// `(id, ends)` of each request file whose review is not over: `id` is the
     /// file's name without `.request.json`, and `ends` the time age ends the
     /// review, None when it does not. A request that cannot be read yet is not
     /// over. With them, the latest end of a review that age ended. Times are in
-    /// seconds since the epoch.
-    pub fn list_open(&mut self) -> OpenReviews {
-        let listing = self.list_folder();
+    /// seconds since the epoch. The error is of a review folder that cannot be
+    /// listed now.
+    pub fn list_open(&mut self) -> io::Result<OpenReviews> {
+        let listing = self.list_folder()?;
         let mut reader = self.read(&listing).in_any_case();
         let mut found = Vec::new();
         let mut last_aged: Option<f64> = None;
@@ -733,24 +744,31 @@ impl Project {
             let Some(stem) = name.strip_suffix(REQUEST) else {
                 continue;
             };
-            match reader.standing(name, stem) {
+            let was_whole = std::mem::replace(&mut reader.is_whole, true);
+            let standing = reader.standing(name, stem);
+            let is_whole = std::mem::replace(&mut reader.is_whole, was_whole);
+            match standing {
                 Standing::Open(ends) => found.push((stem.to_string(), ends)),
+                // With a file that cannot be read now, nothing says that it is over.
+                _ if !is_whole => found.push((stem.to_string(), None)),
                 Standing::Aged(at) => last_aged = Some(last_aged.map_or(at, |last| last.max(at))),
                 Standing::Over => {}
             }
         }
         reader.forget_removed();
-        (found, last_aged)
+        Ok((found, last_aged))
     }
 
     /// The folder of the page at `position` of the review `id`, a review that is
     /// not over; None when the request names no surface that places its
-    /// documents.
+    /// documents. While the review folder cannot be listed, the request file
+    /// alone says that the review is open.
     pub fn open_page(&mut self, id: &str, position: &str) -> Result<Option<PathBuf>, NoPage> {
-        let listing = self.list_folder();
+        let listing = self.list_folder().unwrap_or_else(|_| self.list_request(id));
         let mut reader = self.read(&listing).in_any_case().for_one();
         let (name, request) = reader.find(id).ok_or(NoPage::Unknown)?;
-        if reader.has_ended(&name) {
+        // With a file that cannot be read now, nothing says that it is over.
+        if reader.has_ended(&name) && reader.is_whole {
             return Err(NoPage::Over);
         }
         let position = request.read_position(position)?;
@@ -758,14 +776,14 @@ impl Project {
     }
 
     /// The reviews that are not over as JSON: `[{"id", "ends"}]`.
-    pub fn format_open(&mut self) -> String {
-        format_list(&self.list_open().0, |out, (id, ends)| {
+    pub fn format_open(&mut self) -> io::Result<String> {
+        Ok(format_list(&self.list_open()?.0, |out, (id, ends)| {
             out.push_str("{\"id\":");
             pyvalue::write_string(out, id);
             out.push_str(",\"ends\":");
             out.push_str(&ends.map_or_else(|| "null".to_string(), |at| at.to_string()));
             out.push('}');
-        })
+        }))
     }
 }
 
@@ -1435,7 +1453,8 @@ pub mod tests {
         let request_name = format!("tmp/review/{ID}.request.json");
         let notes_name = format!("tmp/review/{ID}.notes.0.json");
         let mut project = Project::open(&vault);
-        let titles = |project: &mut Project| project.read_waiting().into_iter().map(|w| w.title).collect::<Vec<_>>();
+        let titles =
+            |project: &mut Project| project.read_waiting().unwrap().into_iter().map(|w| w.title).collect::<Vec<_>>();
         assert!(titles(&mut project).is_empty());
 
         write(&vault, "specs/a.html", PAGE);
@@ -1468,13 +1487,41 @@ pub mod tests {
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
+    /// Holds `folder` so that no program can list it; its files open by name.
+    #[cfg(windows)]
+    pub fn hold_listing(folder: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_an_error_and_one_that_is_gone_is_empty() {
+        let vault = make_vault("unlisted");
+        let request = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/a.html"}}"#);
+        write(&vault, &format!("tmp/review/{ID}{REQUEST}"), &request);
+        let mut project = Project::open(&vault);
+        let folder = project.review_folder().to_path_buf();
+        let held = hold_listing(&folder);
+        assert!(project.list_folder().is_err() && project.list_open().is_err());
+        assert!(project.read_waiting().is_err() && project.read_rows(1.0, 1).is_err());
+        assert!(project.open_page(ID, "0").is_ok(), "the request file says that the review is open");
+        assert!(matches!(project.open_page("other", "0"), Err(NoPage::Unknown)));
+        drop(held);
+        assert_eq!(project.list_open().unwrap().0.len(), 1);
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(project.list_open().unwrap().0.is_empty());
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn requests_are_listed_in_the_order_python_sorts_them() {
         let vault = make_vault("order");
         for name in ["_x", "ax", "Bx"] {
             write(&vault, &format!("tmp/review/20261223T120000-{name}{REQUEST}"), "{}");
         }
-        let listing = Project::open(&vault).list_folder();
+        let listing = Project::open(&vault).list_folder().unwrap();
         let found: Vec<&str> = listing.requests().map(|name| &name[16..18]).collect();
         let folds = cfg!(any(windows, target_os = "macos"));
         assert_eq!(found, if folds { ["_x", "ax", "Bx"] } else { ["Bx", "_x", "ax"] });
@@ -1496,7 +1543,7 @@ pub mod tests {
         write(&vault, "specs/a.html", PAGE);
         let hold = |name: &str| fs::OpenOptions::new().read(true).share_mode(0).open(vault.join(name)).unwrap();
         let read = |project: &mut Project| {
-            let listing = project.list_folder();
+            let listing = project.list_folder().unwrap();
             let mut reader = project.read(&listing);
             let waits = reader.judge(&format!("{ID}{REQUEST}")).waiting.is_some();
             (usize::from(waits), reader.is_whole)
@@ -1534,7 +1581,7 @@ pub mod tests {
             write(&vault, &format!("tmp/review/{}", name(at)), &format!(r#"{{"surface": "web", "files": {files}}}"#));
         }
         let mut project = Project::open(&vault);
-        let listing = project.list_folder();
+        let listing = project.list_folder().unwrap();
         let find = |reader: &mut Reader, at: usize| {
             let request = reader.request(&name(at)).unwrap();
             (reader.taken_over(&name(at), &request), reader.is_replaced(&name(at), &request))
@@ -1566,7 +1613,7 @@ pub mod tests {
         let mut read = |file: &str| {
             let text = format!(r#"{{"id": "{ID}", "surface": "web", "file": "specs/{file}", "revisable": true}}"#);
             write(&vault, &format!("tmp/review/{ID}{REQUEST}"), &text);
-            project.read_waiting();
+            project.read_waiting().unwrap();
             let pages = project.cache.pages.keys();
             pages.map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
@@ -1588,7 +1635,7 @@ pub mod tests {
         write(&vault, &name, &request("Seeds"));
         let mut project = Project::open(&vault);
         let mut read = || {
-            let listing = project.list_folder();
+            let listing = project.list_folder().unwrap();
             let mut reader = project.read(&listing);
             (reader.judge(&format!("{ID}.request.json")).waiting.unwrap().title, reader.is_whole)
         };

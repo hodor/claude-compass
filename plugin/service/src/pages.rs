@@ -84,6 +84,11 @@ fn find_page(reader: &mut Reader<'_>, address: &Address) -> Result<(String, Arc<
 
 // -- the page -----------------------------------------------------------------
 
+/// The refusal of a page while the review folder cannot be listed.
+pub fn refuse_unlisted(_: io::Error) -> Answer {
+    Answer::refusal_with(503, "the review folder cannot be read now")
+}
+
 /// `GET /r/<id>/<i>/<token>`: the page with what the note layer starts from and
 /// the scripts that run it. A review that is not over gets a new session of the
 /// page and the mark that it was seen.
@@ -91,7 +96,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let Call { ground: Ground { project, memory, .. }, address, .. } = call;
     let files = &mut memory.files;
     files.forget(memory.changed.iter().map(String::as_str));
-    let listing = files.list_folder();
+    let listing = files.list_folder().map_err(refuse_unlisted)?;
     let mut reader = files.read(&listing);
     let (name, request, position) = find_page(&mut reader, address)?;
     let path = reader.locate(&request, position).ok_or_else(not_placed)?;
@@ -115,7 +120,7 @@ fn send_page(call: &mut Call<'_>) -> Result<Served, Answer> {
     let review = reader.review.to_path_buf();
     let notes = Notes::read(&review.join(beside(&name, &format!(".notes.{position}.json"))));
     // The wait for the notes is long enough for the other files to change.
-    let listing = if notes.waited { files.list_folder() } else { listing };
+    let listing = if notes.waited { files.list_folder().map_err(refuse_unlisted)? } else { listing };
     let mut reader = files.read(&listing).in_any_case().for_one();
     let has_ended = reader.has_ended(&name);
     let session = (!has_ended).then(|| {

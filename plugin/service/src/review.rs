@@ -321,7 +321,7 @@ mod tests {
     /// Reads the verdicts of the review `id`, `-` for a document with no answer
     /// and `>` before one that moved.
     fn read_verdicts(project: &mut Project, id: &str) -> String {
-        let listing = project.list_folder();
+        let listing = project.list_folder().unwrap();
         let mut reader = project.read(&listing);
         let (name, request) = reader.find(id).unwrap();
         let word = |(verdict, moved): (Option<Verdict>, bool)| {

@@ -43,6 +43,8 @@ pub enum Open {
     /// Some review is open; the time until age ends the next one, None when
     /// age ends none.
     Reviews(Option<Duration>),
+    /// The project folder is not there, or its reviews cannot be listed.
+    Unread,
 }
 
 impl Open {
@@ -68,6 +70,9 @@ pub struct Clock {
     age_at: Option<Instant>,
     /// Whether a reading of the reviews is awaited.
     reading: bool,
+    /// Whether the reviews could not be read when the release time was last over,
+    /// nor since.
+    was_unread: bool,
 }
 
 impl Clock {
@@ -105,6 +110,7 @@ impl Clock {
         self.release_at = Some(now + times.release);
         self.age_at = None;
         self.reading = true;
+        self.was_unread = false;
     }
 
     /// The reviews are being read again for a timer that is due.
@@ -116,6 +122,7 @@ impl Clock {
     /// project is to be released. A project with a page takes nothing from it.
     pub fn read(&mut self, now: Instant, times: Times, open: Option<Open>) -> bool {
         self.reading = false;
+        self.was_unread &= matches!(open, None | Some(Open::Unread));
         if self.pages > 0 || self.release_at.is_none() {
             return false;
         }
@@ -132,7 +139,7 @@ impl Clock {
             Some(open) => {
                 self.age_at = match open {
                     Open::Reviews(next) => next.map(|next| now + next),
-                    Open::Nothing(_) => None,
+                    Open::Nothing(_) | Open::Unread => None,
                 };
                 false
             }
@@ -157,7 +164,18 @@ impl Clock {
     /// returns whether the project is to be released.
     fn expire(&mut self, now: Instant, times: Times, open: Open) -> bool {
         let due = self.release_at.is_some_and(|at| at <= now);
+        let was_unread = self.was_unread;
+        self.was_unread |= due && matches!(open, Open::Unread);
         match open {
+            // The folder may be away for a moment, so the project stays for one more
+            // release time.
+            Open::Unread => {
+                self.age_at = None;
+                if due && !was_unread {
+                    self.release_at = Some(now + times.release);
+                }
+                due && was_unread
+            }
             Open::Nothing(since_aged) => {
                 self.age_at = None;
                 // The release time counts from the end by age when that is the
@@ -187,6 +205,29 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_whose_reviews_cannot_be_read_is_released_at_the_second_release_time_in_a_row() {
+        let (start, times) = (Instant::now(), Times::default());
+        let at = |turns: u32| start + times.release * turns;
+        let mut clock = Clock::default();
+        clock.join();
+        clock.leave(start, times);
+        clock.start_release(start, times);
+        assert!(!clock.read(start, times, Some(Open::Unread)), "the release time only begins");
+        let mut read = |turn: u32, open: Open| {
+            assert!(clock.needs_reading(at(turn)));
+            clock.await_reading();
+            clock.read(at(turn), times, Some(open))
+        };
+        assert!(!read(1, Open::Unread));
+        assert!(!read(2, Open::Reviews(None)));
+        assert!(!read(3, Open::Unread), "it was read in between");
+        assert!(read(4, Open::Unread));
+        clock.start_release(at(4), times);
+        assert!(!clock.read(at(4), times, Some(Open::Reviews(None))));
+        assert!(!clock.read(at(5), times, Some(Open::Unread)), "it was read as the release time began");
+    }
 
     #[test]
     fn what_a_request_leaves_is_kept_for_the_watch_time_and_no_timer_runs_with_a_page() {

@@ -33,14 +33,14 @@ fn print_waiting(args: &[OsString]) -> Option<io::Result<()>> {
     let [vault] = args else {
         return None;
     };
-    Some(print(&Project::open(Path::new(vault)).format_waiting()))
+    Some(Project::open(Path::new(vault)).format_waiting().and_then(|list| print(&list)))
 }
 
 fn print_open(args: &[OsString]) -> Option<io::Result<()>> {
     let [vault] = args else {
         return None;
     };
-    Some(print(&Project::open(Path::new(vault)).format_open()))
+    Some(Project::open(Path::new(vault)).format_open().and_then(|list| print(&list)))
 }
 
 /// `parity json <file>`: for each line of `<file>`, a JSON text, the forms in

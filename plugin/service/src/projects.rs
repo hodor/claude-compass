@@ -215,11 +215,17 @@ impl Vault {
         if place != self.place {
             self.project = None;
             self.place = place;
+            self.rows = Rows::default();
         }
         let project = self.project.get_or_insert_with(|| Project::open(&self.folder));
         // Looked at first, so that a change during the reading shows.
         let review = Seen::look(project.review_folder().to_path_buf());
-        self.rows = project.read_rows(WINDOW_DAYS as f64 * DAY, MOST);
+        let Ok(rows) = project.read_rows(WINDOW_DAYS as f64 * DAY, MOST) else {
+            // The rows stay as they are, and the next look reads them again.
+            self.seen.clear();
+            return;
+        };
+        self.rows = rows;
         let files = std::mem::take(&mut self.rows.files);
         self.seen = files.into_iter().map(|(path, meta)| Seen::new(path, meta)).collect();
         self.seen.insert(0, review);

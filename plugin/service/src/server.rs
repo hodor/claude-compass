@@ -54,8 +54,8 @@ use crate::order;
 use crate::pending::Pending;
 use crate::posts::Posts;
 use crate::project::{
-    Asked, Attached, Attacher, Attaches, Caller, Checked, Done, FilePart, Job, Memory, Outcome, Reply, Running, Shared,
-    Start, Table, Worker, note_change, open_listener,
+    Asked, Attached, Attacher, Attaches, Caller, Checked, Done, FilePart, Job, Memory, Outcome, PAGES, Reply, Running,
+    Shared, Start, Table, Worker, note_change, open_listener,
 };
 use crate::proof::{self, Challenges};
 use crate::pypath::normcase;
@@ -99,6 +99,10 @@ const MAIN_BODY: u64 = 1024 * 1024;
 /// The most checks one job of a worker runs, so that the project's other
 /// requests get their turn.
 const CHECKS: usize = 16;
+/// The most of them that are of the reviews that changed last, while others wait.
+const FIRST_CHECKS: usize = 12;
+/// The most reviews whose checks come first.
+const FIRST_REVIEWS: usize = 8;
 /// The most bytes kept of what a connection sends while its answer is made.
 const AHEAD: usize = 128 * 1024;
 /// The most bytes a held connection may have yet to take and still be sent more.
@@ -128,8 +132,11 @@ struct Served {
     review: Option<PathBuf>,
     /// What the worker keeps, while no job has it.
     memory: Option<Box<Memory>>,
-    /// The files of the review folder that changed since a job was told.
+    /// The files of the review folder that changed since a job was told, and
+    /// `PAGES`.
     changed: Vec<String>,
+    /// The reviews that changed last, whose checks come first.
+    first: Vec<String>,
     clock: Clock,
     worker: Worker,
 }
@@ -1119,6 +1126,10 @@ impl Server {
             if wakes {
                 self.guarded(port, |server| server.want_checks(port, |_| true));
             }
+            // While no job has the memory, none waits for it either.
+            if let Some(memory) = self.projects.get_mut(&port).and_then(|project| project.memory.as_mut()) {
+                memory.viewers.kept.rest();
+            }
         }
     }
 
@@ -1257,24 +1268,35 @@ impl Server {
     /// Queues the checks that are to run of the project on `port`, unless some
     /// are queued. One whose client has much yet to take waits until it has.
     fn push_checks(&mut self, port: u16) {
-        if self.projects.get(&port).is_none_or(|project| project.worker.has_checks()) {
+        let Some(project) = self.projects.get_mut(&port).filter(|project| !project.worker.has_checks()) else {
             return;
-        }
-        let mut wanted: Vec<(u64, Token)> = Vec::new();
+        };
+        let mut wanted: Vec<(bool, u64, Token)> = Vec::new();
         for (&token, connection) in &self.connections {
             let is_behind = connection.output.len() - connection.sent > BEHIND;
             if connection.port == port
                 && !is_behind
-                && let Some(page) = connection.page.as_ref().filter(|page| page.wanted && page.check.is_some())
+                && let Some(page) = connection.page.as_ref().filter(|page| page.wanted)
+                && let Some(check) = &page.check
             {
-                wanted.push((page.turn, token));
+                let is_first = project.first.iter().any(|review| check.shows(review));
+                wanted.push((!is_first, page.turn, token));
             }
         }
-        // Those checked longest ago come first.
+        if wanted.is_empty() {
+            project.first.clear();
+            return;
+        }
+        // Those of the reviews that changed come first, then those checked longest
+        // ago. The others keep a part of each job, so a review that goes on
+        // changing does not hold them up.
         order::sort(&mut wanted);
+        let first = wanted.partition_point(|(is_other, ..)| !is_other);
+        let others = (wanted.len() - first).min(CHECKS - FIRST_CHECKS);
+        wanted.drain((CHECKS - others).min(first)..first);
         self.check_turn += 1;
         let mut checks = Vec::new();
-        for (_, token) in wanted.into_iter().take(CHECKS) {
+        for (.., token) in wanted.into_iter().take(CHECKS) {
             if let Some(page) = self.connections.get_mut(&token).and_then(|connection| connection.page.as_mut())
                 && let Some(check) = page.check.take()
             {
@@ -1356,6 +1378,11 @@ impl Server {
                 for port in reviewed {
                     if let Some(project) = self.projects.get_mut(&port) {
                         note_change(&mut project.changed, name.clone());
+                        if let Some((review, _)) = name.split_once('.') {
+                            project.first.retain(|held| held != review);
+                            project.first.truncate(FIRST_REVIEWS - 1);
+                            project.first.insert(0, review.to_string());
+                        }
                     }
                     self.guarded(port, |server| server.want_checks(port, |_| true));
                 }
@@ -1385,6 +1412,11 @@ impl Server {
             }
         }
         for port in ports {
+            if !gathered.is_empty()
+                && let Some(project) = self.projects.get_mut(&port)
+            {
+                note_change(&mut project.changed, PAGES.to_string());
+            }
             self.guarded(port, |server| server.push_checks(port));
         }
     }
@@ -1718,6 +1750,7 @@ impl Server {
             review: None,
             memory: None,
             changed: Vec::new(),
+            first: Vec::new(),
             clock: Clock::default(),
             worker: Worker::default(),
         };
@@ -2063,6 +2096,7 @@ mod tests {
             review: Some(folder.clone()),
             memory: Some(Box::new(Memory::new(&folder))),
             changed: vec!["a".to_string()],
+            first: Vec::new(),
             clock: Clock::default(),
             worker: Worker::default(),
         };
