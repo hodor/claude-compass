@@ -18,12 +18,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use crate::fault;
+use crate::fault::{self, Context};
 use crate::order;
 use crate::project::STACK;
 use crate::pypath::{self, Resolver, plain};
@@ -39,6 +39,8 @@ const STAMP: usize = 15;
 const MANY_REQUESTS: usize = 32;
 /// The threads that open more of them.
 const OPENERS: usize = 8;
+/// The most sessions whose last turn is held.
+const TURNS_HELD: usize = 256;
 /// A time younger than this may stay the same at the next change: a file
 /// system counts time in steps, of up to 2 s.
 const STEP: f64 = 2.0;
@@ -938,6 +940,9 @@ impl<'a> Reader<'a> {
             return self.cache.turns.get(session).cloned();
         };
         let record = record.map(Arc::new);
+        if self.cache.turns.len() >= TURNS_HELD {
+            self.cache.turns.clear();
+        }
         match &record {
             Some(record) => self.cache.turns.insert(session.to_string(), Arc::clone(record)),
             None => self.cache.turns.remove(session),
@@ -952,17 +957,19 @@ impl<'a> Reader<'a> {
             return;
         }
         let paths: Vec<PathBuf> = self.listing.requests().map(|name| self.review.join(to_os(name))).collect();
-        let (paths, next) = (Arc::new(paths), Arc::new(AtomicUsize::new(0)));
-        let start = |_| {
-            let (paths, next, progress) = (Arc::clone(&paths), Arc::clone(&next), fault::progress());
+        let reads = [const { AtomicU64::new(fault::RESTING) }; OPENERS];
+        let shared = Arc::new((paths, AtomicUsize::new(0), reads, fault::progress().unwrap_or_default()));
+        let start = |own| {
+            let (shared, context) = (Arc::clone(&shared), Context::Project(self.vault.to_path_buf()));
             let open = move || {
-                progress.into_iter().for_each(fault::follow);
+                let (paths, next, reads, progress) = &*shared;
                 while let Some(path) = paths.get(next.fetch_add(1, Relaxed)) {
-                    fault::tick();
+                    fault::tick_beside(progress, reads, own, false);
                     let _ = fs::read(path);
                 }
+                fault::tick_beside(progress, reads, own, true);
             };
-            fault::spawn("open", STACK, Box::new(open)).ok()
+            fault::spawn("open", STACK, Box::new(move || fault::guard(context, open).unwrap_or_default())).ok()
         };
         let threads: Vec<_> = (0..OPENERS).filter_map(start).collect();
         threads.into_iter().for_each(|thread| drop(thread.join()));
@@ -1652,6 +1659,26 @@ pub mod tests {
         let mut one = project.read(&listing).for_one();
         find(&mut one, 0);
         assert_eq!(one.later.map(|(_, index)| index.len()), Some(2), "the documents of one review");
+        fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn many_requests_are_all_read_and_the_turns_held_have_a_limit() {
+        let vault = make_vault("many");
+        let turn = vault.join("turn.json");
+        fs::write(&turn, r#"{"at": 1}"#).unwrap();
+        for at in 0..MANY_REQUESTS + 8 {
+            let text = format!(r#"{{"id": "{ID}", "title": "{at}", "surface": "web", "file": "specs/a.md"}}"#);
+            write(&vault, &format!("tmp/review/20261110T0900{at:02}-abc001{REQUEST}"), &text);
+        }
+        let mut project = Project::open(&vault);
+        assert_eq!(project.list_open().unwrap().0.len(), MANY_REQUESTS + 8);
+        let listing = project.list_folder().unwrap();
+        let mut reader = project.read(&listing);
+        for session in 0..=TURNS_HELD {
+            assert!(reader.turn_record(&session.to_string(), &turn).is_some());
+        }
+        assert_eq!(reader.cache.turns.len(), 1);
         fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 

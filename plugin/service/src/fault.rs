@@ -123,7 +123,7 @@ impl Progress {
 }
 
 /// What `Progress` holds in place of a time while the thread waits for a lock.
-const RESTING: u64 = u64::MAX;
+pub const RESTING: u64 = u64::MAX;
 
 /// Reports the reads of this thread to `progress`.
 pub fn follow(progress: Arc<Progress>) {
@@ -147,6 +147,15 @@ pub fn tick() {
             progress.read_at.store(now_ms(), Ordering::Release);
         }
     });
+}
+
+/// Says that the thread with the place `own` in `reads` starts a read, or with
+/// `is_over` that it does no more. Several threads read for the one job of
+/// `progress`, which then tells of the read that has taken longest.
+pub fn tick_beside(progress: &Progress, reads: &[AtomicU64], own: usize, is_over: bool) {
+    reads[own].store(if is_over { RESTING } else { now_ms() }, Ordering::SeqCst);
+    let oldest = reads.iter().map(|at| at.load(Ordering::SeqCst)).min().unwrap_or(RESTING);
+    progress.read_at.store(oldest, Ordering::Release);
 }
 
 /// Sleeps for `time` while another program holds a lock: no read waits for the
@@ -607,7 +616,22 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Progress, READ_LIMIT, ends_process, follow, now_ms, rest, tick};
+    use super::{Progress, READ_LIMIT, RESTING, ends_process, follow, now_ms, rest, tick, tick_beside};
+
+    #[test]
+    fn a_read_that_hangs_shows_while_other_threads_of_its_job_go_on() {
+        let progress = Progress::default();
+        let reads = [const { std::sync::atomic::AtomicU64::new(RESTING) }; 3];
+        tick_beside(&progress, &reads, 0, false);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(20));
+            tick_beside(&progress, &reads, 1, false);
+        }
+        assert!(progress.read_time() >= Duration::from_millis(60), "{:?}", progress.read_time());
+        tick_beside(&progress, &reads, 0, true);
+        tick_beside(&progress, &reads, 1, true);
+        assert_eq!(progress.read_time(), Duration::ZERO);
+    }
 
     #[test]
     fn a_rest_for_a_lock_does_not_run_the_time_of_a_read_out() {
