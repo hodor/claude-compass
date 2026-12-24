@@ -105,6 +105,56 @@ class LedgerTests(test_bug_inbox.InboxFixture):
         self.sweep_twice()
         self.assertEqual(self.counts(), [("shed", 6)])
 
+    @unittest.skipIf(GIT is None, "git makes the worktree")
+    def test_a_worktrees_record_stays_with_a_bug_whose_project_record_is_gone(self):
+        """Adversarial where: the main checkout's record told that the crash has
+        a new name, its folder is emptied, and the worktree's record under the
+        older name is copied beside the bug that counts it already."""
+        shed = self.add_project("shed")
+        tree = self.add_worktree(shed.parent)
+        self.write_older_crash(shed, 7, 3)
+        self.write_older_crash(tree, 7, 5)
+        self.crash(shed.parent)
+        self.sweep()
+        self.assertEqual(self.counts(), [("shed", 9)])
+        shutil.move(shed / "tmp", self.tmp / "emptied")
+        self.sweep_twice()
+        self.crash(shed.parent)
+        self.sweep_twice()
+        self.assertEqual(self.counts(), [("shed", 10)])
+
+    def test_an_older_record_that_began_anew_before_it_was_joined_counts_whole(self):
+        """Adversarial where: a crash has its new name, an older Compass writes
+        the older name, begins that record anew, and the join takes the reports
+        of the first of these two records for known ones."""
+        shed = self.add_project("shed")
+        self.write_older_crash(shed, 9, 1)
+        self.crash(shed.parent)
+        path = self.record_of(shed, self.write_older_crash(shed, 7, 5))
+        record = json.loads(path.read_bytes())
+        path.write_text(json.dumps({**record, "first_seen": "2026-12-03"}))
+        self.sweep()
+        path.write_text(json.dumps({**record, "first_seen": "2026-12-05", "count": 3}))
+        self.crash(shed.parent)
+        self.sweep_twice()
+        self.assertEqual(self.counts(), [("shed", 2 + 5 + 3 + 1)])
+
+    def test_a_project_whose_lock_cannot_be_taken_holds_up_no_other(self):
+        """Adversarial where: the first project of the list is refused as a
+        whole, the sweep ends there, and the listing says nothing of it."""
+        first, second = self.add_project("a-first"), self.add_project("b-second")
+        self.write_older(first)
+        self.sweep()
+        lock = self.home / "bug-locks" / f"{self.copy_file().stem}.lock"
+        shutil.move(lock, self.tmp / "set-aside.lock")
+        lock.mkdir()
+        self.write_older(first, count=9)
+        self.write_older(second, count=2)
+        code, out, err, _stdin = self.run_compass("capture-bug", "--inbox")
+        self.assertEqual((code, out.split("\n")[-2]), (0, "1 recorded, 1 not yet told"))
+        self.assertEqual(self.counts(), [("a-first", 3), ("b-second", 2)])
+        self.assertIn(" 1 projects or bug records could not be copied", err)
+
     def test_a_hidden_project_is_swept(self):
         """Adversarial where: a project the person took off the page of his
         projects keeps its bugs to itself."""
