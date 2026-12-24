@@ -138,7 +138,7 @@ def test_a_file_held_for_a_moment_is_read_once_it_is_free(machine, what):
     page = beta.page("q.html")
     rid = beta.request(1, [page], sent=old, revisable=True)
     if what == "page":
-        beta.answer(rid, at=iso(old))
+        beta.answer(rid, at=iso(old), written=old)
     write_done(beta.vault, f"## {day(0)}\n\n- [x] done\n")
     tree = add_worktree(beta.vault.parent, "wt")
     there = tree.request(2, ["specs/b.md"], sent=old)
