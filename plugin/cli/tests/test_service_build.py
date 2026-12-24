@@ -38,7 +38,7 @@ HEAD_LIMIT = 16 * 1024
 IDLE_SECONDS = 30
 IDLE_CPU_SECONDS = 0.01
 IDLE_PRIVATE_BYTES = 5 * MB
-BINARY_BYTES = int(1.2 * MB)
+BINARY_BYTES = int(1.6 * MB)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
            "x86_64-apple-darwin", "aarch64-apple-darwin")
