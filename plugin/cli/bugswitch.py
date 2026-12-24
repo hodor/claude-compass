@@ -282,14 +282,14 @@ def _hold_switch():
 
 
 def _drop_old_drafts(path):
-    """Remove the drafts of the file `path` whose processes are gone."""
+    """Remove the drafts of the file `path` whose processes are gone. Each has a
+    name that `bugs.name_draft` gives."""
     import bugs
     import proctree
-    form = re.compile(rf"{re.escape(path.stem)}\.([0-9]{{1,9}})\.tmp")
     with contextlib.suppress(OSError):
         for draft in list(path.parent.iterdir()):
-            found = form.fullmatch(draft.name)
-            if found and not proctree.is_running(int(found[1])):
+            pid = next(iter(re.findall(r"[0-9]{1,9}(?=\.tmp\Z)", draft.name)), None)
+            if pid and draft == bugs.name_draft(path, pid) and not proctree.is_running(int(pid)):
                 bugs.drop_draft(draft)
 
 

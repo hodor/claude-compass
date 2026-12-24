@@ -269,10 +269,16 @@ def _read_version(vault_root):
     return match.group(1) if match else None
 
 
+def normalize(text):
+    """`text` without what may differ between two reports of one bug: capitals
+    and the kind and number of spaces."""
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
 def fingerprint(command, signature):
     """Stable short id for a (command, signature) pair, normalized so the same
     bug from different sessions or repos produces the same fingerprint."""
-    norm = re.sub(r"\s+", " ", f"{command}|{signature}".strip().lower())
+    norm = normalize(f"{command}|{signature}")
     return hashlib.sha1(norm.encode("utf-8", "replace")).hexdigest()[:8]
 
 
@@ -306,6 +312,11 @@ def _retry(action, pauses):
             time.sleep(pause)
 
 
+def name_draft(path, pid):
+    """The file in which the process `pid` writes what becomes `path`."""
+    return path.with_name(f"{path.name}.compass-{pid}.tmp")
+
+
 def drop_draft(draft):
     """Remove a file that `put_file` has not moved into place."""
     with contextlib.suppress(OSError):
@@ -318,7 +329,7 @@ def put_file(path, content, pauses=None, mode=0o666, check=None):
     """Move the bytes `content` into place whole, from a draft of this process.
     A new draft has the permissions `mode`. `check` runs right before the move
     and stops it by an OSError or ValueError. A draft that stays is removed."""
-    draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
+    draft = name_draft(path, os.getpid())
     pauses = _pauses() if pauses is None else pauses
 
     def write_draft():
